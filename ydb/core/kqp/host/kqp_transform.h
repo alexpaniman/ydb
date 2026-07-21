@@ -12,6 +12,7 @@
 #include <util/generic/maybe.h>
 #include <util/generic/ptr.h>
 
+#include <memory>
 #include <optional>
 
 namespace NYql {
@@ -33,6 +34,7 @@ namespace NKikimr::NKqp {
 
 class IRBOPlanObserver;
 struct TNativeQuery;
+class IRBOSemanticSnapshotSink;
 
 struct TKqlTransformContext : TThrRefBase {
     TKqlTransformContext(const TIntrusivePtr<NYql::TKikimrConfiguration>& config, TIntrusivePtr<NYql::TKikimrQueryContext> queryCtx,
@@ -58,6 +60,9 @@ struct TKqlTransformContext : TThrRefBase {
     std::shared_ptr<TNativeQuery> NativeQuery;
     TMaybe<bool> FrontendKeepInCache;
     TMaybe<TString> FrontendCommandTag;
+
+    // Optional query instrumentation. Reset intentionally preserves the sink.
+    std::shared_ptr<IRBOSemanticSnapshotSink> RBOSemanticSnapshotSink;
 
     void Reset();
 };
