@@ -242,6 +242,9 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
                     computedProps = 0;
 
                     ++numMatches;
+                    if (ctx.RuleApplicationDebug.OnApplied(StageName, rule->RuleName)) {
+                        return;
+                    }
                     break;
                 }
             }
