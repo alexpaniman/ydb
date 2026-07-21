@@ -116,7 +116,9 @@ bool ISimplifiedRule::MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext
 }
 
 TRuleBasedStage::TRuleBasedStage(TString&& stageName, TVector<std::unique_ptr<IRule>>&& rules)
-    : IRBOStage(std::move(stageName))
+    : IRBOStage(
+        std::move(stageName),
+        ERBOStageTransformationMode::RuleApplications)
     , Rules(std::move(rules)) {
     for (const auto& r : Rules) {
         Props |= r->Props;
@@ -242,7 +244,7 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
                     computedProps = 0;
 
                     ++numMatches;
-                    if (ctx.RuleApplicationDebug.OnApplied(StageName, rule->RuleName)) {
+                    if (ctx.TransformationDebug.OnRuleApplication(StageName, rule->RuleName)) {
                         return;
                     }
                     break;

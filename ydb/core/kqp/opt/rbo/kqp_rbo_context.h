@@ -1,7 +1,7 @@
 #pragma once
 
 #include "traces/kqp_rbo_trace_log.h"
-#include "verification/rule_application.h"
+#include "verification/transformation_event.h"
 
 #include <ydb/core/kqp/common/udf_determinism/udf_determinism.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
@@ -69,9 +69,9 @@ public:
     std::optional<NJson::TJsonValue> ExecutionJson;
     std::optional<NJson::TJsonValue> ExplainJson;
 
-    // Query-local, opt-in diagnostic state.  Failed rule attempts never call
-    // OnApplied, so the contiguous sequence contains committed applications only.
-    TRBORuleApplicationDebugState RuleApplicationDebug;
+    // Query-local, opt-in diagnostic state. Failed rule attempts never emit an
+    // event; global mutating stages emit one event after their atomic commit.
+    TRBOTransformationDebugState TransformationDebug;
 
     TRBOTraceLog TraceLog;
 };
