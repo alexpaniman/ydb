@@ -1401,7 +1401,8 @@ public:
         TKqpTempTablesState::TConstPtr tempTablesState = nullptr, NActors::TActorSystem* actorSystem = nullptr,
         NYql::TExprContext* ctx = nullptr, const NKikimrConfig::TQueryServiceConfig& queryServiceConfig = NKikimrConfig::TQueryServiceConfig(),
         const TIntrusivePtr<TUserRequestContext>& userRequestContext = nullptr,
-        bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {})
+        bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {},
+        std::shared_ptr<IRBOSemanticSnapshotSink> rboSemanticSnapshotSink = nullptr)
         : Gateway(gateway)
         , Cluster(cluster)
         , GUCSettings(gUCSettings)
@@ -1421,6 +1422,7 @@ public:
         , QueryServiceConfig(queryServiceConfig)
         , UsePessimisticLocks(usePessimisticLocks)
         , OptimizerInput(std::move(optimizerInput))
+        , RBOSemanticSnapshotSink(std::move(rboSemanticSnapshotSink))
     {
         if (funcRegistry) {
             FuncRegistry = funcRegistry;
@@ -2450,6 +2452,7 @@ private:
         TypesCtx->LayersRegistry.Reset();
         TypesCtx->InitializeResult.reset();
         TransformCtx = MakeIntrusive<TKqlTransformContext>(Config, SessionCtx->QueryPtr(), SessionCtx->TablesPtr());
+        TransformCtx->RBOSemanticSnapshotSink = RBOSemanticSnapshotSink;
         if (const auto& requestContext = SessionCtx->GetUserRequestContext()) {
             TransformCtx->RBOPlanObserver = requestContext->RBOPlanObserver;
         }
@@ -3190,6 +3193,7 @@ private:
     NKikimrConfig::TQueryServiceConfig QueryServiceConfig;
     bool UsePessimisticLocks = false;
     TOptimizerInput OptimizerInput;
+    std::shared_ptr<IRBOSemanticSnapshotSink> RBOSemanticSnapshotSink;
 };
 
 } // anonymous namespace
@@ -3212,11 +3216,12 @@ TIntrusivePtr<IKqpHost> CreateKqpHost(TIntrusivePtr<IKqpGateway> gateway, const 
     std::optional<TKqpFederatedQuerySetup> federatedQuerySetup, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TGUCSettings::TPtr& gUCSettings,
     const NKikimrConfig::TQueryServiceConfig& queryServiceConfig, const TMaybe<TString>& applicationName, const NKikimr::NMiniKQL::IFunctionRegistry* funcRegistry, bool keepConfigChanges,
     bool isInternalCall, TKqpTempTablesState::TConstPtr tempTablesState, NActors::TActorSystem* actorSystem, NYql::TExprContext* ctx, const TIntrusivePtr<TUserRequestContext>& userRequestContext,
-    bool usePessimisticLocks, TOptimizerInput optimizerInput)
+    bool usePessimisticLocks, TOptimizerInput optimizerInput,
+    std::shared_ptr<IRBOSemanticSnapshotSink> rboSemanticSnapshotSink)
 {
     return MakeIntrusive<TKqpHost>(gateway, cluster, database, gUCSettings, applicationName, config, moduleResolver, federatedQuerySetup, userToken, funcRegistry,
                                    keepConfigChanges, isInternalCall, std::move(tempTablesState), actorSystem, ctx, queryServiceConfig, userRequestContext, usePessimisticLocks,
-                                   std::move(optimizerInput));
+                                   std::move(optimizerInput), std::move(rboSemanticSnapshotSink));
 }
 
 } // namespace NKikimr::NKqp
