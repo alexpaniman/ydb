@@ -1,6 +1,7 @@
 #pragma once
 
 #include "traces/kqp_rbo_trace_log.h"
+#include "verification/rule_application.h"
 
 #include <ydb/core/kqp/opt/kqp_opt.h>
 #include <ydb/core/kqp/opt/logical/kqp_opt_cbo.h>
@@ -11,6 +12,7 @@
 #include <utility>
 #include <util/generic/hash.h>
 #include <util/generic/string.h>
+#include <util/generic/vector.h>
 
 namespace NYql {
 
@@ -63,6 +65,10 @@ public:
     NOpt::TKqpProviderContext CBOCtx;
     std::optional<NJson::TJsonValue> ExecutionJson;
     std::optional<NJson::TJsonValue> ExplainJson;
+
+    // Query-local, opt-in diagnostic state.  Failed rule attempts never call
+    // OnApplied, so the contiguous sequence contains committed applications only.
+    TRBORuleApplicationDebugState RuleApplicationDebug;
 
     TRBOTraceLog TraceLog;
 };
