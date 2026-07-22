@@ -66,6 +66,7 @@ PEERDIR(
     ydb/library/yql/utils/plan
     yql/essentials/ast/serialize
     yql/essentials/core/extract_predicate
+    yql/essentials/minikql
     yql/essentials/public/decimal
     yql/essentials/types/uuid
     yql/essentials/utils
