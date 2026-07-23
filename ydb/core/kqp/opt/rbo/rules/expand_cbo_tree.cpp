@@ -67,7 +67,7 @@ TIntrusivePtr<IOperator> TExpandCBOTreeRule::SimpleMatchAndApply(const TIntrusiv
     if (input->Kind == EOperator::Join) {
         auto join = CastOperator<TOpJoin>(input);
         // The CBO cannot reorder a mark join.
-        if (!join->JoinFilters.empty() || join->IsMarkJoin()) {
+        if (join->PreserveInputOrder || !join->JoinFilters.empty() || join->IsMarkJoin()) {
             return input;
         }
 
