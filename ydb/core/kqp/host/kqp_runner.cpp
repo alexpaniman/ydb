@@ -435,7 +435,7 @@ private:
                 ui8 verbosity = TCompileTraceLevels::Phase) {
             return CreateCompileTraceTransformer(std::move(transformer), getTrace, verbosity, name);
         };
-        sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config));
+        sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config, *typesCtx));
         // Build only the optimizer pipeline selected for this compilation.
         if (!Config->GetEnableCompilerOptimizations() || !Config->GetEnableNewRBO()) {
             TCompileTraceScope pipelineTrace(queryCtx->CompileTrace.Get(), TCompileTraceLevels::Step,
