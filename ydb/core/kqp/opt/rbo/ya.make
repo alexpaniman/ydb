@@ -20,6 +20,7 @@ SRCS(
     kqp_rbo_cbo.cpp
     kqp_rbo_lookup_join.cpp
     kqp_rewrite_select.cpp
+    kqp_set_operations.cpp
     kqp_stage_graph.cpp
     remove_redundant_sorts.cpp
     analysis/logical_liveness.cpp
