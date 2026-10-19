@@ -3,6 +3,7 @@
 #include "kqp_plan_conversion_utils.h"
 #include "kqp_rbo_rules.h"
 #include "traces/kqp_rbo_trace_output.h"
+#include "verification/semantic_snapshot.h"
 
 #include <ydb/core/kqp/host/kqp_transform.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
