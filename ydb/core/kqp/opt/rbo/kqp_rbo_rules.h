@@ -677,7 +677,9 @@ private:
  */
 class TAssignStagesStage final: public IRBOStage {
   public:
-    TAssignStagesStage() : IRBOStage("Assign physical stages") {
+    TAssignStagesStage()
+        : IRBOStage("Assign physical stages", ERBOStageTransformationMode::AtomicStageCommit,
+                    "Assign physical stages") {
         Props = ERuleProperties::RequireParents | ERuleProperties::RequireMetadata | ERuleProperties::RequireTypes
             | ERuleProperties::RequireLiveness;
     }
