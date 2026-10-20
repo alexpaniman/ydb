@@ -2944,6 +2944,7 @@ TExprNode::TPtr BuildGroup(
 
     TExprNode::TListType payloadItems;
     TVector<ui32> nonNullDefAggs;
+    bool knownScalarDefaults = true;
     for (ui32 i = 0; i < aggs.size(); ++i) {
         const auto& factory = aggs[i].first->Head();
         const auto& name = factory.IsCallable("YqlAggFactory") ? factory.Head() : factory;
@@ -3098,7 +3099,10 @@ TExprNode::TPtr BuildGroup(
             .Build();
         // clang-format on
 
-        if (!extKeysItems.empty() && currentKeys.empty() && !nonNullDefAggs.empty()) {
+        // Restore the scalar row before projection/HAVING even when all
+        // aggregate defaults are NULL. Preserve the existing COUNT repair;
+        // arbitrary factories need their own empty-default contract.
+        if (!extKeysItems.empty() && currentKeys.empty() && (!nonNullDefAggs.empty() || knownScalarDefaults)) {
             // restore aggregation keys
             auto joinColumns = ctx.NewList(pos, TExprNode::TListType(extKeysItems));
             YQL_ENSURE(finalExtTypes);
