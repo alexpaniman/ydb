@@ -1,4 +1,5 @@
 #include "kqp_rules_include.h"
+#include "decorrelation/dependent_join_pushdown.h"
 
 namespace {
 
@@ -107,7 +108,7 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
     // The inner join reads the left input again: a Replicate output gives it its own IDs,
     // so we can join on the same columns again without conflicts
     auto hub = TReplicate::Create(leftInput, join->Pos, props.InfoUnitRegistry);
-    auto outerLeftInput = hub->AddOutput();
+    TIntrusivePtr<IOperator> outerLeftInput = hub->AddOutput();
     auto innerLeftInput = hub->AddOutput();
     auto renameMap = innerLeftInput->GetRebindings();
     TIntrusivePtr<IOperator> innerRightInput = rightInput;
@@ -131,7 +132,7 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
     auto innerJoin = MakeIntrusive<TOpJoin>(innerLeftInput, innerRightInput, join->Pos, joinKind, innerJoinKeys);
     auto filterExpr = MakeConjunction(join->JoinFilters).ApplyRenames(renameMap);
 
-    auto newFilter = MakeIntrusive<TOpFilter>(innerJoin, input->Pos, filterExpr);
+    TIntrusivePtr<IOperator> newFilter = MakeIntrusive<TOpFilter>(innerJoin, input->Pos, filterExpr);
 
     TJoinIUs newJoinKeys;
     for (const auto & column : keyColumns.Items()) {
