@@ -51,11 +51,11 @@ This command never invokes `ya` or downloads dependencies.
 For structures rejected by the native semantic exporter, the optional
 `--native-structure` capture sidecar preserves typed expression DAGs independently
 of semantic admission. The [Python native adapter](native_adapter/README.md)
-can inspect these archives and add reviewed scalar support without a native
-rebuild. It lowers logical reads, projections, filters, joins, limits and a
-subset of analytical operators for diagnostic comparisons. Incomplete operators, physical stages, subplans and
-effects remain rejected; structural dumps do not constitute proofs. Existing
-complete semantic endpoint snapshots retain the full ordinary verifier path.
+can compare two saved logical archives directly. It reconstructs joins, grouping
+sets, supported windows, shared inputs, packed join trees and typed subplan
+bindings. The adapter checks each inferred schema and reports unsupported
+operations before invoking the solver. Complete semantic endpoints use the
+ordinary verifier, including its physical stage checks.
 
 Native builds are needed when changing capture fields, production optimizer
 code, or the captured main revision. Batch those changes and recapture affected

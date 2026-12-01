@@ -226,6 +226,11 @@ class OuterBind:
     dependency: str
     type: str
     nullable: bool
+    output: str | None = None
+
+    @property
+    def local_column(self) -> str:
+        return self.dependency if self.output is None else self.output
 
 
 @dataclass(frozen=True, slots=True)
@@ -1040,7 +1045,7 @@ def _parse_expr(
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
 
-    if kind == "cast_integral":
+    if kind in {"cast_integral", "widen_integral"}:
         _keys(obj, {"kind", "arg", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -1359,6 +1364,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             obj,
             {"id", "op", "input", "dependency", "type", "nullable"},
             path,
+            {"output"},
         )
         scalar_type = _scalar_type(obj["type"], f"{path}.type")
         if scalar_type == DOUBLE:
@@ -1367,6 +1373,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             id=node_id,
             input=_string(obj["input"], f"{path}.input"),
             dependency=_string(obj["dependency"], f"{path}.dependency"),
+            output=_string(obj["output"], f"{path}.output") if "output" in obj else None,
             type=scalar_type,
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
@@ -2316,20 +2323,24 @@ def _infer_expr(
             _fail(path, "Decimal cast result nullability must match its source")
         return ValueType(expr.result_type, expr.nullable)
 
-    if expr.kind == "cast_integral":
+    if expr.kind in {"cast_integral", "widen_integral"}:
         assert expr.result_type is not None and expr.nullable is not None
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
         if family(argument.name) != "int":
             _fail(path, "integral SafeCast source must be an integer")
         if family(expr.result_type) != "int":
             _fail(path, "integral SafeCast result must be an integer")
-        if not expr.nullable:
-            _fail(path, "integral SafeCast result must be nullable")
         source_bounds = integer_bounds(argument.name)
         result_bounds = integer_bounds(expr.result_type)
         assert source_bounds is not None and result_bounds is not None
         source_lower, source_upper = source_bounds
         result_lower, result_upper = result_bounds
+        if expr.kind == "widen_integral":
+            if not (result_lower <= source_lower and source_upper <= result_upper and expr.nullable == argument.nullable):
+                _fail(path, "integer widening must preserve the complete input domain and nullability")
+            return ValueType(expr.result_type, argument.nullable)
+        if not expr.nullable:
+            _fail(path, "integral SafeCast result must be nullable")
         if result_lower <= source_lower and source_upper <= result_upper:
             _fail(path, "integral SafeCast must be a partial conversion")
         return ValueType(expr.result_type, True)
@@ -4343,13 +4354,13 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             if node.type == DOUBLE:
                 _fail(f"node {node.id!r}", "outer_bind may not transport Double")
             result = dict(schema_for(node.input))
-            if node.dependency in result:
+            if node.local_column in result:
                 _fail(
                     f"node {node.id!r}.dependency",
-                    f"outer dependency {node.dependency!r} collides with an inner column",
+                    f"outer dependency {node.local_column!r} collides with an inner column",
                 )
-            result[node.dependency] = Column(
-                node.dependency,
+            result[node.local_column] = Column(
+                node.local_column,
                 node.type,
                 node.nullable,
             )
@@ -4972,7 +4983,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         )
                     inner_column = _scalar_correlation_inner_column(
                         predicate,
-                        dependency,
+                        outer_bind.local_column,
                         inner_schema,
                         f"node {correlation_filter.id!r}.predicate",
                         "correlated scalar",
@@ -4984,7 +4995,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                             "correlated scalar equality column types must match exactly",
                         )
 
-                dependencies = set(subplan.dependencies)
+                dependencies = {bind.local_column for bind in chain}
                 for node_id in correlated_nodes:
                     candidate = nodes[node_id]
                     if candidate.id == correlation_filter.id:

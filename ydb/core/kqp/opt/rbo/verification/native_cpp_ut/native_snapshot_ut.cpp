@@ -3020,6 +3020,29 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         UNIT_ASSERT(!staged["logical_complete"].GetBoolean());
     }
 
+    Y_UNIT_TEST(NativeStructureCapturesCatalogInsidePackedTree) {
+        TFixture f;
+        auto read = f.Read();
+        auto packed = MakeIntrusive<TOpCBOTree>(read, TPositionHandle());
+        packed->Type = read->Type;
+        TOpRoot root(packed, TPositionHandle(), {{f.Key, "key"}});
+        root.PlanProps.InfoUnitRegistry = f.Registry;
+        TNativeCaptureSink sink;
+        sink.NativeStructure = true;
+        TSemanticSnapshotPairCaptureV1 capture(&sink);
+        capture.CaptureInitial(root, f.Rbo);
+        UNIT_ASSERT_VALUES_EQUAL(sink.Results.size(), 1);
+        const auto& result = sink.Results.front();
+        UNIT_ASSERT(!result.IsSupported());
+        NJson::TJsonValue raw;
+        UNIT_ASSERT_C(NJson::ReadJsonTree(result.NativeStructureJson, &raw, true), result.NativeStructureError);
+        UNIT_ASSERT(raw["logical_complete"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(raw["catalog"]["tables"].GetArray().size(), 1);
+        const auto& operators = raw["operators"].GetArray();
+        UNIT_ASSERT_VALUES_EQUAL(operators.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(operators[1]["fields"]["tree_root"].GetString(), operators[2]["id"].GetString());
+    }
+
     Y_UNIT_TEST(NativeStructureCapsTypeDepthBeforeGenericFormatting) {
         TFixture f;
         auto read = f.Read();

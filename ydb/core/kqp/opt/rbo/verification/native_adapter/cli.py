@@ -7,7 +7,16 @@ from pathlib import Path
 import sys
 
 from .archive import AdapterError, MAX_BYTES, load_archive, require
-from .lower import SCOPE, lower
+from .lower import Lowerer, SCOPE, lower
+
+
+def load_for_verification(path):
+    from rbo_verifier.ir import SnapshotError
+    try:
+        archive, digest = load_archive(path, with_digest=True)
+        return Lowerer(archive).run(parsed=True), digest
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        raise SnapshotError(f"{path}: {error}") from error
 
 
 def source_identity():
@@ -31,10 +40,15 @@ def archive_digest(path):
 
 
 def main(arguments=None):
+    arguments = list(sys.argv[1:] if arguments is None else arguments)
+    if arguments[:1] == ["verify"]:
+        from rbo_verifier.cli import main as verify
+        return verify([*arguments[1:], "--diagnostic-transformation-pair"], native_loader=load_for_verification)
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect", help="inventory captured structures, without claiming a proof")
     inspect.add_argument("input", type=Path)
+    commands.add_parser("verify", help="compare two native archives under the original logical observation")
     convert = commands.add_parser("lower", help="lower reviewed logical forms for diagnostic pair checks")
     convert.add_argument("input", type=Path)
     convert.add_argument("--output", type=Path, required=True)

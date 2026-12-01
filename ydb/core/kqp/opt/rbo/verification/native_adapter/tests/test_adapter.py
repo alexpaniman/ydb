@@ -25,6 +25,8 @@ def hx(text):
 
 
 def data_type(name="Int32", nullable=False):
+    if name == "Void" and not nullable:
+        return {"kind": 11, "text": name, "flags": 0}
     value = {"kind": 6, "text": name, "flags": 0}
     return {"kind": 8, "text": f"Optional<{name}>", "flags": 0, "item": value} if nullable else value
 
@@ -73,8 +75,9 @@ class Fixture:
 
     @staticmethod
     def op(node_id, kind, children, annotation, fields, expressions):
-        kinds = {"EmptySource": 0, "Read": 1, "Map": 2, "Filter": 4, "Join": 5, "Aggregate": 7,
-                 "Limit": 10, "Sort": 11, "TopSort": 11, "UnionAll": 12, "Root": 17}
+        kinds = {"EmptySource": 0, "Read": 1, "Map": 2, "AddDependencies": 3, "Filter": 4, "Join": 5, "Aggregate": 7,
+                 "GroupingSets": 8, "Window": 9, "Limit": 10, "Sort": 11, "TopSort": 11,
+                 "UnionAll": 12, "CBOTree": 15, "Root": 17, "Replicate": 18}
         return {"id": node_id, "kind": kind, "native_kind": kinds[kind],
                 "complete": True, "type": annotation,
                 "children": children, "fields": fields, "expressions": expressions,
@@ -97,6 +100,12 @@ class Fixture:
 
     def literal(self, value):
         return self.call("Int32", [self.expr("Atom", str(value))], data_type())
+
+    def descriptor(self, name, optional=False):
+        desc = self.call("DataType", [self.expr("Atom", name)], {"kind": 9, "text": f"Type<{name}>", "flags": 0})
+        if optional:
+            return self.call("OptionalType", [desc], {"kind": 9, "text": f"Type<{name}?>", "flags": 0})
+        return desc
 
     def member(self, argument, name):
         return self.call("Member", [argument, self.expr("Atom", name)], data_type(*self.scope[name]))
@@ -311,6 +320,149 @@ class SolverTest(unittest.TestCase):
         fixture = Fixture(nullable=True)
         self.assertEqual(self.verdict(fixture.raw, fixture.raw), "VERIFIED_BOUNDED")
         self.assertEqual(self.verdict(fixture.raw, fixture.drop_filter()), "COUNTEREXAMPLE")
+
+    def test_native_cli_reuses_archive_and_reports_digests(self):
+        fixture = Fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            initial, after = (Path(directory) / name for name in ("before.json", "after.json"))
+            initial.write_text(json.dumps(fixture.raw))
+            after.write_text(json.dumps(fixture.drop_filter()))
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = main(["verify", str(initial), str(after), "--observation", str(initial), "--solver", SOLVER])
+            self.assertEqual(code, 1)
+            verdict = json.loads(output.getvalue())
+            self.assertEqual(verdict["status"], "COUNTEREXAMPLE")
+            self.assertEqual(verdict["observation_kind"], "bag")
+            self.assertEqual(verdict["native_structure_sha256"]["observation"], hashlib.sha256(initial.read_bytes()).hexdigest())
+
+    def test_packed_tree_and_passive_port(self):
+        f = Fixture()
+        initial = copy.deepcopy(f.raw)
+        packed = f.wrap("CBOTree", f.scope, {"tree_root": "o1", "tree_nodes": ["o1"]})
+        packed["children"] = ["o2"]
+        f.raw["registry"].append({"id": "3", "alias_hex": "", "column_hex": hx("port")})
+        port = f.wrap("Replicate", {"2": ("Int32", False), "3": ("Int32", False)},
+                      {"index": 1, "rebindings": [{"id": "0", "value": "2"}, {"id": "1", "value": "3"}]})
+        f.raw["operators"][0]["fields"]["columns"][0]["id"] = "2"
+        f.raw["operators"][0]["fields"]["columns"][1]["id"] = "3"
+        self.assertEqual(self.verdict(initial, f.raw), "VERIFIED_BOUNDED")
+        packed["children"] = ["o1"]
+        with self.assertRaisesRegex(AdapterError, "CBOTree boundary"):
+            lower(f.raw)
+        packed["children"] = ["o2"]
+        port["fields"]["rebindings"].pop()
+        with self.assertRaisesRegex(AdapterError, "unmaterialized"):
+            lower(f.raw)
+
+    def test_grouping_sets_duplicate_and_indicator(self):
+        f = Fixture()
+        for id_ in ("3", "4", "5"):
+            f.raw["registry"].append({"id": id_, "alias_hex": "", "column_hex": hx(id_)})
+        f.wrap("Aggregate", {"0": ("Int32", False), "2": ("Uint64", False)}, {
+            "phase": "Undefined", "keys": ["0"], "pushed_to_olap": False, "distinct_all": False,
+            "traits": [{"input": "1", "output": "2", "function": "count", "distinct": False, "unwrap": False}]})
+        group = f.wrap("GroupingSets", {"3": ("Int32", True), "4": ("Uint64", False), "5": ("Uint64", False)},
+                       {"sets": [["0"], [], []], "columns": [{"id": "3", "value": "0"}, {"id": "4", "value": "2"}],
+                        "indicators": [{"id": "5", "value": "0"}]})
+        f.raw["operators"][0]["fields"]["columns"] = [{"id": n, "label_hex": hx(n)} for n in ("3", "4", "5")]
+        before = copy.deepcopy(f.raw)
+        group["fields"]["sets"].reverse()
+        self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+        group["fields"]["sets"].pop(0)
+        self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
+
+    def test_rank_without_order_and_private_void_count(self):
+        f = Fixture()
+        window = f.wrap("Window", {**f.scope, "2": ("Uint64", False)}, {
+            "functions": [{"function": "rank", "kind": "Native", "output": "2", "arguments": []}],
+            "order": [], "partition": ["0"], "frame": {"type": "Rows", "begin": "UnboundedPreceding",
+            "end": "CurrentRow", "begin_value": 0, "end_value": 0}})
+        f.raw["operators"][0]["fields"]["columns"] = [{"id": "2", "label_hex": hx("count")}]
+        expected = copy.deepcopy(f.raw)
+        one = f.lambda_(lambda _: f.call("Uint64", [f.expr("Atom", "1")], data_type("Uint64")), data_type("Uint64"))
+        mapped = f.op(window["id"], "Map", window["children"], window["type"],
+                      {"definitions": [{"output": "2", "expression": one}], "need_to_push": False}, [])
+        f.raw["operators"][-1] = mapped
+        self.assertEqual(self.verdict(expected, f.raw), "VERIFIED_BOUNDED")
+        f.raw["operators"][-1]["fields"]["definitions"][0]["expression"] = f.lambda_(
+            lambda _: f.call("Void", [], data_type("Void")), data_type("Void"))
+        f.raw["operators"][-1]["type"] = row_type({**f.scope, "2": ("Void", False)})
+        f.raw["registry"].append({"id": "3", "alias_hex": "", "column_hex": hx("count")})
+        aggregate = f.wrap("Aggregate", {"3": ("Uint64", False)}, {
+            "phase": "Undefined", "keys": [], "pushed_to_olap": False, "distinct_all": False,
+            "traits": [{"input": "2", "output": "3", "function": "count", "distinct": False, "unwrap": False}]})
+        f.raw["operators"][0]["fields"]["columns"][0]["id"] = "3"
+        counted = copy.deepcopy(f.raw)
+        aggregate["fields"]["traits"][0]["input"] = "0"
+        # Remove the unused private carrier in the alternate plan.
+        aggregate["children"] = ["o1"]
+        f.raw["operators"].remove(mapped)
+        self.assertEqual(self.verdict(counted, f.raw), "VERIFIED_BOUNDED")
+
+    def test_membership_casts_and_nested_handler_binding_identity(self):
+        f = Fixture(nullable=True)
+        expected = copy.deepcopy(f.raw)
+        def condition(row):
+            param = f.call("Parameter", [f.expr("Atom", "$ignored"), f.descriptor("Int32", True)], data_type("Int32", True))
+            value = f.member(row, "1")
+            outer = f.expr("Argument", "v", annotation=data_type())
+            inner = f.expr("Argument", "v", annotation=data_type())
+            wide = f.call("Convert", [outer, f.descriptor("Int64")], data_type("Int64"))
+            ten = f.call("Int64", [f.expr("Atom", "10")], data_type("Int64"))
+            gt = f.call(">", [wide, ten], data_type("Bool"))
+            options = f.expr("List")
+            values = f.expr("List", children=[f.literal(10), f.literal(11)],
+                            annotation={"kind": 2, "text": "Tuple<Int32,Int32>", "flags": 0})
+            present = f.call("SqlIn", [values, inner, options], data_type("Bool"))
+            either = f.call("If", [present, gt, gt], data_type("Bool"))
+            def handler(arg, body):
+                return f.expr("Lambda", children=[f.expr("Arguments", children=[arg]), body], annotation=data_type("Bool"))
+            nested = f.call("IfPresent", [param, handler(inner, either), gt], data_type("Bool"))
+            no = f.call("Bool", [f.expr("Atom", "false")], data_type("Bool"))
+            return f.call("IfPresent", [value, handler(outer, nested), no], data_type("Bool"))
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(condition, data_type("Bool"))
+        self.assertEqual(self.verdict(expected, f.raw), "VERIFIED_BOUNDED")
+        next(expr for expr in f.expressions if expr["content_hex"] == hx("Int64") and expr["kind"] == "Callable")["children"] = [f.expr("Atom", "11")]
+        self.assertEqual(self.verdict(expected, f.raw), "COUNTEREXAMPLE")
+
+    def test_external_subplan_binding_is_scoped_to_filter(self):
+        f = Fixture()
+        before = copy.deepcopy(f.raw)
+        # A separate scan occurrence of the same table is nonempty for every
+        # present outer row. Narrowing that EXISTS to the empty set is visible.
+        scan = copy.deepcopy(f.raw["operators"][2])
+        scan["id"] = "sub"
+        f.raw["operators"].append(scan)
+        f.raw["subplans"] = [{"binding": "2", "root": "sub", "kind": 2, "tuple": [],
+                              "dependencies": [], "result": None}]
+        actual_input = dict(f.scope)
+        f.scope["2"] = ("Bool", False)
+        predicate = f.lambda_(lambda row: f.call("And", [
+            f.call(">", [f.member(row, "1"), f.literal(10)], data_type("Bool")),
+            f.member(row, "2")], data_type("Bool")), data_type("Bool"))
+        f.raw["operators"][1]["expressions"][0]["root"] = predicate
+        self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+        f.scope = actual_input
+        reject = f.lambda_(lambda _: f.call("Bool", [f.expr("Atom", "false")], data_type("Bool")), data_type("Bool"))
+        f.raw["operators"].append(f.op("empty", "Filter", ["sub"], row_type(actual_input), {"partially_pushed_down": False},
+                                      [{"role": "predicate", "root": reject}]))
+        f.raw["subplans"][0]["root"] = "empty"
+        self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
+
+    def test_read_aliases_share_the_same_stored_value(self):
+        f = Fixture()
+        before = copy.deepcopy(f.raw)
+        f.raw["registry"][2]["column_hex"] = hx("x")
+        read = f.raw["operators"][2]
+        read["fields"]["columns"].append({"id": "2", "column_hex": hx("x")})
+        f.scope["2"] = f.scope["1"]
+        read["type"] = f.raw["operators"][1]["type"] = row_type(f.scope)
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(lambda row: f.call(">", [
+            f.member(row, "2"), f.literal(10)], data_type("Bool")), data_type("Bool"))
+        self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+        read["fields"]["columns"][-1]["column_hex"] = f.raw["registry"][2]["column_hex"] = hx("k")
+        self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
 
     def test_limit_top_sort_and_unannotated_offset(self):
         fixture = Fixture(nullable=True)

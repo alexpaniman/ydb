@@ -61,7 +61,7 @@ def _construction_deadline(timeout_ms: int | None):
         signal.signal(signal.SIGALRM, previous)
 
 
-def parser() -> argparse.ArgumentParser:
+def parser(*, native=False) -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Check bounded equivalence of two new-RBO snapshots")
     result.add_argument("before", type=Path, nargs="?")
     result.add_argument("after", type=Path, nargs="?")
@@ -97,14 +97,14 @@ def parser() -> argparse.ArgumentParser:
         help="diagnostically compare two captured logical or staged transformation boundaries",
     )
     result.add_argument(
-        "--diagnostic-observation-snapshot", type=Path,
+        "--diagnostic-observation-snapshot", *(["--observation"] if native else []), type=Path,
         help="original logical initial snapshot defining pair bag/sequence observation (required with pair)",
     )
     return result
 
 
-def main(arguments: Sequence[str] | None = None) -> int:
-    options = parser().parse_args(arguments)
+def main(arguments: Sequence[str] | None = None, *, native_loader=None) -> int:
+    options = parser(native=native_loader is not None).parse_args(arguments)
     comparison_scope = (
         "OPTIMIZER_TRANSFORMATION_PAIR" if options.diagnostic_transformation_pair else
         "OPTIMIZER_TRANSFORMATION_PREFIX"
@@ -145,7 +145,17 @@ def main(arguments: Sequence[str] | None = None) -> int:
     observation_metadata: dict[str, object] = {}
     try:
         with _construction_deadline(options.construction_timeout_ms):
-            if options.diagnostic_observation_snapshot is not None:
+            if native_loader is not None:
+                snapshots = {}
+                digests = {}
+                for role, path in (("observation", options.diagnostic_observation_snapshot),
+                                   ("before", options.before), ("after", options.after)):
+                    if path not in snapshots:
+                        snapshots[path] = native_loader(path)
+                    digests[role] = snapshots[path][1]
+                observation_options["observation_snapshot"] = snapshots[options.diagnostic_observation_snapshot][0]
+                observation_metadata["native_structure_sha256"] = digests
+            elif options.diagnostic_observation_snapshot is not None:
                 try:
                     source = options.diagnostic_observation_snapshot.read_bytes()
                     observation_metadata["observation_snapshot_sha256"] = hashlib.sha256(source).hexdigest()
@@ -157,8 +167,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     load_bundle(options.bundle), options.rows, options.timeout_ms, **observation_options,
                 )
             else:
-                before = load_snapshot(options.before)
-                after = load_snapshot(options.after)
+                before = load_snapshot(options.before) if native_loader is None else snapshots[options.before][0]
+                after = load_snapshot(options.after) if native_loader is None else snapshots[options.after][0]
                 builder = (build_transformation_pair_problem if options.diagnostic_transformation_pair
                            else build_transformation_prefix_problem if options.diagnostic_transformation_prefix else build_problem)
                 problem = builder(before, after, options.rows, options.timeout_ms, **observation_options)

@@ -733,7 +733,7 @@ class Evaluator:
                     f"got {value.type!r}"
                 )
             source = self._input(node.id, 0, node.input)
-            column = Column(node.dependency, node.type, node.nullable)
+            column = Column(node.local_column, node.type, node.nullable)
             return map_family(
                 source,
                 lambda relation: Relation(
@@ -741,7 +741,7 @@ class Evaluator:
                     tuple(
                         Row(
                             row.present,
-                            dict(row.values) | {node.dependency: value},
+                            dict(row.values) | {node.local_column: value},
                             row.occurrence,
                             row.partition_facts,
                         )

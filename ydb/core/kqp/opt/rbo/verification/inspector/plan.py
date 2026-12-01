@@ -266,7 +266,7 @@ def render_expression(expression: ir.Expr) -> str:
             f"type={_quote(scalar_type)}, nullable={_boolean(nullable)})"
         )
     if kind in {
-        "cast_decimal", "cast_integral", "decimal_abs",
+        "cast_decimal", "cast_integral", "widen_integral", "decimal_abs",
         "cast_double", "sqrt_double", "is_nan_double",
     }:
         if len(expression.args) != 1:
@@ -425,10 +425,11 @@ def render_node(node: ir.PlanNode) -> str:
             f"predicate={render_expression(node.predicate)}"
         )
     if isinstance(node, ir.OuterBind):
+        output = "" if node.output is None else f"output={_quote(node.output)} "
         return (
             prefix + f"outer_bind input={_quote(node.input)} "
             f"dependency={_quote(node.dependency)} "
-            f"type={_quote(node.type)} nullable={_boolean(node.nullable)}"
+            f"{output}type={_quote(node.type)} nullable={_boolean(node.nullable)}"
         )
     if isinstance(node, ir.Limit):
         return (
