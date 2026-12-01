@@ -141,7 +141,7 @@ class UdfTest(unittest.TestCase):
         self.assertEqual(fixtures.SolverTest.verdict(self, before, f.raw), "VERIFIED_BOUNDED")
         self.assertEqual(fixtures.SolverTest.verdict(self, before, f.drop_filter()), "UNKNOWN")
 
-    def test_concat_rejects_reachable_ui32_size_overflow(self):
+    def test_reachable_concat_ui32_overflow_prevents_a_proof(self):
         f = fixtures.Fixture()
         u = Calls(f)
         f.scope["1"] = "String", False
@@ -154,9 +154,7 @@ class UdfTest(unittest.TestCase):
             result = concat(concat(value, u.literal("String", ", ")), value)
             return f.call("==", [result, u.literal("String", "x")], u.annotation("Bool"))
         f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(predicate, u.annotation("Bool"))
-        from rbo_verifier.verify import VerificationError
-        with self.assertRaisesRegex(VerificationError, "Concat may exceed"):
-            fixtures.SolverTest.verdict(self, f.raw, f.raw)
+        self.assertEqual(fixtures.SolverTest.verdict(self, f.raw, f.raw), "UNKNOWN")
 
     def test_math_nan(self):
         f = fixtures.Fixture()

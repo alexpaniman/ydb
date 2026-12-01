@@ -686,6 +686,97 @@ class SolverTest(unittest.TestCase):
         dependent["fields"]["dependencies"][0]["domain"] = "0"
         self.assertEqual(self.verdict(expected, f.raw), "COUNTEREXAMPLE")
 
+    def test_dependent_keyless_aggregate_returns_a_row_for_an_empty_match(self):
+        f = Fixture()
+        outer = dict(f.scope)
+        f.raw["registry"].extend({"id": iu, "alias_hex": "", "column_hex": hx(name)}
+                                 for iu, name in (("3", "k"), ("4", "capture"), ("5", "count")))
+        expected = f.raw
+        zero = f.lambda_(lambda _: f.call("Uint64", [f.expr("Atom", "0")], data_type("Uint64")), data_type("Uint64"))
+        f.wrap("Map", outer | {"5": ("Uint64", False)}, {"need_to_push": False, "definitions": [
+            {"output": "5", "expression": zero}]})
+        expected["operators"][0]["fields"]["columns"].append({"id": "5", "label_hex": hx("count")})
+
+        f = Fixture()
+        f.raw["registry"] = copy.deepcopy(expected["registry"])
+        f.raw["operators"][0]["fields"]["columns"] = copy.deepcopy(expected["operators"][0]["fields"]["columns"])
+        scan = copy.deepcopy(f.raw["operators"][2])
+        scan.update(id="probe", type=row_type({"3": outer["0"]}))
+        scan["fields"]["columns"] = [{"id": "3", "column_hex": hx("k")}]
+        f.raw["operators"].append(scan)
+        f.scope = {"3": outer["0"], "4": outer["1"]}
+        f.raw["operators"].append(f.op("bind", "AddDependencies", ["probe"], row_type(f.scope),
+            {"dependencies": [{"local": "4", "outer": "2", "type": data_type()}]}, []))
+        def predicate(op, rhs):
+            return f.lambda_(lambda row: f.call(op, [f.member(row, "3"), f.member(row, rhs)], data_type("Bool")),
+                             data_type("Bool"))
+        match = f.op("match", "Filter", ["bind"], row_type(f.scope), {"partially_pushed_down": False},
+                     [{"role": "predicate", "root": predicate("<", "3")}])
+        f.raw["operators"].append(match)
+        f.raw["operators"].append(f.op("count", "Aggregate", ["match"], row_type({"5": ("Uint64", False)}),
+            {"phase": "Undefined", "keys": [], "distinct_all": False, "pushed_to_olap": False,
+             "traits": [{"function": "count", "input": "3", "output": "5", "distinct": False, "unwrap": False}]}, []))
+        f.wrap("DependentJoin", outer | {"5": ("Uint64", False)}, {"dependencies": [{"outer": "2", "domain": "1"}]},
+               extra_inputs=["count"])
+        semantic = lower(f.raw)
+        self.assertIn("lateral_apply", {n["op"] for n in semantic["plan"]["nodes"]})
+        self.assertEqual(self.verdict(expected, f.raw), "VERIFIED_BOUNDED")
+        match["expressions"][0]["root"] = predicate("==", "4")
+        self.assertEqual(self.verdict(expected, f.raw), "COUNTEREXAMPLE")
+
+    def test_split_decimal_avg_with_tuple_padding_and_alias(self):
+        f = Fixture(nullable=True)
+        f.raw = f.drop_filter()
+        f.expressions = f.raw["expressions"]
+        logical, pair = "Decimal(7,2)", "Tuple<Decimal(35,2),Uint64>"
+        f.scope["1"] = logical, True
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = logical
+        f.raw["operators"][1]["type"] = row_type(f.scope)
+        f.raw["registry"].extend({"id": str(i), "alias_hex": "", "column_hex": hx(f"x{i}")} for i in range(3, 8))
+        root = f.raw["operators"][0]
+        root["fields"]["columns"] = [{"id": "7", "label_hex": hx("a")}]
+        def aggregate(phase, fn, source, target):
+            return {"phase": phase, "keys": [], "distinct_all": False, "pushed_to_olap": False,
+                    "traits": [{"input": source, "output": target, "function": fn, "distinct": False, "unwrap": False}]}
+        expected = copy.deepcopy(f.raw)
+        expected["operators"].append(f.op("avg", "Aggregate", ["o2"], row_type({"7": (logical, True)}),
+                                          aggregate("Undefined", "avg", "1", "7"), []))
+        expected["operators"][0]["children"] = ["avg"]
+
+        pair_type = {"kind": 8, "text": f"Optional<{pair}>", "flags": 0,
+                     "item": {"kind": 2, "text": pair, "flags": 0}}
+        def padded_row(names):
+            result = row_type({n: (logical, True) if n != "4" else ("Uint64", False) for n in names})
+            for field in result["item"]["items"]:
+                if field["name_hex"] != hx("4"):
+                    field["type"] = pair_type
+            return result
+        def descriptor(name, printed, children):
+            return f.call(name, children, {"kind": 9, "text": f"Type<{printed}>", "flags": 0})
+        def nothing(_):
+            scalar = descriptor("DataType", "Decimal(35,2)", [f.expr("Atom", x) for x in ("Decimal", "35", "2")])
+            count = descriptor("DataType", "Uint64", [f.expr("Atom", "Uint64")])
+            tuple_desc = descriptor("TupleType", pair, [scalar, count])
+            return f.call("Nothing", [descriptor("OptionalType", pair + "?", [tuple_desc])], pair_type)
+        f.scope = {"4": ("Uint64", False)}
+        pad = f.lambda_(nothing, pair_type)
+        mapping = {"definitions": [], "need_to_push": False}
+        f.raw["operators"].extend([
+            f.op("partial", "Aggregate", ["o2"], row_type({"3": (logical, True)}), aggregate("Intermediate", "avg", "1", "3"), []),
+            f.op("copy", "Map", ["partial"], row_type({"3": (logical, True)}), mapping, []),
+            f.op("other", "Aggregate", ["o2"], row_type(f.scope), aggregate("Intermediate", "count", "1", "4"), []),
+            f.op("pad", "Map", ["other"], padded_row(["4", "5"]), {**mapping, "definitions": [{"output": "5", "expression": pad}]}, []),
+            f.op("union", "UnionAll", ["pad", "copy"], padded_row(["6"]), {"ordered": False, "columns": [
+                {"output": "6", "inputs": ["5", "3"]}]}, []),
+            f.op("final", "Aggregate", ["union"], padded_row(["7"]), aggregate("Final", "avg", "6", "7"), []),
+        ])
+        root["children"] = ["final"]
+        self.assertEqual(self.verdict(expected, f.raw), "VERIFIED_BOUNDED")
+        wrong = copy.deepcopy(f.raw)
+        next(e for e in wrong["expressions"] if e["content_hex"] == hx("35"))["content_hex"] = hx("34")
+        with self.assertRaisesRegex(AdapterError, "descriptor"):
+            lower(wrong)
+
     def test_double_literal_cast_and_integral_average(self):
         f = Fixture()
         def floating_sum(row):
@@ -702,6 +793,37 @@ class SolverTest(unittest.TestCase):
                       fields={"phase": "Undefined", "keys": [], "pushed_to_olap": False, "distinct_all": False,
                               "traits": [{"input": "1", "output": "2", "function": "avg", "distinct": False, "unwrap": False}]})
         self.assertEqual(self.verdict(f.raw, f.raw), "VERIFIED_BOUNDED")
+
+    def test_logical_sort_compares_visible_bags_only_for_a_nonbinding_limit(self):
+        from unittest.mock import patch
+        f = Fixture()
+        def count(n):
+            return f.lambda_(lambda _: f.call("Uint64", [f.expr("Atom", str(n))], data_type("Uint64")), data_type("Uint64"))
+        order = [{"column": "0", "ascending": True, "nulls_first": False}]
+        top = f.wrap("TopSort", f.scope, {"phase": "Undefined", "order": order}, [{"role": "limit", "root": count(3)}])
+        before = copy.deepcopy(f.raw)
+        with patch("rbo_verifier.relation.sort_family", side_effect=AssertionError("nonbinding visible ORDER BY")):
+            self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+        top["fields"]["order"][0]["ascending"] = False
+        self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
+        top["fields"]["order"][0]["ascending"] = True
+        top["expressions"][0]["root"] = count(0)
+        empty = copy.deepcopy(f.raw)
+        f.raw["operators"].remove(f.raw["operators"][1])
+        top["children"] = ["o2"]
+        self.assertEqual(self.verdict(empty, f.raw), "VERIFIED_BOUNDED")
+
+    def test_parse_date_matches_minikql_numeric_field_widths(self):
+        from native_adapter.scalars import Scalar, numeric_cast
+        from datetime import date
+        for spelling, expected in (("1999-2-01", date(1999, 2, 1)), ("2000-2-29", date(2000, 2, 29)),
+                                    ("2001-02-29", None), ("1999-002-1", None), ("1999-2-1x", None)):
+            literal = Scalar({"kind": "literal", "type": "String", "value": spelling}, "String", False)
+            value = numeric_cast("SafeCast", literal, ("Date", True))
+            if expected is None:
+                self.assertEqual(value.expression, {"kind": "null", "type": "Date"})
+            else:
+                self.assertEqual(value.guaranteed_value["value"], (expected - date(1970, 1, 1)).days)
 
     def test_limit_top_sort_and_unannotated_offset(self):
         fixture = Fixture(nullable=True)

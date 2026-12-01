@@ -266,7 +266,7 @@ def render_expression(expression: ir.Expr) -> str:
             f"type={_quote(scalar_type)}, nullable={_boolean(nullable)})"
         )
     if kind in {
-        "cast_decimal", "cast_integral", "widen_integral", "decimal_abs",
+        "cast_decimal", "cast_integral", "widen_integral", "decimal_to_int", "decimal_abs",
         "cast_double", "sqrt_double", "is_nan_double", "utc_year", "to_timestamp", "utf8_bytes",
     }:
         if len(expression.args) != 1:
@@ -426,6 +426,9 @@ def render_node(node: ir.PlanNode) -> str:
             prefix + f"filter input={_quote(node.input)} "
             f"predicate={render_expression(node.predicate)}"
         )
+    if isinstance(node, ir.LateralApply):
+        binds = ", ".join(f"{_quote(bind)}={_quote(domain)}" for bind, domain in node.bindings)
+        return prefix + f"lateral_apply left={_quote(node.left)} right={_quote(node.right)} bindings=[{binds}]"
     if isinstance(node, ir.OuterBind):
         output = "" if node.output is None else f"output={_quote(node.output)} "
         return (

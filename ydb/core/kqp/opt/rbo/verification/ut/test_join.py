@@ -158,6 +158,28 @@ class JoinEncodingTest(unittest.TestCase):
             )
             self.assertEqual(solved.stdout.strip(), "unsat", solved.stderr)
 
+    @unittest.skipUnless(SOLVER, "set RBO_Z3 to check symbolic encoding equivalence")
+    def test_logical_compaction_on_either_nullable_unique_side_with_a_residual(self):
+        for kind, unique in (("inner", "L"), ("right", "L"), ("left", "R")):
+            snapshot = _snapshot(kind, unique=False)
+            tables = tuple(replace(t, columns=(Column("k", "Int64", True),),
+                unique_keys=(UniqueKey(("k",), False),) if t.name == unique else ()) for t in snapshot.tables)
+            node = replace(snapshot.plan.nodes[-1], keys=(JoinKey("L.k", "R.k", True),),
+                predicate=Expr("exists", args=(Expr("column", column="R.k"),)))
+            snapshot = replace(snapshot, tables=tables, plan=replace(snapshot.plan, nodes=(*snapshot.plan.nodes[:-1], node)))
+            script = smt.Script()
+            scalar = Encoder(script)
+            evaluator = Evaluator(snapshot, Database(snapshot, 2, script, logical_key_compaction=True), scalar)
+            left, right = (evaluator.node(name).certain() for name in ("L", "R"))
+            baseline = evaluator._join(node, left, right, encoding="baseline")
+            compact = evaluator._join(node, left, right)
+            self.assertEqual(len(compact.rows), 2)
+            self.assertGreater(len(baseline.rows), len(compact.rows))
+            script.assert_term(smt.not_(bag_equal(baseline, compact, scalar)))
+            result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
+                                    timeout=30, check=True)
+            self.assertEqual(result.stdout.strip(), "unsat", result.stderr)
+
     def test_forced_compact_requires_both_shape_and_row_admission(self):
         for kind, unique in (("right", True), ("full", True), ("inner", False)):
             _, _, evaluator, node = _evaluator(_snapshot(kind, unique=unique))

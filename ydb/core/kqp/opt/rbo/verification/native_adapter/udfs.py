@@ -2,6 +2,7 @@
 
 from calendar import monthrange
 from datetime import date, timedelta
+import re
 
 from rbo_verifier.types import MAX_DATE, MICROS_PER_UNIT
 from .archive import require, unhex
@@ -113,7 +114,82 @@ class UdfCalls:
         udf = self.children(node["children"][0], "Callable", 8, "Udf")
         return self.lowerer.atom(udf[0])
 
+    def compiled_like(self, node_id, operand):
+        # The optimizer normalizes LIKE to an instance of Re2.Match whose
+        # run configuration is itself a typed YQL expression DAG.
+        fn, data = self.children(node_id, "Callable", 2, "Apply")
+        match, = self.children(fn, "Callable", 1, "AssumeStrict")
+        signature = "Callable<(String?)->Bool>"
+        _annotation(self.nodes[fn], 12, signature)
+        _value_type(self.nodes[node_id], "Bool")
+
+        def tree(node, shape):
+            if isinstance(shape, str):
+                require(self.lowerer.atom(node) == shape, "compiled LIKE atom differs")
+            else:
+                op, *args = shape
+                children = self.children(node, "List" if op is None else "Callable", len(args), op)
+                for child, expected in zip(children, args):
+                    tree(child, expected)
+
+        def desc(name):
+            if name.endswith("?"):
+                return ("OptionalType", desc(name[:-1]))
+            return ("DataType", name)
+
+        def udf(node, name, callable_type, cached, options):
+            atom, config, user, extra, ty, config_type, tail, settings = self.children(node, "Callable", 8, "Udf")
+            _annotation(self.nodes[node], 12, callable_type)
+            _annotation(self.nodes[ty], 9, f"Type<{callable_type}>")
+            for actual, expected in ((atom, name), (user, ("VoidType",)), (extra, ""), (tail, ""),
+                                     (ty, cached), (settings, options)):
+                tree(actual, expected)
+            return config, config_type
+
+        empty = (None,)
+        cached_match = ("CallableType", empty, (None, desc("Bool")), (None, desc("String?")))
+        config, config_type = udf(match, "Re2.Match", signature, cached_match, empty)
+        fields = ("Utf8", "PosixSyntax", "LongestMatch", "LogErrors", "MaxMem", "Literal", "NeverNl", "DotNl",
+                  "NeverCapture", "CaseSensitive", "PerlClasses", "WordBoundary", "OneLine")
+        types = {f: "Uint64" if f == "MaxMem" else "Bool" for f in fields}
+        struct = ("StructType", *((None, f, desc(types[f])) for f in sorted(fields)))
+        printed = "Struct<" + ",".join(f"'{f}':{types[f]}" for f in sorted(fields)) + ">"
+        config_name = f"Tuple<String,{printed}?>"
+        tree(config_type, ("TupleType", desc("String"), ("OptionalType", struct)))
+        _annotation(self.nodes[config_type], 9, f"Type<{config_name}>")
+        _annotation(self.nodes[config], 2, config_name)
+        pattern_call, optional = self.children(config, "List", 2)
+        options_call, = self.children(optional, "Callable", 1, "Just")
+        _annotation(self.nodes[optional], 8, f"Optional<{printed}>")
+        opt, positional, named = self.children(options_call, "Callable", 3, "NamedApply")
+        _annotation(self.nodes[options_call], 3, printed)
+        opt_signature = "Callable<([" + ",".join(f"'{f}':{types[f]}?" for f in fields) + "])->" + printed + ">"
+        opt_cached = ("CallableType", (None, str(len(fields))), (None, struct),
+                      *((None, desc(types[f] + "?"), f) for f in fields))
+        void, void_type = udf(opt, "Re2.Options", opt_signature, opt_cached, (None, (None, "strict")))
+        for actual, expected in ((void, ("Void",)), (void_type, ("VoidType",)), (positional, empty),
+                                 (named, ("AsStruct", (None, "CaseSensitive", ("Just", ("Bool", "true")))))):
+            tree(actual, expected)
+
+        pattern_fn, literal = self.children(pattern_call, "Callable", 2, "Apply")
+        _value_type(self.nodes[pattern_call], "String")
+        pattern_cached = ("CallableType", (None, "1"), (None, desc("String")), (None, desc("String")),
+                          (None, desc("String?")))
+        void, void_type = udf(pattern_fn, "Re2.PatternFromLike", "Callable<(String,[String?])->String>", pattern_cached, empty)
+        tree(void, ("Void",))
+        tree(void_type, ("VoidType",))
+        pattern = operand(literal)
+        require(pattern.signature == ("String", False) and pattern.expression["kind"] == "literal"
+                and re.fullmatch(r"[a-zA-Z0-9%_ -]{1,4096}", pattern.expression["value"]), "unsupported compiled LIKE pattern")
+        value = operand(data)
+        require(value.signature == ("String", True), "Re2.Match needs Optional<String>")
+        return Scalar({"kind": "text_call", "name": "Like", "args": [value.expression, pattern.expression],
+                       "type": "Bool", "nullable": False}, "Bool", False)
+
     def scalar(self, node_id, operand):
+        fn = self.nodes[self.nodes[node_id]["children"][0]] if self.nodes[node_id]["children"] else None
+        if fn and fn["kind"] == "Callable" and unhex(fn["content_hex"]) == "AssumeStrict":
+            return self.compiled_like(node_id, operand)
         name = self.name(node_id)
         if name == "Unicode.ToUpper":
             src, = self.application(node_id, name, ("Utf8",), "Utf8", blocks=True)

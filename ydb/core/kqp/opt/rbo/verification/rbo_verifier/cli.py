@@ -175,6 +175,8 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None) -> int:
             formula = problem.formula() if options.emit_smt is not None else None
         if problem.observation_kind is not None:
             observation_metadata["observation_kind"] = problem.observation_kind
+        if problem.proof_method is not None:
+            observation_metadata["proof_method"] = problem.proof_method
         if options.emit_smt is not None:
             options.emit_smt.write_text(formula, encoding="utf-8")
         if options.solver is None:

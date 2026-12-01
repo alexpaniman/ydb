@@ -37,7 +37,7 @@ def _validate_logical_window(snapshot, node, input_columns):
     path = f"node {node.id!r}"
     if snapshot.stage_graph is not None or node.ordered:
         _fail(path, "logical_window requires an unstaged logical plan")
-    _validate_window_subplan_separation(snapshot, node)
+    _validate_window_subplan_separation(snapshot, node, allow_closed_in_rank=any(c.expression.kind == "window_rank" for c in node.columns))
     carried = set()
     functions = []
     for c in node.columns:
@@ -45,14 +45,17 @@ def _validate_logical_window(snapshot, node, input_columns):
             _fail(path, "logical_window cannot contain a scalar guard")
         if c.output in input_columns and c.expression.kind == "column" and c.expression.column == c.output:
             carried.add(c.output)
-        elif c.output not in input_columns and c.expression.kind in {"window_sum", "window_avg"} | WINDOW_ROWS_KINDS:
+        elif c.output not in input_columns and c.expression.kind in {"window_sum", "window_avg", "window_rank"} | WINDOW_ROWS_KINDS:
             functions.append(c.expression)
         else:
             _fail(path, "logical_window requires input columns and fresh aggregate window outputs")
     if carried != input_columns.keys() or not functions:
         _fail(path, "logical_window must carry every input and attach a window result")
     first = functions[0]
-    if first.kind in WINDOW_ROWS_KINDS:
+    if any(f.kind == "window_rank" for f in functions):
+        if any(f.kind != "window_rank" or (f.partition_by, f.order_by) != (first.partition_by, first.order_by) for f in functions):
+            _fail(path, "logical ranks must share a partition and order")
+    elif first.kind in WINDOW_ROWS_KINDS:
         if any(f.kind not in WINDOW_ROWS_KINDS or f.partition_by != first.partition_by or f.order_by != first.order_by
                or f.window_frame != first.window_frame or f.execution_order != i for i, f in enumerate(functions)):
             _fail(path, "logical_window running functions must share a frame and ordering")
@@ -377,7 +380,7 @@ def _validate_window_rank_dataflow(
         project = nodes[project_id]
         assert isinstance(project, Project)
         _validate_window_subplan_separation(snapshot, project, allow_closed_in_rank=True)
-        if len(consumers[project_id]) > 1:
+        if not project.logical_window and len(consumers[project_id]) > 1:
             _fail(
                 f"node {project_id!r}",
                 "a window_rank Project must not fan out",

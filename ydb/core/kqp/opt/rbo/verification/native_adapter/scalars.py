@@ -139,6 +139,18 @@ def _arithmetic(name, args):
         return Scalar({"kind": "mul" if name == "DecimalMul" else "div", "type": args[0].type,
                        "nullable": nullable, "left": args[0].expression, "right": args[1].expression},
                       args[0].type, nullable)
+    if args[0].type != args[1].type:
+        numeric = {a.type for a in args}
+        if "Double" in numeric and numeric <= INTEGER_TYPES | {"Double"}:
+            args = [numeric_cast("Convert", a, ("Double", a.nullable)) for a in args]
+        elif numeric <= INTEGER_TYPES:
+            # MiniKQL promotes these mixed-width integer operands to the
+            # wider slot. Require an exact conversion of both values.
+            wide = max(numeric, key=lambda t: integer_bounds(t)[1] - integer_bounds(t)[0])
+            narrow, = numeric - {wide}
+            require(integer_bounds(narrow)[1] - integer_bounds(narrow)[0] < integer_bounds(wide)[1] - integer_bounds(wide)[0],
+                    "mixed signedness at the same width needs an explicit conversion")
+            args = [numeric_cast("Convert", a, (wide, a.nullable)) for a in args]
     require(len(args) == 2 and args[0].type == args[1].type, "arithmetic operand types differ")
     scalar_type = args[0].type
     require(scalar_type == "Double" or scalar_type in INTEGER_TYPES or (name in {"+", "-"} and is_decimal_type(scalar_type)),
@@ -216,11 +228,16 @@ def numeric_cast(callable_name, source, target):
                        "type": name, "nullable": nullable}, *target)
     if callable_name == "SafeCast" and source.type in {"String", "Utf8"} and nullable and source.expression["kind"] == "literal":
         text = source.expression["value"]
-        if name == "Date" and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
-            try:
-                days = (date.fromisoformat(text) - date(1970, 1, 1)).days
-            except ValueError:
-                days = -1
+        if name == "Date":
+            # MiniKQL ParseDate uses ParseNumber with a maximum field width.
+            # Both hyphens and the end of the last numeric field are required.
+            match = re.fullmatch(r"([0-9]{1,4})-([0-9]{1,2})-([0-9]{1,2})", text)
+            days = -1
+            if match:
+                try:
+                    days = (date(*(int(part) for part in match.groups())) - date(1970, 1, 1)).days
+                except ValueError:
+                    pass
             if not 0 <= days < DATE_TIME_BOUNDS[name][1]:
                 return Scalar({"kind": "null", "type": name}, *target)
             return _just("Just", [Scalar({"kind": "literal", "type": name, "value": days}, name, False)])
@@ -231,6 +248,8 @@ def numeric_cast(callable_name, source, target):
     if callable_name == "SafeCast" and source.type in {"String", "Utf8"} and nullable and name in {"Date", "Timestamp"}:
         return Scalar({"kind": "text_call", "name": f"Parse{name}", "args": [source.expression],
                        "type": name, "nullable": True}, name, True)
+    if callable_name == "SafeCast" and is_decimal_type(source.type) and name in INTEGER_TYPES and nullable:
+        return Scalar({"kind": "decimal_to_int", "arg": source.expression, "type": name, "nullable": True}, *target)
     if name in INTEGER_TYPES and source.type in INTEGER_TYPES:
         low, high = integer_bounds(source.type)
         dest_low, dest_high = integer_bounds(name)

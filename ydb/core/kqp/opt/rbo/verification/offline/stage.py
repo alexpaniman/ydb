@@ -39,7 +39,14 @@ def _pairs(attempt, stage):
 
 
 def import_stage(root, captures, queries, suite, stage, provenance):
-    inputs = sorted(p for p in queries.iterdir() if p.is_file() and p.suffix in {".sql", ".yql"})
+    standard_count = {"tpch": 22, "tpcds": 99}.get(suite.lower().replace("-", ""))
+    if standard_count:
+        inputs = []
+        for index in range(1, standard_count + 1):
+            candidates = [queries / f"q{index}{extension}" for extension in (".yql", ".sql")]
+            inputs.extend([path for path in candidates if path.is_file()] or candidates[:1])
+    else:
+        inputs = sorted(p for p in queries.iterdir() if p.is_file() and p.suffix in {".sql", ".yql"})
     if not inputs:
         raise OfflineError("no benchmark query files")
     imported, gaps = [], {}
@@ -47,6 +54,8 @@ def import_stage(root, captures, queries, suite, stage, provenance):
         existing = {case["id"]: case for case in manifest["cases"]}
         for query in inputs:
             try:
+                if not query.is_file():
+                    raise OfflineError("expected benchmark query file is missing")
                 attempt_path = relative_file(captures, f"{query.name}/attempt.json")
                 attempt_digest = digest(attempt_path)
                 attempt = read_json(attempt_path)

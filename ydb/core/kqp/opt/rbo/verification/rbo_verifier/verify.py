@@ -93,6 +93,7 @@ class Problem:
     abstract_integral_average: bool = False
     abstract_text: bool = False
     observation_kind: str | None = None
+    proof_method: str | None = None
     parameters: Mapping[str, Value] = field(default_factory=dict)
     list_parameters: Mapping[str, ListParameter] = field(default_factory=dict)
 
@@ -352,7 +353,8 @@ def build_transformation_pair_problem(
         # The normal pair evaluation already constructs this complete boundary.
         # Reuse its observation kind without sharing choices between the two runs.
         return _build_problem(before, after, row_bound, timeout_ms, None, None, None,
-                              boundary_observer, None, separate_stage_choices=True, allow_endpoint_bag_probe=True)
+                              boundary_observer, None, separate_stage_choices=True, allow_endpoint_bag_probe=True,
+                              allow_logical_terminal=True)
     before, after, observation_snapshot = _problem_snapshots((before, after, observation_snapshot))
     # An input can disappear at the middle boundary and reappear later. Compare
     # the anchor declaration with the after side without importing anchor axioms.
@@ -707,10 +709,22 @@ def _build_problem(
     separate_stage_choices: bool = False,
     observed_order: bool | None = None,
     allow_terminal_order_certificate: bool = False,
+    allow_logical_terminal: bool = False,
     allow_endpoint_bag_probe: bool = False,
 ) -> Problem:
     before, after = _problem_snapshots((before, after))
     before_validated, after_validated = _validate_pair(before, after, row_bound)
+    logical = None
+    proof_method = None
+    originals = before, after
+    if allow_logical_terminal and boundary_observer is None:
+        from .terminal_order import logical_terminal
+        left, right = logical_terminal(before_validated), logical_terminal(after_validated)
+        if left is not None and right is not None and left.order == right.order:
+            logical = left, right
+            before_validated, after_validated = left.bag, right.bag
+            before, after = left.bag.snapshot, right.bag.snapshot
+            observed_order = False
     certificate = None
     if (allow_terminal_order_certificate and observed_order is None
             and all(observer is None for observer in (
@@ -725,8 +739,10 @@ def _build_problem(
             observed_order = False
     try:
         script = smt.Script(timeout_ms)
-        database = Database(before, row_bound, script)
-        scalar = ScalarEncoder(script, semantic_mode=before.semantic_mode)
+        database = Database(before, row_bound, script, logical_key_compaction=(
+            separate_stage_choices and before.stage_graph is None and after.stage_graph is None))
+        text_size_exclusions = {}
+        scalar = ScalarEncoder(script, semantic_mode=before.semantic_mode, text_size_exclusions=text_size_exclusions)
         scalar.register_parameters(query_parameters(before))
         scalar.register_parameters(query_parameters(after))
         router = Router(script)
@@ -743,6 +759,15 @@ def _build_problem(
             soundness_exclusions, after_node_observer, after_edge_observer,
             choice_scope="after" if separate_stage_choices else None,
         )
+        if logical is not None and any(
+            term.limit is not None and any(sum(row.present != smt.FALSE for row in outcome.relation.rows) > term.limit
+                                           for outcome in family.outcomes)
+            for term, family in zip(logical, (before_family, after_family))
+        ):
+            # A binding LIMIT can mask a bag difference. Restore the original
+            # sequence problem so both counterexamples and proofs remain exact.
+            return _build_problem(*originals, row_bound, timeout_ms, None, None, None, None, None,
+                                  separate_stage_choices=True, allow_endpoint_bag_probe=True)
         if boundary_observer is not None:
             boundary_observer("before", before_family)
             boundary_observer("after", after_family)
@@ -752,7 +777,18 @@ def _build_problem(
             mismatch = comparison.mismatch
         else:
             mismatch = None
-            if (allow_endpoint_bag_probe and certificate is None
+            if (allow_logical_terminal and separate_stage_choices and boundary_observer is None and observed_order is not None
+                    and before.stage_graph is None and after.stage_graph is None
+                    and all(o.error == smt.FALSE for fam in (before_family, after_family) for o in fam.outcomes)):
+                from .logical_congruence import equivalent
+                # Both complete evaluations above retain the type, aggregate
+                # headroom and resource checks. Domain exclusions still precede
+                # this sufficient algebraic proof in the solver protocol.
+                if equivalent(before, after):
+                    proof_method = "logical_bag_congruence"
+                    branch = MismatchBranch(proof_method, smt.FALSE)
+                    mismatch = FamilyMismatch(smt.FALSE, (branch,), (branch,))
+            if (mismatch is None and allow_endpoint_bag_probe and certificate is None
                     and (observed_order is None or (separate_stage_choices and observed_order is False))
                     and all(observer is None for observer in (
                         before_node_observer, after_node_observer, after_edge_observer,
@@ -766,6 +802,8 @@ def _build_problem(
     # Keep the ordinary endpoint verdict protocol. observation_kind is reserved
     # for transformation diagnostics; the original Initial still declares the
     # query's sequence observation, justified here by the private certificate.
+    if text_size_exclusions:
+        soundness_exclusions.append(MismatchBranch("text_result_size", smt.or_(*text_size_exclusions)))
     problem = _finish_problem(
         script, database, mismatch, soundness_exclusions, scalar.semantic_mode,
         abstract_integral_average=scalar.uses_abstract_integral_average,
@@ -773,7 +811,8 @@ def _build_problem(
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
     )
     if separate_stage_choices:
-        return replace(problem, observation_kind="sequence" if observed_order else "bag")
+        return replace(problem, observation_kind="sequence" if observed_order or logical is not None else "bag",
+                       proof_method=proof_method)
     return problem
 
 

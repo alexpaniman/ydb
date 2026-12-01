@@ -14,7 +14,7 @@ from typing import Mapping
 
 from . import decimal
 from .ir import (
-    Aggregate, Column, EmptySource, Expr, Filter, Join, Limit, OuterBind, PlanNode, Project,
+    Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, OuterBind, PlanNode, Project,
     ScalarSubplan, Snapshot, Sort, Subplan, UnionAll, WINDOW_ROWS_KINDS, _plan_descendants,
     plan_node_inputs, stage_input_slots, stage_task_counts, validate_snapshot,
 )
@@ -70,6 +70,7 @@ class AnalyzedPlan:
     subplans_by_consumer: Mapping[str, tuple[Subplan, ...]]
     scalar_outer_binds: Mapping[str, tuple[OuterBind, ...]]
     project_effects: Mapping[str, ProjectEffects]
+    lateral_closed_inputs: Mapping[str, tuple[str, ...]]
 
 
 def analyze_snapshot(snapshot: Snapshot) -> AnalyzedPlan:
@@ -108,6 +109,28 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
                 shape = nodes[shape.input]
             # Bottom-up: the first binding's input is the shared closed root.
             outer_binds[subplan.binding] = tuple(reversed(chain))
+    closed_inputs = {}
+    if any(isinstance(node, LateralApply) for node in nodes.values()):
+        # Capture-free inputs can be shared across invocations when their
+        # outcomes are deterministic. Visit each boundary of a DAG once.
+        independent = {}
+        for node_id in validated.schemas:
+            node = nodes[node_id]
+            children = (node.left,) if isinstance(node, LateralApply) else plan_node_inputs(node)
+            independent[node_id] = not isinstance(node, OuterBind) and all(independent[i] for i in children)
+            if isinstance(node, LateralApply):
+                frontier, visited, pending = [], set(), [node.right]
+                while pending:
+                    current = pending.pop()
+                    if current in visited:
+                        continue
+                    visited.add(current)
+                    if independent[current]:
+                        frontier.append(current)
+                    else:
+                        owner = nodes[current]
+                        pending.extend((owner.left,) if isinstance(owner, LateralApply) else plan_node_inputs(owner))
+                closed_inputs[node_id] = tuple(frontier)
     return AnalyzedPlan(
         snapshot,
         MappingProxyType(nodes),
@@ -121,6 +144,7 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
             node.id: _project_effects(node)
             for node in snapshot.plan.nodes if isinstance(node, Project)
         }),
+        MappingProxyType(closed_inputs),
     )
 
 

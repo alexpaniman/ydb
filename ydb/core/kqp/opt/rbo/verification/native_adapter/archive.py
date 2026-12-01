@@ -195,12 +195,12 @@ class NativeArchive:
             require(value["item"] is not None, "missing item type")
             self._type(value["item"], depth + 1)
         if kind == 3:
-            names = set()
             for item in array(value["items"]):
                 keys(item, {"name_hex", "type"})
-                name = unhex(item["name_hex"], text=False)
-                require(name not in names and item["type"] is not None, "duplicate or untyped struct member")
-                names.add(name)
+                # Optimizer source/provenance expressions can retain repeated SQL
+                # labels. Interpreted IU rows check uniqueness at scope binding.
+                unhex(item["name_hex"], text=False)
+                require(item["type"] is not None, "untyped struct member")
                 self._type(item["type"], depth + 1)
 
     @staticmethod
