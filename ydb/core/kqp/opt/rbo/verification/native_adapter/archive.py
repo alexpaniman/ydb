@@ -25,8 +25,8 @@ def keys(value, required, optional=()):
     require(isinstance(value, dict), "expected object")
     missing = set(required) - value.keys()
     extra = value.keys() - set(required) - set(optional)
-    require(not missing and not extra,
-            f"object fields differ: missing={sorted(missing)}, unknown={sorted(extra)}")
+    if missing or extra:
+        raise AdapterError(f"object fields differ: missing={sorted(missing)}, unknown={sorted(extra)}")
 
 
 def uint(value):
@@ -51,7 +51,7 @@ def array(value):
 
 def unhex(value, *, text=True):
     string(value)
-    require(len(value) <= MAX_BYTES and re.fullmatch(r"(?:[0-9a-f]{2})*", value) is not None,
+    require(len(value) <= MAX_BYTES and len(value) % 2 == 0 and re.fullmatch(r"[0-9a-f]*", value) is not None,
             "expected lowercase byte hex")
     result = bytes.fromhex(value)
     if not text:

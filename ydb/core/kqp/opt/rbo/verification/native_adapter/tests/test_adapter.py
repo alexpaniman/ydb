@@ -73,7 +73,9 @@ class Fixture:
 
     @staticmethod
     def op(node_id, kind, children, annotation, fields, expressions):
-        return {"id": node_id, "kind": kind, "native_kind": {"Root": 17, "Read": 1, "Filter": 4, "Map": 2}[kind],
+        kinds = {"EmptySource": 0, "Read": 1, "Map": 2, "Filter": 4, "Join": 5, "Aggregate": 7,
+                 "Limit": 10, "Sort": 11, "TopSort": 11, "UnionAll": 12, "Root": 17}
+        return {"id": node_id, "kind": kind, "native_kind": kinds[kind],
                 "complete": True, "type": annotation,
                 "children": children, "fields": fields, "expressions": expressions,
                 "stage_id": None, "physical_properties_present": False}
@@ -110,8 +112,45 @@ class Fixture:
         changed["operators"].pop(1)
         return changed
 
+    def wrap(self, kind, schema, fields, expressions=(), extra_inputs=()):
+        root = self.raw["operators"][0]
+        node_id = f"o{len(self.raw['operators'])}"
+        node = self.op(node_id, kind, root["children"] + list(extra_inputs), row_type(schema),
+                       fields, list(expressions))
+        self.raw["operators"].append(node)
+        root["children"] = [node_id]
+        return node
+
 
 class AdapterTest(unittest.TestCase):
+    def test_nested_xor_keeps_linear_operand_count(self):
+        fixture = Fixture()
+        def chain(arg):
+            term = fixture.call(">", [fixture.member(arg, "0"), fixture.literal(0)], data_type("Bool"))
+            for _ in range(24):
+                literal = fixture.call("Bool", [fixture.expr("Atom", "true")], data_type("Bool"))
+                term = fixture.call("Xor", [term, literal], data_type("Bool"))
+            return term
+        fixture.raw["operators"][1]["expressions"][0]["root"] = fixture.lambda_(chain, data_type("Bool"))
+        predicate = lower(fixture.raw)["plan"]["nodes"][1]["predicate"]
+        self.assertEqual(json.dumps(predicate).count('"literal"'), 25)
+
+    def test_outer_join_must_widen_nullability_on_the_missing_side(self):
+        fixture = Fixture()
+        right = copy.deepcopy(fixture.raw["operators"][2])
+        right["id"] = "right"
+        right["type"] = row_type({"2": ("Int32", False)})
+        right["fields"]["columns"] = [{"id": "2", "column_hex": hx("k")}]
+        fixture.raw["registry"][2]["column_hex"] = hx("k")
+        fixture.raw["operators"].append(right)
+        join = fixture.wrap("Join", {**fixture.scope, "2": ("Int32", True)},
+                            {"keys": [{"left": "1", "right": "2", "equal_nulls": False}], "predicates": [],
+                             "join_kind": "Left", "preserve_input_order": False}, extra_inputs=["right"])
+        lower(fixture.raw)
+        join["type"] = row_type({**fixture.scope, "2": ("Int32", False)})
+        with self.assertRaisesRegex(AdapterError, "differs from semantic operator output"):
+            lower(fixture.raw)
+
     def test_inventory_is_diagnostic_and_preserves_unknown_callable(self):
         fixture = Fixture()
         next(n for n in fixture.expressions if n["kind"] == "Callable" and n["content_hex"] == hx(">"))["content_hex"] = hx("NewApi")
@@ -152,7 +191,7 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "unsupported callable 'Xor'"):
             lower(fixture.raw, scalar_handlers=old_handlers)
         lowered = lower(fixture.raw)
-        self.assertEqual(next(n for n in lowered["plan"]["nodes"] if n["id"] == "o1")["predicate"]["kind"], "or")
+        self.assertEqual(next(n for n in lowered["plan"]["nodes"] if n["id"] == "o1")["predicate"]["kind"], "not")
         self.assertEqual(json.dumps(fixture.raw, sort_keys=True), captured)
 
     def test_cycle_dangling_duplicate_and_unknown_fields_rejected(self):
@@ -272,6 +311,69 @@ class SolverTest(unittest.TestCase):
         fixture = Fixture(nullable=True)
         self.assertEqual(self.verdict(fixture.raw, fixture.raw), "VERIFIED_BOUNDED")
         self.assertEqual(self.verdict(fixture.raw, fixture.drop_filter()), "COUNTEREXAMPLE")
+
+    def test_limit_top_sort_and_unannotated_offset(self):
+        fixture = Fixture(nullable=True)
+        def count(n):
+            return fixture.lambda_(lambda _: fixture.call("Uint64", [fixture.expr("Atom", str(n))], None), None)
+        one = count(1)
+        order = [{"column": "1", "ascending": True, "nulls_first": False}]
+        top = fixture.wrap("TopSort", fixture.scope, {"phase": "Undefined", "order": order},
+                           [{"role": "limit", "root": one}])
+        before = copy.deepcopy(fixture.raw)
+        top.update(kind="Sort", expressions=[{"role": "limit", "root": None}])
+        limit = fixture.wrap("Limit", fixture.scope, {"phase": "Undefined"},
+                             [{"role": "count", "root": one}, {"role": "offset", "root": count(0)}])
+        self.assertTrue(lower(before)["plan"]["nodes"][-2]["order"][0]["nulls_first"])
+        self.assertEqual(self.verdict(before, fixture.raw), "VERIFIED_BOUNDED")
+        limit["expressions"][1]["root"] = one
+        self.assertEqual(self.verdict(before, fixture.raw), "COUNTEREXAMPLE")
+
+    def test_semi_join_against_shared_scan(self):
+        fixture = Fixture()
+        fields = {"keys": [{"left": "0", "right": "0", "equal_nulls": False}], "predicates": [],
+                  "join_kind": "LeftSemi", "preserve_input_order": False}
+        before = copy.deepcopy(fixture.raw)
+        fixture.wrap("Join", fixture.scope, fields, extra_inputs=["o2"])
+        self.assertEqual(self.verdict(before, fixture.raw), "VERIFIED_BOUNDED")
+        fields["join_kind"] = "LeftOnly"
+        self.assertEqual(self.verdict(before, fixture.raw), "COUNTEREXAMPLE")
+        fields["preserve_input_order"] = True
+        with self.assertRaisesRegex(AdapterError, "evaluation dependency"):
+            lower(fixture.raw)
+
+    def test_union_multiplicity_and_grouping(self):
+        fixture = Fixture()
+        before = copy.deepcopy(fixture.raw)
+        fixture.wrap("UnionAll", fixture.scope, {"columns": [
+            {"output": name, "inputs": [name, name]} for name in fixture.scope], "ordered": False},
+            extra_inputs=["o1"])
+        duplicated = copy.deepcopy(fixture.raw)
+        self.assertEqual(self.verdict(before, duplicated), "COUNTEREXAMPLE")
+        fixture.wrap("Aggregate", fixture.scope, {"phase": "Undefined", "distinct_all": False,
+                     "pushed_to_olap": False, "keys": list(fixture.scope), "traits": []})
+        once = Fixture()
+        once.wrap("Aggregate", once.scope, {"phase": "Undefined", "distinct_all": False,
+                  "pushed_to_olap": False, "keys": list(once.scope), "traits": []})
+        self.assertEqual(self.verdict(once.raw, fixture.raw), "VERIFIED_BOUNDED")
+
+    def test_optional_division_and_decimal_literal_rounding(self):
+        fixture = Fixture()
+        def predicate(arg):
+            positive = fixture.call(">", [fixture.member(arg, "1"), fixture.literal(10)], data_type("Bool"))
+            divided = fixture.call("/", [fixture.member(arg, "0"), fixture.literal(0)], data_type("Int32", True))
+            zero = fixture.call("Coalesce", [divided, fixture.literal(0)], data_type())
+            equal = fixture.call("==", [zero, fixture.literal(0)], data_type("Bool"))
+            def value(text):
+                return fixture.call("Decimal", [fixture.expr("Atom", s) for s in (text, "5", "2")],
+                                    data_type("Decimal(5,2)"))
+            tie = fixture.call("==", [value("1.235"), value("1.24")], data_type("Bool"))
+            return fixture.call("And", [positive, equal, tie], data_type("Bool"))
+        before = copy.deepcopy(fixture.raw)
+        fixture.raw["operators"][1]["expressions"][0]["root"] = fixture.lambda_(predicate, data_type("Bool"))
+        self.assertEqual(self.verdict(before, fixture.raw), "VERIFIED_BOUNDED")
+        next(n for n in fixture.expressions if n["content_hex"] == hx("1.24"))["content_hex"] = hx("1.23")
+        self.assertEqual(self.verdict(before, fixture.raw), "COUNTEREXAMPLE")
 
     def test_xor_extension_matches_boolean_inequality_and_detects_or_mutation(self):
         fixture = Fixture()

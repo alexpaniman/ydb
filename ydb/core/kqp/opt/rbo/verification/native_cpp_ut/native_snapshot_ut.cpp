@@ -2890,12 +2890,18 @@ TSemanticSnapshotCatalogCaptureResult NativeUniqueConstraintCatalog(TStringBuf m
 
 Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
     Y_UNIT_TEST(NativeStructurePersistsTypedLogicalConformanceFixtures) {
-        for (const bool filtered : {false, true}) {
+        for (const TString name : {"filtered", "unfiltered", "analytical"}) {
             TFixture f;
             const auto pos = TPositionHandle();
             TIntrusivePtr<IOperator> input = f.Read();
-            if (filtered) {
+            if (name == "filtered") {
                 input = MakeIntrusive<TOpFilter>(input, pos, NativeScalarFromExpr(f, true));
+            } else if (name == "analytical") {
+                input = MakeIntrusive<TOpAggregate>(input, TAggregationIUs{},
+                    TOrderedIUs<>{f.Key, f.Other}, EOpPhase::Undefined, false, pos);
+                input = MakeIntrusive<TOpSort>(input, pos, TSortIUs{{f.Key, {false, true}}});
+                input = MakeIntrusive<TOpLimit>(input, pos, MakeConstant("Uint64", "1", pos, &f.Expr),
+                    EOpPhase::Undefined);
             }
             const auto key = f.Registry.Add(TInfoUnit("", "key"));
             const auto matches = f.Registry.Add(TInfoUnit("", "matches"));
@@ -2921,12 +2927,12 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
             NJson::TJsonValue raw;
             UNIT_ASSERT(NJson::ReadJsonTree(boundary.NativeStructureJson, &raw, true));
             UNIT_ASSERT(raw["logical_complete"].GetBoolean());
-            UNIT_ASSERT_VALUES_EQUAL(raw["operators"].GetArray().size(), filtered ? 4 : 3);
+            const size_t expectedNodes = name == "analytical" ? 6 : name == "filtered" ? 4 : 3;
+            UNIT_ASSERT_VALUES_EQUAL(raw["operators"].GetArray().size(), expectedNodes);
             // Stable native-generated inputs for offline adapter conformance.
             // Each pair describes the same plan; comparing filtered/unfiltered
             // plans additionally exercises a dropped-filter counterexample.
-            const TString prefix = filtered
-                ? "native-structure-conformance-filtered" : "native-structure-conformance-unfiltered";
+            const TString prefix = "native-structure-conformance-" + name;
             TFileOutput((GetOutputPath() / (prefix + ".native.json")).GetPath()).Write(boundary.NativeStructureJson);
             TFileOutput((GetOutputPath() / (prefix + ".semantic.json")).GetPath()).Write(boundary.Json);
         }
