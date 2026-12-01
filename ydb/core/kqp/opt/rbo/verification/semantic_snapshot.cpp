@@ -14724,7 +14724,7 @@ private:
     NJson::TJsonValue Edges = JsonArray();
 };
 
-NJson::TJsonValue ExportCatalog(const TSemanticSnapshotCatalogV1& catalog) {
+NJson::TJsonValue ExportCatalog(const TSemanticSnapshotCatalogV1& catalog, bool nativeStructure = false) {
     auto tables = JsonArray();
     THashSet<TString> tableNames;
     for (const auto& table : catalog.Tables) {
@@ -14736,7 +14736,8 @@ NJson::TJsonValue ExportCatalog(const TSemanticSnapshotCatalogV1& catalog) {
         auto columns = JsonArray();
         THashSet<TString> columnNames;
         for (const auto& column : table.Columns) {
-            if (column.Name.empty() || !columnNames.insert(column.Name).second || !IsSupportedType(column.Type)) {
+            if (column.Name.empty() || column.Type.empty() || !columnNames.insert(column.Name).second ||
+                (!nativeStructure && !IsSupportedType(column.Type))) {
                 Unsupported(TStringBuilder() << "Invalid catalog column " << table.Name << "." << column.Name);
             }
             auto columnJson = JsonMap();
@@ -14941,13 +14942,16 @@ TVector<TSemanticSnapshotCatalogKeyV1> CaptureUniqueIndexConstraints(
 
 } // anonymous namespace
 
-TSemanticSnapshotCatalogCaptureResult CaptureSemanticSnapshotCatalogV1(
+static TSemanticSnapshotCatalogCaptureResult CaptureInitialCatalog(
     TOpRoot& initialRoot,
-    const TRBOContext& ctx)
+    const TRBOContext& ctx,
+    bool nativeStructure)
 {
     TSnapshotOperatorViewScope viewScope;
     return CatchUnsupported<TSemanticSnapshotCatalogCaptureResult>([&](auto& result) {
-        ValidateSnapshotTopology(initialRoot);
+        if (!nativeStructure) {
+            ValidateSnapshotTopology(initialRoot);
+        }
         const auto subplanRoots =
             OrderedSubplanRoots(initialRoot.PlanProps.Subplans);
 
@@ -14962,7 +14966,7 @@ TSemanticSnapshotCatalogCaptureResult CaptureSemanticSnapshotCatalogV1(
                 return;
             }
             auto& read = static_cast<TOpRead&>(op);
-            if (SnapshotReadColumns(read, initialRoot.PlanProps.InfoUnitRegistry).size() != SnapshotOutputIUs(read).size()) {
+            if (!nativeStructure && SnapshotReadColumns(read, initialRoot.PlanProps.InfoUnitRegistry).size() != SnapshotOutputIUs(read).size()) {
                 Unsupported("Read has an empty or inconsistent column mapping");
             }
             const auto table = TableReference(read, ctx.KqpCtx.Cluster);
@@ -14973,9 +14977,30 @@ TSemanticSnapshotCatalogCaptureResult CaptureSemanticSnapshotCatalogV1(
             scannedTable.Path = table.Path;
             scannedTable.Columns.insert(SnapshotReadColumns(read, initialRoot.PlanProps.InfoUnitRegistry).begin(), SnapshotReadColumns(read, initialRoot.PlanProps.InfoUnitRegistry).end());
         };
-        VisitOperators(initialRoot.GetInput(), visited, recordRead);
-        for (const auto& subplanRoot : subplanRoots) {
-            VisitOperators(subplanRoot, visited, recordRead);
+        auto pending = subplanRoots;
+        pending.push_back(initialRoot.GetInput());
+        size_t references = pending.size();
+        while (!pending.empty()) {
+            auto op = pending.back();
+            pending.pop_back();
+            if (!op) {
+                Unsupported("Catalog traversal reached a missing operator");
+            }
+            if (!visited.insert(op.Get()).second) {
+                continue;
+            }
+            recordRead(*op);
+            if (nativeStructure && op->GetKind() == EOperator::CBOTree) {
+                pending.push_back(static_cast<const TOpCBOTree&>(*op).TreeRoot);
+                ++references;
+            }
+            references += op->GetChildCount();
+            if (nativeStructure && (visited.size() > 65536 || references > 8 * 65536)) {
+                Unsupported("Native catalog operator budget exceeded");
+            }
+            for (size_t index = 0; index < op->GetChildCount(); ++index) {
+                pending.push_back(op->GetChild(index));
+            }
         }
 
         for (auto& [identity, scannedTable] : scanned) {
@@ -15061,7 +15086,7 @@ TSemanticSnapshotCatalogCaptureResult CaptureSemanticSnapshotCatalogV1(
                 }
                 const auto& column = it->second;
                 const TString type = MetadataTypeName(column);
-                if (column.SetNotNullInProgress || !IsSupportedType(type)) {
+                if (column.SetNotNullInProgress || type.empty() || (!nativeStructure && !IsSupportedType(type))) {
                     Unsupported(TStringBuilder() << "Unsupported metadata for column " << path << "." << name);
                 }
                 table.Columns.push_back({name, type, !column.NotNull});
@@ -15086,6 +15111,12 @@ TSemanticSnapshotCatalogCaptureResult CaptureSemanticSnapshotCatalogV1(
             }
         }
     });
+}
+
+TSemanticSnapshotCatalogCaptureResult CaptureSemanticSnapshotCatalogV1(
+    TOpRoot& initialRoot, const TRBOContext& ctx)
+{
+    return CaptureInitialCatalog(initialRoot, ctx, false);
 }
 
 TSemanticSnapshotExportResult ExportSemanticSnapshotV1(
@@ -15133,6 +15164,7 @@ void TSemanticSnapshotPairCaptureV1::CaptureInitial(
     TSnapshotOperatorViewScope viewScope;
     InitialAttempted = true;
     Catalog.reset();
+    NativeCatalog.reset();
     CatalogFailure.clear();
     TRBOSemanticSnapshotBoundaryResultV1 result{
         ERBOSemanticSnapshotBoundaryV1::Initial,
@@ -15298,7 +15330,17 @@ void TSemanticSnapshotPairCaptureV1::AttachNativeStructure(
 {
     try {
         if (!Sink || !Sink->CaptureNativeStructure()) { return; }
-        auto native = ExportNativeStructureSnapshotV1(root, ctx, Catalog ? &*Catalog : nullptr);
+        // A logical operator unknown to the semantic exporter may still have
+        // a complete read catalog. Freeze it at Initial, including tables
+        // optimized out at a later boundary. Never derive it from a prefix.
+        if (!Catalog && result.Boundary == ERBOSemanticSnapshotBoundaryV1::Initial) {
+            auto captured = CaptureInitialCatalog(root, ctx, true);
+            if (captured.IsSupported()) {
+                NativeCatalog.emplace(std::move(captured.Catalog));
+            }
+        }
+        const auto& catalog = Catalog ? Catalog : NativeCatalog;
+        auto native = ExportNativeStructureSnapshotV1(root, ctx, catalog ? &*catalog : nullptr);
         result.NativeStructureJson = std::move(native.Json);
         result.NativeStructureError = std::move(native.UnsupportedReason);
     } catch (const std::exception& error) {

@@ -24,7 +24,7 @@ public:
         if (Catalog) {
             try {
                 CheckCatalogBudget(*Catalog);
-                result["catalog"] = ExportCatalog(*Catalog);
+                result["catalog"] = ExportCatalog(*Catalog, true);
                 result["catalog_complete"] = true;
             } catch (const std::exception& error) {
                 result["catalog_error"] = error.what();
@@ -70,7 +70,7 @@ public:
         result["registry"] = std::move(registry);
 
         bool complete = result["catalog_complete"].GetBoolean() &&
-            !stageGraphPresent && Root.PlanProps.Subplans.Empty() &&
+            !stageGraphPresent &&
             !Root.PlanProps.PgSyntax && !Root.PlanProps.WithEffects && !Root.PlanProps.WithReturning;
         auto operators = JsonArray();
         for (size_t i = 0; i < Operators.size(); ++i) {
@@ -310,6 +310,65 @@ private:
         return items;
     }
 
+    NJson::TJsonValue Bindings(const TMappedIUs<TInfoUnitId>& bindings) {
+        auto items = JsonArray();
+        for (const auto& [id, value] : bindings.Items()) {
+            Charge();
+            auto item = JsonMap();
+            item["id"] = ToString(id);
+            item["value"] = ToString(value);
+            items.AppendValue(std::move(item));
+        }
+        return items;
+    }
+
+    NJson::TJsonValue Names(const TVector<TString>& names) {
+        auto result = JsonArray();
+        for (const auto& name : names) { Charge(); result.AppendValue(Hex(name)); }
+        return result;
+    }
+
+    NJson::TJsonValue PointPrefixes(const TVector<TOpRead::TPointPrefix>& prefixes) {
+        auto result = JsonArray();
+        for (const auto& prefix : prefixes) {
+            Charge();
+            auto item = JsonMap();
+            item["table_hex"] = Hex(prefix.Table);
+            item["points"] = ExpressionId(prefix.Points.Get());
+            item["points_item_type"] = Type(prefix.PointsItemType);
+            item["expected_max_points"] = prefix.ExpectedMaxPoints ? NJson::TJsonValue(*prefix.ExpectedMaxPoints)
+                : NJson::TJsonValue(NJson::JSON_NULL);
+            item["columns_hex"] = Names(prefix.Columns);
+            result.AppendValue(std::move(item));
+        }
+        return result;
+    }
+
+    NJson::TJsonValue LookupKeys(const TOpTableLookup::TLookupKeys& keys) {
+        auto result = JsonArray();
+        for (const auto& [id, column] : keys.Items()) {
+            Charge();
+            auto item = JsonMap();
+            item["input"] = ToString(id);
+            item["column_hex"] = Hex(column);
+            result.AppendValue(std::move(item));
+        }
+        return result;
+    }
+
+    NJson::TJsonValue JoinKeys(const TJoinIUs& keys) {
+        auto result = JsonArray();
+        for (const auto& key : keys.Items()) {
+            Charge();
+            auto item = JsonMap();
+            item["left"] = ToString(key.first);
+            item["right"] = ToString(key.second);
+            item["equal_nulls"] = key.EqualNulls;
+            result.AppendValue(std::move(item));
+        }
+        return result;
+    }
+
     NJson::TJsonValue Operator(const IOperator& source) {
         auto result = JsonMap();
         result["id"] = OperatorIds.at(&source);
@@ -386,25 +445,8 @@ private:
                         ? NJson::TJsonValue(*read.RangeInfo->ExpectedMaxRanges)
                         : NJson::TJsonValue(NJson::JSON_NULL);
                     fields["range_main_table_hex"] = Hex(read.RangeInfo->MainTable);
-                    auto keys = JsonArray();
-                    for (const auto& key : read.RangeInfo->KeyColumns) { Charge(); keys.AppendValue(Hex(key)); }
-                    fields["range_key_columns_hex"] = std::move(keys);
-                    auto prefixes = JsonArray();
-                    for (const auto& prefix : read.RangeInfo->PointPrefixes) {
-                        Charge();
-                        auto item = JsonMap();
-                        item["table_hex"] = Hex(prefix.Table);
-                        item["points"] = ExpressionId(prefix.Points.Get());
-                        item["points_item_type"] = Type(prefix.PointsItemType);
-                        item["expected_max_points"] = prefix.ExpectedMaxPoints
-                            ? NJson::TJsonValue(*prefix.ExpectedMaxPoints)
-                            : NJson::TJsonValue(NJson::JSON_NULL);
-                        auto columns = JsonArray();
-                        for (const auto& name : prefix.Columns) { Charge(); columns.AppendValue(Hex(name)); }
-                        item["columns_hex"] = std::move(columns);
-                        prefixes.AppendValue(std::move(item));
-                    }
-                    fields["range_point_prefixes"] = std::move(prefixes);
+                    fields["range_key_columns_hex"] = Names(read.RangeInfo->KeyColumns);
+                    fields["range_point_prefixes"] = PointPrefixes(read.RangeInfo->PointPrefixes);
                 }
                 complete = complete && !read.OlapFilterLambda && !read.Limit && !read.OriginalPredicate &&
                     !read.RangeInfo && read.SortDir == ESortDir::None &&
@@ -467,6 +509,126 @@ private:
                 fields["traits"] = std::move(traits);
                 break;
             }
+            case EOperator::Window: {
+                const auto& window = static_cast<const TOpWindow&>(source);
+                fields["partition"] = Ids(window.GetPartitionKeys().Items());
+                fields["order"] = SortOrder(window.GetSortElements());
+                const auto& frame = window.GetFrame();
+                auto bounds = JsonMap();
+                bounds["type"] = ToStringWindowFrameType(frame.Type);
+                bounds["begin"] = ToStringWindowFrameBound(frame.BeginKind);
+                bounds["begin_value"] = frame.BeginValue;
+                bounds["end"] = ToStringWindowFrameBound(frame.EndKind);
+                bounds["end_value"] = frame.EndValue;
+                fields["frame"] = std::move(bounds);
+                auto functions = JsonArray();
+                for (const auto& [output, function] : window.GetWindowFuncs().Items()) {
+                    Charge();
+                    CountBytes(function.Function);
+                    auto item = JsonMap();
+                    item["output"] = ToString(output);
+                    item["function"] = function.Function;
+                    item["kind"] = ToStringWindowFuncKind(function.Kind);
+                    item["arguments"] = Ids(function.Arguments.Items());
+                    functions.AppendValue(std::move(item));
+                }
+                fields["functions"] = std::move(functions);
+                break;
+            }
+            case EOperator::Replicate: {
+                const auto& port = static_cast<const TOpReplicate&>(source);
+                fields["index"] = port.GetIndex();
+                fields["rebindings"] = Bindings(port.GetMaterializedRebindings());
+                break;
+            }
+            case EOperator::GroupingSets: {
+                const auto& grouping = static_cast<const TOpGroupingSets&>(source);
+                fields["columns"] = Bindings(grouping.GetColumns());
+                fields["indicators"] = Bindings(grouping.GetGroupingIndicators());
+                auto sets = JsonArray();
+                for (const auto& set : grouping.GetGroupingSets()) {
+                    Charge();
+                    sets.AppendValue(Ids(set));
+                }
+                fields["sets"] = std::move(sets);
+                break;
+            }
+            case EOperator::CBOTree: {
+                const auto& tree = static_cast<const TOpCBOTree&>(source);
+                fields["tree_root"] = OperatorId(tree.TreeRoot.Get());
+                auto nodes = JsonArray();
+                for (const auto& op : tree.TreeNodes) {
+                    nodes.AppendValue(OperatorId(op.Get()));
+                }
+                fields["tree_nodes"] = std::move(nodes);
+                break;
+            }
+            case EOperator::DependentJoin: {
+                const auto& join = static_cast<const TOpDependentJoin&>(source);
+                auto dependencies = JsonArray();
+                for (const auto outer : join.Dependencies) {
+                    Charge();
+                    auto item = JsonMap();
+                    item["outer"] = ToString(outer);
+                    item["domain"] = ToString(join.GetDomainColumn(outer));
+                    dependencies.AppendValue(std::move(item));
+                }
+                fields["dependencies"] = std::move(dependencies);
+                break;
+            }
+            case EOperator::TableLookup: {
+                const auto& lookup = static_cast<const TOpTableLookup&>(source);
+                AddExpression(expressions, "table", lookup.Table.Get());
+                fields["table_identity"] = TableReference(lookup.Table, Cluster).Identity;
+                fields["sys_view_hex"] = Hex(TKqpTable(lookup.Table).SysView().StringValue());
+                fields["strategy"] = static_cast<ui32>(lookup.Strategy);
+                fields["allow_null_keys"] = lookup.AllowNullKeys;
+                fields["keys_from_input_lookup"] = lookup.KeysFromInputLookup;
+                fields["columns"] = Ids(lookup.GetColumns());
+                fields["keys"] = LookupKeys(lookup.LookupKeys);
+                CountBytes(lookup.JoinKind);
+                fields["join_kind"] = lookup.JoinKind;
+                fields["residual_keys"] = JoinKeys(lookup.ResidualJoinKeys);
+                AddExpression(expressions, "filter", lookup.FetchedRowFilter ? lookup.FetchedRowFilter->Node.Get() : nullptr);
+                fields["prefix"] = NJson::TJsonValue(NJson::JSON_NULL);
+                if (lookup.Prefix) {
+                    auto prefix = JsonMap();
+                    prefix["points"] = ExpressionId(lookup.Prefix->Points.Get());
+                    prefix["points_item_type"] = Type(lookup.Prefix->PointsItemType);
+                    prefix["columns_hex"] = Names(lookup.Prefix->Columns);
+                    prefix["equalities"] = LookupKeys(lookup.Prefix->Equalities);
+                    fields["prefix"] = std::move(prefix);
+                }
+                fields["source_read"] = NJson::TJsonValue(NJson::JSON_NULL);
+                if (lookup.SourceRead) {
+                    auto read = JsonMap();
+                    read["predicate"] = ExpressionId(lookup.SourceRead->Predicate.Node.Get());
+                    read["point_prefixes"] = PointPrefixes(lookup.SourceRead->PointPrefixes);
+                    fields["source_read"] = std::move(read);
+                }
+                break;
+            }
+            case EOperator::IndexLookupJoin: {
+                const auto& join = static_cast<const TOpIndexLookupJoin&>(source);
+                CountBytes(join.JoinKind);
+                fields["join_kind"] = join.JoinKind;
+                fields["keys"] = JoinKeys(join.JoinKeys);
+                break;
+            }
+            case EOperator::AddDependencies: {
+                const auto& bind = static_cast<const TOpAddDependencies&>(source);
+                auto dependencies = JsonArray();
+                for (const auto& [local, capture] : bind.GetDependencies().Items()) {
+                    Charge();
+                    auto item = JsonMap();
+                    item["local"] = ToString(local);
+                    item["outer"] = ToString(capture.Outer);
+                    item["type"] = Type(capture.Type);
+                    dependencies.AppendValue(std::move(item));
+                }
+                fields["dependencies"] = std::move(dependencies);
+                break;
+            }
             case EOperator::UnionAll: {
                 const auto& unionAll = static_cast<const TOpUnionAll&>(source);
                 fields["ordered"] = unionAll.Ordered;
@@ -485,16 +647,7 @@ private:
                 const auto& join = static_cast<const TOpJoin&>(source);
                 fields["join_kind"] = join.JoinKind;
                 fields["preserve_input_order"] = join.PreserveInputOrder;
-                auto keys = JsonArray();
-                for (const auto& key : join.JoinKeys.Items()) {
-                    Charge();
-                    auto item = JsonMap();
-                    item["left"] = ToString(key.first);
-                    item["right"] = ToString(key.second);
-                    item["equal_nulls"] = key.EqualNulls;
-                    keys.AppendValue(std::move(item));
-                }
-                fields["keys"] = std::move(keys);
+                fields["keys"] = JoinKeys(join.JoinKeys);
                 auto predicates = JsonArray();
                 for (const auto& predicate : join.JoinFilters) { predicates.AppendValue(ExpressionId(predicate.Node.Get())); }
                 fields["predicates"] = std::move(predicates);

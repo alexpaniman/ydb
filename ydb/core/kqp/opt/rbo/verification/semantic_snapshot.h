@@ -144,6 +144,7 @@ private:
 
     IRBOSemanticSnapshotSink* Sink = nullptr;
     std::optional<TSemanticSnapshotCatalogV1> Catalog;
+    std::optional<TSemanticSnapshotCatalogV1> NativeCatalog;
     TString CatalogFailure;
     bool InitialAttempted = false;
 };

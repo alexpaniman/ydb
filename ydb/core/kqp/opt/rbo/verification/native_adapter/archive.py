@@ -1,6 +1,7 @@
 """Bounded structural decoder. Decoding a diagnostic archive is never a proof."""
 
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -80,7 +81,7 @@ def _json_object(pairs):
     return result
 
 
-def load_archive(path):
+def load_archive(path, *, with_digest=False):
     path = Path(path)
     require(path.is_file() and not path.is_symlink(), "archive must be a regular file")
     require(path.stat().st_size <= MAX_BYTES, "archive byte budget exceeded")
@@ -92,7 +93,8 @@ def load_archive(path):
                          parse_constant=lambda value: (_ for _ in ()).throw(AdapterError(f"invalid JSON constant: {value}")))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise AdapterError(f"invalid archive JSON: {error}") from error
-    return NativeArchive(raw)
+    archive = NativeArchive(raw)
+    return (archive, hashlib.sha256(data).hexdigest()) if with_digest else archive
 
 
 class NativeArchive:
@@ -128,7 +130,7 @@ class NativeArchive:
                 uint(node["stage_id"])
             self._type(node["type"])
             require(isinstance(node["fields"], dict), "operator fields must be an object")
-            for child in array(node["children"]):
+            for child in self._edges(node):
                 require(string(child) in self.operators, "dangling operator child")
             roles = set()
             for expression in array(node["expressions"]):
@@ -168,9 +170,8 @@ class NativeArchive:
             if node["kind"] in {"Atom", "Argument", "World"}:
                 require(not node["children"], "leaf expression has children")
         self._acyclic(self.operators)
-        self._acyclic(self.expressions, results=True)
-        # Stage/subplan payloads remain diagnostic. Their schemas are not an
-        # adapter contract, and every nonempty payload is rejected by lower().
+        self._acyclic(self.expressions)
+        # Subplan bindings are validated against operator schemas during lowering.
         array(raw["subplans"])
         require(isinstance(raw["stage_graph"], dict), "stage_graph must be an object")
 
@@ -203,7 +204,16 @@ class NativeArchive:
                 self._type(item["type"], depth + 1)
 
     @staticmethod
-    def _acyclic(nodes, results=False):
+    def _edges(node):
+        children = list(array(node["children"]))
+        if node["kind"] == "CBOTree" and node["complete"]:
+            children.append(node["fields"].get("tree_root"))
+        elif node.get("result") is not None:
+            children.append(node["result"])
+        return children
+
+    @classmethod
+    def _acyclic(cls, nodes):
         done = set()
         active = set()
         heights = {}
@@ -217,9 +227,7 @@ class NativeArchive:
                 if leaving:
                     active.remove(key)
                     done.add(key)
-                    children = list(nodes[key]["children"])
-                    if results and nodes[key]["result"] is not None:
-                        children.append(nodes[key]["result"])
+                    children = cls._edges(nodes[key])
                     heights[key] = 1 + max((heights[child] for child in children), default=0)
                     require(heights[key] <= MAX_DEPTH + 1, "structural graph depth budget exceeded")
                     continue
@@ -229,9 +237,7 @@ class NativeArchive:
                 require(depth <= MAX_DEPTH, "structural graph depth budget exceeded")
                 active.add(key)
                 stack.append((key, True, depth))
-                children = list(nodes[key]["children"])
-                if results and nodes[key]["result"] is not None:
-                    children.append(nodes[key]["result"])
+                children = cls._edges(nodes[key])
                 references += len(children)
                 require(references <= MAX_REFERENCES, "structural reference budget exceeded")
                 stack.extend((child, False, depth + 1) for child in reversed(children))

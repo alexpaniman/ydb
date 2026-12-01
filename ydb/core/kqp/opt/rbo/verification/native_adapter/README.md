@@ -26,32 +26,34 @@ the current source rather than a stale local `.pyc`. Direct library imports use
 ordinary Python import behavior; provenance-sensitive callers must likewise
 use a clean interpreter/cache.
 
-The adapter lowers logical Read, Filter, Map, Join, Limit, Root and, with the
-additional native fields, unit EmptySource, Sort/TopSort, Aggregate and UnionAll.
-It preserves join key sides, residual predicates, bag multiplicities, positional
-union mappings, sort directions and literal offsets. Aggregate supports grouping
-and the kernel's admitted count, sum, min, max and DISTINCT forms.
-The kernel checks every operator's inferred columns against its native annotation.
-Scalar support includes Boolean, fixed-width integers, String/Utf8, temporal
-types and Decimal. Arithmetic, comparisons, If, Just and Coalesce use the
-existing typed kernel with explicit nullability. Read ranges/pushdowns, assigned
-physical properties, stages, subplans, effects and unsupported scalar/operator
-shapes are rejected. Native Map appends fresh definitions to the input row. Root
-projection preserves every result position and client label. Captured type
-annotations, row binding identities, duplicate IDs, unknown fields, graph cycles
-and unsafe scalar metadata are checked. No unknown function becomes an opaque
-function automatically.
+Logical operators include Read, Filter, Map, Join, Limit, Root, unit EmptySource,
+Sort/TopSort, Aggregate, GroupingSets, UnionAll, Replicate ports and packed
+CBOTree nodes. The adapter also handles rank and selected whole-partition
+Decimal windows, full-key index point lookup and the kernel's supported
+subplan shapes. Scalar, IN and EXISTS bindings carry their consumer scope.
+Correlated scalar aggregates keep the outer column identity when the inner
+binding uses a different name. The kernel checks each inferred operator schema
+against the native annotation.
 
-Lowered logical snapshots are only for `OPTIMIZER_TRANSFORMATION_PAIR`
-diagnostics, with the original logical query as the observation anchor:
+Scalar handlers cover Boolean, fixed-width integers, String/Utf8, temporal
+literals and Decimal. They preserve optional values, lexical IfPresent arguments,
+external parameters, supported SqlIn collections and checked numeric casts.
+Physical stages, effects and unsupported expressions cause an explicit error.
+
+Compare retained logical archives directly, with the original logical query
+as the observation anchor:
 
 ```bash
-python3 -m rbo_verifier initial.json candidate.json \
-  --diagnostic-transformation-pair \
-  --diagnostic-observation-snapshot initial.json \
-  --rows 2 --solver /existing/z3 \
+python3 -m native_adapter verify initial.native.json candidate.native.json \
+  --observation initial.native.json --rows 2 --solver /existing/z3 \
   --timeout-ms 10000 --construction-timeout-ms 120000
 ```
+
+The verdict records the archive hashes and uses the
+`OPTIMIZER_TRANSFORMATION_PAIR` scope. When the initial archive is the left
+input, the verifier reuses its parsed plan and ordering observation. The same
+check on saved outputs from `lower` uses `python3 -m rbo_verifier` with
+`--diagnostic-transformation-pair --diagnostic-observation-snapshot initial.json`.
 
 The ordinary endpoint verifier rejects these logical-only final snapshots. An
 adjacent transformation proof is not a proof of the full optimizer pipeline.

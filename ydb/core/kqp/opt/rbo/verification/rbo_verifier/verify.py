@@ -347,6 +347,11 @@ def build_transformation_pair_problem(
     """
     if observation_snapshot.stage_graph is not None:
         raise VerificationError("transformation-pair observation requires a logical initial snapshot")
+    if observation_snapshot is before or observation_snapshot == before:
+        # The normal pair evaluation already constructs this complete boundary.
+        # Reuse its observation kind without sharing choices between the two runs.
+        return _build_problem(before, after, row_bound, timeout_ms, None, None, None,
+                              boundary_observer, None, separate_stage_choices=True)
     before, after, observation_snapshot = _problem_snapshots((before, after, observation_snapshot))
     # An input can disappear at the middle boundary and reappear later. Compare
     # the anchor declaration with the after side without importing anchor axioms.
@@ -375,11 +380,10 @@ def build_transformation_pair_problem(
         raise VerificationError(str(error)) from error
     # Do not retain the discarded anchor DAG while constructing the pair.
     del scalar, script
-    problem = _build_problem(
+    return _build_problem(
         before, after, row_bound, timeout_ms, None, None, None,
         boundary_observer, None, separate_stage_choices=True, observed_order=observed_order,
     )
-    return replace(problem, observation_kind="sequence" if observed_order else "bag")
 
 
 def _integral_average_count_gt_two(
@@ -730,6 +734,8 @@ def _build_problem(
             soundness_exclusions, before_node_observer,
             choice_scope="before" if separate_stage_choices else None,
         )
+        if separate_stage_choices and observed_order is None:
+            observed_order = before_family.sequence
         after_family = _evaluate_boundary(
             after, after_validated, database, scalar, router, "after",
             soundness_exclusions, after_node_observer, after_edge_observer,
@@ -757,11 +763,14 @@ def _build_problem(
     # Keep the ordinary endpoint verdict protocol. observation_kind is reserved
     # for transformation diagnostics; the original Initial still declares the
     # query's sequence observation, justified here by the private certificate.
-    return _finish_problem(
+    problem = _finish_problem(
         script, database, mismatch, soundness_exclusions, scalar.semantic_mode,
         abstract_integral_average=scalar.uses_abstract_integral_average,
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
     )
+    if separate_stage_choices:
+        return replace(problem, observation_kind="sequence" if observed_order else "bag")
+    return problem
 
 
 def _finish_problem(

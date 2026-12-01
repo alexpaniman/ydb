@@ -539,6 +539,8 @@ public:
     // Source -> port IDs. Empty for the identity port. May include sources absent
     // from the current input; enumerate GetInput()->GetOutputIUs() for the schema.
     const TMappedIUs<TInfoUnitId>& GetRebindings() Y_LIFETIME_BOUND;
+    // Capture at a rewrite boundary must not allocate IUs or refresh the port.
+    const TMappedIUs<TInfoUnitId>& GetMaterializedRebindings() const Y_LIFETIME_BOUND { return Rebindings_; }
     TUnorderedIUs MapToInput(const TUnorderedIUs& outputIUs);
 
     // Simultaneously rekey the stored source -> local correspondence. Fresh

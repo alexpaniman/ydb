@@ -481,6 +481,10 @@ class Encoder:
                 finite_abs_bound,
             )
 
+        if expression.kind == "widen_integral":
+            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
+            return Value(expression.result_type, argument.is_null, argument.value)
+
         if expression.kind == "cast_integral":
             assert expression.result_type is not None and expression.nullable is True
             argument = self._evaluate(
