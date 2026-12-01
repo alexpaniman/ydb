@@ -17,7 +17,8 @@ FORMAT = "ydb-rbo-offline-corpus"
 VERSION = 1
 MAX_ARTIFACT_BYTES = 64 << 20
 MAX_MANIFEST_BYTES = 16 << 20
-SCOPES = frozenset({"endpoint", "prefix", "pair", "bundle"})
+PAIR_SCOPES = frozenset({"pair", "native-pair"})
+SCOPES = frozenset({"endpoint", "prefix", "bundle"}) | PAIR_SCOPES
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -149,15 +150,14 @@ def import_case(
     attachments: dict[str, Path] | None = None,
 ) -> dict:
     """Copy bytes, not parsed semantic objects; unsupported exports stay useful."""
-    _identifier(case_id, "case id")
+    with writable_manifest(root, provenance) as manifest:
+        return insert_case(root, manifest, case_id, provenance, scope=scope, before=before, after=after,
+                           observation=observation, bundle=bundle, attachments=attachments)
+
+
+@contextlib.contextmanager
+def writable_manifest(root, provenance):
     _provenance(provenance)
-    if scope not in SCOPES:
-        raise OfflineError(f"unsupported comparison scope: {scope}")
-    if scope == "bundle":
-        if bundle is None or any(path is not None for path in (before, after, observation)):
-            raise OfflineError("bundle scope requires only --bundle")
-    elif before is None or after is None or bundle is not None or ((scope == "pair") != (observation is not None)):
-        raise OfflineError("pair inputs require before/after; only pair scope requires observation")
     root = root.absolute()
     if root.is_symlink():
         raise OfflineError("corpus directory must not be a symlink")
@@ -166,70 +166,95 @@ def import_case(
         fcntl.flock(lock, fcntl.LOCK_EX)
         manifest_path = root / "corpus.json"
         manifest = load_corpus(root) if manifest_path.exists() else {"format": FORMAT, "version": VERSION, "cases": []}
-        if any(case["id"] == case_id for case in manifest["cases"]):
-            raise OfflineError(f"case already exists: {case_id}")
-        cases = root / "cases"
-        if cases.is_symlink():
-            raise OfflineError("cases directory must not be a symlink")
-        cases.mkdir(exist_ok=True)
-        destination = cases / case_id
-        if destination.exists():
-            raise OfflineError(f"case directory already exists: {destination}")
-        temporary = Path(tempfile.mkdtemp(prefix=".import-", dir=cases))
+        yield manifest
+
+
+def insert_case(root, manifest, case_id, provenance, *, scope, before=None, after=None,
+                observation=None, bundle=None, attachments=None, attachment_hashes=None):
+    """Import one case under the caller’s manifest lock."""
+    _identifier(case_id, "case id")
+    if scope not in SCOPES:
+        raise OfflineError(f"unsupported comparison scope: {scope}")
+    if scope == "bundle":
+        if bundle is None or any(path is not None for path in (before, after, observation)):
+            raise OfflineError("bundle scope requires only --bundle")
+    elif before is None or after is None or bundle is not None or ((scope in PAIR_SCOPES) != (observation is not None)):
+        raise OfflineError("pair inputs require before/after; only pair scope requires observation")
+    if any(case["id"] == case_id for case in manifest["cases"]):
+        raise OfflineError(f"case already exists: {case_id}")
+    cases = root / "cases"
+    if cases.is_symlink():
+        raise OfflineError("cases directory must not be a symlink")
+    cases.mkdir(exist_ok=True)
+    destination = cases / case_id
+    if destination.exists():
+        raise OfflineError(f"case directory already exists: {destination}")
+    temporary = Path(tempfile.mkdtemp(prefix=".import-", dir=cases))
+    try:
+        inputs = {}
+
+        def add(role: str, source: Path, name: str) -> None:
+            _copy(source, temporary / name, json_object=True)
+            inputs[role] = _artifact(temporary / name, f"cases/{case_id}/{name}")
+
+        if scope == "bundle":
+            add("original_bundle", bundle, "original-bundle.json")
+            raw = read_json(temporary / "original-bundle.json")
+            if (set(raw) != {"format", "version", "observation", "results"}
+                    or raw["format"] != "ydb-rbo-result-bundle"
+                    or type(raw["version"]) is not int or raw["version"] != 1
+                    or raw["observation"] != "buffered_tuple_or_error"
+                    or type(raw["results"]) is not list or not raw["results"]):
+                raise OfflineError("expected a nonempty v1 buffered result bundle")
+            normalized = []
+            seen = {"before": set(), "after": set()}
+            for index, pair in enumerate(raw["results"]):
+                if type(pair) is not dict or set(pair) != {"before", "after"}:
+                    raise OfflineError("bundle result requires before and after paths")
+                item = {}
+                for side in ("before", "after"):
+                    source = relative_file(bundle.parent, pair[side])
+                    identity = source.resolve()
+                    if identity in seen[side]:
+                        raise OfflineError(f"bundle repeats a {side} root")
+                    seen[side].add(identity)
+                    name = f"result-{index:04d}-{side}.json"
+                    add(f"result_{index:04d}_{side}", source, name)
+                    item[side] = name
+                normalized.append(item)
+            atomic_json(temporary / "bundle.json", {**raw, "results": normalized})
+            inputs["bundle"] = _artifact(temporary / "bundle.json", f"cases/{case_id}/bundle.json")
+        else:
+            add("before", before, "before.json")
+            add("after", after, "after.json")
+            if scope == "native-pair" and observation == before:
+                inputs["observation"] = inputs["before"]
+            elif observation is not None:
+                add("observation", observation, "observation.json")
+        saved_attachments = {}
+        for name, source in sorted((attachments or {}).items()):
+            _identifier(name, "attachment name")
+            filename = f"attachment-{name}"
+            _copy(source, temporary / filename)
+            saved_attachments[name] = _artifact(temporary / filename, f"cases/{case_id}/{filename}")
+            if attachment_hashes and saved_attachments[name]["sha256"] != attachment_hashes[name]:
+                raise OfflineError(f"capture evidence changed during import: {source}")
+        case = {"id": case_id, "scope": scope, "provenance": provenance, "inputs": inputs, "attachments": saved_attachments}
+        case["sha256"] = fingerprint(case)
+        os.rename(temporary, destination)
+        updated = sorted([*manifest["cases"], case], key=lambda item: item["id"])
         try:
-            inputs = {}
-
-            def add(role: str, source: Path, name: str) -> None:
-                _copy(source, temporary / name, json_object=True)
-                inputs[role] = _artifact(temporary / name, f"cases/{case_id}/{name}")
-
-            if scope == "bundle":
-                add("original_bundle", bundle, "original-bundle.json")
-                raw = read_json(temporary / "original-bundle.json")
-                if (set(raw) != {"format", "version", "observation", "results"}
-                        or raw["format"] != "ydb-rbo-result-bundle"
-                        or type(raw["version"]) is not int or raw["version"] != 1
-                        or raw["observation"] != "buffered_tuple_or_error"
-                        or type(raw["results"]) is not list or not raw["results"]):
-                    raise OfflineError("expected a nonempty v1 buffered result bundle")
-                normalized = []
-                seen = {"before": set(), "after": set()}
-                for index, pair in enumerate(raw["results"]):
-                    if type(pair) is not dict or set(pair) != {"before", "after"}:
-                        raise OfflineError("bundle result requires before and after paths")
-                    item = {}
-                    for side in ("before", "after"):
-                        source = relative_file(bundle.parent, pair[side])
-                        identity = source.resolve()
-                        if identity in seen[side]:
-                            raise OfflineError(f"bundle repeats a {side} root")
-                        seen[side].add(identity)
-                        name = f"result-{index:04d}-{side}.json"
-                        add(f"result_{index:04d}_{side}", source, name)
-                        item[side] = name
-                    normalized.append(item)
-                atomic_json(temporary / "bundle.json", {**raw, "results": normalized})
-                inputs["bundle"] = _artifact(temporary / "bundle.json", f"cases/{case_id}/bundle.json")
-            else:
-                add("before", before, "before.json")
-                add("after", after, "after.json")
-                if observation is not None:
-                    add("observation", observation, "observation.json")
-            saved_attachments = {}
-            for name, source in sorted((attachments or {}).items()):
-                _identifier(name, "attachment name")
-                filename = f"attachment-{name}"
-                _copy(source, temporary / filename)
-                saved_attachments[name] = _artifact(temporary / filename, f"cases/{case_id}/{filename}")
-            case = {"id": case_id, "scope": scope, "provenance": provenance, "inputs": inputs, "attachments": saved_attachments}
-            case["sha256"] = fingerprint(case)
-            os.rename(temporary, destination)
-            manifest["cases"] = sorted([*manifest["cases"], case], key=lambda item: item["id"])
-            atomic_json(manifest_path, manifest)
-            return case
-        finally:
-            if temporary.exists():
-                shutil.rmtree(temporary)
+            atomic_json(root / "corpus.json", {**manifest, "cases": updated})
+        except BaseException:
+            if not (root / "corpus.json").exists() or case_id not in {
+                    item["id"] for item in read_json(root / "corpus.json")["cases"]}:
+                shutil.rmtree(destination)
+            raise
+        manifest["cases"] = updated
+        return case
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
 
 
 def load_corpus(root: Path) -> dict:
@@ -255,7 +280,7 @@ def load_corpus(root: Path) -> dict:
         if type(case["inputs"]) is not dict or type(case["attachments"]) is not dict:
             raise OfflineError(f"invalid artifact maps in {case_id}")
         required = ({"bundle", "original_bundle"} if case["scope"] == "bundle"
-                    else {"before", "after", *(["observation"] if case["scope"] == "pair" else [])})
+                    else {"before", "after", *(["observation"] if case["scope"] in PAIR_SCOPES else [])})
         if not required.issubset(case["inputs"]):
             raise OfflineError(f"missing inputs in {case_id}")
         if case["scope"] != "bundle" and set(case["inputs"]) != required:
@@ -267,6 +292,7 @@ def load_corpus(root: Path) -> dict:
 def validate_case_artifacts(root: Path, case: dict) -> None:
     """Recheck one accepted case, avoiding an all-corpus scan per replay."""
     case_id = case["id"]
+    verified = set()
     for artifact in [*case["inputs"].values(), *case["attachments"].values()]:
         if (type(artifact) is not dict or set(artifact) != {"path", "sha256", "bytes"}
                 or not isinstance(artifact["sha256"], str) or _SHA.fullmatch(artifact["sha256"]) is None
@@ -275,9 +301,13 @@ def validate_case_artifacts(root: Path, case: dict) -> None:
             raise OfflineError(f"malformed artifact in {case_id}")
         if not artifact["path"].startswith(f"cases/{case_id}/"):
             raise OfflineError(f"artifact belongs to another case: {case_id}")
+        identity = artifact["path"], artifact["sha256"], artifact["bytes"]
+        if identity in verified:
+            continue
         path = relative_file(root, artifact["path"])
         if path.stat().st_size != artifact["bytes"] or digest(path) != artifact["sha256"]:
             raise OfflineError(f"artifact hash/size mismatch: {artifact['path']}")
+        verified.add(identity)
     if case["scope"] == "bundle":
         _validate_saved_bundle(root, case)
 

@@ -24,9 +24,40 @@ from .ir import (
 def validate_window_dataflow(snapshot: Snapshot, schemas: Mapping[str, Mapping[str, Column]]) -> None:
     """Establish all supported-window premises; no caller may skip a family."""
 
+    for node in snapshot.plan.nodes:
+        if isinstance(node, Project) and node.logical_window:
+            _validate_logical_window(snapshot, node, schemas[node.input])
     _validate_window_rows_dataflow(snapshot, schemas)
     _validate_whole_partition_decimal_window_dataflow(snapshot, schemas)
     _validate_window_rank_dataflow(snapshot, schemas)
+
+
+def _validate_logical_window(snapshot, node, input_columns):
+    """A native Window transports its input row and attaches partition/frame results."""
+    path = f"node {node.id!r}"
+    if snapshot.stage_graph is not None or node.ordered:
+        _fail(path, "logical_window requires an unstaged logical plan")
+    _validate_window_subplan_separation(snapshot, node)
+    carried = set()
+    functions = []
+    for c in node.columns:
+        if c.error_on_null or c.require_total or c.require_at_most_one is not None:
+            _fail(path, "logical_window cannot contain a scalar guard")
+        if c.output in input_columns and c.expression.kind == "column" and c.expression.column == c.output:
+            carried.add(c.output)
+        elif c.output not in input_columns and c.expression.kind in {"window_sum", "window_avg"} | WINDOW_ROWS_KINDS:
+            functions.append(c.expression)
+        else:
+            _fail(path, "logical_window requires input columns and fresh aggregate window outputs")
+    if carried != input_columns.keys() or not functions:
+        _fail(path, "logical_window must carry every input and attach a window result")
+    first = functions[0]
+    if first.kind in WINDOW_ROWS_KINDS:
+        if any(f.kind not in WINDOW_ROWS_KINDS or f.partition_by != first.partition_by or f.order_by != first.order_by
+               or f.window_frame != first.window_frame or f.execution_order != i for i, f in enumerate(functions)):
+            _fail(path, "logical_window running functions must share a frame and ordering")
+    elif any(f.kind in WINDOW_ROWS_KINDS or f.partition_by != first.partition_by for f in functions):
+        _fail(path, "logical_window whole-partition functions must share their partition")
 
 
 def _validate_window_subplan_separation(
@@ -71,6 +102,8 @@ def _validate_whole_partition_decimal_window_dataflow(
     window_kinds = ("window_sum", "window_avg")
     owners: list[tuple[str, PlanNode]] = []
     for node in snapshot.plan.nodes:
+        if isinstance(node, Project) and node.logical_window:
+            continue
         for expression in _node_expressions(node):
             for kind in window_kinds:
                 owners.extend(
@@ -404,6 +437,8 @@ def _validate_window_rows_dataflow(
     window_count = 0
     mixed_window_count = 0
     for node in snapshot.plan.nodes:
+        if isinstance(node, Project) and node.logical_window:
+            continue
         for expression in _node_expressions(node):
             mixed_window_count += sum(
                 _expression_kind_count(expression, kind)

@@ -51,7 +51,7 @@ class ProjectEffects:
     its observer, and error conditions still use the actual routed input rows.
     """
 
-    partition_window: Expr | None
+    partition_windows: tuple[Expr, ...]
     ranks: tuple[Expr, ...]
     row_windows: tuple[Expr, ...]
     require_totality: bool
@@ -127,7 +127,7 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
 def _project_effects(node: Project) -> ProjectEffects:
     expressions = tuple(column.expression for column in node.columns)
     return ProjectEffects(
-        _partition_window(expressions),
+        tuple(_partition_windows(expressions)),
         tuple(expression for expression in expressions if expression.kind == "window_rank"),
         tuple(expression for expression in expressions if expression.kind in WINDOW_ROWS_KINDS),
         any(column.require_total or column.require_at_most_one is not None for column in node.columns),
@@ -136,19 +136,12 @@ def _project_effects(node: Project) -> ProjectEffects:
     )
 
 
-def _partition_window(expressions: tuple[Expr, ...]) -> Expr | None:
-    """Validation admits at most one whole-partition leaf, possibly wrapped."""
-
-    matches = []
+def _partition_windows(expressions):
     for expression in expressions:
-        window = (
-            expression if expression.kind in {"window_sum", "window_avg"}
-            else _partition_window(expression.args)
-        )
-        if window is not None:
-            matches.append(window)
-    assert len(matches) <= 1
-    return matches[0] if matches else None
+        if expression.kind in {"window_sum", "window_avg"}:
+            yield expression
+        else:
+            yield from _partition_windows(expression.args)
 
 
 def _decimal_sum_state_lineages(

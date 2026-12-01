@@ -138,7 +138,7 @@ class AnalyzedPlanTest(unittest.TestCase):
         with patch.object(analysis, "_project_effects", wraps=analysis._project_effects) as classify:
             facts = analysis.analyze_snapshot(snapshot)
             effects = facts.project_effects[project.id]
-            self.assertEqual(effects, analysis.ProjectEffects(None, (), (), True, ("a.k",), ()))
+            self.assertEqual(effects, analysis.ProjectEffects((), (), (), True, ("a.k",), ()))
             with self.assertRaises(FrozenInstanceError):
                 effects.require_totality = False
             for _ in range(2):

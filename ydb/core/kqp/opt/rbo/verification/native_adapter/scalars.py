@@ -20,6 +20,8 @@ class Scalar:
     expression: dict
     type: str
     nullable: bool
+    # Exact non-optional expression when this Optional is statically present.
+    guaranteed_value: dict | None = None
 
     @property
     def signature(self):
@@ -63,6 +65,63 @@ def _exists(name, args):
     return Scalar({"kind": "exists", "arg": args[0].expression}, "Bool", False)
 
 
+def _absolute(name, args):
+    require(len(args) == 1 and args[0].signature == ("Decimal(35,2)", True),
+            "Abs requires Optional<Decimal(35,2)>")
+    arg = args[0]
+    return Scalar({"kind": "decimal_abs", "arg": arg.expression, "type": arg.type, "nullable": True}, *arg.signature)
+
+
+def _starts_with(name, args):
+    require(len(args) == 2 and all(arg.type in {"String", "Utf8"} for arg in args),
+            "StartsWith needs two byte strings")
+    value, prefix = args
+    if prefix.expression["kind"] != "literal":
+        return _text_call(name, args)
+    raw = prefix.expression["value"].encode("utf-8")
+    if not raw:
+        return _comparison("==", [value, value])
+    # All strings with this byte prefix occupy one half-open lexicographic interval.
+    # The current literal carrier represents bounds that are valid UTF-8.
+    try:
+        end = (raw[:-1] + bytes([raw[-1] + 1])).decode("utf-8")
+    except UnicodeDecodeError:
+        return _text_call(name, args)
+    upper = Scalar({"kind": "literal", "type": prefix.type, "value": end}, prefix.type, False)
+    return _boolean_call("And", [_comparison(">=", [value, prefix]), _comparison("<", [value, upper])])
+
+
+def _text_call(name, args):
+    if name == "Substring":
+        require(len(args) == 3 and args[0].type == "String" and all(a.type == "Uint32" for a in args[1:]),
+                "Substring needs String and two Uint32 bounds")
+        result, nullable = "String", args[0].nullable
+    else:
+        require(len(args) == 2 and all(a.type in {"String", "Utf8"} for a in args), f"{name} requires text operands")
+        result = ("Utf8" if all(a.type == "Utf8" for a in args) else "String") if name == "Concat" else "Bool"
+        nullable = any(a.nullable for a in args)
+    if all(arg.expression["kind"] == "literal" for arg in args):
+        source, *rest = [arg.expression["value"] for arg in args]
+        if name == "Substring":
+            sliced = source.encode("utf-8")[rest[0]:rest[0] + rest[1]]
+            try:
+                value = sliced.decode("utf-8")
+            except UnicodeDecodeError:
+                value = None
+        elif name == "Concat":
+            value = source + rest[0]
+        elif name == "StringContains":
+            value = rest[0] in source
+        elif name == "EndsWith":
+            value = source.endswith(rest[0])
+        else:
+            value = source.startswith(rest[0])
+        if value is not None:
+            return Scalar({"kind": "literal", "type": result, "value": value}, result, False)
+    return Scalar({"kind": "text_call", "name": name, "args": [a.expression for a in args],
+                   "type": result, "nullable": nullable}, result, nullable)
+
+
 def _arithmetic(name, args):
     require(len(args) == 2, "arithmetic needs two operands")
     operation = {"+": "add", "-": "sub", "*": "mul", "/": "div",
@@ -102,16 +161,25 @@ def _conditional(name, args):
 def _just(name, args):
     require(len(args) == 1 and not args[0].nullable, "nested optional is unsupported")
     value = args[0]
-    return _conditional("If", [
+    wrapped = _conditional("If", [
         Scalar({"kind": "literal", "type": "Bool", "value": True}, "Bool", False),
         value, Scalar({"kind": "null", "type": value.type}, value.type, True),
     ])
+    return Scalar(wrapped.expression, value.type, True, value.expression)
+
+
+def _unwrap(name, args):
+    require(len(args) == 1 and args[0].nullable and args[0].guaranteed_value is not None,
+            "Unwrap can raise on a reachable NULL")
+    return Scalar(args[0].guaranteed_value, args[0].type, False)
 
 
 def _coalesce(name, args):
     require(len(args) == 2 and args[0].nullable and args[0].type == args[1].type,
             "Coalesce needs an optional and a matching fallback")
     value, fallback = args
+    if fallback.guaranteed_value is not None:
+        return _just("Just", [_coalesce(name, [value, _unwrap("Unwrap", [fallback])])])
     present = Scalar({"kind": "bound", "depth": 0}, value.type, False)
     if fallback.nullable:
         present = _just("Just", [present])
@@ -126,6 +194,23 @@ def numeric_cast(callable_name, source, target):
         return source
     if name == source.type and nullable:
         return _just("Just", [source])
+    if callable_name == "SafeCast" and source.type == "String" and target == ("Utf8", True):
+        # The archive decoder has already validated UTF-8 for text literals.
+        if source.expression["kind"] == "literal":
+            return _just("Just", [Scalar({**source.expression, "type": "Utf8"}, "Utf8", False)])
+        return Scalar({"kind": "text_call", "name": "ValidateUtf8", "args": [source.expression],
+                       "type": "Utf8", "nullable": True}, "Utf8", True)
+    if source.type == "Utf8" and name == "String":
+        result = Scalar({"kind": "utf8_bytes", "arg": source.expression, "type": name,
+                         "nullable": source.nullable}, name, source.nullable)
+        return _just("Just", [result]) if nullable and not result.nullable else result
+    if source.type in {"Date", "Datetime"} and name == "Timestamp":
+        result = Scalar({"kind": "to_timestamp", "arg": source.expression, "type": name,
+                         "nullable": source.nullable}, name, source.nullable)
+        return _just("Just", [result]) if nullable and not result.nullable else result
+    if (callable_name == "SafeCast" and target == ("Date", True) and source.signature == ("Int32", False)
+            and source.expression == {"kind": "literal", "type": "Int32", "value": 0}):
+        return _just("Just", [Scalar({"kind": "literal", "type": "Date", "value": 0}, "Date", False)])
     if name == "Double" and source.type in INTEGER_TYPES and nullable == source.nullable:
         return Scalar({"kind": "cast_double", "arg": source.expression, "source_type": source.type,
                        "type": name, "nullable": nullable}, *target)
@@ -143,9 +228,15 @@ def numeric_cast(callable_name, source, target):
             # Only fold spellings shared with MiniKQL's Decimal parser.
             value = decimal_literal(text, name)
             return _just("Just", [Scalar({"kind": "literal", "type": name, "value": value}, name, False)])
+    if callable_name == "SafeCast" and source.type in {"String", "Utf8"} and nullable and name in {"Date", "Timestamp"}:
+        return Scalar({"kind": "text_call", "name": f"Parse{name}", "args": [source.expression],
+                       "type": name, "nullable": True}, name, True)
     if name in INTEGER_TYPES and source.type in INTEGER_TYPES:
         low, high = integer_bounds(source.type)
         dest_low, dest_high = integer_bounds(name)
+        if source.expression["kind"] == "literal" and dest_low <= source.expression["value"] < dest_high:
+            result = Scalar({"kind": "literal", "type": name, "value": source.expression["value"]}, name, False)
+            return _just("Just", [result]) if nullable else result
         if dest_low <= low and high <= dest_high:
             result = Scalar({"kind": "widen_integral", "arg": source.expression, "type": name,
                              "nullable": source.nullable}, name, source.nullable)
@@ -216,8 +307,12 @@ DEFAULT_SCALAR_HANDLERS = {
     **{name: _comparison for name in ("==", "!=", "<", "<=", ">", ">=", "IsNotDistinctFrom")},
     **{name: _arithmetic for name in ("+", "-", "*", "/", "DecimalMul", "DecimalDiv")},
     "StablePickle": _stable_pickle,
+    "StartsWith": _starts_with,
+    **{name: _text_call for name in ("Substring", "EndsWith", "StringContains", "Concat")},
+    "Abs": _absolute,
     "If": _conditional,
     "Just": _just,
+    "Unwrap": _unwrap,
     "Coalesce": _coalesce,
     "Exists": _exists,
     "Xor": bool_xor,

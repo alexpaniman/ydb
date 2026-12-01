@@ -123,7 +123,11 @@ class Fixture:
 
     def wrap(self, kind, schema, fields, expressions=(), extra_inputs=()):
         root = self.raw["operators"][0]
-        node_id = f"o{len(self.raw['operators'])}"
+        ids = {node["id"] for node in self.raw["operators"]}
+        ordinal = len(ids)
+        while f"o{ordinal}" in ids:
+            ordinal += 1
+        node_id = f"o{ordinal}"
         node = self.op(node_id, kind, root["children"] + list(extra_inputs), row_type(schema),
                        fields, list(expressions))
         self.raw["operators"].append(node)
@@ -316,10 +320,131 @@ class SolverTest(unittest.TestCase):
         problem = build_transformation_pair_problem(initial, final, 2, 2000, observation_snapshot=initial)
         return solve(problem, SOLVER, 2, 2000).status
 
+    def test_text_prefix_order_and_symbolic_substring(self):
+        f = Fixture(nullable=True)
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Utf8"
+        f.scope["1"] = "Utf8", True
+        f.raw["operators"][1]["type"] = f.raw["operators"][2]["type"] = row_type(f.scope)
+        def prefix(row):
+            return f.call("StartsWith", [f.member(row, "1"), f.call("String", [f.expr("Atom", "PROMO")], data_type("String"))],
+                          data_type("Bool", True))
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(prefix, data_type("Bool", True))
+        expected = copy.deepcopy(f.raw)
+        def byte_interval(row):
+            source = f.member(row, "1")
+            def bound(op, text):
+                literal = f.call("String", [f.expr("Atom", text)], data_type("String"))
+                return f.call(op, [source, literal], data_type("Bool", True))
+            return f.call("And", [bound(">=", "PROMO"), bound("<", "PROMP")], data_type("Bool", True))
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(byte_interval, data_type("Bool", True))
+        self.assertEqual(self.verdict(expected, f.raw), "VERIFIED_BOUNDED")
+        self.assertEqual(self.verdict(f.drop_filter(), f.raw), "COUNTEREXAMPLE")
+
+        def substring(row):
+            source = f.call("ToString", [f.member(row, "1")], data_type("String", True))
+            args = [f.call("Convert", [f.literal(n), f.descriptor("Uint32")], data_type("Uint32")) for n in (0, 2)]
+            part = f.call("Substring", [source, *args], data_type("String", True))
+            return f.call("EndsWith", [part, f.call("String", [f.expr("Atom", "2")], data_type("String"))],
+                          data_type("Bool", True))
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(substring, data_type("Bool", True))
+        self.assertEqual(self.verdict(f.raw, f.raw), "VERIFIED_BOUNDED")
+        self.assertEqual(self.verdict(f.drop_filter(), f.raw), "UNKNOWN")
+
+    def test_nullable_parsed_dates_with_total_fallback_and_static_membership(self):
+        f = Fixture(nullable=True)
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Utf8"
+        f.scope["1"] = "Utf8", True
+        f.raw["operators"][1]["type"] = f.raw["operators"][2]["type"] = row_type(f.scope)
+        def condition(row):
+            def cast(value):
+                return f.call("SafeCast", [value, f.descriptor("Date", True)], data_type("Date", True))
+            dates = [cast(f.call("String", [f.expr("Atom", value)], data_type("String"))) for value in
+                     ("1970-01-01", "2000-02-29")]
+            collection = f.expr("List", children=dates, annotation={"kind": 2, "text": "Tuple<Date?,Date?>", "flags": 0})
+            parsed = cast(f.member(row, "1"))
+            present = f.call("Coalesce", [parsed, cast(f.literal(0))], data_type("Date", True))
+            lookup = f.call("Unwrap", [present], data_type("Date"))
+            return f.call("SqlIn", [collection, lookup, f.expr("List")], data_type("Bool", True))
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(condition, data_type("Bool", True))
+        self.assertEqual(self.verdict(f.raw, f.raw), "VERIFIED_BOUNDED")
+        self.assertEqual(self.verdict(f.drop_filter(), f.raw), "UNKNOWN")
+        call = next(n for n in f.expressions if n["content_hex"] == hx("Coalesce"))
+        call["children"][1] = call["children"][0]
+        with self.assertRaisesRegex(AdapterError, "Unwrap"):
+            lower(f.raw)
+
+    def test_running_max_functions_share_peer_order_in_one_native_window(self):
+        f = Fixture()
+        f.raw = f.drop_filter()
+        f.expressions = f.raw["expressions"]
+        f.scope = {"0": ("Int64", False), "1": ("Decimal(35,2)", True), "2": ("Utf8", True),
+                   "3": ("Decimal(35,2)", True)}
+        table = f.raw["catalog"]["tables"][0]
+        scan = f.raw["operators"][1]
+        columns = ["k", "x", "copy", "other"]
+        table["columns"] = [{"name": source, "type": t, "nullable": n}
+                            for source, (t, n) in zip(columns, f.scope.values())]
+        f.raw["registry"].extend({"id": key, "alias_hex": "", "column_hex": hx(name)}
+                                 for key, name in (("3", "other"), ("4", "first"), ("5", "second")))
+        scan["fields"]["columns"] = [{"id": key, "column_hex": hx(name)} for key, name in zip(f.scope, columns)]
+        scan["type"] = row_type(f.scope)
+        f.scope.update({"4": f.scope["1"], "5": f.scope["1"]})
+        win = f.wrap("Window", f.scope, {"frame": {"type": "Rows", "begin": "UnboundedPreceding", "begin_value": 0,
+                         "end": "Following", "end_value": 0}, "partition": ["0"],
+                         "order": [{"column": "2", "ascending": True, "nulls_first": True}], "functions": [
+                             {"output": output, "kind": "Aggregate", "function": "max", "arguments": ["1"]}
+                             for output in ("4", "5")]})
+        baseline = copy.deepcopy(f.raw)
+        check = f.lambda_(lambda row: f.call("IsNotDistinctFrom", [f.member(row, "4"), f.member(row, "5")],
+                                             data_type("Bool")), data_type("Bool"))
+        f.wrap("Filter", f.scope, {"partially_pushed_down": False}, [{"role": "predicate", "root": check}])
+        self.assertEqual(self.verdict(baseline, f.raw), "VERIFIED_BOUNDED")
+        win["fields"]["functions"][1]["arguments"] = ["3"]
+        self.assertEqual(self.verdict(baseline, f.raw), "COUNTEREXAMPLE")
+
     def test_identity_proves_and_dropped_filter_has_counterexample(self):
         fixture = Fixture(nullable=True)
         self.assertEqual(self.verdict(fixture.raw, fixture.raw), "VERIFIED_BOUNDED")
         self.assertEqual(self.verdict(fixture.raw, fixture.drop_filter()), "COUNTEREXAMPLE")
+
+    def test_native_stage_corpus_counts_missing_queries_and_replays_every_root(self):
+        from offline.corpus import load_corpus
+        from offline.runner import Limits, run_corpus
+        from offline.stage import import_stage
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runs = root / "captures" / "q1.yql"
+            queries = root / "queries"
+            runs.mkdir(parents=True)
+            queries.mkdir()
+            for name in ("q1.yql", "q2.yql"):
+                (queries / name).write_text("SELECT 1;")
+            f = Fixture()
+            boundaries = []
+            for i, contents in enumerate((f.raw, f.raw, f.raw, f.drop_filter())):
+                filename = f"native-structure-{i}.json"
+                (runs / filename).write_text(json.dumps(contents))
+                item = {"boundary": "Initial" if i < 2 else "Prefix", "root_count": 2, "root_ordinal": i % 2,
+                        "result_count": 0, "result_ordinal": None, "native_structure": filename}
+                if i >= 2:
+                    item["completed_stage"] = "Pruning I"
+                boundaries.append(item)
+            (runs / "attempt.json").write_text(json.dumps({"query_path": "q1.yql", "requested_stage": "Pruning I",
+                                                            "boundaries": boundaries, "query_mode": "data"}))
+            corpus = root / "corpus"
+            args = (corpus, runs.parent, queries, "suite", "Pruning I",
+                    {"export_kind": "synthetic", "description": "Two synthetic native roots"})
+            summary = import_stage(*args)
+            self.assertEqual(summary["expected_queries"], 2)
+            self.assertEqual(summary["captured_queries"], 1)
+            self.assertEqual(set(summary["capture_gaps"]), {"q2.yql"})
+            self.assertEqual(summary, import_stage(*args))
+            for case in load_corpus(corpus)["cases"]:
+                self.assertEqual(case["inputs"]["observation"], case["inputs"]["before"])
+            replay = run_corpus(corpus, root / "results", Path(SOLVER), verifier_root=Path(__file__).resolve().parents[2],
+                                limits=Limits(construction_ms=10_000, solver_ms=2000, wall_seconds=25, host_reserve_mib=1))
+            self.assertEqual(replay["counts"], {"VERIFIED_BOUNDED": 1, "COUNTEREXAMPLE": 1})
 
     def test_native_cli_reuses_archive_and_reports_digests(self):
         fixture = Fixture()

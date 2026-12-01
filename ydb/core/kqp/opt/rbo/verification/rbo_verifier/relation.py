@@ -662,6 +662,14 @@ class Evaluator:
                     mapping.output: row.values[mapping.source]
                     for mapping in node.columns
                 }
+                if node.storage is not None:
+                    # DataShard caps a cell at 16 MiB. Arrow Binary/String offsets
+                    # in the column store are nonnegative signed 32-bit integers.
+                    # Use the larger of the two limits so a physical storage
+                    # hint at a later optimizer boundary cannot narrow the input.
+                    bound = 2**31 - 1
+                    values = {name: replace(value, max_text_bytes=bound) if value.type in {"String", "Utf8"} else value
+                              for name, value in values.items()}
                 present = row.present
                 if node.predicate is not None:
                     predicate_values = dict(values)
@@ -764,7 +772,7 @@ class Evaluator:
                 # erasing an audited guard, including inputs across stage edges.
                 self.project_input_observer(self.choice_scope, node.id, source)
             columns = self._columns(node.id)
-            window, ranks, row_windows = effects.partition_window, effects.ranks, effects.row_windows
+            windows, ranks, row_windows = effects.partition_windows, effects.ranks, effects.row_windows
 
             def project(
                 relation: Relation,
@@ -780,7 +788,7 @@ class Evaluator:
                         else ({} for _row in relation.rows)
                     )
                 )
-                if window is not None:
+                for window in windows:
                     _require_relation_row_pairs(
                         len(relation.rows) * len(relation.rows),
                         window.kind.replace("_", " "),
@@ -816,10 +824,10 @@ class Evaluator:
                 return Relation(
                     columns,
                     tuple(rows),
-                    sequence=relation.sequence,
-                    order=_projected_order(relation.order, node),
-                    ordinals=relation.ordinals,
-                    present_prefix=relation.present_prefix,
+                    sequence=relation.sequence and not node.logical_window,
+                    order=None if node.logical_window else _projected_order(relation.order, node),
+                    ordinals=None if node.logical_window else relation.ordinals,
+                    present_prefix=relation.present_prefix and not node.logical_window,
                     null_safe_unique_key=_projected_key(
                         relation.null_safe_unique_key,
                         node,
@@ -1136,6 +1144,7 @@ class Evaluator:
         relational_values: list[dict[Expr, Value]] = [
             {} for _row in source.rows
         ]
+        ordinals = None
         for window in ordered_windows:
             assert window.window_input is not None
             assert window.partition_by is not None and len(window.partition_by) == 1
@@ -1148,22 +1157,19 @@ class Evaluator:
                 raise RelationError(
                     f"q51 ROWS window partition column {partition!r} is unavailable"
                 )
-            ordinals, window_choices = _fresh_ordinals(
-                self.scalar.script,
-                f"{self.choice_scope}:window_rows:{node.id}:"
-                f"{outcome_index}:{window.execution_order}:ordinal",
-                source.rows,
-            )
-            enabled.append(
-                _window_rows_ordinal_constraints(
-                    self.scalar,
+            # One native Window applies every accumulator to the same sorted
+            # partition. Transported physical definitions can own independent sorts.
+            if ordinals is None or not node.logical_window:
+                ordinals, window_choices = _fresh_ordinals(
+                    self.scalar.script,
+                    f"{self.choice_scope}:window_rows:{node.id}:"
+                    f"{outcome_index}:{window.execution_order}:ordinal",
                     source.rows,
-                    ordinals,
-                    partition,
-                    window.order_by,
                 )
-            )
-            choices = _merge_choices(choices, window_choices)
+                enabled.append(_window_rows_ordinal_constraints(
+                    self.scalar, source.rows, ordinals, partition, window.order_by,
+                ))
+                choices = _merge_choices(choices, window_choices)
             values = window_kernel.rows_prefix_values(
                 window.kind,
                 window.result_type,
@@ -6148,7 +6154,7 @@ def _endpoint_bag_mismatch(
     right: RelationFamily,
     scalar: ScalarEncoder,
 ) -> FamilyMismatch | None:
-    """Use an existential distinguishing tuple only in a standalone endpoint.
+    """Use an existential distinguishing tuple for a standalone bag comparison.
 
     For each fixed database/routing valuation, some tuple has unequal bag
     multiplicities iff the two bags differ. Free probe constants are therefore

@@ -91,6 +91,7 @@ class Problem:
     preferred_branches: tuple[MismatchBranch, ...] | None = None
     semantic_mode: str | None = None
     abstract_integral_average: bool = False
+    abstract_text: bool = False
     observation_kind: str | None = None
     parameters: Mapping[str, Value] = field(default_factory=dict)
     list_parameters: Mapping[str, ListParameter] = field(default_factory=dict)
@@ -351,7 +352,7 @@ def build_transformation_pair_problem(
         # The normal pair evaluation already constructs this complete boundary.
         # Reuse its observation kind without sharing choices between the two runs.
         return _build_problem(before, after, row_bound, timeout_ms, None, None, None,
-                              boundary_observer, None, separate_stage_choices=True)
+                              boundary_observer, None, separate_stage_choices=True, allow_endpoint_bag_probe=True)
     before, after, observation_snapshot = _problem_snapshots((before, after, observation_snapshot))
     # An input can disappear at the middle boundary and reappear later. Compare
     # the anchor declaration with the after side without importing anchor axioms.
@@ -383,6 +384,7 @@ def build_transformation_pair_problem(
     return _build_problem(
         before, after, row_bound, timeout_ms, None, None, None,
         boundary_observer, None, separate_stage_choices=True, observed_order=observed_order,
+        allow_endpoint_bag_probe=True,
     )
 
 
@@ -750,7 +752,8 @@ def _build_problem(
             mismatch = comparison.mismatch
         else:
             mismatch = None
-            if (allow_endpoint_bag_probe and certificate is None and observed_order is None
+            if (allow_endpoint_bag_probe and certificate is None
+                    and (observed_order is None or (separate_stage_choices and observed_order is False))
                     and all(observer is None for observer in (
                         before_node_observer, after_node_observer, after_edge_observer,
                         boundary_observer, comparison_observer,
@@ -766,6 +769,7 @@ def _build_problem(
     problem = _finish_problem(
         script, database, mismatch, soundness_exclusions, scalar.semantic_mode,
         abstract_integral_average=scalar.uses_abstract_integral_average,
+        abstract_text=bool(scalar.text_functions),
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
     )
     if separate_stage_choices:
@@ -781,6 +785,7 @@ def _finish_problem(
     semantic_mode: str | None = None,
     *,
     abstract_integral_average: bool = False,
+    abstract_text: bool = False,
     parameters: Mapping[str, Value] | None = None,
     list_parameters: Mapping[str, ListParameter] | None = None,
 ) -> Problem:
@@ -818,6 +823,7 @@ def _finish_problem(
         preferred_branches=mismatch.preferred_branches,
         semantic_mode=semantic_mode,
         abstract_integral_average=abstract_integral_average,
+        abstract_text=abstract_text,
         parameters={} if parameters is None else dict(parameters),
         list_parameters={} if list_parameters is None else dict(list_parameters),
     )
@@ -882,10 +888,12 @@ def query_solver(
     # distinct (count, min, max) tuples can round to the same Double.  Avoid a
     # model query and never report such a candidate as a counterexample.
     exact_requested = (
-        () if problem.abstract_integral_average or problem.semantic_mode is not None else requested
+        () if problem.abstract_text or problem.abstract_integral_average or problem.semantic_mode is not None else requested
     )
 
     def classify_exact(query: SolverQuery) -> SolverQuery:
+        if query.status == "sat" and problem.abstract_text:
+            return SolverQuery("unknown", {}, "byte-string function abstraction admits a mismatch; exact replay is required", "abstract")
         if query.status == "sat" and problem.semantic_mode == BINARY64_SEMANTIC_MODE:
             return SolverQuery(
                 "unknown", {},

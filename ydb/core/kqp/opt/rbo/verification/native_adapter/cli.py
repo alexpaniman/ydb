@@ -55,12 +55,7 @@ def main(arguments=None):
     options = parser.parse_args(arguments)
     try:
         identity = source_identity()
-        # Read a hash both before and after decoding so a changing input cannot
-        # acquire a receipt for bytes different from those that were lowered.
-        require(options.input.is_file() and not options.input.is_symlink(), "archive must be a regular file")
-        require(options.input.stat().st_size <= MAX_BYTES, "archive byte budget exceeded")
-        initial_hash = archive_digest(options.input)
-        archive = load_archive(options.input)
+        archive, initial_hash = load_archive(options.input, with_digest=True)
         if options.command == "inspect":
             result = archive.inspect()
         else:
