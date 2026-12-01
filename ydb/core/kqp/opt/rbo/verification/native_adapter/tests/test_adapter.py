@@ -76,7 +76,7 @@ class Fixture:
     @staticmethod
     def op(node_id, kind, children, annotation, fields, expressions):
         kinds = {"EmptySource": 0, "Read": 1, "Map": 2, "AddDependencies": 3, "Filter": 4, "Join": 5, "Aggregate": 7,
-                 "GroupingSets": 8, "Window": 9, "Limit": 10, "Sort": 11, "TopSort": 11,
+                 "DependentJoin": 6, "GroupingSets": 8, "Window": 9, "Limit": 10, "Sort": 11, "TopSort": 11,
                  "UnionAll": 12, "CBOTree": 15, "Root": 17, "Replicate": 18}
         return {"id": node_id, "kind": kind, "native_kind": kinds[kind],
                 "complete": True, "type": annotation,
@@ -463,6 +463,120 @@ class SolverTest(unittest.TestCase):
         self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
         read["fields"]["columns"][-1]["column_hex"] = f.raw["registry"][2]["column_hex"] = hx("k")
         self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
+
+    def test_correlated_bindings_keep_local_and_outer_ids_distinct(self):
+        for kind in ("exists", "scalar"):
+            with self.subTest(kind=kind):
+                f = Fixture()
+                before = copy.deepcopy(f.raw)
+                outer = dict(f.scope)
+                f.raw["registry"].extend({"id": iu, "alias_hex": "", "column_hex": hx(column)}
+                                         for iu, column in (("3", "k"), ("4", "capture"), ("5", "count")))
+                scan = copy.deepcopy(f.raw["operators"][2])
+                scan.update(id="inner", type=row_type({"3": outer["0"]}))
+                scan["fields"]["columns"] = [{"id": "3", "column_hex": hx("k")}]
+                f.scope = {"3": outer["0"], "4": outer["0"]}
+                bind = f.op("capture", "AddDependencies", ["inner"], row_type(f.scope),
+                            {"dependencies": [{"local": "4", "outer": "0", "type": data_type()}]}, [])
+                equality = f.lambda_(lambda row: f.call("==", [f.member(row, "3"), f.member(row, "4")],
+                                                        data_type("Bool")), data_type("Bool"))
+                filtered = f.op("matched", "Filter", ["capture"], row_type(f.scope), {"partially_pushed_down": False},
+                                [{"role": "predicate", "root": equality}])
+                f.raw["operators"].extend((scan, bind, filtered))
+                is_scalar = kind == "scalar"
+                if is_scalar:
+                    f.raw["operators"].append(f.op("total", "Aggregate", ["matched"], row_type({"5": ("Uint64", False)}),
+                        {"phase": "Undefined", "keys": [], "distinct_all": False, "pushed_to_olap": False,
+                         "traits": [{"input": "3", "output": "5", "function": "count", "distinct": False, "unwrap": False}]}, []))
+                f.raw["subplans"] = [{"binding": "2", "root": "total" if is_scalar else "matched",
+                                      "kind": 0 if is_scalar else 2, "dependencies": ["0"], "tuple": [],
+                                      "result": "5" if is_scalar else None}]
+                f.scope = outer | {"2": ("Uint64", True) if is_scalar else ("Bool", False)}
+                def predicate(row):
+                    positive = f.member(row, "2")
+                    if is_scalar:
+                        zero = f.call("Uint64", [f.expr("Atom", "0")], data_type("Uint64"))
+                        positive = f.call(">", [positive, zero], data_type("Bool", True))
+                    return f.call("And", [f.call(">", [f.member(row, "1"), f.literal(10)], data_type("Bool")),
+                                          positive], data_type("Bool", is_scalar))
+                f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(predicate, data_type("Bool", is_scalar))
+                self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+                bind["fields"]["dependencies"][0]["outer"] = "1"
+                f.raw["subplans"][0]["dependencies"] = ["1"]
+                self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
+
+    def test_temporal_arithmetic_uses_scaled_bounds_and_truncation(self):
+        day = 86_400_000_000
+        upper = 49_673 * day
+        cases = [
+            ("-", "Date", 1, "Interval", 1, "Date", 0, True),
+            ("-", "Date", 0, "Interval", 1, "Date", None, True),
+            ("+", "Interval", day, "Date", 49_672, "Date", None, True),
+            ("-", "Datetime", 1, "Timestamp", 1_000_001, "Interval", -1, False),
+            ("+", "Interval", upper - 1, "Interval", 1, "Interval", None, True),
+        ]
+        for operation, lhs, left, rhs, right, result, expected, nullable in cases:
+            with self.subTest(operation=operation, left=left, right=right):
+                f = Fixture()
+                before = copy.deepcopy(f.raw)
+                def check(row):
+                    def literal(name, value):
+                        return f.call(name, [f.expr("Atom", str(value))], data_type(name))
+                    actual = f.call(operation, [literal(lhs, left), literal(rhs, right)], data_type(result, nullable))
+                    if expected is None:
+                        ok = f.call("Not", [f.call("Exists", [actual], data_type("Bool"))], data_type("Bool"))
+                    else:
+                        ok = f.call("IsNotDistinctFrom", [actual, literal(result, expected)], data_type("Bool"))
+                    return f.call("And", [ok, f.call(">", [f.member(row, "1"), f.literal(10)], data_type("Bool"))],
+                                  data_type("Bool"))
+                f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(check, data_type("Bool"))
+                self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+                self.assertEqual(self.verdict(f.drop_filter(), f.raw), "COUNTEREXAMPLE")
+
+    def test_dependent_join_filter_uses_rebound_domain_and_bag_multiplicity(self):
+        f = Fixture()
+        outer = dict(f.scope)
+        f.raw["registry"].extend({"id": iu, "alias_hex": "", "column_hex": hx(name)}
+                                 for iu, name in (("3", "k"), ("4", "capture")))
+        scan = copy.deepcopy(f.raw["operators"][2])
+        scan.update(id="probe", type=row_type({"3": outer["0"]}))
+        scan["fields"]["columns"] = [{"id": "3", "column_hex": hx("k")}]
+        f.raw["operators"].append(scan)
+        plain = copy.deepcopy(f.raw)
+        join = f.wrap("Join", outer | {"3": outer["0"]}, {"keys": [{"left": "1", "right": "3", "equal_nulls": False}],
+                      "predicates": [], "join_kind": "Inner", "preserve_input_order": False}, extra_inputs=["probe"])
+        expected = f.raw
+        f.raw = plain
+        f.expressions = plain["expressions"]
+        f.scope = {"3": outer["0"], "4": outer["1"]}
+        f.raw["operators"].append(f.op("bind", "AddDependencies", ["probe"], row_type(f.scope),
+                                       {"dependencies": [{"local": "4", "outer": "2", "type": data_type()}]}, []))
+        predicate = f.lambda_(lambda row: f.call("==", [f.member(row, "3"), f.member(row, "4")], data_type("Bool")),
+                              data_type("Bool"))
+        f.raw["operators"].append(f.op("match", "Filter", ["bind"], row_type(f.scope), {"partially_pushed_down": False},
+                                       [{"role": "predicate", "root": predicate}]))
+        dependent = f.wrap("DependentJoin", outer | f.scope, {"dependencies": [{"outer": "2", "domain": "1"}]},
+                           extra_inputs=["match"])
+        self.assertEqual(self.verdict(expected, f.raw), "VERIFIED_BOUNDED")
+        dependent["fields"]["dependencies"][0]["domain"] = "0"
+        self.assertEqual(self.verdict(expected, f.raw), "COUNTEREXAMPLE")
+
+    def test_double_literal_cast_and_integral_average(self):
+        f = Fixture()
+        def floating_sum(row):
+            number = f.call("Double", [f.expr("Atom", "-0.0")], data_type("Double"))
+            converted = f.call("Convert", [f.member(row, "0"), f.expr("Atom", "Double")], data_type("Double"))
+            return f.call("+", [number, converted], data_type("Double"))
+        mapped = f.wrap("Map", f.scope | {"2": ("Double", False)}, {"need_to_push": False, "definitions": [
+            {"output": "2", "expression": f.lambda_(floating_sum, data_type("Double"))}]})
+        f.raw["operators"][0]["fields"]["columns"] = [{"id": "2", "label_hex": hx("a")}]
+        self.assertEqual(self.verdict(f.raw, f.raw), "VERIFIED_BOUNDED")
+        expression = lower(f.raw)["plan"]["nodes"][-2]["columns"][-1]["expression"]
+        self.assertEqual(expression["left"]["value"]["bits"], "8000000000000000")
+        mapped.update(kind="Aggregate", native_kind=7, type=row_type({"2": ("Double", True)}),
+                      fields={"phase": "Undefined", "keys": [], "pushed_to_olap": False, "distinct_all": False,
+                              "traits": [{"input": "1", "output": "2", "function": "avg", "distinct": False, "unwrap": False}]})
+        self.assertEqual(self.verdict(f.raw, f.raw), "VERIFIED_BOUNDED")
 
     def test_limit_top_sort_and_unannotated_offset(self):
         fixture = Fixture(nullable=True)

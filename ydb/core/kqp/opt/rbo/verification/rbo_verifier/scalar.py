@@ -8,7 +8,7 @@ from typing import Mapping, TypeAlias
 from . import decimal, floating, smt, stable_pickle
 from .ir import Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
-from .types import BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, VOID, family, integer_bounds, integer_width, is_scalar_type
+from .types import BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, MICROS_PER_UNIT, VOID, family, integer_bounds, integer_width, is_scalar_type
 
 
 DecimalSumState = decimal.DecimalSumState
@@ -354,6 +354,17 @@ class Encoder:
                 expression.args[1], row, bindings, relational_values
             )
             operand_is_null = smt.or_(left.is_null, right.is_null)
+            if expression.result_type in MICROS_PER_UNIT:
+                # MiniKQL computes in microseconds, checks the scaled result,
+                # then truncates to the declared unit. Negative dates fail
+                # before truncation even if they are less than one day early.
+                output_type = expression.result_type
+                lhs = smt.mul(left.value, smt.int_value(MICROS_PER_UNIT[left.type]))
+                rhs = smt.mul(right.value, smt.int_value(MICROS_PER_UNIT[right.type]))
+                micros = smt.add(lhs, rhs) if expression.kind == "add" else smt.sub(lhs, rhs)
+                scaled_domain = "Interval" if output_type == "Interval" else "Timestamp"
+                is_null = smt.or_(operand_is_null, smt.not_(date_domain(micros, scaled_domain)))
+                return Value(output_type, is_null, smt.div(micros, MICROS_PER_UNIT[output_type]))
             if expression.result_type == DOUBLE:
                 if self.binary64 is None:
                     raise smt.SmtError("floating arithmetic requires explicit binary64 semantic mode")

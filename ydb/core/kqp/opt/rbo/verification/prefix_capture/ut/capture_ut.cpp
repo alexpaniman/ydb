@@ -51,6 +51,29 @@ NJson::TJsonValue Manifest(const TCaptureOutput& capture) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TRBOPrefixCapture) {
+    Y_UNIT_TEST(StageCaptureRequiresBothBoundariesForEveryRoot) {
+        TVector<TRBOSemanticSnapshotBoundaryResultV1> boundaries;
+        for (bool initial : {true, false}) {
+            for (ui32 i = 0; i < 2; ++i) {
+                auto result = Unsupported(initial ? ERBOSemanticSnapshotBoundaryV1::Initial
+                    : ERBOSemanticSnapshotBoundaryV1::TransformationPrefix, "semantic exporter rejected this shape", {});
+                result.RootCount = 2;
+                result.RootOrdinal = i;
+                result.NativeStructureJson = "{}";
+                if (!initial) {
+                    result.CompletedStage = "Pruning I";
+                }
+                boundaries.push_back(std::move(result));
+            }
+        }
+        ValidateStageCapture("Pruning I", boundaries);
+        UNIT_ASSERT_EXCEPTION(ValidateStageCapture("Pruning II", boundaries), yexception);
+        boundaries.back().RootOrdinal = 0;
+        UNIT_ASSERT_EXCEPTION(ValidateStageCapture("Pruning I", boundaries), yexception);
+        boundaries.pop_back();
+        UNIT_ASSERT_EXCEPTION(ValidateStageCapture("Pruning I", boundaries), yexception);
+    }
+
     Y_UNIT_TEST(ClassifiesAndRendersCapturedPrefix) {
         auto output = ClassifyCapture(2, false, {
             Supported(ERBOSemanticSnapshotBoundaryV1::Initial, "initial"),

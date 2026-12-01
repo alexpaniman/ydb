@@ -88,6 +88,32 @@ void ValidateOutput(const TCaptureOutput& capture) {
 
 } // namespace
 
+void ValidateStageCapture(TStringBuf stage,
+    const TVector<TRBOSemanticSnapshotBoundaryResultV1>& boundaries)
+{
+    const size_t roots = boundaries.size() / 2;
+    if (stage.empty() || !roots || boundaries.size() % 2) {
+        ythrow yexception() << "missing initial or stage boundaries for " << stage;
+    }
+    // The optimizer freezes every initial root before processing any candidate.
+    for (size_t i = 0; i < roots; ++i) {
+        const auto& initial = boundaries[i];
+        const auto& candidate = boundaries[roots + i];
+        if (initial.Boundary != ERBOSemanticSnapshotBoundaryV1::Initial ||
+            candidate.Boundary != ERBOSemanticSnapshotBoundaryV1::TransformationPrefix ||
+            !initial.CompletedStage.empty() || candidate.CompletedStage != stage ||
+            initial.RootOrdinal != i || candidate.RootOrdinal != i ||
+            initial.RootCount != roots || candidate.RootCount != roots ||
+            initial.ResultCount != candidate.ResultCount || initial.ResultOrdinal != candidate.ResultOrdinal ||
+            initial.NativeStructureJson.empty() || candidate.NativeStructureJson.empty() ||
+            !initial.NativeStructureError.empty() || !candidate.NativeStructureError.empty())
+        {
+            ythrow yexception() << "incomplete native stage capture for root " << i << " after " << stage;
+        }
+        ValidateEvents(candidate.TransformationEvents, candidate.TransformationEvents.size());
+    }
+}
+
 TCaptureOutput ClassifyCapture(
     ui64 requestedOrdinal,
     bool preparationSucceeded,

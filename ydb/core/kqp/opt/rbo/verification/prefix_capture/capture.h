@@ -29,6 +29,9 @@ TCaptureOutput ClassifyCapture(
     TVector<TRBOSemanticSnapshotBoundaryResultV1> boundaries,
     TStringBuf preparationIssues = {});
 
+void ValidateStageCapture(TStringBuf stage,
+    const TVector<TRBOSemanticSnapshotBoundaryResultV1>& boundaries);
+
 TStringBuf StatusName(ECaptureStatus status) noexcept;
 TStringBuf EventKindName(ERBOTransformationEventKindV1 kind);
 TString RenderManifest(const TCaptureOutput& capture);

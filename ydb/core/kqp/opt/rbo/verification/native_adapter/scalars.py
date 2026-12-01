@@ -2,12 +2,14 @@
 
 from dataclasses import dataclass
 from datetime import date
+import math
 import re
+import struct
 
 from rbo_verifier import decimal
 from rbo_verifier.types import (
     DATE_TIME_BOUNDS, INTEGER_TYPES, STABLE_PICKLE_TYPES, equality_comparison_compatible, integer_bounds,
-    is_decimal_type, ordering_comparison_compatible,
+    is_decimal_type, ordering_comparison_compatible, temporal_arithmetic,
 )
 
 from .archive import AdapterError, require
@@ -38,7 +40,13 @@ def _boolean_call(name, args):
 def _comparison(name, args):
     equality = name in {"==", "!=", "IsNotDistinctFrom"}
     compatible = equality_comparison_compatible if equality else ordering_comparison_compatible
-    require(len(args) == 2 and compatible(args[0].type, args[1].type), "unsupported comparison operands")
+    require(len(args) == 2, "comparison needs two operands")
+    if any(arg.type == "Double" for arg in args):
+        require(name != "IsNotDistinctFrom" and all(arg.type == "Double" or arg.type in INTEGER_TYPES for arg in args),
+                "unsupported binary64 comparison operands")
+        args = [numeric_cast("Convert", arg, ("Double", arg.nullable)) for arg in args]
+    else:
+        require(compatible(args[0].type, args[1].type), "unsupported comparison operands")
     expression = {"kind": "eq" if equality else {"<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}[name],
                   "left": args[0].expression, "right": args[1].expression}
     if name == "IsNotDistinctFrom":
@@ -56,6 +64,15 @@ def _exists(name, args):
 
 
 def _arithmetic(name, args):
+    require(len(args) == 2, "arithmetic needs two operands")
+    operation = {"+": "add", "-": "sub", "*": "mul", "/": "div",
+                 "DecimalMul": "mul", "DecimalDiv": "div"}[name]
+    temporal = temporal_arithmetic(operation, args[0].type, args[1].type)
+    if temporal is not None:
+        result_type, can_overflow = temporal
+        nullable = can_overflow or any(arg.nullable for arg in args)
+        return Scalar({"kind": operation, "type": result_type, "nullable": nullable,
+                       "left": args[0].expression, "right": args[1].expression}, result_type, nullable)
     if name in {"DecimalMul", "DecimalDiv"}:
         require(len(args) == 2 and is_decimal_type(args[0].type) and
                 (args[1].type == args[0].type or args[1].type in INTEGER_TYPES), "invalid Decimal arithmetic")
@@ -65,10 +82,10 @@ def _arithmetic(name, args):
                       args[0].type, nullable)
     require(len(args) == 2 and args[0].type == args[1].type, "arithmetic operand types differ")
     scalar_type = args[0].type
-    require(scalar_type in INTEGER_TYPES or (name in {"+", "-"} and is_decimal_type(scalar_type)),
+    require(scalar_type == "Double" or scalar_type in INTEGER_TYPES or (name in {"+", "-"} and is_decimal_type(scalar_type)),
             "unsupported arithmetic operand type")
-    nullable = name == "/" or any(arg.nullable for arg in args)
-    return Scalar({"kind": {"+": "add", "-": "sub", "*": "mul", "/": "div"}[name], "type": scalar_type,
+    nullable = (name == "/" and scalar_type in INTEGER_TYPES) or any(arg.nullable for arg in args)
+    return Scalar({"kind": operation, "type": scalar_type,
                    "nullable": nullable, "left": args[0].expression, "right": args[1].expression},
                   scalar_type, nullable)
 
@@ -109,6 +126,9 @@ def numeric_cast(callable_name, source, target):
         return source
     if name == source.type and nullable:
         return _just("Just", [source])
+    if name == "Double" and source.type in INTEGER_TYPES and nullable == source.nullable:
+        return Scalar({"kind": "cast_double", "arg": source.expression, "source_type": source.type,
+                       "type": name, "nullable": nullable}, *target)
     if callable_name == "SafeCast" and source.type in {"String", "Utf8"} and nullable and source.expression["kind"] == "literal":
         text = source.expression["value"]
         if name == "Date" and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
@@ -168,6 +188,15 @@ def decimal_literal(text, scalar_type):
     if value == 10**spec.precision:
         return infinity
     return {"kind": "finite", "scaled": str(-value if text.startswith("-") else value)}
+
+
+def double_literal(text):
+    # Preserve the sign of zero. NaN payload spellings require a native parser.
+    require(re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text),
+            "unsupported binary64 literal spelling")
+    number = float(text)
+    require(math.isfinite(number), "out-of-range binary64 literal")
+    return {"bits": struct.pack(">d", number).hex()}
 
 
 def bool_xor(name, args):

@@ -10,6 +10,8 @@ VOID = "Void"
 # Mirrors NYql::NUdf::MAX_DATE.  Date is an unsigned day-since-epoch value and
 # this upper bound is non-inclusive.
 MAX_DATE = 49_673
+MICROS_PER_UNIT = {"Date": 86_400_000_000, "Datetime": 1_000_000, "Timestamp": 1, "Interval": 1}
+MAX_TIMESTAMP = MAX_DATE * MICROS_PER_UNIT["Date"]
 # Inclusive lower and exclusive upper bounds, mirroring udf_data_type.h.
 # Date/Datetime/Timestamp use unsigned epoch days/seconds/microseconds;
 # Timestamp64 uses signed microseconds and has a distinct, wider domain.
@@ -17,9 +19,21 @@ MAX_DATE = 49_673
 DATE_TIME_BOUNDS = {
     DATE: (0, MAX_DATE),
     "Datetime": (0, MAX_DATE * 86_400),
-    "Timestamp": (0, MAX_DATE * 86_400_000_000),
+    "Timestamp": (0, MAX_TIMESTAMP),
+    "Interval": (1 - MAX_TIMESTAMP, MAX_TIMESTAMP),
     "Timestamp64": (-4_611_669_897_600_000_000, 4_611_669_811_200_000_000),
 }
+
+
+def temporal_arithmetic(operation: str, left: str, right: str) -> tuple[str, bool] | None:
+    """MiniKQL overload result and whether arithmetic itself can produce NULL."""
+    if operation not in {"add", "sub"} or left not in MICROS_PER_UNIT or right not in MICROS_PER_UNIT:
+        return None
+    if right == "Interval":
+        return left, True
+    if left == "Interval":
+        return (right, True) if operation == "add" else None
+    return ("Interval", False) if operation == "sub" else None
 
 INTEGER_TYPES = frozenset(
     {

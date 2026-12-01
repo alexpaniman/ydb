@@ -26,17 +26,37 @@ the current source rather than a stale local `.pyc`. Direct library imports use
 ordinary Python import behavior; provenance-sensitive callers must likewise
 use a clean interpreter/cache.
 
+To collect original and post-rewrite trees for every root of each TPC-H query
+in one schema/server session, invoke the compiled capture tool once:
+
+```bash
+data=ydb/core/kqp/ut/rbo/data
+capture=ydb/core/kqp/opt/rbo/verification/prefix_capture/bin/kqp_rbo_prefix_capture
+"$capture" --schema "$data/schema/tpch.sql" --query-dir "$data/yql-tpch" \
+  --benchmark-column-store --rbo-stop-after-stage 'Pruning I' \
+  --rbo-transformation-prefix-output /persistent/tpch-pruning-i
+```
+
+Use `schema/tpcds.sql` and `yql-tpcds` for TPC-DS. Each query's `attempt.json`
+records root and result ordinals, preparation issues, the completed stage and
+the transformation count. A diagnostic stop ends preparation before physical
+execution. Pair archives by root ordinal. Evaluate each original root against
+its matching candidate under that original root's observation.
+
 Logical operators include Read, Filter, Map, Join, Limit, Root, unit EmptySource,
 Sort/TopSort, Aggregate, GroupingSets, UnionAll, Replicate ports and packed
-CBOTree nodes. The adapter also handles rank and selected whole-partition
+CBOTree nodes. DependentJoin can bind a domain row to a scan or unit source
+through scalar maps, filters and local captures. The adapter also handles rank and selected whole-partition
 Decimal windows, full-key index point lookup and the kernel's supported
 subplan shapes. Scalar, IN and EXISTS bindings carry their consumer scope.
-Correlated scalar aggregates keep the outer column identity when the inner
+Correlated EXISTS filters and scalar aggregates keep the outer column identity when the inner
 binding uses a different name. The kernel checks each inferred operator schema
 against the native annotation.
 
 Scalar handlers cover Boolean, fixed-width integers, String/Utf8, temporal
-literals and Decimal. They preserve optional values, lexical IfPresent arguments,
+arithmetic with microsecond intervals, and Decimal. Binary64 expressions, integral
+AVG and sample variance use the kernel’s explicit binary64 abstraction. An
+abstract mismatch produces UNKNOWN. They preserve optional values, lexical IfPresent arguments,
 external parameters, supported SqlIn collections and checked numeric casts.
 Physical stages, effects and unsupported expressions cause an explicit error.
 
