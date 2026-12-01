@@ -6,18 +6,35 @@ for diagnostic transformation pairs, not physical endpoint equivalence.
 """
 
 from dataclasses import dataclass
+import re
 
-from rbo_verifier.ir import parse_snapshot
-from rbo_verifier.types import INTEGER_TYPES, integer_bounds
+from rbo_verifier import decimal
+from rbo_verifier.ir import parse_snapshot_with_schemas
+from rbo_verifier.types import (
+    DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, equality_comparison_compatible,
+    integer_bounds, is_decimal_type, ordering_comparison_compatible,
+)
 
 from .archive import AdapterError, NativeArchive, array, boolean, keys, require, string, unhex
 
 
 SCOPE = "OPTIMIZER_TRANSFORMATION_PAIR"
-SCALARS = INTEGER_TYPES | {"Bool"}
+SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool"}
 # Schema-v1 producer's EOperator IDs. Enum changes need an explicit adapter
 # review; a contradictory display name must not reinterpret another operator.
-NATIVE_KINDS = {"Read": 1, "Map": 2, "Filter": 4, "Root": 17}
+NATIVE_KINDS = {
+    "EmptySource": 0, "Read": 1, "Map": 2, "Filter": 4, "Join": 5,
+    "Aggregate": 7, "Limit": 10, "Sort": 11, "TopSort": 11, "UnionAll": 12, "Root": 17,
+}
+JOIN_KINDS = {
+    "Cross": "cross", "Inner": "inner", "Left": "left", "Right": "right", "Full": "full",
+    "LeftSemi": "left_semi", "RightSemi": "right_semi", "LeftOnly": "left_anti",
+    "RightOnly": "right_anti", "Exclusion": "exclusion",
+}
+
+
+def supported_type(name):
+    return name in SCALARS or is_decimal_type(name)
 
 
 @dataclass(frozen=True)
@@ -35,7 +52,7 @@ def scalar_type(raw):
     require(raw is not None, "missing scalar annotation")
     nullable = raw["kind"] == 8
     item = raw["item"] if nullable else raw
-    require(item["kind"] == 6 and item["text"] in SCALARS, "unreviewed scalar type")
+    require(item["kind"] == 6 and supported_type(item["text"]), "unreviewed scalar type")
     if nullable:
         require(raw["text"] in {f"Optional<{item['text']}>", f"{item['text']}?"},
                 "Optional type text/structure disagree")
@@ -55,7 +72,7 @@ def struct_type(raw):
 
 def _boolean_call(name, args):
     require(all(arg.type == "Bool" for arg in args), f"{name} requires Bool operands")
-    require(len(args) == 1 if name == "Not" else len(args) >= 2,
+    require(len(args) == 1 if name == "Not" else len(args) >= 1,
             f"invalid {name} arity")
     if name == "Not":
         expression = {"kind": "not", "arg": args[0].expression}
@@ -65,12 +82,15 @@ def _boolean_call(name, args):
 
 
 def _comparison(name, args):
-    require(len(args) == 2 and args[0].type == args[1].type,
-            "comparison requires two operands of the same reviewed type")
-    require(name in {"==", "!="} or args[0].type in INTEGER_TYPES,
-            "ordered comparison requires integers")
-    expression = {"kind": {"==": "eq", "!=": "eq", "<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}[name],
+    equality = name in {"==", "!=", "IsNotDistinctFrom"}
+    compatible = equality_comparison_compatible if equality else ordering_comparison_compatible
+    require(len(args) == 2 and compatible(args[0].type, args[1].type), "unsupported comparison operands")
+    expression = {"kind": "eq" if equality else {"<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}[name],
                   "left": args[0].expression, "right": args[1].expression}
+    if name == "IsNotDistinctFrom":
+        require(args[0].type == args[1].type or not any(is_decimal_type(arg.type) for arg in args),
+                "null-safe Decimal equality requires the same type")
+        return Scalar({**expression, "null_safe": True}, "Bool", False)
     if name == "!=":
         expression = {"kind": "not", "arg": expression}
     return Scalar(expression, "Bool", any(arg.nullable for arg in args))
@@ -79,6 +99,71 @@ def _comparison(name, args):
 def _exists(name, args):
     require(len(args) == 1, "Exists requires one operand")
     return Scalar({"kind": "exists", "arg": args[0].expression}, "Bool", False)
+
+
+def _arithmetic(name, args):
+    require(len(args) == 2 and args[0].type == args[1].type, "arithmetic operand types differ")
+    scalar_type = args[0].type
+    require(scalar_type in INTEGER_TYPES or (name in {"+", "-"} and is_decimal_type(scalar_type)),
+            "unsupported arithmetic operand type")
+    nullable = name == "/" or any(arg.nullable for arg in args)
+    return Scalar({"kind": {"+": "add", "-": "sub", "*": "mul", "/": "div"}[name], "type": scalar_type,
+                   "nullable": nullable, "left": args[0].expression, "right": args[1].expression},
+                  scalar_type, nullable)
+
+
+def _conditional(name, args):
+    require(len(args) == 3 and args[0].signature == ("Bool", False) and args[1].type == args[2].type,
+            "If needs a Bool condition and matching branch types")
+    condition, success, failure = args
+    nullable = success.nullable or failure.nullable
+    return Scalar({"kind": "if", "condition": condition.expression, "then": success.expression,
+                   "else": failure.expression, "type": success.type, "nullable": nullable}, success.type, nullable)
+
+
+def _just(name, args):
+    require(len(args) == 1 and not args[0].nullable, "nested optional is unsupported")
+    value = args[0]
+    return _conditional("If", [
+        Scalar({"kind": "literal", "type": "Bool", "value": True}, "Bool", False),
+        value, Scalar({"kind": "null", "type": value.type}, value.type, True),
+    ])
+
+
+def _coalesce(name, args):
+    require(len(args) == 2 and args[0].nullable and args[0].type == args[1].type,
+            "Coalesce needs an optional and a matching fallback")
+    value, fallback = args
+    present = Scalar({"kind": "bound", "depth": 0}, value.type, False)
+    if fallback.nullable:
+        present = _just("Just", [present])
+    return Scalar({"kind": "if_present", "optional": value.expression, "present": present.expression,
+                   "missing": fallback.expression, "type": value.type, "nullable": fallback.nullable},
+                  value.type, fallback.nullable)
+
+
+def decimal_literal(text, scalar_type):
+    spec = decimal.parse_type(scalar_type)
+    special = text.lower().lstrip("+-")
+    if re.fullmatch(r"[+-]?(?:inf|nan)", text, re.IGNORECASE | re.ASCII):
+        if special == "nan":
+            return {"kind": "nan"}
+        return {"kind": "neg_inf" if text.startswith("-") else "pos_inf"}
+    require(re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", text),
+            "unsupported Decimal literal spelling")
+    whole, _, fraction = text.lstrip("+-").partition(".")
+    whole = whole.lstrip("0")
+    infinity = {"kind": "neg_inf" if text.startswith("-") else "pos_inf"}
+    if len(whole) > spec.precision - spec.scale:
+        return infinity
+    digits = whole + fraction[:spec.scale].ljust(spec.scale, "0")
+    value = int(digits or "0")
+    rest = fraction[spec.scale:]
+    if rest and (rest[0] > "5" or (rest[0] == "5" and (value % 2 or rest[1:].strip("0")))):
+        value += 1
+    if value == 10**spec.precision:
+        return infinity
+    return {"kind": "finite", "scaled": str(-value if text.startswith("-") else value)}
 
 
 def bool_xor(name, args):
@@ -90,15 +175,16 @@ def bool_xor(name, args):
     require(len(args) == 2 and all(arg.signature == ("Bool", False) for arg in args),
             "Xor requires two nonnullable Bool operands")
     left, right = (arg.expression for arg in args)
-    return Scalar({"kind": "or", "args": [
-        {"kind": "and", "args": [left, {"kind": "not", "arg": right}]},
-        {"kind": "and", "args": [{"kind": "not", "arg": left}, right]},
-    ]}, "Bool", False)
+    return Scalar({"kind": "not", "arg": {"kind": "eq", "left": left, "right": right}}, "Bool", False)
 
 
 DEFAULT_SCALAR_HANDLERS = {
     **{name: _boolean_call for name in ("And", "Or", "Not")},
-    **{name: _comparison for name in ("==", "!=", "<", "<=", ">", ">=")},
+    **{name: _comparison for name in ("==", "!=", "<", "<=", ">", ">=", "IsNotDistinctFrom")},
+    **{name: _arithmetic for name in ("+", "-", "*", "/")},
+    "If": _conditional,
+    "Just": _just,
+    "Coalesce": _coalesce,
     "Exists": _exists,
     "Xor": bool_xor,
 }
@@ -114,9 +200,9 @@ class Lowerer:
         self.reachable = set()
         self.scalar_budget = 0
 
-    def safe(self, node):
+    def safe(self, node, *, unordered=False):
         require(not node["has_result"] and not node["position_aware"] and not node["has_side_effects"]
-                and node["cse_safe"] and not node["unordered_children"], "unsafe scalar metadata")
+                and node["cse_safe"] and (unordered or not node["unordered_children"]), "unsafe scalar metadata")
         if node["kind"] == "Argument":
             require(not node["used_in_depends_on"], "DependsOn row arguments are unsupported")
 
@@ -130,9 +216,9 @@ class Lowerer:
         self.scalar_budget += 1
         require(depth <= 64 and self.scalar_budget <= 4096, "scalar lowering budget exceeded")
         node = self.archive.expressions[node_id]
-        self.safe(node)
         require(node["kind"] == "Callable", "free argument or non-callable scalar")
         name = unhex(node["content_hex"])
+        self.safe(node, unordered=name in {"==", "!=", "And", "Or"})
         children = node["children"]
         annotated = scalar_type(node["type"])
         if name == "Member":
@@ -141,19 +227,27 @@ class Lowerer:
             column = self.atom(children[1])
             require(column in scope, "Member references an absent input IU")
             result = Scalar({"kind": "column", "column": column}, *scope[column])
+        elif name == "Decimal":
+            require(len(children) == 3 and not annotated[1], "invalid Decimal literal")
+            text, precision, scale = (self.atom(child) for child in children)
+            require(annotated[0] == f"Decimal({precision},{scale})", "Decimal literal parameters differ")
+            result = Scalar({"kind": "literal", "type": annotated[0], "value": decimal_literal(text, annotated[0])},
+                            *annotated)
         elif name in SCALARS:
             require(len(children) == 1 and annotated == (name, False), "literal type/arity mismatch")
             text = self.atom(children[0])
             if name == "Bool":
                 require(text in {"true", "false"}, "invalid Bool literal")
                 value = text == "true"
+            elif name in STRING_TYPES:
+                value = text
             else:
                 try:
                     value = int(text)
                 except ValueError as error:
                     raise AdapterError("invalid integer literal") from error
                 require(text == str(value), "integer literal must be canonical decimal")
-                lower, upper = integer_bounds(name)
+                lower, upper = DATE_TIME_BOUNDS[name] if name in DATE_TIME_BOUNDS else integer_bounds(name)
                 require(lower <= value < upper, "integer literal outside storage domain")
             result = Scalar({"kind": "literal", "type": name, "value": value}, name, False)
         else:
@@ -164,7 +258,7 @@ class Lowerer:
         require(result.signature == annotated, f"{name} result annotation disagrees with its semantics")
         return result
 
-    def expression(self, root, scope):
+    def lambda_body(self, root):
         require(root is not None, "missing native expression")
         node = self.archive.expressions[root]
         self.safe(node)
@@ -178,8 +272,12 @@ class Lowerer:
         self.safe(argument)
         require(argument["kind"] == "Argument" and argument["argument_index"] == 0,
                 "invalid row argument")
+        return node, argument, node["children"][1]
+
+    def expression(self, root, scope):
+        node, argument, body = self.lambda_body(root)
         require(struct_type(argument["type"]) == scope, "row argument annotation differs from input schema")
-        result = self.scalar(node["children"][1], argument_id, scope)
+        result = self.scalar(body, argument["id"], scope)
         if node["type"] is not None:
             require(scalar_type(node["type"]) == result.signature, "lambda result annotation differs from body")
         return result
@@ -189,6 +287,109 @@ class Lowerer:
         require(result.keys() == set(required), f"unexpected expression roles for {node['kind']}")
         return result
 
+    def count(self, expression, scope):
+        # RBO can leave a TopSort limit or a Limit offset unannotated. The
+        # closed Uint64 literal constructor fully determines its own type.
+        node, argument, body_id = self.lambda_body(expression)
+        body = self.archive.expressions[body_id]
+        self.safe(body)
+        require(body["kind"] == "Callable" and unhex(body["content_hex"]) == "Uint64"
+                and len(body["children"]) == 1, "expected a Uint64 literal for count or offset")
+        for typed in (node, body):
+            require(typed["type"] is None or scalar_type(typed["type"]) == ("Uint64", False),
+                    "count or offset annotation differs from Uint64")
+        require(argument["type"] is None or struct_type(argument["type"]) == scope, "count row scope differs")
+        text = self.atom(body["children"][0])
+        require(re.fullmatch(r"[0-9]{1,20}", text) and int(text) < 1 << 64, "invalid Uint64 count")
+        return {"kind": "literal", "type": "Uint64", "value": int(text)}
+
+    def join(self, node, left, right):
+        fields = node["fields"]
+        keys(fields, {"keys", "predicates", "join_kind", "preserve_input_order"})
+        require(fields["preserve_input_order"] is False, "join evaluation dependency is unsupported")
+        native_kind = string(fields["join_kind"])
+        require(native_kind in JOIN_KINDS, f"unsupported join kind {native_kind}")
+        self.roles(node, set())
+        predicates = array(fields["predicates"])
+        require(not predicates or left.keys().isdisjoint(right), "ambiguous column in join predicate")
+        scope = left | right
+        conditions = []
+        for root in predicates:
+            require(string(root) in self.archive.expressions, "dangling join predicate")
+            value = self.expression(root, scope)
+            require(value.type == "Bool", "join predicate must be Bool")
+            conditions.append(value.expression)
+        predicate = {"kind": "literal", "type": "Bool", "value": True}
+        if conditions:
+            predicate = conditions[0] if len(conditions) == 1 else {"kind": "and", "args": conditions}
+        key_pairs = array(fields["keys"])
+        for key in key_pairs:
+            keys(key, {"left", "right", "equal_nulls"})
+        require(native_kind != "Cross" or (not key_pairs and not predicates), "Cross join with keys or filters")
+        return {"op": "join", "left": node["children"][0], "right": node["children"][1],
+                "kind": JOIN_KINDS[native_kind], "keys": key_pairs, "predicate": predicate}
+
+    def analytical(self, node, sources, schema):
+        kind = node["kind"]
+        fields = node["fields"]
+        children = node["children"]
+        if kind == "Join":
+            return self.join(node, *sources)
+        if kind == "UnionAll":
+            keys(fields, {"columns", "ordered"})
+            self.roles(node, set())
+            columns = array(fields["columns"])
+            inputs = [{"node": child, "columns": []} for child in children]
+            output = []
+            for item in columns:
+                keys(item, {"output", "inputs"})
+                output.append(string(item["output"]))
+                require(len(array(item["inputs"])) == len(inputs), "UnionAll mapping arity differs from inputs")
+                for source, column in zip(inputs, item["inputs"]):
+                    source["columns"].append(string(column))
+            return {"op": "union_all", "inputs": inputs, "output": output, "ordered": boolean(fields["ordered"])}
+        if kind == "EmptySource":
+            keys(fields, set())
+            roles = self.roles(node, {"input"})
+            require(not schema and roles["input"] is None, "external EmptySource input is unsupported")
+            return {"op": "empty_source"}
+        phases = {"Undefined": "undefined", "Intermediate": "intermediate", "Final": "final"}
+        phase = fields.get("phase")
+        require(phase in phases, f"unsupported {kind} phase")
+        result = {"input": children[0], "phase": phases[phase]}
+        if kind == "Aggregate":
+            keys(fields, {"phase", "keys", "traits", "pushed_to_olap", "distinct_all"})
+            self.roles(node, set())
+            require(fields["pushed_to_olap"] is False, "pushed aggregation needs storage semantics")
+            traits = []
+            for trait in array(fields["traits"]):
+                keys(trait, {"function", "input", "output", "distinct", "unwrap"})
+                output = string(trait["output"])
+                require(output in schema, "aggregation output is absent")
+                require(trait["function"] in {"count", "sum", "min", "max", "distinct"},
+                        f"unreviewed aggregate function {trait['function']!r}")
+                scalar_type, nullable = schema[output]
+                traits.append({**trait, "type": scalar_type, "nullable": nullable})
+            return {**result, "op": "aggregate", "keys": array(fields["keys"]), "aggregates": traits,
+                    "distinct_all": boolean(fields["distinct_all"])}
+        if kind == "Limit":
+            keys(fields, {"phase"})
+            roles = self.roles(node, {"count", "offset"})
+            return {**result, "op": "limit", "count": self.count(roles["count"], sources[0]),
+                    "offset": None if roles["offset"] is None else self.count(roles["offset"], sources[0])}
+        keys(fields, {"phase", "order"})
+        roles = self.roles(node, {"limit"})
+        require((roles["limit"] is not None) == (kind == "TopSort"), "sort kind and limit disagree")
+        order = []
+        for key in array(fields["order"]):
+            keys(key, {"column", "ascending", "nulls_first"})
+            boolean(key["nulls_first"])
+            ascending = boolean(key["ascending"])
+            # Native Sort and WideSort pass only the direction to the comparator.
+            order.append({"column": string(key["column"]), "ascending": ascending, "nulls_first": ascending})
+        return {**result, "op": "sort", "order": order,
+                "limit": self.count(roles["limit"], sources[0]) if kind == "TopSort" else None}
+
     def operator(self, node_id):
         if node_id in self.schemas:
             return self.schemas[node_id]
@@ -197,11 +398,16 @@ class Lowerer:
         require(node["complete"] and node["stage_id"] is None and not node["physical_properties_present"],
                 "incomplete or physically assigned operator")
         kind = node["kind"]
-        require(kind in {"Root", "Read", "Filter", "Map"}, f"unsupported native operator {kind}")
+        require(kind in NATIVE_KINDS, f"unsupported native operator {kind}")
         require(node["native_kind"] == NATIVE_KINDS[kind], "native operator kind/name disagree")
         children = node["children"]
-        require(len(children) == (0 if kind == "Read" else 1), f"invalid {kind} child count")
-        source = self.operator(children[0]) if children else None
+        if kind == "UnionAll":
+            require(len(children) >= 2, "UnionAll needs at least two inputs")
+        else:
+            arity = {"Read": 0, "EmptySource": 0, "Join": 2}.get(kind, 1)
+            require(len(children) == arity, f"invalid {kind} child count")
+        sources = [self.operator(child) for child in children]
+        source = sources[0] if sources else None
         fields = node["fields"]
         if kind == "Read":
             keys(fields, {"storage_type", "sort_direction", "table_identity", "columns", "has_range_info"})
@@ -223,7 +429,7 @@ class Lowerer:
                 require(name in catalog_columns, "read column absent from catalog")
                 require(self.archive.registry[item["id"]]["column_hex"] == item["column_hex"], "read registry column differs")
                 column = catalog_columns[name]
-                require(column["type"] in SCALARS and type(column["nullable"]) is bool, "unreviewed read column type")
+                require(supported_type(column["type"]) and type(column["nullable"]) is bool, "unreviewed read column type")
                 schema[item["id"]] = column["type"], column["nullable"]
                 columns.append({"source": name, "output": item["id"]})
             semantic = {"id": node_id, "op": "scan", "table": table["name"], "columns": columns, "pushed_limit": None}
@@ -251,7 +457,7 @@ class Lowerer:
                 schema[output] = value.signature
             require(columns, "empty Map projection is outside this adapter")
             semantic = {"id": node_id, "op": "project", "input": children[0], "columns": columns, "ordered": False}
-        else:
+        elif kind == "Root":
             require(node_id == self.raw["root"], "nested Root is unsupported")
             keys(fields, {"columns", "query_columns_hex"})
             self.roles(node, {"source_root"})
@@ -271,6 +477,10 @@ class Lowerer:
                 columns.append({"output": output, "expression": {"kind": "column", "column": item["id"]}})
             require(columns, "root output must not be empty")
             semantic = {"id": node_id, "op": "project", "input": children[0], "columns": columns, "ordered": True}
+        else:
+            schema = row_type(node["type"])
+            require(schema.keys() <= self.archive.registry.keys(), f"{kind} has an unregistered output IU")
+            semantic = {"id": node_id, **self.analytical(node, sources, schema)}
         if kind != "Root":
             require(row_type(node["type"]) == schema, f"{kind} native output annotation differs from derived schema")
         self.nodes.append(semantic)
@@ -301,7 +511,10 @@ class Lowerer:
                     "stage_graph": None}
         # The existing strict IR validator is a second check on every resulting
         # type, symbol, catalog fact, and operator combination.
-        parse_snapshot(snapshot)
+        _, inferred = parse_snapshot_with_schemas(snapshot)
+        for node_id, columns in inferred.items():
+            require({name: (column.type, column.nullable) for name, column in columns.items()} == self.schemas[node_id],
+                    f"{node_id} native output annotation differs from semantic operator output")
         return snapshot
 
 

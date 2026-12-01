@@ -1796,6 +1796,12 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
 
 
 def parse_snapshot(value: Any) -> Snapshot:
+    snapshot, _ = parse_snapshot_with_schemas(value)
+    return snapshot
+
+
+def parse_snapshot_with_schemas(value: Any) -> tuple[Snapshot, dict[str, dict[str, Column]]]:
+    """Parse once and expose the inferred columns for native annotation checks."""
     obj = _object(value, "snapshot")
     _keys(obj, {"format", "version", "schema", "plan", "stage_graph"}, "snapshot", {"semantic_mode"})
     semantic_mode = obj.get("semantic_mode")
@@ -1847,8 +1853,7 @@ def parse_snapshot(value: Any) -> Snapshot:
             else _parse_stage_graph(obj["stage_graph"], "snapshot.stage_graph")
         ),
     )
-    validate_snapshot(snapshot)
-    return snapshot
+    return snapshot, validate_snapshot(snapshot)
 
 
 def load_snapshot(path: str | Path) -> Snapshot:

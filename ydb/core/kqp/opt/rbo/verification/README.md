@@ -52,8 +52,8 @@ For structures rejected by the native semantic exporter, the optional
 `--native-structure` capture sidecar preserves typed expression DAGs independently
 of semantic admission. The [Python native adapter](native_adapter/README.md)
 can inspect these archives and add reviewed scalar support without a native
-rebuild. Its first lowering path covers logical Read/Filter/Map/Root plans and
-is explicitly diagnostic. Incomplete operators, physical stages, subplans and
+rebuild. It lowers logical reads, projections, filters, joins, limits and a
+subset of analytical operators for diagnostic comparisons. Incomplete operators, physical stages, subplans and
 effects remain rejected; structural dumps do not constitute proofs. Existing
 complete semantic endpoint snapshots retain the full ordinary verifier path.
 

@@ -26,8 +26,15 @@ the current source rather than a stale local `.pyc`. Direct library imports use
 ordinary Python import behavior; provenance-sensitive callers must likewise
 use a clean interpreter/cache.
 
-The initial adapter accepts only complete logical Read/Filter/Map/Root graphs
-over Boolean and fixed-width integer values. Read ranges/pushdowns, assigned
+The adapter lowers logical Read, Filter, Map, Join, Limit, Root and, with the
+additional native fields, unit EmptySource, Sort/TopSort, Aggregate and UnionAll.
+It preserves join key sides, residual predicates, bag multiplicities, positional
+union mappings, sort directions and literal offsets. Aggregate supports grouping
+and the kernel's admitted count, sum, min, max and DISTINCT forms.
+The kernel checks every operator's inferred columns against its native annotation.
+Scalar support includes Boolean, fixed-width integers, String/Utf8, temporal
+types and Decimal. Arithmetic, comparisons, If, Just and Coalesce use the
+existing typed kernel with explicit nullability. Read ranges/pushdowns, assigned
 physical properties, stages, subplans, effects and unsupported scalar/operator
 shapes are rejected. Native Map appends fresh definitions to the input row. Root
 projection preserves every result position and client label. Captured type

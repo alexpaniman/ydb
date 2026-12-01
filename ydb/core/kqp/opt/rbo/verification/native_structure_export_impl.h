@@ -297,6 +297,19 @@ private:
         target.AppendValue(std::move(item));
     }
 
+    NJson::TJsonValue SortOrder(const TSortIUs& keys) {
+        auto items = JsonArray();
+        for (const auto& [id, order] : keys.Items()) {
+            Charge();
+            auto item = JsonMap();
+            item["column"] = ToString(id);
+            item["ascending"] = order.Ascending;
+            item["nulls_first"] = order.NullsFirst;
+            items.AppendValue(std::move(item));
+        }
+        return items;
+    }
+
     NJson::TJsonValue Operator(const IOperator& source) {
         auto result = JsonMap();
         result["id"] = OperatorIds.at(&source);
@@ -318,6 +331,12 @@ private:
         result["physical_properties_present"] = physical;
         bool complete = !physical;
         switch (source.Kind) {
+            case EOperator::EmptySource: {
+                const auto& empty = static_cast<const TOpEmptySource&>(source);
+                AddExpression(expressions, "input", empty.Input.Get());
+                complete = complete && !empty.Input;
+                break;
+            }
             case EOperator::Root: {
                 result["kind"] = "Root";
                 const auto& root = static_cast<const TOpRoot&>(source);
@@ -420,6 +439,48 @@ private:
                 AddExpression(expressions, "offset", limit.HasOffset() ? limit.GetOffsetCond()->Node.Get() : nullptr);
                 break;
             }
+            case EOperator::Sort: {
+                const auto& sort = static_cast<const TOpSort&>(source);
+                fields["order"] = SortOrder(sort.GetSortElements());
+                fields["phase"] = ToStringPhase(sort.GetSortPhase());
+                AddExpression(expressions, "limit", sort.LimitCond ? sort.LimitCond->Node.Get() : nullptr);
+                break;
+            }
+            case EOperator::Aggregate: {
+                const auto& aggregate = static_cast<const TOpAggregate&>(source);
+                fields["keys"] = Ids(aggregate.GetKeyColumns().Items());
+                fields["phase"] = ToStringPhase(aggregate.GetAggregationPhase());
+                fields["distinct_all"] = aggregate.IsDistinctAll();
+                fields["pushed_to_olap"] = aggregate.IsPushedToOlap();
+                auto traits = JsonArray();
+                for (const auto& [output, trait] : aggregate.GetAggregationTraits().Items()) {
+                    Charge();
+                    CountBytes(trait.AggFunction);
+                    auto item = JsonMap();
+                    item["output"] = ToString(output);
+                    item["input"] = ToString(trait.Input);
+                    item["function"] = trait.AggFunction;
+                    item["distinct"] = trait.Distinct;
+                    item["unwrap"] = trait.Unwrap;
+                    traits.AppendValue(std::move(item));
+                }
+                fields["traits"] = std::move(traits);
+                break;
+            }
+            case EOperator::UnionAll: {
+                const auto& unionAll = static_cast<const TOpUnionAll&>(source);
+                fields["ordered"] = unionAll.Ordered;
+                auto columns = JsonArray();
+                for (const auto& [id, sources] : unionAll.GetColumns().Items()) {
+                    Charge();
+                    auto column = JsonMap();
+                    column["output"] = ToString(id);
+                    column["inputs"] = Ids(sources.Inputs);
+                    columns.AppendValue(std::move(column));
+                }
+                fields["columns"] = std::move(columns);
+                break;
+            }
             case EOperator::Join: {
                 const auto& join = static_cast<const TOpJoin&>(source);
                 fields["join_kind"] = join.JoinKind;
@@ -446,9 +507,6 @@ private:
                 size_t i = 0;
                 for (const auto& expression : source.GetExpressions()) {
                     AddExpression(expressions, TStringBuilder() << "generic_" << i++, expression.get().Node.Get());
-                }
-                if (source.Kind == EOperator::EmptySource) {
-                    AddExpression(expressions, "input", static_cast<const TOpEmptySource&>(source).Input.Get());
                 }
                 break;
             }
