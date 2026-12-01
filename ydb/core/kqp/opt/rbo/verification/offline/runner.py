@@ -22,6 +22,7 @@ SCOPES = {
     "endpoint": None,
     "prefix": "OPTIMIZER_TRANSFORMATION_PREFIX",
     "pair": "OPTIMIZER_TRANSFORMATION_PAIR",
+    "native-pair": "OPTIMIZER_TRANSFORMATION_PAIR",
     "bundle": "BUFFERED_RESULT_BUNDLE",
 }
 EXITS = {"VERIFIED_BOUNDED": 0, "COUNTEREXAMPLE": 1, "SCHEMA_MISMATCH": 1,
@@ -212,8 +213,14 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits) 
         expected = case["inputs"]["observation"]["sha256"]
         if (bounded or "observation_snapshot_sha256" in verdict) and verdict.get("observation_snapshot_sha256") != expected:
             raise OfflineError("pair proof does not identify its original observation snapshot")
-        if status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE"} and verdict.get("observation_kind") not in {"bag", "sequence"}:
-            raise OfflineError("pair proof does not establish its observation kind")
+    if case["scope"] == "native-pair":
+        expected = {role: case["inputs"][role]["sha256"] for role in ("before", "after", "observation")}
+        if (status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE", "SCHEMA_MISMATCH"}
+                or "native_structure_sha256" in verdict) and verdict.get("native_structure_sha256") != expected:
+            raise OfflineError("native pair verdict does not identify its input archives")
+    if (case["scope"] in {"pair", "native-pair"} and status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE"}
+            and verdict.get("observation_kind") not in {"bag", "sequence"}):
+        raise OfflineError("pair proof does not establish its observation kind")
     return verdict
 
 
@@ -260,7 +267,8 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
         # .pyc after a same-size edit within the filesystem's time granularity.
         # An empty, case-private cache prefix forces source reads as well, so
         # the source hashes in this receipt describe the code actually run.
-        arguments = [sys.executable, "-B", "-X", f"pycache_prefix={directory / 'pycache'}", "-m", "rbo_verifier"]
+        arguments = [sys.executable, "-B", "-X", f"pycache_prefix={directory / 'pycache'}", "-m"]
+        arguments.extend(("native_adapter", "verify") if case["scope"] == "native-pair" else ("rbo_verifier",))
         inputs = case["inputs"]
         if case["scope"] == "bundle":
             arguments.extend(("--bundle", str(relative_file(root, inputs["bundle"]["path"]))))
@@ -268,7 +276,7 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
             arguments.extend(str(relative_file(root, inputs[side]["path"])) for side in ("before", "after"))
             if case["scope"] in {"prefix", "pair"}:
                 arguments.append(f"--diagnostic-transformation-{case['scope']}")
-            if case["scope"] == "pair":
+            if case["scope"] in {"pair", "native-pair"}:
                 arguments.extend(("--diagnostic-observation-snapshot", str(relative_file(root, inputs["observation"]["path"]))))
         arguments.extend(("--solver", str(solver), "--rows", str(limits.rows),
                           "--timeout-ms", str(limits.solver_ms), "--construction-timeout-ms", str(limits.construction_ms)))

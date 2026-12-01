@@ -283,10 +283,14 @@ class EndpointBagProbeTests(unittest.TestCase):
 
 
 class EndpointProbeHookTests(unittest.TestCase):
-    def test_only_normal_endpoint_enables_probe(self):
+    def test_endpoint_and_logical_observation_allow_standalone_probe(self):
         with patch.object(verify, "_check_boundary_roles"), patch.object(verify, "_build_problem") as build:
             verify.build_problem(object(), object(), 2)
             self.assertIs(build.call_args.kwargs["allow_endpoint_bag_probe"], True)
+            source = SimpleNamespace(stage_graph=None)
+            verify.build_transformation_pair_problem(source, source, 2, observation_snapshot=source)
+            self.assertIs(build.call_args.kwargs["allow_endpoint_bag_probe"], True)
+            self.assertIs(build.call_args.kwargs["separate_stage_choices"], True)
 
     def test_observers_diagnostics_certificates_and_declined_probe_keep_generic_path(self):
         names = ("before_node_observer", "after_node_observer", "after_edge_observer",
@@ -299,7 +303,7 @@ class EndpointProbeHookTests(unittest.TestCase):
         for enabled, observer, observed_order, declined, certified in cases:
             source = SimpleNamespace(semantic_mode=None)
             enc = SimpleNamespace(register_parameters=Mock(), semantic_mode=None,
-                                  uses_abstract_integral_average=False, parameters={}, list_parameters={})
+                                  uses_abstract_integral_average=False, text_functions={}, parameters={}, list_parameters={})
             exclusion = object()
             roots = iter((object(), object()))
 

@@ -109,11 +109,11 @@ mkdir -p /var/tmp/rbo-native-fixtures/testing_out_stuff
   cd /var/tmp/rbo-native-fixtures
   RBO_BUILD_CPUS=1 python3 "$repository_root/ydb/core/kqp/opt/rbo/verification/tools/run_limited.py" \
     "$repository_root/ydb/core/kqp/opt/rbo/verification/native_cpp_ut/ydb-core-kqp-opt-rbo-verification-native_cpp_ut" \
-    'TNativeSemanticSnapshot::NativeStructure*' 2>&1 | tail -n 100
+    TNativeSemanticSnapshot::NativeStructurePersistsTypedLogicalConformanceFixtures 2>&1 | tail -n 100
 )
 ```
 
-The conformance fixture writes filtered/unfiltered native and semantic JSON pairs
+The conformance fixture writes filtered, unfiltered and analytical native and semantic JSON pairs
 to `testing_out_stuff/native-structure-conformance-*.{native,semantic}.json`.
 Keep these exports and their native source/binary identities for subsequent
 Python adapter checks. The remaining native tests may require additional test

@@ -236,12 +236,20 @@ def window(node, source):
                            "frame": "rows_unbounded_preceding_current_row", "type": "Uint64", "nullable": False}
                           if order else {"kind": "literal", "type": "Uint64", "value": 1})
         else:
-            require(item["kind"] == "Aggregate" and function in {"sum", "avg"} and len(args) == 1
-                    and not order and frame["type"] in {"Rows", "Range"} and frame["begin"] == "UnboundedPreceding"
-                    and frame["end"] == "UnboundedFollowing", "unsupported window function or frame")
-            require(partition and (function == "avg" or len(partition) == 1), "unsupported window partition")
-            expression = {"kind": f"window_{function}", "input": string(args[0]),
-                          "partition_by": partition[0] if function == "sum" else partition,
-                          "type": "Decimal(35,2)", "nullable": True}
+            require(item["kind"] == "Aggregate" and len(args) == 1 and frame["begin"] == "UnboundedPreceding",
+                    "unsupported aggregate window")
+            expression = {"input": string(args[0]), "type": "Decimal(35,2)", "nullable": True}
+            if frame["end"] == "UnboundedFollowing" and not order:
+                require(function in {"avg", "sum"} and partition and (function == "avg" or len(partition) == 1),
+                        "unsupported whole-partition window")
+                expression.update(kind=f"window_{function}", partition_by=partition[0] if function == "sum" else partition)
+            else:
+                require(frame["type"] == "Rows" and (frame["end"] == "CurrentRow" or
+                        frame["end"] == "Following" and not frame["end_value"]) and function in {"sum", "max"}
+                        and len(partition) == len(order) == 1 and order[0]["ascending"],
+                        "unsupported running window frame or order")
+                expression.update(kind=f"window_rows_{function}", window_name=node["id"], execution_order=index,
+                                  partition_by=partition, order_by=order, frame="rows_unbounded_preceding_current_row")
         columns.append({"output": string(item["output"]), "expression": expression})
-    return {"op": "project", "input": node["children"][0], "columns": columns, "ordered": False}
+    operation = "logical_window" if any(item["kind"] == "Aggregate" for item in functions) else "project"
+    return {"op": operation, "input": node["children"][0], "columns": columns, "ordered": False}

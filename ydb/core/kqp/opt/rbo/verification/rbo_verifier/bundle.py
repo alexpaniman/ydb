@@ -142,6 +142,7 @@ def build_bundle_problem(
         return _finish_problem(
             script, database, mismatch, exclusions, scalar.semantic_mode,
             abstract_integral_average=scalar.uses_abstract_integral_average,
+            abstract_text=bool(scalar.text_functions),
             parameters=scalar.parameters, list_parameters=scalar.list_parameters,
         )
     except (AnalysisError, RelationError, StageError, smt.SmtError) as error:

@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Callable, Iterable
 
 from . import decimal, floating, smt
-from .scalar import DecimalAverageState, DecimalSumState, IntegralAverageState, Value
+from .scalar import DecimalAverageState, DecimalSumState, IntegralAverageState, Value, max_selected_text_bytes
 
 
 class ValueTransportError(ValueError):
@@ -52,6 +52,7 @@ def select_scalar(
         _select_terms(tuple((guard, value.is_null) for guard, value in candidates), fallback.is_null),
         _select_terms(tuple((guard, value.value) for guard, value in candidates), fallback.value),
         _finite_bound(values),
+        max_text_bytes=max_selected_text_bytes(values) if fallback.type in {"String", "Utf8"} else None,
     )
 
 
@@ -115,7 +116,8 @@ def merge_exclusive_values(
             is_null = smt.not_(summed.any_non_null) if nullable else smt.FALSE
             payload = decimal.finish_sum_state(summed)
             bound = summed.finite_abs_bound
-    return Value(values[0].type, is_null, payload, bound, average, summed, binary64)
+    return Value(values[0].type, is_null, payload, bound, average, summed, binary64,
+                 max_selected_text_bytes(values) if values[0].type in {"String", "Utf8"} else None)
 
 
 def _merge_binary64_states(

@@ -8,21 +8,29 @@ import json
 from pathlib import Path
 import sys
 
-from .corpus import OfflineError, import_case, load_corpus, read_json
+from .corpus import SCOPES, OfflineError, import_case, load_corpus, read_json
 from .runner import Limits, compare_runs, run_corpus
+from .stage import import_stage
 
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
-    add = commands.add_parser("import", help="copy a saved semantic pair or bundle into a durable corpus")
+    add = commands.add_parser("import", help="copy a saved native or semantic pair or result bundle into a durable corpus")
     add.add_argument("--corpus", type=Path, required=True)
     add.add_argument("--id", required=True)
     add.add_argument("--provenance", type=Path, required=True, help="JSON with export_kind and description; native origin also needs pinned revision/binary hash")
-    add.add_argument("--scope", choices=("endpoint", "prefix", "pair", "bundle"), default="endpoint")
+    add.add_argument("--scope", choices=sorted(SCOPES), default="endpoint")
     for name in ("before", "after", "observation", "bundle"):
         add.add_argument(f"--{name}", type=Path)
     add.add_argument("--attachment", action="append", default=[], metavar="NAME=PATH")
+    stage = commands.add_parser("import-stage", help="import named-stage native captures and report missing benchmark queries")
+    stage.add_argument("--corpus", type=Path, required=True)
+    stage.add_argument("--captures", type=Path, required=True)
+    stage.add_argument("--queries", type=Path, required=True)
+    stage.add_argument("--suite", required=True)
+    stage.add_argument("--stage", required=True)
+    stage.add_argument("--provenance", type=Path, required=True)
     check = commands.add_parser("check", help="verify all corpus identities and saved bytes")
     check.add_argument("corpus", type=Path)
     run = commands.add_parser("run", help="run current Python source serially; never build native programs")
@@ -54,6 +62,9 @@ def main(arguments=None):
             result = import_case(options.corpus, options.id, read_json(options.provenance), scope=options.scope,
                                  before=options.before, after=options.after, observation=options.observation,
                                  bundle=options.bundle, attachments=attachments)
+        elif options.command == "import-stage":
+            result = import_stage(options.corpus, options.captures, options.queries, options.suite, options.stage,
+                                  read_json(options.provenance))
         elif options.command == "check":
             corpus = load_corpus(options.corpus)
             result = {"status": "INTEGRITY_OK", "cases": len(corpus["cases"]),
@@ -67,6 +78,8 @@ def main(arguments=None):
         print(json.dumps(result, sort_keys=True, indent=2))
         if options.command == "run":
             return 0 if set(result["counts"]) <= {"VERIFIED_BOUNDED"} else 1
+        if options.command == "import-stage" and result["capture_gaps"]:
+            return 1
         return 0
     except KeyboardInterrupt:
         print(json.dumps({"status": "INTERRUPTED", "reason": "offline process tree stopped; run has no completion marker"}), file=sys.stderr)

@@ -51,6 +51,23 @@ transformation boundaries requires `--scope pair --observation initial.json`;
 that original snapshot anchors bag/sequence observability. A diagnostic pair is
 not relabeled as a whole-query optimizer proof.
 
+Use `--scope native-pair` for two typed native archives and pass the initial
+archive as `--observation`. The runner invokes the Python native adapter and
+verifies the archive digests in each bounded verdict. For a benchmark directory
+captured with `--rbo-stop-after-stage`, import all its roots together:
+
+```bash
+python3 -m offline import-stage --corpus /persistent/rbo-corpus \
+  --captures /captures/tpch --queries ydb/core/kqp/ut/rbo/data/yql-tpch \
+  --suite TPCH --stage 'Pruning I' --provenance provenance.json
+```
+
+The original query directory supplies the denominator. The command records
+each root with its capture attempt, reports missing queries and exits nonzero
+for incomplete coverage. Repeating the import checks existing case identities
+and picks up newly captured queries. Each replay verdict covers one root at
+the requested stage.
+
 For multiple buffered results, pass `--scope bundle --bundle bundle.json`
 instead of `--before/--after`. The import preserves the original manifest,
 copies each referenced snapshot and writes a portable manifest retaining client

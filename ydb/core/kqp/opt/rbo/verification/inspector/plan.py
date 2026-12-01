@@ -267,7 +267,7 @@ def render_expression(expression: ir.Expr) -> str:
         )
     if kind in {
         "cast_decimal", "cast_integral", "widen_integral", "decimal_abs",
-        "cast_double", "sqrt_double", "is_nan_double",
+        "cast_double", "sqrt_double", "is_nan_double", "utc_year", "to_timestamp", "utf8_bytes",
     }:
         if len(expression.args) != 1:
             raise InspectionError(f"{kind} expression does not have exactly one argument")
@@ -309,6 +309,8 @@ def render_expression(expression: ir.Expr) -> str:
             f"missing={render_expression(expression.args[2])}, "
             f"type={_quote(scalar_type)}, nullable={_boolean(nullable)})"
         )
+    if kind == "text_call":
+        return f"{expression.fingerprint}({_list(expression.args, render_expression)})"
     if kind in {"opaque", "opaque_double", "checked_concat"}:
         fingerprint = str(_required(expression.fingerprint, "fingerprint"))
         scalar_type = str(_required(expression.result_type, "type"))
@@ -416,7 +418,7 @@ def render_node(node: ir.PlanNode) -> str:
             ),
         )
         return (
-            prefix + f"project input={_quote(node.input)} columns={columns} "
+            prefix + f"{'logical_window' if node.logical_window else 'project'} input={_quote(node.input)} columns={columns} "
             f"ordered={_boolean(node.ordered)}"
         )
     if isinstance(node, ir.Filter):

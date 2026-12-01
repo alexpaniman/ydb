@@ -114,6 +114,14 @@ class Value:
     decimal_sum_state: DecimalSumState | None = None
     # Physical binary64 wire state in explicit floating mode, never proof hints.
     binary64_state: floating.State | None = None
+    # Maximum UTF-8/byte string length for this non-NULL payload. Used only
+    # to establish that a MiniKQL string operation cannot exceed ui32.
+    max_text_bytes: int | None = None
+
+
+def max_selected_text_bytes(values):
+    bounds = [value.max_text_bytes for value in values if value.is_null != smt.TRUE]
+    return None if None in bounds else max(bounds, default=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +145,7 @@ class Encoder:
         self.semantic_mode = semantic_mode
         self.binary64 = floating.Kernel(script) if semantic_mode is not None else None
         self._opaque: dict[tuple[object, ...], _OpaqueFunctions] = {}
+        self.text_functions: dict[str, smt.Function] = {}
         self._stable_pickle = stable_pickle.Kernel(script)
         self._checked_concat_failure: dict[tuple[object, ...], smt.Function] = {}
         self._integral_average: smt.Function | None = None
@@ -274,6 +283,7 @@ class Encoder:
                 smt.FALSE,
                 literal,
                 finite_abs_bound,
+                max_text_bytes=len(expression.value.encode("utf-8")) if expression.result_type in {"String", "Utf8"} else None,
             )
 
         if expression.kind == "null":
@@ -492,9 +502,26 @@ class Encoder:
                 finite_abs_bound,
             )
 
-        if expression.kind == "widen_integral":
+        if expression.kind in {"utc_year", "to_timestamp"}:
             argument = self._evaluate(expression.args[0], row, bindings, relational_values)
-            return Value(expression.result_type, argument.is_null, argument.value)
+            if expression.kind == "to_timestamp":
+                value = smt.mul(argument.value, smt.int_value(MICROS_PER_UNIT[argument.type]))
+            else:
+                # DateTime2's UTC Timestamp domain spans 1970 through early 2106.
+                # Count four-year cycles from leap year 1968. Gregorian 2100
+                # omits Feb 29, so add its skipped day from Mar 1 onward.
+                days = smt.div(argument.value, MICROS_PER_UNIT["Date"])
+                march_2100 = smt.int_value(47541)
+                shifted = smt.add(days, smt.ite(smt.lt(days, march_2100), smt.int_value(731), smt.int_value(732)))
+                cycle = smt.div(shifted, 1461)
+                remainder = smt.mod(shifted, 1461)
+                value = smt.add(smt.int_value(1968), smt.mul(cycle, smt.int_value(4)),
+                                smt.div(smt.mul(remainder, smt.int_value(4)), 1461))
+            return Value(expression.result_type, argument.is_null, value)
+
+        if expression.kind in {"widen_integral", "utf8_bytes"}:
+            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
+            return Value(expression.result_type, argument.is_null, argument.value, max_text_bytes=argument.max_text_bytes)
 
         if expression.kind == "cast_integral":
             assert expression.result_type is not None and expression.nullable is True
@@ -541,6 +568,7 @@ class Encoder:
                 ),
                 smt.ite(condition.value, then.value, otherwise.value),
                 bound,
+                max_text_bytes=max_selected_text_bytes((then, otherwise)) if expression.result_type in {"String", "Utf8"} else None,
             )
 
         if expression.kind == "if_present":
@@ -578,6 +606,7 @@ class Encoder:
                 smt.FALSE,
                 optional.value,
                 optional.decimal_finite_abs_bound,
+                max_text_bytes=optional.max_text_bytes,
             )
             present = self._evaluate(
                 present_expression,
@@ -604,6 +633,7 @@ class Encoder:
                 smt.ite(optional.is_null, missing.is_null, present.is_null),
                 smt.ite(optional.is_null, missing.value, present.value),
                 bound,
+                max_text_bytes=max_selected_text_bytes((present, missing)) if expression.result_type in {"String", "Utf8"} else None,
             )
 
         if expression.kind == "stable_pickle":
@@ -612,6 +642,61 @@ class Encoder:
                 raise smt.SmtError("StablePickle source type disagrees with its argument")
             return Value("String", smt.FALSE, self._stable_pickle.encode(
                 argument.type, argument.is_null, argument.value))
+
+        if expression.kind == "text_call":
+            # Byte content is outside the finite string-order quotient. Every
+            # concrete implementation induces a shared deterministic function on
+            # the observed ranks. Its unconstrained results suffice for UNSAT.
+            args = [self._evaluate(arg, row, bindings, relational_values) for arg in expression.args]
+            name = expression.fingerprint
+            terms = [arg.value for arg in args]
+            max_bytes = None
+            if name == "ValidateUtf8":
+                if name not in self.text_functions:
+                    self.text_functions[name] = self.script.fresh_function(name, [smt.INT], smt.BOOL)
+                missing = smt.or_(args[0].is_null, smt.not_(self.text_functions[name](*terms)))
+                return Value("Utf8", missing, args[0].value, max_text_bytes=args[0].max_text_bytes)
+            if name == "Unicode.ToUpper":
+                # util/charset/wide.cpp maps one code point to one code point.
+                # ASCII stays ASCII. Every other input uses >=2 bytes and its
+                # output uses <=4 bytes. MiniKQL uses ui32 for string length.
+                if args[0].max_text_bytes is None or 2 * args[0].max_text_bytes >= 2**32:
+                    raise smt.SmtError("Unicode.ToUpper result size cannot be bounded by ui32")
+                max_bytes = 2 * args[0].max_text_bytes
+                missing = smt.FALSE
+            elif name == "Concat":
+                if any(arg.is_null == smt.TRUE for arg in args):
+                    return self.null(expression.result_type)
+                if any(arg.max_text_bytes is None for arg in args):
+                    raise smt.SmtError("Concat requires a known upper bound on the byte length of each argument")
+                max_bytes = sum(arg.max_text_bytes for arg in args)
+                if max_bytes >= 2**32:
+                    raise smt.SmtError("Concat may exceed the MiniKQL ui32 result length")
+                missing = smt.or_(*(a.is_null for a in args))
+            elif name == "Substring":
+                max_bytes = args[0].max_text_bytes
+                length = expression.args[2]
+                if length.kind == "literal":
+                    max_bytes = length.value if max_bytes is None else min(length.value, max_bytes)
+                terms[1] = smt.ite(args[1].is_null, smt.ZERO, terms[1])
+                terms[2] = smt.ite(args[2].is_null, smt.int_value(2**32-1), terms[2])
+                missing = args[0].is_null
+            elif name in {"ParseDate", "ParseTimestamp"}:
+                valid = name + ":valid"
+                if valid not in self.text_functions:
+                    self.text_functions[valid] = self.script.fresh_function(valid, [smt.INT], smt.BOOL)
+                missing = smt.or_(args[0].is_null, smt.not_(self.text_functions[valid](*terms)))
+            else:
+                missing = smt.or_(*(a.is_null for a in args))
+            if name not in self.text_functions:
+                self.text_functions[name] = self.script.fresh_function(f"byte_text:{name}", [smt.INT] * len(terms),
+                                                                       smt_sort(expression.result_type))
+            result = self.text_functions[name](*terms)
+            if expression.result_type in {"String", "Utf8"}:
+                self.script.register_string_term(result)
+            elif expression.result_type in DATE_TIME_BOUNDS:
+                self.script.assert_choice_invariant(smt.or_(missing, date_domain(result, expression.result_type)))
+            return Value(expression.result_type, missing, result, max_text_bytes=max_bytes)
 
         if expression.kind in {"opaque", "opaque_double", "checked_concat"}:
             return self._evaluate_opaque(

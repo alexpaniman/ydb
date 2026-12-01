@@ -17,6 +17,7 @@ from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, key
 from . import relational
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
 from .subplans import Subplans
+from .udfs import UdfCalls
 
 
 SCOPE = "OPTIMIZER_TRANSFORMATION_PAIR"
@@ -75,6 +76,7 @@ class Lowerer:
         self.next_internal = 0
         self.scalar_budget = 0
         self.uses_binary64 = False
+        self.udfs = UdfCalls(self)
 
     def safe(self, node, *, unordered=False):
         require(not node["has_result"] and not node["position_aware"] and not node["has_side_effects"]
@@ -116,7 +118,7 @@ class Lowerer:
                     "type descriptor disagrees with its annotation")
         return type_name, nullable
 
-    def sql_in(self, children, operand):
+    def sql_in(self, children, operand, annotated):
         require(len(children) == 3, "SqlIn needs a collection, lookup and options")
         collection, option_list = (self.archive.expressions[children[i]] for i in (0, 2))
         self.safe(collection)
@@ -158,15 +160,20 @@ class Lowerer:
                 "expected a nonempty static SqlIn collection")
         items = [operand(child) for child in collection["children"]]
         item_type = items[0].type
-        require(all(item.signature == (item_type, False) for item in items), "SqlIn item types differ or contain NULL")
+        require(all(item.type == item_type and (not item.nullable or item.guaranteed_value is not None) for item in items),
+                "SqlIn item types differ or contain possible NULLs")
         if name == "AsList":
-            require(annotation["kind"] == 5 and scalar_type(annotation["item"]) == (item_type, False),
+            require(annotation["kind"] == 5 and all(scalar_type(annotation["item"]) == i.signature for i in items),
                     "SqlIn list annotation differs from its items")
         else:
-            require(annotation["kind"] == 2 and annotation["text"] == f"Tuple<{','.join(item.type for item in items)}>",
+            member_types = ",".join(i.type + ("?" if i.nullable else "") for i in items)
+            require(annotation["kind"] == 2 and annotation["text"] == f"Tuple<{member_types}>",
                     "SqlIn tuple annotation differs from its items")
-        return Scalar({"kind": "in", "lookup": lookup.expression, "items": [i.expression for i in items]},
-                      "Bool", lookup.nullable)
+        result = Scalar({"kind": "in", "lookup": lookup.expression, "items": [i.guaranteed_value or i.expression for i in items]},
+                        "Bool", lookup.nullable)
+        if annotated == ("Bool", True) and not lookup.nullable and any(i.nullable for i in items):
+            return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [result])
+        return result
 
     def scalar(self, node_id, row_argument, scope, depth=0, bindings=()):
         self.scalar_budget += 1
@@ -216,19 +223,36 @@ class Lowerer:
                         f"{name} target differs from its result")
             result = numeric_cast(name, operand(children[0]), annotated)
         elif name == "SqlIn":
-            result = self.sql_in(children, operand)
-        elif name == "IfPresent":
-            require(len(children) == 3, "IfPresent requires an optional, a unary handler and a fallback")
+            result = self.sql_in(children, operand, annotated)
+        elif name == "Apply":
+            result = self.udfs.scalar(node_id, operand)
+        elif name == "ToString":
+            require(len(children) == 1, "ToString needs one argument")
+            value = operand(children[0])
+            require(value.type in STRING_TYPES and annotated == ("String", value.nullable),
+                    "ToString requires a String or Utf8 argument")
+            result = numeric_cast(name, value, annotated)
+        elif name == "Map" and len(children) == 2 and (source_type := self.archive.expressions[children[0]]["type"]) and (
+                source_type["kind"] == 8 and source_type["item"]["kind"] == 14):
+            result = self.udfs.shifted_date(*children, operand)
+        elif name in {"IfPresent", "Map", "FlatMap"}:
+            require(len(children) == (3 if name == "IfPresent" else 2), f"invalid optional {name} arity")
             optional = operand(children[0])
             handler, argument, body = self.lambda_body(children[1])
             require(optional.nullable and scalar_type(argument["type"]) == (optional.type, False),
-                    "IfPresent handler argument differs from its unwrapped input")
+                    f"{name} handler argument differs from its unwrapped input")
             require(argument["id"] != row_argument and argument["id"] not in bindings, "reused lambda binding")
             present = self.scalar(body, row_argument, scope, depth + 1, (argument["id"], *bindings))
-            missing = operand(children[2])
-            require(present.signature == missing.signature == annotated and
-                    (handler["type"] is None or scalar_type(handler["type"]) == annotated),
-                    "IfPresent branches differ from its result")
+            require(handler["type"] is None or scalar_type(handler["type"]) == present.signature,
+                    f"{name} handler annotation differs from its body")
+            if name == "IfPresent":
+                missing = operand(children[2])
+            else:
+                require(annotated[1] and present.nullable == (name == "FlatMap"), f"invalid optional {name} result")
+                missing = Scalar({"kind": "null", "type": annotated[0]}, *annotated)
+                if name == "Map":
+                    present = DEFAULT_SCALAR_HANDLERS["Just"]("Just", [present])
+            require(present.signature == missing.signature == annotated, f"{name} branches differ from its result")
             result = Scalar({"kind": "if_present", "optional": optional.expression, "present": present.expression,
                              "missing": missing.expression, "type": annotated[0], "nullable": annotated[1]}, *annotated)
         elif name == "Decimal":
@@ -537,7 +561,8 @@ class Lowerer:
             first = {}
             for item in columns:
                 first.setdefault(item["source"], item["output"])
-            semantic = {"id": node_id, "op": "scan", "table": table["name"], "columns": columns, "pushed_limit": None}
+            semantic = {"id": node_id, "op": "scan", "table": table["name"], "columns": columns, "pushed_limit": None,
+                        "storage": "row" if fields["storage_type"] == 1 else "column"}
             if len(first) != len(columns):
                 unique = [{"source": name, "output": iu} for name, iu in first.items()]
                 scan = self.internal_node({**semantic, "columns": unique}, {iu: schema[iu] for iu in first.values()})

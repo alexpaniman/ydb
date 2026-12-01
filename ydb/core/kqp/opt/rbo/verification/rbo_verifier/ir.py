@@ -168,6 +168,7 @@ class Scan:
     pushed_limit: Expr | None
     # Physical inputs available only while evaluating the pushed predicate.
     predicate_columns: tuple[ScanColumn, ...] = ()
+    storage: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +210,7 @@ class Project:
     input: str
     columns: tuple[Projection, ...]
     ordered: bool
+    logical_window: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1037,7 +1039,7 @@ def _parse_expr(
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
 
-    if kind in {"sqrt_double", "is_nan_double"}:
+    if kind in {"sqrt_double", "is_nan_double", "utc_year", "to_timestamp", "utf8_bytes"}:
         _keys(obj, {"kind", "arg", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -1090,6 +1092,18 @@ def _parse_expr(
             result_type=_scalar_type(obj["type"], f"{path}.type"),
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
+
+    if kind == "text_call":
+        _keys(obj, {"kind", "name", "type", "nullable", "args"}, path)
+        name = _string(obj["name"], f"{path}.name")
+        arities = {"ValidateUtf8": 1, "Unicode.ToUpper": 1, "Concat": 2, "Substring": 3, "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1}
+        if name not in arities:
+            _fail(path, "unknown text operation")
+        args = _array(obj["args"], f"{path}.args")
+        if len(args) != arities[name]:
+            _fail(path, "wrong text operation arity")
+        return Expr(kind=kind, fingerprint=name, args=tuple(parse_child(a, f"{path}.args[{i}]") for i, a in enumerate(args)),
+                    result_type=_scalar_type(obj["type"], f"{path}.type"), nullable=_bool(obj["nullable"], f"{path}.nullable"))
 
     if kind in {"opaque", "opaque_double", "checked_concat"}:
         _keys(obj, {"kind", "fingerprint", "type", "nullable", "args"}, path)
@@ -1254,7 +1268,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             obj,
             {"id", "op", "table", "columns"},
             path,
-            {"predicate", "pushed_limit", "predicate_columns"},
+            {"predicate", "pushed_limit", "predicate_columns", "storage"},
         )
         columns: list[ScanColumn] = []
         for index, raw_column in enumerate(_array(obj["columns"], f"{path}.columns")):
@@ -1276,12 +1290,16 @@ def _parse_node(value: Any, path: str) -> PlanNode:
                 source=_string(column["source"], f"{column_path}.source"),
                 output=_string(column["output"], f"{column_path}.output"),
             ))
+        storage = obj.get("storage")
+        if "storage" in obj and storage not in ("row", "column"):
+            _fail(path, "scan storage must be row or column")
         # A payload-free scan preserves table multiplicity for COUNT(*).
         return Scan(
             id=node_id,
             table=_string(obj["table"], f"{path}.table"),
             columns=tuple(columns),
             predicate_columns=tuple(predicate_columns),
+            storage=storage,
             predicate=(
                 None
                 if obj.get("predicate") is None
@@ -1313,7 +1331,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
         return PointLookup(node_id, _string(obj["input"], path + ".input"),
                            _string(obj["table"], path + ".table"), tuple(keys), tuple(columns))
 
-    if operation == "project":
+    if operation in {"project", "logical_window"}:
         _keys(obj, {"id", "op", "input", "columns", "ordered"}, path)
         columns: list[Projection] = []
         for index, raw_column in enumerate(_array(obj["columns"], f"{path}.columns")):
@@ -1350,6 +1368,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             input=_string(obj["input"], f"{path}.input"),
             columns=tuple(columns),
             ordered=_bool(obj["ordered"], f"{path}.ordered"),
+            logical_window=operation == "logical_window",
         )
 
     if operation == "filter":
@@ -1957,6 +1976,36 @@ def _infer_expr(
             _fail(path, "StablePickle source_type disagrees with its argument")
         return ValueType("String", False)
 
+    if expr.kind == "text_call":
+        args = [infer(arg, columns, f"{path}.args[{i}]", bindings) for i, arg in enumerate(expr.args)]
+        if expr.fingerprint == "ValidateUtf8":
+            if args[0].name != "String":
+                _fail(path, "UTF-8 validation needs a byte String")
+            expected = ValueType("Utf8", True)
+        elif expr.fingerprint == "Unicode.ToUpper":
+            if args != [ValueType("Utf8", False)]:
+                _fail(path, "Unicode.ToUpper needs a present Utf8 value")
+            expected = ValueType("Utf8", False)
+        elif expr.fingerprint == "Concat":
+            if any(a.name not in {"Utf8", "String"} for a in args):
+                _fail(path, "Concat needs String or Utf8 arguments")
+            expected = ValueType("Utf8" if all(a.name == "Utf8" for a in args) else "String", any(a.nullable for a in args))
+        elif expr.fingerprint == "Substring":
+            if [a.name for a in args] != ["String", "Uint32", "Uint32"]:
+                _fail(path, "Substring needs String and two Uint32 bounds")
+            expected = ValueType("String", args[0].nullable)
+        elif expr.fingerprint in {"ParseDate", "ParseTimestamp"}:
+            if args[0].name not in {"Utf8", "String"}:
+                _fail(path, "text date parser requires String or Utf8")
+            expected = ValueType(expr.fingerprint.removeprefix("Parse"), True)
+        else:
+            if any(a.name not in {"Utf8", "String"} for a in args):
+                _fail(path, "text predicate needs String or Utf8 arguments")
+            expected = ValueType("Bool", any(a.nullable for a in args))
+        if ValueType(expr.result_type, expr.nullable) != expected:
+            _fail(path, "text result type or nullability differs")
+        return expected
+
     if expr.kind in {"literal", "null", "opaque", "parameter"}:
         assert expr.result_type is not None and expr.nullable is not None
         if expr.kind == "opaque":
@@ -2046,8 +2095,8 @@ def _infer_expr(
         key = columns.get(order.column)
         if key is None:
             _fail(path, f"window order column {order.column!r} is not available")
-        if key.value_type != ValueType(WINDOW_ROWS_ORDER_TYPE, True):
-            _fail(path, f"{expr.kind} order key must be Optional<Date>")
+        if key.value_type not in {ValueType(t, True) for t in (WINDOW_ROWS_ORDER_TYPE, "String", "Utf8")}:
+            _fail(path, f"{expr.kind} order key must be Optional<Date>, Optional<String> or Optional<Utf8>")
         return ValueType(WHOLE_PARTITION_DECIMAL_SUM_TYPE, True)
 
     if expr.kind == "window_rank":
@@ -2279,6 +2328,14 @@ def _infer_expr(
                 ),
             )
         return ValueType(expr.result_type, nullable)
+
+    if expr.kind in {"utc_year", "to_timestamp", "utf8_bytes"}:
+        sources, result = {"utc_year": ({"Timestamp"}, "Uint16"), "to_timestamp": ({"Date", "Datetime"}, "Timestamp"),
+                           "utf8_bytes": ({"Utf8"}, "String")}[expr.kind]
+        argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
+        if argument.name not in sources or expr.result_type != result or expr.nullable != argument.nullable:
+            _fail(path, f"invalid {expr.kind} input, result or nullability")
+        return ValueType(result, argument.nullable)
 
     if expr.kind in {"cast_double", "sqrt_double", "is_nan_double"}:
         if not binary64_mode:
