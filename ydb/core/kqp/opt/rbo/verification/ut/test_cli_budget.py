@@ -58,7 +58,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
 
         with (
             mock.patch.object(cli, "load_snapshot"),
-            mock.patch.object(cli, "build_problem", return_value=SimpleNamespace(observation_kind=None)),
+            mock.patch.object(cli, "build_problem", return_value=SimpleNamespace(observation_kind=None, proof_method=None)),
             mock.patch.object(cli, "solve", side_effect=solve),
             redirect_stdout(io.StringIO()) as output,
         ):
