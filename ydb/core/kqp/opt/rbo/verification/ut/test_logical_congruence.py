@@ -1,5 +1,4 @@
 """Cross-check the sufficient logical equality certificate against the SMT row semantics."""
-import os
 import unittest
 from dataclasses import replace
 
@@ -10,10 +9,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import eq
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
-from ydb.core.kqp.opt.rbo.verification.ut.test_join import _snapshot
-
-
-SOLVER = os.environ.get("RBO_Z3")
+from .test_join import SOLVER, _snapshot
 
 
 def grouped_pair():
@@ -49,8 +45,10 @@ class LogicalCongruenceTest(unittest.TestCase):
         before, _ = grouped_pair()
         key = SortOrder("n", True, False)
         sort = Sort("sorted", before.plan.root, (key,), None, "undefined")
+
         def ordered(spec):
             return replace(before, plan=replace(before.plan, root=spec.id, nodes=(*before.plan.nodes, spec)))
+
         self.assertTrue(equivalent(ordered(sort), ordered(sort)))
         self.assertFalse(equivalent(ordered(sort), ordered(replace(sort, order=(replace(key, ascending=False),)))))
         base = _snapshot()

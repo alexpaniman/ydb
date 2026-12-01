@@ -162,10 +162,15 @@ class JoinEncodingTest(unittest.TestCase):
     def test_logical_compaction_on_either_nullable_unique_side_with_a_residual(self):
         for kind, unique in (("inner", "L"), ("right", "L"), ("left", "R")):
             snapshot = _snapshot(kind, unique=False)
-            tables = tuple(replace(t, columns=(Column("k", "Int64", True),),
-                unique_keys=(UniqueKey(("k",), False),) if t.name == unique else ()) for t in snapshot.tables)
-            node = replace(snapshot.plan.nodes[-1], keys=(JoinKey("L.k", "R.k", True),),
-                predicate=Expr("exists", args=(Expr("column", column="R.k"),)))
+            tables = tuple(
+                replace(table, columns=(Column("k", "Int64", True),),
+                        unique_keys=(UniqueKey(("k",), False),) if table.name == unique else ())
+                for table in snapshot.tables
+            )
+            node = replace(
+                snapshot.plan.nodes[-1], keys=(JoinKey("L.k", "R.k", True),),
+                predicate=Expr("exists", args=(Expr("column", column="R.k"),)),
+            )
             snapshot = replace(snapshot, tables=tables, plan=replace(snapshot.plan, nodes=(*snapshot.plan.nodes[:-1], node)))
             script = smt.Script()
             scalar = Encoder(script)
