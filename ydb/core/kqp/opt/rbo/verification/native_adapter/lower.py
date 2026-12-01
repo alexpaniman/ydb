@@ -14,7 +14,7 @@ from rbo_verifier.types import (
 )
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, unhex
-from . import relational
+from . import decimal_states, relational
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
 from .subplans import Subplans
 from .udfs import UdfCalls
@@ -53,15 +53,27 @@ def scalar_type(raw):
     return item["text"], nullable
 
 
-def row_type(raw):
+def column_type(raw, name, carriers):
+    if carriers and name in carriers and decimal_states.tuple_item(raw):
+        logical = carriers[name]
+        item = f"Tuple<{decimal.sum_type(logical)},Uint64>"
+        require(decimal_states.tuple_item(raw) == item and raw["text"] in {f"Optional<{item}>", f"{item}?"},
+                "AVG tuple annotation differs from its producer")
+        return logical, True
+    return scalar_type(raw)
+
+
+def row_type(raw, carriers=None):
     require(raw is not None and raw["kind"] == 5 and raw["item"]["kind"] == 3,
             "operator must carry List<Struct> annotation")
-    return struct_type(raw["item"])
+    return struct_type(raw["item"], carriers)
 
 
-def struct_type(raw):
+def struct_type(raw, carriers=None):
     require(raw is not None and raw["kind"] == 3, "row argument must be Struct annotated")
-    return {unhex(item["name_hex"]): scalar_type(item["type"]) for item in raw["items"]}
+    columns = {unhex(item["name_hex"]): column_type(item["type"], unhex(item["name_hex"]), carriers) for item in raw["items"]}
+    require(len(columns) == len(raw["items"]), "interpreted row annotation contains duplicate columns")
+    return columns
 
 
 class Lowerer:
@@ -76,6 +88,8 @@ class Lowerer:
         self.next_internal = 0
         self.scalar_budget = 0
         self.uses_binary64 = False
+        self.tuple_outputs = {}
+        self.carriers = {}
         self.udfs = UdfCalls(self)
 
     def safe(self, node, *, unordered=False):
@@ -171,7 +185,7 @@ class Lowerer:
                     "SqlIn tuple annotation differs from its items")
         result = Scalar({"kind": "in", "lookup": lookup.expression, "items": [i.guaranteed_value or i.expression for i in items]},
                         "Bool", lookup.nullable)
-        if annotated == ("Bool", True) and not lookup.nullable and any(i.nullable for i in items):
+        if annotated in (None, ("Bool", True)) and not lookup.nullable and any(i.nullable for i in items):
             return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [result])
         return result
 
@@ -187,9 +201,19 @@ class Lowerer:
         name = unhex(node["content_hex"])
         self.safe(node, unordered=name in {"==", "!=", "IsNotDistinctFrom", "And", "Or"})
         children = node["children"]
-        annotated = scalar_type(node["type"])
-        if annotated[0] == "Double":
-            self.uses_binary64 = True
+        member = self.atom(children[1]) if name == "Member" and len(children) == 2 else None
+        annotated = column_type(node["type"], member, self.carriers) if node["type"] is not None else None
+        if annotated is None:
+            if name in SCALARS or name == "Void":
+                annotated = (name, False)
+            elif name == "Nothing" and len(children) == 1:
+                annotated = self.descriptor(children[0])
+            elif name == "SafeCast" and len(children) == 2:
+                annotated = self.descriptor(children[1], require_annotation=True)
+            elif name == "Decimal" and len(children) == 3:
+                annotated = (f"Decimal({self.atom(children[1])},{self.atom(children[2])})", False)
+            else:
+                require(name in {"Member", "SqlIn"} or name in self.handlers, f"untyped {name} has no independent inference rule")
         def operand(child):
             return self.scalar(child, row_argument, scope, depth + 1, bindings)
 
@@ -285,7 +309,9 @@ class Lowerer:
             args = [operand(child) for child in children]
             result = self.handlers[name](name, args)
             require(isinstance(result, Scalar), "scalar handler must return a typed Scalar")
-        require(result.signature == annotated, f"{name} result annotation disagrees with its semantics")
+        require(annotated is None or result.signature == annotated, f"{name} result annotation disagrees with its semantics")
+        if result.type == "Double":
+            self.uses_binary64 = True
         return result
 
     def lambda_body(self, root):
@@ -300,19 +326,82 @@ class Lowerer:
         argument_id = arguments["children"][0]
         argument = self.archive.expressions[argument_id]
         self.safe(argument)
-        require(argument["kind"] == "Argument" and argument["argument_index"] == 0,
+        require(argument["kind"] == "Argument" and (argument["argument_index"] == 0 or
+                (argument["argument_index"] == 65535 and argument["type"] is None)),
                 "invalid row argument")
         return node, argument, node["children"][1]
 
-    def expression(self, root, scope, consumer=None):
+    def expression(self, root, scope, consumer=None, projection=None):
         node, argument, body = self.lambda_body(root)
-        annotated = struct_type(argument["type"])
+        annotated = struct_type(argument["type"], self.carriers) if argument["type"] is not None else dict(scope)
+        if argument["type"] is None and self.subplans.types:
+            # Newly constructed lambdas sometimes precede ComputeTypes.
+            # Bind only actual direct members of their own row parameter.
+            pending, seen = [body], set()
+            while pending:
+                current = pending.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                call = self.archive.expressions[current]
+                args = call["children"]
+                if (call["kind"] == "Callable" and unhex(call["content_hex"]) == "Member"
+                        and len(args) == 2 and args[0] == argument["id"]):
+                    name = self.atom(args[1])
+                    if name in self.subplans.types:
+                        annotated[name] = self.subplans.types[name]
+                pending.extend(args)
         if self.subplans.types:
             scope = self.subplans.scope(scope, annotated, consumer)
-        require(annotated == scope, "row argument annotation differs from input schema")
-        result = self.scalar(body, argument["id"], scope)
+        require(annotated.items() <= scope.items(), "row argument annotation differs from input schema")
+        # A rewrite may add unused inputs. Members can only read the parameter
+        # of this lambda, with its own declared names and types.
+        scope = annotated
+        expression = self.archive.expressions[body]
+        output = projection["output"] if projection is not None else None
+        if (projection is not None and expression["kind"] == "Callable" and unhex(expression["content_hex"]) == "Member"
+                and len(expression["children"]) == 2 and expression["children"][0] == argument["id"]):
+            source = self.atom(expression["children"][1])
+            if source in self.carriers:
+                self.carriers[output] = self.carriers[source]
+        if (consumer, output) in self.state_pads:
+            logical = self.state_pads[consumer, output]
+            self.safe(expression)
+            require(unhex(expression["content_hex"]) == "Nothing" and len(expression["children"]) == 1
+                    and column_type(expression["type"], output, self.carriers) == (logical, True),
+                    "invalid AVG state padding")
+            optional = self.archive.expressions[expression["children"][0]]
+            self.safe(optional)
+            item = f"Tuple<{decimal.sum_type(logical)},Uint64>"
+            def descriptor_node(n, call, printed, arity):
+                return (n["kind"] == "Callable" and unhex(n["content_hex"]) == call and len(n["children"]) == arity
+                        and n["type"] and n["type"]["kind"] == 9 and n["type"]["text"] == printed)
+            require(descriptor_node(optional, "OptionalType", f"Type<{item}?>", 1), "invalid AVG optional descriptor")
+            pair = self.archive.expressions[optional["children"][0]]
+            self.safe(pair)
+            require(descriptor_node(pair, "TupleType", f"Type<{item}>", 2)
+                    and [self.descriptor(c, require_annotation=True) for c in pair["children"]]
+                    == [(decimal.sum_type(logical), False), ("Uint64", False)], "invalid AVG tuple descriptor")
+            result = Scalar({"kind": "null", "type": logical}, logical, True)
+        elif (projection is not None and expression["kind"] == "Callable"
+                and unhex(expression["content_hex"]) == "Ensure"):
+            self.safe(expression)
+            require(len(expression["children"]) == 3, "Ensure needs a value, predicate and message")
+            value, guard, message = [self.scalar(child, argument["id"], scope) for child in expression["children"]]
+            require((expression["type"] is None or value.signature == scalar_type(expression["type"])) and value.expression["kind"] == "column"
+                    and guard.signature == ("Bool", False) and guard.expression["kind"] == "lte"
+                    and guard.expression["left"]["kind"] == "column"
+                    and guard.expression["right"] == {"kind": "literal", "type": "Uint64", "value": 1}
+                    and message.expression == {"kind": "literal", "type": "String", "value": "Scalar subquery returned more than one row"},
+                    "unreviewed Ensure projection")
+            count = guard.expression["left"]["column"]
+            require(scope[count] == ("Uint64", False), "Ensure cardinality guard must read non-null Uint64")
+            projection["require_at_most_one"] = count
+            result = value
+        else:
+            result = self.scalar(body, argument["id"], scope)
         if node["type"] is not None:
-            require(scalar_type(node["type"]) == result.signature, "lambda result annotation differs from body")
+            require(column_type(node["type"], output, self.carriers) == result.signature, "lambda result annotation differs from body")
         return result
 
     def roles(self, node, required):
@@ -331,7 +420,9 @@ class Lowerer:
         for typed in (node, body):
             require(typed["type"] is None or scalar_type(typed["type"]) == ("Uint64", False),
                     "count or offset annotation differs from Uint64")
-        require(argument["type"] is None or struct_type(argument["type"]) == scope, "count row scope differs")
+        # TopSort inherits the old Limit lambda after pruning. Its parameter
+        # can retain columns dropped from the input; this literal has no free IU.
+        require(argument["type"] is None or argument["type"]["kind"] == 3, "count argument must be a row")
         text = self.atom(body["children"][0])
         require(re.fullmatch(r"[0-9]{1,20}", text) and int(text) < 1 << 64, "invalid Uint64 count")
         return {"kind": "literal", "type": "Uint64", "value": int(text)}
@@ -473,7 +564,9 @@ class Lowerer:
                 semantic_trait = {**trait, "type": output_type, "nullable": nullable}
                 if trait["function"] in {"avg", "variance_1_1"}:
                     source = sources[0].get(trait["input"])
-                    require(phase in {"Undefined", "Intermediate"} and source, "expected a direct aggregate input")
+                    require(source and (phase in {"Undefined", "Intermediate"} or
+                            (phase == "Final" and trait["function"] == "avg" and is_decimal_type(source[0]))),
+                            "expected a reviewed aggregate input")
                     if trait["function"] == "variance_1_1":
                         require(not trait["distinct"] and not trait["unwrap"] and not fields["distinct_all"],
                                 "unsupported variance modifiers")
@@ -535,6 +628,8 @@ class Lowerer:
         sources = [self.operator(child) for child in children]
         source = sources[0] if sources else None
         fields = node["fields"]
+        self.carriers = {name: logical for child in children for name, logical in self.tuple_outputs[child].items()}
+        self.carriers.update(self.carrier_definitions.get(node_id, {}))
         if kind == "Read":
             keys(fields, {"storage_type", "sort_direction", "table_identity", "columns", "has_range_info"})
             require(type(fields["storage_type"]) is int and fields["storage_type"] in {1, 2}, "unreviewed storage type")
@@ -587,8 +682,10 @@ class Lowerer:
                 output = string(definition["output"])
                 require(output in self.archive.registry and output not in schema, "Map definition requires a fresh IU")
                 require(definition["expression"] in self.archive.expressions, "dangling Map definition")
-                value = self.expression(definition["expression"], source, node_id)
-                columns.append({"output": output, "expression": value.expression})
+                projection = {"output": output}
+                value = self.expression(definition["expression"], source, node_id, projection)
+                projection["expression"] = value.expression
+                columns.append(projection)
                 schema[output] = value.signature
             require(columns, "empty Map projection is outside this adapter")
             semantic = {"id": node_id, "op": "project", "input": children[0], "columns": columns, "ordered": False}
@@ -613,13 +710,26 @@ class Lowerer:
             require(columns, "root output must not be empty")
             semantic = {"id": node_id, "op": "project", "input": children[0], "columns": columns, "ordered": True}
         else:
-            schema = row_type(node["type"])
+            if kind in {"Limit", "Sort", "TopSort"}:
+                schema = dict(source)
+            elif node["type"] is None:
+                schema = relational.infer_row(node, sources, self.archive.registry)
+            else:
+                schema = row_type(node["type"], self.carriers)
             require(schema.keys() <= self.archive.registry.keys(), f"{kind} has an unregistered output IU")
             semantic = {"id": node_id, **self.analytical(node, sources, schema)}
-        if kind != "Root":
-            require(row_type(node["type"]) == schema, f"{kind} native output annotation differs from derived schema")
+        if kind != "Root" and node["type"] is not None:
+            recorded = row_type(node["type"], self.carriers)
+            if kind in {"Map", "Filter", "Limit", "Sort", "TopSort"}:
+                # A pre-ComputeTypes parent can retain a narrower input row
+                # after subplan inlining. These operators transport all input IUs.
+                require(recorded.items() <= schema.items() and schema.keys() - recorded.keys() <= source.keys(),
+                        f"{kind} native output annotation differs from derived schema")
+            else:
+                require(recorded == schema, f"{kind} native output annotation differs from derived schema")
         require(len(self.nodes) < MAX_NODES, "expanded operator budget exceeded")
         self.nodes[node_id] = semantic
+        self.tuple_outputs[node_id] = {name: self.carriers[name] for name in schema if name in self.carriers}
         self.schemas[node_id] = schema
         return schema
 
@@ -640,7 +750,8 @@ class Lowerer:
             require(name not in self.tables, "duplicate catalog table")
             self.tables[name] = table
         require(self.archive.operators[self.raw["root"]]["kind"] == "Root", "archive root must be Root")
-        self.subplans = Subplans(self.archive, row_type)
+        self.carrier_definitions, self.state_pads = decimal_states.resolve_carriers(self.archive, scalar_type)
+        self.subplans = Subplans(self.archive, lambda raw: row_type(raw, self.carriers))
         for root in self.subplans.roots:
             self.operator(root)
         schema = self.operator(self.raw["root"])
@@ -668,9 +779,29 @@ class Lowerer:
         # The existing strict IR validator is a second check on every resulting
         # type, symbol, catalog fact, and operator combination.
         validated, inferred = parse_snapshot_with_schemas(snapshot)
+        # Final COUNT-to-SUM carries the prephysical Optional<Uint64>
+        # annotation even though its Unwrap lowers to Coalesce(sum, 0). Track
+        # only this checked refinement through row-preserving transports.
+        refined = {}
         for node_id, columns in inferred.items():
-            require({name: (column.type, column.nullable) for name, column in columns.items()} == self.schemas[node_id],
-                    f"{node_id} native output annotation differs from semantic operator output")
+            node = self.nodes[node_id]
+            names = set()
+            if node["op"] == "aggregate":
+                names = {t["output"] for t in node["aggregates"] if t.get("unwrap")}
+            elif node["op"] == "join" and node.get("join_kind", node.get("kind")) in {"inner", "cross"}:
+                names = refined.get(node["left"], set()) | refined.get(node["right"], set())
+            elif node["op"] in {"filter", "sort", "limit"}:
+                names = refined.get(node["input"], set())
+            elif node["op"] == "project":
+                prior = refined.get(node["input"], set())
+                names = {c["output"] for c in node["columns"] if c["expression"]["kind"] == "column"
+                         and c["expression"]["column"] in prior}
+            refined[node_id] = names
+            expected = self.schemas[node_id]
+            require(columns.keys() == expected.keys() and all(
+                (c.type, c.nullable) == expected[name] or
+                (name in names and (c.type, c.nullable) == ("Uint64", False) and expected[name] == ("Uint64", True))
+                for name, c in columns.items()), f"{node_id} native output annotation differs from semantic operator output")
         return validated if parsed else snapshot
 
 

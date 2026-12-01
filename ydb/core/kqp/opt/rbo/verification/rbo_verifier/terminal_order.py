@@ -234,3 +234,94 @@ def certify(before: ValidatedPlan, after: ValidatedPlan) -> Certificate | None:
         # the existing exact semantics instead of failing or broadening scope.
         return None
     return Certificate(before.snapshot, after.snapshot, left_bag, right_bag, left.visible_order)
+
+
+@dataclass(frozen=True, slots=True)
+class LogicalTerminal:
+    bag: ValidatedPlan
+    order: tuple[tuple[int, bool, bool], ...]
+    limit: int | None
+
+
+def logical_terminal(validated: ValidatedPlan) -> LogicalTerminal | None:
+    """Expose the bag below a full logical ORDER BY with visible, exact keys.
+
+    For a nonbinding LIMIT each bag gives exactly its tie-respecting sequences.
+    The caller checks the limit against actual candidate slots on BOTH sides.
+    All pre-sort effects remain in the model. Only direct projections may
+    follow the sort, and no subplan may observe a replaced node.
+    """
+    from .ir import Limit, plan_node_inputs
+
+    snap = validated.snapshot
+    if snap.stage_graph is not None:
+        return None
+    nodes = snap.plan.node_map()
+    current = nodes[snap.plan.root]
+    visible = list(snap.plan.output)
+    replaced = []
+    limit = None
+    suffix = set()
+    while isinstance(current, (Project, Limit)):
+        suffix.add(current.id)
+        if isinstance(current, Project):
+            if current.logical_window or not all(
+                p.expression.kind == "column" and not p.error_on_null and not p.require_total
+                and p.require_at_most_one is None for p in current.columns
+            ):
+                return None
+            aliases = {p.output: p.expression.column for p in current.columns}
+            visible = [aliases[name] for name in visible]
+        else:
+            if current.phase != "undefined" or current.ensure_at_most_one or current.offset is not None:
+                return None
+            if current.count.kind != "literal" or current.count.result_type != "Uint64":
+                return None
+            count = current.count.value
+            limit = count if limit is None else min(limit, count)
+            replaced.append(current)
+        current = nodes[current.input]
+    if not isinstance(current, Sort) or current.phase != "undefined" or not current.order:
+        return None
+    if current.limit is not None:
+        if current.limit.kind != "literal" or current.limit.result_type != "Uint64":
+            return None
+        count = current.limit.value
+        limit = count if limit is None else min(limit, count)
+    replaced.append(current)
+    suffix.add(current.id)
+    if any(s.root in suffix or suffix.intersection(s.consumers) for s in snap.plan.subplans):
+        return None
+    if any(suffix.intersection(plan_node_inputs(n)) for n in nodes.values() if n.id not in suffix):
+        return None
+
+    # A sort key and the final output often use two aliases of one input IU.
+    def origin(column):
+        node = nodes[current.input]
+        while isinstance(node, Project) and not node.logical_window:
+            projection = next(p for p in node.columns if p.output == column)
+            if (projection.expression.kind != "column" or projection.error_on_null or projection.require_total
+                    or projection.require_at_most_one is not None):
+                break
+            column = projection.expression.column
+            node = nodes[node.input]
+        return node.id, column
+
+    sources = [origin(name) for name in visible]
+    signature = []
+    for key in current.order:
+        info = validated.schemas[current.input][key.column]
+        name = origin(key.column)
+        if (key.comparison is not None or info.type == DOUBLE or info.integral_avg_rank
+                or not is_ordered_type(info.type) or name not in sources):
+            return None
+        signature.append((sources.index(name), key.ascending, key.nulls_first))
+    updates = {n.id: Project(n.id, n.input, tuple(
+        Projection(name, Expr("column", column=name)) for name in validated.schemas[n.input]
+    ), ordered=False) for n in replaced}
+    try:
+        bag = ValidatedPlan(replace(snap, plan=replace(
+            snap.plan, nodes=tuple(updates.get(n.id, n) for n in snap.plan.nodes))))
+    except SnapshotError:
+        return None
+    return LogicalTerminal(bag, tuple(signature), limit)

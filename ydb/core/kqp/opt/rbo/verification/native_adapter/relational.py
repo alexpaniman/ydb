@@ -29,16 +29,32 @@ def dependent_join(node, nodes, schemas, registry, subplans, allocate):
     cursor = inner
     while nodes[cursor]["op"] in {"filter", "project", "outer_bind"}:
         op = nodes[cursor]
-        require(cursor not in subplans, "dependent body has a nested subplan consumer")
-        if op["op"] == "project":
-            require(all(not _has_relational_expression(c["expression"]) for c in op["columns"]),
-                    "dependent Window needs per-domain partitioning")
+        if (cursor in subplans or not outer_schema.keys().isdisjoint(schemas[cursor])
+                or (op["op"] == "project" and any(_has_relational_expression(c["expression"]) for c in op["columns"]))):
+            break
         wrappers.append(cursor)
         cursor = op["input"]
-    # A full scan or the unit relation is deterministic and total, including
-    # when the domain is empty. Later wrappers see the individual domain row.
-    require(nodes[cursor]["op"] in {"scan", "empty_source"}, "unsupported dependent join body")
-    require(outer_schema.keys().isdisjoint(schemas[cursor]), "domain and body have overlapping input IUs")
+    if nodes[cursor]["op"] not in {"scan", "empty_source"} or not outer_schema.keys().isdisjoint(schemas[cursor]):
+        # A group/union/join in the open body needs a genuine per-row
+        # invocation. In particular a global COUNT still returns one row when
+        # that domain row finds no matching input.
+        binds, seen, pending = [], set(), [inner]
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            op = nodes[current]
+            if op["op"] == "outer_bind":
+                domain_col = parameters.get(op["dependency"])
+                require(domain_col is not None, "free capture is absent from the DependentJoin domain")
+                binds.append({"bind": current, "domain": domain_col})
+            if op["op"] == "lateral_apply":
+                pending.append(op["left"])
+            else:
+                pending.extend(op[key] for key in ("input", "left", "right") if key in op)
+                pending.extend(source["node"] for source in op.get("inputs", []))
+        return {"op": "lateral_apply", "left": domain, "right": inner, "bindings": binds}, []
     current_schema = outer_schema | schemas[cursor]
     current = allocate({"op": "join", "left": domain, "right": cursor, "kind": "cross", "keys": [],
                         "predicate": {"kind": "literal", "type": "Bool", "value": True}}, current_schema)
@@ -114,6 +130,42 @@ def replicate(node, source, registry):
                 "Replicate bindings must have fresh distinct port IDs")
         columns = [column(renamed[name], name) for name in source]
     return {"op": "project", "input": node["children"][0], "columns": columns, "ordered": True}
+
+
+def infer_row(node, sources, registry):
+    """Shapes determined by inputs alone, between optimizer type passes."""
+    kind, fields = node["kind"], node["fields"]
+    if kind == "Replicate":
+        mapping = replicate(node, sources[0], registry)
+        return {c["output"]: sources[0][c["expression"]["column"]] for c in mapping["columns"]}
+    if kind == "DependentJoin":
+        return sources[1] | sources[0]
+    if kind == "Join":
+        left, right = sources
+        join = fields["join_kind"]
+        if join in {"LeftSemi", "LeftOnly"}:
+            return dict(left)
+        if join in {"RightSemi", "RightOnly"}:
+            return dict(right)
+        if join in {"Left", "Full", "Exclusion"}:
+            right = {name: (t, True) for name, (t, _) in right.items()}
+        if join in {"Right", "Full", "Exclusion"}:
+            left = {name: (t, True) for name, (t, _) in left.items()}
+        return left | right
+    if kind == "Aggregate" and not fields["distinct_all"]:
+        result = {name: sources[0][name] for name in fields["keys"]}
+        for trait in fields["traits"]:
+            name = trait["function"]
+            source_type, nullable = sources[0][trait["input"]]
+            if name == "count":
+                signature = ("Uint64", False)
+            else:
+                require(name in {"min", "max"}, f"untyped {name} has no independent result rule")
+                signature = (source_type, nullable or (not fields["keys"] and fields["phase"] != "Intermediate"))
+            require(trait["output"] not in result, "duplicate aggregate IU")
+            result[trait["output"]] = signature
+        return result
+    require(False, f"untyped {kind} has no independent output schema rule")
 
 
 def packed_root(node, operators):
@@ -251,5 +303,5 @@ def window(node, source):
                 expression.update(kind=f"window_rows_{function}", window_name=node["id"], execution_order=index,
                                   partition_by=partition, order_by=order, frame="rows_unbounded_preceding_current_row")
         columns.append({"output": string(item["output"]), "expression": expression})
-    operation = "logical_window" if any(item["kind"] == "Aggregate" for item in functions) else "project"
+    operation = "logical_window" if order or any(item["kind"] == "Aggregate" for item in functions) else "project"
     return {"op": operation, "input": node["children"][0], "columns": columns, "ordered": False}

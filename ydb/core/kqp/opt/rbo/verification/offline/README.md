@@ -62,7 +62,7 @@ python3 -m offline import-stage --corpus /persistent/rbo-corpus \
   --suite TPCH --stage 'Pruning I' --provenance provenance.json
 ```
 
-The original query directory supplies the denominator. The command records
+For TPCH and TPCDS, the importer expects numbered queries 1–22 and 1–99 respectively and skips ancillary files such as `include.yql`. Other suite names use the SQL and YQL files present in the query directory. The command records
 each root with its capture attempt, reports missing queries and exits nonzero
 for incomplete coverage. Repeating the import checks existing case identities
 and picks up newly captured queries. Each replay verdict covers one root at

@@ -43,32 +43,47 @@ the transformation count. A diagnostic stop ends preparation before physical
 execution. Pair archives by root ordinal. Evaluate each original root against
 its matching candidate under that original root's observation.
 
-Logical operators include Read, Filter, Map, Join, Limit, Root, unit EmptySource,
-Sort/TopSort, Aggregate, GroupingSets, UnionAll, Replicate ports and packed
-CBOTree nodes. DependentJoin can bind a domain row to a scan or unit source
-through scalar maps, filters and local captures. The adapter also handles rank, whole-partition Decimal SUM/AVG and ordered running Decimal SUM/MAX
-with a shared peer ordering for functions in the same logical window, full-key index point lookup and the kernel's supported
-subplan shapes. Scalar, IN and EXISTS bindings carry their consumer scope.
-Correlated EXISTS filters and scalar aggregates keep the outer column identity when the inner
-binding uses a different name. The kernel checks each inferred operator schema
-against the native annotation.
+The interpreter covers reads, filters, maps, joins, limits, roots, unit sources,
+sorts, aggregates, grouping sets, unions, replication ports and packed CBO
+trees. A dependent join binds each outer row in its right subtree. Deterministic
+closed inputs can be shared across invocations, including a keyless aggregate
+that produces a row for an empty match. Scalar, IN and EXISTS subplans retain
+their consumer scope. Rank, partitioned Decimal SUM/AVG and ordered running
+Decimal SUM/MAX preserve the shared peer order of each logical window.
 
-Scalar handlers cover Boolean, fixed-width integers, String/Utf8, temporal
-arithmetic with microsecond intervals, and Decimal. Binary64 expressions, integral
-AVG and sample variance use the kernel’s explicit binary64 abstraction. An
-abstract mismatch produces UNKNOWN. They preserve optional values, lexical IfPresent arguments,
-external parameters, supported SqlIn collections and checked numeric casts.
-Optional Map and FlatMap check the handler's lexical binding. Normalized
-DateTime2 calls cover bounded literal day intervals, literal month/year shifts
-and year extraction from UTC timestamps. The adapter checks the UDF signature,
-argument flags and settings. Literal prefix predicates use exact byte ordering.
-Stored-text Concat and Unicode.ToUpper check a conservative maximum result byte
-length. UTF-8 validation preserves the input bytes on success. Symbolic
-substring and suffix/containment predicates share deterministic
-functions in both plans. Dynamic Date and Timestamp parsing uses shared validity
-and value functions over the bounded temporal domain. A guaranteed non-NULL
-fallback can discharge a subsequent Unwrap. UNSAT proves equivalence for all interpretations and
-SAT produces UNKNOWN for this abstraction.
+The type of a new optimizer expression can be absent until the next type pass.
+The interpreter derives member types from the bound row, constant types from
+their constructors and cast destinations from their YQL descriptors. When
+ComputeTypes shows a physical Decimal AVG tuple, the interpreter follows its
+union and projection mappings to the original intermediate AVG. The semantic
+validator checks the producer, typed null padding, final consumer and result.
+Each scalar cardinality guard creates an obligation on its actual input rows.
+
+Scalar handlers cover booleans, fixed-width integers, String/Utf8, temporal
+arithmetic and Decimal. They preserve optional values, lexical bindings,
+external parameters, SQL IN collections and checked casts. Normalized DateTime2
+operations validate the UDF signature and options. A literal Date cast uses
+MiniKQL's numeric field widths. Binary64, symbolic byte operations and dynamic
+date parsing use the kernel's abstractions. A proof must hold for every admitted
+interpretation. An abstract mismatch or reachable string-length exclusion
+returns `UNKNOWN`.
+
+At the logical pair boundary, catalog keys and grouping keys can establish that
+a join has at most one matching row on one side. The verifier then allocates
+one candidate per row of the other side. For matching terminal sorts whose
+keys are visible, it can compare output bags directly after proving that every
+LIMIT is nonbinding at the requested bound. Binding limits and different sort
+keys retain the sequence comparison. For pure products, filters, projections
+and standard aggregates, a structural comparison can discharge the bag
+obligation by matching table occurrences, SQL predicates, grouping keys and
+scalar arguments. A successful match is recorded as `logical_bag_congruence`.
+The regular evaluator checks model-domain obligations for both plans first.
+
+The column-store benchmark has 22 TPC-H queries and 99 TPC-DS queries, with
+124 result roots. Capturing all 16 logical stage boundaries in data-query mode
+gives 1,984 original-to-stage comparisons. The same saved inputs can be replayed
+after editing Python. Solver verdicts apply to each result root, stage and row
+bound individually.
 Physical stages, effects and unsupported expressions cause an explicit error.
 
 Compare retained logical archives directly, with the original logical query

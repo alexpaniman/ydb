@@ -87,15 +87,18 @@ class CardinalityProjectionValidationTest(unittest.TestCase):
                 with self.assertRaises(SnapshotError):
                     parse_snapshot(raw)
 
-    def test_guards_in_subplans_are_rejected(self):
+    def test_logical_subplan_guard_produces_a_mandatory_obligation(self):
         raw = _exists_snapshot(correlated=False)
         raw["schema"]["tables"][0]["columns"][1].update(type="Uint64", nullable=False)
         raw["plan"]["nodes"].append({"id": "guard", "op": "project", "input": "inner_scan", "ordered": True,
                                      "columns": [{"output": "inner.x", "expression": _column("inner.x"),
                                                   "require_at_most_one": "inner.x"}]})
         raw["plan"]["subplans"][0]["root"] = "guard"
-        with self.assertRaisesRegex(SnapshotError, "cardinality guards inside subplans"):
-            parse_snapshot(raw)
+        snapshot = parse_snapshot(raw)
+        problem = verify.build_transformation_pair_problem(snapshot, snapshot, 2, observation_snapshot=snapshot)
+        self.assertTrue(any("scalar_cardinality_non_total" in b.name for b in problem.soundness_exclusions))
+        if SOLVER:
+            self.assertEqual(verify.solve(problem, SOLVER, 2, 2000).status, "UNKNOWN")
 
     def test_analysis_marks_guard_without_changing_value_type(self):
         snapshot = parse_snapshot(_snapshot())

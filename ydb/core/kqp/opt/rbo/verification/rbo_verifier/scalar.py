@@ -138,7 +138,8 @@ class _OpaqueApplication:
 
 
 class Encoder:
-    def __init__(self, script: smt.Script, *, semantic_mode: str | None = None) -> None:
+    def __init__(self, script: smt.Script, *, semantic_mode: str | None = None,
+                 text_size_exclusions: dict[smt.Term, None] | None = None) -> None:
         if semantic_mode not in {None, floating.SEMANTIC_MODE}:
             raise smt.SmtError(f"unknown scalar semantic mode {semantic_mode!r}")
         self.script = script
@@ -146,6 +147,7 @@ class Encoder:
         self.binary64 = floating.Kernel(script) if semantic_mode is not None else None
         self._opaque: dict[tuple[object, ...], _OpaqueFunctions] = {}
         self.text_functions: dict[str, smt.Function] = {}
+        self.text_size_exclusions = text_size_exclusions
         self._stable_pickle = stable_pickle.Kernel(script)
         self._checked_concat_failure: dict[tuple[object, ...], smt.Function] = {}
         self._integral_average: smt.Function | None = None
@@ -523,6 +525,15 @@ class Encoder:
             argument = self._evaluate(expression.args[0], row, bindings, relational_values)
             return Value(expression.result_type, argument.is_null, argument.value, max_text_bytes=argument.max_text_bytes)
 
+        if expression.kind == "decimal_to_int":
+            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
+            dtype = decimal.parse_type(argument.type)
+            # TProgramBuilder::ToIntegral first converts to zero scale, with
+            # MiniKQL's ties-to-even rounding, then checks the target range.
+            rounded = decimal.cast_decimal(argument.value, argument.type, f"Decimal({dtype.integral_digits},0)")
+            missing = smt.or_(argument.is_null, smt.not_(integer_domain(rounded, expression.result_type)))
+            return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, rounded))
+
         if expression.kind == "cast_integral":
             assert expression.result_type is not None and expression.nullable is True
             argument = self._evaluate(
@@ -667,12 +678,29 @@ class Encoder:
             elif name == "Concat":
                 if any(arg.is_null == smt.TRUE for arg in args):
                     return self.null(expression.result_type)
-                if any(arg.max_text_bytes is None for arg in args):
-                    raise smt.SmtError("Concat requires a known upper bound on the byte length of each argument")
-                max_bytes = sum(arg.max_text_bytes for arg in args)
-                if max_bytes >= 2**32:
-                    raise smt.SmtError("Concat may exceed the MiniKQL ui32 result length")
                 missing = smt.or_(*(a.is_null for a in args))
+                max_bytes = sum(a.max_text_bytes if a.max_text_bytes is not None else 2**32-1 for a in args)
+                if max_bytes >= 2**32:
+                    # MiniKQL CheckedSum raises on overflow. A successful-only
+                    # interpretation needs a separate obligation. The shared
+                    # length function includes every real byte-string length.
+                    # Checking even speculatively evaluated rows is conservative.
+                    if self.text_size_exclusions is None:
+                        raise smt.SmtError("Concat may exceed the MiniKQL ui32 result length")
+                    length = self.text_functions.get("byte_length")
+                    if length is None:
+                        length = self.script.fresh_function("byte_length", [smt.INT], smt.INT)
+                        self.text_functions["byte_length"] = length
+                    sizes = []
+                    for arg in args:
+                        size = length(arg.value)
+                        bound = 2**32-1 if arg.max_text_bytes is None else arg.max_text_bytes
+                        # Unobserved ranks have no fixed spelling. Clamping
+                        # keeps every concrete length and introduces no axiom.
+                        sizes.append(smt.ite(smt.lt(smt.int_value(bound), size), smt.int_value(bound), size))
+                    self.text_size_exclusions[smt.and_(smt.not_(missing),
+                        smt.lt(smt.int_value(2**32-1), smt.add(*sizes)))] = None
+                    max_bytes = 2**32-1
             elif name == "Substring":
                 max_bytes = args[0].max_text_bytes
                 length = expression.args[2]
@@ -692,6 +720,9 @@ class Encoder:
                 self.text_functions[name] = self.script.fresh_function(f"byte_text:{name}", [smt.INT] * len(terms),
                                                                        smt_sort(expression.result_type))
             result = self.text_functions[name](*terms)
+            if name == "Like":
+                # Re2.Match returns false for an absent optional argument.
+                return Value(BOOL, smt.FALSE, smt.and_(smt.not_(missing), result))
             if expression.result_type in {"String", "Utf8"}:
                 self.script.register_string_term(result)
             elif expression.result_type in DATE_TIME_BOUNDS:

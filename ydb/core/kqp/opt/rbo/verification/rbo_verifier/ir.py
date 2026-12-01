@@ -7,6 +7,8 @@ accepted only when every field is understood and every expression is well typed.
 from __future__ import annotations
 
 import json
+import re
+
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence, TypeAlias
@@ -237,6 +239,16 @@ class OuterBind:
 
 
 @dataclass(frozen=True, slots=True)
+class LateralApply:
+    """Evaluate the right relation once per present left row."""
+    id: str
+    left: str
+    right: str
+    # (OuterBind node ID, domain column supplying its value)
+    bindings: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Limit:
     id: str
     input: str
@@ -357,6 +369,7 @@ PlanNode: TypeAlias = (
     | Project
     | Filter
     | OuterBind
+    | LateralApply
     | Limit
     | Sort
     | Aggregate
@@ -1048,7 +1061,7 @@ def _parse_expr(
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
 
-    if kind in {"cast_integral", "widen_integral"}:
+    if kind in {"cast_integral", "widen_integral", "decimal_to_int"}:
         _keys(obj, {"kind", "arg", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -1096,7 +1109,7 @@ def _parse_expr(
     if kind == "text_call":
         _keys(obj, {"kind", "name", "type", "nullable", "args"}, path)
         name = _string(obj["name"], f"{path}.name")
-        arities = {"ValidateUtf8": 1, "Unicode.ToUpper": 1, "Concat": 2, "Substring": 3, "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1}
+        arities = {"Like": 2, "ValidateUtf8": 1, "Unicode.ToUpper": 1, "Concat": 2, "Substring": 3, "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1}
         if name not in arities:
             _fail(path, "unknown text operation")
         args = _array(obj["args"], f"{path}.args")
@@ -1378,6 +1391,17 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             _string(obj["input"], f"{path}.input"),
             _parse_expr(obj["predicate"], f"{path}.predicate"),
         )
+
+    if operation == "lateral_apply":
+        _keys(obj, {"id", "op", "left", "right", "bindings"}, path)
+        bindings = []
+        for i, binding in enumerate(_array(obj["bindings"], f"{path}.bindings")):
+            item_path = f"{path}.bindings[{i}]"
+            item = _object(binding, item_path)
+            _keys(item, {"bind", "domain"}, item_path)
+            bindings.append((_string(item["bind"], item_path), _string(item["domain"], item_path)))
+        _unique([bind for bind, _ in bindings], f"{path}.bindings")
+        return LateralApply(node_id, _string(obj["left"], path), _string(obj["right"], path), tuple(bindings))
 
     if operation == "outer_bind":
         _keys(
@@ -1978,7 +2002,12 @@ def _infer_expr(
 
     if expr.kind == "text_call":
         args = [infer(arg, columns, f"{path}.args[{i}]", bindings) for i, arg in enumerate(expr.args)]
-        if expr.fingerprint == "ValidateUtf8":
+        if expr.fingerprint == "Like":
+            if (args != [ValueType("String", True), ValueType("String", False)] or expr.args[1].kind != "literal"
+                    or not re.fullmatch(r"[a-zA-Z0-9%_ -]{1,4096}", expr.args[1].value)):
+                _fail(path, "compiled LIKE requires Optional<String> and a supported literal pattern")
+            expected = ValueType("Bool", False)
+        elif expr.fingerprint == "ValidateUtf8":
             if args[0].name != "String":
                 _fail(path, "UTF-8 validation needs a byte String")
             expected = ValueType("Utf8", True)
@@ -2388,6 +2417,13 @@ def _infer_expr(
             _fail(path, "Decimal cast result nullability must match its source")
         return ValueType(expr.result_type, expr.nullable)
 
+    if expr.kind == "decimal_to_int":
+        arg = infer(expr.args[0], columns, f"{path}.arg", bindings)
+        dtype = decimal.parse_type(arg.name)
+        if dtype is None or dtype.integral_digits < 1 or integer_bounds(expr.result_type) is None or expr.nullable is not True:
+            _fail(path, "decimal_to_int requires a Decimal with integral digits and a nullable integer result")
+        return ValueType(expr.result_type, True)
+
     if expr.kind in {"cast_integral", "widen_integral"}:
         assert expr.result_type is not None and expr.nullable is not None
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
@@ -2612,7 +2648,7 @@ def plan_node_inputs(node: PlanNode) -> tuple[str, ...]:
         return ()
     if isinstance(node, (Project, Filter, OuterBind, Limit, Sort, Aggregate, PointLookup)):
         return (node.input,)
-    if isinstance(node, Join):
+    if isinstance(node, (Join, LateralApply)):
         return (node.left, node.right)
     if isinstance(node, UnionAll):
         return tuple(item.node for item in node.inputs)
@@ -3000,8 +3036,9 @@ def _validate_error_projection_dataflow(snapshot: Snapshot) -> None:
     for node in snapshot.plan.nodes:
         if not isinstance(node, Project):
             continue
-        if node.id in subplan_nodes and any(column.require_at_most_one is not None for column in node.columns):
-            _fail(f"node {node.id!r}", "required cardinality guards inside subplans are not modeled")
+        if (snapshot.stage_graph is not None and node.id in subplan_nodes
+                and any(column.require_at_most_one is not None for column in node.columns)):
+            _fail(f"node {node.id!r}", "required cardinality guards inside staged subplans are not modeled")
         marked = tuple(
             column.output
             for column in node.columns
@@ -3306,7 +3343,7 @@ def _validate_void_dataflow(
                 _fail(f"node {node.id!r}", message)
             continue
 
-        if isinstance(node, (Filter, OuterBind, Limit, Sort)):
+        if isinstance(node, (Filter, OuterBind, Limit, Sort, LateralApply)):
             continue
 
         if isinstance(node, Aggregate):
@@ -4415,6 +4452,21 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             if predicate_type.name != BOOL:
                 _fail(f"node {node.id!r}.predicate", "filter predicate must be Boolean")
 
+        elif isinstance(node, LateralApply):
+            if snapshot.stage_graph is not None:
+                _fail(f"node {node.id!r}", "lateral_apply requires a logical plan")
+            domain, body = schema_for(node.left), schema_for(node.right)
+            for bind_id, domain_column in node.bindings:
+                bind = nodes.get(bind_id)
+                value = domain.get(domain_column)
+                if (not isinstance(bind, OuterBind) or value is None
+                        or value.value_type != ValueType(bind.type, bind.nullable) or value.integral_avg_rank):
+                    _fail(f"node {node.id!r}", "lateral binding must match a domain column's type and nullability")
+            if any(body[name].type == VOID or domain[name].type == VOID for name in domain.keys() & body.keys()):
+                _fail(f"node {node.id!r}", "lateral merge cannot shadow a Void marker")
+            result = dict(domain)
+            result.update((name, value) for name, value in body.items() if name not in domain)
+
         elif isinstance(node, OuterBind):
             if node.type == DOUBLE:
                 _fail(f"node {node.id!r}", "outer_bind may not transport Double")
@@ -4821,10 +4873,31 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
         )
         for owner_binding, owner_nodes in subplan_nodes.items()
     }
+    lateral_owned = set()
+    if any(isinstance(node, LateralApply) for node in snapshot.plan.nodes):
+        # schema_for inserts nodes after their inputs. Track free captures through
+        # shared DAGs so a bound subtree cannot escape to a sibling or main root.
+        free = {}
+        for node_id in schemas:
+            node = nodes[node_id]
+            if isinstance(node, LateralApply):
+                declared = {bind for bind, _ in node.bindings}
+                if free[node.right] != declared or not declared.isdisjoint(lateral_owned):
+                    _fail(f"node {node.id!r}", "lateral bindings must own exactly the free captures of the right input")
+                lateral_owned.update(declared)
+                free[node_id] = free[node.left]
+            else:
+                captures = set().union(*(free[i] for i in plan_node_inputs(node)))
+                if isinstance(node, OuterBind):
+                    captures.add(node.id)
+                free[node_id] = captures
+        for root in (snapshot.plan.root, *subplan_roots):
+            if free[root] & lateral_owned:
+                _fail(f"node {root!r}", "lateral capture escapes its owning right input")
     outer_bind_owners: dict[str, list[str]] = {
         node.id: []
         for node in snapshot.plan.nodes
-        if isinstance(node, OuterBind)
+        if isinstance(node, OuterBind) and node.id not in lateral_owned
     }
 
     def has_observable_error(node_ids: frozenset[str]) -> bool:
@@ -4911,7 +4984,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             outer_binds = tuple(
                 nodes[node_id]
                 for node_id in subplan_nodes[subplan.binding]
-                if isinstance(nodes[node_id], OuterBind)
+                if isinstance(nodes[node_id], OuterBind) and node_id not in lateral_owned
             )
             if not subplan.dependencies:
                 if outer_binds:
@@ -5193,7 +5266,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     "declared IN output schema does not match its root",
                 )
             if any(
-                isinstance(nodes[node_id], OuterBind)
+                isinstance(nodes[node_id], OuterBind) and node_id not in lateral_owned
                 for node_id in subplan_nodes[subplan.binding]
             ):
                 _fail(

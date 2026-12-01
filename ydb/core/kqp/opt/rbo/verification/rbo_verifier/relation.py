@@ -28,6 +28,7 @@ from .ir import (
     JoinKey,
     Limit,
     OuterBind,
+    LateralApply,
     PlanNode,
     PointLookup,
     Project,
@@ -421,6 +422,7 @@ def _live_join_input(relation: Relation) -> Relation:
         else Relation(
             relation.columns,
             tuple(relation.rows[index] for index in indices),
+            null_safe_unique_key=relation.null_safe_unique_key,
         )
     )
 
@@ -446,7 +448,9 @@ def _syntactically_implies(term: smt.Term, required: smt.Term) -> bool:
 class Database:
     """One shared symbolic catalog; self-joins reuse the same table rows."""
 
-    def __init__(self, snapshot: Snapshot, row_bound: int, script: smt.Script) -> None:
+    def __init__(self, snapshot: Snapshot, row_bound: int, script: smt.Script, *,
+                 logical_key_compaction: bool = False) -> None:
+        self.logical_key_compaction = logical_key_compaction
         if row_bound < 0:
             raise ValueError("row bound must not be negative")
         if snapshot.tables:
@@ -691,7 +695,17 @@ class Evaluator:
                         row.partition_facts,
                     )
                 )
-            family = single(Relation(columns, tuple(rows)))
+            unique = None
+            if self.database.logical_key_compaction:
+                table = self.snapshot.table_map()[node.table]
+                aliases = {c.source: c.output for c in node.columns}
+                for key in table.unique_keys:
+                    if all(name in aliases and (not key.nulls_distinct or not source_columns[name].nullable)
+                           and source_columns[name].type != DOUBLE and not is_decimal_type(source_columns[name].type)
+                           for name in key.columns):
+                        unique = frozenset(aliases[name] for name in key.columns)
+                        break
+            family = single(Relation(columns, tuple(rows), null_safe_unique_key=unique))
             if node.pushed_limit is not None and not self.defer_pushed_limits:
                 raise RelationError(
                     "pushed scan limits must be evaluated per column-source task"
@@ -967,6 +981,9 @@ class Evaluator:
                 self._input(node.id, 0, node.input),
                 lambda relation: self._aggregate(node, relation),
             )
+
+        if isinstance(node, LateralApply):
+            return self._lateral_apply(node)
 
         if isinstance(node, Join):
             return combine_families(
@@ -2262,6 +2279,52 @@ class Evaluator:
             matches.append(match)
         return Value("Bool", smt.FALSE, smt.or_(*matches))
 
+    def _lateral_apply(self, node: LateralApply) -> RelationFamily:
+        left = self._input(node.id, 0, node.left)
+        columns = tuple(self.schemas[node.id].values())
+        output = []
+
+        def child(scope, guard, overrides, bindings):
+            return Evaluator(
+                self.snapshot, self.database, self.scalar, node_overrides=overrides,
+                choice_scope=f"{self.choice_scope}:lateral:{node.id}:{scope}", outer_bindings=bindings,
+                node_observer=self._invocation_observer(self.node_observer, guard),
+                project_input_observer=self._invocation_observer(self.project_input_observer, guard),
+                _context=self._context, _correlated_pair_budget=self._correlated_pair_budget,
+                _boolean_subplan_pair_budget=self._boolean_subplan_pair_budget,
+            )
+
+        def deterministic(family):
+            if (len(family.outcomes) != 1 or family.outcomes[0].enabled != smt.TRUE or
+                    family.outcomes[0].decisions or family.outcomes[0].choices):
+                raise RelationError("dependent join has per-invocation relational choices")
+            return family.outcomes[0]
+
+        demanded = smt.or_(*(smt.and_(o.enabled, r.present) for o in left.outcomes for r in o.relation.rows))
+        shared = {}
+        if demanded != smt.FALSE:
+            closed = child("closed", demanded, {}, {})
+            for frontier in self._context.lateral_closed_inputs[node.id]:
+                family = closed.node(frontier)
+                deterministic(family)
+                shared[frontier] = family
+        work_per_row = max(1, sum(len(f.outcomes[0].relation.rows) for f in shared.values()))
+        for i, outcome in enumerate(left.outcomes):
+            rows, errors = [], [outcome.error]
+            for j, outer in enumerate(outcome.relation.rows):
+                if outer.present == smt.FALSE:
+                    continue
+                self._correlated_pair_budget.charge(work_per_row)
+                values = {bind: outer.values[name] for bind, name in node.bindings}
+                invocation = child(f"{i}:{j}", smt.and_(outcome.enabled, outer.present), shared, values)
+                inner = deterministic(invocation.node(node.right))
+                errors.append(smt.and_(outer.present, inner.error))
+                _require_relation_rows(len(rows) + len(inner.relation.rows), "dependent join output")
+                rows.extend(Row(smt.and_(outer.present, row.present), row.values | outer.values)
+                            for row in inner.relation.rows)
+            output.append(replace(outcome, relation=Relation(columns, tuple(rows)), error=smt.or_(*errors)))
+        return RelationFamily(tuple(output))
+
     def _evaluate_correlated_scalar_rows(
         self,
         subplan: ScalarSubplan,
@@ -2492,6 +2555,24 @@ class Evaluator:
                 node, right, left_schema=compact_left_schema,
             )
         )
+        if self.database.logical_key_compaction and encoding == "auto" and node.kind in {"inner", "left", "right"}:
+            # At most one match survives equalities covering a complete,
+            # null-safe unique key. A residual may only remove matches.
+            ltypes = {c.name: c.type for c in left.columns}
+            rtypes = {c.name: c.type for c in right.columns}
+            exact = [k for k in node.keys if ltypes[k.left] == rtypes[k.right]
+                     and ltypes[k.left] != DOUBLE and not is_decimal_type(ltypes[k.left])]
+            right_unique = right.null_safe_unique_key
+            left_unique = left.null_safe_unique_key
+            if node.kind in {"inner", "left"} and right_unique and right_unique <= {k.right for k in exact}:
+                admission = _DirectUniqueRhs(node, right)
+            elif node.kind in {"inner", "right"} and left_unique and left_unique <= {k.left for k in exact}:
+                reversed_node = replace(node, left=node.right, right=node.left,
+                    kind="inner" if node.kind == "inner" else "left",
+                    keys=tuple(JoinKey(k.right, k.left, k.equal_nulls) for k in node.keys))
+                return self._compact_direct_unique_rhs_join(
+                    _DirectUniqueRhs(reversed_node, left), right, self._join_conditions(reversed_node, right, left),
+                    self._columns(node.id) if output_columns is None else output_columns)
         if encoding == "compact" and admission is None:
             raise RelationError("compact join requires a provenance-checked unique RHS")
         columns = self._columns(node.id) if output_columns is None else output_columns
@@ -2632,10 +2713,10 @@ class Evaluator:
             if not _syntactically_implies(row.present, source_row.present):
                 return None
             for mapping in right_node.columns:
-                if (
-                    row.values.get(mapping.output)
-                    != source_row.values[mapping.source]
-                ):
+                expected = source_row.values[mapping.source]
+                if right_node.storage is not None and expected.type in {"String", "Utf8"}:
+                    expected = replace(expected, max_text_bytes=2**31 - 1)
+                if row.values.get(mapping.output) != expected:
                     return None
         return _DirectUniqueRhs(node, right)
 
@@ -2736,7 +2817,8 @@ class Evaluator:
                     left_row.partition_facts,
                 )
             )
-        return Relation(columns, tuple(rows))
+        return Relation(columns, tuple(rows), null_safe_unique_key=(
+            left.null_safe_unique_key if self.database.logical_key_compaction else None))
 
     def _columns(self, node_id: str) -> tuple[Column, ...]:
         return tuple(self.schemas[node_id].values())
