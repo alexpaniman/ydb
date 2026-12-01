@@ -1,5 +1,7 @@
 """Logical operators whose implementations reuse semantic projections."""
 
+from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
+
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
 from .scalars import Scalar, _just
 
@@ -8,14 +10,80 @@ def column(output, source):
     return {"output": output, "expression": {"kind": "column", "column": source}}
 
 
-def sort_order(native):
+def dependent_join(node, nodes, schemas, registry, subplans, allocate):
+    """Evaluate scalar maps, filters and outer captures over each domain/body pair."""
+    fields = node["fields"]
+    keys(fields, {"dependencies"})
+    domain, inner = node["children"]
+    outer_schema = schemas[domain]
+    parameters = {}
+    for pair in array(fields["dependencies"]):
+        keys(pair, {"outer", "domain"})
+        parameter, value = string(pair["outer"]), string(pair["domain"])
+        require(parameter in registry and parameter not in parameters and value in outer_schema,
+                "invalid DependentJoin parameter binding")
+        parameters[parameter] = value
+    require(parameters, "DependentJoin needs a domain parameter")
+
+    wrappers = []
+    cursor = inner
+    while nodes[cursor]["op"] in {"filter", "project", "outer_bind"}:
+        op = nodes[cursor]
+        require(cursor not in subplans, "dependent body has a nested subplan consumer")
+        if op["op"] == "project":
+            require(all(not _has_relational_expression(c["expression"]) for c in op["columns"]),
+                    "dependent Window needs per-domain partitioning")
+        wrappers.append(cursor)
+        cursor = op["input"]
+    # A full scan or the unit relation is deterministic and total, including
+    # when the domain is empty. Later wrappers see the individual domain row.
+    require(nodes[cursor]["op"] in {"scan", "empty_source"}, "unsupported dependent join body")
+    require(outer_schema.keys().isdisjoint(schemas[cursor]), "domain and body have overlapping input IUs")
+    current_schema = outer_schema | schemas[cursor]
+    current = allocate({"op": "join", "left": domain, "right": cursor, "kind": "cross", "keys": [],
+                        "predicate": {"kind": "literal", "type": "Bool", "value": True}}, current_schema)
+    for wrapper in reversed(wrappers):
+        op = nodes[wrapper]
+        inner_schema = schemas[wrapper]
+        require(outer_schema.keys().isdisjoint(inner_schema), "domain and body have overlapping output IUs")
+        if op["op"] == "filter":
+            result = {"op": "filter", "input": current, "predicate": op["predicate"]}
+        elif op["op"] == "outer_bind":
+            domain_col = parameters.get(op["dependency"])
+            require(domain_col is not None and outer_schema[domain_col] == (op["type"], op["nullable"]),
+                    "capture differs from its DependentJoin parameter")
+            columns = [column(name, name) for name in current_schema]
+            columns.append(column(op["output"], domain_col))
+            result = {"op": "project", "input": current, "ordered": True, "columns": columns}
+        else:
+            result = {"op": "project", "input": current, "ordered": op["ordered"],
+                      "columns": [*(column(name, name) for name in outer_schema), *op["columns"]]}
+        current_schema = outer_schema | inner_schema
+        current = allocate(result, current_schema)
+    return {"op": "project", "input": current, "ordered": True,
+            "columns": [column(name, name) for name in current_schema]}, wrappers
+
+
+def _has_relational_expression(value):
+    if isinstance(value, dict):
+        return (value.get("kind", "").startswith("window_")
+                or any(_has_relational_expression(child) for child in value.values()))
+    return isinstance(value, list) and any(_has_relational_expression(child) for child in value)
+
+
+def sort_order(native, source):
     result = []
     for key in array(native):
         keys(key, {"column", "ascending", "nulls_first"})
         boolean(key["nulls_first"])
         ascending = boolean(key["ascending"])
         # Native Sort, WideSort and the rank comparator pass only the direction.
-        result.append({"column": string(key["column"]), "ascending": ascending, "nulls_first": ascending})
+        name = string(key["column"])
+        require(name in source, "sort column is absent from input")
+        order = {"column": name, "ascending": ascending, "nulls_first": ascending}
+        if source[name][0] == "Double":
+            order["comparison"] = BINARY64_ORDER_COMPARISON
+        result.append(order)
     return result
 
 
@@ -150,7 +218,7 @@ def window(node, source):
     bounds = {"UnboundedPreceding", "Preceding", "CurrentRow", "Following", "UnboundedFollowing"}
     for side in ("begin", "end"):
         require(frame[side] in bounds and uint(frame[f"{side}_value"]) < 1 << 64, "invalid window frame bound")
-    order = sort_order(fields["order"])
+    order = sort_order(fields["order"], source)
     partition = [string(i) for i in array(fields["partition"])]
     require(len(set(partition)) == len(partition) and set(partition) <= source.keys(), "invalid partition keys")
     functions = array(fields["functions"])

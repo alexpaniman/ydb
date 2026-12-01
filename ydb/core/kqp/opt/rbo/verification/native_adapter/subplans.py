@@ -16,8 +16,8 @@ class Subplans:
                     "invalid subplan binding or root")
             native_kind = uint(entry["kind"])
             dependencies = [string(i) for i in array(entry["dependencies"])]
-            require(native_kind <= 2 and (not dependencies or native_kind == 0),
-                    "unsupported correlated Boolean or unknown subplan")
+            require(native_kind <= 2 and (not dependencies or native_kind != 1),
+                    "unsupported correlated IN or unknown subplan")
             require(len(set(dependencies)) == len(dependencies) and set(dependencies) <= archive.registry.keys(),
                     "invalid subplan dependencies")
             kind = ("scalar", "in", "exists")[native_kind]
@@ -56,3 +56,48 @@ class Subplans:
                 name, nullable = source[lookup]
                 descriptor["lookup"] = {"column": lookup, "type": name, "nullable": nullable}
         return source | {binding: self.types[binding] for binding in extras}
+
+    def close_exists(self, nodes, schemas):
+        """Move correlated Filter evaluation to the per-outer-row EXISTS predicate."""
+        retired = set()
+        for descriptor in self.descriptors.values():
+            if descriptor["kind"] != "exists" or not descriptor["dependencies"]:
+                continue
+            require(len(descriptor["consumers"]) == 1, "correlated EXISTS needs one Filter consumer")
+            consumer = nodes[descriptor["consumers"][0]]
+            require(consumer["op"] == "filter", "correlated EXISTS consumer must be a Filter")
+            outer_schema = schemas[consumer["input"]]
+            cursor = nodes[descriptor["root"]]
+            while cursor["op"] == "project":
+                require(all(c["expression"]["kind"] == "column" for c in cursor["columns"]),
+                        "correlated EXISTS projection must contain only column aliases")
+                retired.add(cursor["id"])
+                cursor = nodes[cursor["input"]]
+            require(cursor["op"] == "filter", "correlated EXISTS requires a Filter over captured dependencies")
+            predicate = cursor["predicate"]
+            retired.add(cursor["id"])
+            cursor = nodes[cursor["input"]]
+            renames = {}
+            while cursor["op"] == "outer_bind":
+                local, outer = cursor["output"], cursor["dependency"]
+                require(local not in renames and outer_schema.get(outer) == (cursor["type"], cursor["nullable"]),
+                        "EXISTS capture type differs from its consumer")
+                renames[local] = outer
+                retired.add(cursor["id"])
+                cursor = nodes[cursor["input"]]
+            require(sorted(renames.values()) == sorted(descriptor["dependencies"])
+                    and schemas[cursor["id"]].keys().isdisjoint(renames.values()),
+                    "EXISTS captures disagree with registry or collide with inner columns")
+            descriptor["predicate"] = _rename_columns(predicate, renames)
+            descriptor["root"] = cursor["id"]
+        return retired
+
+
+def _rename_columns(value, renames):
+    if isinstance(value, list):
+        return [_rename_columns(item, renames) for item in value]
+    if isinstance(value, dict):
+        if value.get("kind") == "column":
+            return {**value, "column": renames.get(value["column"], value["column"])}
+        return {key: _rename_columns(item, renames) for key, item in value.items()}
+    return value

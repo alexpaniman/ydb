@@ -92,6 +92,7 @@ struct TRBOSemanticSnapshotBoundaryResultV1 {
     // must not discard this structural evidence.
     TString NativeStructureJson = {};
     TString NativeStructureError = {};
+    TString CompletedStage = {};
 };
 
 class IRBOSemanticSnapshotSink {
@@ -105,6 +106,10 @@ public:
     // complete optimizer pipeline.  The default cannot affect optimization.
     virtual std::optional<ui64> GetTransformationPrefixTarget() const {
         return std::nullopt;
+    }
+
+    virtual TString GetTransformationStageTarget() const {
+        return {};
     }
 
     // Disabled by default: ordinary capture keeps its existing cost and wire
@@ -130,11 +135,13 @@ public:
     void CaptureTransformationPrefix(
         TOpRoot& root,
         TRBOContext& ctx,
-        const TVector<TRBOTransformationEventV1>& events) noexcept;
+        const TVector<TRBOTransformationEventV1>& events,
+        TStringBuf completedStage = {}) noexcept;
 
     // Sink configuration is untrusted instrumentation.  Invalid values and
     // exceptions disable the debug hook without changing query compilation.
     std::optional<ui64> GetTransformationPrefixTarget() const noexcept;
+    TString GetTransformationStageTarget() const noexcept;
 
 private:
     void Deliver(TRBOSemanticSnapshotBoundaryResultV1 result) noexcept;

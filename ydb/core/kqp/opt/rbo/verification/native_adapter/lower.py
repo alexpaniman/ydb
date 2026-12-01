@@ -8,24 +8,24 @@ for diagnostic transformation pairs, not physical endpoint equivalence.
 import re
 
 from rbo_verifier import decimal
-from rbo_verifier.ir import parse_snapshot_with_schemas
+from rbo_verifier.ir import BINARY64_SEMANTIC_MODE, parse_snapshot_with_schemas
 from rbo_verifier.types import (
     DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type,
 )
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, unhex
 from . import relational
-from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, bool_xor, decimal_literal, numeric_cast
+from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
 from .subplans import Subplans
 
 
 SCOPE = "OPTIMIZER_TRANSFORMATION_PAIR"
-SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool"}
+SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool", "Double"}
 # Schema-v1 producer's EOperator IDs. Enum changes need an explicit adapter
 # review; a contradictory display name must not reinterpret another operator.
 NATIVE_KINDS = {
     "EmptySource": 0, "Read": 1, "Map": 2, "AddDependencies": 3, "Filter": 4, "Join": 5,
-    "Aggregate": 7, "GroupingSets": 8, "Window": 9, "Limit": 10, "Sort": 11, "TopSort": 11,
+    "DependentJoin": 6, "Aggregate": 7, "GroupingSets": 8, "Window": 9, "Limit": 10, "Sort": 11, "TopSort": 11,
     "UnionAll": 12, "TableLookup": 13, "CBOTree": 15, "Root": 17, "Replicate": 18,
 }
 JOIN_KINDS = {
@@ -74,6 +74,7 @@ class Lowerer:
         self.templates = set()
         self.next_internal = 0
         self.scalar_budget = 0
+        self.uses_binary64 = False
 
     def safe(self, node, *, unordered=False):
         require(not node["has_result"] and not node["position_aware"] and not node["has_side_effects"]
@@ -180,6 +181,8 @@ class Lowerer:
         self.safe(node, unordered=name in {"==", "!=", "IsNotDistinctFrom", "And", "Or"})
         children = node["children"]
         annotated = scalar_type(node["type"])
+        if annotated[0] == "Double":
+            self.uses_binary64 = True
         def operand(child):
             return self.scalar(child, row_argument, scope, depth + 1, bindings)
 
@@ -242,6 +245,8 @@ class Lowerer:
                 value = text == "true"
             elif name in STRING_TYPES:
                 value = text
+            elif name == "Double":
+                value = double_literal(text)
             else:
                 try:
                     value = int(text)
@@ -339,6 +344,13 @@ class Lowerer:
         children = node["children"]
         if kind == "Join":
             return self.join(node, *sources)
+        if kind == "DependentJoin":
+            self.roles(node, set())
+            consumers = {c for d in self.subplans.descriptors.values() for c in d["consumers"]}
+            result, wrappers = relational.dependent_join(node, self.nodes, self.schemas, self.archive.registry,
+                                                        consumers, self.internal_node)
+            self.templates.update(wrappers)
+            return result
         if kind == "AddDependencies":
             keys(fields, {"dependencies"})
             self.roles(node, set())
@@ -357,6 +369,7 @@ class Lowerer:
                            "type": name, "nullable": nullable}
                 if index + 1 != len(captured):
                     input_id = self.internal_node(binding, dict(scope))
+            require(scope == schema, "AddDependencies output differs from its capture types")
             return binding
         if kind == "TableLookup":
             keys(fields, {"table_identity", "sys_view_hex", "strategy", "allow_null_keys", "keys_from_input_lookup",
@@ -430,16 +443,30 @@ class Lowerer:
                 keys(trait, {"function", "input", "output", "distinct", "unwrap"})
                 output = string(trait["output"])
                 require(output in schema, "aggregation output is absent")
-                require(trait["function"] in {"count", "sum", "min", "max", "distinct", "avg"},
+                require(trait["function"] in {"count", "sum", "min", "max", "distinct", "avg", "variance_1_1"},
                         f"unreviewed aggregate function {trait['function']!r}")
-                scalar_type, nullable = schema[output]
-                semantic_trait = {**trait, "type": scalar_type, "nullable": nullable}
-                if trait["function"] == "avg":
+                output_type, nullable = schema[output]
+                semantic_trait = {**trait, "type": output_type, "nullable": nullable}
+                if trait["function"] in {"avg", "variance_1_1"}:
                     source = sources[0].get(trait["input"])
-                    require(phase == "Undefined" and source and is_decimal_type(source[0]),
-                            "expected a logical Decimal AVG")
-                    semantic_trait["state"] = {"sum_type": decimal.sum_type(source[0]),
-                                               "count_type": "Uint64", "nullable": source[1]}
+                    require(phase in {"Undefined", "Intermediate"} and source, "expected a direct aggregate input")
+                    if trait["function"] == "variance_1_1":
+                        require(not trait["distinct"] and not trait["unwrap"] and not fields["distinct_all"],
+                                "unsupported variance modifiers")
+                        self.uses_binary64 = True
+                        semantic_trait.update(function="stddev_samp", state={"kind": "binary64_variance_v1",
+                            "source_type": source[0], "nullable": source[1], "mean_type": "Double",
+                            "count_type": "Double", "m2_type": "Double"})
+                    elif is_decimal_type(source[0]):
+                        semantic_trait["state"] = {"sum_type": decimal.sum_type(source[0]),
+                                                   "count_type": "Uint64", "nullable": source[1]}
+                    else:
+                        require(source[0] in INTEGER_TYPES and not trait["distinct"] and not trait["unwrap"]
+                                and not fields["distinct_all"], "unsupported AVG input or modifiers")
+                        self.uses_binary64 = True
+                        semantic_trait["state"] = {"kind": "integral_double_v1", "source_type": source[0],
+                            "sum_type": "Double", "count_type": "Uint64", "nullable": source[1],
+                            "exact_when_count_at_most": 2}
                 traits.append(semantic_trait)
             return {**result, "op": "aggregate", "keys": array(fields["keys"]), "aggregates": traits,
                     "distinct_all": boolean(fields["distinct_all"])}
@@ -451,7 +478,7 @@ class Lowerer:
         keys(fields, {"phase", "order"})
         roles = self.roles(node, {"limit"})
         require((roles["limit"] is not None) == (kind == "TopSort"), "sort kind and limit disagree")
-        return {**result, "op": "sort", "order": relational.sort_order(fields["order"]),
+        return {**result, "op": "sort", "order": relational.sort_order(fields["order"], sources[0]),
                 "limit": self.count(roles["limit"], sources[0]) if kind == "TopSort" else None}
 
     def internal_node(self, semantic, schema):
@@ -479,7 +506,7 @@ class Lowerer:
         if kind == "UnionAll":
             require(len(children) >= 2, "UnionAll needs at least two inputs")
         elif kind != "CBOTree":
-            arity = {"Read": 0, "EmptySource": 0, "Join": 2}.get(kind, 1)
+            arity = {"Read": 0, "EmptySource": 0, "Join": 2, "DependentJoin": 2}.get(kind, 1)
             require(len(children) == arity, f"invalid {kind} child count")
         sources = [self.operator(child) for child in children]
         source = sources[0] if sources else None
@@ -593,17 +620,26 @@ class Lowerer:
             self.operator(root)
         schema = self.operator(self.raw["root"])
         require(self.reachable == self.archive.operators.keys(), "unreachable operators are not silently ignored")
-        if self.templates:
+        retired = self.templates | self.subplans.close_exists(self.nodes, self.schemas)
+        if retired:
             used = set()
-            for node in self.nodes.values():
-                used.update(node[key] for key in ("input", "left", "right") if key in node)
-                used.update(source["node"] for source in node.get("inputs", []))
-            for template in self.templates - used:
-                del self.nodes[template]
+            pending = [self.raw["root"], *(d["root"] for d in self.subplans.descriptors.values())]
+            while pending:
+                node_id = pending.pop()
+                if node_id in used:
+                    continue
+                used.add(node_id)
+                node = self.nodes[node_id]
+                pending.extend(node[key] for key in ("input", "left", "right") if key in node)
+                pending.extend(source["node"] for source in node.get("inputs", []))
+            for node_id in retired - used:
+                del self.nodes[node_id]
         snapshot = {"format": "ydb-rbo-semantic-snapshot", "version": 1, "schema": self.raw["catalog"],
                     "plan": {"nodes": list(self.nodes.values()), "root": self.raw["root"], "output": list(schema),
                              "subplans": list(self.subplans.descriptors.values())},
                     "stage_graph": None}
+        if self.uses_binary64:
+            snapshot["semantic_mode"] = BINARY64_SEMANTIC_MODE
         # The existing strict IR validator is a second check on every resulting
         # type, symbol, catalog fact, and operator combination.
         validated, inferred = parse_snapshot_with_schemas(snapshot)

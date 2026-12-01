@@ -15262,7 +15262,8 @@ void TSemanticSnapshotPairCaptureV1::CaptureFinal(
 void TSemanticSnapshotPairCaptureV1::CaptureTransformationPrefix(
     TOpRoot& root,
     TRBOContext& ctx,
-    const TVector<TRBOTransformationEventV1>& events) noexcept
+    const TVector<TRBOTransformationEventV1>& events,
+    TStringBuf completedStage) noexcept
 {
     if (!Sink) {
         return;
@@ -15279,8 +15280,9 @@ void TSemanticSnapshotPairCaptureV1::CaptureTransformationPrefix(
     };
 
     try {
+        result.CompletedStage = completedStage;
         ValidateSnapshotTopology(root);
-        bool validEvents = !result.TransformationEvents.empty();
+        bool validEvents = !result.TransformationEvents.empty() || !completedStage.empty();
         for (ui64 index = 0; index < result.TransformationEvents.size(); ++index) {
             const auto& event = result.TransformationEvents[index];
             validEvents = validEvents &&
@@ -15360,6 +15362,14 @@ std::optional<ui64> TSemanticSnapshotPairCaptureV1::GetTransformationPrefixTarge
     } catch (...) {
         // Instrumentation configuration must not alter normal compilation.
         return std::nullopt;
+    }
+}
+
+TString TSemanticSnapshotPairCaptureV1::GetTransformationStageTarget() const noexcept {
+    try {
+        return Sink ? Sink->GetTransformationStageTarget() : TString{};
+    } catch (...) {
+        return {};
     }
 }
 

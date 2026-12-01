@@ -27,6 +27,7 @@ from .types import (
     is_scalar_type,
     ordering_comparison_compatible,
     static_in_comparison_compatible,
+    temporal_arithmetic,
 )
 
 
@@ -2227,6 +2228,13 @@ def _infer_expr(
         assert expr.result_type is not None and expr.nullable is not None
         left = infer(expr.args[0], columns, f"{path}.left", bindings)
         right = infer(expr.args[1], columns, f"{path}.right", bindings)
+        temporal = temporal_arithmetic(expr.kind, left.name, right.name)
+        if temporal is not None:
+            result_type, can_overflow = temporal
+            result = ValueType(result_type, left.nullable or right.nullable or can_overflow)
+            if result != ValueType(expr.result_type, expr.nullable):
+                _fail(path, "temporal arithmetic result type or nullability disagrees with its operands")
+            return result
         if expr.result_type == DOUBLE:
             if not binary64_mode or left.name != DOUBLE or right.name != DOUBLE:
                 _fail(path, "binary64 arithmetic requires two Double operands in explicit mode")

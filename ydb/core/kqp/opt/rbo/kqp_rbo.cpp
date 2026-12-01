@@ -289,6 +289,10 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
             return Sink->GetTransformationPrefixTarget();
         }
 
+        TString GetTransformationStageTarget() const override {
+            return Sink->GetTransformationStageTarget();
+        }
+
         bool CaptureNativeStructure() const override {
             return Sink->CaptureNativeStructure();
         }
@@ -305,6 +309,8 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
             rootCaptures.back()->CaptureInitial(*roots[index], rboCtx);
         }
     }
+    bool stoppedAfterStage = false;
+    const TString stageTarget = rootCaptures.empty() ? TString{} : rootCaptures.front()->GetTransformationStageTarget();
     for (size_t rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
         roots[rootIndex]->PlanProps.StageGraph.SetIdAllocator(stageIds);
         SubmitInitialPlanTrace(*roots[rootIndex], rboCtx);
@@ -359,6 +365,9 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
 
     }
 
+    if (stoppedAfterStage) {
+        return {};
+    }
     YQL_CLOG(TRACE, CoreDq) << "New RBO finished, generating physical plan";
 
     {

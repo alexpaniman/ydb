@@ -41,6 +41,7 @@ struct TOptions {
     ui32 LanguageVersion = NYql::GetMaxLangVersion();
     TString OutputPath;
     ui64 TransformationOrdinal = 0;
+    TString Stage;
     bool BenchmarkColumnStore = false;
     TString QueryMode = "data";
     bool NativeStructure = false;
@@ -48,9 +49,10 @@ struct TOptions {
 
 class TRecordingSink final : public IRBOSemanticSnapshotSink {
 public:
-    explicit TRecordingSink(ui64 transformationOrdinal, bool nativeStructure = false)
-        : TransformationOrdinal(transformationOrdinal)
-        , NativeStructure(nativeStructure)
+    explicit TRecordingSink(const TOptions& options)
+        : TransformationOrdinal(options.TransformationOrdinal)
+        , Stage(options.Stage)
+        , NativeStructure(options.NativeStructure)
     {
     }
 
@@ -61,6 +63,10 @@ public:
 
     std::optional<ui64> GetTransformationPrefixTarget() const override {
         return TransformationOrdinal;
+    }
+
+    TString GetTransformationStageTarget() const override {
+        return Stage;
     }
 
     bool CaptureNativeStructure() const override {
@@ -74,6 +80,7 @@ public:
 
 private:
     const ui64 TransformationOrdinal;
+    const TString Stage;
     const bool NativeStructure;
     std::mutex Mutex;
     TVector<TRBOSemanticSnapshotBoundaryResultV1> Results;
@@ -118,9 +125,12 @@ TOptions ParseOptions(int argc, char** argv) {
     options.AddLongOption(
             "rbo-transformation-prefix-ordinal",
             "One-based optimizer transformation event to capture")
-        .Required()
         .RequiredArgument("N")
         .StoreResult(&result.TransformationOrdinal);
+    options.AddLongOption("rbo-stop-after-stage",
+            "Capture every root after this optimizer stage in one preparation, including native structures")
+        .RequiredArgument("STAGE")
+        .StoreResult(&result.Stage);
     options.AddLongOption(
             "rbo-transformation-prefix-output",
             "New or empty output directory for strict capture artifacts")
@@ -136,9 +146,12 @@ TOptions ParseOptions(int argc, char** argv) {
     if (result.QueryMode != "data" && result.QueryMode != "generic" && result.QueryMode != "generic-spilling") {
         ythrow yexception() << "--query-mode must be data, generic, or generic-spilling";
     }
-    if (result.TransformationOrdinal == 0) {
+    if ((result.TransformationOrdinal != 0) == !result.Stage.empty()) {
         ythrow yexception()
-            << "--rbo-transformation-prefix-ordinal must be a positive integer";
+            << "specify a positive --rbo-transformation-prefix-ordinal or one --rbo-stop-after-stage";
+    }
+    if (!result.Stage.empty()) {
+        result.NativeStructure = true;
     }
     return result;
 }
@@ -367,7 +380,7 @@ void CaptureQuery(TKikimrRunner& runner, const TOptions& options, const TFsPath&
     if (!NYql::GetYqlDefaultModuleResolverWithContext(moduleResolver)) {
         ythrow yexception() << "cannot create the default YQL module resolver";
     }
-    auto sink = std::make_shared<TRecordingSink>(options.TransformationOrdinal, options.NativeStructure);
+    auto sink = std::make_shared<TRecordingSink>(options);
     auto config = MakeConfiguration(runner.GetTestServer(), options.QueryMode, options.BenchmarkColumnStore);
     auto host = MakeHost(
         runner.GetTestServer(),
@@ -403,6 +416,12 @@ void CaptureQuery(TKikimrRunner& runner, const TOptions& options, const TFsPath&
     attempt["query_path"] = options.QueryPath;
     attempt["query_mode"] = options.QueryMode;
     attempt["language_version"] = options.LanguageVersion;
+    attempt["benchmark_column_store"] = options.BenchmarkColumnStore;
+    if (!options.Stage.empty()) {
+        attempt["requested_stage"] = options.Stage;
+    } else {
+        attempt["requested_ordinal"] = options.TransformationOrdinal;
+    }
     attempt["preparation_succeeded"] = prepared.Success();
     attempt["preparation_issues"] = prepared.Issues().ToString();
     attempt["boundaries"] = NJson::TJsonValue(NJson::JSON_ARRAY);
@@ -421,6 +440,10 @@ void CaptureQuery(TKikimrRunner& runner, const TOptions& options, const TFsPath&
         }
         item["supported"] = boundary.IsSupported();
         item["unsupported_reason"] = boundary.UnsupportedReason;
+        if (!boundary.CompletedStage.empty()) {
+            item["completed_stage"] = boundary.CompletedStage;
+        }
+        item["transformation_count"] = boundary.TransformationEvents.size();
         if (options.NativeStructure) {
             item["native_structure_error"] = boundary.NativeStructureError;
             if (!boundary.NativeStructureJson.empty()) {
@@ -435,6 +458,11 @@ void CaptureQuery(TKikimrRunner& runner, const TOptions& options, const TFsPath&
     // Keep preparation and exporter failures distinct even when no valid
     // capture manifest can be produced (e.g. an unsupported initial boundary).
     WriteNew(output / "attempt.json", NJson::WriteJson(attempt, true, true));
+    if (!options.Stage.empty()) {
+        ValidateStageCapture(options.Stage, boundaries);
+        Cout << options.QueryPath << ": NATIVE_STAGE_CAPTURED" << Endl;
+        return;
+    }
     auto capture = ClassifyCapture(
         options.TransformationOrdinal,
         prepared.Success(),
