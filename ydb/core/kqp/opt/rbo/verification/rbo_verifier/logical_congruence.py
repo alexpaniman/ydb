@@ -61,7 +61,7 @@ def _signature(snapshot, intern):
         if expr.kind == "column":
             return columns[expr.column]
         pure_text = expr.kind == "text_call" and expr.fingerprint in {
-            "StartsWith", "EndsWith", "StringContains", "Substring", "Like", "ValidateUtf8", "ParseDate", "ParseTimestamp"}
+            "StartsWith", "EndsWith", "StringContains", "Substring", "Size", "Like", "ValidateUtf8", "ParseDate", "ParseTimestamp"}
         if expr.kind not in _PURE and not pure_text:
             raise _OutsideAlgebra
         args = tuple(scalar(arg, columns) for arg in expr.args)

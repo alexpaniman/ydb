@@ -2246,15 +2246,14 @@ class Evaluator:
             return relation.rows[0].values[subplan.binding]
         assert isinstance(subplan, (ExistsSubplan, InSubplan))
         matches = []
+        unknowns = []
         for inner_row in relation.rows:
             match = inner_row.present
             if isinstance(subplan, InSubplan):
                 outer_value = outer_row.values[subplan.lookup.column]
                 inner_value = inner_row.values[subplan.output.column]
-                # The nullable-column slice is accepted only as a direct
-                # positive Filter conjunct.  A SQL IN predicate makes that
-                # Filter true exactly when one present pair is non-NULL and
-                # equal; FALSE and UNKNOWN both reject the outer row.
+                if subplan.nullable:
+                    unknowns.append(smt.and_(inner_row.present, smt.or_(outer_value.is_null, inner_value.is_null)))
                 match = smt.and_(
                     match,
                     smt.not_(outer_value.is_null),
@@ -2277,7 +2276,8 @@ class Evaluator:
                     ),
                 )
             matches.append(match)
-        return Value("Bool", smt.FALSE, smt.or_(*matches))
+        matched = smt.or_(*matches)
+        return Value("Bool", smt.and_(smt.not_(matched), smt.or_(*unknowns)), matched)
 
     def _lateral_apply(self, node: LateralApply) -> RelationFamily:
         left = self._input(node.id, 0, node.left)
@@ -6338,6 +6338,7 @@ def family_mismatch(
 def bundle_mismatch(
     pairs: tuple[tuple[RelationFamily, RelationFamily], ...],
     scalar: ScalarEncoder,
+    *, unordered_slots: frozenset[int] = frozenset(),
 ) -> FamilyMismatch:
     """Compare joint buffered tuples, or one query error, without flattening.
 
@@ -6367,7 +6368,8 @@ def bundle_mismatch(
         for pair in pairs for family in pair for outcome in family.outcomes for choice in outcome.choices
     )
     normalized = tuple(
-        _comparison_inputs(left, right, scalar.script, f"bundle:result:{index}")
+        _comparison_inputs(left, right, scalar.script, f"bundle:result:{index}",
+                           False if index in unordered_slots else None)
         for index, (left, right) in enumerate(pairs)
     )
     for left, right, _ in normalized:

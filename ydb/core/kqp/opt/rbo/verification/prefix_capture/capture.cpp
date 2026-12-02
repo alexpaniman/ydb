@@ -265,12 +265,15 @@ TString RewriteBenchmarkSchemaToColumnStore(const TString& schema) {
         "$& WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);"));
 }
 
-TString AddBenchmarkQueryPrelude(const TString& query) {
+TString AddBenchmarkQueryPrelude(const TString& query, TStringBuf queryDirectory) {
     const TString prelude = R"(
 $to_decimal = ($x) -> { return cast($x as Decimal(12, 2)); };
 $to_decimal_max_precision = ($x) -> { return cast($x as Decimal(35, 2)); };
 $round = ($x,$y) -> { return $x; };
 )";
+    if (queryDirectory == "yql-tpcds") {
+        return prelude + "PRAGMA TablePathPrefix = '/Root/test/ds';\n" + query;
+    }
     return prelude + query;
 }
 

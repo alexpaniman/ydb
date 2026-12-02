@@ -289,6 +289,7 @@ TKikimrRunner MakeRunner(ui32 languageVersion) {
     auto* service = appConfig.MutableTableServiceConfig();
     service->SetEnableNewRBO(true);
     service->SetEnableFallbackToYqlOptimizer(false);
+    service->SetEnableFallbackOnRowTables(false);
     service->SetAllowOlapDataQuery(true);
     service->SetDefaultLangVer(languageVersion);
     service->SetBackportMode(
@@ -373,7 +374,7 @@ void CaptureQuery(TKikimrRunner& runner, const TOptions& options, const TFsPath&
     WriteNew(output / "started.json", NJson::WriteJson(started, true, true));
     TString query = ReadInput(options.QueryPath, "query input");
     if (options.BenchmarkColumnStore) {
-        query = AddBenchmarkQueryPrelude(query);
+        query = AddBenchmarkQueryPrelude(query, TFsPath(options.QueryPath).Parent().GetName());
     }
 
     NYql::IModuleResolver::TPtr moduleResolver;

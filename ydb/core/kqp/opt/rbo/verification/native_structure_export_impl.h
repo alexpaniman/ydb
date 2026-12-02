@@ -30,13 +30,14 @@ public:
                 result["catalog_error"] = error.what();
             }
         }
+        if (Root.PlanProps.UnorderedResult) {
+            result["unordered_result"] = true;
+        }
         result["pg_syntax"] = Root.PlanProps.PgSyntax;
         result["with_effects"] = Root.PlanProps.WithEffects;
         result["with_returning"] = Root.PlanProps.WithReturning;
         const auto& graph = Root.PlanProps.StageGraph;
-        bool stageGraphPresent = !graph.StageIds.empty() || !graph.SourceStages.empty() ||
-            !graph.SinkStages.empty() || !graph.StageInputs.empty() || !graph.StageOutputs.empty() ||
-            !graph.Connections.empty() || !graph.StageOutputIndices.empty() || !graph.StageGUIDs.empty();
+        bool stageGraphPresent = !graph.Stages().empty();
         result["stage_graph"] = StageGraph();
         auto subplans = JsonArray();
         for (const auto& [binding, entry] : Root.PlanProps.Subplans) {
@@ -677,38 +678,32 @@ private:
         auto result = JsonMap();
         result["complete"] = false;
         auto ids = JsonArray();
-        for (const auto id : Root.PlanProps.StageGraph.StageIds) { Charge(); ids.AppendValue(id); }
+        for (const auto* stage : Root.PlanProps.StageGraph.Stages()) { Charge(); ids.AppendValue(stage->Id()); }
         result["stage_ids"] = std::move(ids);
         auto connections = JsonArray();
-        TMap<std::pair<ui32, ui32>, TVector<TIntrusivePtr<TConnection>>> ordered;
-        for (const auto& [key, value] : Root.PlanProps.StageGraph.Connections) {
-            Charge(1 + value.size());
-            ordered.emplace(key, value);
-        }
-        for (const auto& [key, values] : ordered) {
-            for (const auto& connection : values) {
-                if (!connection) { Unsupported("Native structure contains a null stage connection"); }
-                auto item = JsonMap();
-                item["from"] = key.first;
-                item["to"] = key.second;
-                item["kind"] = connection->Type;
-                item["output_index"] = connection->OutputIndex;
-                item["used_ids"] = Ids(connection->GetUsedIUs());
-                if (const auto* shuffle = dynamic_cast<const TShuffleConnection*>(connection.Get())) {
-                    item["keys"] = Ids(shuffle->Keys.Items());
-                    item["hash_function"] = shuffle->HashFuncType
-                        ? NJson::TJsonValue(static_cast<ui32>(*shuffle->HashFuncType))
-                        : NJson::TJsonValue(NJson::JSON_NULL);
-                    item["use_spilling"] = shuffle->UseSpilling;
-                }
-                if (const auto* lookup = dynamic_cast<const TStreamLookupConnection*>(connection.Get())) {
-                    item["table"] = ExpressionId(lookup->Table.Get());
-                    item["columns"] = ExpressionId(lookup->Columns.Get());
-                    item["input_type"] = ExpressionId(lookup->InputType.Get());
-                    item["settings"] = ExpressionId(lookup->Settings.Get());
-                }
-                connections.AppendValue(std::move(item));
+        for (const auto* edge : std::as_const(Root.PlanProps.StageGraph).Edges()) {
+            Charge();
+            const auto* connection = &edge->Connection();
+            auto item = JsonMap();
+            item["from"] = edge->Producer().Id();
+            item["to"] = edge->Consumer().Id();
+            item["kind"] = connection->Type;
+            item["output_index"] = connection->OutputIndex;
+            item["used_ids"] = Ids(connection->GetUsedIUs());
+            if (const auto* shuffle = dynamic_cast<const TShuffleConnection*>(connection)) {
+                item["keys"] = Ids(shuffle->Keys.Items());
+                item["hash_function"] = shuffle->HashFuncType
+                    ? NJson::TJsonValue(static_cast<ui32>(*shuffle->HashFuncType))
+                    : NJson::TJsonValue(NJson::JSON_NULL);
+                item["use_spilling"] = shuffle->UseSpilling;
             }
+            if (const auto* lookup = dynamic_cast<const TStreamLookupConnection*>(connection)) {
+                item["table"] = ExpressionId(lookup->Table.Get());
+                item["columns"] = ExpressionId(lookup->Columns.Get());
+                item["input_type"] = ExpressionId(lookup->InputType.Get());
+                item["settings"] = ExpressionId(lookup->Settings.Get());
+            }
+            connections.AppendValue(std::move(item));
         }
         result["connections"] = std::move(connections);
         return result;

@@ -426,11 +426,7 @@ void CheckSnapshotProperties(IOperator& op, bool stageGraphPresent) {
 
 bool HasStageGraphState(TOpRoot& root) {
     const auto& graph = root.PlanProps.StageGraph;
-    if (!graph.StageIds.empty() || !graph.SourceStages.empty() ||
-        !graph.StageInputs.empty() || !graph.StageOutputs.empty() ||
-        !graph.Connections.empty() || !graph.StageOutputIndices.empty() ||
-        !graph.StageGUIDs.empty())
-    {
+    if (!graph.Stages().empty()) {
         return true;
     }
 
@@ -13724,8 +13720,7 @@ private:
     struct TBoundary {
         IOperator* ProducerNode = nullptr;
         IOperator* ConsumerNode = nullptr;
-        TIntrusivePtr<TConnection> Connection;
-        ui32 Occurrence = 0;
+        const TConnection* Connection = nullptr;
     };
 
 public:
@@ -13757,8 +13752,7 @@ public:
     }
 
     NJson::TJsonValue Export() {
-        NormalizeStageIds();
-        ValidateGraphContainers();
+        IndexGraph();
         IndexStageNodes();
         IndexBoundaries();
         BuildEdgesAndInputs();
@@ -13791,11 +13785,11 @@ public:
             }
             stage["outputs"] = std::move(outputs);
 
-            const auto source = Graph.SourceStages.find(stageId);
-            if (source == Graph.SourceStages.end()) {
+            const auto& native = *Graph.Stages()[stageId];
+            if (!native.IsSource()) {
                 stage["source_storage"] = NJson::TJsonValue(NJson::JSON_NULL);
             } else {
-                stage["source_storage"] = SourceStorage(source->second.StorageType);
+                stage["source_storage"] = SourceStorage(native.StorageType());
             }
             stages.AppendValue(std::move(stage));
         }
@@ -13827,7 +13821,7 @@ private:
         if (&op == &Root) {
             return OperatorStage(*Root.GetInput());
         }
-        if (!op.Props.StageId || *op.Props.StageId < 0 ||
+        if (!op.Props.StageId ||
             !DenseStageIds.contains(static_cast<ui32>(*op.Props.StageId)))
         {
             Unsupported(TStringBuilder()
@@ -13849,192 +13843,32 @@ private:
 
     // Main numbers stages across all optimizer roots. Export a dense local
     // numbering without changing operator properties or the physical graph.
-    void NormalizeStageIds() {
-        TVector<ui32> ids(Graph.StageIds.begin(), Graph.StageIds.end());
-        ::Sort(ids);
-        if (ids.size() > std::numeric_limits<ui32>::max()) {
-            Unsupported("StageGraph has too many stages");
-        }
-        for (size_t index = 0; index < ids.size(); ++index) {
-            if (!DenseStageIds.emplace(ids[index], static_cast<ui32>(index)).second) {
-                Unsupported("StageGraph stage IDs must be unique");
-            }
-        }
-        auto dense = [&](ui32 id) {
-            const auto* result = DenseStageIds.FindPtr(id);
-            if (!result) {
-                Unsupported("StageGraph references an unknown stage");
-            }
-            return *result;
-        };
-        TStageGraph normalized;
-        for (const auto id : ids) {
-            normalized.StageIds.push_back(dense(id));
-        }
-        auto remapKeys = [&](const auto& source, auto& target) {
-            for (const auto& [id, value] : source) {
-                target.emplace(dense(id), value);
-            }
-        };
-        remapKeys(Graph.SourceStages, normalized.SourceStages);
-        remapKeys(Graph.SinkStages, normalized.SinkStages);
-        remapKeys(Graph.StageOutputIndices, normalized.StageOutputIndices);
-        remapKeys(Graph.StageGUIDs, normalized.StageGUIDs);
-        auto remapEdges = [&](const auto& source, auto& target) {
-            for (const auto& [id, edges] : source) {
-                auto& output = target[dense(id)];
-                for (const auto other : edges) {
-                    output.push_back(dense(other));
-                }
-            }
-        };
-        remapEdges(Graph.StageInputs, normalized.StageInputs);
-        remapEdges(Graph.StageOutputs, normalized.StageOutputs);
-        for (const auto& [pair, connections] : Graph.Connections) {
-            normalized.Connections.emplace(
-                TStagePair{dense(pair.first), dense(pair.second)}, connections);
-        }
-        Graph = std::move(normalized);
-    }
-
-    void ValidateGraphContainers() {
-        if (!Graph.SinkStages.empty()) {
-            Unsupported("Effect sink stages are outside read-only snapshot semantics");
-        }
-        StageCount = Graph.StageIds.size();
-        if (StageCount == 0 || StageCount > std::numeric_limits<ui32>::max()) {
+    void IndexGraph() {
+        StageCount = Graph.Stages().size();
+        if (!StageCount || StageCount > Max<ui32>()) {
             Unsupported("StageGraph must contain a representable non-empty stage set");
         }
-
-        THashSet<ui32> stageIds;
-        for (const auto stageId : Graph.StageIds) {
-            if (stageId >= StageCount || !stageIds.insert(stageId).second) {
-                Unsupported("StageGraph stage IDs must be unique and contiguous from zero");
+        for (ui32 index = 0; index < StageCount; ++index) {
+            const auto& stage = *Graph.Stages()[index];
+            if (stage.IsSink()) {
+                Unsupported("Effect sink stages are outside read-only snapshot semantics");
+            }
+            DenseStageIds.emplace(stage.Id(), index);
+            if (stage.IsSource()) {
+                SourceStorage(stage.StorageType());
             }
         }
-        for (ui32 stageId = 0; stageId < StageCount; ++stageId) {
-            if (!stageIds.contains(stageId)) {
-                Unsupported("StageGraph stage IDs must be unique and contiguous from zero");
-            }
-        }
-
-        if (Graph.StageInputs.size() != StageCount ||
-            Graph.StageOutputs.size() != StageCount ||
-            Graph.StageGUIDs.size() != StageCount)
-        {
-            Unsupported("StageGraph stage containers do not cover the exact stage set");
-        }
-
-        THashSet<TString> guids;
-        for (ui32 stageId = 0; stageId < StageCount; ++stageId) {
-            if (!Graph.StageInputs.contains(stageId) ||
-                !Graph.StageOutputs.contains(stageId))
-            {
-                Unsupported("StageGraph input/output containers have an unknown or missing stage");
-            }
-            const auto guid = Graph.StageGUIDs.find(stageId);
-            if (guid == Graph.StageGUIDs.end() || guid->second.empty() ||
-                !guids.insert(guid->second).second)
-            {
-                Unsupported("StageGraph GUIDs must be present and unique");
-            }
-        }
-        for (const auto& [stageId, _] : Graph.StageInputs) {
-            if (!stageIds.contains(stageId)) {
-                Unsupported("StageGraph inputs contain an unknown stage");
-            }
-        }
-        for (const auto& [stageId, _] : Graph.StageOutputs) {
-            if (!stageIds.contains(stageId)) {
-                Unsupported("StageGraph outputs contain an unknown stage");
-            }
-        }
-        for (const auto& [stageId, traits] : Graph.SourceStages) {
-            if (!stageIds.contains(stageId)) {
-                Unsupported("StageGraph source traits contain an unknown stage");
-            }
-            SourceStorage(traits.StorageType);
-        }
-
-        TMap<TStagePair, size_t> inputCounts;
-        TMap<TStagePair, size_t> outputCounts;
-        for (ui32 consumer = 0; consumer < StageCount; ++consumer) {
-            for (const auto producer : Graph.StageInputs.at(consumer)) {
-                if (!stageIds.contains(producer) || producer == consumer) {
-                    Unsupported("StageGraph inputs contain an unknown or self stage edge");
-                }
-                ++inputCounts[{producer, consumer}];
-            }
-        }
-        for (ui32 producer = 0; producer < StageCount; ++producer) {
-            for (const auto consumer : Graph.StageOutputs.at(producer)) {
-                if (!stageIds.contains(consumer) || producer == consumer) {
-                    Unsupported("StageGraph outputs contain an unknown or self stage edge");
-                }
-                ++outputCounts[{producer, consumer}];
-            }
-        }
-
-        if (inputCounts.size() != Graph.Connections.size() ||
-            outputCounts.size() != Graph.Connections.size())
-        {
-            Unsupported("StageGraph connection keys disagree with stage inputs or outputs");
-        }
-        for (const auto& [pair, connections] : Graph.Connections) {
-            if (!stageIds.contains(pair.first) || !stageIds.contains(pair.second) ||
-                pair.first == pair.second || connections.empty())
-            {
-                Unsupported("StageGraph contains an invalid connection group");
-            }
-            const auto inputCount = inputCounts.find(pair);
-            const auto outputCount = outputCounts.find(pair);
-            if (inputCount == inputCounts.end() || outputCount == outputCounts.end() ||
-                inputCount->second != connections.size() ||
-                outputCount->second != connections.size())
-            {
-                Unsupported("StageGraph duplicate edge counts are inconsistent");
-            }
-            for (const auto& connection : connections) {
-                if (!connection) {
-                    Unsupported("StageGraph contains a null connection");
-                }
-            }
-        }
-
-        // Kahn's algorithm counts duplicate occurrences exactly as the physical graph does.
-        TVector<size_t> indegree(StageCount, 0);
-        for (ui32 stageId = 0; stageId < StageCount; ++stageId) {
-            indegree[stageId] = Graph.StageInputs.at(stageId).size();
-        }
-        TVector<ui32> ready;
-        for (ui32 stageId = 0; stageId < StageCount; ++stageId) {
-            if (indegree[stageId] == 0) {
-                ready.push_back(stageId);
-            }
-        }
-        size_t processed = 0;
-        for (size_t index = 0; index < ready.size(); ++index) {
-            const auto stageId = ready[index];
-            TopologicalStages.push_back(stageId);
-            ++processed;
-            for (const auto consumer : Graph.StageOutputs.at(stageId)) {
-                if (indegree[consumer] == 0) {
-                    Unsupported("StageGraph edge multiplicities underflow during validation");
-                }
-                if (--indegree[consumer] == 0) {
-                    ready.push_back(consumer);
-                }
-            }
-        }
-        if (processed != StageCount) {
+        if (Graph.ContainsCycles()) {
             Unsupported("StageGraph contains a cycle");
         }
-
+        for (const auto* stage : Graph.TopologicalOrder()) {
+            TopologicalStages.push_back(DenseStageIds.at(stage->Id()));
+        }
         StageNodes.resize(StageCount);
         StageSinks.resize(StageCount, nullptr);
         StagePortHubs.resize(StageCount, nullptr);
         StageInputNodes.resize(StageCount);
-        LogicalInputNodes.resize(StageCount);
+        LogicalInputEdges.resize(StageCount);
         StageOutputNodes.resize(StageCount);
     }
 
@@ -14103,10 +13937,9 @@ private:
                 continue;
             }
             ++sourceCounts[stageId];
-            const auto source = Graph.SourceStages.find(stageId);
+            const auto& stage = *Graph.Stages()[stageId];
             const auto& read = static_cast<const TOpRead&>(*op);
-            if (source == Graph.SourceStages.end() ||
-                source->second.StorageType != read.StorageType)
+            if (!stage.IsSource() || stage.StorageType() != read.StorageType)
             {
                 Unsupported("StageGraph source operator and source distribution traits disagree");
             }
@@ -14132,14 +13965,14 @@ private:
             }
             IndexStagePorts(stageId, sameStageParents);
             const auto* portHub = StagePortHubs[stageId];
-            const bool sourceStage = Graph.SourceStages.contains(stageId);
+            const bool sourceStage = Graph.Stages()[stageId]->IsSource();
             if ((sourceStage && sourceCounts[stageId] != 1) ||
                 (!sourceStage && sourceCounts[stageId] != 0))
             {
                 Unsupported("StageGraph source stage membership is inconsistent");
             }
             if (sourceStage &&
-                Graph.SourceStages.at(stageId).StorageType == NYql::EStorageType::RowStorage &&
+                Graph.Stages()[stageId]->StorageType() == NYql::EStorageType::RowStorage &&
                 StageNodes[stageId].size() != 1 &&
                 !(portHub && portHub->GetInput()->GetKind() == EOperator::Source &&
                   StageNodes[stageId].size() == 1 + portHub->GetOutputs().size()) &&
@@ -14148,7 +13981,7 @@ private:
             {
                 Unsupported("StageGraph row-storage source stage must contain only its Read");
             }
-            if (sourceStage && !Graph.StageInputs.at(stageId).empty()) {
+            if (sourceStage && !Graph.IncomingEdges(*Graph.Stages()[stageId]).empty()) {
                 Unsupported("StageGraph source stage unexpectedly has stage inputs");
             }
 
@@ -14177,7 +14010,7 @@ private:
         {
             Unsupported("StageGraph root operator does not match plan.root");
         }
-        if (!Graph.StageOutputs.at(RootStageId).empty()) {
+        if (!Graph.OutgoingEdges(*Graph.Stages()[RootStageId]).empty()) {
             Unsupported("StageGraph root stage must be the unique output sink");
         }
 
@@ -14188,8 +14021,8 @@ private:
             if (!reachesRoot.insert(stageId).second) {
                 continue;
             }
-            for (const auto producer : Graph.StageInputs.at(stageId)) {
-                pending.push_back(producer);
+            for (const auto* edge : Graph.IncomingEdges(*Graph.Stages()[stageId])) {
+                pending.push_back(DenseStageIds.at(edge->Producer().Id()));
             }
         }
         if (reachesRoot.size() != StageCount) {
@@ -14200,7 +14033,9 @@ private:
     void IndexBoundaries() {
         for (auto* consumerNode : NodeOrder) {
             const auto consumerStage = OperatorStage(*consumerNode);
-            for (const auto& child : consumerNode->GetChildren()) {
+            const auto children = consumerNode->GetChildren();
+            for (ui32 i = 0; i < children.size(); ++i) {
+                auto* child = children[i];
                 if (!child) {
                     Unsupported("StageGraph logical operator has a null child");
                 }
@@ -14216,34 +14051,15 @@ private:
                     continue;
                 }
 
-                const TStagePair pair{producerStage, consumerStage};
-                auto& boundaries = Boundaries[pair];
-                const auto occurrence = boundaries.size();
-                if (occurrence > std::numeric_limits<ui32>::max()) {
-                    Unsupported("StageGraph has too many duplicate edge occurrences");
+                const auto* edge = Root.PlanProps.GetStageInputEdge(*consumerNode, i);
+                if (!edge || !Boundaries.emplace(edge->Id(), TBoundary{child, consumerNode, &edge->Connection()}).second) {
+                    Unsupported("StageGraph lacks a distinct bound connection for a cross-stage logical child");
                 }
-                const auto connection = Graph.TryGetConnection(
-                    producerStage,
-                    consumerStage,
-                    static_cast<ui32>(occurrence));
-                if (!connection) {
-                    Unsupported("StageGraph lacks a connection for a cross-stage logical child");
-                }
-                boundaries.push_back({child, consumerNode, connection, static_cast<ui32>(occurrence)});
-                LogicalInputNodes[consumerStage].push_back(NodeId(*child));
+                LogicalInputEdges[consumerStage].push_back(edge);
             }
         }
-
-        if (Boundaries.size() != Graph.Connections.size()) {
+        if (Boundaries.size() != Graph.Edges().size()) {
             Unsupported("StageGraph connections do not match cross-stage logical children");
-        }
-        for (const auto& [pair, connections] : Graph.Connections) {
-            const auto boundaries = Boundaries.find(pair);
-            if (boundaries == Boundaries.end() ||
-                boundaries->second.size() != connections.size())
-            {
-                Unsupported("StageGraph connection occurrences do not match logical child occurrences");
-            }
         }
     }
 
@@ -14276,6 +14092,7 @@ private:
         const TStagePair& pair,
         const TBoundary& boundary,
         ui32 consumerInput,
+        ui32 occurrence,
         size_t edgeIndex)
     {
         const auto& connection = *boundary.Connection;
@@ -14302,7 +14119,7 @@ private:
         edge["id"] = TStringBuilder() << "e" << edgeIndex;
         edge["producer"] = StableStageId(pair.first);
         edge["consumer"] = StableStageId(pair.second);
-        edge["occurrence"] = static_cast<ui64>(boundary.Occurrence);
+        edge["occurrence"] = static_cast<ui64>(occurrence);
         edge["producer_output"] = static_cast<ui64>(outputIndex);
         edge["consumer_input"] = static_cast<ui64>(consumerInput);
 
@@ -14313,7 +14130,7 @@ private:
         if (const auto* stream = dynamic_cast<const TStreamLookupConnection*>(&connection)) {
             CheckConnectionType(connection, "StreamLookup");
             if (boundary.ConsumerNode->GetKind() != EOperator::TableLookup ||
-                LogicalInputNodes[pair.second].size() != 1 || consumerInput != 0)
+                LogicalInputEdges[pair.second].size() != 1 || consumerInput != 0)
             {
                 Unsupported("StreamLookup must be the sole input of its TableLookup stage");
             }
@@ -14534,73 +14351,34 @@ private:
     void BuildEdgesAndInputs() {
         size_t edgeIndex = 0;
         for (ui32 consumer = 0; consumer < StageCount; ++consumer) {
-            THashSet<ui32> processedProducers;
-            ui32 consumerInput = 0;
-            // Keep this identical to TPhysicalQueryBuilder::BuildPhysicalStageGraph:
-            // at a producer's first StageInputs occurrence, append every connection
-            // for that (producer, consumer) pair in connection insertion order.
-            for (const auto producer : Graph.StageInputs.at(consumer)) {
-                if (!processedProducers.insert(producer).second) {
-                    continue;
-                }
-
-                const TStagePair pair{producer, consumer};
-                const auto boundaries = Boundaries.find(pair);
-                if (boundaries == Boundaries.end()) {
-                    Unsupported("StageGraph stage input has no logical boundary");
-                }
-                for (const auto& boundary : boundaries->second) {
-                    if (consumerInput == std::numeric_limits<ui32>::max()) {
-                        Unsupported("StageGraph has too many consumer inputs");
-                    }
-                    const TString& producerNodeId = NodeId(*boundary.ProducerNode);
-                    StageInputNodes[consumer].push_back(producerNodeId);
-                    Edges.AppendValue(ExportEdge(
-                        pair,
-                        boundary,
-                        consumerInput,
-                        edgeIndex++));
-                    ++consumerInput;
-                }
+            const auto& incoming = Graph.IncomingEdges(*Graph.Stages()[consumer]);
+            if (LogicalInputEdges[consumer] != incoming) {
+                Unsupported("StageGraph effective consumer input order disagrees with cross-stage logical child order");
             }
-
-            if (StageInputNodes[consumer] != LogicalInputNodes[consumer]) {
-                Unsupported(
-                    "StageGraph effective consumer input order disagrees with "
-                    "cross-stage logical child order");
+            THashMap<ui32, ui32> occurrences;
+            for (ui32 slot = 0; slot < incoming.size(); ++slot) {
+                const auto& edge = *incoming[slot];
+                const auto producer = DenseStageIds.at(edge.Producer().Id());
+                const auto& boundary = Boundaries.at(edge.Id());
+                StageInputNodes[consumer].push_back(NodeId(*boundary.ProducerNode));
+                Edges.AppendValue(ExportEdge({producer, consumer}, boundary, slot, occurrences[producer]++, edgeIndex++));
             }
         }
     }
 
     void ValidateAndCompleteOutputs() {
-        for (const auto& [stageId, _] : Graph.StageOutputIndices) {
-            if (stageId >= StageCount) {
-                Unsupported("StageGraph output-index state contains an unknown stage");
-            }
-        }
-
         for (ui32 stageId = 0; stageId < StageCount; ++stageId) {
             auto& outputs = StageOutputNodes[stageId];
-            const auto recorded = Graph.StageOutputIndices.find(stageId);
             if (stageId == RootStageId) {
-                if (!outputs.empty() || recorded != Graph.StageOutputIndices.end()) {
+                if (!outputs.empty()) {
                     Unsupported("StageGraph root stage unexpectedly has producer outputs");
                 }
-                // The final gather is implicit at this snapshot boundary.
                 outputs.emplace(0, RootNodeId);
                 continue;
             }
-
-            if (const auto* hub = StagePortHubs[stageId]) {
-                // AssignStages addresses Replicate's compacted live port order;
-                // it does not allocate generic StageOutputIndices for that stage.
-                if (recorded != Graph.StageOutputIndices.end() || outputs.size() != hub->GetOutputs().size()) {
-                    Unsupported("Native Replicate stage output-index state is inconsistent");
-                }
-            } else if (outputs.empty() || recorded == Graph.StageOutputIndices.end() ||
-                recorded->second != outputs.size() - 1)
-            {
-                Unsupported("StageGraph producer output-index state is incomplete");
+            const auto* hub = StagePortHubs[stageId];
+            if (outputs.empty() || (hub && outputs.size() != hub->GetOutputs().size())) {
+                Unsupported("StageGraph producer outputs are incomplete");
             }
             ui32 expected = 0;
             for (const auto& [index, _] : outputs) {
@@ -14617,11 +14395,11 @@ private:
         // against the final count below.
         TaskCounts.assign(StageCount, 0);
         for (const auto stageId : TopologicalStages) {
-            if (Graph.SourceStages.contains(stageId)) {
+            if (Graph.Stages()[stageId]->IsSource()) {
                 TaskCounts[stageId] = 2;
                 continue;
             }
-            if (Graph.StageInputs.at(stageId).empty()) {
+            if (Graph.IncomingEdges(*Graph.Stages()[stageId]).empty()) {
                 TaskCounts[stageId] = 1;
                 continue;
             }
@@ -14630,25 +14408,21 @@ private:
             bool hasShuffle = false;
             bool forceMapTasks = false;
             ui32 mapConnectionCount = 0;
-            THashSet<ui32> processedProducers;
-            for (const auto producer : Graph.StageInputs.at(stageId)) {
-                if (!processedProducers.insert(producer).second) {
-                    continue;
-                }
-                for (const auto& connection : Graph.GetConnections(producer, stageId)) {
-                    if (dynamic_cast<const TMapConnection*>(connection.Get()) ||
-                        dynamic_cast<const TStreamLookupConnection*>(connection.Get())) {
-                        taskCount = TaskCounts[producer];
-                        forceMapTasks = true;
-                        ++mapConnectionCount;
-                    } else if (dynamic_cast<const TShuffleConnection*>(connection.Get())) {
-                        hasShuffle = true;
-                    } else if (const auto* unionAll =
-                        dynamic_cast<const TUnionAllConnection*>(connection.Get()))
-                    {
-                        if (unionAll->IsParallel()) {
-                            taskCount = std::max(taskCount, TaskCounts[producer]);
-                        }
+            for (const auto* edge : Graph.IncomingEdges(*Graph.Stages()[stageId])) {
+                const auto producer = DenseStageIds.at(edge->Producer().Id());
+                const auto* connection = &edge->Connection();
+                if (dynamic_cast<const TMapConnection*>(connection) ||
+                    dynamic_cast<const TStreamLookupConnection*>(connection)) {
+                    taskCount = TaskCounts[producer];
+                    forceMapTasks = true;
+                    ++mapConnectionCount;
+                } else if (dynamic_cast<const TShuffleConnection*>(connection)) {
+                    hasShuffle = true;
+                } else if (const auto* unionAll =
+                    dynamic_cast<const TUnionAllConnection*>(connection))
+                {
+                    if (unionAll->IsParallel()) {
+                        taskCount = std::max(taskCount, TaskCounts[producer]);
                     }
                 }
             }
@@ -14663,35 +14437,31 @@ private:
                 Unsupported("StageGraph task count exceeds the version-one bound");
             }
 
-            processedProducers.clear();
-            for (const auto producer : Graph.StageInputs.at(stageId)) {
-                if (!processedProducers.insert(producer).second) {
-                    continue;
-                }
-                for (const auto& connection : Graph.GetConnections(producer, stageId)) {
-                    if (dynamic_cast<const TMapConnection*>(connection.Get()) ||
-                        dynamic_cast<const TStreamLookupConnection*>(connection.Get())) {
-                        if (TaskCounts[producer] != taskCount) {
-                            Unsupported(
-                                "StageGraph Map producer and consumer task counts must match");
-                        }
-                    } else if (const auto* unionAll =
-                        dynamic_cast<const TUnionAllConnection*>(connection.Get()))
-                    {
-                        if (!unionAll->IsParallel() && taskCount != 1) {
-                            Unsupported(
-                                "StageGraph serial UnionAll requires exactly one consumer task");
-                        }
-                    } else if (dynamic_cast<const TMergeConnection*>(connection.Get())) {
-                        if (taskCount != 1) {
-                            Unsupported(
-                                "StageGraph Merge requires exactly one consumer task");
-                        }
-                    } else if (!dynamic_cast<const TShuffleConnection*>(connection.Get()) &&
-                        !dynamic_cast<const TBroadcastConnection*>(connection.Get()))
-                    {
-                        Unsupported("StageGraph connection has unsupported task-count semantics");
+            for (const auto* edge : Graph.IncomingEdges(*Graph.Stages()[stageId])) {
+                const auto producer = DenseStageIds.at(edge->Producer().Id());
+                const auto* connection = &edge->Connection();
+                if (dynamic_cast<const TMapConnection*>(connection) ||
+                    dynamic_cast<const TStreamLookupConnection*>(connection)) {
+                    if (TaskCounts[producer] != taskCount) {
+                        Unsupported(
+                            "StageGraph Map producer and consumer task counts must match");
                     }
+                } else if (const auto* unionAll =
+                    dynamic_cast<const TUnionAllConnection*>(connection))
+                {
+                    if (!unionAll->IsParallel() && taskCount != 1) {
+                        Unsupported(
+                            "StageGraph serial UnionAll requires exactly one consumer task");
+                    }
+                } else if (dynamic_cast<const TMergeConnection*>(connection)) {
+                    if (taskCount != 1) {
+                        Unsupported(
+                            "StageGraph Merge requires exactly one consumer task");
+                    }
+                } else if (!dynamic_cast<const TShuffleConnection*>(connection) &&
+                    !dynamic_cast<const TBroadcastConnection*>(connection))
+                {
+                    Unsupported("StageGraph connection has unsupported task-count semantics");
                 }
             }
             TaskCounts[stageId] = taskCount;
@@ -14700,7 +14470,7 @@ private:
 
 private:
     TOpRoot& Root;
-    TStageGraph Graph;
+    const TStageGraph& Graph;
     THashMap<ui32, ui32> DenseStageIds;
     const THashMap<const IOperator*, TString>& NodeIds;
     const TVector<IOperator*>& NodeOrder;
@@ -14717,10 +14487,10 @@ private:
     TVector<const TReplicate*> StagePortHubs;
     TVector<ui32> TopologicalStages;
     TVector<TVector<TString>> StageInputNodes;
-    TVector<TVector<TString>> LogicalInputNodes;
+    TVector<TVector<const TStageEdge*>> LogicalInputEdges;
     TVector<TMap<ui32, TString>> StageOutputNodes;
     TVector<ui32> TaskCounts;
-    TMap<TStagePair, TVector<TBoundary>> Boundaries;
+    THashMap<TStageEdgeId, TBoundary> Boundaries;
     NJson::TJsonValue Edges = JsonArray();
 };
 
@@ -14807,6 +14577,9 @@ TString SerializeSnapshot(
     auto snapshot = JsonMap();
     snapshot["format"] = "ydb-rbo-semantic-snapshot";
     snapshot["version"] = 1;
+    if (root.PlanProps.UnorderedResult) {
+        snapshot["unordered_result"] = true;
+    }
     snapshot["schema"] = ExportCatalog(catalog);
     snapshot["plan"] = planExporter.Export();
     if (planExporter.UsesBinary64Semantics()) {

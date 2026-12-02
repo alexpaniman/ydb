@@ -548,7 +548,7 @@ def _subplan(subplan: ir.Subplan) -> str:
             f"root={_quote(subplan.root)} "
             f"lookup={column_metadata(subplan.lookup)} "
             f"output={column_metadata(subplan.output)} "
-            f"type={_quote(ir.BOOL)} nullable=false dependencies=[] "
+            f"type={_quote(ir.BOOL)} nullable={_boolean(subplan.nullable)} dependencies=[] "
             f"consumers={_list(subplan.consumers, _quote)}"
         )
     raise InspectionError(

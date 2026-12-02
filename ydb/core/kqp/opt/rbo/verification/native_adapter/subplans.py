@@ -47,6 +47,10 @@ class Subplans:
                 "row argument contains an unknown or shadowed binding")
         for binding in sorted(extras):
             descriptor = self.descriptors[binding]
+            if descriptor["kind"] == "in" and not descriptor["consumers"]:
+                require(argument[binding][0] == "Bool", "IN binding must be Boolean")
+                self.types[binding] = argument[binding]
+                descriptor["nullable"] = argument[binding][1]
             require(argument[binding] == self.types[binding], "subplan binding annotation differs")
             if consumer not in descriptor["consumers"]:
                 descriptor["consumers"].append(consumer)

@@ -91,6 +91,16 @@ def _starts_with(name, args):
     return _boolean_call("And", [_comparison(">=", [value, prefix]), _comparison("<", [value, upper])])
 
 
+def _size(name, args):
+    require(len(args) == 1 and args[0].type in {"String", "Utf8"}, "Size requires one byte string")
+    arg = args[0]
+    if arg.expression["kind"] == "literal":
+        return Scalar({"kind": "literal", "type": "Uint32", "value": len(arg.expression["value"].encode("utf-8"))},
+                      "Uint32", False)
+    return Scalar({"kind": "text_call", "name": name, "args": [arg.expression],
+                   "type": "Uint32", "nullable": arg.nullable}, "Uint32", arg.nullable)
+
+
 def _text_call(name, args):
     if name == "Substring":
         require(len(args) == 3 and args[0].type == "String" and all(a.type == "Uint32" for a in args[1:]),
@@ -327,6 +337,7 @@ DEFAULT_SCALAR_HANDLERS = {
     **{name: _arithmetic for name in ("+", "-", "*", "/", "DecimalMul", "DecimalDiv")},
     "StablePickle": _stable_pickle,
     "StartsWith": _starts_with,
+    "Size": _size,
     **{name: _text_call for name in ("Substring", "EndsWith", "StringContains", "Concat")},
     "Abs": _absolute,
     "If": _conditional,

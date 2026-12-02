@@ -3911,6 +3911,17 @@ class InSubplanSolverTest(unittest.TestCase):
 
                     self.assertEqual(result.status, "VERIFIED_BOUNDED")
 
+    def test_three_valued_in_binding_under_not(self):
+        raw = _in_snapshot(lookup_nullable=True, output_nullable=True, negate=True)
+        raw["plan"]["subplans"][0]["nullable"] = True
+        anti = _lower_in_snapshot(raw, "left_anti")
+        self.assertEqual(self._solve(raw, anti).status, "COUNTEREXAMPLE")
+        # Even a NULL lookup is NOT IN an empty set.
+        for snapshot in (raw, anti):
+            inner = next(n for n in snapshot["plan"]["nodes"] if n["id"] == "inner_scan")
+            inner["predicate"] = {"kind": "literal", "type": "Bool", "value": False}
+        self.assertEqual(self._solve(raw, anti).status, "VERIFIED_BOUNDED")
+
     def test_not_in_is_bounded_equivalent_to_left_anti(self):
         for scalar_type in ("Int32", "String", "Utf8"):
             with self.subTest(scalar_type=scalar_type):

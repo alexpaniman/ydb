@@ -409,13 +409,14 @@ class ExistsSubplan:
 
 @dataclass(frozen=True, slots=True)
 class InSubplan:
-    """One exact uncorrelated integral/String IN binding used by a Filter."""
+    """An uncorrelated IN binding with the result nullability of its consumer."""
 
     binding: str
     root: str
     lookup: SubplanOutput
     output: SubplanOutput
     consumers: tuple[str, ...]
+    nullable: bool = False
 
 
 Subplan: TypeAlias = ScalarSubplan | ExistsSubplan | InSubplan
@@ -479,6 +480,7 @@ class Snapshot:
     plan: Plan
     stage_graph: StageGraph | None = None
     semantic_mode: str | None = None
+    unordered_result: bool = False
 
     def table_map(self) -> dict[str, Table]:
         return {table.name: table for table in self.tables}
@@ -1109,7 +1111,7 @@ def _parse_expr(
     if kind == "text_call":
         _keys(obj, {"kind", "name", "type", "nullable", "args"}, path)
         name = _string(obj["name"], f"{path}.name")
-        arities = {"Like": 2, "ValidateUtf8": 1, "Unicode.ToUpper": 1, "Concat": 2, "Substring": 3, "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1}
+        arities = {"Size": 1, "Like": 2, "ValidateUtf8": 1, "Unicode.ToUpper": 1, "Concat": 2, "Substring": 3, "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1}
         if name not in arities:
             _fail(path, "unknown text operation")
         args = _array(obj["args"], f"{path}.args")
@@ -1787,8 +1789,6 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
     if kind == "in":
         if scalar_type != BOOL:
             _fail(f"{path}.type", "an IN binding must have type 'Bool'")
-        if nullable:
-            _fail(f"{path}.nullable", "this IN binding must be non-nullable")
         if dependencies:
             _fail(
                 f"{path}.dependencies",
@@ -1797,6 +1797,8 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
 
         lookup = _parse_subplan_output(obj["lookup"], f"{path}.lookup")
         output = _parse_subplan_output(obj["output"], f"{path}.output")
+        if nullable and not (lookup.nullable or output.nullable):
+            _fail(f"{path}.nullable", "this IN binding must be non-nullable for required operands")
         if lookup.type != output.type:
             _fail(
                 path,
@@ -1816,6 +1818,7 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
             root=root,
             lookup=lookup,
             output=output,
+            nullable=nullable,
             consumers=consumers,
         )
     if scalar_type != BOOL:
@@ -1854,7 +1857,7 @@ def parse_snapshot(value: Any) -> Snapshot:
 def parse_snapshot_with_schemas(value: Any) -> tuple[Snapshot, dict[str, dict[str, Column]]]:
     """Parse once and expose the inferred columns for native annotation checks."""
     obj = _object(value, "snapshot")
-    _keys(obj, {"format", "version", "schema", "plan", "stage_graph"}, "snapshot", {"semantic_mode"})
+    _keys(obj, {"format", "version", "schema", "plan", "stage_graph"}, "snapshot", {"semantic_mode", "unordered_result"})
     semantic_mode = obj.get("semantic_mode")
     if "semantic_mode" in obj and semantic_mode != BINARY64_SEMANTIC_MODE:
         _fail("snapshot.semantic_mode", "unsupported semantic mode")
@@ -1890,6 +1893,7 @@ def parse_snapshot_with_schemas(value: Any) -> tuple[Snapshot, dict[str, dict[st
         )
     )
     snapshot = Snapshot(
+        unordered_result=_bool(obj.get("unordered_result", False), "snapshot.unordered_result"),
         semantic_mode=semantic_mode,
         tables=tables,
         plan=Plan(
@@ -2002,9 +2006,13 @@ def _infer_expr(
 
     if expr.kind == "text_call":
         args = [infer(arg, columns, f"{path}.args[{i}]", bindings) for i, arg in enumerate(expr.args)]
-        if expr.fingerprint == "Like":
+        if expr.fingerprint == "Size":
+            if args[0].name not in {"String", "Utf8"}:
+                _fail(path, "byte size requires String or Utf8")
+            expected = ValueType("Uint32", args[0].nullable)
+        elif expr.fingerprint == "Like":
             if (args != [ValueType("String", True), ValueType("String", False)] or expr.args[1].kind != "literal"
-                    or not re.fullmatch(r"[a-zA-Z0-9%_ -]{1,4096}", expr.args[1].value)):
+                    or not re.fullmatch(r"[a-zA-Z0-9%_ ():-]{1,4096}", expr.args[1].value)):
                 _fail(path, "compiled LIKE requires Optional<String> and a supported literal pattern")
             expected = ValueType("Bool", False)
         elif expr.fingerprint == "ValidateUtf8":
@@ -2585,13 +2593,13 @@ def _is_exact_count_distinct(
 ) -> bool:
     """Recognize the reviewed direct COUNT(DISTINCT) input boundary.
 
-    The admitted forms are required or nullable fixed-width integers and
+    The admitted forms are required or nullable bytes, fixed-width integers and
     nullable canonical Decimal values.  Decimal de-duplication uses MiniKQL's
     raw aggregate equality in the relational model.
     """
 
     exact_input = (
-        input_column.type in INTEGER_TYPES
+        input_column.type in INTEGER_TYPES or input_column.type in {"Utf8", "String"}
     ) or (
         decimal.is_type(input_column.type)
         and input_column.nullable
@@ -2634,10 +2642,11 @@ def _validate_integral_double_average(
         _fail(f"{path}.state", "integral avg requires an exact integer source, "
               "Double sum, Uint64 count, Boolean nullability and count-at-most-two contract")
     expected_input_type = DOUBLE if node.phase == "final" else state.source_type
-    if input_column.type != expected_input_type or input_column.nullable != state.nullable:
+    padded = node.phase == "final" and bool(node.keys) and input_column.nullable
+    if input_column.type != expected_input_type or (input_column.nullable != state.nullable and not padded):
         expected = f"Optional<{expected_input_type}>" if state.nullable else expected_input_type
         _fail(path, f"integral avg {node.phase} input must be {expected}")
-    expected_nullable = state.nullable or (not node.keys and node.phase != "intermediate")
+    expected_nullable = input_column.nullable or (not node.keys and node.phase != "intermediate")
     if trait.output_type != DOUBLE or trait.output_nullable != expected_nullable:
         expected = "Optional<Double>" if expected_nullable else "Double"
         _fail(path, f"integral avg output must be {expected}, following source/phase/key nullability")
@@ -2678,12 +2687,10 @@ def _validate_average_state_dataflow(
     snapshot: Snapshot,
     schemas: Mapping[str, Mapping[str, Column]],
 ) -> frozenset[tuple[str, str]]:
-    """Recognize the two reviewed hidden-AVG-state lineages.
+    """Validate direct and union-carried aggregate states.
 
-    Integral AVG and binary64 variance remain confined to one direct
-    intermediate-to-final edge.
-    Decimal AVG additionally admits the exact keyless expansion emitted for
-    multi-aggregate branches: one direct Project of the intermediate state,
+    Binary64 variance uses one direct intermediate-to-final edge. Decimal and
+    integral AVG also admit padded multi-aggregate branches: one projection of the intermediate state,
     logical-null Project pads for every other branch, and an unordered,
     explicitly mapped UnionAll tree.  Every node/column that still carries the
     hidden tuple is returned for the StageGraph routing audit.
@@ -2813,20 +2820,15 @@ def _validate_average_state_dataflow(
                 path,
             )
 
-    def validate_decimal_carrier(
+    def validate_union_carrier(
         final: Aggregate,
         final_trait: AggregateTrait,
     ) -> None:
         path = f"node {final.id!r}.aggregates"
-        if (
-            final.keys
-            or final.distinct_all
-            or final_trait.distinct
-            or final_trait.unwrap
-            or final_trait.state is None
-            or final_trait.state.kind != "decimal"
-            or not decimal.is_type(final_trait.output_type)
-        ):
+        integral = bool(final.keys) and _is_integral_double_average(final_trait)
+        plain_decimal = (not final.keys and decimal.is_type(final_trait.output_type)
+                         and final_trait.state is not None and final_trait.state.kind == "decimal")
+        if not (integral or plain_decimal) or final.distinct_all or final_trait.distinct or final_trait.unwrap:
             _fail(
                 path,
                 "an indirect avg carrier is modeled only for one plain "
@@ -2906,7 +2908,7 @@ def _validate_average_state_dataflow(
             if (
                 not isinstance(source, Aggregate)
                 or source.phase != "intermediate"
-                or source.keys
+                or bool(source.keys) != integral
                 or source.distinct_all
             ):
                 _fail(
@@ -2917,7 +2919,29 @@ def _validate_average_state_dataflow(
             require_only_consumer(source.id, node.id, node_path)
 
             expression = state_projection.expression
+            if integral and expression.kind == "if":
+                cond, member, pad = expression.args
+                if (cond.kind != "literal" or cond.result_type != BOOL or cond.value is not True
+                        or member.kind != "column" or pad.kind != "null" or pad.result_type != DOUBLE):
+                    _fail(node_path, "an integral avg state may only be wrapped in Just")
+                expression = member
             if expression.kind == "column":
+                if integral:
+                    source_column = expression.column
+                    trait = next((t for t in source.aggregates if t.output == source_column), None)
+                    if trait is None:
+                        _fail(node_path, "missing integral avg producer")
+                    # An RBO Map also forwards its inputs. An unused passthrough
+                    # may coexist with the optional copy consumed by UnionAll.
+                    used = {c for branch in nodes[consumer_id].inputs if branch.node == node.id for c in branch.columns}
+                    for item in node.columns:
+                        if item is state_projection or source_column not in expression_columns(item.expression):
+                            continue
+                        if item.expression.kind != "column" or item.output in used:
+                            _fail(node_path, "integral avg state has another consumer")
+                        track(node.id, item.output, node_path)
+                    claim_source(source, trait, final_trait, node_path)
+                    return 1
                 source_trait = next(
                     (trait for trait in source.aggregates if trait.output == column),
                     None,
@@ -2985,7 +3009,7 @@ def _validate_average_state_dataflow(
             validate_direct(node, child, final_traits)
         elif isinstance(child, UnionAll):
             for trait in final_traits:
-                validate_decimal_carrier(node, trait)
+                validate_union_carrier(node, trait)
         else:
             _fail(
                 f"node {node.id!r}.aggregates",
@@ -3355,7 +3379,6 @@ def _validate_void_dataflow(
                 if (
                     node.distinct_all
                     or input_name in node.keys
-                    or not traits
                     or any(
                         trait.function != "count" or trait.distinct or trait.unwrap
                         for trait in traits
@@ -4239,6 +4262,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 )
             if (
                 isinstance(subplan, InSubplan)
+                and not subplan.nullable
                 and (subplan.lookup.nullable or subplan.output.nullable)
             ):
                 assert isinstance(consumer, Filter)
@@ -4250,7 +4274,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             value_type = (
                 ValueType(subplan.output.type, True)
                 if isinstance(subplan, ScalarSubplan)
-                else ValueType(BOOL, False)
+                else ValueType(BOOL, isinstance(subplan, InSubplan) and subplan.nullable)
             )
             virtual_columns.setdefault(consumer_id, {})[subplan.binding] = Column(
                 subplan.binding,
@@ -4388,13 +4412,14 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     )
                     if (
                         source is None
-                        or source.type != "String"
+                        or (source.type != "String" and not (column.require_total and
+                            (source.type in INTEGER_TYPES or source.integral_avg_rank)))
                         or not source.nullable
                     ):
                         _fail(
                             expression_path,
                             "error_on_null requires one direct nullable "
-                            "String input column",
+                            "String input column or total integer unwrap",
                         )
                 if column.expression.kind == "void":
                     value_type = ValueType(VOID, False)
@@ -4412,7 +4437,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         binary64_mode=binary64_mode,
                     )
                 if column.error_on_null:
-                    value_type = ValueType("String", False)
+                    value_type = ValueType(value_type.name, False)
                 direct_input = (
                     expression_schema.get(column.expression.column)
                     if (
@@ -4585,7 +4610,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         trait_path,
                         "direct distinct is modeled only for a "
                         "phase-undefined count of a fixed-width "
-                        "integer or nullable canonical Decimal with non-null "
+                        "integer, String/Utf8 or nullable canonical Decimal with non-null "
                         "Uint64 output",
                     )
 
