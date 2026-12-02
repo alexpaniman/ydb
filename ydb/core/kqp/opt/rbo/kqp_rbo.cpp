@@ -313,6 +313,10 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
     const TString stageTarget = rootCaptures.empty() ? TString{} : rootCaptures.front()->GetTransformationStageTarget();
     for (size_t rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
         roots[rootIndex]->PlanProps.StageGraph.SetIdAllocator(stageIds);
+        TSemanticSnapshotPairCaptureV1 disabledCapture(nullptr);
+        auto& semanticSnapshots = rootCaptures.empty() ? disabledCapture : *rootCaptures[rootIndex];
+        const auto ordinalTarget = semanticSnapshots.GetTransformationPrefixTarget();
+        rboCtx.TransformationDebug.Reset(stageTarget.empty() ? ordinalTarget : std::optional<ui64>(Max<ui64>()));
         SubmitInitialPlanTrace(*roots[rootIndex], rboCtx);
 
         if (needToLog) {
@@ -342,10 +346,26 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
                     YQL_CLOG(TRACE, CoreDq) << "Before stage:\n" << root.PlanToString(ctx);
                 }
                 stage->RunStage(root, rboCtx);
+                if (stage->TransformationMode == ERBOStageTransformationMode::AtomicStageCommit) {
+                    rboCtx.TransformationDebug.OnAtomicStageCommit(stage->StageName, stage->TransformationName);
+                }
+                if (rboCtx.TransformationDebug.Stopped) {
+                    semanticSnapshots.CaptureTransformationPrefix(root, rboCtx, rboCtx.TransformationDebug.Events);
+                    return {};
+                }
+                if (!stageTarget.empty() && stage->StageName == stageTarget) {
+                    semanticSnapshots.CaptureTransformationPrefix(root, rboCtx, rboCtx.TransformationDebug.Events, stageTarget);
+                    stoppedAfterStage = true;
+                    break;
+                }
                 if (needToLog) {
                     YQL_CLOG(TRACE, CoreDq) << "After stage:\n" << root.PlanToString(ctx);
                 }
             }
+        }
+
+        if (stoppedAfterStage) {
+            continue;
         }
 
         TCompileTraceScope finalizeTraceScope(trace, TCompileTraceLevels::Step, "Finalize new RBO operators");
