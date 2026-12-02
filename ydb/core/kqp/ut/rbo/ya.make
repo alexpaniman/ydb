@@ -14,7 +14,12 @@ REQUIREMENTS(cpu:2)
 SRCS(
     kqp_rbo_cbo_filters_ut.cpp
     kqp_rbo_copy_ut.cpp
+    kqp_rbo_decimal_ranges_ut.cpp
+    kqp_rbo_decimal_join_ut.cpp
+    kqp_rbo_exclusive_range_ut.cpp
     kqp_rbo_global_ut.cpp
+    kqp_rbo_grouped_distinct_ut.cpp
+    kqp_rbo_set_operations_ut.cpp
 )
 
 PEERDIR(
@@ -79,4 +84,5 @@ RECURSE_FOR_TESTS(
     physical
     fallback
     workloads
+    ../../opt/rbo/verification/ut
 )

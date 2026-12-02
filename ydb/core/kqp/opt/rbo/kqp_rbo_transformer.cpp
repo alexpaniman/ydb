@@ -59,6 +59,56 @@ THashMap<TString, THashMap<TString, TVector<TString>>> TakeNotRequested(
     return notRequested;
 }
 
+// Optimizer roots and client result positions are separate identities. Bind
+// them only when the complete read-only AST result list matches distinct roots.
+class TResultSlotSnapshotSink final : public IRBOSemanticSnapshotSink {
+public:
+    TResultSlotSnapshotSink(IRBOSemanticSnapshotSink& sink, const TVector<TIntrusivePtr<TOpRoot>>& roots)
+        : Sink(sink)
+    {
+        if (roots.size() > Max<ui32>()) {
+            return;
+        }
+        THashSet<ui32> seen;
+        TVector<ui32> ordinals;
+        for (const auto& root : roots) {
+            if (!root || root->PlanProps.WithEffects || root->PlanProps.WithReturning ||
+                !root->PlanProps.ResultIndex || *root->PlanProps.ResultIndex >= roots.size() ||
+                root->GetColumns().Items().empty() || !seen.insert(*root->PlanProps.ResultIndex).second) {
+                return;
+            }
+            ordinals.push_back(*root->PlanProps.ResultIndex);
+        }
+        ResultOrdinals = std::move(ordinals);
+    }
+
+    void OnSemanticSnapshot(TRBOSemanticSnapshotBoundaryResultV1 result) override {
+        result.ResultOrdinal.reset();
+        result.ResultCount = 0;
+        if (result.RootCount == ResultOrdinals.size() && result.RootOrdinal < ResultOrdinals.size()) {
+            result.ResultOrdinal = ResultOrdinals[result.RootOrdinal];
+            result.ResultCount = static_cast<ui32>(ResultOrdinals.size());
+        }
+        Sink.OnSemanticSnapshot(std::move(result));
+    }
+
+    std::optional<ui64> GetTransformationPrefixTarget() const override {
+        return Sink.GetTransformationPrefixTarget();
+    }
+
+    TString GetTransformationStageTarget() const override {
+        return Sink.GetTransformationStageTarget();
+    }
+
+    bool CaptureNativeStructure() const override {
+        return Sink.CaptureNativeStructure();
+    }
+
+private:
+    IRBOSemanticSnapshotSink& Sink;
+    TVector<ui32> ResultOrdinals;
+};
+
 NJson::TJsonValue MakeNewRBOOptimizerStats(const NOpt::TKqpOptimizeContext& kqpCtx) {
     const auto& cboStats = kqpCtx.CBOStats;
 
@@ -650,10 +700,17 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     Y_ENSURE(!Roots.empty(), "NEW RBO OpRoot is not initialized.");
     TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
     TRBOTraceOutput traceOutput(rboCtx);
-    // This is the logical-to-physical query boundary. Replace the whole query,
-    // rather than replacing differently shaped result/effect tuples in place.
-    output = RBO.Optimize(Roots, rboCtx);
+    const auto semanticSnapshotSink = TransformCtx->RBOSemanticSnapshotSink;
+    std::optional<TResultSlotSnapshotSink> resultSlotSink;
+    if (semanticSnapshotSink) {
+        resultSlotSink.emplace(*semanticSnapshotSink, Roots);
+    }
+    output = RBO.Optimize(Roots, rboCtx, resultSlotSink ? &*resultSlotSink : nullptr);
     traceOutput.Flush();
+    // Prefix capture stops before producing an executable physical plan.
+    if (!output) {
+        return TStatus::Error;
+    }
     AddPlans(rboCtx.ExecutionJson, rboCtx.ExplainJson);
     TransformCtx->CacheOutput = std::move(KqpCtx.CacheOutput);
     return TStatus::Ok;

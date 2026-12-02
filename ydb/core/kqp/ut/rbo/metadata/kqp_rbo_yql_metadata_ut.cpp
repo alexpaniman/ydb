@@ -94,6 +94,121 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
+    Y_UNIT_TEST(GroupedAggregateRetainsKnownGroupingUniqueness) {
+        for (const bool knownInputKey : {true, false}) {
+            NTests::TIdTestContext f;
+            const auto key = f.Id("key"), value = f.Id("value"), total = f.Id("total");
+            auto read = f.Read({key, value});
+            read->Props.Metadata.emplace();
+            read->Props.Metadata->ColumnsCount = 2;
+            if (knownInputKey) {
+                read->Props.Metadata->KeyColumns = {key};
+            }
+            auto aggregate = MakeIntrusive<TOpAggregate>(read,
+                TAggregationIUs{{total, {value, "sum", false, false}}},
+                TOrderedIUs<>{key, value}, EOpPhase::Undefined, false, f.Pos);
+            aggregate->ComputeMetadata(f.RboCtx, f.Props);
+            const auto expected = knownInputKey ? TOrderedIUs<>{key} : TOrderedIUs<>{key, value};
+            UNIT_ASSERT_C(aggregate->Props.Metadata->KeyColumns == expected,
+                "Grouped aggregate lost uniqueness when its input key was unknown");
+        }
+    }
+
+    Y_UNIT_TEST(FullJoinDoesNotAdvertiseOneSidedShuffling) {
+        for (const auto algo : {EJoinAlgoType::GraceJoin, EJoinAlgoType::MapJoin}) {
+            for (const TString& kind : {TString("Inner"), TString("Left"), TString("Right"),
+                                       TString("Full"), TString("Exclusion")}) {
+                NTests::TIdTestContext f;
+                f.Config->OptShuffleElimination = true;
+                const auto leftKey = f.Id("left"), rightKey = f.Id("right"), count = f.Id("count");
+                auto left = f.Read({leftKey}), right = f.Read({rightKey});
+                left->Props.Metadata.emplace();
+                right->Props.Metadata.emplace();
+                left->Props.Metadata->ColumnsCount = right->Props.Metadata->ColumnsCount = 1;
+                left->Props.Metadata->ShuffledByColumns = {leftKey};
+                right->Props.Metadata->ShuffledByColumns = {rightKey};
+                auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, kind, TJoinIUs{{leftKey, rightKey}});
+                join->Props.JoinAlgo = algo;
+                join->ComputeMetadata(f.RboCtx, f.Props);
+                const bool bothSidesNullable = kind == "Full" || kind == "Exclusion";
+                const auto expected = bothSidesNullable || (kind == "Right" && algo == EJoinAlgoType::MapJoin)
+                    ? TOrderedIUs<>{} : TOrderedIUs<>{kind == "Right" ? rightKey : leftKey};
+                UNIT_ASSERT_C(join->Props.Metadata->ShuffledByColumns == expected,
+                    kind << " advertises a distribution that unmatched rows need not preserve");
+                if (bothSidesNullable) {
+                    auto aggregate = MakeIntrusive<TOpAggregate>(join,
+                        TAggregationIUs{{count, {rightKey, "count", false, false}}},
+                        TOrderedIUs<>{leftKey}, EOpPhase::Undefined, false, f.Pos);
+                    UNIT_ASSERT(!CanEliminateAggregateShuffle(*aggregate, f.RboCtx));
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(TableLookupRequiresTheCompletePrimaryKeyForUniqueness) {
+        for (ui32 mask = 0; mask < 4; ++mask) {
+            for (const bool joinMode : {false, true}) {
+                NTests::TIdTestContext f;
+                auto& table = f.Tables->GetOrAddTable("ut", "/Root", "/Root/table");
+                table.Metadata = MakeIntrusive<TKikimrTableMetadata>("ut", "/Root/table");
+                table.Metadata->DoesExist = true;
+                table.Metadata->PathId = TKikimrPathId(1, 1);
+                table.Metadata->SchemaVersion = 1;
+                table.Metadata->Kind = EKikimrTableKind::Datashard;
+                table.Metadata->KeyColumnNames = {"a", "b"};
+                ui32 columnId = 0;
+                for (const TString& name : {TString("a"), TString("b"), TString("payload")}) {
+                    table.Metadata->Columns.emplace(name, TKikimrColumnMetadata(name, ++columnId, "Int32", true));
+                    table.Metadata->ColumnOrder.push_back(name);
+                }
+                UNIT_ASSERT(table.Load(f.ExprCtx));
+                const auto sourceA = f.Id("a"), sourceB = f.Id("b");
+                const auto outputA = f.Id("a"), outputB = f.Id("b"), payload = f.Id("payload");
+                auto source = f.Read({sourceA, sourceB});
+                source->ComputeMetadata(f.RboCtx, f.Props);
+                TUnorderedIUs columns{payload};
+                if (mask & 1) { columns.Add(outputA); }
+                if (mask & 2) { columns.Add(outputB); }
+                TOpTableLookup::TLookupKeys keys;
+                keys.Append(sourceA, "a");
+                keys.Append(sourceB, "b");
+                auto lookup = joinMode
+                    ? MakeIntrusive<TOpTableLookup>(source, f.Pos, source->GetTable(), columns, keys, "Inner", std::nullopt)
+                    : MakeIntrusive<TOpTableLookup>(source, f.Pos, source->GetTable(), columns, keys);
+                lookup->ComputeMetadata(f.RboCtx, f.Props);
+                const auto expected = !joinMode && mask == 3 ? TOrderedIUs<>{outputA, outputB} : TOrderedIUs<>{};
+                UNIT_ASSERT_C(lookup->Props.Metadata->KeyColumns == expected,
+                    "Lookup advertised a partial composite key as unique: mask=" << mask << " join=" << joinMode);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(OuterJoinUniquenessDoesNotUseOnlyNullExtendedKeys) {
+        for (const TString& kind : {TString("Inner"), TString("Left"), TString("Right"),
+                                   TString("Full"), TString("Exclusion")}) {
+            for (const bool joinsRightKey : {false, true}) {
+                NTests::TIdTestContext f;
+                const auto a = f.Id("a"), b = f.Id("b"), payload = f.Id("payload");
+                auto left = f.Read({a}), right = f.Read({b, payload});
+                left->Props.Metadata.emplace();
+                right->Props.Metadata.emplace();
+                left->Props.Metadata->ColumnsCount = 1;
+                right->Props.Metadata->ColumnsCount = 2;
+                left->Props.Metadata->KeyColumns = {a};
+                right->Props.Metadata->KeyColumns = {b};
+                auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, kind,
+                    TJoinIUs{{a, joinsRightKey ? b : payload}});
+                join->ComputeMetadata(f.RboCtx, f.Props);
+                const TOrderedIUs<> expected = kind == "Full" || kind == "Exclusion" ? TOrderedIUs<>{}
+                    : kind == "Right" ? TOrderedIUs<>{b}
+                    : joinsRightKey ? TOrderedIUs<>{a}
+                    : kind == "Left" ? TOrderedIUs<>{a, b} : TOrderedIUs<>{b};
+                UNIT_ASSERT_C(join->Props.Metadata->KeyColumns == expected,
+                    kind << " uses null-extended columns as its only unique key");
+            }
+        }
+    }
+
     Y_UNIT_TEST(OperatorIteratorMovePreservesDeepTraversal) {
         const TPositionHandle pos;
         TIntrusivePtr<IOperator> op = MakeIntrusive<TOpEmptySource>(pos);

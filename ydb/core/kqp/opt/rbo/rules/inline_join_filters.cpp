@@ -141,6 +141,10 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
         newJoinKeys.Add(column, renameMap.At(column));
     }
 
+    // These keys identify the same left row in two Replicate ports; ordinary
+    // predicate equality would fail for a required Decimal NaN identity.
+    newJoinKeys = MakeNullSafeJoinKeys(outerLeftInput, newFilter, newJoinKeys, join->Pos, ctx, props);
+
     // Subplans called from the join filters now read the inner inputs.
     for (const auto call : join->GetSubplanIUs(props.Subplans)) {
         props.Subplans.RebindInputs(call, renameMap);

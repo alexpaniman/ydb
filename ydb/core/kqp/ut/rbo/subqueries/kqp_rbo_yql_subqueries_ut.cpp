@@ -872,6 +872,61 @@ using namespace NYdb::NTable;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
+    Y_UNIT_TEST(LegacyScalarAggregateRowsSurviveEmptyCorrelatedInput) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        config->SetDefaultLangVer(NYql::GetMaxLangVersion());
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        auto scheme = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/t1` (a Int64 NOT NULL, PRIMARY KEY(a));
+            CREATE TABLE `/Root/t2` (a Int64 NOT NULL, b Int64, PRIMARY KEY(a));
+        )").GetValueSync();
+        UNIT_ASSERT_C(scheme.IsSuccess(), scheme.GetIssues().ToString());
+        NYdb::TValueBuilder outer;
+        outer.BeginList();
+        for (const i64 value : {1, 2, 3}) {
+            outer.AddListItem().BeginStruct().AddMember("a").Int64(value).EndStruct();
+        }
+        auto inserted = db.BulkUpsert("/Root/t1", outer.EndList().Build()).GetValueSync();
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+        for (const bool populated : {false, true}) {
+            if (populated) {
+                auto inner = NYdb::TValueBuilder().BeginList()
+                    .AddListItem().BeginStruct().AddMember("a").Int64(1).AddMember("b").OptionalInt64(5).EndStruct()
+                    .AddListItem().BeginStruct().AddMember("a").Int64(2).AddMember("b").OptionalInt64(std::nullopt).EndStruct()
+                    .EndList().Build();
+                const auto result = db.BulkUpsert("/Root/t2", std::move(inner)).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            }
+            for (const TString& function : {TString("SUM"), TString("MIN"), TString("MAX")}) {
+                const TString query = TStringBuilder()
+                    << "PRAGMA YqlSelect = 'force'; SELECT t1.a, (SELECT COALESCE(" << function
+                    << "(t2.b), CAST(0 AS Int64)) FROM `/Root/t2` AS t2 WHERE t2.a = t1.a) AS value "
+                       "FROM `/Root/t1` AS t1 ORDER BY t1.a;";
+                const auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+                UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)),
+                    populated ? "[[1;[5]];[2;[0]];[3;[0]]]" : "[[1;[0]];[2;[0]];[3;[0]]]", query);
+            }
+            for (const TString& argument : {TString("*"), TString("t2.b")}) {
+                const TString query = TStringBuilder()
+                    << "PRAGMA YqlSelect = 'force'; SELECT t1.a, (SELECT COUNT(" << argument
+                    << ") FROM `/Root/t2` AS t2 WHERE t2.a = t1.a) AS value "
+                       "FROM `/Root/t1` AS t1 ORDER BY t1.a;";
+                const auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+                const TString expected = !populated ? "[[1;[0u]];[2;[0u]];[3;[0u]]]"
+                    : argument == "*" ? "[[1;[1u]];[2;[1u]];[3;[0u]]]" : "[[1;[1u]];[2;[0u]];[3;[0u]]]";
+                UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), expected, query);
+            }
+        }
+    }
+
     Y_UNIT_TEST(CorrelatedScalarAggregateReuseDoesNotDuplicateVisibleColumns) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1281,6 +1336,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             CREATE TABLE `/Root/bar` (
                 id	Int64	NOT NULL,
                 lastname	String,
+                flag Bool NOT NULL,
                 primary key(id)
             ) with (Store = Column);
         )").GetValueSync();
@@ -1306,6 +1362,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 .BeginStruct()
                 .AddMember("id").Int64(i)
                 .AddMember("lastname").String(std::to_string(i) + "_name")
+                .AddMember("flag").Bool(i != 0)
                 .EndStruct();
         }
         rowsTableBar.EndList();
@@ -1317,6 +1374,52 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto session2 = db.CreateSession().GetValueSync().GetSession();
 
         std::vector<std::string> queries = {
+            R"(
+                PRAGMA YqlSelect = 'force';
+                SELECT (SELECT max(foo.id) FROM `/Root/foo` as foo) AS scalar
+                FROM `/Root/bar` as bar
+                WHERE bar.id == 0;
+            )",
+            R"(
+                PRAGMA YqlSelect = 'force';
+                SELECT (
+                    SELECT foo.id FROM `/Root/foo` as foo WHERE foo.id == 2
+                ) AS scalar
+                FROM `/Root/bar` as bar
+                WHERE bar.id == 0;
+            )",
+            R"(
+                PRAGMA YqlSelect = 'force';
+                SELECT (
+                    SELECT same_name.id FROM `/Root/foo` as same_name WHERE same_name.id == 2
+                ) AS scalar
+                FROM `/Root/bar` as same_name
+                WHERE same_name.id == 0;
+            )",
+            R"(
+                PRAGMA YqlSelect = 'force';
+                SELECT bar.id + (
+                    SELECT foo.id FROM `/Root/foo` as foo WHERE foo.id == 2
+                ) AS scalar
+                FROM `/Root/bar` as bar
+                WHERE bar.id == 0;
+            )",
+            R"(
+                PRAGMA YqlSelect = 'force';
+                SELECT (
+                    SELECT foo.id FROM `/Root/foo` as foo WHERE foo.id < 0
+                ) AS scalar
+                FROM `/Root/bar` as bar
+                WHERE bar.id == 0;
+            )",
+            R"(
+                PRAGMA YqlSelect = 'force';
+                SELECT (
+                    SELECT foo.id FROM `/Root/foo` as foo WHERE foo.id < 2
+                ) AS scalar
+                FROM `/Root/bar` as bar
+                WHERE bar.id < 0;
+            )",
             R"(
                 PRAGMA YqlSelect = 'force';
                 SELECT bar.id FROM `/Root/bar` as bar where bar.id = (SELECT max(foo.id) FROM `/Root/foo` as foo);
@@ -1340,18 +1443,52 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             R"(
                 SELECT bar.id FROM `/Root/bar` as bar where bar.id == 0 AND (SELECT foo.id FROM `/Root/foo` as foo where foo.id == -1) IS NULL;
             )",
+            R"(
+                PRAGMA YqlSelect = 'force';
+                SELECT bar.id FROM `/Root/bar` as bar
+                WHERE bar.lastname = (SELECT foo.name FROM `/Root/foo` as foo WHERE foo.id < 0);
+            )",
+            R"(
+                PRAGMA YqlSelect = 'force';
+                SELECT bar.id FROM `/Root/bar` as bar
+                WHERE bar.lastname = (SELECT foo.name FROM `/Root/foo` as foo WHERE foo.id == 2);
+            )",
+            R"(
+                PRAGMA YqlSelect = 'force';
+                SELECT bar.id FROM `/Root/bar` as bar
+                WHERE bar.lastname = (
+                    SELECT foo.name FROM `/Root/foo` as foo WHERE foo.id == 2 ORDER BY foo.name
+                );
+            )",
+            R"(
+                PRAGMA YqlSelect = 'force';
+                SELECT bar.id FROM `/Root/bar` as bar
+                WHERE NOT bar.flag AND EXISTS (SELECT foo.id FROM `/Root/foo` as foo)
+                ORDER BY bar.id;
+            )",
         };
 
         // TODO: The order of result is not defined, we need order by to add more interesting tests.
         std::vector<std::string> results = {
+            R"([[[3]]])",
+            R"([[[2]]])",
+            R"([[[2]]])",
+            R"([[[2]]])",
+            R"([[#]])",
+            R"([])",
             R"([[3]])",
             R"([[0]])",
             R"([[0]])",
             R"([[0]])",
             R"([[0]])",
             R"([[0]])",
+            R"([])",
+            R"([[2]])",
+            R"([[2]])",
+            R"([[0]])",
         };
 
+        UNIT_ASSERT_VALUES_EQUAL(queries.size(), results.size());
         for (ui32 i = 0; i < queries.size(); ++i) {
             const auto &query = queries[i];
             auto result = session2.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
@@ -1359,6 +1496,75 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             //Cout << FormatResultSetYson(result.GetResultSet(0)) << Endl;
             UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), results[i]);
         }
+
+        auto multirowScalar = session2.ExecuteDataQuery(R"(
+            PRAGMA YqlSelect = 'force';
+            SELECT bar.id FROM `/Root/bar` as bar
+            WHERE bar.lastname = (
+                SELECT foo.name FROM `/Root/foo` as foo WHERE foo.id < 2
+            );
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            multirowScalar.GetStatus(),
+            EStatus::PRECONDITION_FAILED,
+            multirowScalar.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(
+            multirowScalar.GetIssues().ToString(),
+            "Scalar subquery returned more than one row");
+
+        auto orderedMultirowScalar = session2.ExecuteDataQuery(R"(
+            PRAGMA YqlSelect = 'force';
+            SELECT bar.id FROM `/Root/bar` as bar
+            WHERE bar.lastname = (
+                SELECT foo.name FROM `/Root/foo` as foo WHERE foo.id < 2 ORDER BY foo.name
+            );
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            orderedMultirowScalar.GetStatus(),
+            EStatus::PRECONDITION_FAILED,
+            orderedMultirowScalar.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(
+            orderedMultirowScalar.GetIssues().ToString(),
+            "Scalar subquery returned more than one row");
+
+        auto projectedMultirowScalar = session2.ExecuteDataQuery(R"(
+            PRAGMA YqlSelect = 'force';
+            SELECT (
+                SELECT foo.id FROM `/Root/foo` as foo WHERE foo.id < 2
+            ) AS scalar
+            FROM `/Root/bar` as bar
+            WHERE bar.id == 0;
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            projectedMultirowScalar.GetStatus(),
+            EStatus::PRECONDITION_FAILED,
+            projectedMultirowScalar.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(
+            projectedMultirowScalar.GetIssues().ToString(),
+            "Scalar subquery returned more than one row");
+
+        auto nestedMultirowScalarWithEmptyConsumer = session2.ExecuteDataQuery(R"(
+            PRAGMA YqlSelect = 'force';
+            PRAGMA ydb.CostBasedOptimizationLevel = '2';
+            SELECT (
+                SELECT (
+                    SELECT inner_foo.id
+                    FROM `/Root/foo` AS inner_foo
+                    WHERE inner_foo.id < 2
+                ) AS nested_scalar
+                FROM `/Root/foo` AS outer_foo
+                WHERE outer_foo.id = 0
+            ) AS value
+            FROM `/Root/bar` AS bar
+            WHERE bar.id < 0;
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            nestedMultirowScalarWithEmptyConsumer.GetStatus(),
+            EStatus::PRECONDITION_FAILED,
+            nestedMultirowScalarWithEmptyConsumer.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(
+            nestedMultirowScalarWithEmptyConsumer.GetIssues().ToString(),
+            "Scalar subquery returned more than one row");
     }
 
     Y_UNIT_TEST(CorrelatedSubquery) {

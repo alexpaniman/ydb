@@ -22,6 +22,7 @@ SRCS(
     kqp_rewrite_select.cpp
     kqp_stage_graph.cpp
     remove_redundant_sorts.cpp
+    verification/semantic_snapshot.cpp
     analysis/logical_liveness.cpp
     explain/kqp_connection_explain.cpp
     explain/kqp_explain_context.cpp
@@ -78,4 +79,6 @@ RECURSE_FOR_TESTS(
     ut
     explain/ut
     eval/ut
+    verification/cpp_ut
+    verification/native_cpp_ut
 )

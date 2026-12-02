@@ -2417,6 +2417,8 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         auto result = GetSetting(setItem->Tail(), "result");
         Y_ENSURE(result, "New RBO expects either 'values' or 'result' at a set item");
         starResult = result->Child(1)->ChildrenSize() == 1 && result->Child(1)->Head().Head().IsList();
+        Y_ENSURE(!distinctAfterProjection || CollectWindowCalls(result).empty(),
+                 "Grouped DISTINCT with windows is not supported");
 
         // Process all aggregations in result item.
         ProcessAggregationsInResultItems(result, aggregationUniqueColNames, expressionsMapPreAgg, groupByKeysExpressionsMap, aggregationTraits,

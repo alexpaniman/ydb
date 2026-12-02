@@ -32,6 +32,51 @@ namespace NKikimr::NKqp {
 
 class TCompileTrace;
 
+struct TRBOTransformationDebugState {
+    void Reset(std::optional<ui64> stopAfter) {
+        StopAfter = stopAfter;
+        Stopped = false;
+        Events.clear();
+    }
+
+    bool OnRuleApplication(const TString& stage, const TString& name) {
+        return OnEvent(ERBOTransformationEventKindV1::RuleApplication, stage, name);
+    }
+
+    bool OnAtomicStageCommit(const TString& stage, const TString& name) {
+        return OnEvent(ERBOTransformationEventKindV1::AtomicStageCommit, stage, name);
+    }
+
+private:
+    bool OnEvent(
+        ERBOTransformationEventKindV1 kind,
+        const TString& stage,
+        const TString& name)
+    {
+        if (!StopAfter) {
+            return false;
+        }
+
+        Events.push_back(TRBOTransformationEventV1{
+            Events.size() + 1,
+            kind,
+            stage,
+            name,
+        });
+        if (Events.size() != *StopAfter) {
+            return false;
+        }
+
+        Stopped = true;
+        return true;
+    }
+
+public:
+    std::optional<ui64> StopAfter;
+    bool Stopped = false;
+    TVector<TRBOTransformationEventV1> Events;
+};
+
 class TRBOContext {
 public:
     TRBOContext(NOpt::TKqpOptimizeContext& kqpCtx, NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& typeCtx,

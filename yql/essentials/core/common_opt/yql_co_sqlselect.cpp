@@ -2947,8 +2947,21 @@ TExprNode::TPtr BuildGroup(
     bool knownScalarDefaults = true;
     for (ui32 i = 0; i < aggs.size(); ++i) {
         const auto& factory = aggs[i].first->Head();
-        const auto& name = factory.IsCallable("YqlAggFactory") ? factory.Head() : factory;
-        if (name.IsAtom("count") || name.IsAtom("count_if")) {
+        TStringBuf function;
+        if (aggs[i].first->IsCallable("YqlAgg")) {
+            // YQL carries the function inside YqlAggFactory; PostgreSQL
+            // aggregates carry a direct name atom instead.
+            if (factory.IsCallable("YqlAggFactory") && factory.ChildrenSize() == 1 && factory.Head().IsAtom()) {
+                function = factory.Head().Content();
+            }
+        } else if (factory.IsAtom()) {
+            function = factory.Content();
+        }
+        // Other factories can define a non-NULL empty value of their own.
+        knownScalarDefaults = knownScalarDefaults &&
+            (function == "count" || function == "count_if" || function == "sum" || function == "min" ||
+             function == "max" || function == "avg" || function == "some" || function == "variance_1_1");
+        if (function == "count" || function == "count_if") {
             nonNullDefAggs.push_back(i);
         }
 
