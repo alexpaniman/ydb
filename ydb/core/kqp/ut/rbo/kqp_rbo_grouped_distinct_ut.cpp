@@ -127,6 +127,7 @@ private:
         auto* service = config.MutableTableServiceConfig();
         service->SetEnableNewRBO(true);
         service->SetEnableFallbackToYqlOptimizer(false);
+        service->SetEnableFallbackOnRowTables(false);
         service->SetDefaultLangVer(NYql::GetMaxLangVersion());
         service->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
         return config;

@@ -480,6 +480,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto* tableService = appConfig.MutableTableServiceConfig();
         tableService->SetEnableNewRBO(true);
         tableService->SetEnableFallbackToYqlOptimizer(false);
+        tableService->SetEnableFallbackOnRowTables(false);
         tableService->SetEnableFallbackOnDML(false);
         tableService->SetDefaultLangVer(202501);
         tableService->SetDefaultCostBasedOptimizationLevel(0);

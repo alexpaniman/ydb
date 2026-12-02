@@ -139,6 +139,7 @@ private:
         auto* service = config.MutableTableServiceConfig();
         service->SetEnableNewRBO(true);
         service->SetEnableFallbackToYqlOptimizer(false);
+        service->SetEnableFallbackOnRowTables(false);
         service->SetEnableFallbackOnMultipleStatements(false);
         service->SetEnableFallbackOnDML(false);
         service->SetDefaultLangVer(NYql::GetMaxLangVersion());

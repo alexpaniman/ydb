@@ -15,6 +15,7 @@ Y_UNIT_TEST_SUITE(KqpRboRankContract) {
             // Both paths use native ANSI Rank semantics, including NULL/NaN peers.
             config.MutableTableServiceConfig()->SetEnableNewRBO(enableRbo);
             config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+            config.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
             config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
             config.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
             TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));

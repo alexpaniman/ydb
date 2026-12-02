@@ -14,6 +14,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_rules.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_test_helpers.h>
+#include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 #include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_trace_output.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
@@ -1708,6 +1709,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto* tableService = appConfig.MutableTableServiceConfig();
         tableService->SetEnableNewRBO(true);
         tableService->SetEnableFallbackToYqlOptimizer(false);
+        tableService->SetEnableFallbackOnRowTables(false);
         tableService->SetEnableFallbackOnDML(false);
         tableService->SetDefaultLangVer(202501);
 
@@ -1750,10 +1752,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const TBag pairs{{std::nullopt, std::nullopt}, {-7, -7}, {42, 42}};
         const TBag triples{{std::nullopt, std::nullopt, std::nullopt}, {-7, -7, -7}, {42, 42, 42}};
         const auto checkSelect = [&](const TString& query, const std::vector<std::string>& columns, TBag expected) {
-            const auto before = GetNewRBOCompileCounters(kikimr);
+            const auto before = NYqlTests::GetNewRBOCompileCounters(kikimr);
             const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
-            const auto after = GetNewRBOCompileCounters(kikimr);
+            const auto after = NYqlTests::GetNewRBOCompileCounters(kikimr);
             UNIT_ASSERT_C(after.first > before.first, query);
             UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second, query);
             UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
@@ -1798,7 +1800,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         // Keep the repeated aliases on the INSERT SELECT path as well. The
         // separate non-null key allows the NULL payload group to be inserted.
-        const auto beforeInsert = GetNewRBOCompileCounters(kikimr);
+        const auto beforeInsert = NYqlTests::GetNewRBOCompileCounters(kikimr);
         const auto inserted = session.ExecuteQuery(R"(
             PRAGMA YqlSelect = 'force';
             INSERT INTO `/Root/DistinctRepeatedTarget` (Middle, Id, Alpha, Zeta)
@@ -1807,7 +1809,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             FROM `/Root/DistinctRepeatedSource` AS t;
         )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
-        const auto afterInsert = GetNewRBOCompileCounters(kikimr);
+        const auto afterInsert = NYqlTests::GetNewRBOCompileCounters(kikimr);
         UNIT_ASSERT_C(afterInsert.first > beforeInsert.first, "INSERT must use the new RBO");
         UNIT_ASSERT_VALUES_EQUAL(afterInsert.second, beforeInsert.second);
         checkSelect(R"(

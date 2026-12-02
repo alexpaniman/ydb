@@ -1,5 +1,7 @@
 UNITTEST_FOR(ydb/core/kqp)
 
+INCLUDE(${ARCADIA_ROOT}/ydb/core/kqp/ut/rbo/test_link.inc)
+
 FORK_SUBTESTS()
 SIZE(LARGE)
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)

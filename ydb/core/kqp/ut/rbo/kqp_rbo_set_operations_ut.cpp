@@ -21,6 +21,7 @@ Y_UNIT_TEST_SUITE(KqpRboSetOperations) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetEnableNewRBO(true);
         config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        config.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
         config.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
         TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
@@ -493,6 +494,7 @@ Y_UNIT_TEST_SUITE(KqpRboSetOperations) {
             auto* service = config.MutableTableServiceConfig();
             service->SetEnableNewRBO(true);
             service->SetEnableFallbackToYqlOptimizer(false);
+            service->SetEnableFallbackOnRowTables(false);
             service->SetEnableFallbackOnDML(false);
             service->SetEnableFallbackOnMultipleStatements(false);
             service->SetDefaultLangVer(202603);
