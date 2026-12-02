@@ -1,6 +1,7 @@
-"""Resolve native Decimal AVG tuple annotations from their actual aggregate producer."""
+"""Recover AVG tuple types from their intermediate aggregate producers."""
 
 from rbo_verifier import decimal
+from rbo_verifier.types import INTEGER_TYPES
 
 from .archive import require, unhex
 
@@ -11,14 +12,19 @@ def tuple_item(annotation):
     return None
 
 
+def sum_type(logical):
+    return "Double" if logical == "Double" else decimal.sum_type(logical)
+
+
 def resolve_carriers(archive, scalar_type):
     # ComputeTypes can print the physical (sum, count) state even above Final.
-    # Its widened Decimal loses the source precision. Recover that precision
-    # only along explicit IU mappings to the corresponding Intermediate AVG.
+    # The tuple loses the source integer type or Decimal precision. Recover
+    # those only along the captured IU mappings to the intermediate producer.
     # The semantic IR then checks every consumer, producer, pad and use.
     operators = archive.operators
     resolved = {}
     pads = {}
+    integral_sources = {}
 
     def field(node, name):
         annotation = node["type"]
@@ -66,6 +72,10 @@ def resolve_carriers(archive, scalar_type):
                     require(lam["kind"] == "Lambda" and len(lam["children"]) == 2, "invalid AVG state lambda")
                     body = archive.expressions[lam["children"][1]]
                     call = unhex(body["content_hex"])
+                    if body["kind"] == "Callable" and call == "Just" and len(body["children"]) == 1:
+                        body = archive.expressions[body["children"][0]]
+                        call = unhex(body["content_hex"])
+                        require(call == "Member", "AVG state Just must wrap a direct Member")
                     if body["kind"] == "Callable" and call == "Nothing":
                         padding.append((node_id, name))
                     else:
@@ -80,15 +90,21 @@ def resolve_carriers(archive, scalar_type):
                     matches = [t for t in spec.get("traits", []) if t["output"] == name and t["function"] == "avg"]
                     require(len(matches) == 1, "invalid Intermediate AVG state producer")
                     producers.append(scalar_type(field(operators[args[0]], matches[0]["input"])))
-            require(len(producers) == 1 and decimal.is_type(producers[0][0]), "expected one Decimal AVG producer")
-            logical = producers[0][0]
-            carrier = f"Tuple<{decimal.sum_type(logical)},Uint64>"
+            require(len(producers) == 1, "expected one AVG producer")
+            logical, _ = producers[0]
+            if logical in INTEGER_TYPES:
+                integral_sources[final["id"], output] = producers[0]
+                logical = "Double"
+            else:
+                require(decimal.is_type(logical), "expected an integral or Decimal AVG producer")
+            carrier = f"Tuple<{sum_type(logical)},Uint64>"
             for node_id, name, annotation in members:
                 if tuple_item(annotation):
                     require(tuple_item(annotation) == carrier and annotation["text"] in
-                            {f"Optional<{carrier}>", f"{carrier}?"}, "inconsistent Decimal AVG tuple type")
+                            {f"Optional<{carrier}>", f"{carrier}?"}, "inconsistent AVG tuple type")
                     require(resolved.setdefault(node_id, {}).setdefault(name, logical) == logical, "conflicting AVG tuple types")
                 else:
-                    require(scalar_type(annotation) == (logical, True), "inconsistent logical AVG state")
+                    name, nullable = scalar_type(annotation)
+                    require(name == logical and (logical == "Double" or nullable), "inconsistent logical AVG state")
             pads.update((key, logical) for key in padding)
-    return resolved, pads
+    return resolved, pads, integral_sources

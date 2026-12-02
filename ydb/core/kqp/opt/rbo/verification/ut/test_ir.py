@@ -2724,7 +2724,7 @@ class SnapshotTest(unittest.TestCase):
 
     def test_direct_count_distinct_has_one_exact_logical_contract(self):
         for input_type, grouped, nullable in product(
-            sorted(INTEGER_TYPES),
+            sorted(INTEGER_TYPES | {"String", "Utf8"}),
             (False, True),
             (False, True),
         ):
@@ -2810,7 +2810,7 @@ class SnapshotTest(unittest.TestCase):
                         if label == "unwrap"
                         else "direct distinct is modeled only for a "
                         "phase-undefined count of a fixed-width "
-                        "integer or nullable canonical Decimal"
+                        "integer, String/Utf8 or nullable canonical Decimal"
                     ),
                 ):
                     parse_snapshot(malformed)
@@ -2819,7 +2819,7 @@ class SnapshotTest(unittest.TestCase):
         non_null_decimal["schema"]["tables"][0]["columns"][0]["nullable"] = False
         with self.assertRaisesRegex(
             SnapshotError,
-            "fixed-width integer or nullable canonical Decimal",
+            "fixed-width integer, String/Utf8 or nullable canonical Decimal",
         ):
             parse_snapshot(non_null_decimal)
 
@@ -4097,6 +4097,11 @@ class SnapshotTest(unittest.TestCase):
             "canonical count aggregate",
         ):
             parse_snapshot(value)
+
+    def test_aggregate_can_discard_a_redundant_count_star_input(self):
+        value = count_star_snapshot()
+        value["plan"]["nodes"][1]["columns"].append({"output": "_unused_count_input", "expression": {"kind": "void"}})
+        self.assertEqual(parse_snapshot(value).output_schema()[0].type, "Uint64")
 
     def test_void_is_rejected_outside_a_canonical_count_input(self):
         root_void = count_star_snapshot()

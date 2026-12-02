@@ -354,7 +354,8 @@ def build_transformation_pair_problem(
         # Reuse its observation kind without sharing choices between the two runs.
         return _build_problem(before, after, row_bound, timeout_ms, None, None, None,
                               boundary_observer, None, separate_stage_choices=True, allow_endpoint_bag_probe=True,
-                              allow_logical_terminal=True)
+                              allow_logical_terminal=True,
+                              observed_order=False if before.unordered_result else None)
     before, after, observation_snapshot = _problem_snapshots((before, after, observation_snapshot))
     # An input can disappear at the middle boundary and reappear later. Compare
     # the anchor declaration with the after side without importing anchor axioms.
@@ -374,11 +375,12 @@ def build_transformation_pair_problem(
     try:
         script = smt.Script(timeout_ms)
         scalar = ScalarEncoder(script, semantic_mode=observation_snapshot.semantic_mode)
-        observed_order = _evaluate_boundary(
+        anchor_sequence = _evaluate_boundary(
             observation_snapshot, observation_validated,
             Database(observation_snapshot, row_bound, script), scalar,
             Router(script), "observation", [],
         ).sequence
+        observed_order = anchor_sequence and not observation_snapshot.unordered_result
     except (AnalysisError, RelationError, StageError, smt.SmtError) as error:
         raise VerificationError(str(error)) from error
     # Do not retain the discarded anchor DAG while constructing the pair.
@@ -717,6 +719,9 @@ def _build_problem(
     logical = None
     proof_method = None
     originals = before, after
+    if not separate_stage_choices and before.unordered_result:
+        observed_order = False
+    original_observed_order = observed_order
     if allow_logical_terminal and boundary_observer is None:
         from .terminal_order import logical_terminal
         left, right = logical_terminal(before_validated), logical_terminal(after_validated)
@@ -767,7 +772,8 @@ def _build_problem(
             # A binding LIMIT can mask a bag difference. Restore the original
             # sequence problem so both counterexamples and proofs remain exact.
             return _build_problem(*originals, row_bound, timeout_ms, None, None, None, None, None,
-                                  separate_stage_choices=True, allow_endpoint_bag_probe=True)
+                                  separate_stage_choices=True, allow_endpoint_bag_probe=True,
+                                  observed_order=original_observed_order)
         if boundary_observer is not None:
             boundary_observer("before", before_family)
             boundary_observer("after", after_family)

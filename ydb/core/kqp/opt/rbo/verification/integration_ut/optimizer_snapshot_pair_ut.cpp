@@ -35,8 +35,9 @@ TString HermeticSolver() {
 class TRecordingSemanticSnapshotSink final : public IRBOSemanticSnapshotSink {
 public:
     explicit TRecordingSemanticSnapshotSink(
-        std::optional<ui64> transformationPrefixTarget = std::nullopt)
+        std::optional<ui64> transformationPrefixTarget = std::nullopt, TString stage = {})
         : TransformationPrefixTarget(transformationPrefixTarget)
+        , Stage(std::move(stage))
     {
     }
 
@@ -49,6 +50,10 @@ public:
         return TransformationPrefixTarget;
     }
 
+    TString GetTransformationStageTarget() const override {
+        return Stage;
+    }
+
     TVector<TRBOSemanticSnapshotBoundaryResultV1> Extract() {
         std::lock_guard guard(Mutex);
         return std::move(Results);
@@ -56,6 +61,7 @@ public:
 
 private:
     const std::optional<ui64> TransformationPrefixTarget;
+    const TString Stage;
     std::mutex Mutex;
     TVector<TRBOSemanticSnapshotBoundaryResultV1> Results;
 };
@@ -94,6 +100,7 @@ NYql::TKikimrConfiguration::TPtr MakeConfiguration() {
         true);
     config->SetEnableNewRBO(true);
     config->SetEnableFallbackToYqlOptimizer(false);
+    config->SetEnableFallbackOnRowTables(false);
     config->SetAllowOlapDataQuery(true);
     config->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     config->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -382,6 +389,7 @@ TKikimrRunner MakeTpcdsRunner(bool enableNewRbo = true) {
     auto* service = appConfig.MutableTableServiceConfig();
     service->SetEnableNewRBO(enableNewRbo);
     service->SetEnableFallbackToYqlOptimizer(false);
+    service->SetEnableFallbackOnRowTables(false);
     service->SetAllowOlapDataQuery(true);
     service->SetDefaultLangVer(NYql::GetMaxLangVersion());
     service->SetBackportMode(
@@ -409,6 +417,7 @@ TString TpcdsQuery(ui32 queryId) {
 $to_decimal = ($x) -> { return cast($x as Decimal(12, 2)); };
 $to_decimal_max_precision = ($x) -> { return cast($x as Decimal(35, 2)); };
 $round = ($x,$y) -> { return $x; };
+PRAGMA TablePathPrefix = '/Root/test/ds';
 )";
     return prelude + TFileInput(
         ArcadiaSourceRoot() +
@@ -611,40 +620,39 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
     Y_UNIT_TEST(RealHostStopsAtNoOpConstantFoldingAtomicCheckpoint) {
         TKikimrRunner kikimr;
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
-        auto sink = std::make_shared<TRecordingSemanticSnapshotSink>(1);
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
         const TString query = R"(--!syntax_v1
                 SELECT Key FROM `/Root/KeyValue` LIMIT 1;
             )";
         IKqpHost::TPrepareSettings settings;
         settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
-        const auto prepared = kikimr.GetTestServer().GetRuntime()->RunCall([host, query, settings] {
-            return host->SyncPrepareDataQuery(query, settings);
-        });
-        UNIT_ASSERT(!prepared.Success());
-
-        const auto results = sink->Extract();
-        UNIT_ASSERT_VALUES_EQUAL(results.size(), 2);
+        auto capture = [&](std::optional<ui64> ordinal, TString stage) {
+            NYql::IModuleResolver::TPtr moduleResolver;
+            UNIT_ASSERT(NYql::GetYqlDefaultModuleResolverWithContext(moduleResolver));
+            auto sink = std::make_shared<TRecordingSemanticSnapshotSink>(ordinal, std::move(stage));
+            auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+            const auto prepared = kikimr.GetTestServer().GetRuntime()->RunCall([host, query, settings] {
+                return host->SyncPrepareDataQuery(query, settings);
+            });
+            UNIT_ASSERT(!prepared.Success());
+            auto captured = sink->Extract();
+            UNIT_ASSERT_VALUES_EQUAL_C(captured.size(), 2, prepared.Issues().ToString());
+            return captured;
+        };
+        const auto stage = capture(std::nullopt, "Constant folding stage");
+        UNIT_ASSERT(!stage.back().TransformationEvents.empty());
+        const auto target = stage.back().TransformationEvents.back().Ordinal;
+        const auto results = capture(target, {});
         UNIT_ASSERT(results[0].Boundary == ERBOSemanticSnapshotBoundaryV1::Initial);
         UNIT_ASSERT(
             results[1].Boundary ==
             ERBOSemanticSnapshotBoundaryV1::TransformationPrefix);
         UNIT_ASSERT(results[0].TransformationEvents.empty());
-        UNIT_ASSERT_VALUES_EQUAL(results[1].TransformationEvents.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(results[1].TransformationEvents[0].Ordinal, 1);
-        UNIT_ASSERT(
-            results[1].TransformationEvents[0].Kind ==
-            ERBOTransformationEventKindV1::AtomicStageCommit);
-        UNIT_ASSERT_VALUES_EQUAL(
-            results[1].TransformationEvents[0].Stage,
-            "Constant folding stage");
-        UNIT_ASSERT_VALUES_EQUAL(
-            results[1].TransformationEvents[0].Name,
-            "Fold constant expressions");
+        UNIT_ASSERT_VALUES_EQUAL(results[1].TransformationEvents.size(), target);
+        const auto& event = results[1].TransformationEvents.back();
+        UNIT_ASSERT_VALUES_EQUAL(event.Ordinal, target);
+        UNIT_ASSERT(event.Kind == ERBOTransformationEventKindV1::AtomicStageCommit);
+        UNIT_ASSERT_VALUES_EQUAL(event.Stage, "Constant folding stage");
+        UNIT_ASSERT_VALUES_EQUAL(event.Name, "Fold constant expressions");
 
         const auto initial = ParseSnapshot(results[0]);
         const auto prefix = ParseSnapshot(results[1]);

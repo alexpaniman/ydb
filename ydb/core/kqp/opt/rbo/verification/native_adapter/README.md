@@ -37,7 +37,9 @@ capture=ydb/core/kqp/opt/rbo/verification/prefix_capture/bin/kqp_rbo_prefix_capt
   --rbo-transformation-prefix-output /persistent/tpch-pruning-i
 ```
 
-Use `schema/tpcds.sql` and `yql-tpcds` for TPC-DS. Each query's `attempt.json`
+Use `schema/tpcds.sql` and `yql-tpcds` for TPC-DS. In benchmark mode, the
+capture tool supplies the suite's `/Root/test/ds` table path prefix for queries
+in `yql-tpcds`. Each query's `attempt.json`
 records root and result ordinals, preparation issues, the completed stage and
 the transformation count. A diagnostic stop ends preparation before physical
 execution. Pair archives by root ordinal. Evaluate each original root against
@@ -48,13 +50,14 @@ sorts, aggregates, grouping sets, unions, replication ports and packed CBO
 trees. A dependent join binds each outer row in its right subtree. Deterministic
 closed inputs can be shared across invocations, including a keyless aggregate
 that produces a row for an empty match. Scalar, IN and EXISTS subplans retain
-their consumer scope. Rank, partitioned Decimal SUM/AVG and ordered running
+their consumer scope. Nullable IN bindings preserve SQL TRUE, FALSE and UNKNOWN,
+including the empty-set case. Keyless joins retain their residual predicates. Rank, partitioned Decimal SUM/AVG and ordered running
 Decimal SUM/MAX preserve the shared peer order of each logical window.
 
 The type of a new optimizer expression can be absent until the next type pass.
 The interpreter derives member types from the bound row, constant types from
 their constructors and cast destinations from their YQL descriptors. When
-ComputeTypes shows a physical Decimal AVG tuple, the interpreter follows its
+ComputeTypes shows a physical Decimal or integral AVG tuple, the interpreter follows its
 union and projection mappings to the original intermediate AVG. The semantic
 validator checks the producer, typed null padding, final consumer and result.
 Each scalar cardinality guard creates an obligation on its actual input rows.
@@ -80,8 +83,8 @@ scalar arguments. A successful match is recorded as `logical_bag_congruence`.
 The regular evaluator checks model-domain obligations for both plans first.
 
 The column-store benchmark has 22 TPC-H queries and 99 TPC-DS queries, with
-124 result roots. Capturing all 16 logical stage boundaries in data-query mode
-gives 1,984 original-to-stage comparisons. The same saved inputs can be replayed
+124 result roots. On main at `0f7c97f0800`, capturing all 19 logical stage
+boundaries in data-query mode gives 2,356 original-to-stage comparisons. The same saved inputs can be replayed
 after editing Python. Solver verdicts apply to each result root, stage and row
 bound individually.
 Physical stages, effects and unsupported expressions cause an explicit error.

@@ -180,7 +180,7 @@ class UdfCalls:
         tree(void_type, ("VoidType",))
         pattern = operand(literal)
         require(pattern.signature == ("String", False) and pattern.expression["kind"] == "literal"
-                and re.fullmatch(r"[a-zA-Z0-9%_ -]{1,4096}", pattern.expression["value"]), "unsupported compiled LIKE pattern")
+                and re.fullmatch(r"[a-zA-Z0-9%_ ():-]{1,4096}", pattern.expression["value"]), "unsupported compiled LIKE pattern")
         value = operand(data)
         require(value.signature == ("String", True), "Re2.Match needs Optional<String>")
         return Scalar({"kind": "text_call", "name": "Like", "args": [value.expression, pattern.expression],

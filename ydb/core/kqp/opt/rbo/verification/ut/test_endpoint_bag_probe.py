@@ -287,7 +287,7 @@ class EndpointProbeHookTests(unittest.TestCase):
         with patch.object(verify, "_check_boundary_roles"), patch.object(verify, "_build_problem") as build:
             verify.build_problem(object(), object(), 2)
             self.assertIs(build.call_args.kwargs["allow_endpoint_bag_probe"], True)
-            source = SimpleNamespace(stage_graph=None)
+            source = SimpleNamespace(stage_graph=None, unordered_result=False)
             verify.build_transformation_pair_problem(source, source, 2, observation_snapshot=source)
             self.assertIs(build.call_args.kwargs["allow_endpoint_bag_probe"], True)
             self.assertIs(build.call_args.kwargs["separate_stage_choices"], True)
@@ -301,7 +301,7 @@ class EndpointProbeHookTests(unittest.TestCase):
         cases.append((True, None, None, True, False))  # An ineligible endpoint retains generic comparison.
         cases.append((True, None, None, False, True))  # A terminal order certificate stays separate.
         for enabled, observer, observed_order, declined, certified in cases:
-            source = SimpleNamespace(semantic_mode=None)
+            source = SimpleNamespace(semantic_mode=None, unordered_result=False)
             enc = SimpleNamespace(register_parameters=Mock(), semantic_mode=None,
                                   uses_abstract_integral_average=False, text_functions={}, parameters={}, list_parameters={})
             exclusion = object()

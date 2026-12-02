@@ -38,6 +38,6 @@ TString RenderManifest(const TCaptureOutput& capture);
 
 // These deliberately mirror benchmark_ut input preparation byte-for-byte.
 TString RewriteBenchmarkSchemaToColumnStore(const TString& schema);
-TString AddBenchmarkQueryPrelude(const TString& query);
+TString AddBenchmarkQueryPrelude(const TString& query, TStringBuf queryDirectory = {});
 
 } // namespace NKikimr::NKqp::NRBOPrefixCapture

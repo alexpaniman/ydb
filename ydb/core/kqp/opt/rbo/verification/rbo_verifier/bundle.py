@@ -134,7 +134,8 @@ def build_bundle_problem(
                 )
                 for snapshot, plan, side in zip(pair, plans, ("before", "after"))
             ))
-        mismatch = bundle_mismatch(tuple(families), scalar)
+        mismatch = bundle_mismatch(tuple(families), scalar,
+                                   unordered_slots=frozenset(i for i, (before, _) in enumerate(pairs) if before.unordered_result))
         if boundary_observer is not None:
             for pair in families:
                 for side, family in zip(("before", "after"), pair):

@@ -4676,6 +4676,22 @@ class BoundaryContractTest(unittest.TestCase):
                 self.assertEqual(problem.observation_kind, "bag" if anchor is initial else "sequence")
                 self.assertEqual(solve(problem, SOLVER, 2).status, expected)
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_sql_unordered_result_hides_only_the_terminal_order(self):
+        base, _, _ = self.observation_boundaries()
+        scan = base.plan.nodes[0]
+        sort = Sort("sorted", scan.id, (SortOrder("x", True, True),), None, "undefined")
+        ordered = replace(base, plan=replace(base.plan, nodes=(scan, sort), root=sort.id))
+        anchor = replace(ordered, unordered_result=True)
+        changed = replace(sort, limit=Expr("literal", result_type="Uint64", nullable=False, value=1))
+        limited = replace(ordered, plan=replace(ordered.plan, nodes=(scan, changed)))
+        cases = ((anchor, base, "VERIFIED_BOUNDED"), (ordered, base, "VERIFIED_BOUNDED"),
+                 (anchor, limited, "COUNTEREXAMPLE"))
+        for left, right, expected in cases:
+            problem = build_transformation_pair_problem(left, right, 2, observation_snapshot=anchor)
+            self.assertEqual(problem.observation_kind, "bag")
+            self.assertEqual(solve(problem, SOLVER, 2).status, expected)
+
     def test_pair_observation_contract_and_common_scalar_mode(self):
         initial, ordered, unordered = self.observation_boundaries()
         with self.assertRaisesRegex(VerificationError, "logical initial"):
@@ -9697,6 +9713,50 @@ class VerificationTest(unittest.TestCase):
         changed = row_source_result_snapshot(staged=True, second="a.x")
         result = solve(build_problem(initial, changed, 2, 10_000), SOLVER, 2, 10_000)
         self.assertEqual(result.status, "COUNTEREXAMPLE")
+
+    def test_grouped_integral_average_across_padded_union(self):
+        def column(name):
+            return {"kind": "column", "column": name}
+
+        state = {"kind": "integral_double_v1", "source_type": "Int64", "sum_type": "Double",
+                 "count_type": "Uint64", "nullable": False, "exact_when_count_at_most": 2}
+
+        def aggregate(name, source, phase, argument, output, nullable):
+            trait = {"input": argument, "output": output, "function": "avg", "type": "Double",
+                     "nullable": nullable, "distinct": False, "unwrap": False, "state": state}
+            return {"id": name, "op": "aggregate", "input": source, "keys": ["a.k"], "phase": phase,
+                    "distinct_all": False, "aggregates": [trait]}
+
+        scan = copy.deepcopy(SCAN_A)
+        direct = {"format": "ydb-rbo-semantic-snapshot", "version": 1, "semantic_mode": ir.BINARY64_SEMANTIC_MODE,
+                  "schema": _stage_schema("A"), "stage_graph": None, "plan": {
+                      "nodes": [scan, aggregate("result", scan["id"], "undefined", "a.x", "avg", False)],
+                      "root": "result", "output": ["a.k", "avg"], "subplans": []}}
+        split = copy.deepcopy(direct)
+        partial = aggregate("partial", scan["id"], "intermediate", "a.x", "state", False)
+        pad_group = {**partial, "id": "pad_group", "aggregates": []}
+        missing = {"kind": "null", "type": "Double"}
+        some = {"kind": "if", "condition": {"kind": "literal", "type": "Bool", "value": True},
+                "then": column("state"), "else": missing, "type": "Double", "nullable": True}
+
+        def project(name, source, expr):
+            return {"id": name, "op": "project", "ordered": True, "input": source, "columns": [
+                {"output": "a.k", "expression": column("a.k")}, {"output": "wrapped", "expression": expr}]}
+
+        aligned = {"id": "align", "op": "union_all", "ordered": False, "output": ["a.k", "merged"],
+                   "inputs": [{"node": name, "columns": ["a.k", "wrapped"]} for name in ("some", "none")]}
+        final = aggregate("finish", "align", "final", "merged", "avg", True)
+        result = project("result", "finish", column("avg"))
+        result["columns"][1].update(output="avg", error_on_null=True, require_total=True)
+        split["plan"]["nodes"] = [scan, partial, pad_group, project("some", "partial", some),
+                                  project("none", "pad_group", missing), aligned, final, result]
+        before, after = parse_snapshot(direct), parse_snapshot(split)
+        problem = build_transformation_pair_problem(before, after, 2, 3000, observation_snapshot=before)
+        self.assertEqual(solve(problem, SOLVER, 2, 3000).status, "VERIFIED_BOUNDED")
+        # A computed double cannot masquerade as a physical partial AVG state.
+        some["condition"]["value"] = False
+        with self.assertRaisesRegex(SnapshotError, "wrapped in Just"):
+            parse_snapshot(split)
 
     def test_q28_decimal_avg_union_carrier_has_end_to_end_obligations(self):
         logical = q28_decimal_logical_snapshot()

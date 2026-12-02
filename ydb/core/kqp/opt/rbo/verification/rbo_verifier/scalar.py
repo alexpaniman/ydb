@@ -561,6 +561,9 @@ class Encoder:
             )
             assert condition.type == BOOL
             assert then.type == otherwise.type == expression.result_type
+            if (isinstance(then.average_metadata, IntegralAverageState) and expression.args[0].kind == "literal"
+                    and expression.args[0].value is True and expression.args[2].kind == "null"):
+                return then
             if then.binary64_state is not None or otherwise.binary64_state is not None:
                 raise smt.SmtError("scalar If cannot consume binary64 physical state")
             bound = (
@@ -662,6 +665,8 @@ class Encoder:
             name = expression.fingerprint
             terms = [arg.value for arg in args]
             max_bytes = None
+            if name == "Size":
+                return Value("Uint32", args[0].is_null, self._byte_length(args[0]))
             if name == "ValidateUtf8":
                 if name not in self.text_functions:
                     self.text_functions[name] = self.script.fresh_function(name, [smt.INT], smt.BOOL)
@@ -687,17 +692,7 @@ class Encoder:
                     # Checking even speculatively evaluated rows is conservative.
                     if self.text_size_exclusions is None:
                         raise smt.SmtError("Concat may exceed the MiniKQL ui32 result length")
-                    length = self.text_functions.get("byte_length")
-                    if length is None:
-                        length = self.script.fresh_function("byte_length", [smt.INT], smt.INT)
-                        self.text_functions["byte_length"] = length
-                    sizes = []
-                    for arg in args:
-                        size = length(arg.value)
-                        bound = 2**32-1 if arg.max_text_bytes is None else arg.max_text_bytes
-                        # Unobserved ranks have no fixed spelling. Clamping
-                        # keeps every concrete length and introduces no axiom.
-                        sizes.append(smt.ite(smt.lt(smt.int_value(bound), size), smt.int_value(bound), size))
+                    sizes = [self._byte_length(arg) for arg in args]
                     self.text_size_exclusions[smt.and_(smt.not_(missing),
                         smt.lt(smt.int_value(2**32-1), smt.add(*sizes)))] = None
                     max_bytes = 2**32-1
@@ -738,6 +733,15 @@ class Encoder:
             )
 
         raise AssertionError(f"unknown expression kind {expression.kind!r}")
+
+    def _byte_length(self, value: Value) -> smt.Term:
+        length = self.text_functions.get("byte_length")
+        if length is None:
+            length = self.script.fresh_function("byte_length", [smt.INT], smt.INT)
+            self.text_functions["byte_length"] = length
+        size = length(value.value)
+        bound = smt.int_value(2**32 - 1 if value.max_text_bytes is None else value.max_text_bytes)
+        return smt.ite(smt.lt(size, smt.ZERO), smt.ZERO, smt.ite(smt.lt(bound, size), bound, size))
 
     def null(self, scalar_type: str) -> Value:
         return Value(

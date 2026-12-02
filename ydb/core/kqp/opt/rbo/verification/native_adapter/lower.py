@@ -56,7 +56,7 @@ def scalar_type(raw):
 def column_type(raw, name, carriers):
     if carriers and name in carriers and decimal_states.tuple_item(raw):
         logical = carriers[name]
-        item = f"Tuple<{decimal.sum_type(logical)},Uint64>"
+        item = f"Tuple<{decimal_states.sum_type(logical)},Uint64>"
         require(decimal_states.tuple_item(raw) == item and raw["text"] in {f"Optional<{item}>", f"{item}?"},
                 "AVG tuple annotation differs from its producer")
         return logical, True
@@ -349,7 +349,8 @@ class Lowerer:
                         and len(args) == 2 and args[0] == argument["id"]):
                     name = self.atom(args[1])
                     if name in self.subplans.types:
-                        annotated[name] = self.subplans.types[name]
+                        annotated[name] = (scalar_type(call["type"]) if call["type"] is not None
+                                           else self.subplans.types[name])
                 pending.extend(args)
         if self.subplans.types:
             scope = self.subplans.scope(scope, annotated, consumer)
@@ -372,7 +373,7 @@ class Lowerer:
                     "invalid AVG state padding")
             optional = self.archive.expressions[expression["children"][0]]
             self.safe(optional)
-            item = f"Tuple<{decimal.sum_type(logical)},Uint64>"
+            item = f"Tuple<{decimal_states.sum_type(logical)},Uint64>"
             def descriptor_node(n, call, printed, arity):
                 return (n["kind"] == "Callable" and unhex(n["content_hex"]) == call and len(n["children"]) == arity
                         and n["type"] and n["type"]["kind"] == 9 and n["type"]["text"] == printed)
@@ -381,7 +382,7 @@ class Lowerer:
             self.safe(pair)
             require(descriptor_node(pair, "TupleType", f"Type<{item}>", 2)
                     and [self.descriptor(c, require_annotation=True) for c in pair["children"]]
-                    == [(decimal.sum_type(logical), False), ("Uint64", False)], "invalid AVG tuple descriptor")
+                    == [(decimal_states.sum_type(logical), False), ("Uint64", False)], "invalid AVG tuple descriptor")
             result = Scalar({"kind": "null", "type": logical}, logical, True)
         elif (projection is not None and expression["kind"] == "Callable"
                 and unhex(expression["content_hex"]) == "Ensure"):
@@ -449,9 +450,11 @@ class Lowerer:
         key_pairs = array(fields["keys"])
         for key in key_pairs:
             keys(key, {"left", "right", "equal_nulls"})
-        require(native_kind != "Cross" or (not key_pairs and not predicates), "Cross join with keys or filters")
+        require(native_kind != "Cross" or not key_pairs, "Cross join with equality keys")
+        # RBO retains residual filters on a keyless product until filter inlining.
+        kind = "inner" if native_kind == "Cross" and predicates else JOIN_KINDS[native_kind]
         return {"op": "join", "left": node["children"][0], "right": node["children"][1],
-                "kind": JOIN_KINDS[native_kind], "keys": key_pairs, "predicate": predicate}
+                "kind": kind, "keys": key_pairs, "predicate": predicate}
 
     def analytical(self, node, sources, schema):
         kind = node["kind"]
@@ -564,8 +567,9 @@ class Lowerer:
                 semantic_trait = {**trait, "type": output_type, "nullable": nullable}
                 if trait["function"] in {"avg", "variance_1_1"}:
                     source = sources[0].get(trait["input"])
+                    final_source = self.integral_avg_sources.get((node["id"], output))
                     require(source and (phase in {"Undefined", "Intermediate"} or
-                            (phase == "Final" and trait["function"] == "avg" and is_decimal_type(source[0]))),
+                            (phase == "Final" and trait["function"] == "avg" and (is_decimal_type(source[0]) or final_source))),
                             "expected a reviewed aggregate input")
                     if trait["function"] == "variance_1_1":
                         require(not trait["distinct"] and not trait["unwrap"] and not fields["distinct_all"],
@@ -578,15 +582,35 @@ class Lowerer:
                         semantic_trait["state"] = {"sum_type": decimal.sum_type(source[0]),
                                                    "count_type": "Uint64", "nullable": source[1]}
                     else:
-                        require(source[0] in INTEGER_TYPES and not trait["distinct"] and not trait["unwrap"]
+                        source = final_source or source
+                        require(source[0] in INTEGER_TYPES and not trait["distinct"] and
+                                (not trait["unwrap"] or (final_source and fields["keys"]))
                                 and not fields["distinct_all"], "unsupported AVG input or modifiers")
                         self.uses_binary64 = True
                         semantic_trait["state"] = {"kind": "integral_double_v1", "source_type": source[0],
                             "sum_type": "Double", "count_type": "Uint64", "nullable": source[1],
                             "exact_when_count_at_most": 2}
                 traits.append(semantic_trait)
-            return {**result, "op": "aggregate", "keys": array(fields["keys"]), "aggregates": traits,
-                    "distinct_all": boolean(fields["distinct_all"])}
+            aggregate = {**result, "op": "aggregate", "keys": array(fields["keys"]), "aggregates": traits,
+                         "distinct_all": boolean(fields["distinct_all"])}
+            checked = set()
+            if phase == "Final" and aggregate["keys"]:
+                for trait in traits:
+                    if trait["unwrap"]:
+                        require(trait["function"] in {"min", "max", "sum", "avg"} and not trait["distinct"]
+                                and sources[0][trait["input"]][1] and trait["nullable"],
+                                "unsupported grouped aggregate Unwrap")
+                        trait["unwrap"] = False
+                        checked.add(trait["output"])
+            if checked:
+                # The physical builder unwraps each grouped result. Require proof
+                # that every emitted group has a value before using non-null types.
+                grouped = self.internal_node(aggregate, schema)
+                columns = [{"output": name, "expression": {"kind": "column", "column": name},
+                            **({"error_on_null": True, "require_total": True} if name in checked else {})}
+                           for name in schema]
+                return {"op": "project", "input": grouped, "columns": columns, "ordered": True}
+            return aggregate
         if kind == "Limit":
             keys(fields, {"phase"})
             roles = self.roles(node, {"count", "offset"})
@@ -750,7 +774,7 @@ class Lowerer:
             require(name not in self.tables, "duplicate catalog table")
             self.tables[name] = table
         require(self.archive.operators[self.raw["root"]]["kind"] == "Root", "archive root must be Root")
-        self.carrier_definitions, self.state_pads = decimal_states.resolve_carriers(self.archive, scalar_type)
+        self.carrier_definitions, self.state_pads, self.integral_avg_sources = decimal_states.resolve_carriers(self.archive, scalar_type)
         self.subplans = Subplans(self.archive, lambda raw: row_type(raw, self.carriers))
         for root in self.subplans.roots:
             self.operator(root)
@@ -774,14 +798,16 @@ class Lowerer:
                     "plan": {"nodes": list(self.nodes.values()), "root": self.raw["root"], "output": list(schema),
                              "subplans": list(self.subplans.descriptors.values())},
                     "stage_graph": None}
+        if self.raw.get("unordered_result"):
+            snapshot["unordered_result"] = True
         if self.uses_binary64:
             snapshot["semantic_mode"] = BINARY64_SEMANTIC_MODE
         # The existing strict IR validator is a second check on every resulting
         # type, symbol, catalog fact, and operator combination.
         validated, inferred = parse_snapshot_with_schemas(snapshot)
-        # Final COUNT-to-SUM carries the prephysical Optional<Uint64>
-        # annotation even though its Unwrap lowers to Coalesce(sum, 0). Track
-        # only this checked refinement through row-preserving transports.
+        # A final aggregate's recorded type can remain optional after the
+        # physical builder's coalesce or checked unwrap. Follow those outputs
+        # through operators that preserve non-null values.
         refined = {}
         for node_id, columns in inferred.items():
             node = self.nodes[node_id]
@@ -795,12 +821,12 @@ class Lowerer:
             elif node["op"] == "project":
                 prior = refined.get(node["input"], set())
                 names = {c["output"] for c in node["columns"] if c["expression"]["kind"] == "column"
-                         and c["expression"]["column"] in prior}
+                         and (c["expression"]["column"] in prior or c.get("require_total"))}
             refined[node_id] = names
             expected = self.schemas[node_id]
             require(columns.keys() == expected.keys() and all(
                 (c.type, c.nullable) == expected[name] or
-                (name in names and (c.type, c.nullable) == ("Uint64", False) and expected[name] == ("Uint64", True))
+                (name in names and not c.nullable and expected[name] == (c.type, True))
                 for name, c in columns.items()), f"{node_id} native output annotation differs from semantic operator output")
         return validated if parsed else snapshot
 

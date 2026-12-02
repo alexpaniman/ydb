@@ -253,6 +253,8 @@ $to_decimal_max_precision = ($x) -> { return cast($x as Decimal(35, 2)); };
 $round = ($x,$y) -> { return $x; };
 )" + query;
         UNIT_ASSERT_VALUES_EQUAL(AddBenchmarkQueryPrelude(query), expectedQuery);
+        UNIT_ASSERT_VALUES_EQUAL(AddBenchmarkQueryPrelude(query, "yql-tpcds"),
+            AddBenchmarkQueryPrelude("PRAGMA TablePathPrefix = '/Root/test/ds';\n" + query));
     }
 }
 

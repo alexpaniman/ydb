@@ -225,6 +225,7 @@ NYql::TKikimrConfiguration::TPtr MakeConfiguration() {
         true);
     config->SetEnableNewRBO(true);
     config->SetEnableFallbackToYqlOptimizer(false);
+    config->SetEnableFallbackOnRowTables(false);
     config->SetAllowOlapDataQuery(true);
     config->SetDefaultLangVer(NYql::GetMaxLangVersion());
     config->SetBackportMode(
@@ -266,6 +267,7 @@ TKikimrRunner MakeRunner() {
     auto* service = appConfig.MutableTableServiceConfig();
     service->SetEnableNewRBO(true);
     service->SetEnableFallbackToYqlOptimizer(false);
+    service->SetEnableFallbackOnRowTables(false);
     service->SetAllowOlapDataQuery(true);
     service->SetDefaultLangVer(NYql::GetMaxLangVersion());
     service->SetBackportMode(
@@ -297,7 +299,8 @@ $to_decimal = ($x) -> { return cast($x as Decimal(12, 2)); };
 $to_decimal_max_precision = ($x) -> { return cast($x as Decimal(35, 2)); };
 $round = ($x,$y) -> { return $x; };
 )";
-    return prelude + TFileInput(DataPath(suite,
+    const TString pathPrefix = suite.Name == Tpcds.Name ? "PRAGMA TablePathPrefix = '/Root/test/ds';\n" : "";
+    return prelude + pathPrefix + TFileInput(DataPath(suite,
         suite.QueryPrefix + ToString(queryId) + ".yql")).ReadAll();
 }
 

@@ -148,6 +148,15 @@ class AdapterTest(unittest.TestCase):
         predicate = lower(fixture.raw)["plan"]["nodes"][1]["predicate"]
         self.assertEqual(json.dumps(predicate).count('"literal"'), 25)
 
+    def test_size_counts_utf8_bytes_and_preserves_input_nullability(self):
+        from native_adapter.scalars import Scalar
+
+        size = DEFAULT_SCALAR_HANDLERS["Size"]
+        literal = Scalar({"kind": "literal", "type": "Utf8", "value": "é"}, "Utf8", False)
+        self.assertEqual(size("Size", [literal]).expression, {"kind": "literal", "type": "Uint32", "value": 2})
+        optional = Scalar({"kind": "column", "column": "x"}, "String", True)
+        self.assertEqual(size("Size", [optional]).signature, ("Uint32", True))
+
     def test_outer_join_must_widen_nullability_on_the_missing_side(self):
         fixture = Fixture()
         right = copy.deepcopy(fixture.raw["operators"][2])
@@ -841,6 +850,27 @@ class SolverTest(unittest.TestCase):
         self.assertEqual(self.verdict(before, fixture.raw), "VERIFIED_BOUNDED")
         limit["expressions"][1]["root"] = one
         self.assertEqual(self.verdict(before, fixture.raw), "COUNTEREXAMPLE")
+
+    def test_filtered_cross_join_keeps_nullable_residual(self):
+        fixture = Fixture(nullable=True)
+        right = copy.deepcopy(fixture.raw["operators"][2])
+        right["id"] = "right"
+        right["type"] = row_type({"2": ("Int32", False)})
+        right["fields"]["columns"] = [{"id": "2", "column_hex": hx("k")}]
+        fixture.raw["registry"][2]["column_hex"] = hx("k")
+        fixture.raw["operators"].append(right)
+        fixture.scope["2"] = ("Int32", False)
+        predicate = fixture.lambda_(lambda arg: fixture.call(
+            "==", [fixture.member(arg, "1"), fixture.member(arg, "2")], data_type("Bool", True)),
+            data_type("Bool", True))
+        join = fixture.wrap("Join", fixture.scope, {"join_kind": "Cross", "keys": [], "predicates": [predicate],
+                            "preserve_input_order": False}, extra_inputs=["right"])
+        before = copy.deepcopy(fixture.raw)
+        join["fields"]["predicates"] = []
+        self.assertEqual(self.verdict(before, fixture.raw), "COUNTEREXAMPLE")
+        fixture.wrap("Filter", fixture.scope, {"partially_pushed_down": False},
+                     [{"role": "predicate", "root": predicate}])
+        self.assertEqual(self.verdict(before, fixture.raw), "VERIFIED_BOUNDED")
 
     def test_semi_join_against_shared_scan(self):
         fixture = Fixture()

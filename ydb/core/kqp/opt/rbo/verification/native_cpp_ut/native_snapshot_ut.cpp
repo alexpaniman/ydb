@@ -1,4 +1,4 @@
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/opt/rbo/kqp_operator.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
@@ -204,13 +204,13 @@ struct TFixture {
         }
         UNIT_ASSERT(!compute.empty());
         auto& graph = root.PlanProps.StageGraph;
-        const auto source = graph.AddSourceStage(static_cast<TOpRead*>(input)->StorageType);
-        const auto sink = graph.AddStage();
-        input->Props.StageId = source;
+        const auto& source = graph.AddSourceStage(static_cast<TOpRead*>(input)->StorageType);
+        const auto& sink = graph.AddStage();
+        input->Props.StageId = source.Id();
         for (auto* op : compute) {
-            op->Props.StageId = sink;
+            op->Props.StageId = sink.Id();
         }
-        graph.Connect(source, sink, MakeIntrusive<TUnionAllConnection>(graph.GetOutputIndex(source)));
+        root.PlanProps.BindStageInput(*compute.back(), 0, graph.Connect(source, sink, MakeIntrusive<TUnionAllConnection>(graph.AllocateOutput(source))));
     }
 
     TSemanticSnapshotExportResult CorrelatedExists(
@@ -367,15 +367,15 @@ struct TFixture {
         TOpRoot root(join, pos, std::move(output));
         if (staged) {
             auto& graph = root.PlanProps.StageGraph;
-            const auto leftStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            const auto rightStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            const auto joinStage = graph.AddStage();
-            left->Props.StageId = leftStage;
-            right->Props.StageId = rightStage;
-            join->Props.StageId = joinStage;
+            const auto& leftStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+            const auto& rightStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+            const auto& joinStage = graph.AddStage();
+            left->Props.StageId = leftStage.Id();
+            right->Props.StageId = rightStage.Id();
+            join->Props.StageId = joinStage.Id();
             root.ComputeParents();
-            graph.Connect(leftStage, joinStage, MakeIntrusive<TUnionAllConnection>(graph.GetOutputIndex(leftStage)));
-            graph.Connect(rightStage, joinStage, MakeIntrusive<TUnionAllConnection>(graph.GetOutputIndex(rightStage)));
+            root.PlanProps.BindStageInput(*join, 0, graph.Connect(leftStage, joinStage, MakeIntrusive<TUnionAllConnection>(graph.AllocateOutput(leftStage))));
+            root.PlanProps.BindStageInput(*join, 1, graph.Connect(rightStage, joinStage, MakeIntrusive<TUnionAllConnection>(graph.AllocateOutput(rightStage))));
         }
         return Export(root);
     }
@@ -422,23 +422,23 @@ struct TFixture {
         TOpRoot root(join, pos, {{Key, "key"}, {Other, "left"}, {rightOther, "right"}});
         if (staged) {
             auto& graph = root.PlanProps.StageGraph;
-            const auto sourceStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            const auto leftStage = computeProducer ? graph.AddStage() : sourceStage;
-            const auto rightStage = shared ? leftStage : graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            const auto joinedStage = graph.AddStage();
-            read->Props.StageId = sourceStage;
-            producer->Props.StageId = leftStage;
+            const auto& sourceStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+            const auto& leftStage = computeProducer ? graph.AddStage() : sourceStage;
+            const auto& rightStage = shared ? leftStage : graph.AddSourceStage(NYql::EStorageType::RowStorage);
+            const auto& joinedStage = graph.AddStage();
+            read->Props.StageId = sourceStage.Id();
+            producer->Props.StageId = leftStage.Id();
             if (computeProducer) {
-                graph.Connect(sourceStage, leftStage, MakeIntrusive<TUnionAllConnection>(graph.GetOutputIndex(sourceStage)));
+                root.PlanProps.BindStageInput(*producer, 0, graph.Connect(sourceStage, leftStage, MakeIntrusive<TUnionAllConnection>(graph.AllocateOutput(sourceStage))));
             }
-            left->Props.StageId = leftStage;
-            right->Props.StageId = rightStage;
-            join->Props.StageId = joinedStage;
+            left->Props.StageId = leftStage.Id();
+            right->Props.StageId = rightStage.Id();
+            join->Props.StageId = joinedStage.Id();
             root.ComputeParents();
-            const ui32 leftOutput = shared ? *GetReplicateOutputIndex(*primary) : graph.GetOutputIndex(leftStage);
-            const ui32 rightOutput = shared ? *GetReplicateOutputIndex(*secondary) : graph.GetOutputIndex(rightStage);
-            graph.Connect(leftStage, joinedStage, MakeIntrusive<TUnionAllConnection>(wrongPortIndex ? rightOutput : leftOutput));
-            graph.Connect(rightStage, joinedStage, MakeIntrusive<TUnionAllConnection>(rightOutput));
+            const ui32 leftOutput = shared ? *GetReplicateOutputIndex(*primary) : graph.AllocateOutput(leftStage);
+            const ui32 rightOutput = shared ? *GetReplicateOutputIndex(*secondary) : graph.AllocateOutput(rightStage);
+            root.PlanProps.BindStageInput(*join, 0, graph.Connect(leftStage, joinedStage, MakeIntrusive<TUnionAllConnection>(wrongPortIndex ? rightOutput : leftOutput)));
+            root.PlanProps.BindStageInput(*join, 1, graph.Connect(rightStage, joinedStage, MakeIntrusive<TUnionAllConnection>(rightOutput)));
         }
         return Export(root);
     }
@@ -790,10 +790,10 @@ void CheckNativeSortNullPlacement(bool merge) {
             fixture.StageSerial(root);
             if (merge) {
                 auto& graph = root.PlanProps.StageGraph;
-                const auto producer = *sort->Props.StageId;
-                const auto consumer = graph.AddStage();
-                input->Props.StageId = consumer;
-                graph.Connect(producer, consumer, MakeIntrusive<TMergeConnection>(keys, graph.GetOutputIndex(producer)));
+                const auto& producer = graph.GetStage(*sort->Props.StageId);
+                const auto& consumer = graph.AddStage();
+                input->Props.StageId = consumer.Id();
+                root.PlanProps.BindStageInput(*input, 0, graph.Connect(producer, consumer, MakeIntrusive<TMergeConnection>(keys, graph.AllocateOutput(producer))));
             }
             const auto after = fixture.Export(root);
             auto final = Parse(after);
@@ -991,7 +991,7 @@ TSemanticSnapshotExportResult NativeOlapDatePredicate(
     }
     TOpRoot root(input, pos, {{fixture.Key, "key"}, {fixture.Group, "value"}});
     if (pushed) {
-        read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(read->StorageType);
+        read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(read->StorageType).Id();
     }
     return fixture.Export(root);
 }
@@ -1477,28 +1477,32 @@ std::pair<TSemanticSnapshotExportResult, TSemanticSnapshotExportResult> NativeGr
             fixture.StageSerial(root);
         } else {
             auto& graph = root.PlanProps.StageGraph;
-            const auto source = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            read->Props.StageId = source;
-            const auto producer = countAll ? graph.AddStage() : source;
+            const auto& source = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+            read->Props.StageId = source.Id();
+            const auto& producer = countAll ? graph.AddStage() : source;
             if (countAll) {
-                aggregateInput->Props.StageId = producer;
-                graph.Connect(source, producer, MakeIntrusive<TUnionAllConnection>(graph.GetOutputIndex(source)));
+                aggregateInput->Props.StageId = producer.Id();
+                root.PlanProps.BindStageInput(*aggregateInput, 0, graph.Connect(source, producer, MakeIntrusive<TUnionAllConnection>(graph.AllocateOutput(source))));
             }
             auto& unionAll = static_cast<TOpUnionAll&>(*root.GetInput());
-            const auto sink = graph.AddStage();
-            unionAll.Props.StageId = sink;
-            for (auto* branch : unionAll.GetChildren()) {
-                const auto stage = graph.AddStage();
+            const auto& sink = graph.AddStage();
+            unionAll.Props.StageId = sink.Id();
+            for (ui32 slot = 0; slot < unionAll.GetChildCount(); ++slot) {
+                auto* branch = unionAll.GetChild(slot).Get();
+                const auto& stage = graph.AddStage();
                 auto* current = branch;
+                IOperator* portConsumer = nullptr;
                 while (current->GetKind() != EOperator::Replicate) {
                     UNIT_ASSERT_VALUES_EQUAL(current->GetChildCount(), 1);
-                    current->Props.StageId = stage;
+                    current->Props.StageId = stage.Id();
+                    portConsumer = current;
                     current = current->GetChild(0).Get();
                 }
+                UNIT_ASSERT(portConsumer);
                 auto& port = static_cast<TOpReplicate&>(*current);
-                port.Props.StageId = producer;
-                graph.Connect(producer, stage, MakeIntrusive<TUnionAllConnection>(*GetReplicateOutputIndex(port)));
-                graph.Connect(stage, sink, MakeIntrusive<TUnionAllConnection>(graph.GetOutputIndex(stage)));
+                port.Props.StageId = producer.Id();
+                root.PlanProps.BindStageInput(*portConsumer, 0, graph.Connect(producer, stage, MakeIntrusive<TUnionAllConnection>(*GetReplicateOutputIndex(port))));
+                root.PlanProps.BindStageInput(unionAll, slot, graph.Connect(stage, sink, MakeIntrusive<TUnionAllConnection>(graph.AllocateOutput(stage))));
             }
         }
     }
@@ -1646,7 +1650,7 @@ TSemanticSnapshotExportResult NativeCompiledLike(
         }
         TOpRoot root(plan, pos, {{fixture.Key, "key"}, {fixture.Group, "value"}});
         if (pushed && !logicalPushed) {
-            read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(read->StorageType);
+            read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(read->StorageType).Id();
         }
         return fixture.Export(root);
     }
@@ -2244,7 +2248,7 @@ TSemanticSnapshotExportResult NativeInt32ReadPoint(bool pushed, bool staged, i32
     TOpRoot root(input, pos, TOrderedIUs<TString>(resultColumns.begin(), resultColumns.end()));
     if (staged) {
         if (pushed) {
-            read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(read->StorageType);
+            read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(read->StorageType).Id();
         } else {
             fixture.StageSerial(root);
         }
@@ -2348,7 +2352,7 @@ TSemanticSnapshotExportResult NativeRepeatedDistinctAliases(bool nullable, bool 
     if (mutation == "remove_distinct") {
         TOpRoot root(read, pos, {{fixture.Group, "first"}, {fixture.Other, "second"}, {fixture.Group, "third"}});
         if (staged) {
-            read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(read->StorageType);
+            read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(read->StorageType).Id();
         }
         return fixture.Export(root);
     }
@@ -2486,10 +2490,16 @@ TSemanticSnapshotExportResult StagedRead(ui32 firstStage) {
     auto read = fixture.Read();
     TOpRoot root(read, TPositionHandle(), {{fixture.Key, "key"}});
     auto& graph = root.PlanProps.StageGraph;
-    graph.StageCounter = firstStage;
-    read->Props.StageId = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+    auto allocator = std::make_shared<TStageIdAllocator>();
+    TStageGraph previous;
+    previous.SetIdAllocator(allocator);
+    for (ui32 i = 0; i < firstStage; ++i) {
+        previous.AddStage();
+    }
+    graph.SetIdAllocator(allocator);
+    read->Props.StageId = graph.AddSourceStage(NYql::EStorageType::RowStorage).Id();
     auto exported = fixture.Export(root);
-    UNIT_ASSERT_VALUES_EQUAL(graph.StageIds.front(), firstStage);
+    UNIT_ASSERT_VALUES_EQUAL(graph.Stages().front()->Id(), firstStage);
     UNIT_ASSERT_VALUES_EQUAL(*read->Props.StageId, firstStage);
     return exported;
 }
@@ -2613,10 +2623,10 @@ std::pair<TSemanticSnapshotExportResult, TSemanticSnapshotExportResult> NativeSy
     afterRoot.PlanProps.InfoUnitRegistry = f.Registry;
     if (staged) {
         auto& graph = afterRoot.PlanProps.StageGraph;
-        const auto source = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const auto sink = graph.AddStage();
-        read->Props.StageId = source;
-        lookup->Props.StageId = sink;
+        const auto& source = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        const auto& sink = graph.AddStage();
+        read->Props.StageId = source.Id();
+        lookup->Props.StageId = sink.Id();
         auto fetched = ctx.NewList(pos, mutation == "stream_columns" ? TExprNode::TListType{} :
             TExprNode::TListType{ctx.NewAtom(pos, "x")});
         auto settings = ctx.NewList(pos, {ctx.NewList(pos, {ctx.NewAtom(pos, "Strategy"),
@@ -2628,10 +2638,10 @@ std::pair<TSemanticSnapshotExportResult, TSemanticSnapshotExportResult> NativeSy
             inputType->SetTypeAnn(ctx.MakeType<TTypeExprType>(boolean));
         }
         if (mutation == "stream_map") {
-            graph.Connect(source, sink, MakeIntrusive<TMapConnection>(graph.GetOutputIndex(source)));
+            afterRoot.PlanProps.BindStageInput(*lookup, 0, graph.Connect(source, sink, MakeIntrusive<TMapConnection>(graph.AllocateOutput(source))));
         } else {
-            graph.Connect(source, sink, MakeIntrusive<TStreamLookupConnection>(graph.GetOutputIndex(source),
-                mutation == "stream_table" ? read->TableCallable : baseTable, fetched, inputType, settings));
+            afterRoot.PlanProps.BindStageInput(*lookup, 0, graph.Connect(source, sink, MakeIntrusive<TStreamLookupConnection>(graph.AllocateOutput(source),
+                mutation == "stream_table" ? read->TableCallable : baseTable, fetched, inputType, settings)));
         }
     }
     return {std::move(before), ExportSemanticSnapshotV1(afterRoot, f.Rbo, catalog.Catalog)};
@@ -2809,7 +2819,7 @@ std::pair<TSemanticSnapshotExportResult, TSemanticSnapshotExportResult> NativeCo
     }
     TOpRoot afterRoot(read, pos, {{probeKey, "key"}});
     afterRoot.PlanProps.InfoUnitRegistry = f.Registry;
-    if (staged) { read->Props.StageId = afterRoot.PlanProps.StageGraph.AddSourceStage(NYql::EStorageType::RowStorage); }
+    if (staged) { read->Props.StageId = afterRoot.PlanProps.StageGraph.AddSourceStage(NYql::EStorageType::RowStorage).Id(); }
     return {std::move(before), ExportSemanticSnapshotV1(afterRoot, f.Rbo, catalog.Catalog)};
 }
 
@@ -3014,7 +3024,7 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         const auto catalog = CaptureSemanticSnapshotCatalogV1(root, f.Rbo);
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
         UNIT_ASSERT(Parse(ExportNativeStructureSnapshotV1(root, f.Rbo, &catalog.Catalog))["logical_complete"].GetBoolean());
-        read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(NYql::EStorageType::RowStorage);
+        read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(NYql::EStorageType::RowStorage).Id();
         const auto staged = Parse(ExportNativeStructureSnapshotV1(root, f.Rbo, &catalog.Catalog));
         UNIT_ASSERT(staged["stage_graph_present"].GetBoolean());
         UNIT_ASSERT(!staged["logical_complete"].GetBoolean());
@@ -3742,18 +3752,19 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
             root.ComputeParents();
             if (staged) {
                 auto& graph = root.PlanProps.StageGraph;
-                TVector<ui32> sources;
+                TVector<const TStage*> sources;
                 for (auto* read : merge->GetChildren()) {
-                    const auto source = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-                    read->Props.StageId = source;
-                    sources.push_back(source);
+                    const auto& source = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+                    read->Props.StageId = source.Id();
+                    sources.push_back(&source);
                 }
-                const auto sink = graph.AddStage();
-                merge->Props.StageId = sink;
-                input->Props.StageId = sink;
-                aggregate->Props.StageId = sink;
-                for (const auto source : sources) {
-                    graph.Connect(source, sink, MakeIntrusive<TUnionAllConnection>(graph.GetOutputIndex(source)));
+                const auto& sink = graph.AddStage();
+                merge->Props.StageId = sink.Id();
+                input->Props.StageId = sink.Id();
+                aggregate->Props.StageId = sink.Id();
+                for (ui32 slot = 0; slot < sources.size(); ++slot) {
+                    const auto& source = *sources[slot];
+                    root.PlanProps.BindStageInput(*merge, slot, graph.Connect(source, sink, MakeIntrusive<TUnionAllConnection>(graph.AllocateOutput(source))));
                 }
             }
             auto exported = ExportSemanticSnapshotV1(root, rbo);
@@ -4979,11 +4990,11 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         auto read = fixture.Read();
         TOpRoot root(read, TPositionHandle(), {{fixture.Key, "key"}});
         auto& graph = root.PlanProps.StageGraph;
-        read->Props.StageId = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        graph.StageInputs.emplace(900, TVector<ui32>{});
+        read->Props.StageId = graph.AddSourceStage(NYql::EStorageType::RowStorage).Id();
+        read->Props.StageId = 900;
         const auto exported = fixture.Export(root);
         UNIT_ASSERT(!exported.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(exported.UnsupportedReason, "unknown stage");
+        UNIT_ASSERT_STRING_CONTAINS(exported.UnsupportedReason, "invalid stage");
     }
 
     Y_UNIT_TEST(RowSourceProofObservesEveryResultPosition) {
@@ -4994,13 +5005,12 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         Parse(before);
         TOpRoot final(read, TPositionHandle(), {{fixture.Key, "first"}, {fixture.Key, "second"}});
         auto& graph = final.PlanProps.StageGraph;
-        graph.StageCounter = 37;
-        read->Props.StageId = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        read->Props.StageId = graph.AddSourceStage(NYql::EStorageType::RowStorage).Id();
         const auto after = fixture.Export(final);
         Parse(after);
         UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, after.Json), "VERIFIED_BOUNDED");
         TOpRoot changed(read, TPositionHandle(), {{fixture.Key, "first"}, {fixture.Other, "second"}});
-        changed.PlanProps.StageGraph = graph;
+        changed.PlanProps.StageGraph = std::move(graph);
         const auto mutation = fixture.Export(changed);
         Parse(mutation);
         UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, mutation.Json), "COUNTEREXAMPLE");
@@ -5177,11 +5187,11 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
                 f.StageSerial(root);
                 if (mutation == "stage_edge") {
                     auto& graph = root.PlanProps.StageGraph;
-                    const auto previous = *input->Props.StageId;
-                    const auto final = graph.AddStage();
-                    input->Props.StageId = final;
-                    graph.Connect(previous, final,
-                        MakeIntrusive<TUnionAllConnection>(graph.GetOutputIndex(previous)));
+                    const auto& previous = graph.GetStage(*input->Props.StageId);
+                    const auto& final = graph.AddStage();
+                    input->Props.StageId = final.Id();
+                    root.PlanProps.BindStageInput(*input, 0, graph.Connect(previous, final,
+                        MakeIntrusive<TUnionAllConnection>(graph.AllocateOutput(previous))));
                 }
             }
             return f.Export(root);
