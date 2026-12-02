@@ -1,5 +1,7 @@
 UNITTEST_FOR(ydb/core/kqp)
 
+INCLUDE(${ARCADIA_ROOT}/ydb/core/kqp/ut/rbo/test_link.inc)
+
 FORK_SUBTESTS()
 SPLIT_FACTOR(5)
 SIZE(MEDIUM)

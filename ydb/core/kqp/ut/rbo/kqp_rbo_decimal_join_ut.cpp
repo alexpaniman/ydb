@@ -32,6 +32,7 @@ void CheckDecimalJoins(bool blockJoin, const TString& mode) {
     auto* service = config.MutableTableServiceConfig();
     service->SetEnableNewRBO(true);
     service->SetEnableFallbackToYqlOptimizer(false);
+    service->SetEnableFallbackOnRowTables(false);
     service->SetDefaultLangVer(202501);
     service->SetDefaultCostBasedOptimizationLevel(0);
     service->SetUseBlockHashJoin(blockJoin);
@@ -263,6 +264,7 @@ void CheckDecimalIdentityJoins(bool blockJoin, const TString& mode) {
     auto* service = config.MutableTableServiceConfig();
     service->SetEnableNewRBO(true);
     service->SetEnableFallbackToYqlOptimizer(false);
+    service->SetEnableFallbackOnRowTables(false);
     service->SetDefaultLangVer(202501);
     service->SetDefaultCostBasedOptimizationLevel(0);
     service->SetUseBlockHashJoin(blockJoin);
@@ -422,6 +424,7 @@ Y_UNIT_TEST_SUITE(KqpRboDecimalJoin) {
             auto* service = config.MutableTableServiceConfig();
             service->SetEnableNewRBO(true);
             service->SetEnableFallbackToYqlOptimizer(false);
+            service->SetEnableFallbackOnRowTables(false);
             service->SetDefaultLangVer(202501);
             service->SetDefaultCostBasedOptimizationLevel(0);
             service->SetUseBlockHashJoin(mode == "block");
@@ -578,7 +581,7 @@ Y_UNIT_TEST_SUITE(KqpRboDecimalJoin) {
                 ComputePlanLiveness(*root);
                 const TPhysicalNames names(root->PlanProps.InfoUnitRegistry);
                 const auto physical = TPhysicalJoinBuilder(*joined, f.ExprCtx, f.Pos, names).BuildPhysicalOp(
-                    f.ExprCtx.NewArgument(f.Pos, "left"), f.ExprCtx.NewArgument(f.Pos, "right"), true, f.TypeCtx);
+                    f.ExprCtx.NewArgument(f.Pos, "left"), f.ExprCtx.NewArgument(f.Pos, "right"), true, f.TypeCtx).AsNarrow(f.ExprCtx);
                 TExprNode::TListType cores, guards;
                 CollectNodes(physical, "BlockHashJoinCore", cores);
                 CollectNodes(physical, "IfPresent", guards);

@@ -787,6 +787,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto* config = appConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(true);
         config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnRowTables(false);
         config->SetDefaultLangVer(202501);
         config->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -961,6 +962,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto* config = appConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(true);
         config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnRowTables(false);
         config->SetAllowOlapDataQuery(true);
         config->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
         config->SetDefaultLangVer(NYql::GetMaxLangVersion());
