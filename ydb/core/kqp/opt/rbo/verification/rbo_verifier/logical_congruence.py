@@ -1600,9 +1600,16 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             rows = replace(source, order=order, limit=limit)
         elif isinstance(node, Limit) and node.phase == "undefined" and not node.ensure_at_most_one:
             source = visit(node.input)
+            count = node.count
             if source.limit is not None:
-                raise _OutsideAlgebra
-            rows = replace(source, limit=(scalar(node.count, {}), scalar(node.offset, {}) if node.offset else None))
+                inner = nodes[node.input]
+                if (not isinstance(inner, Limit) or inner.offset is not None or node.offset is not None
+                        or inner.count.kind != "literal" or count.kind != "literal"):
+                    raise _OutsideAlgebra
+                # Composing two adjacent prefixes keeps the shorter one.
+                prior = literals[source.limit[0]]
+                count = min((prior, count), key=lambda literal: literal.value)
+            rows = replace(source, limit=(scalar(count, {}), scalar(node.offset, {}) if node.offset else None))
         else:
             raise _OutsideAlgebra
         if isinstance(node, (UnionAll, Aggregate)):
