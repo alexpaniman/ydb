@@ -790,10 +790,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         return total(source.columns[name], bound)
 
     def call(expr, args, input_schema=None):
-        if before_evaluation and expr.kind in {"lt", "lte", "gt", "gte"}:
+        if before_evaluation and expr.kind in {"eq", "lt", "lte", "gt", "gte"} and not expr.null_safe:
             left, right = args
             if left in literals and right not in literals:
-                reverse = {"lt": "gt", "lte": "gte", "gt": "lt", "gte": "lte"}
+                reverse = {"eq": "eq", "lt": "gt", "lte": "gte", "gt": "lt", "gte": "lte"}
                 if literals[left].result_type in INTEGER_TYPES and equality_types.get(right) in INTEGER_TYPES:
                     expr, args = replace(expr, kind=reverse[expr.kind]), (right, left)
             field, literal = args
@@ -806,6 +806,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     # Ordinary integer comparisons use mathematical values.
                     # A physical key range may carry the literal at key width.
                     args = field, call(replace(value, result_type=key_type), ())
+                elif field in required_values:
+                    # A nullable key can still return UNKNOWN in a scalar
+                    # observation. Fold only when it is known present.
+                    matches = expr.kind in {"lt", "lte"} if value.value >= end else expr.kind in {"gt", "gte"}
+                    return call(_TRUE if matches else _FALSE, ())
         if expr.kind == "eq":
             args = tuple(sorted(args))
         key = intern(("call", replace(expr, args=()), args))
