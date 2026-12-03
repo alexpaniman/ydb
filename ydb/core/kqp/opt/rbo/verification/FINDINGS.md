@@ -316,6 +316,17 @@ was always empty. On the linked assignment, a diagnostic that changed both
 and `1.0`. A repeat of the original query on that same assignment returned
 one row in both configurations. [Five-row membership fixture](runtime_ut/tpcds_q39_five_rows_threshold_seed.yql)
 
+With positive inventory quantities, the exact fivefold range also has a
+membership boundary. April and May each contain three 101s and one 505 for
+the same item and warehouse. Each month's exact mean and sample deviation
+are both 202. Native reductions can produce coefficients of 1 or
+1.0000000000000002. On the first paired run, new RBO returned the item
+and legacy returned an empty first result. On repeat, both returned the
+item. The second result was empty in all four executions. With 64 item
+keys spanning different assignments to the date keys, the first two new
+RBO result sizes were 9 and 8. The legacy sizes were 12 and 17. Replacing
+505 with 494 gave two empty results in both configurations. [Eight-row positive fixture](runtime_ut/tpcds_q39_positive_threshold_seed.yql)
+
 The manual replay saves both physical plans, result sets and engine logs. It
 uses the benchmark's query and column definitions. [Replay instructions](runtime_ut/README.md#tpc-ds-shuffle-elimination)
 

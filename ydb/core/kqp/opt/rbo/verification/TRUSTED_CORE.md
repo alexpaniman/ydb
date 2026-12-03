@@ -858,18 +858,21 @@ strictly below one in every row of the table.
 |---|---:|---:|---:|---:|
 | 2 | $2^{48}$ | 0.38 | 0.29 | 1.07 |
 | 4 | $2^{46}$ | 0.81 | 0.15 | 1.02 |
-| 4.9 | $2^{40}$ | 0.95 | 0.003 | 1.001 |
+| $5-2^{-32}$ | $2^{40}$ | 0.96 | 0.003 | 1.001 |
 
 Conversion commutes with the factors two and four. An integer ratio at
-most 4.9 gives a converted ratio below 4.91. For two through seven members
+most $5-2^{-32}$ gives a converted ratio below $5-2^{-33}$, even after
+inflating it by $(1+u)/(1-u)$. For two through seven members
 the maximum exact coefficient occurs at endpoints. Holding the other
 members fixed, the derivative of the sum of squares divided by the squared
 sum has the sign of $x\sum y-\sum y^2$, so an interior critical point is a
 minimum. With $k$ high endpoints, the squared coefficient is
-$nk(n-k)(r-1)^2/((n-1)(n+k(r-1))^2)$. Substitution of $r=4.91$ and
-$1\le k<n\le7$ gives a coefficient below 0.99 in every case. The additive
-error is below $10^{-12}$ and the rounding factor below $1+10^{-12}$ at
-those counts. A singleton has NaN sample deviation.
+$nk(n-k)(r-1)^2/((n-1)(n+k(r-1))^2)$. This increases with $r$. At
+$r=5$ and $1\le k<n\le7$ all coefficients are below 0.995 except
+$n=4,k=1$. In that case the shortfall from one is $(5-r)/(r+3)$,
+greater than $2^{-36}$ for the admitted converted ratio. The additive
+error is below $10^{-12}$ and the rounding factor below $1+10^{-12}$ for
+these small counts. A singleton has NaN sample deviation.
 
 A self-join can further restrict an observable group if the partner must
 come from a different group of the same input. A reserve within a capped
