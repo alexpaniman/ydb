@@ -1122,10 +1122,15 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 kind = decimal.parse_type(declared[c.source].type)
                 if kind is not None:
                     finite_bounds[rows.columns[c.output]] = 10**kind.precision - 1
-            required_values.update(intern(("field", factor, c.source)) for c in node.columns + node.predicate_columns
-                                   if not declared[c.source].nullable)
-            fields = {c.source: intern(("field", factor, c.source)) for c in node.columns + node.predicate_columns
-                      if declared[c.source].type in _TRANSITIVE_TYPES}
+            key_limits = table_key_row_bounds(row_bound, table)
+            # Even a key column omitted by this projection has a single
+            # value per base row. Its finite domain bounds the multiplicity
+            # of the other key columns without making it observable.
+            names = {c.source for c in node.columns + node.predicate_columns}
+            names.update(k for key in (*table.unique_keys, *key_limits) for k in key.columns)
+            available = {name: intern(("field", factor, name)) for name in declared if name in names}
+            required_values.update(value for name, value in available.items() if not declared[name].nullable)
+            fields = {name: value for name, value in available.items() if declared[name].type in _TRANSITIVE_TYPES}
             integer_fields = {name: field for name, field in fields.items() if declared[name].type in INTEGER_TYPES}
             for name, value in integer_fields.items():
                 low, high = integer_bounds(declared[name].type)
@@ -1143,7 +1148,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 for key in table.unique_keys if all(k in fields for k in key.columns)
             ] + [
                 (frozenset(fields[k] for k in limit.columns if k in fields), False, limit.maximum)
-                for limit in table_key_row_bounds(row_bound, table)
+                for limit in key_limits
                 if limit.maximum == 0 or all(k in fields for k in limit.columns)
             ]
             owners.update({field: (factor, declared[name].type) for name, field in integer_fields.items()})

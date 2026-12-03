@@ -135,7 +135,7 @@ class LogicalCongruenceTest(unittest.TestCase):
     def test_per_group_contributors_respect_nullable_composite_key_semantics(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
 
-        scan = Scan("read", "T", tuple(ScanColumn(k, k) for k in ("key", "slot", "v")), None, None)
+        scan = Scan("read", "T", tuple(ScanColumn(k, k) for k in ("key", "v")), None, None)
         variance = AggregateTrait("v", "stddev_samp", "s", "Double", False, False, False, VarianceStateType("Int64", False))
         group = Aggregate("g", scan.id, ("key",), (variance,), "undefined", False)
         columns = (Column("key", "Int64", True), Column("slot", "Int32", False), Column("v", "Int64", False))
@@ -820,9 +820,10 @@ class LogicalCongruenceTest(unittest.TestCase):
         project = Project("amounts", "joined", (Projection("v", amount),), False)
         total = Aggregate("total", project.id, (), (AggregateTrait("v", "sum", "t", dtype, True, False, False),),
                           "undefined", False)
+        cases = ((True, True, False, "bag"), (True, False, True, "bag"),
+                 (True, True, True, None), (False, False, False, None))
         for side in ("left", "right"):
-            for unique, distinct_nulls, raw, expected in ((True, True, False, "bag"), (True, False, True, "bag"),
-                                                         (True, True, True, None), (False, False, False, None)):
+            for unique, distinct_nulls, raw, expected in cases:
                 kept = Table("keys", (key,), (UniqueKey(("k",), distinct_nulls),) if unique else ())
                 join = (Join("joined", scan.id, subtotal.id, side, (JoinKey("k", "dk", raw),), truth) if side == "left"
                         else Join("joined", subtotal.id, scan.id, side, (JoinKey("dk", "k", raw),), truth))

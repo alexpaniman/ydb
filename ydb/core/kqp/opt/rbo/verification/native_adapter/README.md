@@ -437,3 +437,9 @@ to 1 through 100,000,000, 502,000, 1,902 and 30 respectively, and uses
 item keys use the same domain as item keys. Q17 and Q39 remain open.
 Applying their additional sparse-input limits proves all 99 at this bound.
 [Inventory generation](../../../../../../library/benchmarks/gen/tpcds-dbgen/w_inventory.c)
+
+Q25 needs only the key ranges for `item.i_item_sk`,
+`store_sales.ss_ticket_number` and `catalog_sales.cs_order_number` from
+this profile to prove through `10^18` rows. The number of possible order
+numbers still bounds repeats of a fixed item key when a scan projects the
+order number away. This proof accepts arbitrary line counts per order.
