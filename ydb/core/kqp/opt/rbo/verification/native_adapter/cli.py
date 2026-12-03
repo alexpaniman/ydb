@@ -45,6 +45,10 @@ def main(arguments=None):
         from functools import partial
         from .endpoints import check_input_condition
         return check_input_condition(arguments[1:], partial(load_for_verification, endpoint=True), arguments[0])
+    if arguments[:1] == ["verify-source-tables"]:
+        from functools import partial
+        from .source_profile import main as verify_sources
+        return verify_sources(arguments[1:], partial(load_for_verification, endpoint=True))
     if arguments[:1] == ["find-scalar-input"]:
         from functools import partial
         from .scalar_diagnostic import main as find
@@ -64,6 +68,7 @@ def main(arguments=None):
     inspect.add_argument("input", type=Path)
     commands.add_parser("verify", help="compare two native archives under the original logical observation")
     commands.add_parser("verify-endpoint", help="compare a logical initial archive with a routed final archive")
+    commands.add_parser("verify-source-tables", help="prove captured endpoints using measured source table bounds shared across queries")
     commands.add_parser("verify-group-bound", help="prove endpoints subject to a limit per Initial aggregate group")
     commands.add_parser("verify-scalar-lookups", help="prove endpoints when each reported Initial scalar lookup returns at most one row")
     commands.add_parser("verify-avg-inputs", help="prove endpoints subject to the integer inputs of each reported Initial AVG")

@@ -24,6 +24,18 @@ def source_paths(files, catalog, required, option):
     return paths
 
 
+def source_integer(raw, column, limits):
+    if raw in ("", "\\N") and column.nullable:
+        return None
+    digits = raw[1:] if raw.startswith(("-", "+")) else raw
+    if not (digits.isascii() and digits.isdecimal()):
+        raise ValueError(f"{column.name}: expected a decimal {column.type} or a nullable integer marker")
+    value = int(raw)
+    if not limits[0] <= value < limits[1]:
+        raise ValueError(f"{column.name}: integer outside {column.type}")
+    return value
+
+
 @contextmanager
 def source_records(path, delimiter):
     if len(delimiter) != 1 or delimiter in {'"', '\r', '\n', '\0'}:

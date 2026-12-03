@@ -162,6 +162,14 @@ def _prepare_bundle(pairs, row_bound, script):
     return pairs, validated, catalog, scalar
 
 
+def verify_endpoint_congruence(pairs, row_bound):
+    """Check all buffered results on a shared bounded database by physical congruence."""
+    from .physical_congruence import proves_endpoint
+    _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    return [{"result_ordinal": index, "proved": proves_endpoint(left, right, row_bound)}
+            for index, (left, right) in enumerate(validated)]
+
+
 def verify_group_bound(pairs, row_bound, group_limit):
     """Prove buffered endpoint equality conditional on the Initial group sizes."""
     from .physical_congruence import proves_endpoint

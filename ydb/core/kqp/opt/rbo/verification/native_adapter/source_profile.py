@@ -1,0 +1,194 @@
+"""Measure table bounds once and use them for complete Initial-to-Final proofs."""
+
+import argparse
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from rbo_verifier.bounds import TableRowBounds, base_table_resolver, bound_json, resolve_table_bounds
+from rbo_verifier.bundle import _union_catalog, verify_endpoint_congruence
+from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline
+from rbo_verifier.stages import TASKS
+from rbo_verifier.types import STRING_TYPES, integer_bounds
+
+from .endpoints import load_capture
+from .source_csv import source_integer, source_records
+
+
+@dataclass
+class Source:
+    paths: list = field(default_factory=list)
+    integers: set = field(default_factory=set)
+    text: set = field(default_factory=set)
+    dependencies: list = field(default_factory=list)
+
+
+def _sources(options):
+    sources = {}
+    for name, path in options.source_utf8_csv:
+        sources.setdefault(name, Source()).paths.append(Path(path))
+    for specs, attr in ((options.measure_integer, "integers"), (options.measure_text_bytes, "text")):
+        for spec in specs:
+            table, _, column = spec.rpartition(".")
+            if table not in sources or not column:
+                raise ValueError(f"{spec!r}: expected a column of a supplied source table")
+            getattr(sources[table], attr).add(column)
+    for spec in options.check_determines:
+        table, _, body = spec.rpartition(":")
+        if table not in sources or not body:
+            raise ValueError(f"{spec!r}: expected a dependency on a supplied source table")
+        sources[table].dependencies.append(spec)
+    return sources
+
+
+def _layout(table, source):
+    dependencies = resolve_table_bounds(1, [], [table], dependencies=source.dependencies).dependencies
+    numeric = sorted(source.integers | {n for dep in dependencies for n in (*dep.columns, dep.dependent)})
+    columns = table.column_map()
+    for name in numeric:
+        if name not in columns or integer_bounds(columns[name].type) is None:
+            raise ValueError(f"{table.name}.{name}: expected a declared integer column")
+    for name in source.text:
+        if name not in columns or columns[name].type not in STRING_TYPES:
+            raise ValueError(f"{table.name}.{name}: expected a declared String or Utf8 column")
+    return tuple(columns[n] for n in numeric), tuple(columns[n] for n in sorted(source.text)), dependencies
+
+
+def _measure(source, layout, delimiter):
+    numeric, text, deps = layout
+    names = {column.name: i for i, column in enumerate(numeric)}
+    types = [integer_bounds(column.type) for column in numeric]
+    ranges = [[None, None] for column in numeric]
+    widths = [0] * len(text)
+    # Store one dependent value per distinct non-NULL determinant tuple.
+    # A conflict in any shard invalidates that dependency for the whole table.
+    images = [{} for dep in deps]
+    positions = [([names[k] for k in dep.columns], names[dep.dependent]) for dep in deps]
+    files = []
+    for path in source.paths:
+        with source_records(path, delimiter) as (header, rows, digest, size):
+            if any(col.name not in header for col in (*numeric, *text)):
+                raise ValueError(f"{path}: missing a requested source column")
+            fields = [(header[c.name], c, limit) for c, limit in zip(numeric, types)]
+            text_fields = [header[c.name] for c in text]
+            if not fields and not text_fields:
+                count = sum(1 for _ in rows)
+                files.append({"path": str(path), "sha256": digest.hexdigest(), "rows": count, "bytes": size})
+                continue
+            count = 0
+            for row in rows:
+                count += 1
+                values = [source_integer(row[i], c, limit) for i, c, limit in fields]
+                for interval, value in zip(ranges, values):
+                    if value is not None:
+                        if interval[0] is None or value < interval[0]:
+                            interval[0] = value
+                        if interval[1] is None or value > interval[1]:
+                            interval[1] = value
+                for j, i in enumerate(text_fields):
+                    widths[j] = max(widths[j], len(row[i].encode("utf-8")))
+                for j, (keys, dependent) in enumerate(positions):
+                    image = images[j]
+                    if image is not None:
+                        key = tuple(values[k] for k in keys)
+                        value = values[dependent]
+                        if None not in key and image.setdefault(key, value) != value:
+                            images[j] = None
+            files.append({"path": str(path), "sha256": digest.hexdigest(), "rows": count, "bytes": size})
+    return {"rows": sum(f["rows"] for f in files), "files": files,
+            "integer_ranges": {c.name: interval for c, interval in zip(numeric, ranges) if c.name in source.integers},
+            "max_text_bytes": {c.name: width for c, width in zip(text, widths)},
+            "dependencies": [{"columns": dep.columns, "determines": dep.dependent, "holds": image is not None}
+                             for dep, image in zip(deps, images)]}
+
+
+def _bound(rows, tables):
+    caps, intervals, widths, dependencies = {}, {}, {}, []
+    for name, (layout, measured) in tables.items():
+        caps[name] = measured["rows"]
+        intervals.update({(name, col): tuple(value) for col, value in measured["integer_ranges"].items() if value[0] is not None})
+        widths.update({(name, col): value for col, value in measured["max_text_bytes"].items()})
+        dependencies.extend(dep for dep, check in zip(layout[2], measured["dependencies"], strict=True) if check["holds"])
+    return TableRowBounds(rows, caps, integer_ranges=intervals, dependencies=tuple(dependencies), text_byte_limits=widths)
+
+
+def _prove(pairs, tables, row_bounds, deadline):
+    checks = {}
+    proof = None
+    for rows in sorted(set(row_bounds), reverse=True):
+        bound = _bound(rows, tables)
+        result = {"task_bound": TASKS, **bound_json(bound)}
+        if proof is not None:
+            result.update(results=proof["results"], implied_by_row_bound=proof["row_bound"])
+        else:
+            try:
+                with _construction_deadline(deadline):
+                    result["results"] = verify_endpoint_congruence(pairs, bound)
+            except (ValueError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
+                result["reason"] = str(error)
+        if result.get("results") and all(slot["proved"] for slot in result["results"]):
+            full = all(info["rows"] <= rows for _, info in tables.values())
+            result["status"] = "VERIFIED_BOUNDED_FOR_SOURCE_CSV" if full else "VERIFIED_BOUNDED_FOR_SOURCE_SUBSETS"
+            if not tables:
+                result["status"] = "VERIFIED_BOUNDED"
+            if proof is None:
+                proof = result
+        else:
+            result["status"] = "UNKNOWN"
+        checks[rows] = result
+    return [checks[rows] for rows in dict.fromkeys(row_bounds)]
+
+
+def main(arguments, load_endpoint):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--capture", type=Path, action="append", required=True, help="complete Final capture (repeatable)")
+    p.add_argument("--source-utf8-csv", nargs=2, action="append", required=True, metavar=("TABLE", "FILE"))
+    p.add_argument("--csv-delimiter", default=",")
+    p.add_argument("--measure-integer", action="append", default=[], metavar="TABLE.COLUMN")
+    p.add_argument("--measure-text-bytes", action="append", default=[], metavar="TABLE.COLUMN")
+    p.add_argument("--check-determines", action="append", default=[], metavar="TABLE:KEY[,KEY...]=COLUMN")
+    p.add_argument("--rows", "--row-bounds", type=int, nargs="+", default=[2])
+    p.add_argument("--construction-timeout-ms", type=int, default=10000)
+    options = p.parse_args(arguments)
+    report = {"scope": "buffered_results_with_measured_table_bounds", "csv_delimiter": options.csv_delimiter,
+              "integer_null_markers": ["", "\\N"], "sources": {}, "captures": []}
+    try:
+        if min(options.rows) < 0 or options.construction_timeout_ms <= 0:
+            raise ValueError("row bounds must be nonnegative and construction timeout positive")
+        sources = _sources(options)
+        layouts = {}
+        for path in options.capture:
+            record = {"capture": str(path)}
+            report["captures"].append(record)
+            try:
+                with _construction_deadline(options.construction_timeout_ms):
+                    pairs, meta = load_capture(path, load_endpoint)
+                    record.update(meta)
+                    resolve = base_table_resolver(_union_catalog(pairs))
+                tables = {}
+                for name, source in sources.items():
+                    table = resolve(name, "--source-utf8-csv", allow_missing=True)
+                    if table is None:
+                        continue
+                    if table.name in tables:
+                        raise ValueError(f"source for {table.name!r} was named twice")
+                    layout = _layout(table, source)
+                    if name in layouts and layouts[name] != (table.name, layout):
+                        raise ValueError(f"{name}: source table identity or column declaration differs between captures")
+                    if name not in layouts:
+                        measured = _measure(source, layout, options.csv_delimiter)
+                        report["sources"][name] = {"table": table.name, **measured}
+                        layouts[name] = table.name, layout
+                    tables[table.name] = layout, report["sources"][name]
+                record["checks"] = _prove(pairs, tables, options.rows, options.construction_timeout_ms)
+            except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
+                record.update(status="UNKNOWN", reason=str(error))
+        unused = sorted(sources.keys() - layouts.keys())
+        if unused:
+            raise ValueError(f"no measurements for source tables: {', '.join(unused)}")
+        success = all(r.get("checks") and all(c["status"] != "UNKNOWN" for c in r["checks"]) for r in report["captures"])
+        report["status"] = "VERIFIED" if success else "INCOMPLETE"
+    except (ValueError, OSError) as error:
+        report.update(status="UNKNOWN", reason=str(error))
+    print(json.dumps(report, sort_keys=True))
+    return 0 if report["status"] == "VERIFIED" else 2
