@@ -64,62 +64,22 @@ def _coefficient_upper(low, high, rows, constant_input=False):
         # Together the inflation is <= (1-u)^-(4n+16) < 2 through 2^50.
         # Even at that endpoint 128*u^2*n*(n+1)/3 is strictly below one.
         return 1
-    if low > 0 and high <= 4 * low and rows <= 1 << 32:
-        # Let L and H be the rounded endpoint values. Rounding is monotone
-        # and commutes with scaling by four, so H <= 4L also holds for the
-        # converted leaves. For their true mean m, (H-x)(x-L) >= 0 gives
-        # M2/n <= (H-m)(m-L) <= m^2*(H-L)^2/(4HL) <= 9*m^2/16.
-        #
-        # Each computed Welford mean differs from its true child mean by
-        # <= 16*(n-1)*u*H, u=2^-53. Inductively the children are positive
-        # and below 2H. Their existing errors enter as a convex combination.
-        # The local rounded weighted products, sum and division add < 8uH;
-        # so do subtraction, division and addition in a sequential update.
-        # Counts are exact. Thus before rounding the subtraction, each
-        # delta differs from its true value by <= 32*n*u*H <= L/16384.
-        # As |true delta| <= 3L, the excess in a squared delta is at most
-        # L^2*(6/16384+1/16384^2). The sum of cross-term weights is at most
-        # 32n (charge the smaller child, as below). The total excess is
-        # < n*L^2/80. For n >= 3, sample division costs at most 3/2.
-        # For n=2 the singleton delta has no inherited mean error and the
-        # exact sample ratio squared is <= 2*((H-L)/(H+L))^2 <= 18/25.
-        #
-        # Through the squared ratio, inflating the nonnegative M2 terms
-        # costs <= 2n+12 roundings; deflating integral AVG costs <= 2n
-        # more (squaring its divisor). Their combined factor is below
-        # (1-u)^-(4n+12) < 9/8. Both 18/25 and (9/16+1/80)*3/2
-        # remain below one after inflation.
-        return 1
-    if low <= 0 or high > 2 * low or rows > 1 << 48:
-        return None
-    # Every k*endpoint, 1 <= k <= rows, must be exactly representable.
-    # Monotonicity then keeps weighted means and AVG in [low, high].
-    # Sequential updates stay there too: subtraction in this interval is
-    # exact (Sterbenz), and the rounded step lies between zero and delta.
-    if any(rows * (x // (x & -x)) > 1 << 53 for x in (low, high)):
-        return None
-    if rows <= 1 << 40:
-        # An update or weighted merge introduces <= 4*u*high absolute
-        # mean error (u=2^-53); all preceding mean errors take a convex
-        # combination. Thus each delta differs from the exact difference
-        # of its child means by <= 8*u*rows*high <= low/512.
-        # The exact cross terms sum to the population M2, <= n*low^2/4
-        # by the range bound high-low <= low. Replacing the deltas adds
-        # <= n*low^2*40*(2/512+1/512^2), using the smaller-child charge
-        # below. The sum is < 0.41*n*low^2. Rounding through the squared
-        # output ratio costs < 9/8, sample division at most 2, and AVG
-        # is at least low. The rounded coefficient is therefore < 1.
-        return 1
-    # A Welford merge adds at most (high-low)^2 * min(a,b) before
-    # rounding. Charge one unit to each leaf in the smaller child. Its
-    # group size at least doubles each time, so each leaf is charged at
-    # most floor(log2(rows)) times. A sequential update has b=1.
-    # Each term incurs at most 2*rows+12 roundings through the final
-    # division and square root (counting root error twice when squared).
-    # For rows <= 2^48 their combined relative factor is < 2. Sample
-    # division contributes rows/(rows-1) <= 2. NULL and NaN never pass >.
-    if 4 * (rows.bit_length() - 1) * (high - low)**2 <= low**2:
-        return 1
+    if low > 0:
+        # For varying positive leaves in [L,H], the exact population M2 is
+        # <= n*(H-mean)*(mean-L). A rounded child mean has absolute error
+        # <= 8*(k-1)*u*H by the same weighted-mean induction as above.
+        # Apply the triangle inequality to the vector of child differences
+        # scaled by sqrt(a*b/(a+b)). The exact component has norm sqrt(M2).
+        # Telescoping the squared error component as above bounds its effect
+        # on the sample coefficient by 8*u*(H/L)*sqrt(n*(n+1)/3).
+        # Rounding the remaining operations inflates the combined upper bound
+        # by at most (1-u)^-(2n+8). See TRUSTED_CORE for the endpoint checks.
+        if high <= 2 * low and rows <= 1 << 48:
+            return 1
+        if high <= 4 * low and rows <= 1 << 46:
+            return 1
+        if 10 * high <= 49 * low and rows <= 1 << 40:
+            return 1
     return None
 
 
