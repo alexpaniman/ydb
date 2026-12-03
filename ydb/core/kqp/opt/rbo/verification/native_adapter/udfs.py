@@ -4,6 +4,7 @@ from calendar import monthrange
 from datetime import date, timedelta
 import re
 
+from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import MAX_DATE, MICROS_PER_UNIT
 from .archive import require, unhex
 from .scalars import Scalar, DEFAULT_SCALAR_HANDLERS
@@ -11,6 +12,13 @@ from .scalars import Scalar, DEFAULT_SCALAR_HANDLERS
 
 TM = "Resource<'DateTime2.TM'>"
 EPOCH = date(1970, 1, 1)
+
+# Reviewed total deterministic overloads with no run configuration or captures.
+# Tuple fields are input types, output, AutoMap on the first input, and blocks.
+PURE_UDFS = {
+    "Digest.IntHash64": (("Uint64",), "Uint64", True, False),
+    "String.HexDecode": (("String?",), "String?", False, True),
+}
 
 
 def _annotation(node, kind, text):
@@ -60,9 +68,9 @@ class UdfCalls:
         _annotation(self.nodes[node_id], 9, f"Type<{printed}>")
         return self.children(node_id, "Callable", len(items), "TupleType")
 
-    def check(self, node_id, name, args, result, *, user=(), blocks=False):
-        # The first argument is AutoMap. A second shift amount has no flags.
-        key = (node_id, name, args, result, user, blocks)
+    def check(self, node_id, name, args, result, *, user=(), blocks=False, automap=True):
+        # Check both copies of the signature, including per-argument flags.
+        key = (node_id, name, args, result, user, blocks, automap)
         if key in self.validated:
             return
         udf_name, config, user_type, options, cached, config_type, tail, settings = self.children(
@@ -81,7 +89,7 @@ class UdfCalls:
             self.tuple(params, ())
         else:
             self.descriptor(user_type, "Void")
-        signature = "Callable<(" + ",".join(a + ("{Flags:AutoMap}" if i == 0 else "") for i, a in enumerate(args)) + ")->" + result + ">"
+        signature = "Callable<(" + ",".join(a + ("{Flags:AutoMap}" if automap and i == 0 else "") for i, a in enumerate(args)) + ")->" + result + ">"
         _annotation(self.nodes[node_id], 12, signature)
         _annotation(self.nodes[cached], 9, f"Type<{signature}>")
         header, ret, *params = self.children(cached, "Callable", 2 + len(args), "CallableType")
@@ -89,8 +97,8 @@ class UdfCalls:
         desc, = self.children(ret, "List", 1)
         self.descriptor(desc, result)
         for i, (param, expected) in enumerate(zip(params, args)):
-            desc, *flags = self.children(param, "List", 3 if i == 0 else 1)
-            require([self.lowerer.atom(flag) for flag in flags] == (["", "1"] if i == 0 else []),
+            desc, *flags = self.children(param, "List", 3 if automap and i == 0 else 1)
+            require([self.lowerer.atom(flag) for flag in flags] == (["", "1"] if automap and i == 0 else []),
                     "Udf argument flags differ")
             self.descriptor(desc, expected)
         names = ("blocks", "strict") if blocks else ("strict",)
@@ -191,6 +199,30 @@ class UdfCalls:
         if fn and fn["kind"] == "Callable" and unhex(fn["content_hex"]) == "AssumeStrict":
             return self.compiled_like(node_id, operand)
         name = self.name(node_id)
+        if name in PURE_UDFS:
+            args, result, automap, blocks = PURE_UDFS[name]
+            operands = self.application(node_id, name, args, result, automap=automap, blocks=blocks)
+            values = [operand(child) for child in operands]
+            if name == "String.HexDecode":
+                value = values[0]
+                if value.expression["kind"] == "null":
+                    return value
+                literal = value.guaranteed_value
+                if literal and literal["kind"] == "literal":
+                    encoded = literal["value"]
+                    if not re.fullmatch(r"(?:[0-9a-fA-F]{2})*", encoded):
+                        return Scalar({"kind": "null", "type": "String"}, "String", True)
+                    try:
+                        decoded = bytes.fromhex(encoded).decode("utf-8")
+                    except UnicodeDecodeError:
+                        pass  # The IR text literal carrier only represents UTF-8 bytes.
+                    else:
+                        text = Scalar({"kind": "literal", "type": "String", "value": decoded}, "String", False)
+                        return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [text])
+            required, nullable = result.rstrip("?"), result.endswith("?")
+            return Scalar({"kind": "opaque", "fingerprint": NATIVE_UDF_FINGERPRINT_PREFIX + name,
+                           "args": [v.expression for v in values], "type": required, "nullable": nullable},
+                          required, nullable)
         if name == "Unicode.ToUpper":
             src, = self.application(node_id, name, ("Utf8",), "Utf8", blocks=True)
             arg = operand(src)

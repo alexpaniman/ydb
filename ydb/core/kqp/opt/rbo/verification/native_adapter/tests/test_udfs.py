@@ -34,7 +34,7 @@ class Calls:
     def list(self, *children):
         return self.f.expr("List", children=children)
 
-    def apply(self, name, args, result, values, *, user=(), blocks=False):
+    def apply(self, name, args, result, values, *, user=(), blocks=False, automap=True):
         f = self.f
         def described(call, text, children):
             return f.call(call, children, {"kind": 9, "text": f"Type<{text}>", "flags": 0})
@@ -45,9 +45,9 @@ class Calls:
                 arglist, described("StructType", "Struct<>", []), described("TupleType", "Tuple<>", [])])
         else:
             usertype = self.desc("Void")
-        params = [self.list(self.desc(args[0]), self.atom(""), self.atom("1")),
+        params = [self.list(self.desc(args[0]), *([self.atom(""), self.atom("1")] if automap else [])),
                   *(self.list(self.desc(a)) for a in args[1:])]
-        argtypes = ",".join((args[0] + "{Flags:AutoMap}", *args[1:]))
+        argtypes = ",".join((args[0] + ("{Flags:AutoMap}" if automap else ""), *args[1:]))
         signature = f"Callable<({argtypes})->{result}>"
         cached = described("CallableType", signature, [self.list(), self.list(self.desc(result)), *params])
         flags = [self.list(self.atom(v)) for v in (("blocks", "strict") if blocks else ("strict",))]
@@ -82,6 +82,40 @@ class UdfTest(unittest.TestCase):
         flag["content_hex"] = fixtures.hx("unexpected-setting")
         with self.assertRaisesRegex(AdapterError, "settings differ"):
             lower(f.raw)
+
+    def test_shared_hash_and_unreplayed_abstract_mismatch(self):
+        f = fixtures.Fixture()
+        u = Calls(f)
+        def digest(value):
+            return u.apply("Digest.IntHash64", ("Uint64",), "Uint64", [u.literal("Uint64", value)])
+        self.assert_filter(f, lambda _: digest(7), lambda _: digest(7), mutation_status="UNKNOWN")
+        before = fixtures.Fixture().raw
+        def changed(row):
+            equality = f.call("==", [digest(7), digest(8)], u.annotation("Bool"))
+            guard = f.call(">", [f.member(row, "1"), f.literal(10)], u.annotation("Bool"))
+            return f.call("And", [guard, equality], u.annotation("Bool"))
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(changed, u.annotation("Bool"))
+        self.assertEqual(fixtures.SolverTest.verdict(self, before, f.raw), "UNKNOWN")
+        for n in f.expressions:
+            if n["content_hex"] == fixtures.hx("Digest.IntHash64"):
+                n["content_hex"] = fixtures.hx("Unaudited.Hash64")
+        with self.assertRaisesRegex(AdapterError, "unsupported scalar Udf"):
+            lower(f.raw)
+
+    def test_hex_decode_constant_and_invalid_hex(self):
+        for encoded, decoded in (("54", "T"), ("", ""), ("c3a9", "é"), ("5", None), ("T1", None)):
+            with self.subTest(encoded=encoded):
+                f = fixtures.Fixture()
+                u = Calls(f)
+                def literal(text):
+                    return f.call("Just", [u.literal("String", text)], u.annotation("String?"))
+                def decode(_):
+                    return u.apply("String.HexDecode", ("String?",), "String?", [literal(encoded)],
+                                   automap=False, blocks=True)
+                def expected(_):
+                    return literal(decoded) if decoded is not None else f.call(
+                        "Nothing", [u.desc("String?")], u.annotation("String?"))
+                self.assert_filter(f, decode, expected)
 
     def test_calendar_end_of_month_and_binding(self):
         f = fixtures.Fixture()
