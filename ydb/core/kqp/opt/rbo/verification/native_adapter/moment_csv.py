@@ -54,7 +54,7 @@ class _AverageReductions:
         return {"different_means": examples[0]["mean_hex"] != examples[1]["mean_hex"], "examples": examples}
 
 
-def _profiles(records, source_type, active):
+def _profiles(records, source_type, active, results):
     deviation = DeviationGroup(source_type) if "stddev_samp" in active else None
     sample = []
     rows = 0
@@ -80,9 +80,10 @@ def _profiles(records, source_type, active):
 
     profiles = {}
     if "avg" in active:
-        profile = group_profile(source_type, runs())
+        check_subbags = results["avg"]["subbags_stable"]
+        profile = group_profile(source_type, runs(), check_subbags=check_subbags)
         if not profile["admitted"] and len(sample) <= 8:
-            profile = group_profile(source_type, sample, compare_reductions=True)
+            profile = group_profile(source_type, sample, compare_reductions=True, check_subbags=check_subbags)
         elif not profile["admitted"] and reductions is not None and 0 < profile["nonnull_count"] < 1 << 64:
             profile["reductions"] = reductions.report(profile["nonnull_count"])
         profiles["avg"] = profile
@@ -90,7 +91,7 @@ def _profiles(records, source_type, active):
         for _ in runs():
             pass
     if deviation is not None:
-        profiles["stddev_samp"] = deviation.profile()
+        profiles["stddev_samp"] = deviation.profile(check_subbags=results["stddev_samp"]["subbags_stable"])
     return profiles, rows, sample
 
 
@@ -98,21 +99,14 @@ def _check_groups(cursor, source_type, functions, keyed, until):
     results = {fn: {"groups_checked": 0, "joined_rows_checked": 0, "satisfied": True, "subbags_stable": True} for fn in functions}
     active = set(functions)
     for key, records in groupby(cursor, key=lambda row: row[:-2]):
-        profiles, rows, sample = _profiles(records, source_type, active)
+        profiles, rows, sample = _profiles(records, source_type, active, results)
         if time.monotonic() >= until:
             raise ValueError("source group histograms exceeded the source query deadline")
         for fn, profile in profiles.items():
             result = results[fn]
             result["groups_checked"] += 1
             result["joined_rows_checked"] += rows
-            # Deletion preserves the subtotal magnitude bound and any
-            # constant-input certificate. A proper subbag of three non-NULL
-            # deviation inputs has at most two non-NULL members.
-            if not (profile["admitted"] and (profile["method"] in {
-                    "at_most_two_nonzero", "proper_subtotal_bound", "stable_subbag_sums",
-                    "at_most_two_inputs", "constant_partial_means"}
-                    or fn == "stddev_samp" and profile["nonnull_count"] <= 3)):
-                result["subbags_stable"] = False
+            result["subbags_stable"] = profile.get("subbags_stable", False)
             if not profile["admitted"]:
                 result.update(satisfied=False, first_unproved_group={
                     "key": [_display(v) for v in key], "rows": rows, "sample_runs": sample[:8],

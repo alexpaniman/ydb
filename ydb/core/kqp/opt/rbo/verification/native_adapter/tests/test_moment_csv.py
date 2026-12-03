@@ -38,6 +38,7 @@ class SourceMomentTest(unittest.TestCase):
         with patch("native_adapter.group_csv.sqlite3.connect", return_value=db):
             full = self.verify()
         self.assertTrue(full["satisfied"])
+        self.assertFalse(full["subbags_stable"])
         self.assertEqual(len([s for s in statements if "ORDER BY" in s and "GROUP BY" in s]), 1)
         self.assertEqual([c["joined_rows_checked"] for c in full["checks"]], [4] * 4)
         self.path.write_text("k|v\nx|0\nx|1\nx|6\n")
@@ -46,6 +47,15 @@ class SourceMomentTest(unittest.TestCase):
         miss = sub["checks"][1]["first_unproved_group"]
         self.assertEqual(miss["key"], ["x"])
         self.assertNotEqual(miss["profile"]["min_stddev_hex"], miss["profile"]["max_stddev_hex"])
+
+    def test_deletion_certificate_for_four_inputs_and_later_stable_groups(self):
+        both = "x|0\nx|0\nx|1\nx|1\nx|\\N\n"
+        self.path.write_text("k|v\n" + both)
+        self.assertTrue(self.verify()["subbags_stable"])
+        self.path.write_text("k|v\na|0\na|1\na|1\na|6\n" + both)
+        full = self.verify()
+        self.assertTrue(full["satisfied"])
+        self.assertEqual([c["subbags_stable"] for c in full["checks"]], [True, False] * 2)
 
     def test_text_null_keys_are_distinct_from_empty_text_and_wide_values(self):
         self.path.write_text("k|v\n|18446744073709551615\n\\N|\\N\n")
