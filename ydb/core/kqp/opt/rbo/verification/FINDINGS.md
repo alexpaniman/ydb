@@ -50,6 +50,24 @@ square root gives 0.5. The native verifier proves a constant integer case
 through three contributors and requires an exact weighted mean for a
 larger group of nonzero values. [Replay the data and inspect the plans](runtime_ut/README.md#standard-deviation-of-identical-integers)
 
+For four equal integer inputs, the first positive value that can produce
+a nonzero deviation in these reductions is **3,002,399,751,580,331**.
+Every smaller positive integer has an exactly representable triple.
+At this value, rounding the triple and dividing by three shifts the
+partial mean down by 0.5. Combining that partial with the fourth value
+gives M2 of 0.1875 and a sample deviation of **0.25**.
+
+On 16 shards, 256 groups of four copies each produced a maximum sample
+deviation of 0.25 in two runs per optimizer. A second statement with
+`HAVING STDDEV_SAMPLE(v) > 0` returned 89 and 78 groups under new RBO,
+and 87 and 64 under legacy. With three copies, or four copies of the
+integer immediately below the boundary, every run returned zero qualifying
+groups. A separate single-group layout also returned zero on all runs.
+Extracting the four rows of one affected group preserved the failure.
+Both optimizers returned 0.25 on that four-row seed and zero on another
+execution of the same seed. The two statements schedule their aggregates
+independently. [Run the four-row boundary case](runtime_ut/README.md#standard-deviation-of-identical-integers)
+
 ## A ColumnShard LIMIT of 4,294,967,297 can return just one row
 
 On December 3, a one-shard column table held three distinct IDs. Both
