@@ -15,7 +15,7 @@ from math import prod
 
 from . import decimal, smt
 from .bounds import column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
-from .group_cardinality import companion_group_rows
+from .group_cardinality import coefficient_filter_rejects, companion_group_rows
 from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral_arithmetic_finite_abs_bound
 from .types import (
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_ordered_type,
@@ -490,6 +490,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     measured_text = {}
     text_scan_factors = {}
     integral_magnitudes = {}
+    stored_integer_intervals = {}
     integral_divisors = {}
     converted_constants = {}
     disjunctions = {}
@@ -728,6 +729,19 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         if kind is None:
             return None
         return finite_bounds.get(source.columns[name], 10**kind.precision - 1)
+
+    def rejected_variance_group(group, source, intervals, count):
+        ranges = {}
+        for trait in group.aggregates:
+            if (not trait.state or trait.state.kind != "binary64_variance_v1"
+                    or trait.state.source_type not in INTEGER_TYPES):
+                continue
+            field = source.columns[trait.input]
+            low, end = integer_bounds(trait.state.source_type)
+            lo, hi = stored_integer_intervals.get(field, (low, end - 1))
+            start, stop = intervals.get(field, (low, end))
+            ranges[trait.input] = max(lo, start), min(hi, stop - 1)
+        return bool(ranges) and coefficient_filter_rejects(snapshot.plan, nodes, group, ranges, count)
 
     def finite_sum_bound(source, node_id, name):
         bound = finite_bound(source, node_id, name)
@@ -1210,6 +1224,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 field_domain_sizes[value] = high - low
                 interval = column_integer_range(row_bound, table, name)
                 if interval is not None:
+                    stored_integer_intervals[value] = interval
                     field_domain_sizes[value] = interval[1] - interval[0] + 1
                     integral_magnitudes[value] = max(abs(interval[0]), abs(interval[1]))
                     converted = _common_rounded_integer(*interval)
@@ -1453,6 +1468,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             if before_evaluation:
                 source = replace(source, max_rows=product_bound(source))
             keys = frozenset(source.columns[key] for key in node.keys)
+            rejected = None
             if before_evaluation:
                 assumed_maximum = None
                 if group_limits is not None:
@@ -1521,6 +1537,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     if (bound_root is not None or t.state is None or t.state.kind not in
                             {"binary64_variance_v1", "integral_double_v1"}):
                         raise _OutsideAlgebra
+                    if not t.unwrap and not t.distinct:
+                        if rejected is None:
+                            limit = source.max_rows if group_maximum is None else group_maximum
+                            rejected = rejected_variance_group(node, source, intervals, limit)
+                        if rejected:
+                            continue
                     if node.id not in companion_bounds:
                         companion = companion_group_rows(snapshot.plan, nodes, node, schemas)
                         if companion is not None:
@@ -1537,7 +1559,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             # group, including its NULL members. A keyless aggregate always
             # produces a row, so no input predicate moves across it.
             domain, moved = separate_field_predicates(source.bag(), keys.intersection(equality_types))
-            group = intern(("group", domain, keys))
+            # Only identify two uses of the relaxed aggregate when both
+            # endpoint paths independently established that every group fails HAVING.
+            group = intern(("filtered group" if rejected else "group", domain, keys))
 
             def group_key(name):
                 value = source.columns[name]
