@@ -30,6 +30,7 @@ from .ir import (
     SortOrder,
     _total_probe_expression,
     checked_concat_corridor,
+    plan_node_inputs,
     query_parameters,
 )
 from .relation import (
@@ -393,6 +394,7 @@ def build_transformation_pair_problem(
     *,
     observation_snapshot: Snapshot | ResultObservation,
     boundary_observer: BoundaryObserver | None = None,
+    native_context_prover: Callable[[], bool] | None = None,
 ) -> Problem:
     """Compare two boundaries under the original logical query's observation.
 
@@ -406,6 +408,7 @@ def build_transformation_pair_problem(
         return _build_problem(before, after, row_bound, timeout_ms, None, None, None, boundary_observer, None,
                               separate_stage_choices=True, observed_order=observation_snapshot.ordered,
                               result_observation=observation_snapshot,
+                              native_context_prover=native_context_prover,
                               allow_logical_terminal=True, allow_endpoint_bag_probe=True)
     if observation_snapshot.stage_graph is not None:
         raise VerificationError("transformation-pair observation requires a logical initial snapshot")
@@ -414,6 +417,7 @@ def build_transformation_pair_problem(
         # Reuse its observation kind without sharing choices between the two runs.
         return _build_problem(before, after, row_bound, timeout_ms, None, None, None,
                               boundary_observer, None, separate_stage_choices=True, allow_endpoint_bag_probe=True,
+                              native_context_prover=native_context_prover,
                               allow_logical_terminal=True,
                               observed_order=False if before.unordered_result else None)
     before, after, observation_snapshot = _problem_snapshots((before, after, observation_snapshot))
@@ -434,6 +438,15 @@ def build_transformation_pair_problem(
         raise VerificationError(f"observation snapshot is incompatible with pair output: {error}") from error
     observed_order = False
     if _row_local_table(observation_snapshot) is None:
+        if boundary_observer is None and native_context_prover is not None:
+            # Contextual equality preserves both observations. Compatibility
+            # with the original output was validated above; materializing the
+            # anchor just to choose one of the two would add no obligation.
+            problem = _native_context_problem(before, after, row_bound, timeout_ms, native_context_prover,
+                                              "bag_and_sequence")
+            if problem is not None:
+                return problem
+            native_context_prover = None
         try:
             script = smt.Script(timeout_ms)
             scalar = ScalarEncoder(script, semantic_mode=observation_snapshot.semantic_mode)
@@ -449,6 +462,7 @@ def build_transformation_pair_problem(
     return _build_problem(
         before, after, row_bound, timeout_ms, None, None, None,
         boundary_observer, None, separate_stage_choices=True, observed_order=observed_order,
+        native_context_prover=native_context_prover,
         allow_logical_terminal=True, allow_endpoint_bag_probe=True,
     )
 
@@ -799,6 +813,7 @@ def _build_problem(
     allow_terminal_order_certificate: bool = False,
     allow_logical_terminal: bool = False,
     allow_endpoint_bag_probe: bool = False,
+    native_context_prover: Callable[[], bool] | None = None,
 ) -> Problem:
     before, after = _problem_snapshots((before, after), required_mode=result_observation.semantic_mode if result_observation else None)
     before_validated, after_validated = _validate_pair(before, after, row_bound)
@@ -868,6 +883,12 @@ def _build_problem(
                 return problem
             observation = "bag" if original_observed_order is False else ("sequence" if logical is not None else proof_order)
             return replace(problem, observation_kind=observation, proof_method=proof_method)
+        if native_context_prover is not None and boundary_observer is None:
+            observation = ("bag" if original_observed_order is False else
+                           "sequence" if original_observed_order is True or logical is not None else "bag_and_sequence")
+            problem = _native_context_problem(*originals, row_bound, timeout_ms, native_context_prover, observation)
+            if problem is not None:
+                return problem
         database_bound = row_bound
         if (allow_logical_terminal and separate_stage_choices and logical is None and observed_order is not True
                 and boundary_observer is None and (row_bound if isinstance(row_bound, int) else row_bound.default) > 1):
@@ -956,6 +977,24 @@ def _build_problem(
         return replace(problem, observation_kind="sequence" if sequence else "bag",
                        proof_method=proof_method)
     return problem
+
+
+def _native_context_problem(before, after, row_bound, timeout_ms, prover, observation):
+    if len(before.plan.nodes) != len(after.plan.nodes) or before.plan.root != after.plan.root:
+        return None
+    right = after.plan.node_map()
+    for node in before.plan.nodes:
+        other = right.get(node.id)
+        if type(node) is not type(other) or plan_node_inputs(node) != plan_node_inputs(other):
+            return None
+    if not prover():
+        return None
+    script = smt.Script(timeout_ms)
+    scalar = ScalarEncoder(script, semantic_mode=before.semantic_mode)
+    scalar.register_parameters(query_parameters(before))
+    scalar.register_parameters(query_parameters(after))
+    problem = _certified_problem(before, row_bound, script, scalar, "native_constant_context")
+    return replace(problem, observation_kind=observation)
 
 
 def _certified_problem(snapshot, row_bound, script, scalar, method):

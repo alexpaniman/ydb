@@ -65,8 +65,10 @@ def main(arguments=None):
     if arguments[:1] == ["verify"]:
         from functools import partial
         from rbo_verifier.cli import main as verify
+        from .constant_context import check_files
         return verify([*arguments[1:], "--diagnostic-transformation-pair"], native_loader=load_for_verification,
-                      native_observation_loader=partial(load_for_verification, observation=True))
+                      native_observation_loader=partial(load_for_verification, observation=True),
+                      native_context_prover=check_files)
     if arguments[:1] == ["verify-endpoint"]:
         from functools import partial
         from rbo_verifier.cli import main as verify
