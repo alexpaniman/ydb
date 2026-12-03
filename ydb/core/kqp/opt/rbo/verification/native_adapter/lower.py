@@ -81,6 +81,7 @@ class Lowerer:
         self.raw = self.archive.raw
         self.endpoint = endpoint
         self.execution = self.raw.get("execution") if endpoint else None
+        self.unstaged_filtered_reads = set()
         self.stage_expansions = {}
         self.read_directions = {}
         self.handlers = DEFAULT_SCALAR_HANDLERS if scalar_handlers is None else scalar_handlers
@@ -754,7 +755,8 @@ class Lowerer:
         self.reachable.add(node_id)
         kind = node["kind"]
         if self.execution is None:
-            require(node["complete"] and node["stage_id"] is None and not node["physical_properties_present"],
+            require((node["complete"] or node_id in self.unstaged_filtered_reads)
+                    and node["stage_id"] is None and not node["physical_properties_present"],
                     "incomplete or physically assigned operator")
         else:
             require(kind in {"Root", "Read", "EmptySource", "Map", "Filter", "Join", "Aggregate", "Window", "Replicate", "Sort", "TopSort", "Limit", "UnionAll"},
@@ -812,13 +814,24 @@ class Lowerer:
                 residual = semantic.get("predicate")
                 semantic["predicate"] = ranges if residual is None else {"kind": "and", "args": [ranges, residual]}
         elif kind == "Read":
-            keys(fields, {"storage_type", "sort_direction", "table_identity", "columns", "has_range_info"})
+            filtered = node_id in self.unstaged_filtered_reads
+            ranged = boolean(fields["has_range_info"])
+            if not (filtered and ranged):
+                keys(fields, {"storage_type", "sort_direction", "table_identity", "columns", "has_range_info"})
             require(type(fields["storage_type"]) is int and fields["storage_type"] in {1, 2}, "unreviewed storage type")
             require(type(fields["sort_direction"]) is int and fields["sort_direction"] == 0,
                     "ordered native reads need a separate contract")
-            require(fields["has_range_info"] is False, "read ranges need a separate adapter")
             roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
-            require(all(roles[key] is None for key in roles if key != "table"), "pushed reads are unsupported")
+            if filtered:
+                # The column source consumes GetRanges() and OlapFilterLambda.
+                # LiteralRange is an override for row storage only. OriginalPredicate
+                # records the optimizer's input and is never executed by this source.
+                require(fields["storage_type"] == 2 and roles["limit"] is None and "require_sorted_read" not in fields
+                        and ranged == (roles["ranges"] is not None) and (ranged or roles["literal_range"] is None)
+                        and (ranged or roles["olap_filter"] is not None), "unsupported unstaged storage read")
+            else:
+                require(not ranged and all(roles[key] is None for key in roles if key != "table"),
+                        "unexpected pushdown on a complete base read")
             table = self.tables.get(fields["table_identity"])
             require(table is not None, "read table absent from catalog")
             catalog_columns = {column["name"]: column for column in table["columns"]}
@@ -839,6 +852,18 @@ class Lowerer:
                 first.setdefault(item["source"], item["output"])
             semantic = {"id": node_id, "op": "scan", "table": table["name"], "columns": columns, "pushed_limit": None,
                         "storage": "row" if fields["storage_type"] == 1 else "column"}
+            if filtered:
+                require(len(first) == len(columns), "filtered read needs distinct storage column bindings")
+                predicates = []
+                if ranged:
+                    hidden = [{"source": key, "output": f"$rbo_scan_predicate_{i}"} for i, key in
+                              enumerate(table.get("primary_key", [])[:uint(fields["range_used_prefix_len"])]) if key not in first]
+                    if hidden:
+                        semantic["predicate_columns"] = hidden
+                    predicates.append(column_range(self, node, semantic, table))
+                if roles["olap_filter"] is not None:
+                    predicates.append(olap_filter(self, node, schema))
+                semantic["predicate"] = predicates[0] if len(predicates) == 1 else {"kind": "and", "args": predicates}
             if len(first) != len(columns):
                 unique = [{"source": name, "output": iu} for name, iu in first.items()]
                 scan = self.internal_node({**semantic, "columns": unique}, {iu: schema[iu] for iu in first.values()})
@@ -847,7 +872,8 @@ class Lowerer:
         elif kind == "Filter":
             keys(fields, {"partially_pushed_down"})
             if boolean(fields["partially_pushed_down"]):
-                require(self.execution is not None, "partially pushed filters require the captured storage predicate")
+                require(self.execution is not None or children[0] in self.unstaged_filtered_reads,
+                        "partially pushed filters require the captured storage predicate")
             roles = self.roles(node, {"predicate"})
             predicate = self.expression(roles["predicate"], source, node_id)
             require(predicate.type == "Bool", "filter predicate must be Bool")
@@ -972,9 +998,7 @@ class Lowerer:
     def prepare(self):
         if "execution_error" in self.raw:
             raise AdapterError(f"native stage capture failed: {self.raw['execution_error']}")
-        require((self.raw["logical_complete"] or self.execution is not None)
-                and self.raw["catalog_complete"] and "catalog_error" not in self.raw,
-                "incomplete native capture/catalog")
+        require(self.raw["catalog_complete"] and "catalog_error" not in self.raw, "incomplete native catalog")
         require(not any(self.raw[key] for key in ("pg_syntax", "with_effects", "with_returning")),
                 "effectful or Pg capture is unsupported")
         graph = self.raw["stage_graph"]
@@ -982,6 +1006,13 @@ class Lowerer:
         if self.execution is None:
             require(not self.raw["stage_graph_present"] and graph["complete"] is False and
                     graph["stage_ids"] == [] and graph["connections"] == [], "stage descriptors cannot be erased")
+            if not self.raw["logical_complete"]:
+                incomplete = [node for node in self.archive.operators.values() if not node["complete"]]
+                require(incomplete, "incomplete logical capture without an identified operator")
+                for node in incomplete:
+                    require(node["kind"] == "Read" and node["stage_id"] is None and not node["physical_properties_present"],
+                            f"incomplete native {node['kind']} at {node['id']}: missing logical operator semantics")
+                self.unstaged_filtered_reads = {node["id"] for node in incomplete}
         else:
             require(not self.raw["subplans"] and set(self.execution["reads"]) ==
                     {n["id"] for n in self.archive.operators.values() if n["kind"] == "Read"},

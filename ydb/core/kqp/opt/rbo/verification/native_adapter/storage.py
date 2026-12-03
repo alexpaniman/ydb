@@ -217,18 +217,22 @@ def column_range(reader, node, scan, table):
         data, = args(just, "Just", 1)
         literals = expr_list(data, 1, 64)
         annotation = nodes[data]["type"]
-        expected = "Tuple<" + ",".join([column["type"]] * len(literals)) + ">"
-        require(annotation and annotation["kind"] == 2 and annotation["text"] == expected, "range tuple annotation differs")
         row, items = untyped_handler(select)
         selected = wrapper(items, "AsList", len(literals), len(literals))
-        values = []
+        values, types = [], []
+        key_low, key_end = integer_bounds(column["type"])
         for i, (nth, literal) in enumerate(zip(selected, literals)):
             target, index = args(nth, "Nth", 2)
             require(target == row and reader.atom(index) == str(i), "unexpected range tuple projection")
             value = reader.scalar(literal, None, {})
-            require(value.signature == (column["type"], False) and value.expression["kind"] == "literal",
-                    "range tuple must contain matching integer literals")
-            values.append(value.expression)
+            require(value.type in INTEGER_TYPES and not value.nullable and value.expression["kind"] == "literal",
+                    "range tuple must contain integer literals")
+            low, end = integer_bounds(value.type)
+            require(key_low <= low and end <= key_end, "range point requires a lossless integer conversion")
+            types.append(value.type)
+            values.append({**value.expression, "type": column["type"]})
+        require(len(set(types)) == 1 and annotation and annotation["kind"] == 2
+                and annotation["text"] == "Tuple<" + ",".join(types) + ">", "range tuple annotation differs")
         collection, body = untyped_handler(present)
         guard, full, union = args(body, "IfStrict", 3)
         length, threshold = args(guard, ">", 2)
@@ -285,7 +289,7 @@ def column_range(reader, node, scan, table):
 
 
 def olap_filter(reader, node, schema):
-    """Interpret a ColumnShard filter whose condition is a scalar YQL kernel."""
+    """Interpret the captured ColumnShard Boolean comparisons and scalar YQL kernels."""
     roles = reader.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
     nodes = reader.archive.expressions
 
@@ -304,8 +308,6 @@ def olap_filter(reader, node, schema):
         if struct not in structs:
             members = children(struct, "Callable", "StructType", untyped=False)
             annotation = nodes[struct]["type"]
-            require(annotation and annotation["kind"] == 9 and annotation["text"] == f"Type<{node['type']['item']['text']}>",
-                    "OLAP kernel struct differs from the read type")
             declared = {}
             for member in members:
                 field, descriptor = children(member, "List", arity=2, untyped=False)
@@ -313,11 +315,52 @@ def olap_filter(reader, node, schema):
                 require(field not in declared, "duplicate OLAP kernel field")
                 declared[field] = reader.descriptor(descriptor, require_annotation=True)
             require(declared == schema, "OLAP kernel struct differs from the read schema")
+            if node["type"] is not None:
+                row_name = node["type"]["item"]["text"]
+            else:
+                require(all(field.isascii() and field.isdecimal() for field in declared), "invalid untyped read IU")
+                fields = ",".join(f"'{field}':{name}{'?' if nullable else ''}" for field, (name, nullable) in declared.items())
+                row_name = f"Struct<{fields}>"
+            require(annotation and annotation["kind"] == 9 and annotation["text"] == f"Type<{row_name}>",
+                    "OLAP kernel struct differs from the read type")
             structs.add(struct)
         column = reader.atom(column_name)
         require(column in schema and schema[column][0] in STRING_TYPES | INTEGER_TYPES | {"Bool"},
                 "unsupported OLAP kernel column")
         return Scalar({"kind": "column", "column": column}, *schema[column])
+
+    operators = {"eq": "==", "neq": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
+
+    def operand(root):
+        term = nodes[root]
+        if term["kind"] == "Atom":
+            column = reader.atom(root)
+            require(column in schema, "unknown OLAP predicate column")
+            return Scalar({"kind": "column", "column": column}, *schema[column])
+        allowed = INTEGER_TYPES | STRING_TYPES | {"Bool"}
+        require(term["kind"] == "Callable" and unhex(term["content_hex"]) in allowed, "expected OLAP scalar literal")
+        scalar = reader.scalar(root, None, {})
+        require(scalar.expression["kind"] == "literal" and not scalar.nullable, "expected OLAP scalar literal")
+        return scalar
+
+    def binary(root, *, comparison_only=False):
+        op, lhs, rhs, descriptor = children(root, "List", arity=4)
+        name = reader.atom(op)
+        if name == "??" and not comparison_only:
+            left, right = binary(lhs, comparison_only=True), operand(rhs)
+            require(left.signature == ("Bool", True) and right.signature == ("Bool", False)
+                    and right.expression["kind"] == "literal", "invalid OLAP Boolean coalesce")
+            result = DEFAULT_SCALAR_HANDLERS["Coalesce"]("Coalesce", [left, right])
+        else:
+            require(name in operators, "unsupported OLAP binary predicate")
+            left, right = operand(lhs), operand(rhs)
+            require((left.type == right.type and left.type in INTEGER_TYPES | STRING_TYPES | {"Bool"})
+                    or (left.type in INTEGER_TYPES and right.type in INTEGER_TYPES
+                        and left.type.startswith("Uint") == right.type.startswith("Uint")), "unsupported OLAP comparison types")
+            call = operators[name]
+            result = DEFAULT_SCALAR_HANDLERS[call](call, [left, right])
+        require(reader.descriptor(descriptor) == result.signature, "OLAP predicate result descriptor disagrees")
+        return result
 
     remaining = 128
 
@@ -325,6 +368,8 @@ def olap_filter(reader, node, schema):
         nonlocal remaining
         remaining -= 1
         require(remaining >= 0 and depth <= 16, "OLAP kernel exceeds the condition budget")
+        if nodes[root]["kind"] == "List":
+            return binary(root).expression
         name = unhex(nodes[root]["content_hex"])
         if name in {"KqpOlapAnd", "KqpOlapOr"}:
             args = children(root, "Callable", name)

@@ -230,7 +230,7 @@ class AdapterTest(unittest.TestCase):
             op["complete"] = False
             if op["kind"] != "Root":
                 op["stage_id"] = 5
-        with self.assertRaisesRegex(AdapterError, "incomplete native"):
+        with self.assertRaisesRegex(AdapterError, "stage descriptors cannot be erased"):
             lower(f.raw)
         stage = {"id": "s0", "inputs": [], "nodes": ["o2", "o1", "o0"],
                  "outputs": [{"index": 0, "node": "o0"}], "source_storage": "column"}
@@ -365,6 +365,37 @@ class AdapterTest(unittest.TestCase):
                 with self.assertRaisesRegex(AdapterError, error):
                     lower(raw)
 
+    def test_unstaged_column_filter_uses_the_storage_program(self):
+        f = Fixture(nullable=True)
+        read = f.raw["operators"][2]
+        read.update(complete=False)
+        read["fields"]["storage_type"] = 2
+        f.raw["logical_complete"] = False
+        outer_filter = f.raw["operators"][1]
+        outer_filter["fields"]["partially_pushed_down"] = True
+        roles = {r["role"]: r for r in read["expressions"]}
+        roles["original_predicate"]["root"] = outer_filter["expressions"][0]["root"]
+        row = f.expr("Argument", "row")
+        args = f.expr("Arguments", children=[row])
+        comparison = f.expr("List", children=[f.expr("Atom", "eq"), f.expr("Atom", "1"), f.literal(7),
+                                               f.call("OptionalType", [f.descriptor("Bool")], None)])
+        fallback = f.call("Bool", [f.expr("Atom", "false")], data_type("Bool"))
+        predicate = f.expr("List", children=[f.expr("Atom", "??"), comparison, fallback, f.descriptor("Bool")])
+        body = f.call("KqpOlapFilter", [row, predicate], None)
+        roles["olap_filter"]["root"] = f.expr("Lambda", children=[args, body])
+        scan = next(n for n in lower(f.raw)["plan"]["nodes"] if n["op"] == "scan")
+        self.assertEqual(scan["predicate"]["kind"], "if_present")
+        self.assertEqual(scan["predicate"]["optional"]["left"], {"kind": "column", "column": "1"})
+        self.assertEqual(scan["predicate"]["optional"]["right"]["value"], 7)
+        for field in ("physical_properties_present", "stage_id"):
+            changed = copy.deepcopy(f.raw)
+            changed["operators"][2][field] = True if field == "physical_properties_present" else 1
+            with self.assertRaises(AdapterError):
+                lower(changed)
+        next(n for n in f.expressions if n["id"] == comparison)["children"][-1] = f.descriptor("Bool")
+        with self.assertRaisesRegex(AdapterError, "result descriptor"):
+            lower(f.raw)
+
     def test_native_column_range_interpreter_uses_the_captured_key_and_every_arm(self):
         from native_adapter.lower import Lowerer
         from native_adapter.storage import column_range
@@ -387,6 +418,21 @@ class AdapterTest(unittest.TestCase):
         nested = f.call("RangeIntersect", [union], None)
         root = f.call("RangeFinalize", [f.call("RangeMultiply", [cap, nested], None)], None)
         next(role for role in read["expressions"] if role["role"] == "ranges")["root"] = root
+        unassigned = copy.deepcopy(f.raw)
+        unassigned["catalog"]["tables"][0]["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
+        unassigned["logical_complete"] = False
+        unassigned["operators"][2]["complete"] = False
+        typed = lower(unassigned)
+        self.assertEqual(typed["plan"]["nodes"][0]["predicate"]["kind"], "or")
+        # A pruned key stays private to the scan's range even when the lambda
+        # and root transport only the other column.
+        unassigned["operators"][2]["fields"]["columns"].pop(0)
+        unassigned["operators"][2]["type"] = row_type({"1": f.scope["1"]})
+        unassigned["operators"][1]["type"] = row_type({"1": f.scope["1"]})
+        unassigned["operators"][0]["fields"]["columns"].pop(0)
+        hidden = lower(unassigned)["plan"]["nodes"][0]
+        self.assertEqual(hidden["predicate_columns"], [{"source": "k", "output": "$rbo_scan_predicate_0"}])
+        self.assertEqual(hidden["predicate"]["args"][1]["left"]["column"], "$rbo_scan_predicate_0")
         reader = Lowerer(NativeArchive(f.raw))
         value = column_range(reader, read, scan, table)
         self.assertEqual(value["kind"], "or")
