@@ -4060,15 +4060,34 @@ def _validate_positive_nullable_in_binding(
         )
 
 
-def _closed_probe_scan(root, nodes, virtual_columns):
-    """A closed base scan and aliases can be shared by every outer invocation."""
-    source = nodes[root]
-    while isinstance(source, Project) and all(
-        c.expression.kind == "column" and not c.error_on_null and not c.require_total
-        and c.require_at_most_one is None for c in source.columns
-    ) and source.id not in virtual_columns:
-        source = nodes[source.input]
-    return isinstance(source, Scan) and source.pushed_limit is None and source.predicate is None
+def _closed_probe_input(root, nodes, virtual_columns):
+    """Every invocation of these operators produces the same bag for the same database."""
+    pending, seen = [root], set()
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        if key in virtual_columns:
+            return False
+        source = nodes[key]
+        if isinstance(source, Scan):
+            if source.pushed_limit is not None or (source.predicate and not _total_probe_expression(source.predicate)):
+                return False
+        elif isinstance(source, Project) and all(
+            _total_probe_expression(c.expression) and not c.error_on_null and not c.require_total
+            and c.require_at_most_one is None for c in source.columns
+        ):
+            pending.append(source.input)
+        elif isinstance(source, Filter) and _total_probe_expression(source.predicate):
+            pending.append(source.input)
+        elif isinstance(source, Join) and source.kind in {"inner", "cross"} and _total_probe_expression(source.predicate):
+            pending.extend((source.left, source.right))
+        elif isinstance(source, UnionAll):
+            pending.extend(item.node for item in source.inputs)
+        elif not isinstance(source, EmptySource):
+            return False
+    return True
 
 
 def _total_probe_expression(expression):
@@ -5343,12 +5362,12 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 outer_schema = schemas[consumer.input]
                 predicate = subplan.predicate
                 predicate_schema = dict(schema)
-                total_scan_predicate = _closed_probe_scan(subplan.root, nodes, virtual_columns) and _total_probe_expression(predicate)
-                if not total_scan_predicate and len(subplan.dependencies) > 2:
+                total_probe = _closed_probe_input(subplan.root, nodes, virtual_columns) and _total_probe_expression(predicate)
+                if not total_probe and len(subplan.dependencies) > 2:
                     _fail(f"{path}.dependencies", "EXISTS over this input supports at most two outer dependencies")
                 correlations: list[tuple[str, str]] = []
                 two_dependencies = len(subplan.dependencies) == 2
-                if two_dependencies and not total_scan_predicate:
+                if two_dependencies and not total_probe:
                     for conjunct in _conjuncts(predicate):
                         columns = expression_columns(conjunct)
                         if sum(
@@ -5373,7 +5392,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                             f"outer column {dependency!r} collides with an inner column",
                         )
                     predicate_schema[dependency] = outer_column
-                    if total_scan_predicate:
+                    if total_probe:
                         continue
                     comparison_kind, inner_column = _direct_correlation(
                         predicate,
@@ -5391,7 +5410,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                             "EXISTS correlation column types must match exactly",
                         )
                     correlations.append((comparison_kind, inner_column))
-                if two_dependencies and not total_scan_predicate:
+                if two_dependencies and not total_probe:
                     if {kind for kind, _inner in correlations} != {"eq", "ne"}:
                         _fail(
                             f"{path}.predicate",
@@ -5444,11 +5463,11 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             outer_schema = schemas[consumer.input]
             if subplan.predicate is not None:
                 _unique(subplan.dependencies, f"{path}.dependencies")
-                # A closed scan of immutable rows is the same input for each probe.
+                # A closed deterministic bag is the same input for each probe.
                 # A limit, a throwing projection or a nested binding could require a
                 # fresh outcome for each consumer row and may not be shared this way.
-                if not _closed_probe_scan(subplan.root, nodes, virtual_columns):
-                    _fail(f"{path}.root", "correlated IN requires an unfiltered scan with column aliases")
+                if not _closed_probe_input(subplan.root, nodes, virtual_columns):
+                    _fail(f"{path}.root", "correlated IN requires a closed deterministic input")
                 deps = set(subplan.dependencies)
                 if not deps <= outer_schema.keys() or not deps.isdisjoint(schema):
                     _fail(f"{path}.dependencies", "missing or shadowed outer IN dependency")

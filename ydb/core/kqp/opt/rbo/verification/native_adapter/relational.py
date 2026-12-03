@@ -140,6 +140,15 @@ def infer_row(node, sources, registry):
         return {c["output"]: sources[0][c["expression"]["column"]] for c in mapping["columns"]}
     if kind == "DependentJoin":
         return sources[1] | sources[0]
+    if kind == "UnionAll":
+        result = {}
+        for item in array(fields["columns"]):
+            output, inputs = string(item["output"]), array(item["inputs"])
+            require(output not in result and len(inputs) == len(sources), "invalid untyped UnionAll mapping")
+            signatures = {source[string(name)] for source, name in zip(sources, inputs)}
+            require(len(signatures) == 1, "untyped UnionAll branches disagree on column type or nullability")
+            result[output], = signatures
+        return result
     if kind == "Join":
         left, right = sources
         join = fields["join_kind"]
