@@ -10,7 +10,7 @@ from typing import Callable, Iterator, Literal, Mapping, TypeAlias
 from . import aggregate as aggregate_kernel
 from . import decimal, floating, join as join_kernel, smt, sort_network, sort_strategy
 from . import window as window_kernel
-from .bounds import RowBound, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
+from .bounds import RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
 from .errors import RelationError
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import plan_node_inputs  # noqa: F401 - public traversal helper used by verifier callers
@@ -528,6 +528,18 @@ class Database:
                 witness_rows.append(WitnessRow(present, cells))
             self.relations[table.name] = Relation(table.columns, tuple(rows))
             self.witness[table.name] = tuple(witness_rows)
+            for column in table.columns:
+                cap = column_decimal_abs_sum(row_bound, table, column.name)
+                if cap is None:
+                    continue
+                amounts = []
+                for row in rows:
+                    cell = row.values[column.name]
+                    active = smt.and_(row.present, smt.not_(cell.is_null))
+                    magnitude = smt.ite(smt.lt(cell.value, smt.ZERO), smt.sub(smt.ZERO, cell.value), cell.value)
+                    script.assert_global(smt.or_(smt.not_(active), smt.lt(magnitude, smt.int_value(decimal.INF))))
+                    amounts.append(smt.ite(active, magnitude, smt.ZERO))
+                script.assert_global(smt.not_(smt.lt(smt.int_value(cap), smt.add(*amounts))))
             for dependency in table_dependencies(row_bound, table):
                 # A function enforces agreement between every pair of eligible
                 # rows with one constraint per slot. The exclusive upper bound

@@ -164,7 +164,8 @@ def main(arguments, load_endpoint):
         with _construction_deadline(options.construction_timeout_ms):
             pairs, metadata = load_capture(options.capture, load_endpoint)
             tables = _union_catalog(pairs)
-            bound = resolve_table_bounds(options.rows, options.table_rows, tables, options.integer_range, options.determines, options.max_text_bytes, options.max_key_rows)
+            bound = resolve_table_bounds(options.rows, options.table_rows, tables, options.integer_range, options.determines,
+                                         options.max_text_bytes, options.max_key_rows, options.max_decimal_abs_sum)
         report = find_inputs(pairs, tables, bound, options.solver, options.timeout_ms, options.construction_timeout_ms)
         print(json.dumps({**metadata, **report}, sort_keys=True))
         return 2 if report["status"] == "UNKNOWN" else 0

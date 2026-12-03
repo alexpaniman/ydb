@@ -71,6 +71,8 @@ def add_input_restrictions(result):
                         help="cap rows per tuple of key values in a base table, grouping NULLs together (repeatable)")
     result.add_argument("--max-text-bytes", action="append", default=[], metavar="TABLE.COLUMN=BYTES",
                         help="assume each present non-NULL String or Utf8 value fits in this many bytes (repeatable)")
+    result.add_argument("--max-decimal-abs-sum", action="append", default=[], metavar="TABLE.COLUMN=N",
+                        help="require finite non-NULL Decimal inputs whose absolute scaled integers sum to at most N (repeatable)")
     result.add_argument("--determines", action="append", default=[], metavar="TABLE:KEY[,KEY...]=COLUMN",
                         help="assume matching non-NULL integer keys determine one nullable integer value (repeatable)")
 
@@ -204,6 +206,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
                           for requested, field in ((options.integer_range, "integer_ranges"),
                                                    (options.max_text_bytes, "max_text_bytes"),
                                                    (options.max_key_rows, "key_row_bounds"),
+                                                   (options.max_decimal_abs_sum, "max_decimal_abs_sum"),
                                                    (options.determines, "functional_dependencies")))):
                 results[bound] = {**witness, "row_bound": bound, "witness_row_bound": witness["row_bound"]}
                 if options.table_rows:
@@ -223,7 +226,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
     observation_options = {} if observer is None else {"boundary_observer": observer}
     bound = options.rows
-    restricted = options.table_rows or options.integer_range or options.determines or options.max_text_bytes or options.max_key_rows
+    restricted = (options.table_rows or options.integer_range or options.determines or options.max_text_bytes
+                  or options.max_key_rows or options.max_decimal_abs_sum)
     observation_metadata: dict[str, object] = {}
     try:
         with _construction_deadline(options.construction_timeout_ms):
@@ -260,7 +264,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             if restricted:
                 try:
                     bound = resolve_table_bounds(bound, options.table_rows, _union_catalog(pairs),
-                                                 options.integer_range, options.determines, options.max_text_bytes, options.max_key_rows)
+                                                 options.integer_range, options.determines, options.max_text_bytes,
+                                                 options.max_key_rows, options.max_decimal_abs_sum)
                 except ValueError as error:
                     return 2, _scoped({"status": "INVALID_ARGUMENT", "reason": str(error)}, comparison_scope)
                 observation_metadata.update(bound_json(bound))
@@ -301,6 +306,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             **({"requested_integer_ranges": options.integer_range} if options.integer_range and "integer_ranges" not in observation_metadata else {}),
             **({"requested_key_row_bounds": options.max_key_rows}
                if options.max_key_rows and "key_row_bounds" not in observation_metadata else {}),
+            **({"requested_max_decimal_abs_sum": options.max_decimal_abs_sum}
+               if options.max_decimal_abs_sum and "max_decimal_abs_sum" not in observation_metadata else {}),
             **({"requested_max_text_bytes": options.max_text_bytes}
                if options.max_text_bytes and "max_text_bytes" not in observation_metadata else {}),
             **({"requested_functional_dependencies": options.determines}
