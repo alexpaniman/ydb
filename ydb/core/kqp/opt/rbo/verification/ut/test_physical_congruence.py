@@ -7,7 +7,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, physical_cong
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, EmptySource, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput,
+    Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, EmptySource, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput,
     SnapshotError, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, Table, UnionAll, UnionInput, UniqueKey, parse_snapshot,
 )
 from .test_join import SOLVER, _snapshot
@@ -547,16 +547,15 @@ class EndpointCongruenceTest(unittest.TestCase):
             with self.subTest(count=count, offset=offset):
                 self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
 
-    def test_grouped_padded_lanes_prove_group_presence_before_unwrapping(self):
+    def padded_lanes(self, statistic):
         base = _snapshot(unique=False)
         table = Table("L", (Column("k", "Int64", True), Column("v", "Int64", False)), ())
         scan = Scan("scan", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None, storage="column")
         count = AggregateTrait("k", "count", "n", "Uint64", False, False, False)
-        minimum = AggregateTrait("v", "min", "m", "Int64", False, False, False)
-        group = Aggregate("group", scan.id, ("k",), (count, minimum), "undefined", False)
+        group = Aggregate("group", scan.id, ("k",), (count, statistic), "undefined", False)
         before = replace(base, tables=(table,), plan=Plan((scan, group), group.id, ("k", "n", "m"), ()))
         null_n = Expr("null", result_type="Uint64", nullable=True)
-        null_m = Expr("null", result_type="Int64", nullable=True)
+        null_m = Expr("null", result_type=statistic.output_type, nullable=True)
         true = Expr("literal", result_type="Bool", nullable=False, value=True)
 
         def padded(field, absent):
@@ -565,14 +564,14 @@ class EndpointCongruenceTest(unittest.TestCase):
         key = Projection("k", Expr("column", column="k"))
         left = replace(group, id="partial_n", phase="intermediate", aggregates=(replace(count, output="c"),))
         right_scan = replace(scan, id="copy")
-        right = replace(group, id="partial_m", phase="intermediate", input=right_scan.id, aggregates=(replace(minimum, output="v0"),))
+        right = replace(group, id="partial_m", phase="intermediate", input=right_scan.id, aggregates=(replace(statistic, output="v0"),))
         a = Project("a", left.id, (key, Projection("a1", padded("c", null_n)), Projection("a2", null_m)), True)
         b = Project("b", right.id, (key, Projection("b1", null_n), Projection("b2", padded("v0", null_m))), True)
         union = UnionAll("both", (UnionInput(a.id, ("k", "a1", "a2")), UnionInput(b.id, ("k", "b1", "b2"))),
                          ("k", "counts", "mins"), False)
         final = replace(group, id="merged", input=union.id, keys=("k",), phase="final", aggregates=(
             replace(count, function="sum", input="counts", output_nullable=True),
-            replace(minimum, input="mins", output_nullable=True)))
+            replace(statistic, input="mins", output_nullable=True)))
         checked = Project("checked", final.id, tuple(Projection(name, Expr("column", column=name),
                           error_on_null=name != "k", require_total=name != "k") for name in ("k", "n", "m")), True)
         stages = (stage("x", [scan.id, left.id, a.id], storage="column"), stage("y", [right_scan.id, right.id, b.id], storage="column"),
@@ -581,9 +580,26 @@ class EndpointCongruenceTest(unittest.TestCase):
         graph = StageGraph("root", stages, edges)
         plan = Plan((scan, left, a, right_scan, right, b, union, final, checked), checked.id, ("k", "n", "m"), ())
         after = replace(before, plan=plan, stage_graph=graph)
+        return before, after
+
+    def test_grouped_padded_average_uses_the_bound_on_its_original_input(self):
+        average = AggregateTrait("v", "avg", "m", "Double", False, False, False,
+                                 AverageStateType("Double", "Uint64", False, "integral_double_v1", "Int64", 2))
+        before, after = self.padded_lanes(average)
+        before, after = (replace(s, semantic_mode=BINARY64_SEMANTIC_MODE) for s in (before, after))
+        for cap, proved in ((None, False), (2, True), (3, False)):
+            with self.subTest(cap=cap):
+                self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after),
+                                                                     10**18, initial_group_limit=cap), proved)
+
+    def test_grouped_padded_lanes_prove_group_presence_before_unwrapping(self):
+        before, after = self.padded_lanes(AggregateTrait("v", "min", "m", "Int64", False, False, False))
+        plan = after.plan
+        right_scan, right = plan.node_map()["copy"], plan.node_map()["partial_m"]
+        false = Expr("literal", result_type="Bool", nullable=False, value=False)
         self.assertTrue(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18))
         self.compare((before, after), "VERIFIED_BOUNDED", proved=True)
-        for changed in (replace(right_scan, predicate=replace(true, value=False)),
+        for changed in (replace(right_scan, predicate=false),
                         replace(right, aggregates=(replace(right.aggregates[0], function="max"),))):
             mutant = replace(after, plan=replace(plan, nodes=tuple(changed if n.id == changed.id else n for n in plan.nodes)))
             self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(mutant), 2))
