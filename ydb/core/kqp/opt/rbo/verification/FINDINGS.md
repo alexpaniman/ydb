@@ -393,6 +393,16 @@ The 32-, 64- and 1,024-row prefixes also produced differences. The offline
 checker found unequal arithmetic reductions of the complete 100,000-row UserID
 histogram. [Native replay](runtime_ut/README.md#clickbench-q4-on-the-checked-in-fixture)
 
+The full-fixture native replay imported all 105 columns and all 100,000
+distinct primary keys. The exact sum of UserID was −75,881,158,968,561,293,884,813
+in the CSV and in both YDB tables. In ten executions per optimizer, the
+original Q4 returned ten distinct binary64 averages with new RBO and
+eight with legacy. The observed range across these twenty runs spanned
+28,032, or 219 binary64 steps. A separate profiled execution read
+100,000 rows in each mode. The final new-RBO aggregate consumed five
+partial rows and the legacy aggregate consumed six. Repeating the entire
+import and the ten executions gave nine distinct averages in each mode.
+
 ## Three finite Decimal values change HAVING membership
 
 Let M be the largest finite Decimal(35,0), $10^{35}-1$. The three rows

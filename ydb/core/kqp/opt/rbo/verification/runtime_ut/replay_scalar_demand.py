@@ -48,11 +48,16 @@ COLUMN_LIMITS = {
 VARIANCE_CASES = ("constant_variance", "constant_variance_frontier")
 
 
-def clickbench_q4_inputs(count):
+def clickbench_q4_setup():
     schema = (BENCHMARK / "schema/clickbench.sql").read_text()
     fields = re.findall(r"^\s+(\w+)\s+(\w+)\s+NOT NULL", schema, flags=re.MULTILINE)
     schema = schema.replace("\n);", "\n) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=16);")
     query = "PRAGMA YqlSelect = 'force';\n" + (BENCHMARK / "yql-clickbench/q4.yql").read_text()
+    return schema, query, fields, ROOT / "ydb/tests/functional/clickbench/data/hits.csv"
+
+
+def clickbench_q4_inputs(count):
+    schema, query, fields, fixture = clickbench_q4_setup()
 
     def literal(scalar_type, value):
         if scalar_type in {"String", "Bytes"}:
@@ -65,7 +70,6 @@ def clickbench_q4_inputs(count):
             return f'Date("{value}")'
         return str(int(value)) + {"Int16": "s", "Int32": "", "Int64": "l"}[scalar_type]
 
-    fixture = ROOT / "ydb/tests/functional/clickbench/data/hits.csv"
     with fixture.open(encoding="latin-1", newline="") as stream:
         rows = ["(" + ",".join(literal(t, v) for (_, t), v in zip(fields, row, strict=True)) + ")"
                 for row in islice(csv.reader(stream, strict=True), count)]
