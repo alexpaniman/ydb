@@ -14,7 +14,7 @@ from functools import cache
 from math import prod
 
 from . import decimal, smt
-from .bounds import column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
+from .bounds import column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
 from .group_cardinality import coefficient_filter_rejects, companion_group_rows
 from .integral_average import group_profile, integral_average_input, rounded_integer
 from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral_arithmetic_finite_abs_bound
@@ -831,6 +831,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     # In a product each occurrence can repeat at most once
                     # per tuple of rows from the other factors.
                     copies = prod(factor_bounds.get(f, decimal.INF) for f in source.factors if f != factor)
+                    if before_evaluation and copies > 1 and len(source.factors) > 1 and source.predicates:
+                        # Fix the contributing row. Joins to unique keys
+                        # still supply at most one copy through each lookup.
+                        copies = min(copies, joined_row_bound(source, fixed_factor=factor))
                     upper = min(upper, amount * copies)
             if value in sum_bound_terms:
                 upper = min(upper, sum(total(v, finite_bounds[v]) for v in sum_bound_terms[value]))
@@ -1336,6 +1340,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 kind = decimal.parse_type(declared[c.source].type)
                 if kind is not None:
                     finite_bounds[rows.columns[c.output]] = 10**kind.precision - 1
+                    cap = column_decimal_abs_sum(row_bound, table, c.source)
+                    if cap is not None:
+                        value = rows.columns[c.output]
+                        finite_bounds[value] = min(finite_bounds[value], cap)
+                        finite_totals[factor, value] = cap
             key_limits = table_key_row_bounds(row_bound, table)
             # Even a key column omitted by this projection has a single
             # value per base row. Its finite domain bounds the multiplicity
@@ -1587,6 +1596,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 # Later joins to unique dimension keys can use those values without
                 # assuming that any key of either input survives the outer join.
                 factor_bounds[join] = rows.max_rows
+                factor_fields[join] = tuple(projected.values())
                 if schemas is not None:
                     owners.update({value: (join, schemas[node.id][name].type) for name, value in projected.items()
                                    if schemas[node.id][name].type in INTEGER_TYPES})
@@ -1823,6 +1833,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             # Fixing a union or group row fixes each of its fields. It can
             # determine a unique row of another factor without a key of its own.
             factor, = rows.factors
+            factor_fields[factor] = tuple(rows.columns.values())
             # A predicate lifted onto a grouped row can restrict this observed
             # bag to one key without restricting the unfiltered group factor.
             factor_bounds[factor] = (group_bound(source.max_rows, keys, domain[1])

@@ -5,6 +5,7 @@ import re
 from types import MappingProxyType
 from typing import Mapping
 
+from . import decimal
 from .ir import Table, decode_table_identity
 from .types import STRING_TYPES, integer_bounds
 
@@ -35,6 +36,7 @@ class TableRowBounds:
     dependencies: tuple[FunctionalDependency, ...] = ()
     text_byte_limits: Mapping[tuple[str, str], int] = field(default_factory=dict)
     key_row_bounds: tuple[KeyRowBound, ...] = ()
+    decimal_abs_sums: Mapping[tuple[str, str], int] = field(default_factory=dict)
 
     def __post_init__(self):
         if type(self.default) is not int or self.default < 0:
@@ -45,6 +47,9 @@ class TableRowBounds:
         if any(type(n) is not int or not 0 <= n < 2**32 for n in self.text_byte_limits.values()):
             raise ValueError("text byte limits must fit a Uint32")
         object.__setattr__(self, "text_byte_limits", MappingProxyType(dict(self.text_byte_limits)))
+        if any(type(n) is not int or n < 0 for n in self.decimal_abs_sums.values()):
+            raise ValueError("Decimal absolute sums must be nonnegative scaled integers")
+        object.__setattr__(self, "decimal_abs_sums", MappingProxyType(dict(self.decimal_abs_sums)))
         intervals = {}
         for key, (low, high) in self.integer_ranges.items():
             if type(low) is not int or type(high) is not int or high < low:
@@ -95,7 +100,8 @@ def table_rows(bound: RowBound, table: Table) -> int:
 def bound_json(bound: RowBound) -> dict:
     if isinstance(bound, TableRowBounds):
         result = {"row_bound": bound.default}
-        if bound.caps or not (bound.integer_ranges or bound.dependencies or bound.text_byte_limits or bound.key_row_bounds):
+        if bound.caps or not (bound.integer_ranges or bound.dependencies or bound.text_byte_limits
+                              or bound.key_row_bounds or bound.decimal_abs_sums):
             result["table_row_bounds"] = dict(bound.caps)
         if bound.integer_ranges:
             result["integer_ranges"] = [
@@ -108,6 +114,9 @@ def bound_json(bound: RowBound) -> dict:
         if bound.key_row_bounds:
             result["key_row_bounds"] = [{"table": k.table, "columns": list(k.columns), "max": k.maximum}
                                         for k in bound.key_row_bounds]
+        if bound.decimal_abs_sums:
+            result["max_decimal_abs_sum"] = [{"table": t, "column": c, "max_scaled": n}
+                                             for (t, c), n in sorted(bound.decimal_abs_sums.items())]
         if bound.dependencies:
             result["functional_dependencies"] = [
                 {"table": d.table, "columns": list(d.columns), "determines": d.dependent}
@@ -129,6 +138,12 @@ def column_text_limit(bound: RowBound, table: Table, column: str) -> int | None:
     return None
 
 
+def column_decimal_abs_sum(bound: RowBound, table: Table, column: str) -> int | None:
+    if isinstance(bound, TableRowBounds):
+        return bound.decimal_abs_sums.get((table.derived_from or table.name, column))
+    return None
+
+
 def table_dependencies(bound: RowBound, table: Table) -> tuple[FunctionalDependency, ...]:
     if isinstance(bound, TableRowBounds):
         return tuple(d for d in bound.dependencies if d.table == (table.derived_from or table.name))
@@ -142,7 +157,7 @@ def table_key_row_bounds(bound: RowBound, table: Table) -> tuple[KeyRowBound, ..
 
 
 def resolve_table_bounds(default: int, specifications: list[str], tables, integer_ranges=(), dependencies=(),
-                         text_byte_limits=(), key_row_bounds=()) -> TableRowBounds:
+                         text_byte_limits=(), key_row_bounds=(), decimal_abs_sums=()) -> TableRowBounds:
     aliases = {}
     catalog = {}
     for table in tables:
@@ -207,6 +222,20 @@ def resolve_table_bounds(default: int, specifications: list[str], tables, intege
         if key in text_limits:
             raise ValueError(f"--max-text-bytes repeats column {qualified!r}")
         text_limits[key] = int(width)
+    sums = {}
+    for specification in decimal_abs_sums:
+        qualified, _, maximum = specification.rpartition("=")
+        name, _, column = qualified.rpartition(".")
+        if not name or not column or not re.fullmatch(r"[0-9]+", maximum):
+            raise ValueError("--max-decimal-abs-sum requires TABLE.COLUMN=NONNEGATIVE_SCALED_INTEGER")
+        table = base_table(name, "--max-decimal-abs-sum")
+        declaration = table.column_map().get(column)
+        if declaration is None or not decimal.is_type(declaration.type):
+            raise ValueError(f"--max-decimal-abs-sum requires a Decimal column, got {qualified!r}")
+        key = table.name, column
+        if key in sums:
+            raise ValueError(f"--max-decimal-abs-sum repeats column {qualified!r}")
+        sums[key] = int(maximum)
     key_limits = {}
     for specification in key_row_bounds:
         qualified, _, maximum = specification.rpartition("=")
@@ -242,4 +271,4 @@ def resolve_table_bounds(default: int, specifications: list[str], tables, intege
             raise ValueError(f"--determines repeats dependency {specification!r}")
         resolved.add(dependency)
     return TableRowBounds(default, caps, intervals, tuple(sorted(resolved, key=lambda d: (d.table, d.columns, d.dependent))),
-                          text_limits, tuple(sorted(key_limits.values())))
+                          text_limits, tuple(sorted(key_limits.values())), sums)

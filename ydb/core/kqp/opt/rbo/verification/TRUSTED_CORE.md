@@ -914,6 +914,15 @@ one possible NULL to an explicit multiplicity cap or a NULLS NOT DISTINCT
 key. A NULLS DISTINCT key with an optional component gives no global
 capacity. GROUP BY also counts the NULL group when using a declared range.
 
+For `--max-decimal-abs-sum`, the shared symbolic database requires each
+present non-NULL cell of the named Decimal column to be finite. It bounds
+the sum of the absolute scaled coefficients over all such cells. The
+structural proof uses this as an upper bound on the same scan occurrence's
+contribution. Fixing a row fixes its exported fields, including those of a
+group, UNION ALL row or NULL-extended outer join row. Following true join
+equalities and unique keys then bounds how many copies of that row can
+contribute to a subsequent SUM. A self-join accounts for each occurrence.
+
 For Decimal SUM, disjoint groups partition the input's absolute finite
 contributions. In a one-to-one outer lookup, each matched subtotal can
 occur once and a missing match supplies NULL. The proof checks uniqueness

@@ -62,6 +62,34 @@ def ground(term, bindings):
 
 class UniqueConstraintTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_decimal_absolute_sum_counts_nonnull_present_rows_without_cancellation(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import bound_json, resolve_table_bounds
+
+        snap = parse_snapshot(document())
+        bound = resolve_table_bounds(2, [], snap.tables, decimal_abs_sums=["T.u=7"])
+        self.assertEqual(bound_json(bound)["max_decimal_abs_sum"], [{"table": "T", "column": "u", "max_scaled": 7}])
+        for invalid in (["T.u=-1"], ["T.u=0.07"], ["T.pk=7"], ["X.u=1"], ["T.u=1", "T.u=2"]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                resolve_table_bounds(2, [], snap.tables, decimal_abs_sums=invalid)
+        for values, expected in (
+                (((True, False, -4), (True, False, 3)), "sat"),
+                (((True, False, -4), (True, False, 4)), "unsat"),
+                (((True, True, decimal.NAN), (False, False, decimal.INF)), "sat"),
+                (((True, False, 0), (True, False, decimal.INF)), "unsat"),
+                (((True, False, decimal.NAN), (False, False, 0)), "unsat")):
+            script = smt.Script()
+            db = Database(snap, bound, script)
+            for row, (present, null, value) in zip(db.relations["T"].rows, values):
+                cell = row.values["u"]
+                script.assert_global(row.present if present else smt.not_(row.present))
+                script.assert_global(cell.is_null if null else smt.not_(cell.is_null))
+                script.assert_global(smt.eq(cell.value, smt.int_value(value)))
+            result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
+                                    check=True, timeout=5)
+            with self.subTest(values=values):
+                self.assertEqual(result.stdout.strip(), expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_functional_dependency_in_the_shared_smt_database(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import bound_json, resolve_table_bounds
 

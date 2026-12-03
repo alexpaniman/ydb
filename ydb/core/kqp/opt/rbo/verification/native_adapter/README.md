@@ -493,6 +493,40 @@ this profile to prove through `10^18` rows. The number of possible order
 numbers still bounds repeats of a fixed item key when a scan projects the
 order number away. This proof accepts arbitrary line counts per order.
 
+### Bounding Decimal sums across joins
+
+`--max-decimal-abs-sum TABLE.COLUMN=N` requires each non-NULL input in
+that base column to be finite and the sum of its absolute scaled integers
+across the whole table to be at most N. For a Decimal with scale 2, N is
+in cents. Compute it from each individual amount before summing, including
+duplicate values. Opposite signs cannot cancel in this measurement. NULLs
+and empty tables contribute zero. The verdict records each resolved column
+and its scaled bound in `max_decimal_abs_sum`.
+
+For example, the original TPC-DS Q25 proves at a quintillion rows per table
+with these three input conditions. The ticket numbers, catalog order numbers
+and item keys may use their full declared domains.
+
+```sh
+python3 -m native_adapter verify-endpoint --capture "$q25" --solver "$z3" \
+  --rows 1000000000000000000 \
+  --max-decimal-abs-sum /Root/test/ds/store_sales.ss_net_profit=99999999999999999 \
+  --max-decimal-abs-sum /Root/test/ds/store_returns.sr_net_loss=99999999999999999 \
+  --max-decimal-abs-sum /Root/test/ds/catalog_sales.cs_net_profit=99999999999999999
+```
+
+In Q77 the four relevant columns are catalog sales' extended price and net
+profit and catalog returns' return amount and net loss. A bound of
+10,000,000,000,000,000 cents on each suffices at the same table size.
+In Q54 a bound of 99,999,999,999,999,999 cents on
+`store_sales.ss_ext_sales_price` suffices together with the previously
+described March month-sequence lookup condition.
+
+The verifier also derives absolute totals from the SQL and schema. An outer
+SUM of grouped subtotals can reuse the original total when each subtotal
+joins to at most one matching dimension row. A join on a nonunique column
+can multiply the subtotal by the number of matches.
+
 ### Checking the integers reaching AVG
 
 `verify-avg-inputs` checks the entire Initial-to-Final buffered result under

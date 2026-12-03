@@ -1168,6 +1168,30 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(proven_observation(snap, snap, before_evaluation=True,
                                                     schemas=(schemas, schemas), row_bound=10**10), expected)
 
+    def test_decimal_subtotal_fanout_uses_only_joined_unique_keys(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        fact = Table("fact", (Column("k", "Int64", True), Column("v", "Decimal(7,2)", True)), ())
+        dim = Table("dim", (Column("id", "Int64", False), Column("bucket", "Int64", True)),
+                    (UniqueKey(("id",), False),))
+        scan = Scan("f", fact.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        lookup = Scan("d", dim.name, (ScanColumn("id", "id"), ScanColumn("bucket", "bucket")), None, None)
+        subtotal = AggregateTrait("v", "sum", "subtotal", "Decimal(35,2)", True, False, False)
+        grouped = Aggregate("g", scan.id, ("k",), (subtotal,), "undefined", False)
+        total = Aggregate("total", "j", (), (replace(subtotal, input="subtotal", output="amount"),), "undefined", False)
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        for key, cap, expected in (("id", None, "bag"), ("bucket", None, None),
+                                   ("bucket", 10**17-1, "bag"), ("bucket", 10**17, None)):
+            join = Join("j", grouped.id, lookup.id, "inner", (JoinKey("k", key),), true)
+            plan = Plan((scan, grouped, lookup, join, total), total.id, ("amount",), ())
+            snap = Snapshot((fact, dim), plan)
+            schemas = ValidatedPlan(snap).schemas
+            limits = [] if cap is None else [f"fact.v={cap}"]
+            bound = resolve_table_bounds(10**18, [], snap.tables, decimal_abs_sums=limits)
+            with self.subTest(key=key, cap=cap):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True,
+                                                    schemas=(schemas, schemas), row_bound=bound), expected)
+
     def test_decimal_sum_headroom_across_disjoint_groups(self):
         table = Table("items", (Column("k", "Int64", False), Column("v", "Decimal(23,2)", True)), ())
         scan = Scan("items", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)

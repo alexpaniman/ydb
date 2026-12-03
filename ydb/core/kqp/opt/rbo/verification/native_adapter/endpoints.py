@@ -81,7 +81,7 @@ def check_input_condition(arguments, load_endpoint, *, scalar_lookups, exact_avg
             pairs, metadata = load_capture(options.capture, load_endpoint)
             report.update(metadata)
             bound = resolve_table_bounds(options.rows, options.table_rows, _union_catalog(pairs), options.integer_range,
-                                         options.determines, options.max_text_bytes, options.max_key_rows)
+                                         options.determines, options.max_text_bytes, options.max_key_rows, options.max_decimal_abs_sum)
             report.update(bound_json(bound))
             if exact_avg_inputs:
                 slots = verify_average_inputs(pairs, bound)
