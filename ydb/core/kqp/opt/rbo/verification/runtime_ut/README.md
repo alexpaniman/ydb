@@ -152,6 +152,13 @@ The May quantities have exact coefficient of variation 1. In one pair the
 enabled configuration returned one row in the first result and the disabled
 configuration returned zero. A repeat on the same seed returned one in both.
 
+To exercise the second Q39 result, pass
+`--seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q39_second_threshold_seed.yql`
+to the same replay. Four April quantities have mean 132 and exact sample
+deviation 198. The first result always includes the item. Depending on
+the partial aggregation order, the second statement can compute an April
+coefficient of 1.5000000000000002 and pass its strict `> 1.5` filter.
+
 Run `q13 --seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q13_cancellation_seed.yql`
 with the replay command above for three ticket quantities of 1, 2⁶⁰ and −2⁶⁰.
 One pair of runs returned an average of one third and zero. The
