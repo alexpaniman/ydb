@@ -33,6 +33,19 @@ class SourceProfileTest(unittest.TestCase):
             rc = source_profile.main(args, None)
         return rc, json.loads(output.getvalue()), prove, measure
 
+    def test_digest_across_csv_records_and_utf8_read_boundaries(self):
+        path = self.root / "multiline"
+        prefix = b'k,v,t\r\n1,2,"'
+        field = b"x" * (8191 - len(prefix)) + "😀\r\nsecond line".encode()
+        raw = prefix + field + b'"\r3,4,end'
+        path.write_bytes(raw)
+        rc, report, _, _ = self.check(path)
+        self.assertEqual(rc, 0)
+        facts = report["sources"]["events"]
+        self.assertEqual(facts["rows"], 2)
+        self.assertEqual(facts["max_text_bytes"], {"t": len(field)})
+        self.assertEqual(facts["files"][0]["sha256"], hashlib.sha256(raw).hexdigest())
+
     def test_batch_shards_bounds_and_reused_proof(self):
         a, b = self.root / "a", self.root / "b"
         a.write_bytes("k,v,t\r\n18446744073709551615,002,é\r\n,1,t\r\n".encode())
