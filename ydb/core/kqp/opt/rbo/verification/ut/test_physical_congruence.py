@@ -255,9 +255,30 @@ class EndpointCongruenceTest(unittest.TestCase):
                 slot, = bundle.verify_scalar_lookup_bound(((lazy, substitute(eager, wrong)),), 10**18)
                 self.assertFalse(slot["proved"])
                 self.assertIsNone(slot["initial_scalar_lookups"])
+
+        def compare(field, op, value):
+            return Expr(op, (col(field), Expr("literal", result_type="Int64", value=value, nullable=False)))
+
+        values = replace(scalar_rows, predicate=compare("k", "eq", 10))
+        includes_ten = Expr("or", (compare("pk", "eq", 9), compare("pk", "eq", 10)))
+        skips_ten = Expr("or", (compare("pk", "eq", 9), compare("pk", "eq", 11)))
+        for condition, expected in ((compare("pk", "eq", 10), True), (compare("pk", "gte", 9), True),
+                                    (includes_ten, True), (compare("pk", "gt", 10), False), (skips_ten, False)):
+            initial = substitute(left, values, replace(same, predicate=Expr("and", (condition, same.predicate))))
+            final = substitute(right, values, replace(probe, predicate=condition))
+            self.assertEqual(proves(initial, final, 10**18), expected)
+        # A filter applied only to the physical probe can remove successful
+        # membership rows even if it admits some failing scalar inputs.
+        self.assertFalse(proves(substitute(left, values), substitute(right, values, replace(probe, predicate=skips_ten))))
         # A zero-limit main result can cancel its IN producer.
         zero = Limit("zero", member.id, Expr("literal", result_type="Uint64", nullable=False, value=0), None, "undefined")
         self.assertFalse(proves(replace(left, plan=replace(left.plan, nodes=(*left.plan.nodes, zero), root=zero.id)), right))
+        ordered = Sort("sorted", member.id, (SortOrder("lookup", True, True),), None, "undefined")
+        for first, last, expected in ((100, 1001, True), (100, 1, True), (0, 1001, False), (100, 0, False)):
+            take = replace(zero, id="take", input=ordered.id, count=replace(zero.count, value=first))
+            client = replace(zero, id="client", input=take.id, count=replace(zero.count, value=last))
+            plan = replace(left.plan, nodes=(*left.plan.nodes, ordered, take, client), root=client.id)
+            self.assertEqual(physical_congruence._has_only_blocking_limits(replace(left, plan=plan)), expected)
 
     def test_running_windows_preserve_peer_choices_and_task_partitions(self):
         table = Table("A", (Column("k", "Int64", False), Column("d", "Utf8", True), Column("v", "Decimal(35,2)", True)), ())

@@ -332,6 +332,15 @@ every attempt. The output records the capture hashes, both bounds and attempts.
 * `NO_FINAL_GUARD` means the lowered Final endpoints have no such check.
 * `UNKNOWN` records the failure or budget that prevented a determination.
 
+For an ordered `IN` query, a filtered membership scan can still demand the
+scalar on every failing input. For example, suppose the scalar reads rows
+with `yr = 2000 AND mo = 2` and the comparison with that scalar reads the
+same table with `yr = 2000`. Any two rows causing a cardinality failure
+also satisfy the comparison's year filter. The verifier checks this by
+reapplying the probe predicate to the captured lookup and comparing the
+complete bags, including NULLs. A probe restricted to `yr = 1999` can
+skip the comparison entirely and gives a native replay candidate.
+
 ### Checking calendar lookups
 
 `verify-scalar-lookups` checks the complete buffered result on inputs where
