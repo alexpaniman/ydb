@@ -70,6 +70,14 @@ both captured endpoints span every remaining column in catalog key order.
 It combines the resulting predicate with any pushed OLAP filter.
 Other marked range shapes require an offline handler before verification.
 
+The same native range program can occur before stage assignment. For an
+unordered ColumnShard read without a pushed limit, the adapter can interpret
+the range and the actual storage filter directly from an ordinal capture.
+It binds a pruned primary-key column privately to the scan when the range
+needs it. A storage filter can contain a scalar kernel or typed comparisons
+with a Boolean coalesce. An archived original SQL predicate is provenance.
+The verifier evaluates the program the column source consumes.
+
 An ordered ColumnShard read records its direction and item limit in the
 execution archive. If its only consumer sorts the complete required integer
 primary key in the same direction, each shard can discard everything after
