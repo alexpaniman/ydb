@@ -170,6 +170,63 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "incomplete routed stage"):
             lower(f.raw)
 
+    def test_ordered_shard_prefix_and_local_top_must_agree(self):
+        f = Fixture()
+        root, _, read = f.raw["operators"]
+        read["fields"]["storage_type"] = 2
+        scan = lower(f.raw)["plan"]["nodes"][0]
+        table = f.raw["catalog"]["tables"][0]
+        table.update(primary_key=["k", "x"], unique_keys=[{"columns": ["k", "x"], "nulls_distinct": False}])
+        order = [{"column": iu, "ascending": True, "nulls_first": True} for iu in f.scope]
+        count = f.lambda_(lambda _: f.call("Uint64", [f.expr("Atom", "3")], data_type("Uint64")), data_type("Uint64"))
+        sort = f.op("o1", "TopSort", ["o2"], row_type(f.scope), {"phase": "Intermediate", "order": order},
+                    [{"role": "limit", "root": count}])
+        f.raw["operators"] = [root, sort, read]
+        read["fields"]["sort_direction"] = 1
+        scan["native_sort_direction"] = 1
+        sort["stage_id"] = read["stage_id"] = 5
+        f.raw.update(stage_graph_present=True, logical_complete=False)
+        f.raw["stage_graph"]["stage_ids"] = [5]
+        stage = {"id": "s0", "inputs": [], "nodes": ["o2", "o1", "o0"],
+                 "outputs": [{"index": 0, "node": "o0"}], "source_storage": "column"}
+        f.raw["execution"] = {"reads": {"o2": scan}, "graph": {
+            "assumptions": [], "root_stage": "s0", "stages": [stage], "edges": []}}
+
+        def prefix(n):
+            root = f.call("Uint64", [f.expr("Atom", str(n))], data_type("Uint64"))
+            next(r for r in read["expressions"] if r["role"] == "limit")["root"] = root
+            scan["pushed_limit"] = {"kind": "literal", "type": "Uint64", "value": n}
+
+        for n in (3, 5, 2**32, 2**32 + 3):
+            prefix(n)
+            lowered = parse_snapshot(lower(f.raw)).plan.node_map()
+            self.assertIsNone(lowered["o2"].pushed_limit)
+            self.assertEqual(lowered["o1"].limit.value, 3)
+            self.assertEqual(scan["pushed_limit"]["value"], n)
+        for n in (2, 2**32 + 2):
+            prefix(n)
+            with self.assertRaisesRegex(AdapterError, "smaller than"):
+                lower(f.raw)
+        prefix(3)
+        read["fields"]["sort_direction"] = 2
+        with self.assertRaisesRegex(AdapterError, "direction differs"):
+            lower(f.raw)
+        scan["native_sort_direction"] = 2
+        with self.assertRaisesRegex(AdapterError, "complete required integer primary key"):
+            lower(f.raw)
+        for field in order:
+            field.update(ascending=False, nulls_first=False)
+        self.assertIsNone(parse_snapshot(lower(f.raw)).plan.node_map()["o2"].pushed_limit)
+        order.pop()
+        with self.assertRaisesRegex(AdapterError, "complete required integer primary key"):
+            lower(f.raw)
+        scan["pushed_limit"]["value"] = 10
+        with self.assertRaisesRegex(AdapterError, "limit differs"):
+            lower(f.raw)
+        del scan["native_sort_direction"]
+        with self.assertRaisesRegex(AdapterError, "direction differs"):
+            lower(f.raw)
+
     def test_storage_and_yql_string_predicates_have_the_same_interpretation(self):
         from native_adapter.lower import storage_predicate
         args = [{"kind": "column", "column": "a"}, {"kind": "literal", "type": "String", "value": "xy"}]

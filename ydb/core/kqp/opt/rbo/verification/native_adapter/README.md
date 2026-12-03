@@ -70,6 +70,15 @@ both captured endpoints span every remaining column in catalog key order.
 It combines the resulting predicate with any pushed OLAP filter.
 Other marked range shapes require an offline handler before verification.
 
+An ordered ColumnShard read records its direction and item limit in the
+execution archive. If its only consumer sorts the complete required integer
+primary key in the same direction, each shard can discard everything after
+its first J qualifying rows when the task requests at most J. Every discarded
+row already has J better rows in that task. The interpreter checks the actual
+32-bit storage limit, the read predicate's totality, the key bindings, and
+the stage boundary before applying this rule. A sort on just part of the key
+can tie on rows with different payloads and needs a separate order model.
+
 The type of a new optimizer expression can be absent until the next type pass.
 The interpreter derives member types from the bound row, constant types from
 their constructors and cast destinations from their YQL descriptors. When

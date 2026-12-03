@@ -12910,7 +12910,10 @@ private:
                 auto& read = static_cast<TOpRead&>(base);
                 const auto outputIUs = SnapshotOutputIUs(read);
                 if (read.SortDir != ESortDir::None) {
-                    Unsupported("Read has range or ordering semantics absent from logical snapshot v1");
+                    if (!deferred) {
+                        Unsupported("Read has range or ordering semantics absent from logical snapshot v1");
+                    }
+                    node["native_sort_direction"] = static_cast<ui32>(read.SortDir);
                 }
                 if (read.RangeInfo &&
                     read.StorageType != NYql::EStorageType::ColumnStorage &&
