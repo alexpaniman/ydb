@@ -109,7 +109,8 @@ class LogicalCongruenceTest(unittest.TestCase):
         variance = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int32", True))
         for key, interval, n, expected in (
                 ("v", None, 2**22, "bag"), ("v", None, 2**22 + 1, None),
-                ("k", None, 3, None), ("k", "7..8", 3, None),
+                ("k", None, 3, None), ("k", "7..8", 3, "bag"),
+                ("k", "-1..1", 3, "bag"), ("k", "0..3", 3, None), ("k", "0..2", 4, None),
                 ("k", "-7..-7", 2**53 // 7, "bag"), ("k", "-7..-7", 2**53 // 7 + 1, None),
                 ("k", "-1024..-1024", 2**53, "bag"), ("k", "-1024..-1024", 2**53 + 1, None),
                 ("k", "1023..1024", 5, None),
@@ -150,6 +151,26 @@ class LogicalCongruenceTest(unittest.TestCase):
             bound = resolve_table_bounds(10**12, [], (source,), [f"items.v={low}..{high}"])
             with self.subTest(kind=kind, low=low, high=high):
                 self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=bound,
+                                                    schemas=(schemas, schemas), preserve_scan_order=False), expected)
+
+    def test_three_row_variance_on_a_filtered_power_of_two_grid(self):
+        table = Table("items", (Column("v", "Int64", True),), ())
+        scan = Scan("read", table.name, (ScanColumn("v", "v"),), None, None)
+        value = Expr("column", column="v")
+        variance = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int64", True))
+        step = 1 << 40
+        edge = 1 << 52
+        for choices, count, expected in (
+                ((-step, 0, step), 3, "bag"), ((-step, 0, step), 4, None), ((0, step, 3 * step), 3, None),
+                ((edge - 2, edge - 1, edge), 3, "bag"), ((edge, edge + 1, edge + 2), 3, None)):
+            predicate = Expr("or", tuple(Expr("eq", (value, Expr("literal", result_type="Int64", nullable=False, value=n)))
+                                         for n in choices))
+            selected = Filter("selected", scan.id, predicate)
+            group = Aggregate("g", selected.id, (), (variance,), "undefined", False)
+            snap = Snapshot((table,), Plan((scan, selected, group), group.id, ("s",), ()), semantic_mode=BINARY64_SEMANTIC_MODE)
+            schemas = ValidatedPlan(snap).schemas
+            with self.subTest(choices=choices, count=count):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=count,
                                                     schemas=(schemas, schemas), preserve_scan_order=False), expected)
 
     def test_per_group_contributors_respect_nullable_composite_key_semantics(self):

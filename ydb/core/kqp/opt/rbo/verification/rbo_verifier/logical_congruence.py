@@ -205,7 +205,7 @@ def _aggregate_units(trait, magnitude, divisor, converted):
     return maximum // divisor
 
 
-def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, constant_input):
+def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, constant_input, three_point_span):
     if trait.unwrap:
         return False
     if trait.function in {"min", "max", "distinct"} and trait.state is None:
@@ -237,7 +237,16 @@ def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, cons
         # delta. Any rounding of the three-row mean cannot affect its M2.
         # For larger groups, exact x*n + x*m and n+m keep each merged
         # weighted mean equal to x. Sequential updates also have zero delta.
-        return not trait.distinct and (max_rows <= 2 or zero_only or constant_input and (max_rows <= 3 or exact_products))
+        # Three integers on adjacent points of a power-of-two grid have
+        # exact two-row means when their grid coordinates fit in +/-2**52.
+        # Translate and scale to {0, 1, 2}. For {0, 1, 2}, every first
+        # pair gives M2=2 after the third row. For {0, 0, 1}, the two
+        # possibilities RN(2/3) and RN(1/2 + RN(1/6)) agree. Reflection
+        # and power-of-two scaling cover the other nonconstant triples.
+        # Only the two-row mean is consumed by the final update or merge.
+        stable_triple = max_rows <= 3 and three_point_span and units <= 1 << 52
+        return not trait.distinct and (max_rows <= 2 or stable_triple or zero_only
+                                       or constant_input and (max_rows <= 3 or exact_products))
     if trait.function == "avg" and trait.state is not None and trait.state.kind == "integral_double_v1":
         if constant_input and max_rows <= 4:
             # Each present group member converts to the same binary64 x. For
@@ -1475,8 +1484,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     magnitude = integral_magnitudes.get(value)
                     divisor = max(integral_divisors.get(value, 1), divisors.get(value, 1))
                     converted = converted_constants.get(value)
+                    # Scan sizes and half-open filter intervals both bound
+                    # the number of consecutive integer positions spanned.
+                    domain_size = field_domain_sizes.get(value)
                     if value in intervals:
                         low, high = intervals[value]
+                        domain_size = min(domain_size, high - low) if domain_size is not None else high - low
                         selected = max(abs(low), abs(high - 1)) if low < high else 0
                         magnitude = min(magnitude, selected) if magnitude is not None else selected
                         if high == low + 1:
@@ -1485,7 +1498,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                             converted = _common_rounded_integer(low, high - 1)
                     units = _aggregate_units(t, magnitude, divisor, converted)
                     constant = value in keys or value in literals or converted is not None
-                    facts = (finite_sum_bound(source, node.input, t.input), units, constant)
+                    three_point_span = domain_size is not None and domain_size - 1 <= 2 * divisor
+                    facts = (finite_sum_bound(source, node.input, t.input), units, constant, three_point_span)
                     if _total_aggregate(t, single_scan, source.max_rows, *facts):
                         continue
                     if keys or assumed_maximum is not None:
