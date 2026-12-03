@@ -5,6 +5,7 @@ from dataclasses import replace
 from itertools import chain
 
 from .analysis import ValidatedPlan, _order_insensitive_limits, _project_effects, analyze_validated
+from .bounds import table_rows
 from .subquery_congruence import grouped_scalar_filters, restricted_membership
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection, ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
@@ -54,7 +55,7 @@ def _combined_group(partial, final):
     return replace(final, input=partial.input, aggregates=tuple(traits), phase="undefined")
 
 
-def _logical_endpoint(snapshot, schemas=None, group_cut=None):
+def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None):
     graph = snapshot.stage_graph
     if graph is None or snapshot.plan.subplans:
         return None
@@ -311,8 +312,12 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None):
         elif isinstance(node, Scan):
             if node.pushed_limit is not None:
                 effective = node.column_items_limit
-                if effective is not None and not unordered_local_limit(node, effective):
-                    return None
+                if effective is not None:
+                    # Every shard reads a subset of this same bounded table.
+                    table = snapshot.table_map()[node.table]
+                    if row_bound is None or table_rows(row_bound, table) > effective.value:
+                        if not unordered_local_limit(node, effective):
+                            return None
                 node = replace(node, pushed_limit=None)
         elif isinstance(node, EmptySource):
             if count != 1:
@@ -1108,7 +1113,7 @@ def _checked_text_endpoint(plan):
 
 def proves_endpoint(before, after, row_bound, *, initial_group_limit=None):
     """Both inputs are validated. Row-locality, totality and headroom are checked again on the folded plan."""
-    candidate = _logical_endpoint(after.snapshot, after.schemas)
+    candidate = _logical_endpoint(after.snapshot, after.schemas, row_bound=row_bound)
     if candidate is None:
         candidate = _grouped_union_replacement(before, after, row_bound, initial_group_limit)
     if candidate is None:
