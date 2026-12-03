@@ -239,6 +239,13 @@ replay containing all SF1 inventory for those two months, the April
 coefficient for this group differed between executions. The seed retains
 the original keys, weekly dates, warehouse name and quantities.
 
+For SF10 warehouse 6 and item 63868, replay `q39` with
+`--seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q39_sf10_seed.yql`.
+The four non-NULL April quantities have mean 116.25. Paired executions
+of these nine inventory rows returned one item in both statements and
+showed April coefficients of 1.6309697835838586 and 1.6309697835838588.
+[Full SF10 findings](../FINDINGS.md#q39-on-tpc-ds-sf10-inventory)
+
 To reproduce the three Q17 groups from the 1998 SF10 generator input, run
 the following from the repository root. The seed retains all 23 base rows
 that contribute to the output, including a NULL store-sale quantity.
