@@ -852,6 +852,57 @@ class SolverTest(unittest.TestCase):
         problem = build_transformation_pair_problem(initial, final, 2, 2000, observation_snapshot=initial)
         return solve(problem, SOLVER, 2, 2000).status
 
+    def test_replay_search_checks_whether_a_probe_filter_can_skip_the_scalar(self):
+        from native_adapter.scalar_diagnostic import find_inputs
+        from rbo_verifier.bounds import resolve_table_bounds
+        from rbo_verifier.verify import SolverQuery
+        from rbo_verifier.ir import (
+            Aggregate, AggregateTrait, Column, Expr, Filter, Plan, Project, Projection, ScalarSubplan, Scan,
+            ScanColumn, Snapshot, Stage, StageEdge, StageGraph, StageOutput, SubplanOutput, Table,
+        )
+        from dataclasses import replace
+
+        table = Table("T", (Column("k", "Int64", False), Column("v", "Int64", True)), ())
+        lookup = Scan("lookup", "T", (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        probe = replace(lookup, id="probe", columns=(ScanColumn("k", "pk"), ScanColumn("v", "pv")))
+
+        def col(name):
+            return Expr("column", column=name)
+
+        take = Expr("eq", (col("pk"), Expr("literal", result_type="Int64", nullable=False, value=1)))
+        test = Expr("eq", (col("pv"), col("scalar")))
+        filtered = Filter("selected", probe.id, Expr("and", (take, test)))
+        result = Project("result", filtered.id, (Projection("out", col("pv")),), False)
+        sub = ScalarSubplan("scalar", lookup.id, SubplanOutput("v", "Int64", True), (filtered.id,))
+        left = Snapshot((table,), Plan((lookup, probe, filtered, result), result.id, ("out",), (sub,)))
+
+        count = AggregateTrait("k", "count", "c", "Uint64", False, False, False)
+        minimum = AggregateTrait("v", "min", "m", "Int64", True, False, False)
+        partial = Aggregate("part", lookup.id, (), (count, minimum), "intermediate", False)
+        total = Aggregate("total", partial.id, (), (replace(count, input="c", function="sum", output="n"),
+                                                   replace(minimum, input="m", output="value")), "final", False)
+        checked = Project("checked", total.id, (Projection("out", col("value"), require_at_most_one="n"),), False)
+        read = Stage("read", (lookup.id, partial.id), (), (StageOutput(0, partial.id),), "column")
+        root = Stage("root", (total.id, checked.id), (partial.id,), (StageOutput(0, checked.id),), None)
+        gather = StageEdge("gather", read.id, root.id, 0, 0, 0, "union_all", parallel=False)
+        right = Snapshot((table,), Plan((lookup, partial, total, checked), checked.id, ("out",), ()),
+                         stage_graph=StageGraph(root.id, (read, root), (gather,)))
+        bound = resolve_table_bounds(2, [], (table,))
+        found = find_inputs(((left, right),), (table,), bound, SOLVER, 3000, 3000)
+        self.assertEqual([(a["initial_filter_order"], a["status"]) for a in found["attempts"]],
+                         [("captured", "UNSAT"), ("independent_conjuncts_first", "SAT")])
+        self.assertEqual(found["status"], "CANDIDATE")
+        rows = found["candidate"]["witness"]["T"]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r["k"] != 1 for r in rows))
+        # If both rows pass the prefilter, the original scalar error is still demanded.
+        bounded = resolve_table_bounds(2, [], (table,), ["T.k=1..1"])
+        self.assertEqual(find_inputs(((left, right),), (table,), bounded, SOLVER, 3000, 3000)["status"], "NO_CANDIDATE")
+        for statuses in (("unknown", "unsat"), ("unsat", "unknown")):
+            with mock.patch("native_adapter.scalar_diagnostic.query_diagnostic_obligations",
+                            side_effect=[(SolverQuery(s, {}),) for s in statuses]):
+                self.assertEqual(find_inputs(((left, right),), (table,), bounded, SOLVER, 3000, 3000)["status"], "UNKNOWN")
+
     def test_scalar_replay_search_checks_the_full_domain_before_reporting_absence(self):
         from native_adapter import scalar_diagnostic
         from rbo_verifier.ir import Stage, StageEdge, StageGraph, StageOutput
