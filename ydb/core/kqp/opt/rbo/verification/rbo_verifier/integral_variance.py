@@ -142,44 +142,58 @@ def stable_variance_domain(values, per_value, rows):
     return True
 
 
-def deviation_profile(source_type, runs):
-    """Check one actual histogram of stored integers entering STDDEV_SAMPLE."""
-    domain = integer_bounds(source_type)
-    if domain is None:
-        raise ValueError("the sample deviation source must be an integer type")
-    total = 0
-    observed = []
-    first = None
-    constant = True
-    for value, copies in runs:
+class DeviationGroup:
+    """Bounded state for checking one integral sample-deviation histogram."""
+
+    def __init__(self, source_type):
+        self.domain = integer_bounds(source_type)
+        if self.domain is None:
+            raise ValueError("the sample deviation source must be an integer type")
+        self.source_type = source_type
+        self.total = 0
+        self.observed = []
+        self.first = None
+        self.constant = True
+
+    def add(self, value, copies):
         if type(copies) is not int or copies < 0:
             raise ValueError("multiplicities must be nonnegative integers")
         if value is None:
-            continue
-        if type(value) is not int or not domain[0] <= value < domain[1]:
-            raise ValueError(f"value is outside {source_type}")
+            return
+        if type(value) is not int or not self.domain[0] <= value < self.domain[1]:
+            raise ValueError(f"value is outside {self.source_type}")
         if copies:
             converted = rounded_integer(value)
-            if first is None:
-                first = converted
-            constant = constant and first == converted
-            total += copies
-            if total <= 8:
-                observed.extend([converted] * copies)
-    report = {"input_condition": DEVIATION_INPUT_CONDITION, "source_type": source_type,
-              "nonnull_count": total, "admitted": False, "method": None}
-    if total <= 2:
-        return {**report, "admitted": True, "method": "at_most_two_inputs"}
-    if constant:
-        magnitude = abs(first)
-        units = magnitude // (magnitude & -magnitude) if magnitude else 0
-        if exact_constant_variance(total, units):
-            return {**report, "admitted": True, "method": "constant_partial_means"}
-    if total <= 8:
-        try:
-            low, high = _deviation_range_checker()(tuple(sorted(observed)))
-        except _StateBudgetExceeded:
-            return report
-        return {**report, "admitted": low == high, "method": "all_reductions",
-                "min_stddev_hex": low.hex(), "max_stddev_hex": high.hex()}
-    return report
+            if self.first is None:
+                self.first = converted
+            self.constant = self.constant and self.first == converted
+            self.total += copies
+            if self.total <= 8:
+                self.observed.extend([converted] * copies)
+
+    def profile(self):
+        report = {"input_condition": DEVIATION_INPUT_CONDITION, "source_type": self.source_type,
+                  "nonnull_count": self.total, "admitted": False, "method": None}
+        if self.total <= 2:
+            return {**report, "admitted": True, "method": "at_most_two_inputs"}
+        if self.constant:
+            magnitude = abs(self.first)
+            units = magnitude // (magnitude & -magnitude) if magnitude else 0
+            if exact_constant_variance(self.total, units):
+                return {**report, "admitted": True, "method": "constant_partial_means"}
+        if self.total <= 8:
+            try:
+                low, high = _deviation_range_checker()(tuple(sorted(self.observed)))
+            except _StateBudgetExceeded:
+                return report
+            return {**report, "admitted": low == high, "method": "all_reductions",
+                    "min_stddev_hex": low.hex(), "max_stddev_hex": high.hex()}
+        return report
+
+
+def deviation_profile(source_type, runs):
+    """Check one actual histogram of stored integers entering STDDEV_SAMPLE."""
+    group = DeviationGroup(source_type)
+    for value, copies in runs:
+        group.add(value, copies)
+    return group.profile()
