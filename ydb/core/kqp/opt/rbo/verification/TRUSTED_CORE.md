@@ -799,3 +799,21 @@ key requires evidence that both groups share that key. For Q39 the join
 fixes the same item and warehouse, the dates select distinct months and each
 coefficient filter excludes singleton groups. Four inventory rows per item
 and warehouse therefore leave at most two contributors on each side.
+
+### Finite key domains and Decimal totals across joins
+
+The symbolic database and the algebraic proof both bound a base table by
+the size of each finite key domain times the allowed copies per tuple.
+This applies even when the scan omits a key column. A nullable integer adds
+one possible NULL to an explicit multiplicity cap or a NULLS NOT DISTINCT
+key. A NULLS DISTINCT key with an optional component gives no global
+capacity. GROUP BY also counts the NULL group when using a declared range.
+
+For Decimal SUM, disjoint groups partition the input's absolute finite
+contributions. In a one-to-one outer lookup, each matched subtotal can
+occur once and a missing match supplies NULL. The proof checks uniqueness
+on each side under the actual join NULL policy before transporting the
+lookup total. Choosing between a subtotal and zero preserves that upper
+bound. Nested sums and differences use the sum of their operands' absolute
+bounds. A many-to-one lookup may repeat the same subtotal and retains its
+multiplicity bound.
