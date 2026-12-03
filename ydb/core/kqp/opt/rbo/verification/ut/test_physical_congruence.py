@@ -467,6 +467,29 @@ class EndpointCongruenceTest(unittest.TestCase):
                 self.assertEqual(read.column_items_limit.value if read.column_items_limit else None, effective)
                 self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
 
+    def test_nested_client_limit_checks_every_gather_and_storage_prefix(self):
+        base = _snapshot(unique=False)
+        scan = base.plan.nodes[0]
+        two = Expr("literal", result_type="Uint64", nullable=False, value=2)
+        for low, intermediate, skip, equal in ((0, 2, None, True), (2, 2, None, True), (1, 2, None, False),
+                                               (2, 1, None, False), (2, 2, 1, False)):
+            big = replace(two, value=2**32 + low)
+            sql = Limit("sql", scan.id, big, None, "undefined")
+            client = Limit("client", sql.id, two, None, "undefined")
+            before = replace(base, plan=Plan((scan, sql, client), client.id, ("L.k",), ()))
+            local = Limit("local", sql.id, replace(two, value=intermediate),
+                          replace(two, value=skip) if skip else None, "intermediate")
+            stages = (stage("read", [scan.id], storage="column"), stage("mid", [sql.id, local.id], [scan.id]),
+                      stage("out", [client.id], [local.id]))
+            edges = (StageEdge("first", "read", "mid", 0, 0, 0, "union_all", parallel=False),
+                     StageEdge("second", "mid", "out", 0, 0, 0, "union_all", parallel=False))
+            nodes = (replace(scan, pushed_limit=big), replace(sql, phase="final"), local,
+                     replace(client, input=local.id, phase="final"))
+            after = replace(before, plan=replace(before.plan, nodes=nodes), stage_graph=StageGraph("out", stages, edges))
+            with self.subTest(low=low, intermediate=intermediate, skip=skip):
+                self.compare((before, after), "VERIFIED_BOUNDED" if equal else "COUNTEREXAMPLE", proved=equal)
+                self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18), equal)
+
     def test_merge_through_project_matches_alias_and_preserves_a_large_enough_prefix(self):
         base = _snapshot(unique=False)
         table = replace(base.tables[0], columns=(*base.tables[0].columns, Column("x", "Int64", False)))

@@ -224,14 +224,22 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None):
         # To produce an unordered global Take(K) after Skip(S), each task
         # only needs K+S occurrences. Any permitted global subset can be
         # retained locally and filled to the cap with other occurrences.
-        outer = parents.get(node.id)
-        while total_projection(outer) and locations[outer.id] == locations[node.id]:
-            outer = parents.get(outer.id)
-        if (not isinstance(outer, Limit) or outer.ensure_at_most_one or locations[outer.id] != graph.root_stage
-                or (outer.count.value and count.value < outer.count.value + (outer.offset.value if outer.offset else 0))):
-            return False
-        edge = routes.get((outer.id, 0))
-        return edge is not None and edge.kind == "union_all" and not edge.parallel and tasks[edge.consumer] == 1
+        available = count.value
+        while (outer := parents.get(node.id)) is not None:
+            edge = routes.get((outer.id, 0))
+            if edge is not None and (edge.kind != "union_all" or edge.parallel or tasks[edge.consumer] != 1):
+                return False
+            if isinstance(outer, Limit) and not outer.ensure_at_most_one:
+                if locations[outer.id] == graph.root_stage:
+                    return edge is not None and (outer.count.value == 0 or
+                                                 available >= outer.count.value + (outer.offset.value if outer.offset else 0))
+                if outer.offset is not None:
+                    return False
+                available = min(available, outer.count.value)
+            elif not total_projection(outer) or edge is not None:
+                return False
+            node = outer
+        return False
 
     def colocated_input(node, index, keys):
         """Rows equal on these fields must arrive at the same task."""
@@ -337,7 +345,10 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None):
                 return None
             if count != 1 or locations[node.id] != graph.root_stage:
                 # Zero is order-insensitive but still removes every row.
-                local_prefix = (node.offset is None and isinstance(nodes[node.input], (Scan, Aggregate, Join))
+                source = nodes[node.input]
+                while isinstance(source, Limit) and source.offset is None and not source.ensure_at_most_one:
+                    source = nodes[source.input]
+                local_prefix = (node.offset is None and isinstance(source, (Scan, Aggregate, Join))
                                 and unordered_local_limit(node, node.count))
                 if schemas is None or not ((node.count.value != 0 and node.id in inert_limits) or local_prefix):
                     return None
