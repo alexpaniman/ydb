@@ -1442,13 +1442,22 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 assumed_maximum = None
                 if group_limits is not None:
                     shape = source.bag(), keys
-                    if initial_group_limit is not None and node is nodes[node_id] and not snapshot.plan.subplans:
+                    if initial_group_limit is not None and node is nodes[node_id]:
                         # Anchor the premise on an actual Initial group over a
                         # positive relational input. A folded deduplication
                         # can consume more rows than the original aggregate.
-                        inputs = (nodes[k] for k in _plan_descendants(nodes, node.input))
-                        if all(isinstance(n, (Scan, Filter)) or isinstance(n, Project) and not n.logical_window
-                               or isinstance(n, Join) and n.kind in {"cross", "inner"} for n in inputs):
+                        # IN and EXISTS supply predicates over their captured
+                        # input bags. Include those inputs in the admission
+                        # check. Scalar bindings can instead fail or add a
+                        # factor and need their own cardinality proof.
+                        inputs = set(_plan_descendants(nodes, node.input))
+                        for sub in snapshot.plan.subplans:
+                            inputs.update(_plan_descendants(nodes, sub.root))
+                        if (all(isinstance(sub, (InSubplan, ExistsSubplan)) for sub in snapshot.plan.subplans)
+                                and all(isinstance(n, Filter) or isinstance(n, Scan) and n.pushed_limit is None
+                                        or isinstance(n, Project) and not n.logical_window
+                                        or isinstance(n, Join) and n.kind in {"cross", "inner"}
+                                        for n in (nodes[k] for k in inputs))):
                             group_limits[shape] = initial_group_limit
                     # The other endpoint needs the identical bag *and* keys,
                     # including predicates, aliases and repeated occurrences.

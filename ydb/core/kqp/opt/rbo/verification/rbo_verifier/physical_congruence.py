@@ -881,7 +881,7 @@ def _split_scalar_groups(before, after, row_bound):
             and all(e.kind in {"broadcast", "map", "union_all"} for e in graph.edges if e.consumer not in consumed))
 
 
-def _grouped_union_replacement(before, after, row_bound):
+def _grouped_union_replacement(before, after, row_bound, initial_group_limit=None):
     """Prove each padded lane as a keyed relation, including which groups exist."""
     left, right = before.snapshot, after.snapshot
     if left.plan.subplans or right.plan.subplans:
@@ -999,8 +999,10 @@ def _grouped_union_replacement(before, after, row_bound):
             if any(schemas[0][original.id][a].value_type != schemas[1][final.id][b].value_type
                    for a, b in zip(initial.plan.output, candidate.plan.output)):
                 return None
+            # The projected lane uses the original group's input and keys.
+            # Each physical branch must match those before it can use the cap.
             if proven_observation(initial, candidate, before_evaluation=True, row_bound=row_bound,
-                                  preserve_scan_order=False, schemas=schemas) != "bag":
+                                  preserve_scan_order=False, schemas=schemas, initial_group_limit=initial_group_limit) != "bag":
                 return None
         except SnapshotError:
             return None
@@ -1073,7 +1075,7 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None):
     """Both inputs are validated. Row-locality, totality and headroom are checked again on the folded plan."""
     candidate = _logical_endpoint(after.snapshot, after.schemas)
     if candidate is None:
-        candidate = _grouped_union_replacement(before, after, row_bound)
+        candidate = _grouped_union_replacement(before, after, row_bound, initial_group_limit)
     if candidate is None:
         if not _split_scalar_groups(before, after, row_bound):
             return False

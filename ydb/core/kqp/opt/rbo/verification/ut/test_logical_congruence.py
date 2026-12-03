@@ -566,6 +566,26 @@ class LogicalCongruenceTest(unittest.TestCase):
                 inputs.append(copy.deepcopy(inputs[0]))
             self.assert_agrees_with_rows(parse_snapshot(left), parse_snapshot(altered), "COUNTEREXAMPLE")
 
+    def test_group_bound_follows_the_correlated_exists_predicate(self):
+        source = parse_snapshot(_exists_snapshot())
+        outer, inner, selected = source.plan.nodes
+        variance = AggregateTrait("outer.x", "stddev_samp", "s", "Double", True, False, False,
+                                  VarianceStateType("Int64", True))
+        group = Aggregate("g", selected.id, (), (variance,), "undefined", False)
+        initial = replace(source, plan=replace(source.plan, nodes=(*source.plan.nodes, group), root=group.id,
+                                               output=("s",)), semantic_mode=BINARY64_SEMANTIC_MODE)
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        semi = Join("matching", outer.id, inner.id, "left_semi", (JoinKey("outer.x", "inner.x"),), true)
+        for right, cap, expected in ((inner, 2, "bag"), (inner, 3, None),
+                                     (replace(inner, predicate=replace(true, value=False)), 2, None)):
+            other = replace(initial, plan=replace(initial.plan, nodes=(outer, right, semi, replace(group, input=semi.id)),
+                                                  subplans=()))
+            schemas = (ValidatedPlan(initial).schemas, ValidatedPlan(other).schemas)
+            with self.subTest(cap=cap, predicate=right.predicate):
+                self.assertEqual(proven_observation(initial, other, before_evaluation=True, row_bound=10**18,
+                                                    initial_group_limit=cap, schemas=schemas, preserve_scan_order=False),
+                                 expected)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_outer_join_to_distinct_keys_preserves_exists_marker(self):
         before = parse_snapshot(_exists_snapshot())
