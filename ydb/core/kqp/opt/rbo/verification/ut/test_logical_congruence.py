@@ -235,6 +235,48 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=bound,
                                                     schemas=(schemas, schemas), preserve_scan_order=False), expected)
 
+    def test_group_variance_follows_only_fixed_present_determinants(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        variance = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int32", True))
+        dependencies = ("items:a,b=hidden", "items:hidden=v")
+        for keys, nullable, deps, cap, expected in (
+                (("a", "b"), (), dependencies, None, "bag"),
+                (("a",), (), dependencies, None, None),
+                (("a", "b"), ("b",), dependencies, None, None),
+                (("a", "b"), ("hidden",), dependencies, None, None),
+                (("a", "b"), (), ("items:a,b=hidden", "items:v=hidden"), None, None),
+                (("a", "b"), ("a", "b"), (), 1, "bag"),
+                (("a", "b"), ("a", "b"), (), 3, None)):
+            with self.subTest(keys=keys, nullable=nullable, dependencies=deps, cap=cap):
+                table = Table("items", tuple(Column(c, "Int32", c == "v" or c in nullable)
+                                             for c in ("a", "b", "hidden", "v")), ())
+                scan = Scan("read", table.name, tuple(ScanColumn(c, c) for c in ("a", "b", "v")), None, None)
+                group = Aggregate("groups", scan.id, keys, (variance,), "undefined", False)
+                snap = Snapshot((table,), Plan((scan, group), group.id, ("s",), ()), semantic_mode=BINARY64_SEMANTIC_MODE)
+                row_caps = [] if cap is None else [f"items:a,b={cap}"]
+                bound = resolve_table_bounds(10**6, [], (table,), dependencies=deps, key_row_bounds=row_caps)
+                schema = ValidatedPlan(snap).schemas
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=bound,
+                                                    schemas=(schema, schema), preserve_scan_order=False), expected)
+
+    def test_join_fanout_preserves_a_fixed_lookup_value_only_on_its_group_key(self):
+        source = _snapshot()
+        left, right, join = source.plan.nodes
+        right = replace(right, columns=(*right.columns, ScanColumn("v", "v")))
+        dimension = replace(source.tables[1], columns=(*source.tables[1].columns, Column("v", "Int32", True)))
+        variance = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int32", True))
+        for unique, kind, expected in ((True, "inner", "bag"), (False, "inner", None), (True, "cross", None)):
+            with self.subTest(unique=unique, kind=kind):
+                matched = replace(join, kind=kind, keys=join.keys if kind == "inner" else ())
+                group = Aggregate("groups", matched.id, ("L.k",), (variance,), "undefined", False)
+                table = dimension if unique else replace(dimension, unique_keys=())
+                snap = Snapshot((source.tables[0], table), Plan((left, right, matched, group), group.id, ("s",), ()),
+                                semantic_mode=BINARY64_SEMANTIC_MODE)
+                schema = ValidatedPlan(snap).schemas
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=1000,
+                                                    schemas=(schema, schema), preserve_scan_order=False), expected)
+
     def test_three_row_variance_on_a_filtered_power_of_two_grid(self):
         table = Table("items", (Column("v", "Int64", True),), ())
         scan = Scan("read", table.name, (ScanColumn("v", "v"),), None, None)

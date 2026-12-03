@@ -818,6 +818,15 @@ bounds contributors to that group. A nullable catalog UNIQUE key with
 distinct NULLs requires evidence that every key field is present. The
 global bound on groups and output rows is computed separately.
 
+The binary64 aggregate proof also records which fields have one value throughout
+each group. Ordinary join equalities, lookups with at most one matching row,
+and functional dependencies propagate these values. Every determinant of a
+functional dependency must be present. Its dependent may itself be NULL.
+The first lookup with multiple possible matches ends collection of group-wide
+constants. The remaining lookups can still bound row counts. Repeated copies
+of a fixed quantity then use the constant-input AVG and variance rules with
+the bound on contributors to that group.
+
 A self-join can further restrict an observable group if the partner must
 come from a different group of the same input. A reserve within a capped
 key requires evidence that both groups share that key. For Q39 the join
