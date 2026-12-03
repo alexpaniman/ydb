@@ -2042,4 +2042,8 @@ The original and simplified witnesses concern the same stage pair. The
 SHA-256 digests of the before, after and observation archives start with
 `d9796d1edb86`, `d3373a26698f` and `79966f52c26d`, respectively.
 The same small counterexample refutes equivalence at both larger bounds.
+The portable corpus runner reproduced the Q54 counterexample and all eleven
+new large-bound constant-folding proofs in one run at 10^18. Its receipts
+record the requested uniform bound separately from the table caps used to
+find the Q54 input.
 [Native pair bound sweeps and witness search](native_adapter/README.md)
