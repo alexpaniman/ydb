@@ -24,8 +24,11 @@ def require(condition, message):
 
 def keys(value, required, optional=()):
     require(isinstance(value, dict), "expected object")
-    missing = set(required) - value.keys()
-    extra = value.keys() - set(required) - set(optional)
+    actual = value.keys()
+    if actual == required:
+        return
+    missing = set(required) - actual
+    extra = (actual - required).difference(optional)
     if missing or extra:
         raise AdapterError(f"object fields differ: missing={sorted(missing)}, unknown={sorted(extra)}")
 
@@ -76,7 +79,8 @@ def unique_map(items, key="id"):
 def _json_object(pairs):
     result = {}
     for key, value in pairs:
-        require(key not in result, f"duplicate JSON key: {key}")
+        if key in result:
+            raise AdapterError(f"duplicate JSON key: {key}")
         result[key] = value
     return result
 
