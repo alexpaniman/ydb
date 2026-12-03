@@ -1405,6 +1405,36 @@ independently computed result, and the two native shuffle configurations
 returned byte-identical output. Selection changes the inventory and can
 change which rows qualify.
 
+## Q39 on TPC-DS SF10 inventory
+
+The original Q39 ran against 4,590,000 inventory records for April and
+May 1998, 102,000 items, ten warehouses and 61 dates from the YDB TPC-DS
+generator. The native loads included each dimension column. Of the 1,020,000
+monthly inventory groups, 337,935 have a unique sample deviation across
+reductions. The independent computation fixes every returned key in both
+statements. It bounds every projected coefficient on the full input.
+
+| Full SF10 input | First result | Second result |
+|---|---:|---:|
+| Ordered keys predicted and returned in both modes | 1,673 | 42 |
+| Returned rows where a coefficient can vary | 1,258 | 28 |
+| Rows with different coefficients in this pair of native executions | 256 | 6 |
+| Coefficients that actually differed | 272 | 6 |
+
+Eleven observed differences spanned two binary64 ULPs and 267 spanned
+one. The widest predicted range spans three ULPs. Warehouse 6 and item
+63868 have April quantities 400, 34, NULL, 4 and 27. In four paired
+replays of this group's nine inventory rows, both statements always
+returned the item. Depending on the reduction, its April mean of 116.25
+gave a coefficient of 1.6309697835838586 or 1.6309697835838588.
+[Nine-row SF10 fixture](runtime_ut/tpcds_q39_sf10_seed.yql)
+
+Selecting a largest subbag with a unique deviation per group retained
+3,868,175 inventory records. The verifier then certifies the complete
+output on that input. Both native runs matched all 3,033 rows in the first
+result and all 125 in the second byte-for-byte. The combined result SHA-256
+was `79aec3ed911424f3862c46db0d78f51ea28cbd95aefe5636a6c78bf0094ebd4c`.
+
 ## Q17 on TPC-DS SF1 sales and returns
 
 The vendored generator produced 2,880,404 store sales, 287,514 store
