@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from .archive import MAX_REFERENCES, NativeArchive, load_archive, load_json_artifact, require
+from .archive import MAX_REFERENCES, NativeArchive, array, load_archive, load_json_artifact, require, uint
 from .lower import Lowerer
 
 
@@ -158,7 +158,50 @@ def _events(path, boundary):
     return result
 
 
-def _by_root(record):
+def _selected_root(record, path):
+    root = uint(record["requested_root"])
+    ordinal = uint(record["requested_ordinal"])
+    boundaries = array(record["boundaries"])
+    require(boundaries and ordinal and not ({"requested_stage", "requested_boundary"} & record.keys()),
+            "expected a selected-root ordinal capture")
+    count = uint(boundaries[0]["root_count"])
+    require(root < count and len(boundaries) > count + root, "missing selected root")
+    selected = boundaries[count + root]
+    stopped = selected["boundary"] == "Prefix"
+    require(len(boundaries) == count + (root + 1 if stopped else count)
+            and (not stopped or record.get("preparation_succeeded") is False), "incomplete selected-root capture")
+    names = set()
+    result_slots = []
+    for i, item in enumerate(boundaries):
+        initial = i < count
+        slot = i if initial else i - count
+        origin = boundaries[slot]
+        role = "Initial" if initial else "Prefix" if stopped and slot == root else "Final"
+        require(item["boundary"] == role and uint(item["root_count"]) == count and uint(item["root_ordinal"]) == slot
+                and item["result_ordinal"] == origin["result_ordinal"] and item["result_count"] == origin["result_count"]
+                and not item.get("completed_stage"), "inconsistent selected-root boundary")
+        if initial:
+            result_slots.append((uint(item["result_count"]), item["result_ordinal"]))
+        name = item.get("native_structure")
+        require(isinstance(name, str) and re.fullmatch(r"native-structure-[0-9]+\.json", name)
+                and name not in names and item.get("native_structure_error") == "", "missing or repeated native structure")
+        names.add(name)
+        history = _events(path, item)
+        require(history is not None, "missing selected-root transformation history")
+        if initial or slot != root:
+            require(not history, "unexpected unselected transformation history")
+        else:
+            require(len(history) == ordinal if stopped else len(history) < ordinal,
+                    "selected root history does not match the requested ordinal")
+    if any(size or index is not None for size, index in result_slots):
+        require(all(size == count for size, _ in result_slots)
+                and {uint(index) for _, index in result_slots} == set(range(count)), "invalid root/result mapping")
+    return {root: {"initial": boundaries[root], "candidate": selected}}
+
+
+def _by_root(record, path):
+    if "requested_root" in record:
+        return _selected_root(record, path)
     slots = defaultdict(dict)
     for boundary in record["boundaries"]:
         slot = slots[boundary["root_ordinal"]]
@@ -204,13 +247,24 @@ def _lower(archive):
 
 def inventory(path, previous=None):
     record, _ = load_json_artifact(path)
-    slots = _by_root(record)
+    slots = _by_root(record, path)
     if previous:
         older, _ = load_json_artifact(previous)
         require(all(older.get(k) == record.get(k) for k in (
-            "query_path", "query_mode", "language_version", "benchmark_column_store")), "prefix inputs differ")
-        prior = _by_root(older)
+            "query_path", "query_mode", "language_version", "benchmark_column_store", "requested_root")), "prefix inputs differ")
+        prior = _by_root(older, previous)
         require(prior.keys() == slots.keys(), "prefix roots differ")
+        if "requested_root" in record:
+            # Earlier roots run to completion and can mutate shared nodes. Require
+            # the same compilation context before attributing one event on this root.
+            root = record["requested_root"]
+            require(len(record["boundaries"]) == len(older["boundaries"]), "prefix root bundles differ")
+            for a, b in zip(record["boundaries"], older["boundaries"]):
+                require(all(a[k] == b[k] for k in ("boundary", "root_count", "root_ordinal", "result_ordinal", "result_count")),
+                        "prefix root bundles differ")
+                if a["root_ordinal"] != root:
+                    require(_archive(path.parent, a)[1] == _archive(previous.parent, b)[1],
+                            "prefix sibling captures differ")
     pairs = []
     for root, slot in sorted(slots.items()):
         initial, initial_hash = _archive(path.parent, slot["initial"])
@@ -231,7 +285,7 @@ def inventory(path, previous=None):
                     "prefix histories missing or divergent")
             left, left_hash = _archive(previous.parent, prev)
             event = history[-1]
-        elif boundary["boundary"] == "Prefix" and record.get("requested_ordinal") == 1 and history:
+        elif root == 0 and boundary["boundary"] == "Prefix" and record.get("requested_ordinal") == 1 and history:
             event = history[0]
         left_status, left_dispatch = _lower(left)
         right_status, right_dispatch = _lower(right)

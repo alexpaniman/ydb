@@ -263,7 +263,7 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoo
         }
 
         std::optional<ui64> GetTransformationPrefixTarget() const override {
-            return Sink->GetTransformationPrefixTarget();
+            return Sink->GetTransformationPrefixTargetForRoot(Ordinal);
         }
 
         TString GetTransformationStageTarget() const override {

@@ -912,6 +912,16 @@ captures. A rule name requires adjacent prefixes with the same Initial bytes, ro
 result, preparation settings and event history, or a single first-event capture.
 Initial-to-Final differences across multiple rules have no single-rule attribution.
 
+For a multi-result query, add `--rbo-transformation-prefix-root K` to each
+ordinal capture. `K` is the zero-based optimizer root. The receipt also gives
+its SQL result ordinal when the compiler knows the mapping. Earlier roots finish
+normally. The inventory validates their archived boundaries across runs and
+returns the selected root only. On a later root, use two adjacent prefixes for
+rule attribution. Its original Initial snapshot predates earlier roots and can
+include shared nodes they subsequently changed. To verify the pair, pass the two
+selected Prefix archives to `native_adapter verify` with the selected Initial
+archive as `--observation`. The verdict describes that root's result.
+
 Each expression has its callable, annotated argument and result types, subtree hash,
 and before/after counts by operator, role, adjacent operator kinds and conditional
 arm. Untyped nodes retain a null annotation. Differences show added or removed

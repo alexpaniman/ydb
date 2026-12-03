@@ -85,6 +85,33 @@ Y_UNIT_TEST_SUITE(TRBOPrefixCapture) {
         UNIT_ASSERT_EXCEPTION(ValidateStageCapture("Pruning I", boundaries), yexception);
     }
 
+    Y_UNIT_TEST(SelectedRootCompletesEarlierRootsAndValidatesHistory) {
+        using EBoundary = ERBOSemanticSnapshotBoundaryV1;
+        TVector<TRBOSemanticSnapshotBoundaryResultV1> boundaries;
+        for (ui32 i = 0; i < 5; ++i) {
+            auto item = Unsupported(i < 3 ? EBoundary::Initial : EBoundary::Final, "semantic exporter rejected", {});
+            item.RootCount = item.ResultCount = 3;
+            item.RootOrdinal = i % 3;
+            item.ResultOrdinal = 2 - item.RootOrdinal;
+            item.NativeStructureJson = "{}";
+            boundaries.push_back(std::move(item));
+        }
+        boundaries.back().Boundary = EBoundary::TransformationPrefix;
+        boundaries.back().TransformationEvents = TwoEvents();
+        ValidateRootPrefixCapture(1, 2, boundaries);
+        UNIT_ASSERT_EXCEPTION(ValidateRootPrefixCapture(1, 3, boundaries), yexception);
+        UNIT_ASSERT_EXCEPTION(ValidateRootPrefixCapture(2, 2, boundaries), yexception);
+        boundaries.back().Boundary = EBoundary::Final;
+        UNIT_ASSERT_EXCEPTION(ValidateRootPrefixCapture(1, 3, boundaries), yexception);
+        auto last = boundaries[2];
+        last.Boundary = EBoundary::Final;
+        boundaries.push_back(std::move(last));
+        ValidateRootPrefixCapture(1, 3, boundaries);
+        UNIT_ASSERT_EXCEPTION(ValidateRootPrefixCapture(1, 2, boundaries), yexception);
+        boundaries[3].ResultOrdinal = 0;
+        UNIT_ASSERT_EXCEPTION(ValidateRootPrefixCapture(1, 3, boundaries), yexception);
+    }
+
     Y_UNIT_TEST(ClassifiesAndRendersCapturedPrefix) {
         auto output = ClassifyCapture(2, false, {
             Supported(ERBOSemanticSnapshotBoundaryV1::Initial, "initial"),

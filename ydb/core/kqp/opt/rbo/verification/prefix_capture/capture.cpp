@@ -125,6 +125,42 @@ void ValidateFinalCapture(const TVector<TRBOSemanticSnapshotBoundaryResultV1>& b
     ValidateNativeCapture(ERBOSemanticSnapshotBoundaryV1::Final, {}, boundaries);
 }
 
+void ValidateRootPrefixCapture(ui32 root, ui64 ordinal,
+    const TVector<TRBOSemanticSnapshotBoundaryResultV1>& boundaries)
+{
+    using EBoundary = ERBOSemanticSnapshotBoundaryV1;
+    const size_t count = boundaries.empty() ? 0 : boundaries.front().RootCount;
+    if (!ordinal || root >= count || boundaries.size() <= count + root) {
+        ythrow yexception() << "missing native boundary for selected root " << root;
+    }
+    const auto& selected = boundaries[count + root];
+    const bool stopped = selected.Boundary == EBoundary::TransformationPrefix;
+    if (boundaries.size() != count + (stopped ? size_t(root) + 1 : count)) {
+        ythrow yexception() << "incomplete or unexpected boundaries for selected-root capture";
+    }
+    for (size_t i = 0; i < boundaries.size(); ++i) {
+        const bool initial = i < count;
+        const size_t slot = initial ? i : i - count;
+        const auto& item = boundaries[i];
+        const auto& origin = boundaries[slot];
+        const auto expected = initial ? EBoundary::Initial
+            : stopped && slot == root ? EBoundary::TransformationPrefix : EBoundary::Final;
+        if (item.Boundary != expected || item.RootCount != count || item.RootOrdinal != slot ||
+            item.ResultCount != origin.ResultCount || item.ResultOrdinal != origin.ResultOrdinal ||
+            !item.CompletedStage.empty() || item.NativeStructureJson.empty() || !item.NativeStructureError.empty())
+        {
+            ythrow yexception() << "inconsistent native boundary for root " << slot;
+        }
+        if (initial || slot != root) {
+            ValidateEvents(item.TransformationEvents, 0);
+        }
+    }
+    ValidateEvents(selected.TransformationEvents, stopped ? ordinal : selected.TransformationEvents.size());
+    if (!stopped && selected.TransformationEvents.size() >= ordinal) {
+        ythrow yexception() << "selected root reached the ordinal without a prefix stop";
+    }
+}
+
 TCaptureOutput ClassifyCapture(
     ui64 requestedOrdinal,
     bool preparationSucceeded,

@@ -15,7 +15,7 @@ def load_capture(path, load_endpoint):
     path = Path(path)
     try:
         record, digest = load_json_artifact(path)
-        require(isinstance(record, dict) and record.get("requested_boundary") == "Final"
+        require(isinstance(record, dict) and "requested_root" not in record and record.get("requested_boundary") == "Final"
                 and record.get("preparation_succeeded") is True, "expected a successfully prepared Final capture")
         boundaries = array(record["boundaries"])
         slots = {"Initial": {}, "Final": {}}

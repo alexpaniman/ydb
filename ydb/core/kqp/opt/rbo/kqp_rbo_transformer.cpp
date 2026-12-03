@@ -92,8 +92,8 @@ public:
         Sink.OnSemanticSnapshot(std::move(result));
     }
 
-    std::optional<ui64> GetTransformationPrefixTarget() const override {
-        return Sink.GetTransformationPrefixTarget();
+    std::optional<ui64> GetTransformationPrefixTargetForRoot(ui32 rootOrdinal) const override {
+        return Sink.GetTransformationPrefixTargetForRoot(rootOrdinal);
     }
 
     TString GetTransformationStageTarget() const override {
