@@ -39,7 +39,9 @@ def parser():
     run.add_argument("--solver", type=Path, required=True)
     run.add_argument("--verifier-root", type=Path, default=Path(__file__).resolve().parent.parent)
     run.add_argument("--case", action="append", dest="selected")
-    run.add_argument("--emit-smt", action="store_true", help="optional canonical formulas; counts against output and wall budgets")
+    mode = run.add_mutually_exclusive_group()
+    mode.add_argument("--emit-smt", action="store_true", help="optional canonical formulas; counts against output and wall budgets")
+    mode.add_argument("--search-scalar-witness", action="store_true", help="try a smaller scalar counterexample search on inconclusive native pairs")
     defaults = Limits()
     for field in fields(Limits):
         run.add_argument("--" + field.name.replace("_", "-"), type=int, default=getattr(defaults, field.name))
@@ -72,7 +74,8 @@ def main(arguments=None):
         elif options.command == "run":
             limits = Limits(**{field.name: getattr(options, field.name) for field in fields(Limits)})
             result = run_corpus(options.corpus, options.output, options.solver, verifier_root=options.verifier_root,
-                                limits=limits, selected=options.selected, emit_smt=options.emit_smt)
+                                limits=limits, selected=options.selected, emit_smt=options.emit_smt,
+                                search_scalar_witness=options.search_scalar_witness)
         else:
             result = compare_runs(options.before, options.after)
         print(json.dumps(result, sort_keys=True, indent=2))

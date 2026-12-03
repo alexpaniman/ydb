@@ -97,7 +97,10 @@ python3 -m offline compare \
 
 Omit `--case` to run all cases, or repeat it for a selected set. To compare two
 checkouts, use `--verifier-root /checkout/ydb/core/kqp/opt/rbo/verification`.
-The child runs `python3 -m rbo_verifier` directly from that source root. The
+Add `--search-scalar-witness` for one additional counterexample probe on
+inconclusive native pairs. The run records this setting in its comparison
+identity and validates each recovered witness against its search caps.
+The child runs the appropriate native or semantic verifier directly from that source root. The
 identity hashes all Python source in `rbo_verifier`, `native_adapter` and this
 offline package, including dirty edits, and records the Python and solver
 identities. Native-to-semantic conversions should also retain their conversion

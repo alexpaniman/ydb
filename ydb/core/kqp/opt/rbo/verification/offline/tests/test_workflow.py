@@ -320,11 +320,33 @@ class OfflineWorkflowTest(unittest.TestCase):
                                  ("integer_ranges", [{"table": "T", "column": "x", "min": 0, "max": 1}]),
                                  ("key_row_bounds", [{"table": "T", "columns": ["x"], "max": 2}]),
                                  ("max_text_bytes", [{"table": "T", "column": "x", "max": 8}]),
+                                 ("max_decimal_abs_sum", [{"table": "T", "column": "x", "max_scaled": 3}]),
                                  ("functional_dependencies", [{"table": "T", "columns": ["x"], "determines": "y"}])):
             atomic_json(self.root / "stdout.txt", {"status": "VERIFIED_BOUNDED", "row_bound": 2, "task_bound": 2,
                                                    key: restriction})
             with self.subTest(key=key), self.assertRaisesRegex(OfflineError, key):
                 _decode_verdict(self.root, {"exit_code": 0, "stop_reason": None}, case, self.limits())
+
+    def test_native_witness_search_receipt_keeps_the_requested_domain(self):
+        hashes = {role: digest(self.before) for role in ("before", "after", "observation")}
+        case = {"scope": "native-pair", "inputs": {role: {"sha256": value} for role, value in hashes.items()}}
+        verdict = {"comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR", "native_structure_sha256": hashes,
+                   "row_bound": 2, "task_bound": 2, "observation_kind": "bag", "status": "COUNTEREXAMPLE",
+                   "witness_row_bound": 2, "witness_table_row_bounds": {"S": 2, "T": 1},
+                   "witness": {"S": [{"v": 1}, {"v": 2}], "T": [{}]}}
+        (self.root / "stderr.txt").write_text("")
+        def decode(result, enabled=True):
+            atomic_json(self.root / "stdout.txt", result)
+            code = 0 if result["status"] == "VERIFIED_BOUNDED" else 1
+            return _decode_verdict(self.root, {"exit_code": code, "stop_reason": None}, case, self.limits(),
+                                   search_scalar_witness=enabled)
+        self.assertEqual(decode(verdict), verdict)
+        with self.assertRaisesRegex(OfflineError, "witness search"):
+            decode(verdict, False)
+        for change in ({"status": "VERIFIED_BOUNDED"}, {"witness_row_bound": 3},
+                       {"witness_table_row_bounds": {"S": 1, "T": 1}}, {"witness": {"T": [{}]}}):
+            with self.subTest(change=change), self.assertRaisesRegex(OfflineError, "witness search"):
+                decode(verdict | change)
 
     def test_native_congruence_can_prove_both_observations(self):
         hashes = {role: digest(self.before) for role in ("before", "after", "observation")}

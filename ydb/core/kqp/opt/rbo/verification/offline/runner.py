@@ -189,7 +189,7 @@ def guarded_process(arguments: list[str], directory: Path, limits: Limits, envir
             "effective_rlimits": {str(kind): value for kind, value in effective.items()}}
 
 
-def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits) -> dict:
+def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, *, search_scalar_witness=False) -> dict:
     if process["stop_reason"]:
         return {"status": "UNKNOWN", "phase": "offline_guard", "reason": process["stop_reason"],
                 "row_bound": limits.rows, "task_bound": 2}
@@ -204,14 +204,19 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits) 
     bounded = status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE", "SCHEMA_MISMATCH", "UNKNOWN"}
     if "table_row_bounds" in verdict:
         raise OfflineError("unexpected table_row_bounds in a uniform-bound run")
-    if "integer_ranges" in verdict:
-        raise OfflineError("unexpected integer_ranges in an unrestricted column domain")
-    if "key_row_bounds" in verdict:
-        raise OfflineError("unexpected key_row_bounds in an unrestricted column domain")
-    if "max_text_bytes" in verdict:
-        raise OfflineError("unexpected max_text_bytes in an unrestricted column domain")
-    if "functional_dependencies" in verdict:
-        raise OfflineError("unexpected functional_dependencies in an unrestricted column domain")
+    if "witness_row_bound" in verdict or "witness_table_row_bounds" in verdict:
+        n = verdict.get("witness_row_bound")
+        caps = verdict.get("witness_table_row_bounds")
+        rows = verdict.get("witness")
+        if (not search_scalar_witness or case["scope"] != "native-pair" or status != "COUNTEREXAMPLE"
+                or type(n) is not int or not 0 <= n <= min(limits.rows, 2)
+                or not isinstance(caps, dict) or not caps or not isinstance(rows, dict)
+                or rows.keys() != caps.keys() or any(type(cap) is not int or not 0 <= cap <= n
+                    or not isinstance(rows[name], list) or len(rows[name]) > cap for name, cap in caps.items())):
+            raise OfflineError("invalid scalar witness search bounds or decoded rows")
+    for field in ("integer_ranges", "key_row_bounds", "max_text_bytes", "max_decimal_abs_sum", "functional_dependencies"):
+        if field in verdict:
+            raise OfflineError(f"unexpected {field} in an unrestricted column domain")
     for name, expected in (("row_bound", limits.rows), ("task_bound", 2)):
         if (bounded or name in verdict) and (type(verdict.get(name)) is not int or verdict[name] != expected):
             raise OfflineError(f"verifier {name} does not match this run")
@@ -241,8 +246,10 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits) 
 
 
 def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, limits: Limits,
-               selected: list[str] | None = None, emit_smt: bool = False) -> dict:
+               selected: list[str] | None = None, emit_smt: bool = False, search_scalar_witness: bool = False) -> dict:
     limits.validate()
+    if emit_smt and search_scalar_witness:
+        raise OfflineError("scalar witness search requires verdict-only output")
     root, output, verifier_root, solver = (path.resolve() for path in (root, output, verifier_root, solver))
     if output.exists():
         raise OfflineError("run output must be a new directory")
@@ -262,6 +269,8 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
     python_hash = digest(Path(sys.executable).resolve())
     identity = {"cases": {case["id"]: case["sha256"] for case in cases}, "limits": asdict(limits),
                 "task_bound": 2, "emit_smt": emit_smt}
+    if search_scalar_witness:
+        identity["search_scalar_witness"] = True
     configuration = {"format": "ydb-rbo-offline-run", "version": 1, "comparison": identity,
                      "comparison_sha256": fingerprint(identity), "verifier": source,
                      "solver": {"path": str(solver), "sha256": solver_hash},
@@ -298,6 +307,8 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
                           "--timeout-ms", str(limits.solver_ms), "--construction-timeout-ms", str(limits.construction_ms)))
         if emit_smt:
             arguments.extend(("--emit-smt", str(directory / "obligation.smt2")))
+        if search_scalar_witness and case["scope"] == "native-pair":
+            arguments.append("--search-scalar-witness")
         atomic_json(directory / "command.json", arguments)
         process = None
         try:
@@ -311,7 +322,7 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
             validate_case_artifacts(root, case)
             if digest(root / "corpus.json") != manifest_hash or source_identity(verifier_root) != source or digest(solver) != solver_hash:
                 raise OfflineError("inputs, verifier sources or solver changed during the run")
-            verdict = _decode_verdict(directory, process, case, limits)
+            verdict = _decode_verdict(directory, process, case, limits, search_scalar_witness=search_scalar_witness)
         except (OSError, UnicodeError, OfflineError) as error:
             verdict = {"status": "INFRA_ERROR", "reason": str(error)}
         receipt = {"case_id": case["id"], "case_sha256": case["sha256"], "scope": case["scope"],
