@@ -1640,3 +1640,81 @@ with new RBO enabled and optimizer fallback disabled. The AVG stayed
 2.3333333333333335. This example exercises the verifier's distinction
 between a proof on a whole exported table and a proof covering deletion
 from that table. [Six-row input](runtime_ut/tpcds_q39_subbag_stability_seed.yql)
+
+## TPC-DS proofs on common SF1 and SF10 inventory selections
+
+All 99 original TPC-DS queries proved against the same source database
+at each scale. The offline verifier used the archived Initial and Final
+trees and the two-task model. Each selection retains 23 complete source
+tables. A bytewise multiset comparison verified that every retained
+inventory record came from the original table with its original
+multiplicity. The table path, the SHA-256 digest and the row count
+identify each export in the proof records.
+
+| Scale | Original rows across all tables | Rows across selected tables | Retained inventory rows | Q39 groups per result | Full endpoint proofs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SF1 | 19,557,335 | 19,192,500 | 11,380,165 | 540,000 | 99 |
+| SF10 | 191,496,628 | 187,364,115 | 128,977,487 | 6,120,000 | 99 |
+
+Inventory dates outside 1998 were retained in full. Within each 1998
+month, warehouse and item, the selector kept a largest subset with a
+unique AVG and sample deviation. The verifier independently traced the
+joins and group keys in both captured Q39 results. It checked the
+actual 2,020,165 joined rows at SF1 and 22,897,487 at SF10. The full
+proof succeeded at the physical inventory row count and at a default
+ceiling of 10¹⁸. All 99 queries also proved for arbitrary subsets capped
+at two rows per table. At one million the subset count was 98 and Q39
+remained open. Both complete original databases still have 98 proofs.
+
+Warehouse 1 and item 1111 show the deletion effect on generated SF10
+data. April had quantities 103, 968, 619, 24 and May had 23, 929, NULL,
+NULL. Ten native Q39 executions returned 1.0409910012710262 for April.
+Dropping the April record dated 2450913 left seven inventory rows. Ten
+more executions returned 1.2994960533762887 and 1.299496053376289.
+Both coefficients appeared with shuffle elimination disabled. Every
+run returned one row in the first result and zero in the second.
+[Eight-row generated input](runtime_ut/tpcds_q39_sf10_deletion_seed.yql)
+
+## All recognized ClickBench queries on the native fixture
+
+All 39 archived queries ran twice in each optimizer mode after importing
+all 100,000 rows and all 105 columns. Each query also had a separate
+profiled execution per mode. Twenty-nine produced identical output in
+all four executions. Q25, Q31, Q35 and Q36 reordered tied rows. Q12,
+Q23, Q32 and Q33 selected different rows at an ORDER BY tie. Q18
+selected ten of 10,421 groups with an unordered LIMIT. An independent
+SQLite evaluation checked all 36 outputs of these nine queries against
+the complete fixture, including the row multiplicities and ordered
+top-ten keys. Q4 returned different numerical averages.
+
+The source verifier proved 38 of the 39 queries on the original rows.
+A selection of 254 unmodified rows certified by its UserID subtotals
+proved all 39. In a separate generated control, each of the 100,000
+UserIDs was rounded down to a multiple of 536,870,912 and repeated
+40 times. All 39 proved on the resulting four-million-row domain,
+including arbitrary deletions. The projection preserves one stored row
+per CSV record and leaves the other schema-valid column values free.
+
+## A single empty column table reproduces the LIMIT 0 execution errors
+
+The column table has a signed Int64 primary key Id and a nullable String
+column S. On an empty table, legacy returned zero rows for each of the
+following queries. New RBO with fallback disabled produced the same
+outcomes on the empty table, on two rows including one NULL, and on two
+rows with both strings present.
+
+| SELECT expression from the table | New-RBO result |
+| --- | --- |
+| `Id ORDER BY Id LIMIT 0` | Zero rows |
+| `S ORDER BY Id LIMIT 0` | Zero rows |
+| `UNWRAP(S) ORDER BY Id LIMIT 0` | MiniKQL NarrowMap expected a wide flow |
+| `S LIMIT 0` | MiniKQL WideFetch unsupported |
+| `UNWRAP(S) LIMIT 0` | MiniKQL WideFetch unsupported |
+
+For `SELECT S FROM t LIMIT 0` the offline verifier proved equality of
+the buffered logical results through one million rows per table. The
+native data-query execution raised PRECONDITION_FAILED even on the empty
+table. This narrows the earlier two-table WideFetch reproducer to one
+table and no stored rows. The archives capture the logical result and
+routing, and the engine error arises in the subsequent MiniKQL
+execution. [Earlier behavior](#an-empty-wide-iterator-can-fail-on-a-generated-inner-join-with-limit-0)
