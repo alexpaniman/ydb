@@ -87,6 +87,27 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(proven_observation(before, after, before_evaluation=True,
                                                     preserve_scan_order=False, schemas=schemas), expected)
 
+    def test_out_of_domain_integer_comparisons_keep_null_scalar_results(self):
+        x = Expr("column", column="k")
+        high = Expr("literal", result_type="Uint32", nullable=False, value=32768)
+        low = Expr("literal", result_type="Int32", nullable=False, value=-32769)
+        for nullable in (False, True):
+            table = Table("items", (Column("k", "Int16", nullable),), ())
+            scan = Scan("read", table.name, (ScanColumn("k", "k"),), None, None)
+
+            def snapshot(expr):
+                p = Project("p", scan.id, (Projection("result", expr),), False)
+                return Snapshot((table,), Plan((scan, p), p.id, ("result",), ()))
+
+            for kind, args, value in (("lt", (x, high), True), ("lte", (x, low), False),
+                                      ("gt", (x, low), True), ("eq", (high, x), False)):
+                a = snapshot(Expr(kind, args))
+                b = snapshot(Expr("literal", result_type="Bool", nullable=False, value=value))
+                schemas = ValidatedPlan(a).schemas, ValidatedPlan(b).schemas
+                with self.subTest(op=kind, nullable=nullable):
+                    self.assertEqual(proven_observation(a, b, before_evaluation=True, schemas=schemas,
+                                                        preserve_scan_order=False), None if nullable else "bag")
+
     def test_coefficient_filter_must_hide_every_rounded_group(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
 
