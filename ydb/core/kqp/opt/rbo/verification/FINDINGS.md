@@ -170,6 +170,26 @@ customers the first differing return count was 100. At 99 both modes
 raised the error. In these tests the checked payload was `Unwrap`.
 The original Q84 payload concatenates the names.
 
+Tracing MiniKQL `ConcatStrings` on the original Q84 SELECT confirmed the
+evaluation difference with short, individually labeled names. With 11
+customers and ten matching returns, new RBO formed 110 complete names and
+legacy formed 100. Only new RBO formed the last customer's name. This held
+on both one and 16 shards. With 12 customers on 16 shards the counts were
+120 and 100. With ten customers both evaluated 100 names. Both optimizers
+returned the same 100 ordered rows in every pair. A length error on the
+original SQL remains hypothetical. The verifier can now check the full
+query under a byte bound applied to each actual joined row.
+[Check the eligible names](native_adapter/README.md#checking-concatenated-lengths-on-eligible-rows)
+
+The six complete SF1 tables held 2,365,534 rows. The joins produced 22 rows
+from 21 customers, with a maximum formatted name length of 18 bytes. At
+SF10 the tables held 5,553,452 rows, yielding 1,223 join rows from 661
+customers with a maximum of 21 bytes. In both optimizer modes the original
+SELECT matched the independent computation of all 22 and 100 returned rows,
+respectively. A separate native aggregate over the query's joins verified
+both row counts and maxima. These measurements discharge the offline byte
+condition at the 10¹⁸-row bound on both datasets.
+
 The documented analytical-table row limit is 8 MiB. On this build a
 normal SQL UPSERT stored two Utf8 fields of 8,388,609 bytes each in the
 same ColumnShard row. A subsequent SELECT read both byte lengths back.
