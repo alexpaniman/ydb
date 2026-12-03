@@ -394,7 +394,7 @@ def build_transformation_pair_problem(
     *,
     observation_snapshot: Snapshot | ResultObservation,
     boundary_observer: BoundaryObserver | None = None,
-    native_context_prover: Callable[[], bool] | None = None,
+    native_context_prover: Callable[[], str | None] | None = None,
 ) -> Problem:
     """Compare two boundaries under the original logical query's observation.
 
@@ -813,7 +813,7 @@ def _build_problem(
     allow_terminal_order_certificate: bool = False,
     allow_logical_terminal: bool = False,
     allow_endpoint_bag_probe: bool = False,
-    native_context_prover: Callable[[], bool] | None = None,
+    native_context_prover: Callable[[], str | None] | None = None,
 ) -> Problem:
     before, after = _problem_snapshots((before, after), required_mode=result_observation.semantic_mode if result_observation else None)
     before_validated, after_validated = _validate_pair(before, after, row_bound)
@@ -987,13 +987,14 @@ def _native_context_problem(before, after, row_bound, timeout_ms, prover, observ
         other = right.get(node.id)
         if type(node) is not type(other) or plan_node_inputs(node) != plan_node_inputs(other):
             return None
-    if not prover():
+    method = prover()
+    if method not in {"native_archive_identity", "native_expression_congruence"}:
         return None
     script = smt.Script(timeout_ms)
     scalar = ScalarEncoder(script, semantic_mode=before.semantic_mode)
     scalar.register_parameters(query_parameters(before))
     scalar.register_parameters(query_parameters(after))
-    problem = _certified_problem(before, row_bound, script, scalar, "native_expression_congruence")
+    problem = _certified_problem(before, row_bound, script, scalar, method)
     return replace(problem, observation_kind=observation)
 
 

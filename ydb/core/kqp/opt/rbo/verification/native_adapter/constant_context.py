@@ -201,10 +201,16 @@ def proves_constant_context(left, right):
 
 
 def check_files(left, right, digests):
+    # The native loader already hashed and validated the complete bytes for
+    # both snapshots. Comparing their possible outcomes is reflexive even if
+    # the common program is partial, unordered, or contains choices.
+    if digests["before"] == digests["after"]:
+        return "native_archive_identity"
     try:
         archives = [load_archive(path, with_digest=True) for path in (left, right)]
-        if [digest for _, digest in archives] == [digests["before"], digests["after"]]:
-            return proves_constant_context(archives[0][0], archives[1][0])
+        if ([digest for _, digest in archives] == [digests["before"], digests["after"]]
+                and proves_constant_context(archives[0][0], archives[1][0])):
+            return "native_expression_congruence"
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
-        return False
-    return False
+        return None
+    return None

@@ -1935,3 +1935,41 @@ an Int32 column distinguished a row with `id = 0`. The first pair emitted
 the same 1,967-byte SMT formula at bounds 2 and 10^18. A separate LIMIT 1
 control agreed on every singleton and produced a real two-row mismatch.
 [Row-local proof and storage semantics](native_adapter/README.md)
+
+## Constant folding inside plans with observable errors
+
+Of the 91 benchmark stage pairs whose native archives changed during constant
+folding, 80 proved at a bound of 10^18 rows per table. Disabling the native
+expression comparison on the same archives gave 48 proofs. The 32 additional
+proofs cover 27 TPC-DS and five TPC-H pairs. Their surrounding operators,
+consumers and binding structure match, and each substituted closed expression
+has the same typed value. This preserves even a reachable error elsewhere in
+the program. Ten of the remaining pairs also change operator type annotations.
+The eleventh includes a binary64 division. All eleven exceeded the ordinary
+row-construction limit at this bound.
+
+The complete two-row replay of 886 changed stages, with retries of timeouts,
+gave 829 proofs, two counterexamples and 55 inconclusive results. The three
+new proofs are the constant folds in TPC-DS Q14 (second result), Q58 and Q84.
+Q14 and Q58 contain a scalar cardinality check. Q84 contains a checked text
+computation. All 120 TPC-H and 117 ClickBench pairs proved. Among the 649
+TPC-DS pairs, 592 proved. The two counterexamples remain Q6 and Q14 at
+`Push filters before inlining`. Of the 55 inconclusive pairs, 28 could reach
+a scalar cardinality guard, six could regroup integral AVG partial sums, four
+could exceed the text size limit, and 17 reached resource deadlines.
+
+Changing the folded year 1999 to 2001 in Q14's second result produced an
+SMT counterexample at two rows per table. Both individual filter pushdowns
+(events 12 and 14) still produced their four-row error witnesses. Separately,
+75 generated Int32 expressions tested addition, subtraction and multiplication
+on pairs drawn from the two endpoints, −1, 0 and 1. The proof accepted all
+75 correctly wrapped constants and rejected each of 75 off-by-one replacements.
+Six of the incorrect replacements went through the full verifier at 10^18
+and each yielded a concrete singleton witness.
+
+On the separate set of 1,727 individual rule events, proofs increased from
+1,174 to 1,192 at two rows per table and from 957 to 1,023 at 10^18. Every
+additional proof in this set compared byte-identical before and after native
+archives. The receipt identifies that case as `native_archive_identity`.
+All 386 maintained whole-query endpoint captures retained their prior outcomes,
+including 372 structural proofs at one million rows per table and 364 at 10^18.
