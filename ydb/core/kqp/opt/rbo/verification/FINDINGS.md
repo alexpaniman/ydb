@@ -170,6 +170,14 @@ customers the first differing return count was 100. At 99 both modes
 raised the error. In these tests the checked payload was `Unwrap`.
 The original Q84 payload concatenates the names.
 
+The documented analytical-table row limit is 8 MiB. On this build a
+normal SQL UPSERT stored two Utf8 fields of 8,388,609 bytes each in the
+same ColumnShard row. A subsequent SELECT read both byte lengths back.
+The verifier therefore keeps the format-level Arrow offset bound for
+unrestricted ColumnShard scans. Under an explicit 8 MiB bound on just
+the first name, original Q84 proves through 10¹⁸ rows per table.
+[Documented analytical limits](../../../../../docs/en/core/concepts/_includes/limits-ydb.md)
+
 ## DISTINCT on stored Double zeros changes cardinality
 
 On the December 3 worktree at `5ef592bb4ca`, a four-shard column table
@@ -428,6 +436,17 @@ agreed across configurations. Adding `HAVING Avg(ss_quantity) > 0.0` to Q13
 made the difference visible in the row count. The enabled run returned one
 row and the disabled run returned zero on the same input.
 [Cancellation fixture](runtime_ut/tpcds_q13_cancellation_seed.yql)
+
+On the original Q13, one million qualifying store sales contained three
+nonzero quantities, −8, 5 and 2⁵³. All other quantities were zero. New
+RBO returned the binary64 mean `0x1.0c6f7a0b5ed8bp+33`; legacy returned
+the adjacent `0x1.0c6f7a0b5ed8cp+33`. The two attainable rounded sums
+are 2⁵³−4 and 2⁵³−3. With one more qualifying zero both sums divide to
+`0x1.0c6f6873c67ebp+33`. Both native executions returned that value.
+All three Decimal results were NULL. There was one matching row per
+dimension, so every fact row contributed exactly once. The endpoint
+proof with the measured AVG group covers every aggregate schedule on this
+input. [Final-mean checks](native_adapter/README.md#checking-the-integers-reaching-avg)
 
 Two paired runs of the HAVING variant reproduced that row-count difference.
 The first profile recorded two output rows from the partial aggregation with
