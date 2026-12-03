@@ -1387,7 +1387,7 @@ class SolverTest(unittest.TestCase):
         self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
 
     def test_correlated_bindings_keep_local_and_outer_ids_distinct(self):
-        for kind in ("exists", "scalar"):
+        for kind in ("exists", "scalar", "in"):
             with self.subTest(kind=kind):
                 f = Fixture()
                 before = copy.deepcopy(f.raw)
@@ -1411,8 +1411,9 @@ class SolverTest(unittest.TestCase):
                         {"phase": "Undefined", "keys": [], "distinct_all": False, "pushed_to_olap": False,
                          "traits": [{"input": "3", "output": "5", "function": "count", "distinct": False, "unwrap": False}]}, []))
                 f.raw["subplans"] = [{"binding": "2", "root": "total" if is_scalar else "matched",
-                                      "kind": 0 if is_scalar else 2, "dependencies": ["0"], "tuple": [],
-                                      "result": "5" if is_scalar else None}]
+                                      "kind": {"scalar": 0, "in": 1, "exists": 2}[kind], "dependencies": ["0"],
+                                      "tuple": ["0"] if kind == "in" else [],
+                                      "result": {"scalar": "5", "in": "4", "exists": None}[kind]}]
                 f.scope = outer | {"2": ("Uint64", True) if is_scalar else ("Bool", False)}
                 def predicate(row):
                     positive = f.member(row, "2")
@@ -1426,6 +1427,15 @@ class SolverTest(unittest.TestCase):
                 bind["fields"]["dependencies"][0]["outer"] = "1"
                 f.raw["subplans"][0]["dependencies"] = ["1"]
                 self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
+                if kind == "in":
+                    f.scope = {"3": outer["0"], "4": outer["0"]}
+                    filtered["expressions"][0]["root"] = f.lambda_(
+                        lambda _: f.call("Bool", [f.expr("Atom", "true")], data_type("Bool")), data_type("Bool"))
+                    # The same rows qualify in both variants. Only the element
+                    # supplied by each row changes from outer.x to inner.k.
+                    stored = copy.deepcopy(f.raw)
+                    stored["subplans"][0]["result"] = "3"
+                    self.assertEqual(self.verdict(f.raw, stored), "COUNTEREXAMPLE")
 
     def test_temporal_arithmetic_uses_scaled_bounds_and_truncation(self):
         day = 86_400_000_000

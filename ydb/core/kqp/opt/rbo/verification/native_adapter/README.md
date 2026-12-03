@@ -929,7 +929,9 @@ evaluates the predicate, then compares the lookup with the qualifying inner
 values. One equal value wins over any NULL. With zero qualifying rows the
 result is FALSE even for a NULL lookup. A qualifying NULL comparison with
 no match gives UNKNOWN in a nullable binding. Projections and NOT can observe
-all three outcomes. Total integral expressions may use the outer row in both
+all three outcomes. If the subquery selects an outer column, each qualifying
+inner row contributes that outer value. An empty inner result still contributes
+zero values. Total integral expressions may also use the outer row in both
 the predicate and the returned value. The bounded evaluator shares the closed
 inner scan and charges the existing outer-by-inner pair budget. A structural
 proof over the two input bags avoids allocating those pairs when it applies.

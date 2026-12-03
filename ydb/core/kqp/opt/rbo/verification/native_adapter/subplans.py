@@ -125,8 +125,14 @@ class Subplans:
                 descriptor["element"] = _rename_columns(descriptor["element"], renames)
             elif kind == "in":
                 output = descriptor["output"]
-                require(schemas[cursor["id"]].get(output["column"]) == (output["type"], output["nullable"]),
-                        "correlated IN output must be a closed inner column")
+                column = output["column"]
+                if column in renames:
+                    # SELECT outer.x contributes one copy of this invocation's
+                    # value per qualifying inner row, including zero copies.
+                    descriptor["element"] = {"kind": "column", "column": renames[column]}
+                else:
+                    require(schemas[cursor["id"]].get(column) == (output["type"], output["nullable"]),
+                            "correlated IN output must be an inner column or an outer binding")
             descriptor["predicate"] = _rename_columns(predicate, renames)
             descriptor["root"] = cursor["id"]
         return retired
