@@ -1,0 +1,56 @@
+#pragma once
+
+#include "yql_kikimr_gateway.h"
+
+#include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <util/generic/hash_set.h>
+
+namespace NYql {
+
+// Keep the distribution fact from the same scheme-cache version as the
+// column names. A list of partition columns alone does not identify a layout.
+struct TKikimrColumnTableMetadata final : TKikimrTableMetadata {
+    TKikimrColumnTableMetadata(const TString& cluster, const TString& name,
+                               const NKikimrSchemeOp::TColumnTableDescription& description)
+        : TKikimrTableMetadata(cluster, name)
+        , UniformConsistency64(IsUniformConsistency64(description))
+    {}
+
+    const bool UniformConsistency64;
+
+    static bool IsUniformConsistency64(const NKikimrSchemeOp::TColumnTableDescription& description) {
+        const auto& layout = description.GetSharding();
+        const auto& hash = layout.GetHashSharding();
+        const auto count = layout.ColumnShardsSize();
+        if (!count || count != description.GetColumnShardCount() || !layout.HasHashSharding() ||
+            hash.GetFunction() != NKikimrSchemeOp::TColumnTableSharding::THashSharding::HASH_FUNCTION_CONSISTENCY_64 ||
+            !hash.ColumnsSize() || hash.TabletsForConsistencySize())
+        {
+            return false;
+        }
+        THashSet<ui64> ids;
+        for (auto id : layout.GetColumnShards()) {
+            if (!id || !ids.insert(id).second) {
+                return false;
+            }
+        }
+        if (layout.ShardsInfoSize()) {
+            // Storage orders by SequenceIdx when ShardsInfo is populated.
+            // The executor indexes ColumnShards when constructing its channels.
+            if (layout.ShardsInfoSize() != count) {
+                return false;
+            }
+            for (const auto& shard : layout.GetShardsInfo()) {
+                if (!shard.GetIsOpenForRead() || !shard.GetIsOpenForWrite() ||
+                    shard.GetSequenceIdx() >= count || layout.GetColumnShards(shard.GetSequenceIdx()) != shard.GetTabletId() ||
+                    !ids.erase(shard.GetTabletId()))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+
+} // namespace NYql

@@ -7,6 +7,7 @@
 #include <ydb/core/external_sources/external_source_factory.h>
 #include <ydb/core/kqp/federated_query/actors/kqp_federated_query_actors.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
+#include <ydb/core/kqp/provider/yql_kikimr_column_table_metadata.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/kqp/tracing/kqp_trace_flow.h>
 #include <ydb/core/kqp/tracing/kqp_trace_future.h>
@@ -272,12 +273,16 @@ TString GetTypeName(const NScheme::TTypeInfoMod& typeInfoMod) {
 
 TTableMetadataResult GetTableMetadataResult(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry,
     const TString& cluster, const TString& tableName, std::optional<TString> queryName,
-    bool enableOnlineAddUniqueIndex = false) {
+    bool enableOnlineAddUniqueIndex, bool captureColumnShardLayout) {
     using EKind = NSchemeCache::TSchemeCacheNavigate::EKind;
 
     TTableMetadataResult result;
     result.SetSuccess();
-    result.Metadata = new NYql::TKikimrTableMetadata(cluster, tableName);
+    if (captureColumnShardLayout && entry.Kind == EKind::KindColumnTable && entry.ColumnTableInfo) {
+        result.Metadata = new NYql::TKikimrColumnTableMetadata(cluster, tableName, entry.ColumnTableInfo->Description);
+    } else {
+        result.Metadata = new NYql::TKikimrTableMetadata(cluster, tableName);
+    }
     auto tableMeta = result.Metadata;
     tableMeta->DoesExist = true;
     tableMeta->PathId = NYql::TKikimrPathId(entry.TableId.PathId.OwnerId, entry.TableId.PathId.LocalPathId);
@@ -620,7 +625,7 @@ TTableMetadataResult GetTopicMetadataResult(const NSchemeCache::TSchemeCacheNavi
 TTableMetadataResult GetLoadTableMetadataResult(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry,
     const TString& cluster, const TString& mainCluster, const TString& database, const TString& tableName,
     const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, std::optional<TString> queryName = std::nullopt,
-    bool enableOnlineAddUniqueIndex = false)
+    bool enableOnlineAddUniqueIndex = false, bool captureColumnShardLayout = false)
 {
     using TResult = NYql::IKikimrGateway::TTableMetadataResult;
     using EStatus = NSchemeCache::TSchemeCacheNavigate::EStatus;
@@ -680,7 +685,7 @@ TTableMetadataResult GetLoadTableMetadataResult(const NSchemeCache::TSchemeCache
             result = GetTopicMetadataResult(entry, cluster, database, tableName, userToken);
             break;
         default:
-            result = GetTableMetadataResult(entry, cluster, tableName, queryName, enableOnlineAddUniqueIndex);
+            result = GetTableMetadataResult(entry, cluster, tableName, queryName, enableOnlineAddUniqueIndex, captureColumnShardLayout);
     }
     return result;
 }
@@ -1371,7 +1376,8 @@ NThreading::TFuture<TTableMetadataResult> TKqpTableMetadataLoader::LoadTableMeta
                         break;
                     }
                     default: {
-                        promise.SetValue(GetLoadTableMetadataResult(entry, cluster, mainCluster, database, table, userToken, queryName, enableOnlineAddUniqueIndex));
+                        promise.SetValue(GetLoadTableMetadataResult(entry, cluster, mainCluster, database, table, userToken, queryName,
+                            enableOnlineAddUniqueIndex, locked->CaptureColumnShardLayout));
                     }
                 }
             } catch (const yexception& e) {

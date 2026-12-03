@@ -67,6 +67,17 @@ Y_UNIT_TEST_SUITE(TRBOPrefixCapture) {
             }
         }
         ValidateStageCapture("Pruning I", boundaries);
+        UNIT_ASSERT_EXCEPTION(ValidateFinalCapture(boundaries), yexception);
+        auto complete = boundaries;
+        for (auto& boundary : complete) {
+            if (boundary.Boundary == ERBOSemanticSnapshotBoundaryV1::TransformationPrefix) {
+                boundary.Boundary = ERBOSemanticSnapshotBoundaryV1::Final;
+                boundary.CompletedStage.clear();
+            }
+        }
+        ValidateFinalCapture(complete);
+        complete.back().RootOrdinal = 0;
+        UNIT_ASSERT_EXCEPTION(ValidateFinalCapture(complete), yexception);
         UNIT_ASSERT_EXCEPTION(ValidateStageCapture("Pruning II", boundaries), yexception);
         boundaries.back().RootOrdinal = 0;
         UNIT_ASSERT_EXCEPTION(ValidateStageCapture("Pruning I", boundaries), yexception);

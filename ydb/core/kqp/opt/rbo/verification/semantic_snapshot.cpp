@@ -6,6 +6,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_operator.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
+#include <ydb/core/kqp/provider/yql_kikimr_column_table_metadata.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/scheme_types/scheme_decimal_type.h>
 
@@ -690,7 +691,7 @@ void AuditExactScalarExpression(const NJson::TJsonValue& root) {
             push(expression["missing"]);
             continue;
         }
-        if (kind == "opaque" || kind == "opaque_double" ||
+        if (kind == "opaque" || kind == "opaque_double" || kind == "text_call" ||
             kind == "checked_concat")
         {
             pushArray("args");
@@ -1007,6 +1008,17 @@ bool IsIntegerType(TStringBuf type) {
 
 bool IsStringType(TStringBuf type) {
     return type == "String" || type == "Utf8";
+}
+
+TString SourceStorage(NYql::EStorageType storage) {
+    switch (storage) {
+        case NYql::EStorageType::RowStorage:
+            return "row";
+        case NYql::EStorageType::ColumnStorage:
+            return "column";
+        default:
+            Unsupported("StageGraph has unsupported source distribution storage");
+    }
 }
 
 bool IsExactDynamicInColumnType(TStringBuf type) {
@@ -2426,6 +2438,12 @@ bool IsExactDecimalZeroFallback(
         return false;
     }
     const auto& source = *node.Child(0);
+    // TPC-DS cost columns are widened for SUM. Before constant folding
+    // the typed fallback can be Decimal(35,2)(Decimal(7,2)(Int32(0))).
+    if (source.IsCallable("SafeCast") && IsReviewedInt32ZeroDecimalSafeCast(source)) {
+        const auto cast = CheckExactDecimalSafeCastCallable(node);
+        return !cast.Nullable && !cast.OptionalIdentity && cast.ResultType == expectedType;
+    }
     bool sourceNullable = false;
     if (ScalarTypeName(source, &sourceNullable) != "Int32" ||
         sourceNullable ||
@@ -2454,7 +2472,7 @@ TExactDecimalCoalesceZero ExactDecimalCoalesceZeroArgument(
 
     const auto& optional = *node.Child(0);
     bool optionalNullable = false;
-    if (!optional.IsCallable("Member") ||
+    if (!optional.IsCallable({"Member", "DecimalMul", "DecimalDiv"}) ||
         optional.ChildrenSize() != 2 ||
         ScalarTypeName(optional, &optionalNullable) != resultType ||
         !optionalNullable)
@@ -4623,30 +4641,27 @@ TString CheckNullableUnicodeToUpperMap(
             "Unicode.ToUpper bridge requires an Optional<Utf8> Map");
     }
 
-    const auto& cast = *node.Child(0);
-    CheckScalarSafetyMetadata(cast);
-    if (!cast.IsCallable("SafeCast") || cast.ChildrenSize() != 2 ||
-        !IsExactDataAnnotation(
-            cast.GetTypeAnn(), NUdf::EDataSlot::Utf8, true))
-    {
-        Unsupported(
-            "Unicode.ToUpper bridge requires SafeCast to Optional<Utf8>");
+    const auto& input = *node.Child(0);
+    const bool directUtf8 = input.IsCallable("Member");
+    if (!directUtf8) {
+        CheckScalarSafetyMetadata(input);
+        if (!input.IsCallable("SafeCast") || input.ChildrenSize() != 2 ||
+            !IsExactDataAnnotation(input.GetTypeAnn(), NUdf::EDataSlot::Utf8, true))
+        {
+            Unsupported("Unicode.ToUpper bridge requires SafeCast to Optional<Utf8>");
+        }
+        CheckDataDescriptor(*input.Child(1), NUdf::EDataSlot::Utf8, true, "Unicode.ToUpper SafeCast target");
     }
-    CheckDataDescriptor(
-        *cast.Child(1),
-        NUdf::EDataSlot::Utf8,
-        true,
-        "Unicode.ToUpper SafeCast target");
 
-    const auto& source = *cast.Child(0);
+    const auto& source = directUtf8 ? input : *input.Child(0);
     CheckScalarSafetyMetadata(source);
     if (!source.IsCallable("Member") || source.ChildrenSize() != 2 ||
         !source.Child(1)->IsAtom() ||
         !IsExactDataAnnotation(
-            source.GetTypeAnn(), NUdf::EDataSlot::String, true))
+            source.GetTypeAnn(), directUtf8 ? NUdf::EDataSlot::Utf8 : NUdf::EDataSlot::String, true))
     {
         Unsupported(
-            "Unicode.ToUpper bridge requires a direct Optional<String> member");
+            "Unicode.ToUpper bridge requires a direct optional member of the input text type");
     }
     CheckScalarSafetyMetadata(*source.Child(1));
     const TString column(source.Child(1)->Content());
@@ -4659,8 +4674,7 @@ TString CheckNullableUnicodeToUpperMap(
     // Ignore the optional wrapper here: its weak classification is
     // MayLoseData, while the reviewed String-to-Utf8 conversion itself is the
     // MayFail operation represented by the nullable opaque result below.
-    if (CastResult<true>(source.GetTypeAnn(), cast.GetTypeAnn()) !=
-        NUdf::ECastOptions::MayFail)
+    if (!directUtf8 && CastResult<true>(source.GetTypeAnn(), input.GetTypeAnn()) != NUdf::ECastOptions::MayFail)
     {
         Unsupported(
             "Unicode.ToUpper bridge requires the reviewed "
@@ -4707,6 +4721,18 @@ NJson::TJsonValue NullableUnicodeToUpperExpr(
 {
     const TString column =
         CheckNullableUnicodeToUpperMap(node, rowArgument, visibleColumns);
+    if (node.Child(0)->IsCallable("Member")) {
+        budget.Charge(normalizedDepth + 1);
+        auto args = JsonArray();
+        args.AppendValue(ColumnExpr(column));
+        auto result = JsonMap();
+        result["kind"] = "text_call";
+        result["name"] = "Unicode.ToUpper";
+        result["args"] = std::move(args);
+        result["type"] = "Utf8";
+        result["nullable"] = true;
+        return result;
+    }
     if (boundArguments.size() >= MaxIfPresentBindingDepth) {
         Unsupported(
             "Unicode.ToUpper bridge binding depth exceeds the audit limit");
@@ -6680,15 +6706,12 @@ NJson::TJsonValue ExportExprNode(
     }
 
     if (const auto exact = ExactDecimalCoalesceZeroArgument(node); exact) {
-        // This is the exact SQL value operation `optional ?? 0`, not an opaque
-        // syntax identity. Normalize only the reviewed structural shape
-        // observed in q77: one direct optional Decimal member and either a
-        // canonical Decimal zero or the complete Int32-zero SafeCast spelling
-        // that constant folding replaces it with.
-        ValidateExactDecimalCoalesceZeroMember(
-            exact,
-            rowArgument,
-            visibleColumns);
+        // The fallback is a typed zero before and after constant folding.
+        // A computed optional is exported recursively with the checked
+        // Decimal arithmetic signature and the original operand bindings.
+        if (exact.Optional->IsCallable("Member")) {
+            ValidateExactDecimalCoalesceZeroMember(exact, rowArgument, visibleColumns);
+        }
         TOpaqueSourceAuditor(
             rowArgument,
             visibleColumns,
@@ -7106,6 +7129,27 @@ NJson::TJsonValue ExportExprNode(
         return result;
     }
 
+    if (node.IsCallable("Size")) {
+        CheckScalarSafetyMetadata(node);
+        CheckScalarArity(node, 1, 1);
+        bool inputNullable = false, outputNullable = false;
+        if (!IsStringType(ScalarTypeName(*node.Child(0), &inputNullable)) ||
+            ScalarTypeName(node, &outputNullable) != "Uint32" || inputNullable != outputNullable)
+        {
+            Unsupported("String Size requires a Uint32 result with the input's nullability");
+        }
+        auto args = JsonArray();
+        args.AppendValue(ExportExprNode(*node.Child(0), rowArgument, visibleColumns, boundArguments,
+            budget, normalizedDepth + 1, sourceDepth + 1, binary64Mode));
+        auto result = JsonMap();
+        result["kind"] = "text_call";
+        result["name"] = "Size";
+        result["args"] = std::move(args);
+        result["type"] = "Uint32";
+        result["nullable"] = outputNullable;
+        return result;
+    }
+
     if (node.IsCallable({"EndsWith", "StringContains"})) {
         const bool nullable = CheckCanonicalStringPredicateCallable(node);
 
@@ -7202,10 +7246,17 @@ NJson::TJsonValue ExportExprNode(
                 bool nullable = false;
                 const TString type = TypeName(itemType, &nullable);
                 if (nullable) {
-                    provenPresentItems[index] =
-                        type == "Date" &&
-                        IsProvenPresentStaticSqlInDateSafeCast(
-                            *collection.Child(index));
+                    const auto& item = *collection.Child(index);
+                    if (type == "Date" && item.IsCallable("Just") && item.ChildrenSize() == 1 &&
+                        IsExactDataAnnotation(item.GetTypeAnn(), NUdf::EDataSlot::Date, true))
+                    {
+                        // Constant folding turns SafeCast of a valid date into Just(Date(days)).
+                        CheckScalarSafetyMetadata(item);
+                        ParseDirectDateLiteral(*item.Child(0));
+                        provenPresentItems[index] = true;
+                    } else {
+                        provenPresentItems[index] = type == "Date" && IsProvenPresentStaticSqlInDateSafeCast(item);
+                    }
                     if (!provenPresentItems[index]) {
                         Unsupported("SqlIn static tuple item annotation is nullable");
                     }
@@ -7249,14 +7300,15 @@ NJson::TJsonValue ExportExprNode(
             if (type != annotatedItemTypes[index]) {
                 Unsupported("SqlIn item type does not match its collection annotation");
             }
+            const bool foldedDate = provenPresentItems[index] && item.IsCallable("Just");
             items.AppendValue(ExportExprNode(
-                item,
+                foldedDate ? *item.Child(0) : item,
                 rowArgument,
                 visibleColumns,
                 boundArguments,
                 budget,
                 normalizedDepth + 1,
-                sourceDepth + 1, binary64Mode));
+                sourceDepth + (foldedDate ? 2 : 1), binary64Mode));
         }
 
         const auto& options = *node.Child(2);
@@ -7767,25 +7819,25 @@ TString CheckOlapDataTypeDescriptor(
     return type;
 }
 
-struct TCheckedOlapStringApply {
+struct TCheckedOlapColumnApply {
     const TOlapColumn* Column;
     const TExprNode* Argument;
     const TExprNode* Body;
 };
 
-TCheckedOlapStringApply CheckOlapStringApply(
+TCheckedOlapColumnApply CheckOlapColumnApply(
     const TKqpOlapApply& operation,
     const TOlapColumnMap& columns,
-    size_t sourceDepth)
+    size_t sourceDepth,
+    bool allowLikeHint)
 {
     const auto& node = operation.Ref();
     CheckCompiledLikeSafetyTree(node, sourceDepth);
-    if (node.ChildrenSize() != 3 ||
+    if ((node.ChildrenSize() != 3 && !(allowLikeHint && node.ChildrenSize() == 4)) ||
         node.GetTypeAnn())
     {
         Unsupported(
-            "Compiled LIKE OLAP Apply requires exactly three children "
-            "and no post-pushdown annotation");
+            "OLAP column Apply has unexpected arguments or a post-pushdown annotation");
     }
 
     const auto& lambda = *node.Child(0);
@@ -7895,9 +7947,6 @@ TCheckedOlapStringApply CheckOlapStringApply(
             }
         }
         if (fieldName == columnName) {
-            if (!IsStringType(type)) {
-                Unsupported("Compiled LIKE OLAP Apply selected row field is not String or Utf8");
-            }
             selectedDescriptor = field.Child(1);
         }
     }
@@ -7907,9 +7956,6 @@ TCheckedOlapStringApply CheckOlapStringApply(
     }
 
     const auto* column = ResolveOlapColumn(columnName, columns);
-    if (!IsStringType(column->Type)) {
-        Unsupported("Compiled LIKE OLAP Apply requires a String or Utf8 read column");
-    }
     bool selectedNullable = false;
     if (CheckOlapDataTypeDescriptor(*selectedDescriptor, &selectedNullable) != column->Type ||
         selectedNullable != column->Nullable)
@@ -7928,7 +7974,7 @@ TCheckedOlapStringApply CheckOlapStringApply(
 }
 
 TOlapCompiledLike CheckOlapCompiledLike(
-    const TCheckedOlapStringApply& apply,
+    const TCheckedOlapColumnApply& apply,
     size_t sourceDepth)
 {
     const auto* column = apply.Column;
@@ -7986,7 +8032,7 @@ TOlapCompiledLike CheckOlapCompiledLike(
     };
 }
 
-NJson::TJsonValue ExportOlapDateCastComparison(
+NJson::TJsonValue ExportOlapColumnComparison(
     const TKqpOlapApply& operation,
     const TOlapColumnMap& columns,
     TExactScalarBudget& budget,
@@ -7996,7 +8042,7 @@ NJson::TJsonValue ExportOlapDateCastComparison(
     // YqlApplyPushdown removes annotations from the rebuilt path to its column
     // argument. Validate that exact path and retain the typed constant and
     // target descriptors; do not synthesize annotations for arbitrary Apply.
-    const auto apply = CheckOlapStringApply(operation, columns, sourceDepth);
+    const auto apply = CheckOlapColumnApply(operation, columns, sourceDepth, false);
     const auto& coalesce = *apply.Body;
     if (!coalesce.IsCallable("Coalesce") || coalesce.ChildrenSize() != 2 || coalesce.GetTypeAnn()) {
         Unsupported("OLAP Date comparison requires unannotated Coalesce(predicate, false)");
@@ -8007,6 +8053,40 @@ NJson::TJsonValue ExportOlapDateCastComparison(
     const auto* operationName = comparisons.FindPtr(TString(comparison.Content()));
     if (!operationName || !comparison.IsCallable() || comparison.ChildrenSize() != 2 || comparison.GetTypeAnn()) {
         Unsupported("OLAP Date comparison requires one unannotated comparison");
+    }
+    const auto& fallback = *coalesce.Child(1);
+    if (!fallback.IsCallable("Bool") || fallback.ChildrenSize() != 1 ||
+        !fallback.Child(0)->IsAtom("false") ||
+        !IsExactDataAnnotation(fallback.GetTypeAnn(), NUdf::EDataSlot::Bool, false))
+    {
+        Unsupported("OLAP comparison requires a typed false fallback");
+    }
+    // Pushdown also emits Coalesce(x == x, false). Preserve the SQL
+    // comparison and its NULL policy instead of treating it as a constant.
+    if (comparison.IsCallable("==") && comparison.Child(0) == apply.Argument &&
+        comparison.Child(1) == apply.Argument &&
+        (IsIntegerType(apply.Column->Type) || IsStringType(apply.Column->Type)))
+    {
+        const size_t predicateDepth = normalizedDepth + static_cast<size_t>(apply.Column->Nullable);
+        budget.Charge(predicateDepth);
+        budget.Charge(predicateDepth + 1, 2);
+        auto predicate = BinaryExpr("eq", ColumnExpr(apply.Column->Output), ColumnExpr(apply.Column->Output));
+        if (!apply.Column->Nullable) {
+            return predicate;
+        }
+        budget.Charge(normalizedDepth);
+        budget.Charge(normalizedDepth + 1, 2);
+        auto result = JsonMap();
+        result["kind"] = "if_present";
+        result["optional"] = std::move(predicate);
+        result["present"] = BoundExpr(0);
+        result["missing"] = LiteralExpr(fallback);
+        result["type"] = "Bool";
+        result["nullable"] = false;
+        return result;
+    }
+    if (!IsStringType(apply.Column->Type)) {
+        Unsupported("OLAP Date comparison requires a String or Utf8 column");
     }
     const auto& cast = *comparison.Child(0);
     if (!cast.IsCallable("SafeCast") || cast.ChildrenSize() != 2 || cast.GetTypeAnn() ||
@@ -8025,13 +8105,6 @@ NJson::TJsonValue ExportOlapDateCastComparison(
         literal = literal->Child(0);
     }
     const auto date = ParseDirectDateLiteral(*literal);
-    const auto& fallback = *coalesce.Child(1);
-    if (!fallback.IsCallable("Bool") || fallback.ChildrenSize() != 1 ||
-        !fallback.Child(0)->IsAtom("false") ||
-        !IsExactDataAnnotation(fallback.GetTypeAnn(), NUdf::EDataSlot::Bool, false))
-    {
-        Unsupported("OLAP Date comparison requires a typed false fallback");
-    }
     const bool negated = comparison.IsCallable("!=");
     const size_t comparisonDepth = normalizedDepth + 1 + static_cast<size_t>(negated);
     budget.Charge(normalizedDepth);
@@ -8064,7 +8137,10 @@ NJson::TJsonValue ExportOlapCompiledLike(
     size_t normalizedDepth,
     size_t sourceDepth)
 {
-    const auto apply = CheckOlapStringApply(operation, columns, sourceDepth);
+    const auto apply = CheckOlapColumnApply(operation, columns, sourceDepth, true);
+    if (!IsStringType(apply.Column->Type)) {
+        Unsupported("Compiled LIKE OLAP Apply requires a String or Utf8 read column");
+    }
     // Pushdown may combine several total Re2.Match predicates over the same
     // bound column. Admit only Boolean composition of the existing audited
     // LIKE leaves; arbitrary Apply bodies remain unsupported.
@@ -8094,9 +8170,36 @@ NJson::TJsonValue ExportOlapCompiledLike(
             budget.Charge(normalizedDepth);
             return NotExpr(self(self, *body.Child(0), normalizedDepth + 1, sourceDepth + 1));
         }
+        // A prefix extracted from a literal LIKE can add binary lexical
+        // comparisons to the pushed Boolean expression. Preserve each bound.
+        if (body.IsCallable({">=", "<"}) && operation.Ref().ChildrenSize() == 3 &&
+            !apply.Column->Nullable && !body.GetTypeAnn() && body.ChildrenSize() == 2 &&
+            body.Child(0) == apply.Argument &&
+            body.Child(1)->IsCallable("String") && body.Child(1)->ChildrenSize() == 1 &&
+            body.Child(1)->Child(0)->IsAtom() &&
+            IsExactDataAnnotation(body.Child(1)->GetTypeAnn(), NUdf::EDataSlot::String, false))
+        {
+            budget.Charge(normalizedDepth);
+            budget.Charge(normalizedDepth + 1, 2);
+            return BinaryExpr(body.IsCallable(">=") ? "gte" : "lt",
+                ColumnExpr(apply.Column->Output), LiteralExpr(*body.Child(1)));
+        }
         auto leaf = apply;
         leaf.Body = &body;
         const auto like = CheckOlapCompiledLike(leaf, sourceDepth);
+        if (operation.Ref().ChildrenSize() == 4) {
+            // CopyLikeHint passes these four fields to the column-store
+            // compiler. Require agreement with the complete audited lambda.
+            const auto& hint = *operation.Ref().Child(3);
+            if (&body != apply.Body || like.Negated || !hint.IsList() || hint.GetTypeAnn() ||
+                hint.ChildrenSize() != 4 || !hint.Child(0)->IsAtom("0") ||
+                !hint.Child(1)->IsAtom(like.Pattern) || !hint.Child(2)->IsAtom("") ||
+                !hint.Child(3)->IsAtom("true") || std::any_of(hint.Children().begin(), hint.Children().end(),
+                    [](const auto& atom) { return atom->GetTypeAnn() != nullptr; }))
+            {
+                Unsupported("OLAP LIKE hint disagrees with the positive case-sensitive literal pattern");
+            }
+        }
         const size_t ifPresentDepth =
             normalizedDepth + static_cast<size_t>(like.Negated);
 
@@ -8407,7 +8510,7 @@ NJson::TJsonValue ExportOlapScalar(
         if (node->ChildrenSize() == 3 && node->Child(0)->IsLambda() &&
             node->Child(0)->ChildrenSize() == 2 && node->Child(0)->Child(1)->IsCallable("Coalesce"))
         {
-            return ExportOlapDateCastComparison(maybeApply.Cast(), columns, budget, normalizedDepth, sourceDepth);
+            return ExportOlapColumnComparison(maybeApply.Cast(), columns, budget, normalizedDepth, sourceDepth);
         }
         return ExportOlapCompiledLike(
             maybeApply.Cast(),
@@ -8566,23 +8669,40 @@ NJson::TJsonValue ExportOlapPredicate(
 
 #include "read_range_predicate_impl.h"
 
+struct TDeferredReadPredicates {
+    bool Range = false;
+    bool OlapFilter = false;
+};
+
 NJson::TJsonValue ExportReadPredicate(
     const TOpRead& read,
     const TSemanticSnapshotCatalogTableV1& table,
-    const TOlapColumnMap& columns)
+    const TOlapColumnMap& columns,
+    TDeferredReadPredicates* deferred)
 {
     TVector<NJson::TJsonValue> predicates;
     if (read.RangeInfo) {
-        predicates.push_back(
-            TExactReadRangePredicateExporter(
-                read,
-                table,
-                *read.RangeInfo,
-                columns).Export());
+        try {
+            predicates.push_back(TExactReadRangePredicateExporter(read, table, *read.RangeInfo, columns).Export());
+        } catch (const TUnsupportedSnapshot&) {
+            if (!deferred || read.StorageType != NYql::EStorageType::ColumnStorage) {
+                throw;
+            }
+            // The native archive carries the exact ComputeNode DAG. Keep the
+            // route and the remaining storage conditions available to its reader.
+            deferred->Range = true;
+        }
     }
     if (read.OlapFilterLambda) {
-        predicates.push_back(
-            ExportOlapPredicate(read.OlapFilterLambda, columns));
+        try {
+            predicates.push_back(ExportOlapPredicate(read.OlapFilterLambda, columns));
+        } catch (const TUnsupportedSnapshot&) {
+            if (!deferred || read.StorageType != NYql::EStorageType::ColumnStorage) {
+                throw;
+            }
+            // The offline reader must interpret the actual OLAP flow lambda.
+            deferred->OlapFilter = true;
+        }
     }
 
     if (predicates.empty()) {
@@ -8667,9 +8787,9 @@ struct TExactType {
     bool Nullable = false;
 };
 
-TExactType ExactType(const TTypeAnnotationNode* type) {
+TExactType ExactType(const TTypeAnnotationNode* type, bool allowDouble = false) {
     TExactType result;
-    result.Name = TypeName(type, &result.Nullable);
+    result.Name = TypeName(type, &result.Nullable, allowDouble);
     return result;
 }
 
@@ -8915,6 +9035,7 @@ private:
         TString ColumnType;
         bool LookupNullable = false;
         bool OutputNullable = false;
+        bool OptionalResult = false;
     };
 
     struct TSubplanDescriptor {
@@ -9057,6 +9178,18 @@ public:
 
     bool UsesBinary64Semantics() const {
         return Binary64Mode;
+    }
+
+    NJson::TJsonValue ExportStorageRead(TOpRead& read, const TString& id) {
+        TDeferredReadPredicates deferred;
+        auto result = ExportOperator(read, id, {}, &deferred);
+        if (deferred.Range) {
+            result["native_range"] = true;
+        }
+        if (deferred.OlapFilter) {
+            result["native_olap_filter"] = true;
+        }
+        return result;
     }
 
 private:
@@ -10533,8 +10666,8 @@ private:
         // This is the structural half of the checked-error contract.  For a
         // logical Sort/Limit corridor, the verifier independently proves at
         // its requested row bound that every pull-driven Limit is nonbinding;
-        // a staged snapshot admits only pure column copies between the checked
-        // Project and result root, after every materializing stage edge.
+        // a staged TopSort/Merge also needs this demand bound on every
+        // producer and on the complete gathered result.
         size_t markedCount = 0;
         for (const auto& [_, outputs] : CheckedConcatProjectionOutputs) {
             markedCount += outputs.size();
@@ -10566,6 +10699,11 @@ private:
         }
 
         IOperator* current = const_cast<TOpMap*>(producer);
+        const auto* direct = parents.FindPtr(current);
+        const bool mergedTop = StageGraphPresent && direct && direct->size() == 1 &&
+            direct->front()->GetKind() == EOperator::Sort && static_cast<TOpSort&>(*direct->front()).IsTopSort() &&
+            producer->Props.StageId && direct->front()->Props.StageId == producer->Props.StageId &&
+            Root.GetInput()->Props.StageId && Root.GetInput()->Props.StageId != producer->Props.StageId;
         THashSet<TString> columns{*outputs.begin()};
         THashSet<const IOperator*> path;
         while (current != Root.GetInput().Get()) {
@@ -10579,17 +10717,29 @@ private:
             }
             IOperator* parent = consumers->front();
             if (StageGraphPresent) {
-                if (parent->GetKind() != EOperator::Map ||
-                    !producer->Props.StageId ||
-                    parent->Props.StageId != producer->Props.StageId)
+                if (mergedTop && current == direct->front()) {
+                    const auto* edge = Root.PlanProps.GetStageInputEdge(*parent, 0);
+                    if (parent->Props.StageId != Root.GetInput()->Props.StageId || !edge ||
+                        !dynamic_cast<const TMergeConnection*>(&edge->Connection()))
+                    {
+                        Unsupported("A checked TopSort must merge directly into the result stage");
+                    }
+                }
+                const auto expectedStage = mergedTop && parent != direct->front() ? Root.GetInput()->Props.StageId : producer->Props.StageId;
+                if (!expectedStage || parent->Props.StageId != expectedStage) {
+                    Unsupported("A staged checked Concat needs a final-stage projection or a merged TopSort");
+                }
+                if (parent->GetKind() != EOperator::Map && !(mergedTop &&
+                    (parent == direct->front() || (parent->GetKind() == EOperator::Limit && parent == Root.GetInput().Get()))))
                 {
                     Unsupported(
                         "A staged checked Concat may cross only pure column Projects in the final stage");
                 }
-                for (const auto& element : SnapshotMapElements(static_cast<TOpMap&>(*parent))) {
-                    if (!element.IsColumnAccess()) {
-                        Unsupported(
-                            "A staged checked Concat may cross only pure column Projects in the final stage");
+                if (parent->GetKind() == EOperator::Map) {
+                    for (const auto& element : SnapshotMapElements(static_cast<TOpMap&>(*parent))) {
+                        if (!element.IsColumnAccess()) {
+                            Unsupported("A staged checked Concat requires direct column aliases");
+                        }
                     }
                 }
             }
@@ -10796,6 +10946,7 @@ private:
                 .OutputColumn = output,
                 .ColumnType = outputType.Name,
                 .OutputNullable = outputType.Nullable,
+                .OptionalResult = entry.OptionalResult,
             },
         };
     }
@@ -11204,6 +11355,8 @@ private:
                 subplan.Binding,
                 static_cast<const TOpFilter&>(
                     *subplan.Consumers.front()));
+        } else if (details.OptionalResult) {
+            Unsupported("Optional IN result requires a nullable lookup or result column");
         }
     }
 
@@ -11590,7 +11743,7 @@ private:
                             Subplans[SubplanIndices.at(name)];
                         const auto kind = SubplanKind(subplan);
                         const bool expectedNullable =
-                            kind == ESubplanKind::Scalar;
+                            kind == ESubplanKind::Scalar || (kind == ESubplanKind::In && InDetails(subplan).OptionalResult);
                         if (type != SubplanType(subplan) ||
                             nullable != expectedNullable)
                         {
@@ -11693,7 +11846,7 @@ private:
                 descriptor["kind"] = "in";
                 descriptor["lookup"] = std::move(lookup);
                 descriptor["output"] = std::move(output);
-                descriptor["nullable"] = false;
+                descriptor["nullable"] = in.OptionalResult;
             }
             result.AppendValue(std::move(descriptor));
         }
@@ -12381,7 +12534,7 @@ private:
         }
     }
 
-    NJson::TJsonValue ExportOperator(IOperator& base, const TString& id, const TVector<TString>& children) {
+    NJson::TJsonValue ExportOperator(IOperator& base, const TString& id, const TVector<TString>& children, TDeferredReadPredicates* deferred = nullptr) {
         auto node = JsonMap();
         node["id"] = id;
 
@@ -12396,11 +12549,19 @@ private:
             case EOperator::Window: {
                 auto& window = static_cast<TOpWindow&>(base);
                 bool onlyRanks = !window.GetWindowFuncs().Items().empty();
+                const auto& frame = window.GetFrame();
+                bool running = onlyRanks && frame.Type == EWindowFrameType::Rows &&
+                    frame.BeginKind == EWindowFrameBound::UnboundedPreceding &&
+                    (frame.EndKind == EWindowFrameBound::CurrentRow ||
+                     (frame.EndKind == EWindowFrameBound::Following && frame.EndValue == 0)) &&
+                    window.GetPartitionKeys().Items().size() == 1 && window.GetSortElements().Items().size() == 1;
                 for (const auto& [_, function] : window.GetWindowFuncs().Items()) {
                     onlyRanks = onlyRanks && function.Kind == EWindowFuncKind::Native &&
                         function.Function == "rank" && function.Arguments.Items().empty();
+                    running = running && function.Kind == EWindowFuncKind::Aggregate &&
+                        (function.Function == "sum" || function.Function == "max") && function.Arguments.Items().size() == 1;
                 }
-                if (onlyRanks) {
+                if (onlyRanks || running) {
                     if (children.size() != 1 || window.GetWindowFuncs().Items().size() > 2 ||
                         window.GetPartitionKeys().Items().size() > 4 || window.GetSortElements().Items().size() > 2)
                     {
@@ -12414,7 +12575,9 @@ private:
                         if (!inputNames.contains(name)) {
                             Unsupported("Native Rank partition key is absent from its input");
                         }
-                        TypeName(OutputType(input, name));
+                        if (TypeName(OutputType(input, name)) != "Int64" && running) {
+                            Unsupported("Native running Window requires one integral partition key");
+                        }
                         partitions.AppendValue(name);
                     }
                     auto order = JsonArray();
@@ -12423,6 +12586,15 @@ private:
                         const TString name = element.SortColumn.GetFullName();
                         if (!inputNames.contains(name) || !IsModeledOrderingType(TypeName(OutputType(input, name)))) {
                             Unsupported("Native Rank requires modeled direct order keys");
+                        }
+                        if (running) {
+                            bool nullable = false;
+                            const auto type = TypeName(OutputType(input, name), &nullable);
+                            if (!nullable || !element.Ascending || !element.NullsFirst ||
+                                (type != "Date" && type != "String" && type != "Utf8"))
+                            {
+                                Unsupported("Native running Window requires a nullable ascending date or text key");
+                            }
                         }
                         auto item = JsonMap();
                         item["column"] = name;
@@ -12444,15 +12616,32 @@ private:
                         columns.AppendValue(std::move(column));
                     }
                     ui32 executionOrder = 0;
-                    for (const auto& [output, _] : window.GetWindowFuncs().Items()) {
+                    for (const auto& [output, function] : window.GetWindowFuncs().Items()) {
                         const TString name = ToString(output);
                         if (!outputs.insert(name).second ||
-                            !IsExactDataAnnotation(OutputType(window, name), NUdf::EDataSlot::Uint64, false))
+                            (onlyRanks && !IsExactDataAnnotation(OutputType(window, name), NUdf::EDataSlot::Uint64, false)))
                         {
                             Unsupported("Native Rank requires fresh non-null Uint64 results");
                         }
                         auto expression = JsonMap();
-                        if (orderColumns.empty()) {
+                        if (running) {
+                            const TString argument = ToString(function.Arguments.Items().front());
+                            bool nullable = false;
+                            if (!inputNames.contains(argument) || TypeName(OutputType(input, argument), &nullable) != "Decimal(35,2)" ||
+                                !nullable || !IsSameAnnotation(*OutputType(input, argument), *OutputType(window, name)))
+                            {
+                                Unsupported("Native running Window requires an Optional<Decimal(35,2)> argument and result");
+                            }
+                            expression["kind"] = TStringBuilder() << "window_rows_" << function.Function;
+                            expression["window_name"] = id;
+                            expression["execution_order"] = executionOrder;
+                            expression["input"] = argument;
+                            expression["partition_by"] = partitions;
+                            expression["order_by"] = order;
+                            expression["frame"] = "rows_unbounded_preceding_current_row";
+                            expression["type"] = "Decimal(35,2)";
+                            expression["nullable"] = true;
+                        } else if (orderColumns.empty()) {
                             // Without ORDER BY every row in a partition is a peer.
                             expression["kind"] = "literal";
                             expression["type"] = "Uint64";
@@ -12481,7 +12670,7 @@ private:
                     if (outputs != OutputNames(window)) {
                         Unsupported("Native Rank output schema disagrees with its input and functions");
                     }
-                    node["op"] = "project";
+                    node["op"] = running ? "logical_window" : "project";
                     node["input"] = children.front();
                     node["ordered"] = false;
                     node["columns"] = std::move(columns);
@@ -12829,11 +13018,15 @@ private:
                 }
                 node["op"] = "scan";
                 node["table"] = table.Identity;
+                if (read.StorageType == NYql::EStorageType::RowStorage || read.StorageType == NYql::EStorageType::ColumnStorage) {
+                    node["storage"] = SourceStorage(read.StorageType);
+                }
                 node["columns"] = std::move(columns);
                 node["predicate"] = ExportReadPredicate(
                     read,
                     **catalogTable,
-                    olapColumns);
+                    olapColumns,
+                    deferred);
                 node["pushed_limit"] = read.Limit
                     ? Uint64LiteralExpr(*read.Limit, "Read pushed limit")
                     : NJson::TJsonValue(NJson::JSON_NULL);
@@ -12863,7 +13056,7 @@ private:
                     const bool voidCarrier = inputType->GetKind() == ETypeAnnotationKind::Void &&
                         outputType->GetKind() == ETypeAnnotationKind::Void;
                     if (!outputs.insert(outputName).second ||
-                        (!voidCarrier && !SameType(ExactType(inputType), ExactType(outputType))))
+                        (!voidCarrier && !SameType(ExactType(inputType, Binary64Mode), ExactType(outputType, Binary64Mode))))
                     {
                         Unsupported("Native Replicate has duplicate outputs or inconsistent column types");
                     }
@@ -13726,6 +13919,7 @@ private:
 public:
     TStageGraphExporter(
         TOpRoot& root,
+        const TSemanticSnapshotCatalogV1& catalog, TStringBuf cluster,
         const THashMap<const IOperator*, TString>& nodeIds,
         const TVector<IOperator*>& nodeOrder,
         const THashMap<
@@ -13740,6 +13934,8 @@ public:
         bool binary64Mode)
         : Root(root)
         , Graph(root.PlanProps.StageGraph)
+        , Catalog(catalog)
+        , Cluster(cluster)
         , NodeIds(nodeIds)
         , NodeOrder(nodeOrder)
         , IntegralAverageOrderingOutputs(
@@ -13830,17 +14026,6 @@ private:
         return DenseStageIds.at(static_cast<ui32>(*op.Props.StageId));
     }
 
-    static TString SourceStorage(NYql::EStorageType storage) {
-        switch (storage) {
-            case NYql::EStorageType::RowStorage:
-                return "row";
-            case NYql::EStorageType::ColumnStorage:
-                return "column";
-            default:
-                Unsupported("StageGraph has unsupported source distribution storage");
-        }
-    }
-
     // Main numbers stages across all optimizer roots. Export a dense local
     // numbering without changing operator properties or the physical graph.
     void IndexGraph() {
@@ -13872,6 +14057,16 @@ private:
         StageOutputNodes.resize(StageCount);
     }
 
+    static const TOpReplicate* ReplicatePortAtSink(const IOperator& sink) {
+        const auto* op = &sink;
+        if (op->GetKind() == EOperator::Aggregate &&
+            static_cast<const TOpAggregate&>(*op).GetAggregationPhase() == EOpPhase::Intermediate)
+        {
+            op = op->GetChild(0).Get();
+        }
+        return op->GetKind() == EOperator::Replicate ? &static_cast<const TOpReplicate&>(*op) : nullptr;
+    }
+
     void IndexStagePorts(ui32 stageId, const THashMap<const IOperator*, size_t>& sameStageParents) {
         const TReplicate* hub = nullptr;
         THashSet<const IOperator*> ports;
@@ -13884,7 +14079,7 @@ private:
             if ((hub && hub != &candidate) ||
                 candidate.GetInput()->GetKind() == EOperator::Replicate ||
                 OperatorStage(*candidate.GetInput()) != stageId ||
-                sameStageParents.at(op) != 0)
+                sameStageParents.at(op) > 1)
             {
                 Unsupported("Native Replicate stage ports must be passive sinks of one same-stage producer");
             }
@@ -13902,12 +14097,71 @@ private:
                 Unsupported("Native Replicate contains a port outside its exported stage");
             }
         }
+        // Physical conversion can apply a partial aggregate to one Switch
+        // branch in the producer task. Its result occupies that port's slot.
         for (auto* op : StageNodes[stageId]) {
-            if (sameStageParents.at(op) == 0 && !ports.contains(op)) {
-                Unsupported("Native Replicate stage has an unrelated logical sink");
+            if (sameStageParents.at(op) == 0) {
+                if (!ports.erase(ReplicatePortAtSink(*op))) {
+                    Unsupported("Native Replicate stage has an unrelated or repeated logical sink");
+                }
+                ReplicateStageSinks.insert(op);
             }
         }
+        if (!ports.empty()) {
+            Unsupported("Native Replicate stage is missing a branch result");
+        }
         StagePortHubs[stageId] = hub;
+    }
+
+    bool HasColumnShardMap(const IOperator& join, ui32 mapSide) const {
+        if (join.GetKind() != EOperator::Join || join.GetChild(mapSide)->GetKind() != EOperator::Source) {
+            return false;
+        }
+        const auto* map = Root.PlanProps.GetStageInputEdge(join, mapSide);
+        const auto* other = Root.PlanProps.GetStageInputEdge(join, 1 - mapSide);
+        const auto* shuffle = other ? dynamic_cast<const TShuffleConnection*>(&other->Connection()) : nullptr;
+        if (!map || !dynamic_cast<const TMapConnection*>(&map->Connection()) || !shuffle ||
+            shuffle->HashFuncType != NYql::NDq::EHashShuffleFuncType::ColumnShardHashV1 ||
+            Graph.IncomingEdges(map->Consumer()).size() != 2 || !map->Producer().IsSource())
+        {
+            return false;
+        }
+        const auto& read = static_cast<const TOpRead&>(*join.GetChild(mapSide));
+        if (read.StorageType != NYql::EStorageType::ColumnStorage || read.SortDir != ESortDir::None ||
+            read.Limit || read.RangeInfo || read.OlapFilterLambda)
+        {
+            return false;
+        }
+        const auto identity = TableReference(read, Cluster).Identity;
+        return std::any_of(Catalog.Tables.begin(), Catalog.Tables.end(), [&](const auto& table) {
+            return table.Name == identity && !table.UniformColumnShardKeys.empty();
+        });
+    }
+
+    bool HasExplicitPartition(const IOperator& join, ui32 side) const {
+        const auto* edge = Root.PlanProps.GetStageInputEdge(join, side);
+        if (!edge) {
+            return false;
+        }
+        if (dynamic_cast<const TShuffleConnection*>(&edge->Connection())) {
+            return true;
+        }
+        if (HasColumnShardMap(join, side)) {
+            return true;
+        }
+        const auto& child = *join.GetChild(side);
+        if (!dynamic_cast<const TMapConnection*>(&edge->Connection()) || child.GetKind() != EOperator::Aggregate) {
+            return false;
+        }
+        const auto& group = static_cast<const TOpAggregate&>(child);
+        if (group.IsDistinctAll() || group.GetAggregationPhase() != EOpPhase::Final) {
+            return false;
+        }
+        // Map preserves task indices. A final group retains its incoming
+        // partition when the grouping keys include every shuffle key.
+        const auto* upstream = Root.PlanProps.GetStageInputEdge(group, 0);
+        const auto* shuffle = upstream ? dynamic_cast<const TShuffleConnection*>(&upstream->Connection()) : nullptr;
+        return shuffle && !shuffle->Keys.Items().empty() && shuffle->Keys.Unordered().IsSubsetOf(group.GetKeyColumns().Unordered());
     }
 
     void IndexStageNodes() {
@@ -13924,8 +14178,8 @@ private:
 
             if (op->GetKind() == EOperator::Join) {
                 const auto& props = op->Props;
-                if ((props.LeftShuffleBy && props.LeftShuffleBy->Items().empty()) ||
-                    (props.RightShuffleBy && props.RightShuffleBy->Items().empty()))
+                if ((props.LeftShuffleBy && props.LeftShuffleBy->Items().empty() && !HasExplicitPartition(*op, 0)) ||
+                    (props.RightShuffleBy && props.RightShuffleBy->Items().empty() && !HasExplicitPartition(*op, 1)))
                 {
                     Unsupported(
                         "StageGraph relies on an unsupported source co-partitioning "
@@ -14063,7 +14317,7 @@ private:
         }
     }
 
-    TString HashFunction(const TShuffleConnection& shuffle) const {
+    TString HashFunction(const TShuffleConnection& shuffle, const TBoundary& boundary) const {
         if (!shuffle.HashFuncType) {
             Unsupported("StageGraph HashShuffle connection has no hash function");
         }
@@ -14073,9 +14327,15 @@ private:
             case NYql::NDq::EHashShuffleFuncType::HashV2:
                 return "HashV2";
             case NYql::NDq::EHashShuffleFuncType::ColumnShardHashV1:
-                Unsupported(
-                    "StageGraph ColumnShardHashV1 requires shard mapping absent from "
-                    "the version-one snapshot");
+                if (boundary.ConsumerNode->GetKind() == EOperator::Join) {
+                    for (ui32 side : {0U, 1U}) {
+                        if (boundary.ConsumerNode->GetChild(1 - side).Get() == boundary.ProducerNode &&
+                            HasColumnShardMap(*boundary.ConsumerNode, side)) {
+                            return "ColumnShardHashV1";
+                        }
+                    }
+                }
+                Unsupported("StageGraph ColumnShardHashV1 requires shard mapping from a direct column-store scan");
         }
         Unsupported("StageGraph HashShuffle connection has an unsupported hash function");
     }
@@ -14098,9 +14358,8 @@ private:
         const auto& connection = *boundary.Connection;
         const ui32 outputIndex = connection.GetOutputIndex();
         const TString& producerNodeId = NodeId(*boundary.ProducerNode);
-        if (const auto* hub = StagePortHubs[pair.first]) {
-            if (boundary.ProducerNode->GetKind() != EOperator::Replicate ||
-                &static_cast<const TOpReplicate&>(*boundary.ProducerNode).GetReplicate() != hub ||
+        if (StagePortHubs[pair.first]) {
+            if (!ReplicateStageSinks.contains(boundary.ProducerNode) ||
                 GetReplicateOutputIndex(*boundary.ProducerNode) != outputIndex)
             {
                 Unsupported("Native Replicate connection output index disagrees with its port");
@@ -14260,7 +14519,7 @@ private:
                 keys.AppendValue(name);
             }
             edge["keys"] = std::move(keys);
-            edge["hash_function"] = HashFunction(*shuffle);
+            edge["hash_function"] = HashFunction(*shuffle, boundary);
             edge["use_spilling"] = shuffle->UseSpilling;
             return edge;
         }
@@ -14471,6 +14730,8 @@ private:
 private:
     TOpRoot& Root;
     const TStageGraph& Graph;
+    const TSemanticSnapshotCatalogV1& Catalog;
+    TStringBuf Cluster;
     THashMap<ui32, ui32> DenseStageIds;
     const THashMap<const IOperator*, TString>& NodeIds;
     const TVector<IOperator*>& NodeOrder;
@@ -14485,6 +14746,7 @@ private:
     TVector<TVector<IOperator*>> StageNodes;
     TVector<IOperator*> StageSinks;
     TVector<const TReplicate*> StagePortHubs;
+    THashSet<const IOperator*> ReplicateStageSinks;
     TVector<ui32> TopologicalStages;
     TVector<TVector<TString>> StageInputNodes;
     TVector<TVector<const TStageEdge*>> LogicalInputEdges;
@@ -14537,6 +14799,13 @@ NJson::TJsonValue ExportCatalog(const TSemanticSnapshotCatalogV1& catalog, bool 
             keys.AppendValue(std::move(keyJson));
         }
         tableJson["unique_keys"] = std::move(keys);
+        if (!table.UniformColumnShardKeys.empty()) {
+            auto columns = JsonArray();
+            for (const auto& name : table.UniformColumnShardKeys) {
+                columns.AppendValue(name);
+            }
+            tableJson["uniform_column_shard_keys"] = std::move(columns);
+        }
         if (table.PrimaryKey) {
             auto primary = JsonArray();
             THashSet<TString> seen;
@@ -14588,6 +14857,7 @@ TString SerializeSnapshot(
     if (stageGraphPresent) {
         TStageGraphExporter stageGraphExporter(
             root,
+            catalog, cluster,
             planExporter.GetNodeIds(),
             planExporter.GetNodeOrder(),
             planExporter.GetIntegralAverageOrderingOutputs(),
@@ -14847,6 +15117,18 @@ static TSemanticSnapshotCatalogCaptureResult CaptureInitialCatalog(
             } else if (metadata.Kind == EKikimrTableKind::Olap) {
                 table.MaximumStoredStringCellBytes =
                     MaxOlapStoredStringBytes;
+                const auto* columnTable = dynamic_cast<const TKikimrColumnTableMetadata*>(&metadata);
+                if (columnTable && columnTable->UniformConsistency64 && metadata.SysView.empty() &&
+                    MetadataTableReference(metadata, ctx.KqpCtx.Cluster).Identity == identity &&
+                    std::all_of(metadata.PartitionedByColumns.begin(), metadata.PartitionedByColumns.end(),
+                        [&](const auto& name) {
+                            const auto column = metadata.Columns.find(name);
+                            return column != metadata.Columns.end() && IsIntegerType(MetadataTypeName(column->second)) &&
+                                std::find(metadata.KeyColumnNames.begin(), metadata.KeyColumnNames.end(), name) != metadata.KeyColumnNames.end();
+                        }))
+                {
+                    table.UniformColumnShardKeys = metadata.PartitionedByColumns;
+                }
             }
             THashSet<TString> emitted;
             auto appendColumn = [&](const TString& name) {
@@ -14939,6 +15221,7 @@ void TSemanticSnapshotPairCaptureV1::CaptureInitial(
     Catalog.reset();
     NativeCatalog.reset();
     CatalogFailure.clear();
+    TRBOContext* contextForMissingTypes = nullptr;
     TRBOSemanticSnapshotBoundaryResultV1 result{
         ERBOSemanticSnapshotBoundaryV1::Initial,
         {},
@@ -14959,6 +15242,7 @@ void TSemanticSnapshotPairCaptureV1::CaptureInitial(
             if (!catalog.IsSupported()) {
                 CatalogFailure = std::move(catalog.UnsupportedReason);
                 result.UnsupportedReason = CatalogFailure;
+                contextForMissingTypes = &ctx;
             } else {
                 if (NeedsInitialSnapshotTypeMaterialization(root)) {
                     root.RecomputeOutputIUsSubtree();
@@ -14983,7 +15267,7 @@ void TSemanticSnapshotPairCaptureV1::CaptureInitial(
         Catalog.reset();
     }
 
-    AttachNativeStructure(root, ctx, result);
+    AttachNativeStructure(root, ctx, result, contextForMissingTypes);
     Deliver(std::move(result));
 }
 
@@ -15043,6 +15327,7 @@ void TSemanticSnapshotPairCaptureV1::CaptureTransformationPrefix(
     }
 
     TSnapshotOperatorViewScope viewScope;
+    TRBOContext* contextForMissingTypes = nullptr;
     TRBOSemanticSnapshotBoundaryResultV1 result{
         ERBOSemanticSnapshotBoundaryV1::TransformationPrefix,
         {},
@@ -15074,6 +15359,7 @@ void TSemanticSnapshotPairCaptureV1::CaptureTransformationPrefix(
             result.UnsupportedReason = CatalogFailure.empty()
                 ? TString("Initial semantic snapshot catalog is unavailable")
                 : CatalogFailure;
+            contextForMissingTypes = &ctx;
         } else {
             // A committed transformation invalidates derived properties. Rebuild the
             // minimum semantic caches only after the optimizer has stopped;
@@ -15095,13 +15381,14 @@ void TSemanticSnapshotPairCaptureV1::CaptureTransformationPrefix(
             "Transformation-prefix semantic snapshot capture failed closed with an unknown exception";
     }
 
-    AttachNativeStructure(root, ctx, result);
+    AttachNativeStructure(root, ctx, result, contextForMissingTypes);
     Deliver(std::move(result));
 }
 
 void TSemanticSnapshotPairCaptureV1::AttachNativeStructure(
     TOpRoot& root, const TRBOContext& ctx,
-    TRBOSemanticSnapshotBoundaryResultV1& result) noexcept
+    TRBOSemanticSnapshotBoundaryResultV1& result,
+    TRBOContext* contextForMissingTypes) noexcept
 {
     try {
         if (!Sink || !Sink->CaptureNativeStructure()) { return; }
@@ -15112,6 +15399,17 @@ void TSemanticSnapshotPairCaptureV1::AttachNativeStructure(
             auto captured = CaptureInitialCatalog(root, ctx, true);
             if (captured.IsSupported()) {
                 NativeCatalog.emplace(std::move(captured.Catalog));
+            }
+        }
+        // The native catalog accepts types outside the semantic exporter.
+        // In that case Initial and committed prefixes still need the same
+        // production annotations to record the operators' actual types.
+        if (contextForMissingTypes && NativeCatalog &&
+            (result.Boundary == ERBOSemanticSnapshotBoundaryV1::TransformationPrefix ||
+             NeedsInitialSnapshotTypeMaterialization(root))) {
+            root.RecomputeOutputIUsSubtree();
+            if (root.ComputeTypes(*contextForMissingTypes) != IGraphTransformer::TStatus::Ok) {
+                Unsupported("RBO type annotation failed for native structure capture");
             }
         }
         const auto& catalog = Catalog ? Catalog : NativeCatalog;
