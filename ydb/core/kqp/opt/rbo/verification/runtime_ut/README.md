@@ -124,6 +124,16 @@ with `q39` to exercise a one-ULP difference in the returned May coefficient.
 Both modes returned one row in the first result and zero in the second.
 Floating-point visitation order can vary between runs on the same seed.
 
+With inventory quantities restricted to 0, 1 and 2, the verifier proves both
+Q39 result sets through five rows per table. The five-row control returns one
+row in each result. A sixth inventory row allows four May contributions with
+quantities 0, 0, 1 and 2. Across the twelve distinct assignments of these
+quantities to four dates, four paired runs differed in the last bit of the
+returned May coefficient, giving 1.2765694770084506 or 1.2765694770084508.
+Pass either seed to `--seed` when replaying `q39`.
+[Five-row control](tpcds_q39_five_rows_narrow_seed.yql) and
+[six-row witness](tpcds_q39_six_rows_narrow_seed.yql).
+
 For a five-row membership change in the original Q39, use `q39` with
 `--seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q39_five_rows_threshold_seed.yql`.
 The May quantities have exact coefficient of variation 1. In one pair the
