@@ -1046,6 +1046,31 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
             with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
                 verifier._check_checked_concat_eager_bound(cross, bound)
 
+    def test_only_customers_matching_a_dimension_can_hide_a_checked_name(self):
+        from dataclasses import replace
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Filter, UniqueKey
+
+        snapshot = parse_snapshot(_six_scan_snapshot())
+        tables = tuple(replace(t, unique_keys=(UniqueKey(("id",), False),)) if t.name == "T2" else t
+                       for t in snapshot.tables)
+        a, b, d = (Expr("column", column=f"t{i}.id") for i in range(3))
+        dimension = Expr("eq", (a, d))
+        both = Expr("and", (dimension, Expr("eq", (b, d))))
+        for predicate, copies, fits in ((both, 19, True), (both, 20, False), (dimension, 19, False)):
+            nodes = tuple(replace(n, predicate=predicate) if isinstance(n, Filter) else n for n in snapshot.plan.nodes)
+            joined = replace(snapshot, tables=tables, plan=replace(snapshot.plan, nodes=nodes))
+            caps = (KeyRowBound("T0", ("id",), 3), KeyRowBound("T1", ("id",), copies))
+            bound = TableRowBounds(10**18, {"T2": 2, "T3": 1, "T4": 1, "T5": 1}, key_row_bounds=caps)
+            # At most six customers match. The other five supply at most
+            # 95 rows at 19 copies each and can fill the limit at 20.
+            with self.subTest(predicate=predicate, copies=copies):
+                if fits:
+                    verifier._check_checked_concat_eager_bound(joined, bound)
+                else:
+                    with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
+                        verifier._check_checked_concat_eager_bound(joined, bound)
+
     def test_unknown_producer_spine_fails_closed(self):
         raw = _logical_snapshot()
         raw["plan"]["nodes"].insert(
