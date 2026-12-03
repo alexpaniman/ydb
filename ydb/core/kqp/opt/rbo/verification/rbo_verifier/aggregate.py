@@ -25,7 +25,7 @@ from .scalar import (
 
 GuardedValues = tuple[tuple[smt.Term, Value], ...]
 ValueEquality = Callable[[Value, Value], smt.Term]
-IntegralAverage = Callable[[smt.Term, smt.Term, smt.Term, str], smt.Term]
+IntegralAverage = Callable[[smt.Term, smt.Term, smt.Term, str, smt.Term | None], smt.Term]
 
 
 def variance_value(
@@ -120,6 +120,8 @@ def reduce(
     """Reduce one selected group; phase describes physical AVG state lanes."""
 
     if trait.function == "count":
+        # Each explicit slot adds at most one. Even the largest admitted row
+        # list fits in Uint64, so this sum already equals the modular count.
         return Value(
             trait.output_type,
             smt.FALSE,
@@ -179,6 +181,11 @@ def extremum(
     )
     terms = tuple((guard, value.value) for guard, value in guarded)
     is_null = smt.not_(smt.or_(*guards)) if output_nullable else smt.FALSE
+    if output_type == "Bool":
+        # FALSE < TRUE. NULLs and nonmembers have a false guard.
+        payload = (smt.or_(*(smt.and_(guard, bits) for guard, bits in terms)) if maximum else
+                   smt.not_(smt.or_(*(smt.and_(guard, smt.not_(bits)) for guard, bits in terms))))
+        return Value(output_type, is_null, payload)
     if not decimal.is_type(output_type):
         return Value(output_type, is_null, integral_extremum(terms, maximum=maximum))
     reducer = decimal.aggregate_max if maximum else decimal.aggregate_min
@@ -520,6 +527,7 @@ def integral_average_value(
     assert trait.state.kind == "integral_double_v1"
     assert trait.state.exact_when_count_at_most == 2
     count_terms: list[smt.Term] = []
+    sum_terms: list[smt.Term] = []
     count_bound = 0
     assert trait.state.source_type is not None
     bounds = integer_bounds(trait.state.source_type)
@@ -537,14 +545,17 @@ def integral_average_value(
                     "intermediate state"
                 )
             member_count = state.count
+            contribution = state.total
             member_minimum = state.minimum
             member_maximum = state.maximum
             count_bound += state.count_bound
         else:
             member_count = smt.ONE
+            contribution = value.value
             member_minimum = value.value
             member_maximum = value.value
             count_bound += 1
+        sum_terms.append(smt.ite(guard, contribution, smt.ZERO))
         count_terms.append(smt.ite(guard, member_count, smt.ZERO))
         minimum = smt.ite(
             guard,
@@ -562,19 +573,32 @@ def integral_average_value(
             "within the current bound"
         )
     count = smt.add(*count_terms)
+    total = smt.add(*sum_terms)
+    # Every integer through 2**53 is exactly representable in binary64.
+    # This bound covers every visitation order and partial-state merge, including
+    # cancellation. A small final total alone would say nothing about rounding.
+    limit = (1 << 53) // max(count_bound, 1)
+    if count_bound > 1 << 53:
+        exact_sum = smt.FALSE
+    elif max(-bounds[0], bounds[1] - 1) <= limit:
+        exact_sum = smt.TRUE
+    else:
+        exact_sum = smt.and_(smt.not_(smt.lt(minimum, smt.int_value(-limit))),
+                             smt.not_(smt.lt(smt.int_value(limit), maximum)))
     return Value(
         trait.output_type,
         # A required intermediate carrier is present even for an empty input;
         # final AVG nullness depends on its member count, not carrier presence.
         smt.eq(count, smt.ZERO) if trait.output_nullable else smt.FALSE,
-        encode(count, minimum, maximum, trait.state.source_type),
+        encode(count, minimum, maximum, trait.state.source_type, total if count_bound > 2 else None),
         average_metadata=(
             IntegralAverageState(
                 count=count,
                 minimum=minimum,
                 maximum=maximum,
                 count_bound=count_bound,
+                total=total,
             )
-            if phase == "intermediate" else IntegralAverageCertificate(count)
+            if phase == "intermediate" else IntegralAverageCertificate(count, exact_sum)
         ),
     )

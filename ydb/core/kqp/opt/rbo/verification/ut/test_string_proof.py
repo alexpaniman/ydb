@@ -96,6 +96,38 @@ def _text_order_snapshot(value_type, literal_type, filter_before_sort, ascending
     )
 
 
+class TextInputLimitTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_limit_is_in_bytes_and_a_concrete_counterexample_must_fit(self):
+        from dataclasses import replace
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr
+        initial = _text_order_snapshot("Utf8", "Utf8", True, True)
+        scan, where, sort = initial.plan.nodes
+        key = Expr("column", column="t.key")
+
+        def filtered(predicate):
+            return replace(initial, plan=replace(initial.plan, nodes=(scan, replace(where, predicate=predicate), sort)))
+
+        empty = filtered(Expr("literal", result_type="Bool", nullable=False, value=False))
+        cases = (("eq", "é", 1, "VERIFIED_BOUNDED"), ("eq", "é", 2, "COUNTEREXAMPLE"),
+                 ("eq", "", 0, "COUNTEREXAMPLE"), ("gt", "zzzz", 1, "UNKNOWN"),
+                 ("gt", "zzzz", 0, "VERIFIED_BOUNDED"), ("missing", "", 0, "COUNTEREXAMPLE"))
+        for kind, literal, width, expected in cases:
+            predicate = (Expr("not", (Expr("exists", (key,)),)) if kind == "missing" else
+                         Expr(kind, (key, Expr("literal", result_type="Utf8", nullable=False, value=literal))))
+            bound = resolve_table_bounds(1, [], initial.tables, text_byte_limits=[f"T.key={width}"])
+            problem = build_logical_kernel_problem_for_tests(filtered(predicate), empty, bound)
+            with self.subTest(kind=kind, literal=literal, width=width):
+                result = solve(problem, SOLVER, bound, 3000)
+                self.assertEqual(result.status, expected)
+                if expected == "COUNTEREXAMPLE":
+                    self.assertEqual(result.witness["T"][0]["key"], None if kind == "missing" else literal)
+        for arguments in (["T.key=-1"], ["T.key=4294967296"], ["T.missing=5"], ["T.key=0", "T.key=1"]):
+            with self.assertRaises(ValueError):
+                resolve_table_bounds(1, [], initial.tables, text_byte_limits=arguments)
+
+
 class StringHashCorrelationTest(unittest.TestCase):
     def test_string_and_utf8_share_only_their_raw_byte_hash_contract(self):
         script = smt.Script()
@@ -110,6 +142,11 @@ class StringHashCorrelationTest(unittest.TestCase):
             )
             return router.hash_task(_hash_edge(version), row)
 
+        # Both runtime HashV2 paths hash equal integer values by a size_t cast.
+        # The storage-specific hash and older DQ route retain their identities.
+        self.assertEqual(hash_term("Int32", "HashV2"), hash_term("Int64", "HashV2"))
+        self.assertEqual(hash_term("Int32", "HashV2"), hash_term("Uint64", "HashV2"))
+        self.assertNotEqual(hash_term("Int32", "ColumnShardHashV1"), hash_term("Int64", "ColumnShardHashV1"))
         string_hash = hash_term("String")
         utf8_hash = hash_term("Utf8")
         self.assertEqual(string_hash, utf8_hash)

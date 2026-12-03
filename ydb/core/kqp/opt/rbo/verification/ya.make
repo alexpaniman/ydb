@@ -5,15 +5,19 @@ PY_SRCS(
     rbo_verifier/__main__.py
     rbo_verifier/aggregate.py
     rbo_verifier/analysis.py
+    rbo_verifier/bounds.py
     rbo_verifier/bundle.py
     rbo_verifier/cli.py
+    rbo_verifier/subquery_congruence.py
     rbo_verifier/decimal.py
     rbo_verifier/diagnostics.py
     rbo_verifier/errors.py
     rbo_verifier/floating.py
+    rbo_verifier/group_cardinality.py
     rbo_verifier/ir.py
     rbo_verifier/join.py
     rbo_verifier/logical_congruence.py
+    rbo_verifier/physical_congruence.py
     rbo_verifier/list_parameters.py
     rbo_verifier/relation.py
     rbo_verifier/scalar.py

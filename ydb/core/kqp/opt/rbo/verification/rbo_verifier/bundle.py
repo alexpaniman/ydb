@@ -13,15 +13,20 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import smt
-from .analysis import AnalysisError
-from .ir import Column, Snapshot, Table, load_snapshot, query_parameters
-from .relation import Database, RelationError, bundle_mismatch
+from .bounds import RowBound
+from .analysis import AnalysisError, _project_effects
+from .ir import (
+    Aggregate, Column, EmptySource, Filter, Join, Limit, Project, Scan, Snapshot, Sort, Table, UnionAll,
+    load_snapshot, query_parameters,
+)
+from .relation import Database, MismatchBranch, RelationError, bundle_mismatch, check_bundle_choices, successful_family_reachable
 from .scalar import Encoder as ScalarEncoder
 from .stages import Router, StageError
 from .verify import (
     BoundaryObserver,
     Problem,
     VerificationError,
+    _certified_problem,
     _check_boundary_roles,
     _evaluate_boundary,
     _finish_problem,
@@ -87,7 +92,8 @@ def _union_catalog(pairs: tuple[SnapshotPair, ...]) -> tuple[Table, ...]:
         for table in before.tables:
             if table.name in tables and (tables[table.name].unique_keys != table.unique_keys
                                           or tables[table.name].derived_from != table.derived_from
-                                          or tables[table.name].primary_key != table.primary_key):
+                                          or tables[table.name].primary_key != table.primary_key
+                                          or tables[table.name].uniform_column_shard_keys != table.uniform_column_shard_keys):
                 raise VerificationError(f"bundle table {table.name!r} has conflicting unique keys")
             tables[table.name] = table
             merged = columns.setdefault(table.name, {})
@@ -101,13 +107,40 @@ def _union_catalog(pairs: tuple[SnapshotPair, ...]) -> tuple[Table, ...]:
     )
 
 
+def _always_succeeds(snapshot: Snapshot) -> bool:
+    """Check observable query errors on one side of an already proved slot."""
+    if snapshot.plan.subplans:
+        return False
+    for node in snapshot.plan.nodes:
+        if isinstance(node, Project):
+            effects = _project_effects(node)
+            if effects.null_error_sources or effects.checked_concats or effects.require_totality:
+                return False
+        elif isinstance(node, Limit):
+            if node.ensure_at_most_one:
+                return False
+        elif not isinstance(node, (Aggregate, EmptySource, Filter, Join, Scan, Sort, UnionAll)):
+            return False
+    return True
+
+
 def build_bundle_problem(
     pairs: tuple[SnapshotPair, ...],
-    row_bound: int,
+    row_bound: RowBound,
     timeout_ms: int | None = None,
     *,
     boundary_observer: BoundaryObserver | None = None,
+    use_physical_congruence: bool = False,
 ) -> Problem:
+    return _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_congruence, guard_search=False)
+
+
+def build_scalar_guard_search(pairs: tuple[SnapshotPair, ...], row_bound: RowBound, timeout_ms: int) -> Problem:
+    """Build a replay-input search over complete endpoints, including every buffered result."""
+    return _build_bundle(pairs, row_bound, timeout_ms, None, False, guard_search=True)
+
+
+def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_congruence, *, guard_search):
     if not pairs:
         raise VerificationError("a result bundle must contain at least one result")
     snapshots = _problem_snapshots(tuple(snapshot for pair in pairs for snapshot in pair))
@@ -119,29 +152,58 @@ def build_bundle_problem(
         script = smt.Script(timeout_ms)
         # Database consumes only the catalog. Keep each root's validated plan and
         # analysis separate: local node IDs are not global bundle identities.
-        database = Database(replace(pairs[0][0], tables=_union_catalog(pairs)), row_bound, script)
+        catalog = replace(pairs[0][0], tables=_union_catalog(pairs))
         scalar = ScalarEncoder(script, semantic_mode=snapshots[0].semantic_mode)
         for snapshot in snapshots:
             scalar.register_parameters(query_parameters(snapshot))
+        remaining = list(range(len(pairs)))
+        if use_physical_congruence and boundary_observer is None:
+            from .physical_congruence import proves_endpoint
+            # Each certificate is universal for fixed shared rows, parameters,
+            # scalar functions and routing. Root-local choices are independent
+            # in v1, so equality in every slot preserves the buffered tuple.
+            certified = {i for i, (left, right) in enumerate(validated) if proves_endpoint(left, right, row_bound)}
+            if len(certified) == len(pairs):
+                return _certified_problem(catalog, row_bound, script, scalar, "physical_plan_congruence")
+            # A common nonempty language of successful values cancels from
+            # the product for fixed shared inputs. A common error may mask
+            # another slot's mismatch, so keep any possibly failing slot.
+            remaining = [i for i in remaining if i not in certified or not _always_succeeds(pairs[i][1])]
+        database = Database(catalog, row_bound, script)
         router = Router(script)
         exclusions = []
         families = []
-        for index, (pair, plans) in enumerate(zip(pairs, validated)):
+        for index in remaining:
             families.append(tuple(
                 _evaluate_boundary(
                     snapshot, plan, database, scalar, router, side, exclusions,
                     choice_scope=f"{side}:result:{index}",
                 )
-                for snapshot, plan, side in zip(pair, plans, ("before", "after"))
+                for snapshot, plan, side in zip(pairs[index], validated[index], ("before", "after"))
             ))
-        mismatch = bundle_mismatch(tuple(families), scalar,
-                                   unordered_slots=frozenset(i for i, (before, _) in enumerate(pairs) if before.unordered_result))
+        if guard_search:
+            final_guards = [b.predicate for b in exclusions if b.scalar_guard_side == "after"]
+            others = [b.predicate for b in exclusions if b.scalar_guard_side != "after"]
+            # Every slot must succeed on the same database. Only the independent
+            # root-local choices may differ. The final producer may still be lazy.
+            check_bundle_choices(families, script)
+            success = smt.and_(*(successful_family_reachable(left, script, f"diagnostic:initial:{i}", lambda _: smt.TRUE)
+                                 for i, (left, _) in enumerate(families)))
+            predicate = smt.and_(success, smt.or_(*final_guards), smt.not_(smt.or_(*others)))
+            branch = MismatchBranch("initial_success_and_final_scalar_guard", predicate)
+            script.assert_obligation(predicate)
+            return Problem(script, database.witness, semantic_mismatch=branch, observation_kind="scalar_cardinality_replay_input",
+                           parameters=scalar.parameters,
+                           list_parameters=scalar.list_parameters, semantic_mode=scalar.semantic_mode,
+                           abstract_text=bool(scalar.text_functions), abstract_integral_average=scalar.uses_abstract_integral_average)
+        unordered = frozenset(i for i, slot in enumerate(remaining) if pairs[slot][0].unordered_result)
+        mismatch = bundle_mismatch(tuple(families), scalar, unordered_slots=unordered)
         if boundary_observer is not None:
             for pair in families:
                 for side, family in zip(("before", "after"), pair):
                     boundary_observer(side, family)
         return _finish_problem(
-            script, database, mismatch, exclusions, scalar.semantic_mode,
+            script, database.witness, mismatch, exclusions, scalar.semantic_mode,
             abstract_integral_average=scalar.uses_abstract_integral_average,
             abstract_text=bool(scalar.text_functions),
             parameters=scalar.parameters, list_parameters=scalar.list_parameters,

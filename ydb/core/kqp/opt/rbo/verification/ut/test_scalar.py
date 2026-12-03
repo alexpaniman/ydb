@@ -7,7 +7,10 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, floating, sm
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import scalar as scalar_module
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     OPAQUE_DOUBLE_FINGERPRINT_PREFIX,
+    Column,
     Expr,
+    SnapshotError,
+    _infer_expr,
     parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database
@@ -1610,6 +1613,24 @@ class DateScalarTest(unittest.TestCase):
 
 
 class StringScalarTest(unittest.TestCase):
+    def test_nullable_unicode_upper_preserves_null_and_checks_present_length(self):
+        script = smt.Script()
+        encoder = Encoder(script)
+        upper = Expr("text_call", (Expr("column", column="s"),), result_type="Utf8", nullable=True,
+                     fingerprint="Unicode.ToUpper")
+        nullable = Column("s", "Utf8", True)
+        self.assertEqual(_infer_expr(upper, {"s": nullable}, "upper"), nullable.value_type)
+        for column in (Column("s", "String", True), Column("s", "Utf8", False)):
+            with self.assertRaises(SnapshotError):
+                _infer_expr(upper, {"s": column}, "upper")
+        self.assertEqual(encoder.evaluate(upper, {"s": encoder.null("Utf8")}).is_null, smt.TRUE)
+        missing = smt.symbol("absent", smt.BOOL)
+        value = Value("Utf8", missing, script.string_atom("abc"), max_text_bytes=2**31 - 1)
+        result = encoder.evaluate(upper, {"s": value})
+        self.assertEqual((result.is_null, result.max_text_bytes), (missing, 2**32 - 2))
+        with self.assertRaisesRegex(smt.SmtError, "result size"):
+            encoder.evaluate(upper, {"s": Value("Utf8", missing, value.value)})
+
     def test_concrete_string_equality_is_decided_before_rank_sealing(self):
         for left_type, right_type in (
             ("String", "String"),
@@ -1960,7 +1981,7 @@ class ScalarValueTransportTest(unittest.TestCase):
     def test_all_hidden_avg_variants_are_rejected_in_candidate_or_fallback(self):
         metadata = (
             scalar_module.DecimalAverageState("Decimal(7,2)", smt.ONE, smt.ONE, 1, 1),
-            scalar_module.IntegralAverageState(smt.ONE, smt.ONE, smt.ONE, 1),
+            scalar_module.IntegralAverageState(smt.ONE, smt.ONE, smt.ONE, 1, smt.ONE),
             scalar_module.IntegralAverageCertificate(smt.ONE),
         )
         for state in metadata:

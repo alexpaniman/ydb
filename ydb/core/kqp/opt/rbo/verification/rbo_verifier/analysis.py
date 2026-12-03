@@ -295,6 +295,7 @@ def _order_insensitive_limits(
     than a per-task bound, so it never assumes a correct shuffle or gather.
     """
 
+    maximum_of_interest = max((node.count.value for node in nodes.values() if isinstance(node, Limit)), default=0) + 1
     tasks = dict.fromkeys(nodes, 1)
     copies: dict[tuple[str, int], int] = {}
     if snapshot.stage_graph is not None:
@@ -307,9 +308,9 @@ def _order_insensitive_limits(
                 edge = incoming[stage.id, slot]
                 copies[parent, ordinal] = counts[stage.id] if edge.kind == "broadcast" else 1
 
-    def input_bound(node: PlanNode) -> int | None:
-        source = bound(plan_node_inputs(node)[0])
-        return None if source is None else source * copies.get((node.id, 0), 1)
+    def input_bound(node: PlanNode, slot: int = 0) -> int | None:
+        source = bound(plan_node_inputs(node)[slot])
+        return None if source is None else source * copies.get((node.id, slot), 1)
 
     @cache
     def bound(node_id: str) -> int | None:
@@ -324,6 +325,12 @@ def _order_insensitive_limits(
                 maximum = node.count.value * tasks[node_id]
                 return maximum if source is None else min(source, maximum)
             return source
+        if isinstance(node, Join) and node.kind in {"cross", "inner"}:
+            left, right = input_bound(node), input_bound(node, 1)
+            if left is not None and right is not None:
+                # The sum of task-local products cannot exceed the product
+                # of the two totals, including broadcast copies.
+                return min(maximum_of_interest, left * right)
         return None
 
     return frozenset(

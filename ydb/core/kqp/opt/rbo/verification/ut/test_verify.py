@@ -3541,6 +3541,17 @@ class SolverProtocolTest(unittest.TestCase):
         self.assertIn("model-domain exclusion is reachable", query.reason)
         run.assert_called_once()
 
+    def test_constant_false_domain_check_skips_only_its_solver_call(self):
+        problem, _, _ = self._integral_average_problem()
+        domain = replace(problem.soundness_exclusion, predicate=smt.FALSE)
+        problem = replace(problem, soundness_exclusion=domain, soundness_exclusions=(domain,))
+        unsat = subprocess.CompletedProcess(["z3"], 0, "unsat\n", "")
+        with mock.patch.object(verifier, "_run_solver", return_value=unsat) as run:
+            result = verifier.query_solver(problem, "z3")
+        self.assertEqual(result.status, "unsat")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[1], problem.branch_formula(problem.semantic_mismatch))
+
     def test_unresolved_integral_average_inexact_region_is_inconclusive(self):
         problem, _, _ = self._integral_average_problem()
         unknown = subprocess.CompletedProcess(["z3"], 0, "unknown\n", "")
@@ -4453,6 +4464,46 @@ class SolverProtocolTest(unittest.TestCase):
 
 
 class BundleContractTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_partial_certificates_preserve_mutation_and_original_result_scope(self):
+        before = passthrough_stage_snapshot()
+        after = passthrough_stage_snapshot({"kind": "map"})
+        scan, project = after.plan.nodes
+        different = replace(project.columns[0], expression=Expr("literal", value=0, result_type="Int64", nullable=False))
+        changed = replace(after, plan=replace(after.plan, nodes=(scan, replace(project, columns=(different,)))))
+        pairs = ((before, after), (before, changed), (before, after))
+        for enabled in (False, True):
+            with self.subTest(certificates=enabled), mock.patch.object(
+                bundle, "_evaluate_boundary", wraps=bundle._evaluate_boundary,
+            ) as evaluate:
+                problem = bundle.build_bundle_problem(pairs, 1, 4000, use_physical_congruence=enabled)
+                self.assertEqual(solve(problem, SOLVER, 1, 4000).status, "COUNTEREXAMPLE")
+                slots = [call.kwargs["choice_scope"] for call in evaluate.call_args_list]
+                expected = (1,) if enabled else (0, 1, 2)
+                self.assertEqual(slots, [f"{side}:result:{i}" for i in expected for side in ("before", "after")])
+
+    def test_partial_certificate_keeps_possible_query_errors(self):
+        snapshot = passthrough_stage_snapshot({"kind": "map"})
+        scan, project = snapshot.plan.nodes
+
+        def succeeds(node):
+            return bundle._always_succeeds(replace(snapshot, plan=replace(snapshot.plan, nodes=(scan, node))))
+
+        self.assertTrue(succeeds(project))
+        limit = ir.Limit("limit", scan.id, Expr("literal", value=2, result_type="Uint64", nullable=False), None, "final")
+        self.assertTrue(succeeds(limit))
+        self.assertFalse(succeeds(replace(limit, ensure_at_most_one=True)))
+        for changes in ({"error_on_null": True}, {"require_at_most_one": "count"},
+                        {"expression": Expr("checked_concat")}):
+            with self.subTest(changes=changes):
+                self.assertFalse(succeeds(replace(project, columns=(replace(project.columns[0], **changes),))))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_equal_edge_ids_in_separate_roots_have_independent_merge_choices(self):
+        pair = (passive_double_snapshot(sort_merge=True), passive_double_snapshot(staged=True, sort_merge=True))
+        problem = bundle.build_bundle_problem((pair, pair), 1, 4000)
+        self.assertEqual(solve(problem, SOLVER, 1, 4000).status, "VERIFIED_BOUNDED")
+
     @staticmethod
     def _family(values, *, ordered=False, error=False):
         return relation_model.RelationFamily((relation_model.Outcome(
@@ -4525,6 +4576,54 @@ class BundleContractTest(unittest.TestCase):
         with mock.patch.object(relation_model, "_compressed_rank", side_effect=AssertionError("already a prefix")):
             mismatch = relation_model.bundle_mismatch(((prefix, prefix), (prefix, prefix)), scalar)
         self.assertEqual(mismatch.counterexample, smt.FALSE)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_bundle_formula_agrees_with_enumerated_enabled_values_and_errors(self):
+        for mode in (None, floating.SEMANTIC_MODE):
+            script = smt.Script()
+            choices = []
+
+            def family():
+                enabled, fail, enabled_alt, fail_alt = [script.fresh_constant("flag", smt.BOOL) for _ in range(4)]
+                choice = script.fresh_constant("value", smt.INT)
+                choices.append(choice)
+                base = self._family([0]).outcomes[0]
+                row, = base.relation.rows
+                variable = replace(base.relation, rows=(replace(row, values={"x": Value("Int64", smt.FALSE, choice)}),))
+                outcomes = (
+                    replace(base, enabled=enabled, error=smt.and_(smt.eq(choice, smt.ONE), fail),
+                            choices=(relation_model.BoundedChoice(choice, 2),), relation=variable),
+                    replace(self._family([2]).outcomes[0], enabled=enabled_alt, error=fail_alt))
+                states = ((0, enabled), (1, smt.and_(enabled, smt.not_(fail))),
+                          (2, smt.and_(enabled_alt, smt.not_(fail_alt))),
+                          (None, smt.or_(smt.and_(enabled, fail), smt.and_(enabled_alt, fail_alt))))
+                return relation_model.RelationFamily(outcomes), states
+
+            def side():
+                (a, a_states), (b, b_states) = family(), family()
+                observed = {}
+                for (i, active), (j, other) in product(a_states, b_states):
+                    key = None if None in (i, j) else (i, j)
+                    observed.setdefault(key, []).append(smt.and_(active, other))
+                return (a, b), {k: smt.or_(*v) for k, v in observed.items()}
+
+            left, lhs = side()
+            right, rhs = side()
+            if mode is None:
+                differences = [smt.not_(smt.eq(lhs[k], rhs[k])) for k in lhs]
+            else:
+                differences = [smt.and_(lhs[i], rhs[j]) for i in lhs for j in rhs if i != j]
+            expected = smt.or_(smt.not_(smt.or_(*lhs.values())), smt.not_(smt.or_(*rhs.values())), *differences)
+            mismatch = relation_model.bundle_mismatch(tuple(zip(left, right)), ScalarEncoder(script, semantic_mode=mode))
+            script.assert_obligation(smt.not_(smt.eq(smt.exists(tuple(choices), mismatch.counterexample), expected)))
+            result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True, check=True, timeout=10)
+            self.assertEqual(result.stdout.strip(), "unsat", mode)
+
+    def test_many_result_slots_with_independent_choices(self):
+        family = relation_model.RelationFamily(tuple(self._family([i]).outcomes[0] for i in range(2)))
+        # 65,536 tuples on each side, four payload comparisons per slot.
+        pairs = ((family, family),) * 16
+        self.assertEqual(relation_model.bundle_mismatch(pairs, ScalarEncoder(smt.Script())).counterexample, smt.FALSE)
 
     def test_catalog_union_is_shared_and_conflicts_fail_closed(self):
         before = passthrough_stage_snapshot()
@@ -5169,6 +5268,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
                                 smt.ZERO,
                                 smt.ZERO,
                                 1,
+                                smt.ZERO,
                             ),
                         )
                     },
@@ -6274,113 +6374,45 @@ class ConstructionAuditBoundTest(unittest.TestCase):
                 ScalarEncoder(script),
             ).root()
 
-    def test_grouped_distinct_cap_tracks_the_chosen_group_representation(self):
-        directional = grouped_count_distinct_snapshot()
-        directional_script = smt.Script()
-        directional_database = Database(
-            directional,
-            3,
-            directional_script,
-        )
-        directional_evaluator = RelationEvaluator(
-            directional,
-            directional_database,
-            ScalarEncoder(directional_script),
-        )
-        with (
-            mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 8),
-            mock.patch.object(
-                directional_evaluator.scalar,
-                "equal",
-                wraps=directional_evaluator.scalar.equal,
-            ) as equal,
-        ):
-            with self.assertRaisesRegex(
-                RelationError,
-                "grouped distinct aggregate requires 9 "
-                "distinct-equality terms.*8 pair construction",
+    def test_grouped_distinct_computes_one_equality_per_input_pair(self):
+        cases = ((grouped_count_distinct_snapshot(), 3, 8, 3),
+                 (grouped_count_distinct_snapshot(), 4, 16, 6),
+                 (duplicated_grouped_aggregate_snapshot("count", distinct=True), 2, 11, 6))
+        for snapshot, row_count, cap, expected_pairs in cases:
+            script = smt.Script()
+            evaluator = RelationEvaluator(snapshot, Database(snapshot, row_count, script), ScalarEncoder(script))
+            with (
+                mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", cap),
+                mock.patch.object(evaluator.scalar, "aggregate_equal", wraps=evaluator.scalar.aggregate_equal) as equal,
             ):
-                directional_evaluator.root()
-            self.assertEqual(equal.call_count, 0)
-
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 9):
-            RelationEvaluator(
-                directional,
-                directional_database,
-                ScalarEncoder(directional_script),
-            ).root()
-
-        directional_four = grouped_count_distinct_snapshot()
-        directional_four_script = smt.Script()
-        directional_four_database = Database(
-            directional_four,
-            4,
-            directional_four_script,
-        )
-        directional_four_evaluator = RelationEvaluator(
-            directional_four,
-            directional_four_database,
-            ScalarEncoder(directional_four_script),
-        )
-        with (
-            mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 23),
-            mock.patch.object(
-                directional_four_evaluator.scalar,
-                "equal",
-                wraps=directional_four_evaluator.scalar.equal,
-            ) as equal,
-        ):
-            with self.assertRaisesRegex(
-                RelationError,
-                "grouped distinct aggregate requires 24 "
-                "distinct-equality terms.*23 pair construction",
-            ):
-                directional_four_evaluator.root()
-            self.assertEqual(equal.call_count, 0)
-
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 24):
-            RelationEvaluator(
-                directional_four,
-                directional_four_database,
-                ScalarEncoder(directional_four_script),
-            ).root()
-
-        compacted = duplicated_grouped_aggregate_snapshot(
-            "count",
-            distinct=True,
-        )
-        compacted_script = smt.Script()
-        compacted_database = Database(compacted, 2, compacted_script)
-        compacted_evaluator = RelationEvaluator(
-            compacted,
-            compacted_database,
-            ScalarEncoder(compacted_script),
-        )
-        with (
-            mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 11),
-            mock.patch.object(
-                compacted_evaluator.scalar,
-                "equal",
-                wraps=compacted_evaluator.scalar.equal,
-            ) as equal,
-        ):
-            with self.assertRaisesRegex(
-                RelationError,
-                "grouped distinct aggregate requires 12 "
-                "distinct-equality terms.*11 pair construction",
-            ):
-                compacted_evaluator.root()
-            self.assertEqual(equal.call_count, 0)
-
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 12):
-            RelationEvaluator(
-                compacted,
-                compacted_database,
-                ScalarEncoder(compacted_script),
-            ).root()
+                evaluator.root()
+                self.assertEqual(equal.call_count, expected_pairs)
 
 
 class AggregateConcreteDifferentialTest(unittest.TestCase):
+    def test_boolean_extrema_ignore_absent_and_null_members(self):
+        for rows in product((None, False, True), repeat=3):
+            values = tuple(Value("Bool", smt.bool_value(v is None), smt.bool_value(v is True)) for v in rows)
+            for enabled in product((False, True), repeat=3):
+                admitted = [v for v, present in zip(rows, enabled) if present and v is not None]
+                guards = tuple(smt.bool_value(present and v is not None) for v, present in zip(rows, enabled))
+                for maximum, reference in ((False, min), (True, max)):
+                    result = aggregate.extremum(values, guards, "Bool", True, maximum=maximum)
+                    self.assertEqual(result.is_null, smt.bool_value(not admitted))
+                    if admitted:
+                        self.assertEqual(result.value, smt.bool_value(reference(admitted)))
+
+    def test_stored_binary64_uses_the_full_bit_domain_and_rejects_storage_keys(self):
+        table = ir.Table("t", (Column("d", "Double", True),), ())
+        scan = Scan("read", table.name, (ScanColumn("d", "d"),), None, None)
+        snapshot = ir.Snapshot((table,), ir.Plan((scan,), scan.id, ("d",), ()), semantic_mode=floating.SEMANTIC_MODE)
+        ir.validate_snapshot(snapshot)
+        script = smt.Script()
+        cell = Database(snapshot, 1, script).witness["t"][0].cells["d"]
+        self.assertIn(floating.domain(floating.Binary64(cell.value)), script.assertions)
+        with self.assertRaisesRegex(SnapshotError, "storage uniqueness over Double"):
+            ir.validate_snapshot(replace(snapshot, tables=(replace(table, unique_keys=(UniqueKey(("d",), False),)),)))
+
     def test_binary64_variance_builds_shared_visitation_and_flush_obligation(self):
         for grouped, nullable in product((False, True), repeat=2):
             before = aggregate_stage_snapshot("stddev_samp", grouped, False, nullable_input=nullable)

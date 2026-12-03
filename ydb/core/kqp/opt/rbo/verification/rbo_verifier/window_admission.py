@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Mapping
 
 from .ir import (
-    Aggregate, Column, ExistsSubplan, InSubplan, Expr, PlanNode, Project, Snapshot, ValueType,
+    Aggregate, Column, ExistsSubplan, Filter, InSubplan, Expr, Join, PlanNode, Project, Snapshot, Sort, ValueType,
     MAX_WINDOW_RANKS_PER_PROJECT, MAX_WINDOW_RANKS_PER_SNAPSHOT,
     MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT,
     MAX_WINDOW_ROWS_PER_PROJECT, MAX_WINDOW_ROWS_PER_SNAPSHOT,
@@ -35,8 +35,8 @@ def validate_window_dataflow(snapshot: Snapshot, schemas: Mapping[str, Mapping[s
 def _validate_logical_window(snapshot, node, input_columns):
     """A native Window transports its input row and attaches partition/frame results."""
     path = f"node {node.id!r}"
-    if snapshot.stage_graph is not None or node.ordered:
-        _fail(path, "logical_window requires an unstaged logical plan")
+    if node.ordered:
+        _fail(path, "logical_window must publish a bag")
     _validate_window_subplan_separation(snapshot, node, allow_closed_in_rank=any(c.expression.kind == "window_rank" for c in node.columns))
     carried = set()
     functions = []
@@ -52,6 +52,34 @@ def _validate_logical_window(snapshot, node, input_columns):
     if carried != input_columns.keys() or not functions:
         _fail(path, "logical_window must carry every input and attach a window result")
     first = functions[0]
+    if snapshot.stage_graph is not None:
+        if first.kind not in WINDOW_ROWS_KINDS:
+            _fail(path, "only a native running Window may use logical_window in a stage")
+        # A physical Window sorts by partition and order within one task. The
+        # evaluator uses that order for the frames and publishes the rows as a
+        # bag. No downstream selector can observe the incidental output order
+        # before another sort. All stage inputs still use their actual routing.
+        consumers = {}
+        for parent in snapshot.plan.nodes:
+            for child in plan_node_inputs(parent):
+                consumers.setdefault(child, []).append(parent)
+        merge_ports = {(e.producer, e.producer_output) for e in snapshot.stage_graph.edges if e.kind == "merge"}
+        merged = {out.node for stage in snapshot.stage_graph.stages for out in stage.outputs if (stage.id, out.index) in merge_ports}
+        pending = [node.id]
+        seen = set()
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if current in merged or (current == snapshot.plan.root and not snapshot.unordered_result):
+                _fail(path, "staged running Window needs a fresh result sort or bag observation")
+            for parent in consumers.get(current, ()):
+                if isinstance(parent, Sort):
+                    continue
+                if not isinstance(parent, (Project, Filter, Join)):
+                    _fail(path, "staged running Window order can be observed before a fresh sort")
+                pending.append(parent.id)
     if any(f.kind == "window_rank" for f in functions):
         if any(f.kind != "window_rank" or (f.partition_by, f.order_by) != (first.partition_by, first.order_by) for f in functions):
             _fail(path, "logical ranks must share a partition and order")
@@ -381,10 +409,14 @@ def _validate_window_rank_dataflow(
         assert isinstance(project, Project)
         _validate_window_subplan_separation(snapshot, project, allow_closed_in_rank=True)
         if not project.logical_window and len(consumers[project_id]) > 1:
-            _fail(
-                f"node {project_id!r}",
-                "a window_rank Project must not fan out",
-            )
+            # Stage validation checks that multiple sinks form a complete set
+            # of passive column-bijection ports from one shared producer.
+            ports = {n.id for n in consumers[project_id]}
+            if not snapshot.stage_graph or not any(
+                project_id in stage.nodes and len(ports) > 1 and ports == {out.node for out in stage.outputs}
+                for stage in snapshot.stage_graph.stages
+            ):
+                _fail(f"node {project_id!r}", "a window_rank Project must not fan out")
         if len(ranks) > MAX_WINDOW_RANKS_PER_PROJECT:
             _fail(
                 f"node {project_id!r}.columns",

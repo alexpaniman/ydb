@@ -1,0 +1,703 @@
+"""Cross-check endpoint proof premises with independently routed task rows."""
+
+from dataclasses import replace
+import unittest
+
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, physical_congruence, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    Aggregate, AggregateTrait, Column, EmptySource, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput,
+    SnapshotError, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, Table, UnionAll, UnionInput, UniqueKey, parse_snapshot,
+)
+from .test_join import SOLVER, _snapshot
+from .test_verify import aggregate_stage_snapshot, passive_double_snapshot
+from .test_window_rank import _snapshot as rank_spec, _staged_snapshot as staged_rank_spec
+from .test_window_sum import _snapshot as window_sum_spec
+
+
+def stage(name, nodes, inputs=(), storage=None):
+    return Stage(name, tuple(nodes), tuple(inputs), (StageOutput(0, nodes[-1]),), storage)
+
+
+def joined(kind, routes, hash_functions=("HashV1", "HashV1")):
+    logical = _snapshot(kind, unique=False)
+    stages = (stage("a", ["L"], storage="column"), stage("b", ["R"], storage="column"),
+              stage("root", ["join"], ["L", "R"]))
+    edges = tuple(StageEdge(f"e{i}", source, "root", 0, 0, i, route,
+                            keys=(field,) if route == "hash_shuffle" else (),
+                            hash_function=hash_functions[i] if route == "hash_shuffle" else None,
+                            use_spilling=False if route == "hash_shuffle" else None)
+                  for i, (source, field, route) in enumerate(zip(("a", "b"), ("L.k", "R.k"), routes)))
+    return logical, replace(logical, stage_graph=StageGraph("root", stages, edges))
+
+
+def aggregate_pair(final_function="sum", missing=False):
+    base = _snapshot()
+    scan = base.plan.nodes[0]
+    value = Expr("column", column="L.k")
+    pred = Expr("eq", args=(value, Expr("literal", result_type="Int64", nullable=False, value=1)))
+    where = Filter("selected", scan.id, pred)
+    total = AggregateTrait("L.k", "sum", "v", "Int64", True, False, False)
+    group = Aggregate("group", where.id, (), (total,), "undefined", False)
+    logical = replace(base, plan=Plan((scan, where, group), group.id, ("v",), ()))
+    pushed = Expr("if_present", args=(pred, Expr("bound", depth=0),
+                                      Expr("literal", result_type="Bool", nullable=False, value=missing)),
+                  result_type="Bool", nullable=False)
+    partial = replace(group, id="partial", input=scan.id, phase="intermediate",
+                      aggregates=(replace(total, output="p"),))
+    final = replace(group, input=partial.id, phase="final",
+                    aggregates=(replace(total, input="p", function=final_function),))
+    physical = replace(logical, plan=replace(logical.plan, nodes=(replace(scan, predicate=pushed), partial, final)),
+                       stage_graph=StageGraph("root", (stage("source", [scan.id, partial.id], storage="column"),
+                                                       stage("root", [final.id], [partial.id])),
+                                              (StageEdge("e", "source", "root", 0, 0, 0, "union_all", parallel=False),)))
+    return logical, physical
+
+
+def split_scalar_pair(table):
+    base = _snapshot(unique=False)
+    tables = tuple(replace(t, columns=(Column("k", "Int64", True),)) for t in base.tables)
+    scan = next(n for n in base.plan.nodes if n.id == table)
+    key = scan.columns[0].output
+    count = AggregateTrait(key, "count", table + ".n", "Uint64", False, False, False)
+    total = AggregateTrait(key, "sum", table + ".total", "Int64", True, False, False)
+    group = Aggregate(table + ".global", scan.id, (), (count, total), "undefined", False)
+    before = replace(base, tables=tables, plan=Plan((scan, group), group.id, (count.output, total.output), ()))
+    true = Expr("literal", value=True, result_type="Bool", nullable=False)
+    absent_count = Expr("null", result_type="Uint64", nullable=True)
+    absent_sum = Expr("null", result_type="Int64", nullable=True)
+    partial = replace(group, id=table + ".count", phase="intermediate", aggregates=(replace(count, output="c"),))
+    copy = replace(scan, id=table + ".copy")
+    other = replace(group, id=table + ".sum", input=copy.id, phase="intermediate", aggregates=(replace(total, output="s"),))
+    present_count = Expr("if", (true, Expr("column", column="c"), absent_count), result_type="Uint64", nullable=True)
+    x = Project(table + ".x", partial.id, (Projection("a", present_count), Projection("b", absent_sum)), False)
+    y = Project(table + ".y", other.id, (Projection("z", absent_count), Projection("v", Expr("column", column="s"))), False)
+    union = UnionAll(table + ".both", (UnionInput(x.id, ("a", "b")), UnionInput(y.id, ("z", "v"))), ("counts", "sums"), False)
+    end = replace(group, input=union.id, phase="final", aggregates=(
+        replace(count, input="counts", function="sum", output_nullable=True, unwrap=True), replace(total, input="sums")))
+    stages = (stage(partial.id, [scan.id, partial.id], storage="column"), stage(other.id, [copy.id, other.id], storage="column"),
+              stage(x.id, [x.id], [partial.id]), stage(y.id, [y.id], [other.id]),
+              stage(union.id, [union.id], [x.id, y.id]), stage(end.id, [end.id], [union.id]))
+    routing = ((partial.id, x.id, 0), (other.id, y.id, 0), (x.id, union.id, 0), (y.id, union.id, 1), (union.id, end.id, 0))
+    edges = tuple(StageEdge(table + str(i), a, b, 0, 0, k, "union_all", parallel=False) for i, (a, b, k) in enumerate(routing))
+    plan = replace(before.plan, nodes=(scan, partial, x, copy, other, y, union, end))
+    return before, replace(before, plan=plan, stage_graph=StageGraph(end.id, stages, edges))
+
+
+@unittest.skipUnless(SOLVER, "requires Z3")
+class EndpointCongruenceTest(unittest.TestCase):
+    def test_integer_sample_deviation_two_contributors(self):
+        for grouped in (False, True):
+            for nullable in (False, True):
+                plans = [ValidatedPlan(aggregate_stage_snapshot("stddev_samp", grouped, staged, nullable_input=nullable))
+                         for staged in (False, True)]
+                with self.subTest(grouped=grouped, nullable=nullable):
+                    self.assertTrue(physical_congruence.proves_endpoint(*plans, 2))
+                    self.assertFalse(physical_congruence.proves_endpoint(*plans, 3))
+
+    def test_returned_scalar_checks_the_value_cardinality_and_demand(self):
+        table = Table("A", (Column("v", "Int32", True), Column("other", "Int32", True), Column("w", "Int32", False)), ())
+        scan = Scan("read", "A", tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None)
+        unit = EmptySource("unit")
+        scalar = ScalarSubplan("scalar", scan.id, SubplanOutput("v", "Int32", True), ("result",))
+        result = Project("result", unit.id, (Projection("out", Expr("column", column="scalar")),), False)
+        left = Snapshot((table,), Plan((scan, unit, result), result.id, ("out",), (scalar,)))
+
+        def endpoint(count_input="w", value_input="v"):
+            count = AggregateTrait(count_input, "count", "c", "Uint64", False, False, False)
+            minimum = AggregateTrait(value_input, "min", "m", "Int32", True, False, False)
+            partial = Aggregate("part", scan.id, (), (count, minimum), "intermediate", False)
+            total = Aggregate("total", partial.id, (), (replace(count, input="c", function="sum", output="n"),
+                                                        replace(minimum, input="m", output="v")), "final", False)
+            checked = Project("checked", total.id, (Projection("out", Expr("column", column="v"), require_at_most_one="n"),), False)
+            graph = StageGraph("root", (stage("read_task", [scan.id, partial.id], storage="column"),
+                                        stage("root", [total.id, checked.id], [partial.id])),
+                               (StageEdge("gather", "read_task", "root", 0, 0, 0, "union_all", parallel=False),))
+            return Snapshot((table,), Plan((scan, partial, total, checked), checked.id, ("out",), ()), stage_graph=graph)
+
+        def proves(logical, physical, bound):
+            return physical_congruence.proves_endpoint(ValidatedPlan(logical), ValidatedPlan(physical), bound)
+
+        for physical, bound, expected in ((endpoint(), 1, True), (endpoint(), 2, False),
+                                          (endpoint(count_input="v"), 1, False)):
+            project = physical.plan.nodes[-1]
+            self.assertEqual(physical_congruence.bounded_scalar_guards(physical, [(project, project.columns[0])], bound),
+                             expected)
+        self.assertTrue(proves(left, endpoint(), 2**64 - 1))
+        self.assertFalse(proves(left, endpoint(), 2**64))
+        self.assertFalse(proves(left, endpoint(count_input="v"), 2))
+        self.assertFalse(proves(left, endpoint(value_input="other"), 2))
+        outer = replace(scan, id="outer", columns=(ScanColumn("w", "outer.w"),))
+        empty_consumer = replace(left, plan=replace(left.plan, nodes=(scan, outer, replace(result, input=outer.id))))
+        self.assertFalse(proves(empty_consumer, endpoint(), 2))
+        zero = Limit("zero", result.id, Expr("literal", result_type="Uint64", nullable=False, value=0), None, "undefined")
+        discarded = replace(left, plan=replace(left.plan, nodes=(*left.plan.nodes, zero), root=zero.id))
+        self.assertFalse(proves(discarded, endpoint(), 2))
+
+    def test_scalar_inside_membership_matches_failure_domain_and_success_rows(self):
+        tables = tuple(Table(t, (Column("key", "Int64", False), Column("v", "Int64", True)), ()) for t in ("A", "B"))
+
+        def col(name):
+            return Expr("column", column=name)
+
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        scalar_rows = Scan("values", "A", (ScanColumn("key", "k"), ScanColumn("v", "v")), None, None)
+        probe = Scan("probe", "A", (ScanColumn("key", "pk"), ScanColumn("v", "pv")), None, None)
+        outer = Scan("outer", "B", (ScanColumn("key", "lookup"),), None, None)
+        same = Filter("equal", probe.id, Expr("eq", (col("pv"), col("scalar"))))
+        member = Filter("keep", outer.id, col("member"))
+        descriptors = (ScalarSubplan("scalar", scalar_rows.id, SubplanOutput("v", "Int64", True), (same.id,)),
+                       InSubplan("member", same.id, SubplanOutput("lookup", "Int64", False),
+                                 SubplanOutput("pk", "Int64", False), (member.id,), False))
+        left = Snapshot(tables, Plan((scalar_rows, probe, same, outer, member), member.id, ("lookup",), descriptors))
+
+        count = AggregateTrait("k", "count", "c", "Uint64", False, False, False)
+        minimum = AggregateTrait("v", "min", "m", "Int64", True, False, False)
+        partial = Aggregate("part", scalar_rows.id, (), (count, minimum), "intermediate", False)
+        total = Aggregate("total", partial.id, (), (
+            replace(count, input="c", function="sum", output="n"), replace(minimum, input="m", output="value"),
+        ), "final", False)
+        checked = Project("checked", total.id, (Projection("out", col("value"), require_at_most_one="n"),), False)
+        matched = Join("matched", checked.id, probe.id, "inner", (JoinKey("out", "pv"),), true)
+        result = Join("result", outer.id, matched.id, "left_semi", (JoinKey("lookup", "pk"),), true)
+        graph = StageGraph("result", (
+            stage("source", ["values", "part"], storage="column"), stage("scalar", ["total", "checked"], ["part"]),
+            stage("probe", ["probe"], storage="column"), stage("members", ["matched"], ["checked", "probe"]),
+            stage("outer", ["outer"], storage="column"), stage("result", ["result"], ["outer", "matched"]),
+        ), (
+            StageEdge("gather", "source", "scalar", 0, 0, 0, "union_all", parallel=False),
+            StageEdge("scalar_edge", "scalar", "members", 0, 0, 0, "map"),
+            StageEdge("probe_edge", "probe", "members", 0, 0, 1, "broadcast"),
+            StageEdge("outer_edge", "outer", "result", 0, 0, 0, "map"),
+            StageEdge("set_edge", "members", "result", 0, 0, 1, "broadcast"),
+        ))
+        right = Snapshot(tables, Plan((scalar_rows, partial, total, checked, probe, matched, outer, result),
+                                      result.id, ("lookup",), ()), stage_graph=graph)
+
+        def substitute(snapshot, *changed):
+            nodes = snapshot.plan.node_map()
+            nodes.update((n.id, n) for n in changed)
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes.values())))
+
+        def proves(a, b, bound=2):
+            return physical_congruence.proves_endpoint(ValidatedPlan(a), ValidatedPlan(b), bound)
+
+        self.assertTrue(proves(left, right, 2**64 - 1))
+        self.assertFalse(proves(left, right, 2**64))
+        # COUNT(nullable) misses multi-row errors consisting of NULLs.
+        nullable = replace(partial, aggregates=(replace(count, input="v"), minimum))
+        self.assertFalse(proves(left, substitute(right, nullable)))
+        # Count on the wrong relation, and equal error domains with wrong
+        # successful results, independently invalidate the proof.
+        self.assertFalse(proves(left, substitute(right, replace(scalar_rows, predicate=Expr("exists", (col("v"),))))))
+        different_join = replace(result, keys=(JoinKey("lookup", "pv"),))
+        self.assertFalse(proves(left, substitute(right, different_join)))
+        for emptied in (replace(probe, table="B"), replace(probe, predicate=Expr("exists", (col("pv"),)))):
+            self.assertFalse(proves(substitute(left, emptied), substitute(right, emptied)))
+        # A zero-limit main result can cancel its IN producer.
+        zero = Limit("zero", member.id, Expr("literal", result_type="Uint64", nullable=False, value=0), None, "undefined")
+        self.assertFalse(proves(replace(left, plan=replace(left.plan, nodes=(*left.plan.nodes, zero), root=zero.id)), right))
+
+    def test_running_windows_preserve_peer_choices_and_task_partitions(self):
+        table = Table("A", (Column("k", "Int64", False), Column("d", "Utf8", True), Column("v", "Decimal(35,2)", True)), ())
+        names = tuple(c.name for c in table.columns)
+        scan = Scan("scan", table.name, tuple(ScanColumn(n, n) for n in names), None, None)
+
+        def copies(names):
+            return tuple(Projection(n, Expr("column", column=n)) for n in names)
+
+        def maximum(output, order):
+            return Projection(output, Expr("window_rows_max", window_input="v", partition_by=("k",),
+                                           order_by=(SortOrder("d", True, True),), window_name="w", execution_order=order,
+                                           window_frame="rows_unbounded_preceding_current_row", result_type="Decimal(35,2)", nullable=True))
+
+        both = Project("both", scan.id, copies(names) + (maximum("a", 0), maximum("b", 1)), False, logical_window=True)
+        out = Project("out", both.id, copies(("a", "b")), False)
+        logical = Snapshot((table,), Plan((scan, both, out), out.id, ("a", "b"), ()), unordered_result=True)
+        shuffle = StageEdge("hash", "source", "windows", 0, 0, 0, "hash_shuffle", keys=("k",), hash_function="HashV1", use_spilling=False)
+        gather = StageEdge("gather", "windows", "root", 0, 0, 0, "union_all", parallel=False)
+
+        def staged(windows, route):
+            graph = StageGraph("root", (stage("source", [scan.id], storage="column"), stage("windows", [w.id for w in windows], [scan.id]),
+                                        stage("root", [out.id], [windows[-1].id])), (route, gather))
+            return replace(logical, plan=replace(logical.plan, nodes=(scan, *windows, replace(out, input=windows[-1].id))), stage_graph=graph)
+
+        correct = staged((both,), shuffle)
+        self.assertTrue(physical_congruence.proves_endpoint(ValidatedPlan(logical), ValidatedPlan(correct), 10**18))
+        first = replace(both, id="first", columns=copies(names) + (maximum("a", 0),))
+        second = replace(both, id="second", input=first.id, columns=copies((*names, "a")) + (maximum("b", 0),))
+        for mutant in (staged((first, second), shuffle), staged((both,), replace(shuffle, keys=("d",)))):
+            self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(logical), ValidatedPlan(mutant), 2))
+            if SOLVER:
+                problem = verify.build_problem(logical, mutant, 2, 10000, use_physical_congruence=True)
+                self.assertEqual(verify.solve(problem, SOLVER, 2, 10000).status, "COUNTEREXAMPLE")
+        with self.assertRaisesRegex(SnapshotError, "fresh result sort or bag observation"):
+            ValidatedPlan(replace(correct, unordered_result=False))
+
+    def compare(self, pair, expected, *, proved):
+        before, after = pair
+        actual = verify.build_problem(before, after, 2, 4000, use_physical_congruence=True)
+        self.assertEqual(verify.solve(actual, SOLVER, 2, 4000).status, expected)
+        self.assertEqual(actual.mismatch_branches[0].name == "physical_plan_congruence", proved)
+        generic = verify.build_problem(before, after, 2, 4000)
+        self.assertEqual(verify.solve(generic, SOLVER, 2, 4000).status, expected)
+
+    def test_broadcast_keeps_one_copy_per_probe(self):
+        for kind in ("inner", "left", "left_semi", "left_anti"):
+            with self.subTest(kind=kind):
+                self.compare(joined(kind, ("map", "broadcast")), "VERIFIED_BOUNDED", proved=True)
+        self.compare(joined("left", ("broadcast", "map")), "COUNTEREXAMPLE", proved=False)
+        self.compare(joined("inner", ("map", "hash_shuffle")), "COUNTEREXAMPLE", proved=False)
+
+    def test_bundle_requires_a_certificate_for_every_shared_input_result(self):
+        pair = joined("inner", ("hash_shuffle", "hash_shuffle"))
+        changed = joined("inner", ("hash_shuffle", "hash_shuffle"), ("HashV1", "HashV2"))
+        for pairs, n, expected in (((pair, pair), 10**12, "VERIFIED_BOUNDED"),
+                                   ((pair, changed), 2, "COUNTEREXAMPLE"),
+                                   ((changed, pair), 2, "COUNTEREXAMPLE")):
+            with self.subTest(rows=n, expected=expected):
+                problem = bundle.build_bundle_problem(pairs, n, 4000, use_physical_congruence=True)
+                self.assertEqual(verify.solve(problem, SOLVER, n, 4000).status, expected)
+        observations = []
+        bundle.build_bundle_problem((pair, pair), 2, use_physical_congruence=True,
+                                    boundary_observer=lambda side, family: observations.append(side))
+        self.assertEqual(observations, ["before", "after"] * 2)
+
+    def test_large_proof_preserves_the_explicit_row_allocation_bound(self):
+        before, after = joined("inner", ("map", "broadcast"))
+        problem = verify.build_problem(before, after, 1_000_000, use_physical_congruence=True)
+        self.assertEqual(verify.solve(problem, SOLVER, 1_000_000).status, "VERIFIED_BOUNDED")
+        with self.assertRaisesRegex(verify.VerificationError, "row construction audit bound"):
+            problem.witness["L"]
+        with self.assertRaisesRegex(verify.VerificationError, "row construction audit bound"):
+            verify.build_problem(before, after, 1_000_000)
+
+    def test_distinct_across_map_needs_ownership_of_nullable_key(self):
+        base = _snapshot()
+        scan = base.plan.nodes[0]
+        trait = AggregateTrait("L.k", "distinct", "value", "Int64", True, False, False)
+        logical = Aggregate("dedup", scan.id, ("L.k",), (trait,), "undefined", True)
+        partial = replace(logical, id="partial", phase="intermediate",
+                          aggregates=(replace(trait, output="partial_key"),))
+        final = replace(logical, input=partial.id, phase="final", keys=("partial_key",),
+                        aggregates=(replace(trait, input="partial_key"),))
+        stages = (stage("src", [scan.id, partial.id], storage="column"), stage("root", [final.id], [partial.id]))
+        cases = (("hash_shuffle", True, "VERIFIED_BOUNDED"), ("map", False, "VERIFIED_BOUNDED"),
+                 ("map", True, "COUNTEREXAMPLE"))
+        for route, nulls_distinct, expected in cases:
+            with self.subTest(route=route, nulls_distinct=nulls_distinct):
+                table = replace(base.tables[0], unique_keys=(UniqueKey(("k",), nulls_distinct),))
+                plan = Plan((replace(scan, storage="column"), logical), logical.id, ("value",), ())
+                before = replace(base, tables=(table,), plan=plan)
+                edge = StageEdge("e", "src", "root", 0, 0, 0, route,
+                                 keys=("partial_key",) if route == "hash_shuffle" else (),
+                                 hash_function="HashV1" if route == "hash_shuffle" else None)
+                after = replace(before, plan=replace(before.plan, nodes=(scan, partial, final)),
+                                stage_graph=StageGraph("root", stages, (edge,)))
+                self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
+
+    def test_hash_join_needs_a_common_hash(self):
+        self.compare(joined("full", ("hash_shuffle", "hash_shuffle")), "VERIFIED_BOUNDED", proved=True)
+        self.compare(joined("inner", ("hash_shuffle", "hash_shuffle"), ("HashV1", "HashV2")),
+                     "COUNTEREXAMPLE", proved=False)
+
+    def test_column_store_shuffle_uses_the_mapped_scans_ordered_catalog_keys(self):
+        logical, staged = joined("inner", ("hash_shuffle", "map"), ("ColumnShardHashV1", None))
+        pk = ("k", "v")
+        probe, storage = logical.tables
+        tables = (replace(probe, columns=(*probe.columns, Column("v", "Int64", False))),
+                  replace(storage, columns=(*storage.columns, Column("v", "Int64", False)),
+                          unique_keys=(UniqueKey(pk, False),), primary_key=pk, uniform_column_shard_keys=pk))
+        left, right, join = logical.plan.nodes
+        scans = tuple(replace(n, columns=(*n.columns, ScanColumn("v", n.id + ".v"))) for n in (left, right))
+        joined_keys = (*join.keys, JoinKey("L.v", "R.v"))
+        plan = replace(logical.plan, nodes=(*scans, replace(join, keys=joined_keys)))
+        before = replace(logical, tables=tables, plan=plan)
+        edge, mapped = staged.stage_graph.edges
+        for keys, expected in ((("L.k", "L.v"), "VERIFIED_BOUNDED"), (("L.v", "L.k"), "COUNTEREXAMPLE")):
+            graph = replace(staged.stage_graph, edges=(replace(edge, keys=keys), mapped))
+            after = replace(before, stage_graph=graph)
+            self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
+        with self.assertRaisesRegex(SnapshotError, "ordered storage keys"):
+            ValidatedPlan(replace(before, stage_graph=staged.stage_graph))
+        with self.assertRaisesRegex(SnapshotError, "catalog's uniform shard keys"):
+            ValidatedPlan(replace(after, tables=(tables[0], replace(tables[1], uniform_column_shard_keys=()))))
+
+    def test_passive_double_preserves_the_function_and_argument_positions(self):
+        before = ValidatedPlan(passive_double_snapshot())
+        calc = next(c.expression for n in before.snapshot.plan.nodes if isinstance(n, Project)
+                    for c in n.columns if c.expression.kind == "opaque_double")
+        arguments = tuple(a.column for a in calc.args)
+        cases = ((calc.fingerprint, arguments, True), (calc.fingerprint + "changed", arguments, False),
+                 (calc.fingerprint, ("a.x", "a.y", "a.k"), False))
+        for fingerprint, columns, expected in cases:
+            after = ValidatedPlan(passive_double_snapshot(fingerprint, argument_columns=columns, staged=True))
+            self.assertEqual(physical_congruence.proves_endpoint(before, after, 10**9), expected)
+
+    def test_map_after_group_preserves_the_ordered_shuffle_keys(self):
+        logical, physical = joined("full", ("hash_shuffle", "hash_shuffle"))
+        tables = tuple(replace(t, columns=(Column("k", "Int64", True), Column("v", "Int64", True))) for t in logical.tables)
+        a, b = (replace(n, columns=(*n.columns, ScanColumn("v", n.id + ".v"))) for n in logical.plan.nodes[:2])
+        keys = ("L.k", "L.v")
+        group = Aggregate("g", a.id, keys, (), "undefined", False)
+        join = replace(logical.plan.nodes[-1], left=group.id, keys=(JoinKey("L.k", "R.k"), JoinKey("L.v", "R.v")))
+        before = replace(logical, tables=tables, plan=Plan((a, group, b, join), join.id, (*keys, "R.k", "R.v"), ()))
+        partial = replace(group, id="p", phase="intermediate")
+        final = replace(group, input=partial.id, phase="final")
+        stages = (stage("a", [a.id, partial.id], storage="column"), stage("g", [final.id], [partial.id]),
+                  stage("b", [b.id], storage="column"), stage("root", [join.id], [final.id, b.id]))
+        left, right = physical.stage_graph.edges
+        shuffle = replace(left, consumer="g", keys=keys)
+        mapped = StageEdge("mapped", "g", "root", 0, 0, 0, "map")
+        for fields, version, expected in ((("R.k", "R.v"), "HashV1", True), (("R.v", "R.k"), "HashV1", False),
+                                          (("R.k", "R.v"), "HashV2", False)):
+            edges = (shuffle, mapped, replace(right, keys=fields, hash_function=version))
+            after = replace(before, plan=replace(before.plan, nodes=(a, partial, final, b, join)),
+                            stage_graph=StageGraph("root", stages, edges))
+            with self.subTest(fields=fields, version=version):
+                self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 1000), expected)
+                problem = verify.build_problem(before, after, 1, 4000)
+                self.assertEqual(verify.solve(problem, SOLVER, 1, 4000).status, "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
+
+    def test_rank_requires_the_entire_partition_on_one_task(self):
+        shuffle = {"kind": "hash_shuffle", "keys": ["id"], "hash_function": "HashV2", "use_spilling": False}
+        for partition, route, expected in (([], {"kind": "union_all", "parallel": False}, "VERIFIED_BOUNDED"),
+                                           (["id"], shuffle, "VERIFIED_BOUNDED"), ([], shuffle, "COUNTEREXAMPLE")):
+            with self.subTest(partition=partition, route=route):
+                initial, final = rank_spec(1), staged_rank_spec(route, rank_count=1)
+                for snapshot, name in ((initial, "initial_rank"), (final, "physical_rank")):
+                    rank = snapshot["plan"]["nodes"][-1]["columns"][-1]["expression"]
+                    rank["partition_by"] = partition
+                    rank["window_name"] = name
+                self.compare((parse_snapshot(initial), parse_snapshot(final)), expected,
+                             proved=expected == "VERIFIED_BOUNDED")
+
+    def test_aggregate_merge_and_nullable_pushed_predicate(self):
+        self.compare(aggregate_pair(), "VERIFIED_BOUNDED", proved=True)
+        self.compare(aggregate_pair(final_function="max"), "COUNTEREXAMPLE", proved=False)
+        # Including NULL changes filter membership, although SUM in this fixture ignores it.
+        self.compare(aggregate_pair(missing=True), "VERIFIED_BOUNDED", proved=False)
+
+    def test_nullable_filter_default_is_observable(self):
+        logical, physical = aggregate_pair(missing=True)
+        scan, where, _ = logical.plan.nodes
+        before = replace(logical, plan=Plan((scan, where), where.id, ("L.k",), ()))
+        pushed = physical.plan.nodes[0]
+        after = replace(physical, plan=Plan((pushed,), pushed.id, ("L.k",), ()),
+                        stage_graph=StageGraph("s", (stage("s", [pushed.id], storage="column"),), ()))
+        self.compare((before, after), "COUNTEREXAMPLE", proved=False)
+
+    def test_unordered_local_fetch_must_cover_the_global_skip_and_take(self):
+        base = _snapshot(unique=False)
+        scan = base.plan.nodes[0]
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        outer = Limit("global", scan.id, one, one, "undefined")
+        before = replace(base, plan=Plan((scan, outer), outer.id, ("L.k",), ()))
+        for pushed in (False, True):
+            for cap in (1, 2, 3):
+                size = replace(one, value=cap)
+                local = ((replace(scan, pushed_limit=size),) if pushed else
+                         (scan, Limit("local", scan.id, size, None, "intermediate")))
+                end = replace(outer, input=local[-1].id, phase="final")
+                graph = StageGraph("root", (stage("source", [n.id for n in local], storage="column"),
+                                            stage("root", [end.id], [end.input])),
+                                   (StageEdge("gather", "source", "root", 0, 0, 0, "union_all", parallel=False),))
+                after = replace(before, plan=replace(before.plan, nodes=(*local, end)), stage_graph=graph)
+                with self.subTest(pushed=pushed, cap=cap):
+                    self.compare((before, after), "VERIFIED_BOUNDED" if cap >= 2 else "COUNTEREXAMPLE", proved=cap >= 2)
+
+    def test_column_items_limit_uses_the_shard_reader_width(self):
+        base = _snapshot(unique=False)
+        scan = base.plan.nodes[0]
+        for cap, effective, expected in ((2**32 - 1, 2**32 - 1, "VERIFIED_BOUNDED"),
+                                         (2**32, None, "VERIFIED_BOUNDED"), (2**32 + 1, 1, "COUNTEREXAMPLE")):
+            k = Expr("literal", result_type="Uint64", nullable=False, value=cap)
+            top = Limit("global", scan.id, k, None, "undefined")
+            before = replace(base, plan=Plan((scan, top), top.id, ("L.k",), ()))
+            read = replace(scan, pushed_limit=k)
+            graph = StageGraph("root", (stage("source", [read.id], storage="column"), stage("root", [top.id], [read.id])),
+                               (StageEdge("gather", "source", "root", 0, 0, 0, "union_all", parallel=False),))
+            after = replace(before, plan=replace(before.plan, nodes=(read, replace(top, phase="final"))), stage_graph=graph)
+            with self.subTest(cap=cap):
+                self.assertEqual(read.column_items_limit.value if read.column_items_limit else None, effective)
+                self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
+
+    def test_merge_through_project_matches_alias_and_preserves_a_large_enough_prefix(self):
+        base = _snapshot(unique=False)
+        table = replace(base.tables[0], columns=(*base.tables[0].columns, Column("x", "Int64", False)))
+        scan = replace(base.plan.nodes[0], columns=(*base.plan.nodes[0].columns, ScanColumn("x", "L.x")))
+        order = (SortOrder("L.k", True, True),)
+        count = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        prefix = replace(count, value=2)
+        sort = Sort("sorted", scan.id, order, None, "undefined")
+        columns = (Projection("alias", Expr("column", column="L.k")), Projection("result", Expr("column", column="L.x")))
+        project = Project("map", sort.id, columns, True)
+        end = Limit("end", project.id, count, count, "undefined", False)
+        left = replace(base, tables=(table,), plan=Plan((scan, sort, project, end), end.id, ("result",), ()))
+        alias_order = (replace(order[0], column="alias"),)
+        global_prefix = Limit("prefix", project.id, prefix, None, "final", False)
+        edge = StageEdge("merge", "source", "root", 0, 0, 0, "merge", order=alias_order)
+        graph = StageGraph("root", (stage("source", [scan.id, sort.id, project.id], storage="column"),
+                                    stage("root", [global_prefix.id, end.id], [project.id])), (edge,))
+
+        def physical(local, outer_prefix, mapped_key="L.k"):
+            mapped = replace(project, columns=(replace(project.columns[0], expression=Expr("column", column=mapped_key)),
+                                               project.columns[1]))
+            nodes = (scan, replace(sort, phase="intermediate", limit=local), mapped,
+                     replace(global_prefix, count=outer_prefix), replace(end, input=global_prefix.id, phase="final"))
+            return replace(left, plan=replace(left.plan, nodes=nodes), stage_graph=graph)
+
+        self.compare((left, physical(prefix, prefix)), "VERIFIED_BOUNDED", proved=True)
+        self.compare((left, physical(count, count)), "COUNTEREXAMPLE", proved=False)
+        wrong_key = physical(prefix, prefix, "L.x")
+        self.assertIsNone(physical_congruence._logical_endpoint(wrong_key, ValidatedPlan(wrong_key).schemas))
+
+    def test_merge_respects_tied_keys_and_local_limit(self):
+        base = _snapshot()
+        table = replace(base.tables[0], columns=(*base.tables[0].columns, Column("x", "Int64", False)))
+        scan = base.plan.nodes[0]
+        scan = replace(scan, columns=(*scan.columns, ScanColumn("x", "L.x")))
+        k = Expr("literal", result_type="Uint64", nullable=False, value=2)
+        order = (SortOrder("L.k", True, True),)
+        sort = Sort("sorted", scan.id, order, None, "undefined")
+        limit = Limit("limited", sort.id, k, None, "undefined", False)
+        before = replace(base, tables=(table,), plan=Plan((scan, sort, limit), limit.id, ("L.x",), ()))
+        graph = StageGraph("root", (stage("s", [scan.id, sort.id], storage="column"), stage("root", [limit.id], [sort.id])),
+                           (StageEdge("merge", "s", "root", 0, 0, 0, "merge", order=order),))
+        for local, status in ((2, "VERIFIED_BOUNDED"), (1, "COUNTEREXAMPLE")):
+            nodes = (scan, replace(sort, phase="intermediate", limit=replace(k, value=local)), replace(limit, phase="final"))
+            after = replace(before, plan=replace(before.plan, nodes=nodes), stage_graph=graph)
+            self.compare((before, after), status, proved=local == 2)
+
+    def test_union_arm_top_k_preserves_ties_and_column_order(self):
+        base = _snapshot(unique=False)
+        tables = tuple(replace(t, columns=(Column("k", "Int64", False), Column("x", "Int64", False))) for t in base.tables)
+        scans = tuple(replace(n, columns=(*n.columns, ScanColumn("x", n.table + ".x"))) for n in base.plan.nodes[:2])
+        arms = tuple(UnionInput(n.id, (n.table + ".k", n.table + ".x")) for n in scans)
+        union = UnionAll("union", arms, ("key", "payload"), False)
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        order = (SortOrder("key", True, True),)
+        top = Sort("sorted", union.id, order, None, "undefined")
+        limit = Limit("last", top.id, one, None, "undefined", False)
+        before = replace(base, tables=tables, plan=Plan((*scans, union, top, limit), limit.id, ("payload",), ()))
+        for field in ("k", "x"):
+            nodes, stages, edges, ports = [], [], [], []
+            for index, (scan, arm) in enumerate(zip(scans, arms)):
+                local_order = (replace(order[0], column=scan.table + "." + (field if index == 0 else "k")),)
+                local = Sort(scan.id + "_sort", scan.id, local_order, one, "intermediate")
+                take = replace(limit, id=scan.id + "_take", input=local.id, phase="final")
+                nodes.extend((scan, local, take))
+                stages.extend((stage(scan.id, [scan.id, local.id], storage="column"), stage(take.id, [take.id], [local.id])))
+                edges.extend((StageEdge(local.id, scan.id, take.id, 0, 0, 0, "merge", order=local_order),
+                              StageEdge(take.id, take.id, union.id, 0, 0, index, "union_all", parallel=False)))
+                ports.append(replace(arm, node=take.id))
+            nodes.extend((replace(union, inputs=tuple(ports)), replace(top, phase="intermediate", limit=one),
+                          replace(limit, phase="final")))
+            stages.extend((stage(union.id, [union.id, top.id], [p.node for p in ports]), stage(limit.id, [limit.id], [top.id])))
+            edges.append(StageEdge(top.id, union.id, limit.id, 0, 0, 0, "merge", order=order))
+            after = replace(before, plan=replace(before.plan, nodes=tuple(nodes)),
+                            stage_graph=StageGraph(limit.id, tuple(stages), tuple(edges)))
+            with self.subTest(field=field):
+                proved = physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 1000)
+                self.assertEqual(proved, field == "k")
+                bound = 1 if proved else 2
+                problem = verify.build_problem(before, after, bound, 4000)
+                # The arms tie on k with distinct observable payloads.
+                # In the mutation the lowest payload belongs to the higher k.
+                for table, rows in problem.witness.items():
+                    for i, row in enumerate(rows):
+                        problem.script.assert_global(smt.eq(row.present, smt.bool_value(proved or table == "L")))
+                        problem.script.assert_global(smt.eq(row.cells["k"].value, smt.int_value(i)))
+                        payload = int(table == "L") if proved else 1 - i
+                        problem.script.assert_global(smt.eq(row.cells["x"].value, smt.int_value(payload)))
+                expected = "VERIFIED_BOUNDED" if field == "k" else "COUNTEREXAMPLE"
+                self.assertEqual(verify.solve(problem, SOLVER, bound, 4000).status, expected)
+
+    def test_unordered_local_take_before_gather(self):
+        base = _snapshot(unique=False)
+        scan = base.plan.nodes[0]
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        take = Limit("take", scan.id, one, None, "undefined", False)
+        before = replace(base, plan=Plan((scan, take), take.id, ("L.k",), ()))
+        for count, offset, expected in ((1, None, "VERIFIED_BOUNDED"), (0, None, "COUNTEREXAMPLE"),
+                                        (1, one, "COUNTEREXAMPLE")):
+            local = replace(take, id="local", count=replace(one, value=count), offset=offset)
+            final = replace(take, input=local.id)
+            stages = (stage("src", [scan.id, local.id], storage="column"), stage("root", [final.id], [local.id]))
+            edge = StageEdge("gather", "src", "root", 0, 0, 0, "union_all", parallel=False)
+            after = replace(before, plan=replace(before.plan, nodes=(scan, local, final)), stage_graph=StageGraph("root", stages, (edge,)))
+            with self.subTest(count=count, offset=offset):
+                self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
+
+    def test_grouped_padded_lanes_prove_group_presence_before_unwrapping(self):
+        base = _snapshot(unique=False)
+        table = Table("L", (Column("k", "Int64", True), Column("v", "Int64", False)), ())
+        scan = Scan("scan", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None, storage="column")
+        count = AggregateTrait("k", "count", "n", "Uint64", False, False, False)
+        minimum = AggregateTrait("v", "min", "m", "Int64", False, False, False)
+        group = Aggregate("group", scan.id, ("k",), (count, minimum), "undefined", False)
+        before = replace(base, tables=(table,), plan=Plan((scan, group), group.id, ("k", "n", "m"), ()))
+        null_n = Expr("null", result_type="Uint64", nullable=True)
+        null_m = Expr("null", result_type="Int64", nullable=True)
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+        def padded(field, absent):
+            return Expr("if", (true, Expr("column", column=field), absent), result_type=absent.result_type, nullable=True)
+
+        key = Projection("k", Expr("column", column="k"))
+        left = replace(group, id="partial_n", phase="intermediate", aggregates=(replace(count, output="c"),))
+        right_scan = replace(scan, id="copy")
+        right = replace(group, id="partial_m", phase="intermediate", input=right_scan.id, aggregates=(replace(minimum, output="v0"),))
+        a = Project("a", left.id, (key, Projection("a1", padded("c", null_n)), Projection("a2", null_m)), True)
+        b = Project("b", right.id, (key, Projection("b1", null_n), Projection("b2", padded("v0", null_m))), True)
+        union = UnionAll("both", (UnionInput(a.id, ("k", "a1", "a2")), UnionInput(b.id, ("k", "b1", "b2"))),
+                         ("k", "counts", "mins"), False)
+        final = replace(group, id="merged", input=union.id, keys=("k",), phase="final", aggregates=(
+            replace(count, function="sum", input="counts", output_nullable=True),
+            replace(minimum, input="mins", output_nullable=True)))
+        checked = Project("checked", final.id, tuple(Projection(name, Expr("column", column=name),
+                          error_on_null=name != "k", require_total=name != "k") for name in ("k", "n", "m")), True)
+        stages = (stage("x", [scan.id, left.id, a.id], storage="column"), stage("y", [right_scan.id, right.id, b.id], storage="column"),
+                  stage("root", [union.id, final.id, checked.id], [a.id, b.id]))
+        edges = tuple(StageEdge(f"edge{i}", src, "root", 0, 0, i, "union_all", parallel=False) for i, src in enumerate(("x", "y")))
+        graph = StageGraph("root", stages, edges)
+        plan = Plan((scan, left, a, right_scan, right, b, union, final, checked), checked.id, ("k", "n", "m"), ())
+        after = replace(before, plan=plan, stage_graph=graph)
+        self.assertTrue(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18))
+        self.compare((before, after), "VERIFIED_BOUNDED", proved=True)
+        for changed in (replace(right_scan, predicate=replace(true, value=False)),
+                        replace(right, aggregates=(replace(right.aggregates[0], function="max"),))):
+            mutant = replace(after, plan=replace(plan, nodes=tuple(changed if n.id == changed.id else n for n in plan.nodes)))
+            self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(mutant), 2))
+        self.compare((before, mutant), "COUNTEREXAMPLE", proved=False)
+
+    def test_scalar_aggregate_split_across_null_padded_arms(self):
+        before, after = split_scalar_pair("L")
+        scan, partial, pad, copy, other, values, union, end = after.plan.nodes
+        one = Expr("literal", value=1, result_type="Int64", nullable=False)
+        true = Expr("literal", value=True, result_type="Bool", nullable=False)
+        bad_padding = Projection("b", Expr("if", (true, one, pad.columns[1].expression), result_type="Int64", nullable=True))
+        for project, source, status in (
+            (pad, copy, "VERIFIED_BOUNDED"),
+            (replace(pad, columns=(pad.columns[0], bad_padding)), copy, "COUNTEREXAMPLE"),
+            (pad, replace(copy, predicate=replace(true, value=False)), "COUNTEREXAMPLE"),
+        ):
+            plan = replace(after.plan, nodes=(scan, partial, project, source, other, values, union, end))
+            self.compare((before, replace(after, plan=plan)), status, proved=status == "VERIFIED_BOUNDED")
+
+    def test_scalar_extrema_ignore_absent_union_lanes(self):
+        before, after = split_scalar_pair("L")
+        for func in ("min", "max"):
+            def extrema(node):
+                if not isinstance(node, Aggregate):
+                    return node
+                traits = tuple(replace(t, function=func) if t.output_type == "Int64" else t for t in node.aggregates)
+                return replace(node, aggregates=traits)
+
+            logical = replace(before, plan=replace(before.plan, nodes=tuple(map(extrema, before.plan.nodes))))
+            physical = replace(after, plan=replace(after.plan, nodes=tuple(map(extrema, after.plan.nodes))))
+            with self.subTest(func=func):
+                self.compare((logical, physical), "VERIFIED_BOUNDED", proved=True)
+
+    def test_cross_product_of_split_aggregates_preserves_output_positions(self):
+        left, right = split_scalar_pair("L"), split_scalar_pair("R")
+        true = Expr("literal", value=True, result_type="Bool", nullable=False)
+
+        def product(a, b):
+            join = Join("product", a.plan.root, b.plan.root, "cross", (), true)
+            plan = Plan(a.plan.nodes + b.plan.nodes + (join,), join.id, a.plan.output + b.plan.output, ())
+            if a.stage_graph is None:
+                return replace(a, plan=plan)
+            stages = a.stage_graph.stages + b.stage_graph.stages + (stage("j", [join.id], [join.left, join.right]),)
+            edges = a.stage_graph.edges + b.stage_graph.edges + (
+                StageEdge("left", a.stage_graph.root_stage, "j", 0, 0, 0, "map"),
+                StageEdge("right", b.stage_graph.root_stage, "j", 0, 0, 1, "broadcast"))
+            return replace(a, plan=plan, stage_graph=StageGraph("j", stages, edges))
+
+        before, after = (product(a, b) for a, b in zip(left, right))
+        self.compare((before, after), "VERIFIED_BOUNDED", proved=True)
+        switched = right[1].plan.output + left[1].plan.output
+        columns = tuple(Projection(name, Expr("column", column=value)) for name, value in zip(after.plan.output, switched))
+        alias = Project("result", after.plan.root, columns, True)
+        changed = replace(after.plan, nodes=after.plan.nodes + (alias,), root=alias.id)
+        graph = after.stage_graph
+        stages = graph.stages[:-1] + (stage("j", ["product", alias.id], graph.stages[-1].inputs),)
+        self.compare((before, replace(after, plan=changed, stage_graph=replace(graph, stages=stages))), "COUNTEREXAMPLE", proved=False)
+
+    def test_limit_above_a_single_aggregate_row(self):
+        logical, physical = aggregate_pair()
+        scan, partial, final = physical.plan.nodes
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        logical_limit = Limit("last", logical.plan.root, one, None, "undefined", False)
+        before = replace(logical, plan=replace(logical.plan, nodes=(*logical.plan.nodes, logical_limit), root="last"))
+        for count, expected in ((1, "VERIFIED_BOUNDED"), (0, "COUNTEREXAMPLE")):
+            local = Limit("local", final.id, replace(one, value=count), None, "intermediate", False)
+            last = replace(logical_limit, input=local.id, phase="final")
+            source, gathered = physical.stage_graph.stages
+            gathered = stage(gathered.id, [final.id, local.id], [partial.id])
+            edge = StageEdge("gather", gathered.id, "last_stage", 0, 0, 0, "union_all", parallel=False)
+            stages = (source, gathered, stage("last_stage", [last.id], [local.id]))
+            after = replace(physical, plan=replace(physical.plan, nodes=(scan, partial, final, local, last), root=last.id),
+                            stage_graph=StageGraph("last_stage", stages, (*physical.stage_graph.edges, edge)))
+            with self.subTest(count=count):
+                self.compare((before, after), expected, proved=count == 1)
+
+    def test_partition_summary_requires_the_same_input_and_null_safe_keys(self):
+        before = parse_snapshot(window_sum_spec())
+        scan, group, project = before.plan.nodes
+        right_scan = replace(scan, id="r_scan", columns=tuple(
+            replace(c, output="r_" + c.output) for c in scan.columns))
+        partial = replace(group, id="r_group", input=right_scan.id, keys=("r_class", "r_item"),
+                          aggregates=(replace(group.aggregates[0], input="r_amount", output="r_total"),))
+        summary = replace(partial, id="summary", input=partial.id, keys=("r_class",),
+                          aggregates=(replace(partial.aggregates[0], input="r_total", output="total"),))
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        for equal_nulls, same_rows in ((True, True), (False, True), (True, False)):
+            with self.subTest(equal_nulls=equal_nulls, same_rows=same_rows):
+                keep = Filter("selected", right_scan.id, replace(true, value=same_rows))
+                joined = Join("join", group.id, summary.id, "inner", (JoinKey("class", "r_class", equal_nulls),), true)
+
+                def substitute(expr):
+                    if expr.kind == "window_sum":
+                        return Expr("column", column="total")
+                    return replace(expr, args=tuple(substitute(a) for a in expr.args))
+
+                output = replace(project, input=joined.id, columns=tuple(
+                    replace(c, expression=substitute(c.expression)) for c in project.columns))
+                after = replace(before, plan=replace(before.plan, nodes=(
+                    scan, group, right_scan, keep, replace(partial, input=keep.id), summary, joined, output)))
+                schemas = ValidatedPlan(after).schemas
+                window = physical_congruence._window_endpoint(after, schemas, 2)
+                self.assertEqual(window is not None, same_rows and equal_nulls)
+                if window is not None:
+                    self.assertEqual(proven_observation(before, window, before_evaluation=True,
+                                                        schemas=(ValidatedPlan(before).schemas, ValidatedPlan(window).schemas),
+                                                        row_bound=2, preserve_scan_order=False), "bag")
+                problem = verify.build_logical_kernel_problem_for_tests(before, after, 1, 4000)
+                status = verify.solve(problem, SOLVER, 1, 4000).status
+                self.assertEqual(status, "VERIFIED_BOUNDED" if same_rows and equal_nulls else "COUNTEREXAMPLE")
+
+    def test_checked_membership_preserves_only_positive_filter_membership(self):
+        before, staged = aggregate_pair()
+        scan, where, _ = before.plan.nodes
+        value = Expr("column", column="L.k")
+        literal = Expr("literal", result_type="Int32", nullable=False, value=1)
+        two = replace(literal, value=2)
+        candidates = (literal, Expr("add", args=(literal, literal), result_type="Int32", nullable=False))
+        membership = Expr("in", args=(value, *candidates))
+        cast = Expr("cast_integral", args=(value,), result_type="Int32", nullable=True)
+        bound = Expr("in", args=(Expr("bound", depth=0), literal, two))
+        missing = Expr("literal", result_type="Bool", nullable=False, value=False)
+        graph = StageGraph("s", (stage("s", [scan.id], storage="column"),), ())
+        for negated in (False, True):
+            def condition(expr):
+                return Expr("not", args=(expr,)) if negated else expr
+            for optional in (value, cast):
+                guarded = Expr("if_present", args=(optional, bound, missing), result_type="Bool", nullable=False)
+                checked = Expr("if", args=(Expr("exists", args=(value,)), guarded, missing), result_type="Bool", nullable=False)
+                logical = replace(before, plan=Plan((scan, replace(where, predicate=condition(membership))), where.id, ("L.k",), ()))
+                physical = replace(staged, plan=Plan((replace(scan, predicate=condition(checked)),), scan.id, ("L.k",), ()),
+                                   stage_graph=graph)
+                with self.subTest(negated=negated, optional=optional.kind):
+                    self.compare((logical, physical), "COUNTEREXAMPLE" if negated else "VERIFIED_BOUNDED", proved=not negated)

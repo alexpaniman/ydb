@@ -3104,7 +3104,7 @@ class SnapshotTest(unittest.TestCase):
             return value
 
         for input_type, function, phase, grouped, input_nullable in product(
-            ("Decimal(7,2)", *sorted(INTEGER_TYPES)),
+            ("Bool", "Decimal(7,2)", *sorted(INTEGER_TYPES)),
             ("max", "min"),
             ("undefined", "intermediate", "final"),
             (False, True),
@@ -3183,16 +3183,17 @@ class SnapshotTest(unittest.TestCase):
 
             unsupported = snapshot_value(
                 function,
-                input_type="Bool",
+                input_type="Double",
                 phase="undefined",
                 grouped=False,
                 input_nullable=False,
                 output_nullable=True,
             )
+            unsupported["semantic_mode"] = BINARY64_SEMANTIC_MODE
             with self.subTest(function=function, mutation="unsupported input type"):
                 with self.assertRaisesRegex(
                     SnapshotError,
-                    "only modeled ordered scalar types are supported",
+                    "aggregate inputs may not consume Double",
                 ):
                     parse_snapshot(unsupported)
 

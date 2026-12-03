@@ -404,8 +404,8 @@ class StageCompactionTest(unittest.TestCase):
         )
         route = smt.symbol("route", smt.BOOL)
         payloads = (
-            (10, 1, -4, 8),
-            (20, 2, -7, 9),
+            (10, 1, -4, 8, 3),
+            (20, 2, -7, 9, -1),
         )
         rows = tuple(
             Row(
@@ -421,6 +421,7 @@ class StageCompactionTest(unittest.TestCase):
                             smt.int_value(minimum),
                             smt.int_value(maximum),
                             count,
+                            smt.int_value(total),
                         ),
                     ),
                 },
@@ -432,6 +433,7 @@ class StageCompactionTest(unittest.TestCase):
                 count,
                 minimum,
                 maximum,
+                total,
             ) in enumerate(payloads)
         )
 
@@ -451,6 +453,7 @@ class StageCompactionTest(unittest.TestCase):
                 state.count,
                 state.minimum,
                 state.maximum,
+                state.total,
             ),
             tuple(
                 smt.ite(
@@ -810,6 +813,7 @@ class StageCompactionTest(unittest.TestCase):
 
         source = source_for(columns)
         evaluator = object.__new__(stages.Evaluator)
+        evaluator.choice_scope = ""
         evaluator.router = stages.Router(smt.Script())
 
         self.assertEqual(
@@ -1152,6 +1156,7 @@ class DerivedUniqueStageGraphTest(unittest.TestCase):
         script = smt.Script()
         scalar = ScalarEncoder(script)
         evaluator = object.__new__(stages.Evaluator)
+        evaluator.choice_scope = ""
         evaluator.scalar = scalar
         columns = (Column("k", "Int64", True),)
         key = frozenset(("k",))
@@ -1225,6 +1230,7 @@ class DerivedUniqueStageGraphTest(unittest.TestCase):
     def test_merge_pads_variable_outcomes_without_changing_observations(self):
         script = smt.Script()
         evaluator = object.__new__(stages.Evaluator)
+        evaluator.choice_scope = ""
         evaluator.scalar = ScalarEncoder(script)
         columns = (Column("k", "Int64", False),)
         order = (SortOrder("k", True, False),)
@@ -1330,6 +1336,7 @@ class DerivedUniqueStageGraphTest(unittest.TestCase):
     def test_global_key_forces_choice_free_merge_network_under_pair_cap(self):
         script = smt.Script()
         evaluator = object.__new__(stages.Evaluator)
+        evaluator.choice_scope = ""
         evaluator.scalar = ScalarEncoder(script)
         columns = (
             Column("k", "Int64", False),

@@ -10,6 +10,7 @@ from typing import Callable, Iterator, Literal, Mapping, TypeAlias
 from . import aggregate as aggregate_kernel
 from . import decimal, floating, join as join_kernel, smt, sort_network, sort_strategy
 from . import window as window_kernel
+from .bounds import RowBound, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
 from .errors import RelationError
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import plan_node_inputs  # noqa: F401 - public traversal helper used by verifier callers
@@ -39,6 +40,7 @@ from .ir import (
     SortOrder,
     Subplan,
     UnionAll,
+    UniqueKey,
     expression_columns,
 )
 from .scalar import (
@@ -51,7 +53,7 @@ from .scalar import (
     decimal_sum_state_terms,
 )
 from .scalar import Value, date_domain, integer_domain, smt_sort
-from .types import BOOL, DATE_TIME_BOUNDS, DOUBLE, family, is_decimal_type, is_ordered_type, is_scalar_type
+from .types import BOOL, DATE_TIME_BOUNDS, DOUBLE, STORED_TEXT_BYTES, family, integer_bounds, is_decimal_type, is_ordered_type, is_scalar_type
 from .value_transport import (
     ValueTransportError,
     select_scalar,
@@ -296,6 +298,8 @@ class MismatchBranch:
 
     name: str
     predicate: smt.Term
+    domain_reason: str | None = None
+    scalar_guard_side: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,25 +379,6 @@ def _require_relation_row_pairs(count: int, operation: str) -> None:
         )
 
 
-def _require_grouped_distinct_capacity(
-    node: Aggregate,
-    row_count: int,
-    group_candidate_count: int,
-) -> None:
-    distinct_traits = sum(trait.distinct for trait in node.aggregates)
-    if not distinct_traits:
-        return
-    equality_terms = (
-        distinct_traits * group_candidate_count * row_count * (row_count - 1) // 2
-    )
-    if equality_terms > MAX_RELATION_ROW_PAIRS:
-        raise RelationError(
-            "grouped distinct aggregate requires "
-            f"{equality_terms} distinct-equality terms, exceeding "
-            f"the {MAX_RELATION_ROW_PAIRS} pair construction audit bound"
-        )
-
-
 def _unordered_row_pairs(count: int) -> int:
     return count * (count - 1) // 2
 
@@ -445,16 +430,50 @@ def _syntactically_implies(term: smt.Term, required: smt.Term) -> bool:
     return False
 
 
+def _packed_unique_key(script, key, rows, capacity=1):
+    """Give each present key up to capacity distinct tickets; exempt rows have private tags."""
+    records = []
+    for slot, row in enumerate(rows, 1):
+        values = [row.values[name] for name in key.columns]
+        participating = row.present
+        fields = []
+        for value in values:
+            if key.nulls_distinct:
+                participating = smt.and_(participating, smt.not_(value.is_null))
+                fields.append(value.value)
+            elif value.is_null == smt.FALSE:
+                fields.append(value.value)
+            else:
+                # A NULL has one key representation whatever its hidden payload.
+                default = smt.FALSE if value.value.sort == smt.BOOL else smt.ZERO
+                fields.extend((value.is_null, smt.ite(value.is_null, default, value.value)))
+        if capacity > 1:
+            ticket = script.fresh_constant("key occurrence", smt.INT)
+            script.assert_global(smt.and_(smt.not_(smt.lt(ticket, smt.ZERO)), smt.lt(ticket, smt.int_value(capacity))))
+            fields.append(ticket)
+        tag = smt.ite(participating, smt.ZERO, smt.int_value(slot))
+        records.append((tag, *fields))
+    product = script.fresh_product_sort("unique table key", tuple(t.sort for t in records[0]))
+    return smt.distinct(*(product.pack(*fields) for fields in records))
+
+
+def _stored_text_value(value, storage):
+    width = STORED_TEXT_BYTES[storage]
+    if value.max_text_bytes is not None:
+        width = min(width, value.max_text_bytes)
+    return replace(value, max_text_bytes=width)
+
+
 class Database:
     """One shared symbolic catalog; self-joins reuse the same table rows."""
 
-    def __init__(self, snapshot: Snapshot, row_bound: int, script: smt.Script, *,
+    def __init__(self, snapshot: Snapshot, row_bound: RowBound, script: smt.Script, *,
                  logical_key_compaction: bool = False) -> None:
         self.logical_key_compaction = logical_key_compaction
-        if row_bound < 0:
+        if isinstance(row_bound, int) and row_bound < 0:
             raise ValueError("row bound must not be negative")
-        if snapshot.tables:
-            _require_relation_rows(row_bound, "database table")
+        for table in snapshot.tables:
+            _require_relation_rows(table_rows(row_bound, table), "database table")
         self.relations: dict[str, Relation] = {}
         self.witness: dict[str, tuple[WitnessRow, ...]] = {}
         for table in snapshot.tables:
@@ -462,7 +481,7 @@ class Database:
                 continue
             rows: list[Row] = []
             witness_rows: list[WitnessRow] = []
-            for slot in range(row_bound):
+            for slot in range(table_rows(row_bound, table)):
                 present = script.fresh_constant(f"{table.name}_{slot}_present", smt.BOOL)
                 values: dict[str, Value] = {}
                 cells: dict[str, WitnessCell] = {}
@@ -476,15 +495,28 @@ class Database:
                         f"{table.name}_{slot}_{column.name}_value",
                         smt_sort(column.type),
                     )
+                    width = None
                     if family(column.type) == "string":
                         script.register_string_term(value)
+                        width = column_text_limit(row_bound, table, column.name)
+                        if width is not None:
+                            script.restrict_input_text(present, is_null, value, width)
+                    elif column.type == DOUBLE:
+                        script.assert_global(floating.domain(floating.Binary64(value)))
                     elif column.type in DATE_TIME_BOUNDS:
                         script.assert_global(date_domain(value, column.type))
                     elif family(column.type) == "int":
                         script.assert_global(integer_domain(value, column.type))
+                        interval = column_integer_range(row_bound, table, column.name)
+                        if interval is not None:
+                            low, high = map(smt.int_value, interval)
+                            script.assert_global(smt.or_(
+                                smt.not_(present), is_null,
+                                smt.and_(smt.not_(smt.lt(value, low)), smt.not_(smt.lt(high, value))),
+                            ))
                     elif decimal.is_type(column.type):
                         script.assert_global(decimal.domain(value, column.type))
-                    values[column.name] = Value(column.type, is_null, value)
+                    values[column.name] = Value(column.type, is_null, value, max_text_bytes=width)
                     cells[column.name] = WitnessCell(column.type, is_null, value)
                 rows.append(
                     Row(
@@ -496,7 +528,30 @@ class Database:
                 witness_rows.append(WitnessRow(present, cells))
             self.relations[table.name] = Relation(table.columns, tuple(rows))
             self.witness[table.name] = tuple(witness_rows)
+            for dependency in table_dependencies(row_bound, table):
+                # A function enforces agreement between every pair of eligible
+                # rows with one constraint per slot. The exclusive upper bound
+                # is a spare Int code for the dependent column's SQL NULL.
+                function = script.fresh_function("functional_dependency", [smt.INT] * len(dependency.columns), smt.INT)
+                missing = smt.int_value(integer_bounds(table.column_map()[dependency.dependent].type)[1])
+                for row in rows:
+                    keys = tuple(row.values[k] for k in dependency.columns)
+                    result = row.values[dependency.dependent]
+                    script.assert_global(smt.or_(
+                        smt.not_(row.present), *(k.is_null for k in keys),
+                        smt.eq(function(*(k.value for k in keys)), smt.ite(result.is_null, missing, result.value)),
+                    ))
+            for limit in table_key_row_bounds(row_bound, table):
+                if limit.maximum == 0:
+                    script.assert_global(smt.not_(smt.or_(*(r.present for r in rows))))
+                elif limit.maximum < len(rows):
+                    key = UniqueKey(limit.columns, False)
+                    script.assert_global(_packed_unique_key(script, key, rows, limit.maximum))
             for key in table.unique_keys:
+                # For small tables direct comparisons cost less than a datatype.
+                if len(rows) >= 16:
+                    script.assert_global(_packed_unique_key(script, key, rows))
+                    continue
                 for left_index, left_row in enumerate(rows):
                     for right_row in rows[left_index + 1 :]:
                         equal_columns: list[smt.Term] = []
@@ -660,27 +715,21 @@ class Evaluator:
                 Column(mapping.output, source_columns[mapping.source].type, source_columns[mapping.source].nullable)
                 for mapping in node.columns
             )
+            def scan_values(row, mappings):
+                values = {}
+                for mapping in mappings:
+                    value = row.values[mapping.source]
+                    if node.storage is not None and value.type in {"String", "Utf8"}:
+                        value = _stored_text_value(value, node.storage)
+                    values[mapping.output] = value
+                return values
+
             rows = []
             for row in source.rows:
-                values = {
-                    mapping.output: row.values[mapping.source]
-                    for mapping in node.columns
-                }
-                if node.storage is not None:
-                    # DataShard caps a cell at 16 MiB. Arrow Binary/String offsets
-                    # in the column store are nonnegative signed 32-bit integers.
-                    # Use the larger of the two limits so a physical storage
-                    # hint at a later optimizer boundary cannot narrow the input.
-                    bound = 2**31 - 1
-                    values = {name: replace(value, max_text_bytes=bound) if value.type in {"String", "Utf8"} else value
-                              for name, value in values.items()}
+                values = scan_values(row, node.columns)
                 present = row.present
                 if node.predicate is not None:
-                    predicate_values = dict(values)
-                    predicate_values.update(
-                        (mapping.output, row.values[mapping.source])
-                        for mapping in node.predicate_columns
-                    )
+                    predicate_values = values | scan_values(row, node.predicate_columns)
                     present = smt.and_(
                         present,
                         self.scalar.is_true(
@@ -1329,6 +1378,25 @@ class Evaluator:
             ),
         )
 
+    def _distinct_group_members(self, node: Aggregate, source: Relation) -> dict[str, tuple[smt.Term, ...]]:
+        """Mark the first present non-NULL (group keys, argument) occurrence per input."""
+        inputs = sorted({trait.input for trait in node.aggregates if trait.distinct})
+        if not inputs:
+            return {}
+        rows = source.rows
+        _require_relation_row_pairs(len(inputs) * _unordered_row_pairs(len(rows)), "grouped distinct aggregate")
+        members = {}
+        for name in inputs:
+            present = tuple(smt.and_(row.present, smt.not_(row.values[name].is_null)) for row in rows)
+            first = []
+            for index, row in enumerate(rows):
+                earlier = (smt.and_(present[j], self._same_group(node, row, rows[j]),
+                                    self.scalar.aggregate_equal(row.values[name], rows[j].values[name]))
+                           for j in range(index))
+                first.append(smt.and_(present[index], smt.not_(smt.or_(*earlier))))
+            members[name] = tuple(first)
+        return members
+
     def _grouped_aggregate_rows(
         self,
         node: Aggregate,
@@ -1358,11 +1426,6 @@ class Evaluator:
             )
         )
         if use_classes:
-            _require_grouped_distinct_capacity(
-                node,
-                row_count,
-                class_count,
-            )
             _require_relation_row_pairs(
                 class_memberships,
                 "grouped aggregate class membership",
@@ -1374,15 +1437,11 @@ class Evaluator:
             return self._shared_grouped_aggregate_rows(node, source, classes)
 
         if directional_pair_count <= MAX_RELATION_ROW_PAIRS:
-            _require_grouped_distinct_capacity(
-                node,
-                row_count,
-                row_count,
-            )
             _require_relation_row_pairs(
                 directional_pair_count,
                 "grouped aggregate",
             )
+            distinct_members = self._distinct_group_members(node, source)
             rows: list[Row] = []
             for index, candidate in enumerate(source.rows):
                 matches = tuple(
@@ -1396,7 +1455,7 @@ class Evaluator:
                             candidate.present,
                             smt.not_(smt.or_(*earlier)),
                         ),
-                        self._aggregate_values(node, source, matches, candidate),
+                        self._aggregate_values(node, source, matches, candidate, distinct_members),
                         _derived_occurrence(
                             "aggregate",
                             node.id,
@@ -1410,11 +1469,6 @@ class Evaluator:
         _require_relation_row_pairs(
             row_count * (row_count + 1) // 2,
             "grouped aggregate",
-        )
-        _require_grouped_distinct_capacity(
-            node,
-            row_count,
-            row_count,
         )
         return self._shared_grouped_aggregate_rows(
             node,
@@ -1464,6 +1518,7 @@ class Evaluator:
             for members in classes
         )
         rows: list[Row] = []
+        distinct_members = self._distinct_group_members(node, source)
         for class_index, members in enumerate(classes):
             candidate = representatives[class_index]
             matches = tuple(
@@ -1493,7 +1548,7 @@ class Evaluator:
                         class_presence[class_index],
                         smt.not_(smt.or_(*earlier)),
                     ),
-                    self._aggregate_values(node, source, matches, candidate),
+                    self._aggregate_values(node, source, matches, candidate, distinct_members),
                     (
                         _derived_occurrence(
                             "aggregate",
@@ -1514,6 +1569,7 @@ class Evaluator:
         source: Relation,
         matches: tuple[smt.Term, ...],
         candidate: Row | None,
+        distinct_members: dict[str, tuple[smt.Term, ...]] | None = None,
     ) -> dict[str, Value]:
         if node.distinct_all:
             if candidate is None:
@@ -1535,12 +1591,13 @@ class Evaluator:
             if signature is not None and signature in variance_values:
                 values[trait.output] = variance_values[signature]
                 continue
-            values[trait.output] = self._aggregate_value(
-                node,
-                trait,
-                source,
-                matches,
-            )
+            if trait.distinct and distinct_members is not None:
+                # A group still exists when all of its aggregate arguments are NULL.
+                # Apply the shared first-occurrence mask only to this trait.
+                guards = tuple(smt.and_(match, first) for match, first in zip(matches, distinct_members[trait.input]))
+            else:
+                guards = None
+            values[trait.output] = self._aggregate_value(node, trait, source, matches, guards)
             if signature is not None:
                 variance_values[signature] = values[trait.output]
         return values
@@ -1551,19 +1608,15 @@ class Evaluator:
         trait: AggregateTrait,
         source: Relation,
         matches: tuple[smt.Term, ...],
+        non_null: tuple[smt.Term, ...] | None = None,
     ) -> Value:
         values = tuple(row.values[trait.input] for row in source.rows)
-        if trait.distinct:
-            _require_relation_row_pairs(
-                len(source.rows) * (len(source.rows) - 1) // 2,
-                "distinct aggregate",
+        if non_null is None:
+            if trait.distinct:
+                _require_relation_row_pairs(_unordered_row_pairs(len(source.rows)), "distinct aggregate")
+            non_null = aggregate_kernel.non_null_membership(
+                values, matches, distinct=trait.distinct, equal=self.scalar.aggregate_equal,
             )
-        non_null = aggregate_kernel.non_null_membership(
-            values,
-            matches,
-            distinct=trait.distinct,
-            equal=self.scalar.aggregate_equal,
-        )
         if trait.function == "stddev_samp":
             if self.scalar.binary64 is None:
                 raise RelationError("stddev_samp requires explicit binary64 problem semantics")
@@ -2715,7 +2768,7 @@ class Evaluator:
             for mapping in right_node.columns:
                 expected = source_row.values[mapping.source]
                 if right_node.storage is not None and expected.type in {"String", "Utf8"}:
-                    expected = replace(expected, max_text_bytes=2**31 - 1)
+                    expected = _stored_text_value(expected, right_node.storage)
                 if row.values.get(mapping.output) != expected:
                     return None
         return _DirectUniqueRhs(node, right)
@@ -3411,6 +3464,7 @@ class _IntegralAverageStateLayout:
     count_lane: int
     minimum_lane: int
     maximum_lane: int
+    total_lane: int
     count_bound: int
 
 
@@ -3476,7 +3530,7 @@ class _SortingNetworkRowCodec:
                     raise RelationError(
                         "sorting network row lost its integral avg state"
                     )
-                lanes.extend((state.count, state.minimum, state.maximum))
+                lanes.extend((state.count, state.minimum, state.maximum, state.total))
             if column.binary64_state is not None:
                 state = value.binary64_state
                 if not isinstance(state, floating.VarianceState):
@@ -3507,6 +3561,7 @@ class _SortingNetworkRowCodec:
                 count=self.product.select(payload, state_layout.count_lane),
                 minimum=self.product.select(payload, state_layout.minimum_lane),
                 maximum=self.product.select(payload, state_layout.maximum_lane),
+                total=self.product.select(payload, state_layout.total_lane),
                 count_bound=state_layout.count_bound,
             )
         binary64_state = None
@@ -3691,6 +3746,7 @@ def _sorting_network_layout(relation: Relation) -> _SortingNetworkLayout:
                         state.count.sort != smt.INT
                         or state.minimum.sort != smt.INT
                         or state.maximum.sort != smt.INT
+                        or state.total.sort != smt.INT
                         or type(state.count_bound) is not int
                         or state.count_bound < 0
                         for state in integral_states
@@ -3702,11 +3758,13 @@ def _sorting_network_layout(relation: Relation) -> _SortingNetworkLayout:
                 count_lane = len(lane_sorts)
                 minimum_lane = count_lane + 1
                 maximum_lane = count_lane + 2
-                lane_sorts.extend((smt.INT, smt.INT, smt.INT))
+                total_lane = maximum_lane + 1
+                lane_sorts.extend((smt.INT, smt.INT, smt.INT, smt.INT))
                 average_state_layout = _IntegralAverageStateLayout(
                     count_lane,
                     minimum_lane,
                     maximum_lane,
+                    total_lane,
                     max(state.count_bound for state in integral_states),
                 )
             else:
@@ -6335,17 +6393,8 @@ def family_mismatch(
     )
 
 
-def bundle_mismatch(
-    pairs: tuple[tuple[RelationFamily, RelationFamily], ...],
-    scalar: ScalarEncoder,
-    *, unordered_slots: frozenset[int] = frozenset(),
-) -> FamilyMismatch:
-    """Compare joint buffered tuples, or one query error, without flattening.
-
-    Within each pair of complete executions, successful tuples agree iff every
-    slot agrees under its own bag/sequence semantics. Only then do the language
-    quantifiers bind the complete joint choice vector; slots are not proved alone.
-    """
+def check_bundle_choices(pairs, script):
+    """Validate independent result choices on both sides for one shared database."""
     if not pairs:
         raise RelationError("a result bundle must contain at least one result")
     side_choices: tuple[set[smt.Term], ...] = (set(), set())
@@ -6363,10 +6412,19 @@ def bundle_mismatch(
         raise RelationError("comparison sides share bounded choice symbols")
     # Audit every root against the whole registry, including choices declared
     # by later hand-built roots. Evaluator-produced choices are already known.
-    scalar.script.register_quantified_choices(
+    script.register_quantified_choices(
         (choice.term, choice.bound)
         for pair in pairs for family in pair for outcome in family.outcomes for choice in outcome.choices
     )
+
+
+def bundle_mismatch(
+    pairs: tuple[tuple[RelationFamily, RelationFamily], ...],
+    scalar: ScalarEncoder,
+    *, unordered_slots: frozenset[int] = frozenset(),
+) -> FamilyMismatch:
+    """Compare joint buffered tuples, or one query error, with independent choices per result."""
+    check_bundle_choices(pairs, scalar.script)
     normalized = tuple(
         _comparison_inputs(left, right, scalar.script, f"bundle:result:{index}",
                            False if index in unordered_slots else None)
@@ -6377,27 +6435,55 @@ def bundle_mismatch(
             (column.name, column.value_type) for column in right.columns
         ):
             raise RelationError("bundle result schemas differ")
-    before = _family_products(tuple(left for left, _, _ in normalized))
-    after = _family_products(tuple(right for _, right, _ in normalized))
-    for execution in before + after:
-        _require_relation_rows(sum(len(relation.rows) for relation in execution.relations), "result bundle")
-    if len(before) * len(after) > MAX_OUTCOME_COMPARISONS:
+    for side in (0, 1):
+        _require_relation_rows(sum(max(len(o.relation.rows) for o in pair[side].outcomes) for pair in normalized),
+                               "result bundle")
+    if sum(len(left.outcomes) * len(right.outcomes) for left, right, _ in normalized) > MAX_OUTCOME_COMPARISONS:
         raise RelationError("result bundle outcome comparison exceeds the pair audit bound")
 
-    def equal(left: _FamilyProduct, right: _FamilyProduct) -> smt.Term:
-        left_error, right_error = smt.or_(*left.errors), smt.or_(*right.errors)
-        return smt.or_(
-            smt.and_(left_error, right_error),
-            smt.and_(
-                smt.not_(left_error), smt.not_(right_error),
-                *(_relations_equal(a, b, scalar, ordered)
-                  for a, b, (_, _, ordered) in zip(left.relations, right.relations, normalized)),
-            ),
-        )
+    if len(normalized) == 1:
+        left, right, ordered = normalized[0]
+        forward = _outcome_equal_matrix(left, right, scalar, ordered)
+        return _language_mismatch(left.outcomes, right.outcomes, forward, tuple(zip(*forward)),
+                                  universal=scalar.binary64 is not None)
 
-    forward = tuple(tuple(equal(left, right) for right in after) for left in before)
-    reverse = tuple(tuple(column) for column in zip(*forward))  # Tuple equality is symmetric.
-    return _language_mismatch(before, after, forward, reverse, universal=scalar.binary64 is not None)
+    def reachable(family, failure):
+        return smt.or_(*(smt.exists(tuple(c.term for c in o.choices),
+                                    smt.and_(o.enabled, o.error if failure else smt.not_(o.error)))
+                         for o in family.outcomes))
+
+    def statuses(side):
+        successful = [reachable(pair[side], False) for pair in normalized]
+        failed = [reachable(pair[side], True) for pair in normalized]
+        enabled = smt.and_(*(smt.or_(s, f) for s, f in zip(successful, failed)))
+        return enabled, smt.and_(*successful), smt.and_(enabled, smt.or_(*failed))
+
+    # For one shared database, successes form a Cartesian product, and any
+    # failed slot collapses the entire tuple to one error. Two nonempty
+    # Cartesian products agree exactly when their component languages agree.
+    left_enabled, left_success, left_failure = statuses(0)
+    right_enabled, right_success, right_failure = statuses(1)
+    universal = scalar.binary64 is not None
+    if universal:
+        # All enabled schedule pairs must agree, including error vs success.
+        different_status = smt.or_(smt.and_(left_failure, right_success), smt.and_(right_failure, left_success))
+    else:
+        different_status = smt.or_(smt.not_(smt.eq(left_failure, right_failure)), smt.not_(smt.eq(left_success, right_success)))
+    branches = [MismatchBranch("left_language_empty", smt.not_(left_enabled)),
+                MismatchBranch("right_language_empty", smt.not_(right_enabled)),
+                MismatchBranch("bundle_status", different_status)]
+
+    def successful(family):
+        return tuple(replace(o, enabled=smt.and_(o.enabled, smt.not_(o.error)), error=smt.FALSE) for o in family.outcomes)
+
+    both_succeed = smt.and_(left_success, right_success)
+    if both_succeed != smt.FALSE:
+        for i, (left, right, ordered) in enumerate(normalized):
+            a, b = successful(left), successful(right)
+            equal = tuple(tuple(_relations_equal(l.relation, r.relation, scalar, ordered) for r in b) for l in a)
+            slot = _language_mismatch(a, b, equal, tuple(zip(*equal)), universal=universal)
+            branches.append(MismatchBranch(f"successful_result_{i}", smt.and_(both_succeed, slot.counterexample)))
+    return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), tuple(branches))
 
 
 def family_equal(

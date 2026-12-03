@@ -108,6 +108,24 @@ class CardinalityProjectionValidationTest(unittest.TestCase):
 
 
 class CardinalityProjectionObligationTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_search_requires_initial_success_and_excludes_other_domain_failures(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import build_scalar_guard_search
+        left = _snapshot()
+        del left["plan"]["nodes"][1]["columns"][0]["require_at_most_one"]
+        left = parse_snapshot(left)
+        guarded = parse_snapshot(_snapshot(staged=True))
+        pair = (left, guarded)
+        for pairs, expected in (((pair,), "sat"), ((pair, (parse_snapshot(_snapshot()), guarded)), "unsat")):
+            problem = build_scalar_guard_search(pairs, 1, 2000)
+            q, = verify.query_diagnostic_obligations(problem, (problem.semantic_mismatch,), SOLVER, 2000, include_inputs=True)
+            with self.assertRaisesRegex(verify.VerificationError, "no equivalence verdict"):
+                verify.solve(problem, SOLVER, 1, 2000)
+            self.assertEqual(q.status, expected)
+            if q.status == "sat":
+                row, = verify.decode_model_inputs(problem, q.values)["witness"]["T"]
+                self.assertGreater(row["n"], 1)
+
     def test_observer_is_mandatory_before_even_a_discarded_result(self):
         snapshot = parse_snapshot(_snapshot(discard=True))
         script = smt.Script()

@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Sequence
 
 from .ir import SnapshotError, load_snapshot, parse_snapshot
-from .bundle import build_bundle_problem, load_bundle
+from .bounds import bound_json, resolve_table_bounds
+from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
 from .stages import TASKS
 from .verify import (
@@ -61,12 +62,35 @@ def _construction_deadline(timeout_ms: int | None):
         signal.signal(signal.SIGALRM, previous)
 
 
-def parser(*, native=False) -> argparse.ArgumentParser:
+def add_input_restrictions(result):
+    result.add_argument("--table-rows", action="append", default=[], metavar="TABLE=N",
+                        help="cap one base table by catalog identity or absolute path (repeatable)")
+    result.add_argument("--integer-range", action="append", default=[], metavar="TABLE.COLUMN=MIN..MAX",
+                        help="assume each present non-NULL integer in this column is in the inclusive range (repeatable)")
+    result.add_argument("--max-key-rows", action="append", default=[], metavar="TABLE:COLUMN[,COLUMN...]=N",
+                        help="cap rows per tuple of key values in a base table, grouping NULLs together (repeatable)")
+    result.add_argument("--max-text-bytes", action="append", default=[], metavar="TABLE.COLUMN=BYTES",
+                        help="assume each present non-NULL String or Utf8 value fits in this many bytes (repeatable)")
+    result.add_argument("--determines", action="append", default=[], metavar="TABLE:KEY[,KEY...]=COLUMN",
+                        help="assume matching non-NULL integer keys determine one nullable integer value (repeatable)")
+
+
+def parser(*, native=False, native_endpoints=False) -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Check bounded equivalence of two new-RBO snapshots")
     result.add_argument("before", type=Path, nargs="?")
     result.add_argument("after", type=Path, nargs="?")
     result.add_argument("--bundle", type=Path, help="strict v1 buffered result-bundle manifest (instead of two snapshots)")
-    result.add_argument("--rows", type=int, default=2, help="symbolic row slots per table")
+    if native_endpoints:
+        result.add_argument("--capture", type=Path, help="verify all buffered results from a native Final capture report")
+    else:
+        result.set_defaults(capture=None)
+    bounds = result.add_mutually_exclusive_group()
+    bounds.add_argument("--rows", type=int, default=2, help="symbolic row slots per table")
+    add_input_restrictions(result)
+    if native_endpoints:
+        bounds.add_argument("--row-bounds", type=int, nargs="+", help="check several upper bounds on one Final capture")
+    else:
+        result.set_defaults(row_bounds=None)
     result.add_argument("--timeout-ms", type=int, default=10_000)
     result.add_argument(
         "--construction-timeout-ms", type=int,
@@ -103,19 +127,24 @@ def parser(*, native=False) -> argparse.ArgumentParser:
     return result
 
 
-def main(arguments: Sequence[str] | None = None, *, native_loader=None) -> int:
-    options = parser(native=native_loader is not None).parse_args(arguments)
+def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_capture_loader=None) -> int:
+    native_endpoints = native_capture_loader is not None
+    options = parser(native=native_loader is not None, native_endpoints=native_endpoints).parse_args(arguments)
+    bundled = options.bundle is not None or options.capture is not None
     comparison_scope = (
         "OPTIMIZER_TRANSFORMATION_PAIR" if options.diagnostic_transformation_pair else
         "OPTIMIZER_TRANSFORMATION_PREFIX"
         if options.diagnostic_transformation_prefix
-        else "BUFFERED_RESULT_BUNDLE" if options.bundle is not None else None
+        else "BUFFERED_RESULT_BUNDLE" if bundled else None
     )
+    if native_endpoints and (options.bundle is not None or options.diagnostic_transformation_pair
+                             or options.diagnostic_transformation_prefix or options.diagnostic_observation_snapshot is not None):
+        return _error("INVALID_ARGUMENT", "verify-endpoint requires two native endpoint archives or --capture")
     if options.diagnostic_transformation_pair != (options.diagnostic_observation_snapshot is not None):
         return _error("INVALID_ARGUMENT", "--diagnostic-transformation-pair requires --diagnostic-observation-snapshot, which is only valid with pair", comparison_scope)
-    if options.bundle is not None:
+    if bundled:
         if options.before is not None or options.after is not None or options.diagnostic_transformation_prefix or options.diagnostic_transformation_pair:
-            return _error("INVALID_ARGUMENT", "--bundle excludes positional snapshots and transformation diagnostic modes", comparison_scope)
+            return _error("INVALID_ARGUMENT", "bundle input excludes positional snapshots and transformation diagnostic modes", comparison_scope)
     elif options.before is None or options.after is None:
         return _error("INVALID_ARGUMENT", "provide before and after snapshots, or --bundle", comparison_scope)
     if options.rows < 0:
@@ -140,20 +169,79 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None) -> int:
             comparison_scope,
         )
 
+    if options.row_bounds is not None:
+        if (options.capture is None or min(options.row_bounds) < 0 or options.solver is None
+                or options.emit_smt is not None or options.diagnose_nonempty_output):
+            return _error("INVALID_ARGUMENT", "--row-bounds requires --capture, --solver, nonnegative bounds and verdict-only output", comparison_scope)
+        # A capture is immutable for the sweep. Cache only a completed load.
+        from functools import cache
+        load_once = cache(native_capture_loader)
+        results = {}
+        proof = None
+        codes = {}
+        for bound in sorted(set(options.row_bounds), reverse=True):
+            if proof is not None:
+                implied = {**proof, "row_bound": bound, "implied_by_row_bound": proof["row_bound"]}
+                if "table_row_bounds" in proof:
+                    implied["table_row_bounds"] = {name: min(bound, cap) for name, cap in proof["table_row_bounds"].items()}
+                results[bound] = implied
+                continue
+            settings = argparse.Namespace(**{**vars(options), "rows": bound})
+            rc, verdict = _check(settings, native_loader, load_once, bundled, comparison_scope)
+            results[bound] = {**verdict, "row_bound": bound}
+            codes[bound] = rc
+            if verdict["status"] == "VERIFIED_BOUNDED":
+                proof = verdict
+        # A concrete mismatch on this capture is also a mismatch at any
+        # larger maximum. Preserve the domain requested for the larger check.
+        witness = None
+        for bound, verdict in sorted(results.items()):
+            if verdict["status"] == "COUNTEREXAMPLE" and "witness" in verdict:
+                witness = verdict
+            elif (witness is not None and verdict["status"] in {"UNKNOWN", "UNSUPPORTED"}
+                  and (not options.table_rows or "table_row_bounds" in verdict)
+                  and all(not requested or (field in witness and verdict.get(field) == witness[field])
+                          for requested, field in ((options.integer_range, "integer_ranges"),
+                                                   (options.max_text_bytes, "max_text_bytes"),
+                                                   (options.max_key_rows, "key_row_bounds"),
+                                                   (options.determines, "functional_dependencies")))):
+                results[bound] = {**witness, "row_bound": bound, "witness_row_bound": witness["row_bound"]}
+                if options.table_rows:
+                    results[bound]["table_row_bounds"] = verdict["table_row_bounds"]
+                codes[bound] = 1
+        print(json.dumps({"comparison_scope": comparison_scope,
+                          "results": [results[n] for n in dict.fromkeys(options.row_bounds)]}, sort_keys=True))
+        return max(codes.values())
+
+    code, verdict = _check(options, native_loader, native_capture_loader, bundled, comparison_scope)
+    stream = sys.stderr if verdict["status"] in {"INVALID_ARGUMENT", "UNSUPPORTED", "SOLVER_ERROR"} else sys.stdout
+    print(json.dumps(verdict, sort_keys=True), file=stream)
+    return code
+
+
+def _check(options, native_loader, native_capture_loader, bundled, comparison_scope):
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
     observation_options = {} if observer is None else {"boundary_observer": observer}
+    bound = options.rows
+    restricted = options.table_rows or options.integer_range or options.determines or options.max_text_bytes or options.max_key_rows
     observation_metadata: dict[str, object] = {}
     try:
         with _construction_deadline(options.construction_timeout_ms):
-            if native_loader is not None:
+            if options.capture is not None:
+                pairs, observation_metadata = native_capture_loader(options.capture)
+                observation_metadata = dict(observation_metadata)
+            elif native_loader is not None:
                 snapshots = {}
                 digests = {}
                 for role, path in (("observation", options.diagnostic_observation_snapshot),
                                    ("before", options.before), ("after", options.after)):
+                    if path is None:
+                        continue
                     if path not in snapshots:
                         snapshots[path] = native_loader(path)
                     digests[role] = snapshots[path][1]
-                observation_options["observation_snapshot"] = snapshots[options.diagnostic_observation_snapshot][0]
+                if options.diagnostic_observation_snapshot is not None:
+                    observation_options["observation_snapshot"] = snapshots[options.diagnostic_observation_snapshot][0]
                 observation_metadata["native_structure_sha256"] = digests
             elif options.diagnostic_observation_snapshot is not None:
                 try:
@@ -162,16 +250,29 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None) -> int:
                     observation_options["observation_snapshot"] = parse_snapshot(json.loads(source.decode("utf-8")))
                 except (OSError, UnicodeError, ValueError, RecursionError) as error:
                     raise SnapshotError(f"cannot load observation snapshot: {error}") from error
-            if options.bundle is not None:
-                problem = build_bundle_problem(
-                    load_bundle(options.bundle), options.rows, options.timeout_ms, **observation_options,
-                )
+            if bundled:
+                if options.bundle is not None:
+                    pairs = load_bundle(options.bundle)
             else:
                 before = load_snapshot(options.before) if native_loader is None else snapshots[options.before][0]
                 after = load_snapshot(options.after) if native_loader is None else snapshots[options.after][0]
+                pairs = ((before, after),)
+            if restricted:
+                try:
+                    bound = resolve_table_bounds(bound, options.table_rows, _union_catalog(pairs),
+                                                 options.integer_range, options.determines, options.max_text_bytes, options.max_key_rows)
+                except ValueError as error:
+                    return 2, _scoped({"status": "INVALID_ARGUMENT", "reason": str(error)}, comparison_scope)
+                observation_metadata.update(bound_json(bound))
+            if bundled and (options.capture is None or len(pairs) != 1):
+                builder, inputs = build_bundle_problem, (pairs,)
+            else:
                 builder = (build_transformation_pair_problem if options.diagnostic_transformation_pair
                            else build_transformation_prefix_problem if options.diagnostic_transformation_prefix else build_problem)
-                problem = builder(before, after, options.rows, options.timeout_ms, **observation_options)
+                inputs = pairs[0]
+            if builder in (build_problem, build_bundle_problem) and observer is None and options.emit_smt is None:
+                observation_options["use_physical_congruence"] = True
+            problem = builder(*inputs, bound, options.timeout_ms, **observation_options)
             formula = problem.formula() if options.emit_smt is not None else None
         if problem.observation_kind is not None:
             observation_metadata["observation_kind"] = problem.observation_kind
@@ -189,19 +290,25 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None) -> int:
                 },
                 comparison_scope, observation_metadata,
             )
-            print(json.dumps(verdict, sort_keys=True))
-            return 0
-        result = solve(problem, options.solver, options.rows, options.timeout_ms)
+            return 0, verdict
+        result = solve(problem, options.solver, bound, options.timeout_ms)
     except _ConstructionTimeout as error:
         verdict = _scoped({
             "status": "UNKNOWN", "reason": str(error), "phase": "construction",
             "row_bound": options.rows, "task_bound": TASKS,
             "construction_timeout_ms": options.construction_timeout_ms,
+            **({"requested_table_rows": options.table_rows} if options.table_rows and "table_row_bounds" not in observation_metadata else {}),
+            **({"requested_integer_ranges": options.integer_range} if options.integer_range and "integer_ranges" not in observation_metadata else {}),
+            **({"requested_key_row_bounds": options.max_key_rows}
+               if options.max_key_rows and "key_row_bounds" not in observation_metadata else {}),
+            **({"requested_max_text_bytes": options.max_text_bytes}
+               if options.max_text_bytes and "max_text_bytes" not in observation_metadata else {}),
+            **({"requested_functional_dependencies": options.determines}
+               if options.determines and "functional_dependencies" not in observation_metadata else {}),
         }, comparison_scope, observation_metadata)
-        print(json.dumps(verdict, sort_keys=True))
-        return 2
+        return 2, verdict
     except _ConstructionDeadlineUnavailable as error:
-        return _error("INVALID_ARGUMENT", str(error), comparison_scope)
+        return 2, _scoped({"status": "INVALID_ARGUMENT", "reason": str(error)}, comparison_scope)
     except SchemaMismatch as error:
         verdict = _scoped(
             {
@@ -212,29 +319,28 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None) -> int:
             },
             comparison_scope, observation_metadata,
         )
-        print(json.dumps(verdict, sort_keys=True))
-        return 1
+        return 1, verdict
     except (SnapshotError, VerificationError) as error:
-        return _error("UNSUPPORTED", str(error), comparison_scope)
+        return 2, _scoped({"status": "UNSUPPORTED", "reason": str(error)}, comparison_scope, observation_metadata if restricted else None)
     except SolverError as error:
-        return _error("SOLVER_ERROR", str(error), comparison_scope)
+        return 2, _scoped({"status": "SOLVER_ERROR", "reason": str(error)}, comparison_scope, observation_metadata if restricted else None)
 
     verdict = _scoped(result.to_json(), comparison_scope, observation_metadata)
     if observer is not None:
         try:
             verdict["nonempty_output_diagnostic"] = diagnose_nonempty_outputs(
-                problem, observer, options.solver, options.rows, options.diagnostic_timeout_ms,
+                problem, observer, options.solver, bound, options.diagnostic_timeout_ms,
             )
         except Exception as error:
             # Diagnostics are optional: even an unexpected diagnostic failure
             # must leave the completed equivalence verdict and exit code intact.
             verdict["nonempty_output_diagnostic"] = {"status": "ERROR", "reason": str(error)}
-    print(json.dumps(verdict, sort_keys=True))
-    return {
+    code = {
         "VERIFIED_BOUNDED": 0,
         "COUNTEREXAMPLE": 1,
         "UNKNOWN": 2,
     }[result.status]
+    return code, verdict
 
 
 def _error(status: str, reason: str, comparison_scope: str | None = None) -> int:

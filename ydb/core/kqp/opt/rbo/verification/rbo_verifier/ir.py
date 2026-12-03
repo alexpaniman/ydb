@@ -59,7 +59,7 @@ JOIN_KINDS = frozenset(
     }
 )
 STAGE_CONNECTION_KINDS = frozenset({"map", "stream_lookup", "broadcast", "hash_shuffle", "union_all", "merge"})
-HASH_FUNCTIONS = frozenset({"HashV1", "HashV2"})
+HASH_FUNCTIONS = frozenset({"HashV1", "HashV2", "ColumnShardHashV1"})
 OPERATOR_PHASES = frozenset({"undefined", "intermediate", "final"})
 INTEGRAL_AVG_RANK_COMPARISON = "integral_avg_rank_v1"
 BINARY64_SEMANTIC_MODE = "binary64_uf_universal_v1"
@@ -86,6 +86,42 @@ Q51_WINDOW_NAMES = tuple(
 
 class SnapshotError(ValueError):
     """The snapshot is malformed or uses unsupported version-one semantics."""
+
+
+def decode_table_identity(identity: str) -> dict[str, str]:
+    """Read the byte-length-prefixed fields written by the native catalog."""
+    try:
+        data = identity.encode("utf-8", errors="strict")
+    except UnicodeError as error:
+        raise ValueError("table identity is not valid UTF-8") from error
+    offset = 0
+    values: dict[str, str] = {}
+    for field in ("cluster", "path", "path_id", "sys_view", "version"):
+        prefix = field.encode("ascii") + b":"
+        if not data.startswith(prefix, offset):
+            raise ValueError(f"malformed table identity: expected field {field!r}")
+        offset += len(prefix)
+        delimiter = data.find(b":", offset)
+        if delimiter < 0:
+            raise ValueError("malformed table identity length")
+        raw_length = data[offset:delimiter]
+        if not raw_length.isdigit() or (
+            len(raw_length) > 1 and raw_length.startswith(b"0")
+        ):
+            raise ValueError("table identity has a non-canonical byte length")
+        length = int(raw_length)
+        offset = delimiter + 1
+        end = offset + length
+        if end > len(data) or data[end : end + 1] != b";":
+            raise ValueError(f"malformed table identity value for {field!r}")
+        try:
+            values[field] = data[offset:end].decode("utf-8", errors="strict")
+        except UnicodeError as error:
+            raise ValueError(f"table identity field {field!r} is not UTF-8") from error
+        offset = end + 1
+    if offset != len(data):
+        raise ValueError("table identity has trailing bytes")
+    return values
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +151,7 @@ class Table:
     derived_from: str | None = None
     # Absent in legacy snapshots: no physical key identity may be inferred.
     primary_key: tuple[str, ...] | None = None
+    uniform_column_shard_keys: tuple[str, ...] = ()
 
     def column_map(self) -> dict[str, Column]:
         return {column.name: column for column in self.columns}
@@ -171,6 +208,15 @@ class Scan:
     # Physical inputs available only while evaluating the pushed predicate.
     predicate_columns: tuple[ScanColumn, ...] = ()
     storage: str | None = None
+
+    @property
+    def column_items_limit(self) -> Expr | None:
+        # TEvKqpScan carries ui64, but ColumnShard's TScannerConstructorContext
+        # takes ui32. TReadMetadataBase::SetRequestedLimit treats zero as absent.
+        if self.pushed_limit is None:
+            return None
+        count = self.pushed_limit.value % (1 << 32)
+        return replace(self.pushed_limit, value=count) if count else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1222,7 +1268,7 @@ def _parse_sort_order(value: Any, path: str) -> tuple[SortOrder, ...]:
 
 def _parse_table(value: Any, path: str) -> Table:
     obj = _object(value, path)
-    _keys(obj, {"name", "columns", "unique_keys"}, path, {"derived_from", "primary_key"})
+    _keys(obj, {"name", "columns", "unique_keys"}, path, {"derived_from", "primary_key", "uniform_column_shard_keys"})
     raw_columns = _array(obj["columns"], f"{path}.columns")
     if not raw_columns:
         _fail(f"{path}.columns", "must not be empty")
@@ -1232,11 +1278,6 @@ def _parse_table(value: Any, path: str) -> Table:
         column = _object(raw_column, column_path)
         _keys(column, {"name", "type", "nullable"}, column_path)
         scalar_type = _scalar_type(column["type"], f"{column_path}.type")
-        if scalar_type == DOUBLE:
-            _fail(
-                f"{column_path}.type",
-                "Double is modeled only as a derived passive carrier, not a base-table value",
-            )
         columns.append(
             Column(
                 name=_string(column["name"], f"{column_path}.name"),
@@ -1261,6 +1302,9 @@ def _parse_table(value: Any, path: str) -> Table:
         name=_string(obj["name"], f"{path}.name"),
         columns=tuple(columns),
         unique_keys=tuple(unique_keys),
+        uniform_column_shard_keys=tuple(_string(item, f"{path}.uniform_column_shard_keys")
+                                        for item in _array(obj.get("uniform_column_shard_keys", []),
+                                                           f"{path}.uniform_column_shard_keys")),
         primary_key=(tuple(_string(item, f"{path}.primary_key[{index}]")
                            for index, item in enumerate(_array(obj["primary_key"], f"{path}.primary_key")))
                      if "primary_key" in obj else None),
@@ -2020,9 +2064,9 @@ def _infer_expr(
                 _fail(path, "UTF-8 validation needs a byte String")
             expected = ValueType("Utf8", True)
         elif expr.fingerprint == "Unicode.ToUpper":
-            if args != [ValueType("Utf8", False)]:
-                _fail(path, "Unicode.ToUpper needs a present Utf8 value")
-            expected = ValueType("Utf8", False)
+            if args[0].name != "Utf8":
+                _fail(path, "Unicode.ToUpper needs a Utf8 value")
+            expected = args[0]
         elif expr.fingerprint == "Concat":
             if any(a.name not in {"Utf8", "String"} for a in args):
                 _fail(path, "Concat needs String or Utf8 arguments")
@@ -3235,23 +3279,33 @@ def checked_concat_corridor(snapshot: Snapshot) -> CheckedConcatCorridor | None:
             "checked_concat must belong only to the main result plan",
         )
 
-    final_stage_nodes = None
-    if snapshot.stage_graph is not None:
-        final_stage_nodes = frozenset(
-            snapshot.stage_graph.stage_map()[snapshot.stage_graph.root_stage].nodes
-        )
-        if producer.id not in final_stage_nodes:
-            _fail(
-                f"node {producer.id!r}",
-                "a staged checked_concat Project must belong to the final stage",
-            )
-
     consumers: dict[str, list[PlanNode]] = {
         node.id: [] for node in snapshot.plan.nodes
     }
     for consumer in snapshot.plan.nodes:
         for child in plan_node_inputs(consumer):
             consumers[child].append(consumer)
+
+    final_stage_nodes = None
+    merged_sort = None
+    graph = snapshot.stage_graph
+    if graph is not None:
+        final_stage = graph.stage_map().get(graph.root_stage)
+        if final_stage is None:
+            _fail("snapshot.stage_graph", "unknown root stage")
+        final_stage_nodes = frozenset(final_stage.nodes)
+        if producer.id not in final_stage_nodes:
+            direct = consumers[producer.id]
+            if len(direct) == 1 and isinstance(direct[0], Sort) and direct[0].phase == "intermediate":
+                sort = direct[0]
+                sources = [s for s in graph.stages if producer.id in s.nodes and s.outputs == (StageOutput(0, sort.id),) and sort.id in s.nodes]
+                if len(sources) == 1:
+                    edges = [e for e in graph.edges if e.producer == sources[0].id]
+                    if (len(edges) == 1 and edges[0].kind == "merge" and edges[0].order == sort.order and
+                            edges[0].consumer == graph.root_stage and final_stage.inputs == (sort.id,)):
+                        merged_sort = sort
+            if merged_sort is None:
+                _fail(f"node {producer.id!r}", "a staged checked_concat Project must belong to the final stage or feed a merged sort")
 
     current = producer
     current_outputs = {projection.output}
@@ -3264,10 +3318,10 @@ def checked_concat_corridor(snapshot: Snapshot) -> CheckedConcatCorridor | None:
                 "checked_concat rootward dataflow must have exactly one consumer",
             )
         parent = parents[0]
-        if final_stage_nodes is not None and (
+        if final_stage_nodes is not None and parent is not merged_sort and (
             parent.id not in final_stage_nodes
-            or not isinstance(parent, Project)
-            or any(
+            or not (isinstance(parent, Project) or (merged_sort is not None and isinstance(parent, Limit)))
+            or isinstance(parent, Project) and any(
                 column.expression.kind != "column"
                 or column.error_on_null
                 or column.require_total
@@ -3431,6 +3485,41 @@ def stage_input_slots(plan: Plan, stage: Stage) -> tuple[tuple[str, int, str], .
     )
 
 
+def column_shard_routes(snapshot, schemas):
+    """Map each storage shuffle to the particular scan assigning its destination tasks."""
+    graph = snapshot.stage_graph
+    if graph is None or not any(e.hash_function == "ColumnShardHashV1" for e in graph.edges):
+        return {}
+    stages, nodes, tables = graph.stage_map(), snapshot.plan.node_map(), snapshot.table_map()
+    routes = {}
+    for edge in graph.edges:
+        if edge.hash_function != "ColumnShardHashV1":
+            continue
+        path = f"edge {edge.id!r}"
+        siblings = [e for e in graph.edges if e.consumer == edge.consumer and e.id != edge.id]
+        if len(siblings) != 1 or siblings[0].kind != "map":
+            _fail(path, "unsupported hash function ColumnShardHashV1 without a sibling scan Map")
+        mapped = siblings[0]
+        source = stages[mapped.producer]
+        slots = stage_input_slots(snapshot.plan, stages[edge.consumer])
+        join, ordinal, producer = slots[edge.consumer_input]
+        other_join, other_ordinal, scan_id = slots[mapped.consumer_input]
+        scan = nodes[scan_id]
+        if (other_join != join or not isinstance(nodes[join], Join) or other_ordinal == ordinal
+                or source.source_storage != "column" or source.nodes != (scan_id,) or len(source.outputs) != 1
+                or not isinstance(scan, Scan) or scan.predicate is not None or scan.pushed_limit is not None):
+            _fail(path, "ColumnShardHashV1 requires a direct column-store scan Map into the same join")
+        table = tables[scan.table]
+        names = {field.source: field.output for field in scan.columns}
+        if not table.uniform_column_shard_keys or not all(k in names for k in table.uniform_column_shard_keys):
+            _fail(path, "ColumnShardHashV1 requires the catalog's uniform shard keys in the scan output")
+        keys = tuple(names[k] for k in table.uniform_column_shard_keys)
+        if tuple(schemas[producer][k].type for k in edge.keys) != tuple(schemas[scan_id][k].type for k in keys):
+            _fail(path, "ColumnShardHashV1 key types must match the ordered storage keys")
+        routes[edge.id] = (source.id, keys)
+    return routes
+
+
 def _validate_row_read_range_predicate(snapshot: Snapshot, scan: Scan, path: str) -> None:
     """Only the native exporter's total single-key interval corridor."""
     table = snapshot.table_map()[scan.table]
@@ -3557,13 +3646,15 @@ def _validate_stage_graph(
             owner[node_id] = stage.id
 
         sinks = [node_id for node_id, parents in same_stage_parents.items() if parents == 0]
-        # A native Replicate is one shared producer with passive rename ports.
-        # Admit only complete, ordered column bijections, so no new evaluation,
-        # row selection, error, or independent choice occurs on a branch.
+        # A native Replicate copies one shared producer through passive rename
+        # ports. A partial aggregate may consume its port in this same task.
         port_input = None
         if sinks:
             ports = [plan_nodes[node_id] for node_id in sinks]
-            if all(isinstance(port, Project) and port.ordered and port.columns for port in ports):
+            ports = [plan_nodes[n.input] if isinstance(n, Aggregate) and n.phase == "intermediate" and n.input in members
+                     else n for n in ports]
+            if (len({p.id for p in ports}) == len(ports)
+                    and all(isinstance(port, Project) and port.ordered and port.columns for port in ports)):
                 candidate = ports[0].input
                 source_columns = set(schemas[candidate])
                 if candidate in members and all(
@@ -3774,6 +3865,7 @@ def _validate_stage_graph(
         _fail(f"{path}.stages", "every stage must reach root_stage")
 
     _infer_stage_task_counts(graph, path)
+    column_shard_routes(snapshot, schemas)
 
 
 def _infer_stage_task_counts(graph: StageGraph, path: str) -> dict[str, int]:
@@ -4124,10 +4216,10 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
     _unique([table.name for table in snapshot.tables], "snapshot.schema.tables")
     for table in snapshot.tables:
         _unique([column.name for column in table.columns], f"table {table.name!r}")
-        if any(column.type == DOUBLE for column in table.columns):
+        if not binary64_mode and any(column.type == DOUBLE for column in table.columns):
             _fail(
                 f"table {table.name!r}",
-                "Double is modeled only as a derived passive carrier, not a base-table value",
+                "base-table Double needs explicit binary64 semantics; the default mode admits only a derived passive carrier",
             )
         table_columns = table.column_map()
         for key in table.unique_keys:
@@ -4139,6 +4231,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             for column in key.columns:
                 if column not in table_columns:
                     _fail(f"table {table.name!r}", f"unique key references unknown column {column!r}")
+                if table_columns[column].type == DOUBLE:
+                    _fail(f"table {table.name!r}", "storage uniqueness over Double keys is not modeled")
         if table.primary_key is not None:
             if not isinstance(table.primary_key, tuple) or not table.primary_key:
                 _fail(f"table {table.name!r}", "physical primary key must be a nonempty tuple")
@@ -4147,6 +4241,12 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             _unique(table.primary_key, f"table {table.name!r} physical primary key")
             if UniqueKey(table.primary_key, False) not in table.unique_keys:
                 _fail(f"table {table.name!r}", "physical primary key lacks its exact NULL-safe unique constraint")
+        if table.uniform_column_shard_keys:
+            keys = table.uniform_column_shard_keys
+            if (not table.primary_key or table.derived_from is not None or not set(keys) <= set(table.primary_key)
+                    or any(table_columns[k].type not in INTEGER_TYPES for k in keys)):
+                _fail(f"table {table.name!r}", "uniform shard keys must be physical integer primary-key columns")
+            _unique(keys, f"table {table.name!r} uniform shard keys")
     tables = snapshot.table_map()
     for table in snapshot.tables:
         if table.derived_from is None:
@@ -4413,13 +4513,13 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     if (
                         source is None
                         or (source.type != "String" and not (column.require_total and
-                            (source.type in INTEGER_TYPES or source.integral_avg_rank)))
+                            (source.type == "Utf8" or source.type in INTEGER_TYPES or source.integral_avg_rank)))
                         or not source.nullable
                     ):
                         _fail(
                             expression_path,
                             "error_on_null requires one direct nullable "
-                            "String input column or total integer unwrap",
+                            "String input column or a total Utf8 or integer unwrap",
                         )
                 if column.expression.kind == "void":
                     value_type = ValueType(VOID, False)
@@ -4664,7 +4764,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         )
                 elif trait.function in {"max", "min"}:
                     function = trait.function
-                    if not is_ordered_type(input_column.type):
+                    if input_column.type != BOOL and not is_ordered_type(input_column.type):
                         _fail(
                             trait_path,
                             f"{function} does not support {input_column.type!r}; "

@@ -1069,6 +1069,7 @@ class Script:
         self._string_literals: dict[str, Term] = {}
         self._string_atom_values: dict[int, str] = {}
         self._string_terms: dict[int, Term] = {}
+        self.bounded_text_inputs: list[tuple[Term, Term, Term, int]] = []
         self._string_universe: StringOrderUniverse | None = None
         self._quantified_choices: dict[SymbolKey, tuple[Term, int]] = {}
         self._obligation_index: int | None = None
@@ -1318,6 +1319,11 @@ class Script:
             return None
         return TRUE if left_value == right_value else FALSE
 
+    def restrict_input_text(self, present: Term, is_null: Term, value: Term, width: int) -> None:
+        self.bounded_text_inputs.append((present, is_null, value, width))
+        if width == 0:
+            self.assert_global(or_(not_(present), is_null, eq(value, self.string_atom(""))))
+
     def register_string_term(self, term: Term) -> None:
         """Register one nonliteral string-generating root."""
 
@@ -1431,6 +1437,14 @@ class Script:
         self._string_universe = universe
         for value, term in self._string_literals.items():
             self.assert_global(eq(term, int_value(universe.rank(value))))
+        # Literals keep their actual bytes. Other ranks stand for an open
+        # interval, whose concrete strings can be shorter than its chosen
+        # representatives. Removing such ranks could manufacture a proof.
+        if self.bounded_text_inputs:
+            literals = [(term, len(value.encode("utf-8"))) for value, term in self._string_literals.items()]
+            for present, is_null, value, width in self.bounded_text_inputs:
+                too_long = or_(*(eq(value, term) for term, size in literals if size > width))
+                self.assert_global(or_(not_(present), is_null, not_(too_long)))
         if self._string_terms:
             upper = int_value(len(universe))
             for term in self._string_terms.values():

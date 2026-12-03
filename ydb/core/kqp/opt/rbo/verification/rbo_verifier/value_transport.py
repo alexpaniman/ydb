@@ -164,6 +164,7 @@ def _merge_average_states(
             count=select(state.count for state in states),
             minimum=select(state.minimum for state in states),
             maximum=select(state.maximum for state in states),
+            total=select(state.total for state in states),
             count_bound=max(state.count_bound for state in states),
         )
     raise ValueTransportError("exclusive row compaction received unsupported AVG metadata")

@@ -3,6 +3,8 @@ import copy
 import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import proves_endpoint
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_problem, query_solver
 if __package__:
     from .test_verify import SOLVER
@@ -99,6 +101,60 @@ class StagePortValidationTest(unittest.TestCase):
 
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class StagePortProofTest(unittest.TestCase):
+    def test_large_proof_requires_compatible_routing_and_a_deterministic_shared_input(self):
+        for limited, wrong, expected in ((False, False, True), (False, True, False), (True, False, False)):
+            before = ValidatedPlan(parse_snapshot(_snapshot(shared_limit=limited)))
+            after = ValidatedPlan(parse_snapshot(_snapshot(staged=True, shared_limit=limited, wrong_hash=wrong)))
+            self.assertEqual(proves_endpoint(before, after, 10**12), expected)
+
+    def test_self_join_permutation_through_one_shared_scan(self):
+        raw = _snapshot()
+        join = raw["plan"]["nodes"][-1]
+        join.update(left="p1", right="p0", keys=[{"left": "r.k", "right": "l.k"}])
+        before = ValidatedPlan(parse_snapshot(raw))
+        after = _snapshot(staged=True)
+        self.assertTrue(proves_endpoint(before, ValidatedPlan(parse_snapshot(after)), 10**12))
+        after["plan"]["output"][-1] = "r.k"
+        self.assertFalse(proves_endpoint(before, ValidatedPlan(parse_snapshot(after)), 10**12))
+
+    def test_partial_aggregate_on_one_port_keeps_its_function_and_its_sibling(self):
+        def endpoint(staged, function):
+            raw = _snapshot(staged=staged, storage="column")
+            nodes = raw["plan"]["nodes"]
+
+            def group(name, source, phase, argument, output):
+                trait = {"function": function, "input": argument, "output": output, "type": "Int32",
+                         "nullable": False, "distinct": False, "unwrap": False}
+                return {"id": name, "op": "aggregate", "input": source, "keys": ["l.k"], "phase": phase,
+                        "distinct_all": False, "aggregates": [trait]}
+
+            nodes[-1]["left"] = "group"
+            if staged:
+                nodes[-1:-1] = [group("partial", "p0", "intermediate", "l.x", "p"),
+                                group("group", "partial", "final", "p", "l.x")]
+                graph = raw["stage_graph"]
+                ports, root = graph["stages"]
+                ports["nodes"].append("partial")
+                ports["outputs"][0]["node"] = "partial"
+                graph["stages"].insert(1, _stage("grouped", ["group"], ["partial"], ["group"]))
+                root["inputs"][0] = "group"
+                routes = (("partial", "ports", "grouped", 0, 0), ("group", "grouped", "root", 0, 0),
+                          ("rows", "ports", "root", 1, 1))
+                graph["edges"] = [
+                    {"id": name, "producer": src, "consumer": dst, "occurrence": 0, "producer_output": port,
+                     "consumer_input": slot, "kind": "union_all", "parallel": False}
+                    for name, src, dst, port, slot in routes]
+            else:
+                nodes.insert(-1, group("group", "p0", "undefined", "l.x", "l.x"))
+            return parse_snapshot(raw)
+
+        before = endpoint(False, "min")
+        for function, expected in (("min", True), ("max", False)):
+            after = endpoint(True, function)
+            self.assertEqual(proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**12), expected)
+            reference = build_problem(before, after, 2)
+            self.assertEqual(query_solver(reference, SOLVER, timeout_ms=10_000).status, "unsat" if expected else "sat")
+
     def test_hash_ports_prove_and_a_wrong_key_is_a_counterexample(self):
         for storage in ("row", "column"):
             for wrong in (False, True):
