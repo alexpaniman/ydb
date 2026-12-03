@@ -4,6 +4,7 @@ from collections import Counter
 from functools import cache, lru_cache
 from itertools import combinations_with_replacement, product
 from math import isqrt, ldexp
+from operator import itemgetter
 
 from .group_cardinality import exact_constant_variance
 from .integral_average import rounded_integer
@@ -41,6 +42,23 @@ class _StateBudgetExceeded(Exception):
     pass
 
 
+@lru_cache(maxsize=128)
+def _merge_splits(multiplicities):
+    """Choose one orientation of each partition with at least two rows per side."""
+    # Cache the index selections by multiplicity so groups with different
+    # quantities can reuse them. Both selections contain at least two items.
+    splits = []
+    for left in product(*(range(n + 1) for n in multiplicities)):
+        right = tuple(n - k for n, k in zip(multiplicities, left))
+        a, b = sum(left), sum(right)
+        if a < 2 or b < 2 or left > right:
+            continue
+        take_left = itemgetter(*(i for i, k in enumerate(left) for _ in range(k)))
+        take_right = itemgetter(*(i for i, k in enumerate(right) for _ in range(k)))
+        splits.append((a, b, take_left, take_right))
+    return tuple(splits)
+
+
 def _deviation_range_checker():
     # Keep one cache and one operation budget for all subbags of a SQL domain.
     remaining = 8192
@@ -48,37 +66,50 @@ def _deviation_range_checker():
     @cache
     def states(bag):
         nonlocal remaining
-        if len(bag) == 1:
-            return {(float(bag[0]), 0.0)}
-        result = set()
         size = len(bag)
+        if size == 2:
+            x, y = map(float, bag)
+            delta = y - x
+            m2 = delta * delta / 2
+            # Keep both row orders and the count-weighted merge mean.
+            remaining -= 3
+            if remaining < 0:
+                raise _StateBudgetExceeded
+            return {(x + delta / 2, m2), (y - delta / 2, m2), ((x + y) / 2, m2)}
+        result = set()
         for i, value in enumerate(bag):
             if i and value == bag[i - 1]:
                 continue
+            singleton = float(value)
             for mean, m2 in states(bag[:i] + bag[i + 1:]):
-                remaining -= 1
+                remaining -= 2
                 if remaining < 0:
                     raise _StateBudgetExceeded
-                delta = float(value) - mean
-                result.add((mean + delta / size, m2 + delta * delta * (size - 1) / size))
-        # A merge sums the counts' weighted means. Its M2 correction multiplies
-        # by the first count and then the second, so retain both orientations.
-        counts = tuple(Counter(bag).items())
-        for split in product(*(range(n + 1) for _, n in counts)):
-            a = sum(split)
-            if a == 0 or a == size:
-                continue
-            b = size - a
-            left = tuple(x for (x, _), k in zip(counts, split) for _ in range(k))
-            right = tuple(x for (x, n), k in zip(counts, split) for _ in range(n - k))
-            a_states, b_states = states(left), states(right)
-            remaining -= len(a_states) * len(b_states)
+                delta = singleton - mean
+                next_m2 = m2 + delta * delta * (size - 1) / size
+                # Merging a singleton uses exactly the row update's M2
+                # correction in either orientation, but has its own mean.
+                result.add((mean + delta / size, next_m2))
+                result.add(((mean * (size - 1) + singleton) / size, next_m2))
+        if size == 3:
+            return result
+        counts = Counter(bag)
+        values = tuple(counts)
+        for a, b, take_left, take_right in _merge_splits(tuple(counts.values())):
+            left, right = states(take_left(values)), states(take_right(values))
+            remaining -= len(left) * len(right) * (1 if a == b else 2)
             if remaining < 0:
                 raise _StateBudgetExceeded
-            for x, u in a_states:
-                for y, v in b_states:
+            for x, u in left:
+                for y, v in right:
+                    mean = (x * a + y * b) / size
                     delta = x - y
-                    result.add(((x * a + y * b) / size, (u + v) + delta * delta * a * b / size))
+                    squared_delta = delta * delta
+                    partial_m2 = u + v
+                    result.add((mean, partial_m2 + squared_delta * a * b / size))
+                    if a != b:
+                        # Reversing the children changes the order of the two multiplications.
+                        result.add((mean, partial_m2 + squared_delta * b * a / size))
         return result
 
     def deviation_range(bag):

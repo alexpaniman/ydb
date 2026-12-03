@@ -31,6 +31,27 @@ class IntegralVarianceTest(unittest.TestCase):
                          ("0x1.83091e6a7f7e6p-2", "0x1.83091e6a7f7e8p-2"))
         self.assertFalse(check([3002399751580331]*4)["admitted"])
 
+    def test_partial_means_and_asymmetric_merge_corrections(self):
+        # Using only the merged pair mean would certify the first triple.
+        # Computing just one orientation of a 3+5 merge loses the second minimum.
+        cases = [
+            ([(-1001, 1), (2**53 - 1, 1), (2**53 + 1, 1)],
+             "0x1.279a74590355dp+52", "0x1.279a74590355ep+52"),
+            ([(23, 1), (423, 1), (2**45 - 3, 6)],
+             "0x1.da051794f43c7p+43", "0x1.da051794f43c9p+43"),
+        ]
+        for runs, low, high in cases:
+            result = deviation_profile("Int64", runs)
+            self.assertFalse(result["admitted"])
+            self.assertEqual((result["min_stddev_hex"], result["max_stddev_hex"]), (low, high))
+
+    def test_q39_second_coefficient_threshold(self):
+        for last, expected in [(422, (False, False)), (423, (False, True)), (424, (True, True))]:
+            result = deviation_profile("Int64", [(7, 2), (91, 1), (last, 1)])
+            mean = (105 + last) / 4
+            self.assertEqual(tuple(float.fromhex(result[key]) / mean > 1.5
+                                   for key in ("min_stddev_hex", "max_stddev_hex")), expected)
+
     def test_checked_histograms_and_search_budget(self):
         for rows in ([], [(None, 10**18)], [(None, 100), (2**63-1, 2)], [(4, 10**18)]):
             self.assertTrue(deviation_profile("Int64", rows)["admitted"])
