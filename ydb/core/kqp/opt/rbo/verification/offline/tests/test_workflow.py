@@ -326,6 +326,31 @@ class OfflineWorkflowTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(OfflineError, key):
                 _decode_verdict(self.root, {"exit_code": 0, "stop_reason": None}, case, self.limits())
 
+    def test_native_congruence_can_prove_both_observations(self):
+        hashes = {role: digest(self.before) for role in ("before", "after", "observation")}
+        case = {"scope": "native-pair", "inputs": {role: {"sha256": value} for role, value in hashes.items()}}
+        verdict = {"comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR", "native_structure_sha256": hashes,
+                   "row_bound": 2, "task_bound": 2, "observation_kind": "bag_and_sequence"}
+        (self.root / "stderr.txt").write_text("")
+        for status, code, method in (("VERIFIED_BOUNDED", 0, "native_expression_congruence"),
+                                     ("VERIFIED_BOUNDED", 0, "native_archive_identity"),
+                                     ("COUNTEREXAMPLE", 1, "native_expression_congruence"),
+                                     ("VERIFIED_BOUNDED", 0, "logical_bag_congruence")):
+            with self.subTest(status=status, method=method):
+                result = dict(verdict, status=status, proof_method=method)
+                atomic_json(self.root / "stdout.txt", result)
+                process = {"exit_code": code, "stop_reason": None}
+                if status == "VERIFIED_BOUNDED" and method in {"native_expression_congruence", "native_archive_identity"}:
+                    self.assertEqual(_decode_verdict(self.root, process, case, self.limits()), result)
+                else:
+                    with self.assertRaisesRegex(OfflineError, "observation kind"):
+                        _decode_verdict(self.root, process, case, self.limits())
+        hashes["after"] = "0" * 64
+        case["inputs"]["after"]["sha256"] = hashes["after"]
+        atomic_json(self.root / "stdout.txt", dict(verdict, status="VERIFIED_BOUNDED", proof_method="native_archive_identity"))
+        with self.assertRaisesRegex(OfflineError, "identical input digests"):
+            _decode_verdict(self.root, {"exit_code": 0, "stop_reason": None}, case, self.limits())
+
     def test_compare_rejects_different_budgets_and_tampering(self):
         self.add()
         self.fake_verifier()

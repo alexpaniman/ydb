@@ -98,7 +98,9 @@ even when another expression in the query can fail, because every consumer
 makes the same evaluation requests. A receipt with observation kind
 `bag_and_sequence` establishes both and requires no symbolic input rows.
 Changes to a consumer or to the folded value go through the ordinary pair
-verifier.
+verifier. The separate `native_archive_identity` method compares the SHA-256
+digests of already admitted before and after archives. A rule event can leave
+the entire program byte-identical.
 
 An ordered ColumnShard read records its direction and item limit in the
 execution archive. If its only consumer sorts the complete required integer

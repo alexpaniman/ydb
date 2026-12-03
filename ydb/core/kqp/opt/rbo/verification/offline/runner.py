@@ -228,9 +228,15 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits) 
         if (status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE", "SCHEMA_MISMATCH"}
                 or "native_structure_sha256" in verdict) and verdict.get("native_structure_sha256") != expected:
             raise OfflineError("native pair verdict does not identify its input archives")
-    if (case["scope"] in {"pair", "native-pair"} and status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE"}
-            and verdict.get("observation_kind") not in {"bag", "sequence"}):
-        raise OfflineError("pair proof does not establish its observation kind")
+        if verdict.get("proof_method") == "native_archive_identity" and expected["before"] != expected["after"]:
+            raise OfflineError("native archive identity requires identical input digests")
+    if case["scope"] in {"pair", "native-pair"} and status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE"}:
+        kinds = {"bag", "sequence"}
+        if (case["scope"] == "native-pair" and status == "VERIFIED_BOUNDED"
+                and verdict.get("proof_method") in {"native_expression_congruence", "native_archive_identity"}):
+            kinds.add("bag_and_sequence")
+        if verdict.get("observation_kind") not in kinds:
+            raise OfflineError("pair proof does not establish its observation kind")
     return verdict
 
 
