@@ -1813,3 +1813,29 @@ equivalent at two rows. These intermediate-plan outcomes localize a difference
 within filter pushdown. The separate end-to-end native execution with empty
 sales tables is documented above.
 [Native scalar-error reproductions](#tpc-ds-q6-q14-and-q54-can-raise-a-scalar-error-with-empty-sales-tables)
+
+Retrying the 51 timed-out or unresolved stage comparisons with a 12-second
+solver timeout and a ten-second construction budget gave 821 proofs across
+the 886 changed pairs, two counterexamples and 63 UNKNOWN. All 120 TPC-H
+pairs and all 117 ClickBench pairs proved. TPC-DS accounted for 584 proofs
+and both counterexamples, Q6 and the second result of Q14.
+
+On fresh per-rule captures, the verifier isolated Q6 at optimizer event 2
+and Q54 at event 5. Each event was a single application of
+`Push filter into join`. Q6 events 3, 4 and 5 all proved at two rows.
+For Q14's second result, the two stage boundaries enclose 15 applications
+of this rule. The ordinal capture stops while processing the first root,
+so those captures establish the stage-level difference for the second
+result without identifying which application produced it.
+
+The Q6 event-2 witness can be reduced to six rows. Two February 2000 dates
+have distinct month sequences 1 and 2. There is one row in each of item,
+customer, customer_address and store_sales. The customer key is 2 and the
+sale refers to customer 1. Before event 2, the scalar filter consumes a
+nonempty Cartesian product and the DISTINCT month subquery yields two rows.
+After event 2, the join predicates eliminate the input to that filter.
+Thus pushing a join condition changes whether the scalar-cardinality check
+is demanded. Fixing the six row presences and just their join and date keys
+in the SMT model ruled out success before the rule and ruled out errors and
+nonempty output after it. No model-domain exclusion was reachable. This
+check leaves the remaining column values free.
