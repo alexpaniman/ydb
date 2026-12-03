@@ -884,7 +884,10 @@ class RequiredTotalityTest(unittest.TestCase):
                 if reject_null:
                     statuses = ("unsat",) if predicate == smt.FALSE else ("unsat", "unsat")
                 else:
-                    statuses = ("sat",)
+                    # The nullable input violates totality. Among inputs
+                    # satisfying the guard, both endpoints discard every row.
+                    in_domain = smt.and_(problem.semantic_mismatch.predicate, smt.not_(predicate))
+                    statuses = ("sat",) if in_domain == smt.FALSE else ("sat", "unsat")
                 responses = [subprocess.CompletedProcess(["z3"], 0, status + "\n", "") for status in statuses]
                 with mock.patch.object(verify, "_run_solver", side_effect=responses) as run:
                     query = verify.query_solver(problem, "z3")
