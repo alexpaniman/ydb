@@ -1179,3 +1179,24 @@ needed. Manual runtime tests and `KqpRboYql` are outside the recursive verifier
 gate. Preserve a dated result before changing a finding's status; a green
 formula dashboard, finite-domain differential test, or `UNKNOWN` cannot replace
 runtime confirmation. Tests at these different evidence layers are not duplicates.
+
+## Q39 on TPC-DS SF1 inventory
+
+The vendored YDB generator produced 405,000 inventory rows for April and
+May 1998 at scale factor 1. Both executions of the original RBO benchmark
+SQL used these rows, the observed date-dimension rows, all 18,000 item keys
+and five warehouses, with new RBO enabled and optimizer fallback disabled.
+Both returned 146 rows in the first result and seven in the second. An
+independent check of the integer sample moments agreed on every returned key.
+The two executions differed in 20 first-result coefficients. All seven
+second-result rows agreed.
+
+For warehouse 1 and item 3032, the April quantities were 88, 778, 868,
+50 and 178. The returned mean was 392.4 in both modes. The coefficients
+were 1.0119724077411978 with shuffle elimination enabled and
+1.011972407741198 with it disabled. Both values pass the first query's
+filter. Four paired replays on the nine-row seed produced the same two
+coefficients each time, with their assignment to shuffle modes reversed
+on the smaller input. Four executions using the same legacy optimizer
+configuration also produced both values.
+[Replay seed](runtime_ut/tpcds_q39_sf1_seed.yql)

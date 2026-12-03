@@ -196,3 +196,10 @@ Decimal aggregate addition saturates and is non-associative when finite
 overflow is possible, so it requires the sum of absolute finite-input bounds
 to stay strictly below `10^35`. This witness exceeds that headroom; the
 verifier therefore fails closed instead of certifying an unsound equivalence.
+
+For Q39 with original SF1 inventory values, pass
+`--seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q39_sf1_seed.yql`.
+Warehouse 1 and item 3032 have five April rows and four May rows. In a
+replay containing all SF1 inventory for those two months, the April
+coefficient for this group differed between executions. The seed retains
+the original keys, weekly dates, warehouse name and quantities.
