@@ -14,6 +14,8 @@ KQPRUN = ROOT / "ydb/tests/tools/kqprun"
 
 
 def seed_path(query):
+    if query == "inventory-variance":
+        return HERE / "inventory_variance_seed.yql"
     if query == "q13-positive":
         return HERE / "tpcds_q13_cancellation_seed.yql"
     return HERE / f"tpcds_{'q17' if query == 'q17-threshold' else query}_seed.yql"
@@ -30,7 +32,12 @@ def prepare_inputs(work, query, seed=None):
     (work / "schema.yql").write_text("\n".join(
         statements[name] + storage for name in dict.fromkeys(tables)
     ))
-    sql_file = HERE / "tpcds_q17_threshold.yql" if query == "q17-threshold" else BENCHMARK / f"yql-tpcds/{query.split('-')[0]}.yql"
+    if query == "inventory-variance":
+        sql_file = HERE / "inventory_variance_threshold.yql"
+    elif query == "q17-threshold":
+        sql_file = HERE / "tpcds_q17_threshold.yql"
+    else:
+        sql_file = BENCHMARK / f"yql-tpcds/{query.split('-')[0]}.yql"
     sql = sql_file.read_text()
     if query == "q13-positive":
         sql = sql.rstrip().removesuffix(";") + "\nHAVING Avg(ss_quantity) > 0.0;\n"
@@ -76,7 +83,7 @@ def run(work, query, enabled, seed=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("query", choices=("q13", "q13-positive", "q17", "q17-threshold", "q39"))
+    parser.add_argument("query", choices=("q13", "q13-positive", "q17", "q17-threshold", "q39", "inventory-variance"))
     parser.add_argument("output", type=Path, help="new directory for both plans, full results and logs")
     parser.add_argument("--seed", type=Path, help="use these benchmark table UPSERTs in both runs")
     options = parser.parse_args()

@@ -107,6 +107,12 @@ succeed and their full results differ. An execution error raises an exception.
 | Q17 | Two rows each in store sales, store returns and catalog sales, with quantities 4 and 5 | Four joined rows gave an average of 4.5 in both runs. The sample standard deviation in each of the three quantity columns was `0.57735026918962573` enabled and `0.57735026918962584` disabled. [Input rows](tpcds_q17_seed.yql) |
 | Q39 | Eight inventory rows with quantities from 0 to 26 | The two result sets contained one row each with shuffle elimination enabled and zero rows each with it disabled. The exact May standard deviation and mean are both 13. Rounding crosses the query's strict coefficient-of-variation threshold. [Input rows](tpcds_q39_seed.yql) |
 
+Use `inventory-variance` for the generated three-date HAVING query. One
+inventory group with quantities 56, 851 and 574 can either pass the filter
+or disappear. Six paired executions gave opposite row counts twice, once in
+each direction. Repeating the same configuration can also change the result.
+[Query](inventory_variance_threshold.yql) and [input rows](inventory_variance_seed.yql)
+
 Pass `--seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q39_five_rows_seed.yql`
 with `q39` to exercise a one-ULP difference in the returned May coefficient.
 Both modes returned one row in the first result and zero in the second.

@@ -370,6 +370,23 @@ Q39 returned 4,096 rows in its first result and 2,048 in its second from
 16,384 inventory rows. Half the groups used negative inventory quantities,
 permitted by the schema, to exercise Q39's second threshold.
 
+### Three inventory rows can change HAVING membership
+
+A generated query groups inventory by item and warehouse and selects three
+date keys. For quantities 56, 851 and 574, two native executions returned
+sample standard deviations of `403.54223240366474` and
+`403.5422324036647`. A strict HAVING threshold at the lower value changes
+membership. Six paired executions on the three-row input produced different
+membership twice, once in each direction. On 256 item keys with the same
+three quantities, the enabled and disabled runs returned 169 and 183 rows.
+On a repeat they returned 173 and 191. Both configurations can vary with
+merge order. [Three-row reproducer](runtime_ut/inventory_variance_threshold.yql)
+
+The two-date version verifies through `10^18` rows per table using the
+inventory primary key. Fixing item and warehouse allows at most two dates
+to contribute. The three-date version verifies through two rows per table.
+[Offline interpreter](native_adapter/README.md)
+
 ## Scalar subquery cardinality in TPC-DS Q6, Q54 and Q58
 
 With the original queries and all other tables empty, the native new RBO

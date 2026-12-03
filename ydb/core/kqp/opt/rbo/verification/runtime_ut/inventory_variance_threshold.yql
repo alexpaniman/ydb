@@ -1,0 +1,10 @@
+PRAGMA YqlSelect = 'force';
+
+SELECT
+    inv_item_sk,
+    inv_warehouse_sk,
+    STDDEV_SAMPLE(inv_quantity_on_hand) AS s
+FROM inventory
+WHERE inv_date_sk IN (1l, 2l, 3l)
+GROUP BY inv_item_sk, inv_warehouse_sk
+HAVING STDDEV_SAMPLE(inv_quantity_on_hand) > 403.5422324036647;
