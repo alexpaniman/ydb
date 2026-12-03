@@ -601,6 +601,36 @@ and 2⁵³−3. With 999,998 additional zeros the means are identical. With
 999,997 zeros the two sums give different means. SQL-derived certificates
 check each group the query can select, including its possible zero counts.
 
+### Checking sample standard deviation and AVG together
+
+`verify-moment-inputs` checks the complete buffered result under conditions
+on the integer histograms that reach the reported Initial aggregates. It
+matches the input bag, grouping keys, function, argument and source type
+before applying a condition on the Final plan. Use the histogram of the
+named argument within each joined and filtered group. Every result slot
+must prove, including both statements of TPC-DS Q39.
+
+```sh
+python3 -m native_adapter verify-moment-inputs --capture "$q17" --rows 1000000000000000000
+python3 -m native_adapter check-avg-group --type Int64 --counts quantities.jsonl
+python3 -m native_adapter check-stddev-group --type Int64 --counts quantities.jsonl
+```
+
+For `stddev_samp`, the checker skips NULL and applies the native binary64
+row update, partial-state merge, sample division and square root. Large
+constant groups can prove from the partial means. For small groups it
+enumerates the possible states under each update and merge. A completed
+search gives the smallest and largest reported deviations in hexadecimal.
+These can coincide even when intermediate means or squared deviations
+differ. The search admits at most eight non-NULL inputs and 8,192
+state combinations. Exceeding the search budget leaves the group open.
+
+The ordinary endpoint check also derives finite input sets and multiplicities
+from SQL filters, grouping keys and row bounds. For example, a query computing
+AVG and sample deviation over DISTINCT integers from {0, 1, 7} proves through
+10¹⁸ base rows. All possible subsets have one reported sample deviation.
+Replacing 7 with 3 admits two deviations on the three-value group.
+
 ### Checking a limit on the rows reaching a group
 
 The following command checks the original Q17 endpoint assuming at most two

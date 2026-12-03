@@ -187,9 +187,10 @@ def verify_scalar_lookup_bound(pairs, row_bound):
     return slots
 
 
-def verify_average_inputs(pairs, row_bound):
-    """Prove endpoints on the reported Initial integral AVG input groups."""
+def verify_average_inputs(pairs, row_bound, *, include_deviation=False):
+    """Prove endpoints on the reported Initial integral aggregate input groups."""
     from .integral_average import integral_average_input
+    from .integral_variance import integral_deviation_input
     from .physical_congruence import proves_endpoint
     _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
     slots = []
@@ -199,11 +200,17 @@ def verify_average_inputs(pairs, row_bound):
         if not proved and left.snapshot.semantic_mode is not None:
             for n in left.snapshot.plan.nodes:
                 if isinstance(n, Aggregate) and n.phase == "undefined":
-                    columns = {(t.input, t.state.source_type) for t in n.aggregates if integral_average_input(t)}
-                    inputs.extend({"node": n.id, "input": n.input, "keys": list(n.keys), "argument": arg, "type": kind}
-                                  for arg, kind in sorted(columns))
-            proved = bool(inputs) and proves_endpoint(left, right, row_bound, exact_avg_inputs=True)
-        slots.append({"result_ordinal": index, "proved": proved, "initial_average_inputs": inputs})
+                    lanes = {(t.input, t.state.source_type, t.function) for t in n.aggregates
+                             if integral_average_input(t) or include_deviation and integral_deviation_input(t)}
+                    for arg, kind, function in sorted(lanes):
+                        entry = {"node": n.id, "input": n.input, "keys": list(n.keys), "argument": arg, "type": kind}
+                        if include_deviation:
+                            entry["function"] = function
+                        inputs.append(entry)
+            proved = bool(inputs) and proves_endpoint(left, right, row_bound, exact_avg_inputs=not include_deviation,
+                                                       exact_moment_inputs=include_deviation)
+        label = "initial_moment_inputs" if include_deviation else "initial_average_inputs"
+        slots.append({"result_ordinal": index, "proved": proved, label: inputs})
     return slots
 
 
