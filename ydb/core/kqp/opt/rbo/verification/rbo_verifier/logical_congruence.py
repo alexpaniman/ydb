@@ -623,7 +623,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             # With no grouping fields fixed, the same fanout argument bounds
             # the entire join. Each selected row fixes the equality keys for
             # the next factor. Keep the independent unique-key bound too.
-            maximum = min(maximum, contributors_per_group(rows, ()))
+            maximum = min(maximum, joined_row_bound(rows))
         return maximum
 
     def checked_demand(rows, columns):
@@ -639,11 +639,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         # selector must fill its entire output with rows from other sources.
         # Shrink this scan occurrence only, including in a self join.
         eligible = eligible_factor_rows(factor, key_domains(rows.predicates))
+        if len(rows.factors) > 1 and rows.predicates:
+            eligible = min(eligible, joined_row_bound(rows, count_factor=factor))
         remaining = {**factor_bounds, factor: max(0, eligible - 1)}
         others = min(rows.max_rows, prod(remaining[f] for f in rows.factors))
         others = _product_row_bound(replace(rows, max_rows=others), unique_keys, owners, equalities, remaining)
         if others and len(rows.factors) > 1 and rows.predicates:
-            copies = contributors_per_group(rows, (), fixed_factor=factor)
+            copies = joined_row_bound(rows, fixed_factor=factor)
             others = min(others, remaining[factor] * copies)
         return min(maximum, others + 1)
 
@@ -668,8 +670,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         return any(set(key) <= (present if nulls_distinct else matched)
                    for key, nulls_distinct in unique_keys.get(factor, {}).items())
 
-    def contributors_per_group(source, keys, *, fixed_factor=None):
-        """Bound joined tuples after fixing zero or more fields or a source row."""
+    def joined_row_bound(source, keys=(), *, fixed_factor=None, count_factor=None):
+        """Bound joined tuples, or participating rows of one factor, with given fields or a row fixed."""
         if len(source.factors) > 64:
             return source.max_rows
         # A true ordinary equality fixes both operands to the same present
@@ -727,8 +729,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             remaining.remove(fixed_factor)
             fix(factor_fields.get(fixed_factor, ()))
         bound = 1
+        maximum = source.max_rows
         while remaining:
             cap, factor = min((possibilities(f), f) for f in remaining)
+            if count_factor is not None:
+                # Each eligible row of this scan must match at least one
+                # prefix tuple. Once selected, later joins can only remove
+                # or repeat it. Count the scan rows before multiplying by
+                # any remaining fanouts, including unrelated dimensions.
+                maximum = min(maximum, bound * possibilities(count_factor))
+                if factor == count_factor:
+                    return maximum
             # For each chosen tuple of preceding rows, at most cap rows
             # have the now-fixed key. Choosing one fixes all of its fields.
             bound *= cap
@@ -1540,7 +1551,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         continue
                     if keys or assumed_maximum is not None:
                         if group_maximum is None:
-                            group_maximum = contributors_per_group(source, keys)
+                            group_maximum = joined_row_bound(source, keys)
                             if assumed_maximum is not None:
                                 group_maximum = min(group_maximum, assumed_maximum)
                         amount = finite_bound(source, node.input, t.input)
@@ -1563,7 +1574,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                             reserve, shared = companion
                             # Both distinct groups lie in this one slice of the
                             # same input bag. The partner consumes its reserve here.
-                            capacity = contributors_per_group(source, {source.columns[name] for name in shared})
+                            capacity = joined_row_bound(source, {source.columns[name] for name in shared})
                             companion = max(0, capacity - reserve)
                         companion_bounds[node.id] = companion
                     observable = companion_bounds[node.id]
