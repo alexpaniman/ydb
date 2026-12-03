@@ -69,6 +69,11 @@ class ProjectEffects:
     null_error_sources: tuple[str, ...]
     checked_concats: tuple[Expr, ...]
 
+    def preserves_input_order(self, node: Project) -> bool:
+        # Rank and ROWS select an internal visitation order. Neither that
+        # order nor the order entering a logical Window is public.
+        return not (node.logical_window or self.ranks or self.row_windows)
+
 
 @dataclass(frozen=True, slots=True)
 class AnalyzedPlan:
@@ -91,12 +96,8 @@ class AnalyzedPlan:
             return False
         node = self.nodes[self.snapshot.plan.root]
         while isinstance(node, (Project, Filter, OuterBind, Limit)):
-            if isinstance(node, Project):
-                effects = self.project_effects[node.id]
-                # Rank and ROWS select an internal visitation order. Neither
-                # that order nor the order entering a logical Window is public.
-                if node.logical_window or effects.ranks or effects.row_windows:
-                    return False
+            if isinstance(node, Project) and not self.project_effects[node.id].preserves_input_order(node):
+                return False
             node = self.nodes[node.input]
         if isinstance(node, Sort):
             return True
@@ -123,7 +124,8 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
         for child in plan_node_inputs(parent):
             parents[child].add(parent.id)
     frozen_parents = {node_id: frozenset(items) for node_id, items in parents.items()}
-    _reject_correlated_limit_fanout(snapshot, nodes, frozen_parents)
+    effects = {node.id: _project_effects(node) for node in snapshot.plan.nodes if isinstance(node, Project)}
+    _reject_correlated_limit_fanout(snapshot, nodes, frozen_parents, effects)
     producers, consumers = _decimal_sum_state_lineages(snapshot, nodes, frozen_parents)
 
     by_consumer: dict[str, list[Subplan]] = {}
@@ -174,10 +176,7 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
         consumers,
         MappingProxyType({key: tuple(value) for key, value in by_consumer.items()}),
         MappingProxyType(outer_binds),
-        MappingProxyType({
-            node.id: _project_effects(node)
-            for node in snapshot.plan.nodes if isinstance(node, Project)
-        }),
+        MappingProxyType(effects),
         MappingProxyType(closed_inputs),
     )
 
@@ -271,6 +270,7 @@ def _reject_correlated_limit_fanout(
     snapshot: Snapshot,
     nodes: Mapping[str, PlanNode],
     parents: Mapping[str, frozenset[str]],
+    project_effects: Mapping[str, ProjectEffects],
 ) -> None:
     """Fail closed when two Limit branches observe one latent stream order."""
 
@@ -283,7 +283,9 @@ def _reject_correlated_limit_fanout(
             node = nodes[node_id]
             if isinstance(node, Sort):
                 result = True
-            elif isinstance(node, (Project, Filter, OuterBind, Limit)):
+            elif isinstance(node, Project):
+                result = project_effects[node.id].preserves_input_order(node) and has_sequence(node.input)
+            elif isinstance(node, (Filter, OuterBind, Limit)):
                 result = has_sequence(node.input)
             else:
                 result = False
