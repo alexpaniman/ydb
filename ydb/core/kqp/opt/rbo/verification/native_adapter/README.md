@@ -97,6 +97,13 @@ NULL status and value under the scalar encoder. This can establish equality
 even when another expression in the query can fail, because every consumer
 makes the same evaluation requests. A receipt with observation kind
 `bag_and_sequence` establishes both and requires no symbolic input rows.
+Type annotation passes can add columns to a recorded row or fill a missing
+lambda type. For these pairs the interpreter independently derives both
+operator schemas and checks the types of every named member read by a
+retyped row argument. The comparison retains lambda ownership, argument
+order, guard evaluation and the exact native types of shared row fields.
+A closed division of two finite normal Double literals can also be compared
+when its correctly rounded result is normal. The check compares all 64 bits.
 Changes to a consumer or to the folded value go through the ordinary pair
 verifier. The separate `native_archive_identity` method compares the SHA-256
 digests of already admitted before and after archives. A rule event can leave
