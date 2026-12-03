@@ -1117,7 +1117,7 @@ def _split_scalar_groups(before, after, row_bound):
             and all(e.kind in {"broadcast", "map", "union_all"} for e in graph.edges if e.consumer not in consumed))
 
 
-def _grouped_union_replacement(before, after, row_bound, initial_group_limit=None):
+def _grouped_union_replacement(before, after, row_bound, initial_group_limit=None, exact_avg_inputs=False):
     """Prove each padded lane as a keyed relation, including which groups exist."""
     left, right = before.snapshot, after.snapshot
     if left.plan.subplans or right.plan.subplans:
@@ -1238,7 +1238,8 @@ def _grouped_union_replacement(before, after, row_bound, initial_group_limit=Non
             # The projected lane uses the original group's input and keys.
             # Each physical branch must match those before it can use the cap.
             if proven_observation(initial, candidate, before_evaluation=True, row_bound=row_bound,
-                                  preserve_scan_order=False, schemas=schemas, initial_group_limit=initial_group_limit) != "bag":
+                                  preserve_scan_order=False, schemas=schemas, initial_group_limit=initial_group_limit,
+                                  exact_avg_inputs=exact_avg_inputs) != "bag":
                 return None
         except SnapshotError:
             return None
@@ -1307,11 +1308,11 @@ def _checked_text_endpoint(plan):
         return None
 
 
-def proves_endpoint(before, after, row_bound, *, initial_group_limit=None):
+def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact_avg_inputs=False):
     """Both inputs are validated. Row-locality, totality and headroom are checked again on the folded plan."""
     candidate = _logical_endpoint(after.snapshot, after.schemas, row_bound=row_bound)
     if candidate is None:
-        candidate = _grouped_union_replacement(before, after, row_bound, initial_group_limit)
+        candidate = _grouped_union_replacement(before, after, row_bound, initial_group_limit, exact_avg_inputs)
     if candidate is None:
         if not _split_scalar_groups(before, after, row_bound):
             return False
@@ -1324,7 +1325,7 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None):
         return False
     proved = proven_observation(before.snapshot, candidate, before_evaluation=True, row_bound=row_bound,
                                 schemas=(before.schemas, schemas), preserve_scan_order=False,
-                                initial_group_limit=initial_group_limit)
+                                initial_group_limit=initial_group_limit, exact_avg_inputs=exact_avg_inputs)
     if proved is None and _returned_scalar(before, candidate, schemas, row_bound):
         proved = "bag"
     if proved is None and before.snapshot.plan.subplans and _membership_scalars(before, after, candidate, schemas, row_bound):

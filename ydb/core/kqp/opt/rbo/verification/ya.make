@@ -13,6 +13,7 @@ PY_SRCS(
     rbo_verifier/diagnostics.py
     rbo_verifier/errors.py
     rbo_verifier/floating.py
+    rbo_verifier/integral_average.py
     rbo_verifier/group_cardinality.py
     rbo_verifier/ir.py
     rbo_verifier/join.py

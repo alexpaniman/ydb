@@ -493,6 +493,47 @@ this profile to prove through `10^18` rows. The number of possible order
 numbers still bounds repeats of a fixed item key when a scan projects the
 order number away. This proof accepts arbitrary line counts per order.
 
+### Checking the integers reaching AVG
+
+`verify-avg-inputs` checks the entire Initial-to-Final buffered result under
+a condition on the actual inputs of each reported integral AVG. The JSON
+identifies the Initial aggregate node, its input, grouping keys, argument
+column and integer type. A slot that already proves unconditionally has an
+empty list. Use the joined, filtered input to the named group when checking
+the condition, counting every copy of a value. Different groups and different
+arguments can have different distributions.
+
+```sh
+python3 -m native_adapter verify-avg-inputs --capture "$capture" --rows 1000000000000000000
+python3 -m native_adapter check-avg-group --type Int64 --counts values.jsonl
+```
+
+Each line of the counts file is a JSON pair of an integer or `null` and its
+nonnegative multiplicity. For example, these three lines represent a group
+with a quintillion non-NULL inputs and two nonzero values.
+
+```jsonl
+[0, 999999999999999998]
+[1, 1]
+[4611686018427387904, 1]
+```
+
+The checker verifies Uint64 count headroom and sufficient conditions for
+order-independent binary64 addition. It rounds each distinct integer as the
+engine does and tests bounds on proper partial sums, removing any common
+power of two. For up to eight nonzero observations it can also check every
+subbag and split. NULLs drop out of AVG. Zeros still contribute to its
+denominator. The condition applies to each group individually. A histogram
+supplied by the caller establishes the condition for the values it contains.
+
+With `--compare-reductions`, the histogram checker also evaluates two
+explicit addition trees and reports their sums and rounded means. Repeated
+doubling represents identical inputs in logarithmic space per distinct
+value. Different means demonstrate arithmetic sensitivity. Whether the
+optimizer endpoints can realize different client outcomes requires an
+endpoint check or native replay. Agreement of the two examples alone leaves
+the admission verdict unaffected.
+
 ### Checking a limit on the rows reaching a group
 
 The following command checks the original Q17 endpoint assuming at most two
