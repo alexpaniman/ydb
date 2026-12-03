@@ -1,5 +1,6 @@
 """Pair all result slots of a completed Final capture on one shared database."""
 
+from dataclasses import replace
 from pathlib import Path
 import argparse
 import json
@@ -66,10 +67,12 @@ def check_input_condition(arguments, load_endpoint, command):
     group_rows = command == "verify-group-bound"
     if group_rows:
         parser.add_argument("--max-group-rows", type=int, required=True)
-    if command == "verify-concat-inputs":
+    source_check = command in {"verify-concat-inputs", "verify-scalar-lookups"}
+    if source_check:
         parser.add_argument("--source-utf8-csv", nargs=2, action="append", default=[], metavar=("TABLE", "FILE"),
                             help="check the required source fields in a complete plain UTF-8 table export (repeatable for shards)")
         parser.add_argument("--csv-delimiter", default=",", help="source file field delimiter (default: comma)")
+    if command == "verify-concat-inputs":
         parser.add_argument("--csv-size-only", action="store_true",
                             help="prove for any valid source shard with the given header and file size, without scanning records")
     parser.add_argument("--construction-timeout-ms", type=int, default=10000)
@@ -95,8 +98,19 @@ def check_input_condition(arguments, load_endpoint, command):
         with _construction_deadline(options.construction_timeout_ms):
             pairs, metadata = load_capture(options.capture, load_endpoint)
             report.update(metadata)
-            bound = resolve_table_bounds(options.rows, options.table_rows, _union_catalog(pairs), options.integer_range,
+            catalog = _union_catalog(pairs)
+            bound = resolve_table_bounds(options.rows, options.table_rows, catalog, options.integer_range,
                                          options.determines, options.max_text_bytes, options.max_key_rows, options.max_decimal_abs_sum)
+            if command == "verify-scalar-lookups" and options.source_utf8_csv:
+                from .source_csv import source_paths
+                shards = source_paths(options.source_utf8_csv, catalog, set(), "--source-utf8-csv")
+                # A valid raw shard has at least one separator byte per data
+                # record. Check the actual counts against these caps after the
+                # proof, including when a file changes after this stat.
+                caps = dict(bound.caps)
+                for table, paths in shards.items():
+                    caps[table] = min(caps.get(table, bound.default), sum(p.stat().st_size for p in paths))
+                bound = replace(bound, caps=caps)
             report.update(bound_json(bound))
             if command == "verify-avg-inputs":
                 slots = verify_average_inputs(pairs, bound)
@@ -117,18 +131,22 @@ def check_input_condition(arguments, load_endpoint, command):
             report["status"] = "VERIFIED_BOUNDED_CONDITIONAL" if all(s["proved"] for s in slots) else "UNKNOWN"
             if premise is not None and all(s["proved"] and s[premise] == [] for s in slots):
                 report["status"] = "VERIFIED_BOUNDED"
-        if (command == "verify-concat-inputs" and options.source_utf8_csv
+        if (source_check and options.source_utf8_csv
                 and report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL"}):
-            from .concat_csv import check_source_files
-            checked = check_source_files(options.source_utf8_csv, slots, _union_catalog(pairs), bound,
-                                         options.csv_delimiter, size_only=options.csv_size_only)
+            if command == "verify-scalar-lookups":
+                from .scalar_csv import check_scalar_files
+                checked = check_scalar_files(options.source_utf8_csv, slots, pairs, catalog, bound, options.csv_delimiter)
+            else:
+                from .concat_csv import check_source_files
+                checked = check_source_files(options.source_utf8_csv, slots, catalog, bound,
+                                             options.csv_delimiter, size_only=options.csv_size_only)
             report["source_csv_check"] = checked
             if not checked["satisfied"]:
                 report["status"] = "UNKNOWN"
             elif any((options.integer_range, options.determines, options.max_text_bytes,
                       options.max_key_rows, options.max_decimal_abs_sum)):
                 report["status"] = "VERIFIED_BOUNDED_CONDITIONAL"
-            elif options.csv_size_only:
+            elif command == "verify-concat-inputs" and options.csv_size_only:
                 report.update(status="VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS", scope="buffered_results_with_csv_size_limits")
             else:
                 report.update(status="VERIFIED_BOUNDED_FOR_SOURCE_CSV", scope="buffered_results_with_csv_source_tables")
