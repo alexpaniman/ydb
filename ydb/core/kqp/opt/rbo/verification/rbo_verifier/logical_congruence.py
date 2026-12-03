@@ -790,6 +790,22 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         return total(source.columns[name], bound)
 
     def call(expr, args, input_schema=None):
+        if before_evaluation and expr.kind in {"lt", "lte", "gt", "gte"}:
+            left, right = args
+            if left in literals and right not in literals:
+                reverse = {"lt": "gt", "lte": "gte", "gt": "lt", "gte": "lte"}
+                if literals[left].result_type in INTEGER_TYPES and equality_types.get(right) in INTEGER_TYPES:
+                    expr, args = replace(expr, kind=reverse[expr.kind]), (right, left)
+            field, literal = args
+            key_type = equality_types.get(field)
+            value = literals.get(literal)
+            if (field not in literals and key_type in INTEGER_TYPES and value is not None
+                    and value.result_type in INTEGER_TYPES and value.result_type != key_type):
+                low, end = integer_bounds(key_type)
+                if low <= value.value < end:
+                    # Ordinary integer comparisons use mathematical values.
+                    # A physical key range may carry the literal at key width.
+                    args = field, call(replace(value, result_type=key_type), ())
         if expr.kind == "eq":
             args = tuple(sorted(args))
         key = intern(("call", replace(expr, args=()), args))
@@ -1075,7 +1091,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             components.setdefault(b, b)
             x, y = sorted((leader(a), leader(b)))
             components[y] = x
-        if len(ordinary) < 2:
+        if not ordinary:
             return rows
         groups = defaultdict(list)
         for x in components:
@@ -1086,6 +1102,24 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             # when several columns equal the same literal.
             root = min((x for x in group if x in literals), default=root)
             terms.update(call(Expr("eq"), (root, x)) for x in group if x != root or len(group) == 1)
+        if before_evaluation:
+            # A SQL-TRUE equality makes every member present and equal.
+            # RBO can push one interval into several scans. Retain the
+            # same range on each member for both equality and row bounds.
+            ranges = set()
+            for predicate in rows.predicates & comparisons.keys():
+                op, args = comparisons[predicate]
+                if op.kind not in {"lt", "lte", "gt", "gte"}:
+                    continue
+                field, literal = args
+                if (field in components and equality_types[field] in INTEGER_TYPES
+                        and literal in literals and literals[literal].result_type in INTEGER_TYPES):
+                    ranges.add((leader(field), replace(op, args=()), literal))
+            # Keep all original predicates when a large equality class
+            # would expand a compact set of filters quadratically.
+            if sum(len(groups[root]) for root, _, _ in ranges) <= 256:
+                for root, op, literal in ranges:
+                    terms.update(call(op, (field, literal)) for field in groups[root] if field not in literals)
         return replace(rows, predicates=(rows.predicates - ordinary) | terms)
 
     def separate_field_predicates(domain, fields):
