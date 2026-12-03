@@ -36,9 +36,6 @@ def prepare_inputs(work, query, seed=None):
     statements = {name: ddl for ddl, name in re.findall(
         r"(CREATE TABLE `/Root/test/ds/(\w+)` \([^;]*\));", schema
     )}
-    (work / "schema.yql").write_text("\n".join(
-        statements[name] + storage for name in dict.fromkeys(tables)
-    ))
     if query == "inventory-variance":
         sql_file = HERE / "inventory_variance_threshold.yql"
     elif query == "q17-threshold":
@@ -46,6 +43,11 @@ def prepare_inputs(work, query, seed=None):
     else:
         sql_file = BENCHMARK / f"yql-tpcds/{query.split('-')[0]}.yql"
     sql = sql_file.read_text()
+    # Q35 also reads the empty catalog_sales table.
+    tables.extend(name for name in re.findall(r"`(\w+)`", sql) if name in statements)
+    (work / "schema.yql").write_text("\n".join(
+        statements[name] + storage for name in dict.fromkeys(tables)
+    ))
     if query == "q13-positive":
         sql = sql.rstrip().removesuffix(";") + "\nHAVING Avg(ss_quantity) > 0.0;\n"
     (work / "query.yql").write_text("PRAGMA TablePathPrefix = '/Root/test/ds';\n" + sql)
@@ -90,7 +92,7 @@ def run(work, query, enabled, seed=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("query", choices=("q13", "q13-positive", "q17", "q17-threshold", "q39",
+    parser.add_argument("query", choices=("q13", "q13-positive", "q17", "q17-threshold", "q35", "q39",
                                           "inventory-variance", "clickbench-avg-threshold"))
     parser.add_argument("output", type=Path, help="new directory for both plans, full results and logs")
     parser.add_argument("--seed", type=Path, help="use these benchmark table UPSERTs in both runs")
