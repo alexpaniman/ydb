@@ -2,6 +2,8 @@
 
 #include <ydb/core/kqp/opt/rbo/verification/semantic_snapshot.h>
 
+#include <library/cpp/json/json_value.h>
+
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -35,6 +37,7 @@ void ValidateFinalCapture(const TVector<TRBOSemanticSnapshotBoundaryResultV1>& b
 
 TStringBuf StatusName(ECaptureStatus status) noexcept;
 TStringBuf EventKindName(ERBOTransformationEventKindV1 kind);
+NJson::TJsonValue SerializeEvents(const TVector<TRBOTransformationEventV1>& events);
 TString RenderManifest(const TCaptureOutput& capture);
 
 // These deliberately mirror benchmark_ut input preparation byte-for-byte.

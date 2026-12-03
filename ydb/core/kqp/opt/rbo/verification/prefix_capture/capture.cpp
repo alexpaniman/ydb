@@ -231,6 +231,19 @@ TStringBuf EventKindName(ERBOTransformationEventKindV1 kind) {
     ythrow yexception() << "capture has an unknown transformation event kind";
 }
 
+NJson::TJsonValue SerializeEvents(const TVector<TRBOTransformationEventV1>& history) {
+    NJson::TJsonValue events(NJson::JSON_ARRAY);
+    for (const auto& event : history) {
+        NJson::TJsonValue item(NJson::JSON_MAP);
+        item["ordinal"] = event.Ordinal;
+        item["kind"] = TString(EventKindName(event.Kind));
+        item["stage"] = event.Stage;
+        item["name"] = event.Name;
+        events.AppendValue(std::move(item));
+    }
+    return events;
+}
+
 TString RenderManifest(const TCaptureOutput& capture) {
     ValidateOutput(capture);
 
@@ -240,16 +253,7 @@ TString RenderManifest(const TCaptureOutput& capture) {
     root["status"] = TString(StatusName(capture.Status));
     root["initial_snapshot"] = TString(InitialSnapshotName);
 
-    NJson::TJsonValue events(NJson::JSON_ARRAY);
-    for (const auto& event : capture.Events) {
-        NJson::TJsonValue item(NJson::JSON_MAP);
-        item["ordinal"] = event.Ordinal;
-        item["kind"] = TString(EventKindName(event.Kind));
-        item["stage"] = event.Stage;
-        item["name"] = event.Name;
-        events.AppendValue(std::move(item));
-    }
-    root["events"] = std::move(events);
+    root["events"] = SerializeEvents(capture.Events);
 
     switch (capture.Status) {
         case ECaptureStatus::PrefixCaptured:
