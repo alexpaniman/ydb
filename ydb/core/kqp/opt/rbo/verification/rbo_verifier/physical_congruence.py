@@ -108,6 +108,22 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
     routes = {}
     locations = {n: stage.id for stage in graph.stages for n in stage.nodes}
     inputs = {stage.id: stage_input_slots(snapshot.plan, stage) for stage in graph.stages}
+    # A serial gather with one producer task transports that task's sequence
+    # unchanged. Client limits and result projections can occupy a separate
+    # final stage after the global merge and SQL LIMIT/OFFSET.
+    by_id = graph.stage_map()
+    incoming_edges = {(e.consumer, e.consumer_input): e for e in graph.edges}
+    outgoing_count = Counter(e.producer for e in graph.edges)
+    terminal_stages = {graph.root_stage}
+    stage = by_id[graph.root_stage]
+    while (len(stage.inputs) == 1 and tasks[stage.id] == 1
+           and all(isinstance(nodes[n], (Project, Limit)) for n in stage.nodes)):
+        edge = incoming_edges[stage.id, 0]
+        if (edge.kind != "union_all" or edge.parallel or tasks[edge.producer] != 1
+                or outgoing_count[edge.producer] != 1):
+            break
+        terminal_stages.add(edge.producer)
+        stage = by_id[edge.producer]
     for edge in graph.edges:
         parent, index, producer = inputs[edge.consumer][edge.consumer_input]
         if edge.kind == "broadcast":
@@ -277,6 +293,8 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
                         return True
         return False
 
+    terminal_sorts = {source for source, stage in merged_sources if stage in terminal_stages
+                      and merged_sort(nodes[source], stage)}
     redundant = set()
     if schemas is not None:
         for top in snapshot.plan.nodes:
@@ -340,15 +358,15 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
             if count > 1 and not distributed_join(node):
                 return None
         elif isinstance(node, Sort):
-            if count > 1 or locations[node.id] != graph.root_stage:
-                if not merged_sort(node, graph.root_stage):
+            if count > 1 or locations[node.id] not in terminal_stages:
+                if node.id not in terminal_sorts:
                     return None
                 node = replace(node, limit=None)
             node = replace(node, phase="undefined")
         elif isinstance(node, Limit):
             if node.ensure_at_most_one:
                 return None
-            if count != 1 or locations[node.id] != graph.root_stage:
+            if count != 1 or locations[node.id] not in terminal_stages:
                 # Zero is order-insensitive but still removes every row.
                 source = nodes[node.input]
                 while isinstance(source, Limit) and source.offset is None and not source.ensure_at_most_one:

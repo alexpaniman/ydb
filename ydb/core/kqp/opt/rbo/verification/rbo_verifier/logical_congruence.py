@@ -1690,12 +1690,16 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             source = visit(node.input)
             count = node.count
             if source.limit is not None:
+                # An outer client prefix at least as large as the SQL slice
+                # retains it in full, including any earlier offset.
+                prior = literals[source.limit[0]]
+                if node.offset is None and count.value >= prior.value:
+                    return source
                 inner = nodes[node.input]
                 if (not isinstance(inner, Limit) or inner.offset is not None or node.offset is not None
                         or inner.count.kind != "literal" or count.kind != "literal"):
                     raise _OutsideAlgebra
                 # Composing two adjacent prefixes keeps the shorter one.
-                prior = literals[source.limit[0]]
                 count = min((prior, count), key=lambda literal: literal.value)
             rows = replace(source, limit=(scalar(count, {}), scalar(node.offset, {}) if node.offset else None))
         else:
