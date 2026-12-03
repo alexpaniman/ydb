@@ -497,6 +497,25 @@ gave the same row-membership difference. The verifier proved this variant at
 one row per table and reached its 12-second construction deadline at two.
 [Generated query](runtime_ut/tpcds_q17_threshold.yql)
 
+### Six and seven joined quantities in Q17
+
+When each of the three quantity columns contains only 2, 3 or NULL, the
+complete Q17 result proves through six joined rows per group and up to
+`10^18` rows per table. The verifier checks every permitted histogram and
+every binary64 row update and partial merge. The same proof follows from
+base-table limits of two store sales per item, three catalog sales per item
+and billing customer, and one item per business ID.
+
+On 128 items with six joined rows each, all 100 returned rows had the same
+store-sale deviation under new RBO and legacy. Each group contained five
+twos and one three. With six twos and one three, new RBO returned
+0.3779644730092272 in 34 groups, 0.37796447300922725 in 57, and
+0.3779644730092273 in nine. Legacy returned the lower two values in 33
+and 67 groups. The counts and means agreed. All three deviations fall in
+the range predicted before execution. Both optimizers exhibit order
+sensitivity on this seven-row histogram.
+[Histogram and endpoint checks](native_adapter/README.md#checking-sample-standard-deviation-and-avg-together)
+
 ### Bounded Q17 and Q39 replays with 4,096 item groups
 
 Limiting the number of contributors per group proves the original Q17 and
@@ -1331,7 +1350,7 @@ SQL used these rows, the observed date-dimension rows, all 18,000 item keys
 and five warehouses, with new RBO enabled and optimizer fallback disabled.
 Both returned 146 rows in the first result and seven in the second. An
 independent check of the integer sample moments agreed on every returned key.
-The two executions differed in 20 first-result coefficients. All seven
+The two executions differed in 21 coefficients across 20 first-result rows. All seven
 second-result rows agreed.
 
 For warehouse 1 and item 3032, the April quantities were 88, 778, 868,
@@ -1343,6 +1362,22 @@ coefficients each time, with their assignment to shuffle modes reversed
 on the smaller input. Four executions using the same legacy optimizer
 configuration also produced both values.
 [Replay seed](runtime_ut/tpcds_q39_sf1_seed.yql)
+
+Checking every reduction of each of the 90,000 observed inventory groups
+fixes the exact output keys in both results. No coefficient range crosses
+a membership threshold in a way that changes either join. In the first
+result 99 of 146 rows can vary in a coefficient, and in the second four of
+seven can vary. Every observed coefficient lies within its predicted
+range. The widest range spans two binary64 ULPs.
+
+Of the full groups, 29,752 have a unique sample deviation and 60,248 have
+several. Selecting a largest subbag with a unique deviation from each
+group retained 341,308 of the 405,000 input rows. The complete endpoint
+proof applies to this selected dataset. The original two Q39 statements
+returned 259 and seven rows. Every key, mean and coefficient matched the
+independently computed result, and the two native shuffle configurations
+returned byte-identical output. Selection changes the inventory and can
+change which rows qualify.
 
 ## Q17 on TPC-DS SF1 sales and returns
 
