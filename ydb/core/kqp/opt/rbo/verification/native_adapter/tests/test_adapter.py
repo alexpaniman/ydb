@@ -263,6 +263,22 @@ class AdapterTest(unittest.TestCase):
         terms = [*both["args"], last]
         self.assertEqual([(t["kind"], t["right"]["value"]) for t in terms], [("gte", 1), ("lt", 3), ("eq", 10)])
         self.assertEqual([t["left"]["column"] for t in terms], ["private"] * 3)
+        # RangeFor casts its operand to the key type. Out-of-domain
+        # integers select the entire required key domain or none of it.
+        original = list(reader.archive.expressions[point]["children"])
+        for op, kind, n, expected in (("==", "Uint64", 7, None), ("<", "Uint64", 2**31, True),
+                                      (">=", "Uint64", 2**31, False), ("===", "Uint64", 2**31, False),
+                                      (">", "Int64", -2**31 - 1, True), ("<=", "Int64", -2**31 - 1, False)):
+            operand = f.call(kind, [f.expr("Atom", str(n))], data_type(kind))
+            changed = Lowerer(NativeArchive(copy.deepcopy(f.raw)))
+            term = changed.archive.expressions[point]
+            changed.archive.expressions[term["children"][0]]["content_hex"] = hx(op)
+            term["children"] = [original[0], operand, original[2]]
+            result = column_range(changed, read, scan, table)["args"][1]
+            if expected is None:
+                self.assertEqual((result["kind"], result["right"]["type"], result["right"]["value"]), ("eq", "Int32", 7))
+            else:
+                self.assertEqual(result, {"kind": "literal", "type": "Bool", "value": expected})
         table["primary_key"] = ["x"]
         with self.assertRaisesRegex(AdapterError, "physical range key"):
             column_range(reader, read, scan, table)
@@ -333,6 +349,16 @@ class AdapterTest(unittest.TestCase):
                 end["children"] = bad
                 column_range(prefix_reader, composite, scan, composite_table)
         end["children"] = [empty32, empty64, flag]
+        # A non-point first component crosses the full suffix with its
+        # strict lower and inclusive upper endpoint flags intact.
+        interval = call("RangeIntersect", call("RangeFor", f.expr("Atom", ">"), f.literal(3), desc),
+                        call("RangeFor", f.expr("Atom", "<="), f.literal(9), desc))
+        ranged = copy.deepcopy(composite)
+        ranged["fields"]["range_point_prefix_len"] = 0
+        root = call("RangeFinalize", call("RangeMultiply", cap, call("RangeUnion", call("RangeMultiply", cap, interval, suffix))))
+        next(role for role in ranged["expressions"] if role["role"] == "ranges")["root"] = root
+        selected = column_range(Lowerer(NativeArchive(f.raw)), ranged, scan, composite_table)
+        self.assertEqual([(t["kind"], t["right"]["value"]) for t in selected["args"]], [("gt", 3), ("lte", 9)])
         optional = next(e for e in f.expressions if e["content_hex"] == hx("OptionalType"))
         optional["type"] = None
         self.assertEqual(column_range(reader, read, scan, table), result)
