@@ -3281,6 +3281,25 @@ class ExistsSubplanSolverTest(unittest.TestCase):
         self.assertEqual(result.status, "COUNTEREXAMPLE")
         self.assertIsNotNone(result.witness)
 
+    def test_computed_probe_with_three_outer_columns_matches_semi_and_anti_join(self):
+        for negate, join_kind in ((False, "left_semi"), (True, "left_anti")):
+            before = _two_dependency_exists_snapshot(negate=negate)
+            before["schema"]["tables"][0]["columns"].append({"name": "z", "type": "Int64", "nullable": True})
+            before["plan"]["nodes"][0]["columns"].append({"source": "z", "output": "outer.z"})
+            desc = before["plan"]["subplans"][0]
+            desc["dependencies"].append("outer.z")
+            comparison = {"kind": "gt", "left": {"kind": "column", "column": "inner.ne_key"},
+                          "right": {"kind": "column", "column": "outer.ne_key"}}
+            fallback = _equality("outer.z", "inner.ne_key", null_safe=True)
+            desc["predicate"]["args"][1] = {"kind": "or", "args": [comparison, fallback]}
+            with self.subTest(join_kind=join_kind):
+                self.assertEqual(self._solve(before, _lower_exists_snapshot(before, join_kind)).status, "VERIFIED_BOUNDED")
+                changed = _lower_exists_snapshot(before, join_kind)
+                changed["plan"]["nodes"][-1]["predicate"]["args"][1] = comparison
+                witness = self._solve(before, changed, row_bound=1)
+                self.assertEqual(witness.status, "COUNTEREXAMPLE")
+                self.assertIsNotNone(witness.witness)
+
 
 class InSubplanEvaluationTest(unittest.TestCase):
     @staticmethod
@@ -4597,7 +4616,7 @@ class ExistsSubplanValidationTest(unittest.TestCase):
             (
                 ["outer.x", "outer.y", "outer.z"],
                 _literal("Bool", True),
-                "at most two outer dependencies",
+                "outer column 'outer.y' is not available",
             ),
         ):
             with self.subTest(message=message):
@@ -4619,7 +4638,7 @@ class ExistsSubplanValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(SnapshotError, "duplicate name 'outer.x'"):
             parse_snapshot(raw)
 
-    def test_two_dependency_correlation_shape_is_exact(self):
+    def test_total_scan_predicates_and_correlations_over_complex_inputs(self):
         def mutation(mutator):
             raw = _two_dependency_exists_snapshot()
             descriptor = raw["plan"]["subplans"][0]
@@ -4717,8 +4736,16 @@ class ExistsSubplanValidationTest(unittest.TestCase):
         )
         for mutate, message in cases:
             with self.subTest(message=message):
+                raw = mutation(mutate)
+                parse_snapshot(raw)
+                # The wider predicate contract shares only an immutable scan.
+                # More general input trees retain their direct-correlation checks.
+                descriptor = raw["plan"]["subplans"][0]
+                raw["plan"]["nodes"].append({"id": "inner_filter", "op": "filter", "input": descriptor["root"],
+                                             "predicate": _literal("Bool", True)})
+                descriptor["root"] = "inner_filter"
                 with self.assertRaisesRegex(SnapshotError, message):
-                    parse_snapshot(mutation(mutate))
+                    parse_snapshot(raw)
 
     def test_two_dependency_correlation_schemas_are_exact(self):
         raw = _two_dependency_exists_snapshot()
@@ -4742,7 +4769,7 @@ class ExistsSubplanValidationTest(unittest.TestCase):
         ] = "inner.missing"
         with self.assertRaisesRegex(
             SnapshotError,
-            "is not produced by the subplan root",
+            "column 'inner.missing' is not available",
         ):
             parse_snapshot(raw)
 
@@ -4753,7 +4780,9 @@ class ExistsSubplanValidationTest(unittest.TestCase):
             if column["name"] == "inner_ne"
         )
         inner_ne["type"] = "Uint64"
-        with self.assertRaisesRegex(SnapshotError, "types must match exactly"):
+        parse_snapshot(raw)
+        inner_ne["type"] = "String"
+        with self.assertRaisesRegex(SnapshotError, "type mismatch"):
             parse_snapshot(raw)
 
         raw = _two_dependency_exists_snapshot()
@@ -4765,41 +4794,23 @@ class ExistsSubplanValidationTest(unittest.TestCase):
         inner_ne["nullable"] = False
         parse_snapshot(raw)
 
-    def test_correlation_requires_one_plain_outer_inner_column_equality(self):
-        for predicate, message in (
-            (_literal("Bool", True), "dependency-bearing conjunct"),
-            (
-                {
-                    "kind": "and",
-                    "args": [
-                        _equality("outer.x", "inner.x"),
-                        _equality("outer.x", "inner.x"),
-                    ],
-                },
-                "exactly one dependency-bearing conjunct",
-            ),
-            (
-                _equality("outer.x", "inner.x", null_safe=True),
-                "non-null-safe column equality",
-            ),
-            (
-                _equality("inner.x", "inner.x"),
-                "dependency-bearing conjunct",
-            ),
-            (
-                _equality("outer.x", "missing"),
-                "is not produced by the subplan root",
-            ),
+    def test_closed_exists_scan_accepts_total_typed_predicates(self):
+        for predicate in (
+            _literal("Bool", True),
+            {"kind": "and", "args": [_equality("outer.x", "inner.x"), _equality("outer.x", "inner.x")]},
+            _equality("outer.x", "inner.x", null_safe=True),
+            _equality("inner.x", "inner.x"),
         ):
-            with self.subTest(message=message):
+            with self.subTest(predicate=predicate):
                 raw = _exists_snapshot()
                 raw["plan"]["subplans"][0]["predicate"] = predicate
-                with self.assertRaisesRegex(SnapshotError, message):
-                    parse_snapshot(raw)
+                parse_snapshot(raw)
 
         raw = _exists_snapshot()
         raw["schema"]["tables"][0]["columns"][1]["type"] = "Uint64"
-        with self.assertRaisesRegex(SnapshotError, "types must match exactly"):
+        parse_snapshot(raw)
+        raw["plan"]["subplans"][0]["predicate"] = _equality("outer.x", "missing")
+        with self.assertRaisesRegex(SnapshotError, "column 'missing' is not available"):
             parse_snapshot(raw)
 
     def test_consumer_and_error_outcome_shapes_fail_closed(self):

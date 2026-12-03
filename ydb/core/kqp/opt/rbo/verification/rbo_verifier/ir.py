@@ -445,7 +445,7 @@ class ScalarSubplan:
 
 @dataclass(frozen=True, slots=True)
 class ExistsSubplan:
-    """One uncorrelated or deliberately narrow correlated EXISTS binding."""
+    """EXISTS over a closed input, with an optional predicate bound per outer row."""
 
     binding: str
     root: str
@@ -1891,11 +1891,6 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
         _fail(f"{path}.type", "an EXISTS binding must have type 'Bool'")
     if nullable:
         _fail(f"{path}.nullable", "an EXISTS binding must be non-nullable")
-    if len(dependencies) > 2:
-        _fail(
-            f"{path}.dependencies",
-            "EXISTS supports at most two outer dependencies",
-        )
     predicate = (
         None
         if obj["predicate"] is None
@@ -4065,6 +4060,30 @@ def _validate_positive_nullable_in_binding(
         )
 
 
+def _closed_probe_scan(root, nodes, virtual_columns):
+    """A closed base scan and aliases can be shared by every outer invocation."""
+    source = nodes[root]
+    while isinstance(source, Project) and all(
+        c.expression.kind == "column" and not c.error_on_null and not c.require_total
+        and c.require_at_most_one is None for c in source.columns
+    ) and source.id not in virtual_columns:
+        source = nodes[source.input]
+    return isinstance(source, Scan) and source.pushed_limit is None and source.predicate is None
+
+
+def _total_probe_expression(expression):
+    pending = [expression]
+    while pending:
+        term = pending.pop()
+        if term.kind not in {"column", "literal", "null", "eq", "lt", "lte", "gt", "gte",
+                             "and", "or", "not", "exists", "if", "if_present", "bound"} and not (
+            term.kind in {"add", "sub", "mul", "cast_integral", "widen_integral"} and term.result_type in INTEGER_TYPES
+        ):
+            return False
+        pending.extend(term.args)
+    return True
+
+
 def _direct_correlation(
     predicate: Expr,
     dependency: str,
@@ -4330,11 +4349,6 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
 
         if isinstance(subplan, ExistsSubplan):
             _unique(subplan.dependencies, f"{path}.dependencies")
-            if len(subplan.dependencies) > 2:
-                _fail(
-                    f"{path}.dependencies",
-                    "EXISTS supports at most two outer dependencies",
-                )
             if bool(subplan.dependencies) != (subplan.predicate is not None):
                 _fail(
                     f"{path}.predicate",
@@ -5329,9 +5343,12 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 outer_schema = schemas[consumer.input]
                 predicate = subplan.predicate
                 predicate_schema = dict(schema)
+                total_scan_predicate = _closed_probe_scan(subplan.root, nodes, virtual_columns) and _total_probe_expression(predicate)
+                if not total_scan_predicate and len(subplan.dependencies) > 2:
+                    _fail(f"{path}.dependencies", "EXISTS over this input supports at most two outer dependencies")
                 correlations: list[tuple[str, str]] = []
                 two_dependencies = len(subplan.dependencies) == 2
-                if two_dependencies:
+                if two_dependencies and not total_scan_predicate:
                     for conjunct in _conjuncts(predicate):
                         columns = expression_columns(conjunct)
                         if sum(
@@ -5355,6 +5372,9 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                             f"{path}.dependencies",
                             f"outer column {dependency!r} collides with an inner column",
                         )
+                    predicate_schema[dependency] = outer_column
+                    if total_scan_predicate:
+                        continue
                     comparison_kind, inner_column = _direct_correlation(
                         predicate,
                         dependency,
@@ -5370,9 +5390,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                             f"{path}.predicate",
                             "EXISTS correlation column types must match exactly",
                         )
-                    predicate_schema[dependency] = outer_column
                     correlations.append((comparison_kind, inner_column))
-                if two_dependencies:
+                if two_dependencies and not total_scan_predicate:
                     if {kind for kind, _inner in correlations} != {"eq", "ne"}:
                         _fail(
                             f"{path}.predicate",
@@ -5428,32 +5447,20 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 # A closed scan of immutable rows is the same input for each probe.
                 # A limit, a throwing projection or a nested binding could require a
                 # fresh outcome for each consumer row and may not be shared this way.
-                source = nodes[subplan.root]
-                while isinstance(source, Project) and all(
-                    c.expression.kind == "column" and not c.error_on_null and not c.require_total
-                    and c.require_at_most_one is None for c in source.columns
-                ) and source.id not in virtual_columns:
-                    source = nodes[source.input]
-                if not isinstance(source, Scan) or source.pushed_limit is not None or source.predicate is not None:
+                if not _closed_probe_scan(subplan.root, nodes, virtual_columns):
                     _fail(f"{path}.root", "correlated IN requires an unfiltered scan with column aliases")
                 deps = set(subplan.dependencies)
                 if not deps <= outer_schema.keys() or not deps.isdisjoint(schema):
                     _fail(f"{path}.dependencies", "missing or shadowed outer IN dependency")
                 scope = {k: outer_schema[k] for k in deps} | schema
-                pending = [subplan.predicate]
+                expressions = [subplan.predicate]
                 if subplan.element is not None:
                     element = _infer_expr(subplan.element, scope, f"{path}.element", binary64_mode=binary64_mode)
                     if element != expected_output.value_type:
                         _fail(f"{path}.element", "correlated IN element disagrees with the declared output")
-                    pending.append(subplan.element)
-                while pending:
-                    term = pending.pop()
-                    pure = term.kind in {"column", "literal", "null", "eq", "lt", "lte", "gt", "gte",
-                                         "and", "or", "not", "exists", "if", "if_present", "bound"}
-                    if not pure and not (term.kind in {"add", "sub", "mul", "cast_integral", "widen_integral"}
-                                         and term.result_type in INTEGER_TYPES):
-                        _fail(f"{path}.predicate", "correlated IN requires a total scalar predicate")
-                    pending.extend(term.args)
+                    expressions.append(subplan.element)
+                if not all(_total_probe_expression(term) for term in expressions):
+                    _fail(f"{path}.predicate", "correlated IN requires a total scalar predicate")
                 if _infer_expr(subplan.predicate, scope, f"{path}.predicate", binary64_mode=binary64_mode).name != BOOL:
                     _fail(f"{path}.predicate", "correlated IN predicate must be Boolean")
             actual_lookup = outer_schema.get(subplan.lookup.column)

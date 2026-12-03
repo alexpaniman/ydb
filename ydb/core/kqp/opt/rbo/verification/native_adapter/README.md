@@ -935,3 +935,12 @@ zero values. Total integral expressions may also use the outer row in both
 the predicate and the returned value. The bounded evaluator shares the closed
 inner scan and charges the existing outer-by-inner pair budget. A structural
 proof over the two input bags avoids allocating those pairs when it applies.
+
+For EXISTS and NOT EXISTS over a closed scan, the verifier evaluates a typed
+Boolean predicate on each outer and inner row pair. It admits multiple outer
+columns, inequalities, disjunctions, null-safe comparisons and total integral
+expressions. Only TRUE makes an inner row a match. FALSE and NULL both leave
+the probe looking for another row. The same semantics apply when the query
+returns the Boolean as a result column. Inner limits, throwing projections
+and nested bindings require separate treatment because the outcome may depend
+on the particular outer row.
