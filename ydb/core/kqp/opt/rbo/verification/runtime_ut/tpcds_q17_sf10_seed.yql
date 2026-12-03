@@ -1,0 +1,34 @@
+UPSERT INTO `/Root/test/ds/date_dim` (d_date_sk, d_date_id, d_quarter_name) VALUES
+    (2450864l, "AAAAAAAAALFGFCAA"u, "1998Q1"u),
+    (2450879l, "AAAAAAAAPLFGFCAA"u, "1998Q1"u),
+    (2450914l, "AAAAAAAACOFGFCAA"u, "1998Q2"u),
+    (2450950l, "AAAAAAAAGAGGFCAA"u, "1998Q2"u),
+    (2450969l, "AAAAAAAAJBGGFCAA"u, "1998Q2"u),
+    (2451000l, "AAAAAAAAIDGGFCAA"u, "1998Q3"u),
+    (2451048l, "AAAAAAAAIGGGFCAA"u, "1998Q3"u),
+    (2451072l, "AAAAAAAAAIGGFCAA"u, "1998Q3"u);
+
+UPSERT INTO `/Root/test/ds/item` (i_item_sk, i_item_id, i_item_desc) VALUES
+    (22042l, "AAAAAAAAKBGFAAAA"u, "International developments blame rights. Complete effects might join members. Areas ought to touch. In addition excellent strengths used to move books. Vulnerable pr"u),
+    (26455l, "AAAAAAAAHFHGAAAA"u, "Chinese, optimistic men allow in common possible, political cells; vital, major offices could make also. Nice, burning clients may make major, normal years. Legisla"u),
+    (52861l, "AAAAAAAANHOMAAAA"u, "Costly"u);
+
+UPSERT INTO `/Root/test/ds/store` (s_store_sk, s_store_id, s_state) VALUES
+    (8l, "AAAAAAAAIAAAAAAA"u, "AL"u),
+    (40l, "AAAAAAAAICAAAAAA"u, "AL"u),
+    (98l, "AAAAAAAACGAAAAAA"u, "TN"u);
+
+UPSERT INTO `/Root/test/ds/store_sales` (ss_ticket_number, ss_item_sk, ss_customer_sk, ss_sold_date_sk, ss_store_sk, ss_quantity) VALUES
+    (153641l, 52861l, 207104l, 2450879l, 40l, 52l),
+    (1141019l, 22042l, 223132l, 2450864l, 98l, NULL),
+    (2152733l, 26455l, 89730l, 2450879l, 8l, 24l);
+
+UPSERT INTO `/Root/test/ds/store_returns` (sr_ticket_number, sr_item_sk, sr_customer_sk, sr_returned_date_sk, sr_return_quantity) VALUES
+    (153641l, 52861l, 207104l, 2450914l, 8l),
+    (1141019l, 22042l, 223132l, 2450950l, 67l),
+    (2152733l, 26455l, 89730l, 2450969l, 6l);
+
+UPSERT INTO `/Root/test/ds/catalog_sales` (cs_order_number, cs_item_sk, cs_bill_customer_sk, cs_sold_date_sk, cs_quantity) VALUES
+    (93488l, 22042l, 223132l, 2451000l, 16l),
+    (131131l, 52861l, 207104l, 2451048l, 5l),
+    (159318l, 26455l, 89730l, 2451072l, 92l);
