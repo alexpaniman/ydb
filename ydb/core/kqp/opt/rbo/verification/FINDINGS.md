@@ -306,6 +306,28 @@ The result also reproduced with a nullable Boolean flag set to false. In
 controls that moved the conditional into the SELECT list or used COALESCE
 there, both optimizers reported a cardinality error on the two-row input.
 
+### Q6, Q14 and Q54 on generated calendar dimensions
+
+The original three Initial-to-Final captures verify through `10^18` rows per
+other table using the full calendar exported by YDB's TPC-DS generator at
+SF1000 and SF100000. Each calendar has 73,049 rows. Q54 also uses the store
+export (1,002 and 1,902 rows respectively). The proofs cover every result
+slot in the two-task execution model. Each file is read and hashed once per
+query, without materializing any sales joins.
+
+| Query | Filtered SF100000 calendar input | Scalar cardinality argument |
+|---|---|---|
+| Q6 | 29 days in February 2000 | All have month sequence 1201. DISTINCT emits one row. |
+| Q14 | December 16 in 1998 and 1999 | Each lookup finds exactly one row. The first result already proves unconditionally. |
+| Q54 | 31 days in March 1999 | All have month sequence 1190. Both DISTINCT expressions, month sequence plus one and plus three, are constant. |
+
+Paired native executions on the qualifying date rows with empty sales agreed
+in all three cases. Changing a single month's sequence on one qualifying row
+in Q6 or Q54 reproduced the scalar error only in new RBO. For Q14, inserting
+one December 16 row with a new primary key reproduced the error even with the
+same week sequence. The CSV check accepted each original input and declined
+all three changed inputs. [Offline replay](native_adapter/README.md#checking-calendar-lookups)
+
 ## ClickBench Q4 returns three rounded averages on four rows
 
 On the full ClickBench column-store schema with 16 shards, the original

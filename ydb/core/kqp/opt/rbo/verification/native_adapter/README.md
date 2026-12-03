@@ -429,6 +429,40 @@ values. Q54 proves through 100,000,005,000,000 rows per table. Adding
 `--table-rows /Root/test/ds/store=10000001000` extends Q54 to `10^18` for
 the other tables by bounding the join feeding its Decimal sum.
 
+A complete table export can discharge the reported lookup conditions. For
+example, the following verifies the original Q54 using the generated calendar
+and store dimensions. The remaining tables are arbitrary within the row bound.
+
+```sh
+python3 -m native_adapter verify-scalar-lookups --capture "$q54" --rows 1000000000000000000 \
+  --source-utf8-csv /Root/test/ds/date_dim "$DATA/date_dim" \
+  --source-utf8-csv /Root/test/ds/store "$DATA/store" --csv-delimiter '|'
+```
+
+Supply every shard of each named table, with a header and raw UTF-8 records.
+Integer fields use signed or unsigned decimal digits with optional leading
+sign and must fit their captured type. Empty fields and `\N` represent NULL
+in nullable integer columns. Other columns can be omitted from this evidence
+if the exported projection preserves row multiplicity. For a table used only
+for its count, any column suffices. A file digest identifies each measurement.
+
+For each matched Initial scalar the verifier follows the original scan,
+projections, filters and grouping keys. Stored integer equalities, finite IN
+lists and IS NULL can restrict the checked rows. Other conjuncts leave a
+conservative superset. For DISTINCT, equal stored argument tuples yield equal
+integer keys through addition, subtraction and multiplication. A raw lookup
+counts duplicate rows, including duplicate NULL rows. Grouped lookups count
+NULL as a key value. The scan shares equivalent conditions across bindings and
+retains at most two key tuples per lookup across all shards.
+
+The verifier uses the shard byte totals as initial row caps and checks those
+caps against the actual counts. `VERIFIED_BOUNDED_FOR_SOURCE_CSV` covers the
+whole buffered query for the supplied table exports under the captured schema
+and remaining row bounds. Additional value assumptions retain a conditional
+verdict. A failed upper bound yields `UNKNOWN`. For Q6 and Q14, the calendar
+alone gives the source proof. Q54 also uses the store cardinality at large
+bounds to control its Decimal sum.
+
 `--determines TABLE:KEY[,KEY...]=COLUMN` declares a functional dependency on
 integer columns in one base table. Present rows that agree on all key values
 must agree on the result, including whether it is NULL. A NULL in any key
