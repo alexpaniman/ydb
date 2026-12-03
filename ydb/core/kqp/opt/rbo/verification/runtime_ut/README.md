@@ -55,6 +55,11 @@ The `column_limit_boundary` control changes only the limit to 4,294,967,296
 and returns both rows. Each replay also includes the one-row input.
 The scan narrows the request to 32 bits and treats zero as an absent cap.
 
+The `ordered_column_limit_width` and `ordered_column_limit_boundary` cases
+use the same input with `ORDER BY id` and record the actual output IDs.
+Both optimizers return only ID 0 at 4,294,967,297 and IDs 0 and 1 at
+4,294,967,296 on the two-row input.
+
 ## Errors on rows discarded by TopSort
 
 Run `replay_scalar_demand.py top_payload --work /tmp/rbo-top-payload` with the

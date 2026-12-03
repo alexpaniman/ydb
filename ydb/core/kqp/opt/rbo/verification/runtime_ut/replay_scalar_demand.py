@@ -37,7 +37,12 @@ SIGNED_ZERO = {
 }
 
 
-COLUMN_LIMITS = {"column_limit_width": 2**32 + 1, "column_limit_boundary": 2**32}
+COLUMN_LIMITS = {
+    "column_limit_width": ("", 2**32 + 1),
+    "column_limit_boundary": ("", 2**32),
+    "ordered_column_limit_width": (" ORDER BY id", 2**32 + 1),
+    "ordered_column_limit_boundary": (" ORDER BY id", 2**32),
+}
 
 
 def inputs(case, count):
@@ -52,7 +57,8 @@ def inputs(case, count):
     if case in COLUMN_LIMITS:
         schema = ("CREATE TABLE outer_rows (id Int64 NOT NULL, v Int64, PRIMARY KEY (id)) "
                   "WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=1);")
-        sql = f"PRAGMA YqlSelect = 'force';\nSELECT id FROM outer_rows LIMIT {COLUMN_LIMITS[case]}ul;"
+        order, limit = COLUMN_LIMITS[case]
+        sql = f"PRAGMA YqlSelect = 'force';\nSELECT id FROM outer_rows{order} LIMIT {limit}ul;"
         values = ("(1l,0l)", "(0l,0l)")[:count]
         return schema, sql, "UPSERT INTO outer_rows (id,v) VALUES " + ",".join(values) + ";"
     if case in SIGNED_ZERO:
@@ -168,6 +174,8 @@ def replay(work, case, count, new_rbo):
     if len(bodies) != (2 if case in {"q14", "constant_variance"} else 1) or not all(body.startswith("columns {") for body in bodies):
         raise RuntimeError(f"incomplete query response in {out / 'rows.txt'}")
     result = {"rows_per_result": [len(re.findall(r"^rows \{", body, re.MULTILINE)) for body in bodies]}
+    if case in COLUMN_LIMITS and COLUMN_LIMITS[case][0]:
+        result["ids"] = [int(value) for value in re.findall(r"int64_value: (-?\d+)", rows)]
     if case == "constant_variance":
         deviation, = re.findall(r"double_value: (\S+)", bodies[0])
         result["sample_standard_deviation"] = float(deviation)
