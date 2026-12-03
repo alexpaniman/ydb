@@ -561,6 +561,15 @@ same binary64 value, monotonicity makes that value common to every present
 input. The verifier rounds both endpoints to nearest with ties to even.
 The SQL comparisons and group keys retain their original integer values.
 
+The conditional group-size check anchors its premise on the input multiset
+and grouping expressions of an Initial aggregate. It admits scans, filters,
+row-wise projections and inner or cross joins below that group. The folded
+physical plan can use the cap only for the same normalized bag and key
+set. Multiplicities, repeated scan occurrences and predicates participate
+in that identity. The cap bounds rows in each group, including those
+with NULL aggregate arguments. The ordinary endpoint check supplies no
+such premise. Each buffered result must pass the conditional check.
+
 When the lookup side can match at most one row, a left or right outer join
 preserves each occurrence of the other side. Lookup columns depend on the
 complete lookup relation and match predicate. Fixing a single preserved row

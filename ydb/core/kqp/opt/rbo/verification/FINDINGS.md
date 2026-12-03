@@ -1200,3 +1200,25 @@ coefficients each time, with their assignment to shuffle modes reversed
 on the smaller input. Four executions using the same legacy optimizer
 configuration also produced both values.
 [Replay seed](runtime_ut/tpcds_q39_sf1_seed.yql)
+
+## Q17 on TPC-DS SF1 sales and returns
+
+The vendored generator produced 2,880,404 store sales, 287,514 store
+returns and 1,441,548 catalog sales at SF1. An independent inner join on
+the original keys found 190 matching tuples across all dates. Every tuple
+had a different combination of item ID, description and store state.
+The RBO query filters store dates to 1998Q1 and return and catalog dates
+to the first three quarters of 1998. Exactly one tuple qualified.
+
+Both new-RBO shuffle configurations ran the original SQL on all date-eligible
+facts, all 18,000 items, 12 stores and 274 eligible date rows. They
+returned byte-identical results for item `AAAAAAAANCBAAAAA` in Tennessee.
+Store sale, return and catalog sale counts were one each. Their means
+were 56, 8 and 12 respectively. All three sample deviations and all three
+coefficients were NULL. Running the independent join for 2001Q1 also
+reproduced the separate YDB workload's checked-in SF1 reference row.
+
+At a global bound of `10^18`, the native endpoint has a conditional proof
+when at most two joined rows reach each Initial group. The measured SF1
+maximum is one, including for any subset of its rows with the same values.
+A three-row cap leaves the endpoint open. [Proof command](native_adapter/README.md#checking-a-limit-on-the-rows-reaching-a-group)

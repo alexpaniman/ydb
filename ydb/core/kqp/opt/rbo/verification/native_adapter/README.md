@@ -242,7 +242,8 @@ from an archive.
 
 ```bash
 RBO_Z3=/existing/z3 python3 -m unittest discover \
-  -s ydb/core/kqp/opt/rbo/verification/native_adapter/tests
+  -s ydb/core/kqp/opt/rbo/verification/native_adapter/tests \
+  -t ydb/core/kqp/opt/rbo/verification
 ```
 
 The Python unit tests use synthetic native structures for scoped mutations.
@@ -443,3 +444,30 @@ Q25 needs only the key ranges for `item.i_item_sk`,
 this profile to prove through `10^18` rows. The number of possible order
 numbers still bounds repeats of a fixed item key when a scan projects the
 order number away. This proof accepts arbitrary line counts per order.
+
+### Checking a limit on the rows reaching a group
+
+The following command checks the original Q17 endpoint assuming at most two
+input rows per group of each Initial aggregate. Base tables may contain up
+to a quintillion rows each. The limit counts joined rows before aggregate
+functions discard NULL arguments.
+
+```sh
+python3 -m native_adapter verify-group-bound --capture "$q17" \
+  --rows 1000000000000000000 --max-group-rows 2
+```
+
+`VERIFIED_BOUNDED_CONDITIONAL` records the limit and the Initial nodes,
+keys and capture digests to which it applies. The checker identifies the
+input bag and grouping keys on both sides before transferring a limit to
+the physical aggregate. A missing structural proof yields `UNKNOWN`.
+The command runs offline. The caller checks the group-size premise against
+the intended data. The ordinary `verify-endpoint` command checks its
+original domain.
+
+For SF1 Q17, the join across the three fact tables, item and store had
+190 groups by item ID, description and state, each with a single input
+row, even before filtering on dates. The date joins use unique dimension
+keys. The original 1998 quarter retained one group. Removing rows from
+any of these inputs can only remove matches, so the measured limit also
+covers every row subset of this SF1 database. [Native replay](../FINDINGS.md#q17-on-tpc-ds-sf1-sales-and-returns)

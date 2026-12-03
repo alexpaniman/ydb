@@ -87,6 +87,21 @@ def split_scalar_pair(table):
 
 @unittest.skipUnless(SOLVER, "requires Z3")
 class EndpointCongruenceTest(unittest.TestCase):
+    def test_group_limit_is_anchored_on_the_initial_aggregate_input(self):
+        bound = 10**18
+        left = aggregate_stage_snapshot("avg", False, False, nullable_input=True)
+        right = aggregate_stage_snapshot("avg", False, True, nullable_input=True)
+        repeated = aggregate_stage_snapshot("avg", False, True, nullable_input=True, duplicate_input=True)
+        pairs = ((left, right), (left, repeated))
+        for cap, expected in ((2, [True, False]), (3, [False, False])):
+            rows = bundle.verify_group_bound(pairs, bound, cap)
+            self.assertEqual([r["proved"] for r in rows], expected)
+            self.assertEqual([r["result_ordinal"] for r in rows], [0, 1])
+            self.assertTrue(all(len(r["initial_aggregates"]) == 1 for r in rows))
+        self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(left), ValidatedPlan(right), bound))
+        with self.assertRaisesRegex(verify.VerificationError, "nonnegative integer"):
+            bundle.verify_group_bound(pairs, bound, -1)
+
     def test_integer_sample_deviation_two_contributors(self):
         for grouped in (False, True):
             for nullable in (False, True):

@@ -137,6 +137,13 @@ class Fixture:
 
 
 class AdapterTest(unittest.TestCase):
+    def test_group_proof_requires_an_explicit_valid_premise(self):
+        with redirect_stdout(io.StringIO()) as output:
+            rc = main(["verify-group-bound", "--capture", "missing.json", "--max-group-rows", "-1"])
+        report = json.loads(output.getvalue())
+        self.assertEqual((rc, report["status"], report["max_initial_group_rows"]), (2, "UNKNOWN", -1))
+        self.assertIn("nonnegative", report["reason"])
+
     def test_native_endpoint_requires_complete_routing_and_storage_evidence(self):
         f = Fixture()
         f.raw["operators"][2]["fields"]["storage_type"] = 2

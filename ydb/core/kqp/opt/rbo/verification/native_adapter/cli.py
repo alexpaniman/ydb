@@ -41,6 +41,10 @@ def archive_digest(path):
 
 def main(arguments=None):
     arguments = list(sys.argv[1:] if arguments is None else arguments)
+    if arguments[:1] == ["verify-group-bound"]:
+        from functools import partial
+        from .endpoints import check_group_bound
+        return check_group_bound(arguments[1:], partial(load_for_verification, endpoint=True))
     if arguments[:1] == ["find-scalar-input"]:
         from functools import partial
         from .scalar_diagnostic import main as find

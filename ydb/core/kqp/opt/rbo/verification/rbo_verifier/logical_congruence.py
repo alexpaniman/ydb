@@ -22,7 +22,7 @@ from .types import (
 )
 from .ir import (
     Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project,
-    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_ROWS_KINDS, _conjuncts, _disjuncts, checked_concat_corridor,
+    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_ROWS_KINDS, _conjuncts, _disjuncts, _plan_descendants, checked_concat_corridor,
 )
 
 
@@ -432,7 +432,8 @@ def _match_scan_occurrences(signature):
 
 
 def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
-               schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=()):
+               schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(),
+               group_limits=None, initial_group_limit=None):
     if snapshot.stage_graph is not None:
         raise _OutsideAlgebra
     instances = Counter()
@@ -1438,6 +1439,20 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 source = replace(source, max_rows=product_bound(source))
             keys = frozenset(source.columns[key] for key in node.keys)
             if before_evaluation:
+                assumed_maximum = None
+                if group_limits is not None:
+                    shape = source.bag(), keys
+                    if initial_group_limit is not None and node is nodes[node_id] and not snapshot.plan.subplans:
+                        # Anchor the premise on an actual Initial group over a
+                        # positive relational input. A folded deduplication
+                        # can consume more rows than the original aggregate.
+                        inputs = (nodes[k] for k in _plan_descendants(nodes, node.input))
+                        if all(isinstance(n, (Scan, Filter)) or isinstance(n, Project) and not n.logical_window
+                               or isinstance(n, Join) and n.kind in {"cross", "inner"} for n in inputs):
+                            group_limits[shape] = initial_group_limit
+                    # The other endpoint needs the identical bag *and* keys,
+                    # including predicates, aliases and repeated occurrences.
+                    assumed_maximum = group_limits.get(shape)
                 intervals = {}
                 divisors = {}
                 if any(t.function in {"avg", "stddev_samp"} for t in node.aggregates):
@@ -1464,9 +1479,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     facts = (finite_sum_bound(source, node.input, t.input), units, constant)
                     if _total_aggregate(t, single_scan, source.max_rows, *facts):
                         continue
-                    if keys:
+                    if keys or assumed_maximum is not None:
                         if group_maximum is None:
                             group_maximum = contributors_per_group(source, keys)
+                            if assumed_maximum is not None:
+                                group_maximum = min(group_maximum, assumed_maximum)
                         amount = finite_bound(source, node.input, t.input)
                         if amount is not None:
                             facts = (min(facts[0], group_maximum * amount), *facts[1:])
@@ -1594,7 +1611,7 @@ def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_colum
 
 
 def proven_observation(before, after, *, before_evaluation=False, row_bound=decimal.INF,
-                       schemas=(None, None), preserve_scan_order=True):
+                       schemas=(None, None), preserve_scan_order=True, initial_group_limit=None):
     """Return the common observation kind for a sufficient logical proof."""
     if before.semantic_mode != after.semantic_mode:
         return None
@@ -1608,11 +1625,13 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
     try:
         for fold_counts in ((True,) if before_evaluation else (False, True)):
             for label_pair in strategies:
+                group_limits = {} if initial_group_limit is not None else None
                 left, right = (
                     _signature(snapshot, intern, before_evaluation=before_evaluation, fold_counts=fold_counts,
                                row_bound=row_bound, schemas=schema, preserve_scan_order=preserve_scan_order,
-                               scan_labels=scan_labels)
-                    for snapshot, schema, scan_labels in zip((before, after), schemas, label_pair)
+                               scan_labels=scan_labels, group_limits=group_limits,
+                               initial_group_limit=initial_group_limit if side == 0 else None)
+                    for side, (snapshot, schema, scan_labels) in enumerate(zip((before, after), schemas, label_pair))
                 )
                 if left == right:
                     return "sequence" if left[-2] is not None else "bag"
