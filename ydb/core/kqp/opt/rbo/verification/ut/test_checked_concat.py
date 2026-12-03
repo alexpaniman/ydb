@@ -1138,6 +1138,24 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
 
 @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3 for solver tests")
 class CheckedConcatProofTest(unittest.TestCase):
+    def test_base_row_evidence_follows_one_scan_occurrence(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import _concat_utf8_source
+
+        raw = _six_scan_snapshot()
+        for col in raw["schema"]["tables"][0]["columns"]:
+            if col["name"] in ("first", "last"):
+                col["type"] = "Utf8"
+        # Two occurrences of the same table can supply different names.
+        second = raw["plan"]["nodes"][1]
+        second["table"] = "T0"
+        second["columns"].append({"source": "first", "output": "t1.first"})
+        plan = ValidatedPlan(parse_snapshot(raw))
+        self.assertEqual(_concat_utf8_source(plan, "filter", ["t0.last", "t0.first", "t0.last"]),
+                         {"table": "T0", "columns": ["last", "first", "last"]})
+        self.assertIsNone(_concat_utf8_source(plan, "filter", ["t0.last", "t1.first"]))
+        self.assertIsNone(_concat_utf8_source(plan, "checked", ["name"]))
+
     def test_native_concat_keeps_the_delimiter_and_eager_row_bound(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import _checked_text_endpoint, proves_endpoint
 

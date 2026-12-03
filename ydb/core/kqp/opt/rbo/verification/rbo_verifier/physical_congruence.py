@@ -1265,6 +1265,39 @@ class _CheckedText:
     length_condition: dict
 
 
+def _concat_utf8_source(plan, input_id, columns):
+    """Find one stored row supplying the entire tuple, preserving argument order."""
+    nodes = plan.snapshot.plan.node_map()
+    while True:
+        node = nodes[input_id]
+        if isinstance(node, Scan):
+            table = plan.snapshot.table_map()[node.table]
+            fields = {c.output: c.source for c in node.columns}
+            if not all(c in fields for c in columns):
+                return None
+            names = [fields[c] for c in columns]
+            types = table.column_map()
+            if all(types[name].type == "Utf8" for name in names):
+                return {"table": table.derived_from or table.name, "columns": names}
+            return None
+        if isinstance(node, Project):
+            aliases = {c.output: c.expression.column for c in node.columns if c.expression.kind == "column"}
+            if not all(c in aliases for c in columns):
+                return None
+            columns = [aliases[c] for c in columns]
+        elif isinstance(node, Join) and node.kind in {"cross", "inner"}:
+            # Follow one occurrence. Two sides of a self-join can carry
+            # values from different rows even when they read the same table.
+            children = [child for child in (node.left, node.right) if all(c in plan.schemas[child] for c in columns)]
+            if len(children) != 1:
+                return None
+            input_id, = children
+            continue
+        elif not isinstance(node, (Filter, Sort, Limit)):
+            return None
+        input_id = node.input
+
+
 def _checked_text_endpoint(plan):
     """Expose one row-local concatenation's result and possible failure together."""
     candidates = [(node, col) for node in plan.snapshot.plan.nodes if isinstance(node, Project)
@@ -1405,4 +1438,6 @@ def prove_concat_inputs(before, after, row_bound):
         return None
     analyze_validated(initial)
     analyze_validated(final)
-    return [left.length_condition]
+    condition = left.length_condition
+    source = _concat_utf8_source(before, condition["input"], [term["column"] for term in condition["columns"]])
+    return [{**condition, "source_utf8_row": source} if source is not None else condition]

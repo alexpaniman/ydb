@@ -66,6 +66,12 @@ def check_input_condition(arguments, load_endpoint, command):
     group_rows = command == "verify-group-bound"
     if group_rows:
         parser.add_argument("--max-group-rows", type=int, required=True)
+    if command == "verify-concat-inputs":
+        parser.add_argument("--source-utf8-csv", nargs=2, action="append", default=[], metavar=("TABLE", "FILE"),
+                            help="check the required source fields in a complete plain UTF-8 table export (repeatable for shards)")
+        parser.add_argument("--csv-delimiter", default=",", help="source file field delimiter (default: comma)")
+        parser.add_argument("--csv-size-only", action="store_true",
+                            help="prove for any valid source shard with the given header and file size, without scanning records")
     parser.add_argument("--construction-timeout-ms", type=int, default=10000)
     add_input_restrictions(parser)
     options = parser.parse_args(arguments)
@@ -82,6 +88,8 @@ def check_input_condition(arguments, load_endpoint, command):
         report = {"scope": "buffered_results_with_initial_group_limit", "max_initial_group_rows": options.max_group_rows}
     report.update(row_bound=options.rows, task_bound=TASKS)
     try:
+        if command == "verify-concat-inputs" and options.csv_size_only and not options.source_utf8_csv:
+            raise ValueError("--csv-size-only requires --source-utf8-csv")
         if options.rows < 0 or (group_rows and options.max_group_rows < 0) or options.construction_timeout_ms <= 0:
             raise ValueError("row bounds must be nonnegative and construction timeout positive")
         with _construction_deadline(options.construction_timeout_ms):
@@ -109,7 +117,23 @@ def check_input_condition(arguments, load_endpoint, command):
             report["status"] = "VERIFIED_BOUNDED_CONDITIONAL" if all(s["proved"] for s in slots) else "UNKNOWN"
             if premise is not None and all(s["proved"] and s[premise] == [] for s in slots):
                 report["status"] = "VERIFIED_BOUNDED"
+        if (command == "verify-concat-inputs" and options.source_utf8_csv
+                and report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL"}):
+            from .concat_csv import check_source_files
+            checked = check_source_files(options.source_utf8_csv, slots, _union_catalog(pairs), bound,
+                                         options.csv_delimiter, size_only=options.csv_size_only)
+            report["source_csv_check"] = checked
+            if not checked["satisfied"]:
+                report["status"] = "UNKNOWN"
+            elif any((options.integer_range, options.determines, options.max_text_bytes,
+                      options.max_key_rows, options.max_decimal_abs_sum)):
+                report["status"] = "VERIFIED_BOUNDED_CONDITIONAL"
+            elif options.csv_size_only:
+                report.update(status="VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS", scope="buffered_results_with_csv_size_limits")
+            else:
+                report.update(status="VERIFIED_BOUNDED_FOR_SOURCE_CSV", scope="buffered_results_with_csv_source_tables")
     except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
         report.update(status="UNKNOWN", reason=str(error))
     print(json.dumps(report, sort_keys=True))
-    return 0 if report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL"} else 2
+    return 0 if report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL", "VERIFIED_BOUNDED_FOR_SOURCE_CSV",
+                                     "VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS"} else 2

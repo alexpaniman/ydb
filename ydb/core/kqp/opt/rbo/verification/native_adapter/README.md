@@ -245,6 +245,45 @@ including those beyond the first 100 results. Each field can reach its
 ColumnShard maximum on a different row. Customers eliminated by a join or
 filter contribute no length condition.
 
+When all operands trace to the same stored Utf8 row, the report also lists
+the base table and its column names in expression order under
+`source_utf8_row`. Supply a complete plain UTF-8 CSV export of that table
+to discharge the byte condition without executing the joins. Each row of
+the export must contain the stored text verbatim under its named header.
+Standard CSV quoting, embedded newlines and repeated source fields are
+supported. For a sharded export, repeat the option with the same table and
+one file per shard. Use `--csv-delimiter '|'` for YDB TPC-DS generator files.
+
+```sh
+python3 -m native_adapter verify-concat-inputs --capture "$q84" \
+  --rows 1000000000000000000 --source-utf8-csv /Root/test/ds/customer customer.csv
+```
+
+`VERIFIED_BOUNDED_FOR_SOURCE_CSV` covers the complete captured output when
+the named table is populated from these source rows and all tables satisfy
+the displayed row bounds. The other tables may contain arbitrary rows
+within those bounds. The check hashes the files, counts their records and
+reports the largest joint width per expression. Each occurrence of a field
+contributes at least its NULL fallback width. This conservatively covers
+different import NULL markers. Additional user-supplied value or key
+assumptions retain the conditional verdict. Operands from opposite sides
+of a join require the original joined-row condition.
+
+For subsequent proofs on the same data, the measured per-column byte
+maxima can also be supplied directly via `--max-text-bytes`. On the
+12-million-customer SF1000 export, first names fit in 11 bytes and last
+names in 13. The full Q84 endpoint proves with the first-name bound alone.
+
+Add `--csv-size-only` for a proof over all valid UTF-8 exports with the
+named headers and shard size limits. Every record must have all the header
+fields, with no decoding or expansion beyond CSV unquoting. This mode
+reads the headers and file sizes. It returns a row-count upper bound for
+each shard. Distinct fields of one row occupy disjoint bytes in that
+shard, and the verifier counts repeated arguments and every possible
+NULL fallback. It reports `VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS` when
+these bounds suffice. Record mode reads every row and hashes the actual
+files, giving tighter bounds when size alone is inconclusive.
+
 For grouped aggregates split across a padded UNION ALL, the verifier compares
 each contributing branch with the corresponding logical aggregates, including
 their group keys. This establishes that each group has a value in every
