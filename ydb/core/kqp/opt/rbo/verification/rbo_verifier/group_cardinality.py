@@ -78,7 +78,9 @@ def _coefficient_upper(low, high, rows, constant_input=False):
             return 1
         if high <= 4 * low and rows <= 1 << 46:
             return 1
-        if 10 * high <= 49 * low and rows <= 1 << 40:
+        # At exactly five, a four-row group (L,L,L,5L) has true ratio one.
+        # Leave enough margin for conversion and every rounded observation.
+        if (5 * low - high) * (1 << 32) >= low and rows <= 1 << 40:
             return 1
     return None
 
