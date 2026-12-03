@@ -544,6 +544,32 @@ class EndpointCongruenceTest(unittest.TestCase):
             after = replace(before, plan=replace(before.plan, nodes=nodes), stage_graph=graph)
             self.compare((before, after), status, proved=local == 2)
 
+    def test_single_stream_client_limit_after_merge_and_offset(self):
+        base = _snapshot()
+        scan = base.plan.nodes[0]
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        two = replace(one, value=2)
+        order = (SortOrder("L.k", False, False),)
+        sort = Sort("sorted", scan.id, order, None, "undefined")
+        sql = Limit("sql", sort.id, one, one, "undefined")
+        client = Limit("client", sql.id, two, None, "undefined")
+        before = replace(base, plan=Plan((scan, sort, sql, client), client.id, ("L.k",), ()))
+        prefix = Limit("prefix", sort.id, two, None, "final")
+        intermediate = replace(client, id="intermediate", phase="intermediate")
+        stages = (stage("read", [scan.id, sort.id], storage="column"),
+                  stage("merged", [prefix.id, sql.id, intermediate.id], [sort.id]),
+                  stage("root", [client.id], [intermediate.id]))
+        edges = (StageEdge("merge", "read", "merged", 0, 0, 0, "merge", order=order),
+                 StageEdge("gather", "merged", "root", 0, 0, 0, "union_all", parallel=False))
+        for take, expected in ((two, "VERIFIED_BOUNDED"), (one, "COUNTEREXAMPLE")):
+            nodes = (scan, replace(sort, limit=take, phase="intermediate"), replace(prefix, count=take),
+                     replace(sql, input=prefix.id, phase="final"), intermediate,
+                     replace(client, input=intermediate.id, phase="final"))
+            after = replace(before, plan=replace(before.plan, nodes=nodes), stage_graph=StageGraph("root", stages, edges))
+            self.compare((before, after), expected, proved=(take == two))
+            self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18),
+                             take == two)
+
     def test_union_arm_top_k_preserves_ties_and_column_order(self):
         base = _snapshot(unique=False)
         tables = tuple(replace(t, columns=(Column("k", "Int64", False), Column("x", "Int64", False))) for t in base.tables)
