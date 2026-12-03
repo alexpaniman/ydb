@@ -841,6 +841,26 @@ def _membership_scalars(before, after, candidate, schemas, row_bound):
                               schemas=(valid.schemas, schemas), preserve_scan_order=False) is not None
 
 
+def scalar_guards_match_demanded_errors(before, after, guards, row_bound):
+    """A failing Final guard also prevents Initial success on the same input."""
+    candidate = _logical_endpoint(after.snapshot, after.schemas, row_bound=row_bound)
+    if candidate is None:
+        return False
+    nodes = candidate.plan.node_map()
+    if any(nodes.get(project.id) != project for project, _ in guards):
+        return False
+    schemas = ValidatedPlan(candidate).schemas
+    # These two proofs require every guard to count the same bag as a scalar
+    # that Initial must evaluate. Generic endpoint equality alone cannot
+    # exclude a reachable guard whose producer the physical plan might skip.
+    if not (_returned_scalar(before, candidate, schemas, row_bound)
+            or _membership_scalars(before, after, candidate, schemas, row_bound)):
+        return False
+    analyze_validated(before)
+    analyze_validated(after)
+    return True
+
+
 def _scalar_factors(plan, schemas):
     nodes = plan.node_map()
     result = {}

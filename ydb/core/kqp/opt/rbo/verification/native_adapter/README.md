@@ -324,7 +324,11 @@ every attempt. The output records the capture hashes, both bounds and attempts.
   A producer can be lazy, and a query may fail first for a different reason.
 * `NO_CANDIDATE` means the diagnostic condition is unsatisfiable at the full
   requested bounds. A validated COUNT/MIN lookup can establish this directly
-  if its input holds at most one row.
+  if its input holds at most one row. The diagnostic can also prove that
+  every failing Final guard prevents Initial success on the same database.
+  Original Q58 has this property because its membership subqueries must
+  read the same date table. An empty main sales table still permits the
+  scalar error in both plans.
 * `NO_FINAL_GUARD` means the lowered Final endpoints have no such check.
 * `UNKNOWN` records the failure or budget that prevented a determination.
 
