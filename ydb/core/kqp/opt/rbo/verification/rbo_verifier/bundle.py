@@ -308,6 +308,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
         return _finish_problem(
             script, database.witness, mismatch, exclusions, scalar.semantic_mode,
             abstract_integral_average=scalar.uses_abstract_integral_average,
+            abstract_udf=scalar.uses_abstract_udf,
             abstract_text=bool(scalar.text_functions) or omitted_text_error,
             parameters=scalar.parameters, list_parameters=scalar.list_parameters,
         )

@@ -266,3 +266,18 @@ the SMT obligation itself:
 Changing a capture point, runtime semantic rule, supported operator field,
 opaque positive list, hash/task rule, or solver version therefore requires a
 trust-boundary review even when the Python API is unchanged.
+
+### Native pure UDF contracts
+
+The offline adapter admits a reviewed normalized overload only after checking
+the captured callable type, cached descriptor, argument flags, options,
+settings, run configuration, argument types and output type. `Digest.IntHash64`
+maps a required Uint64 to a required Uint64. Its implementation uses fixed
+unsigned shifts, XORs and multiplications. `String.HexDecode` maps optional
+bytes to optional bytes. The native wrapper returns NULL on invalid input and
+the decoded byte length cannot exceed its input length. UTF-8-representable
+decoded literals lower exactly; the remaining applications use a shared typed
+function. Optional AutoMap stays in the captured lambda. SAT on an evaluated
+uninterpreted UDF returns UNKNOWN until exact replay. See
+`yql/essentials/udfs/common/digest/digest_udf.cpp`,
+`yql/essentials/udfs/common/string/string_udf.cpp` and `util/string/hex.cpp`.

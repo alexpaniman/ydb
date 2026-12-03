@@ -120,6 +120,7 @@ class Problem:
     preferred_branches: tuple[MismatchBranch, ...] | None = None
     semantic_mode: str | None = None
     abstract_integral_average: bool = False
+    abstract_udf: bool = False
     abstract_text: bool = False
     observation_kind: str | None = None
     proof_method: str | None = None
@@ -891,6 +892,7 @@ def _build_problem(
     problem = _finish_problem(
         script, database.witness, mismatch, soundness_exclusions, scalar.semantic_mode,
         abstract_integral_average=scalar.uses_abstract_integral_average,
+        abstract_udf=scalar.uses_abstract_udf,
         abstract_text=bool(scalar.text_functions),
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
     )
@@ -916,6 +918,7 @@ def _finish_problem(
     semantic_mode: str | None = None,
     *,
     abstract_integral_average: bool = False,
+    abstract_udf: bool = False,
     abstract_text: bool = False,
     parameters: Mapping[str, Value] | None = None,
     list_parameters: Mapping[str, ListParameter] | None = None,
@@ -954,6 +957,7 @@ def _finish_problem(
         preferred_branches=mismatch.preferred_branches,
         semantic_mode=semantic_mode,
         abstract_integral_average=abstract_integral_average,
+        abstract_udf=abstract_udf,
         abstract_text=abstract_text,
         parameters={} if parameters is None else dict(parameters),
         list_parameters={} if list_parameters is None else dict(list_parameters),
@@ -996,12 +1000,14 @@ def query_solver(
     # Integral AVG and binary64 primitives can over-approximate rounded results.
     # An abstract mismatch needs replay before it can become a counterexample.
     exact_requested = requested
-    if problem.abstract_text or problem.abstract_integral_average or problem.semantic_mode is not None:
+    if problem.abstract_udf or problem.abstract_text or problem.abstract_integral_average or problem.semantic_mode is not None:
         exact_requested = ()
     elif problem.script.bounded_text_inputs:
         exact_requested = values_with_text_inputs
 
     def classify_exact(query: SolverQuery) -> SolverQuery:
+        if query.status == "sat" and problem.abstract_udf:
+            return SolverQuery("unknown", {}, "uninterpreted UDF admits a mismatch; exact replay is required", "abstract")
         if query.status == "sat" and problem.abstract_text:
             return SolverQuery("unknown", {}, "byte-string function abstraction admits a mismatch; exact replay is required", "abstract")
         if query.status == "sat" and problem.semantic_mode == BINARY64_SEMANTIC_MODE:
@@ -1038,7 +1044,7 @@ def query_solver(
             # Another database can still witness a mismatch if every guard
             # is total there for every legal execution on both sides.
             if (problem.semantic_mismatch is not None and not problem.abstract_integral_average
-                    and not problem.abstract_text and problem.semantic_mode is None):
+                    and not problem.abstract_text and not problem.abstract_udf and problem.semantic_mode is None):
                 in_domain = smt.and_(problem.semantic_mismatch.predicate, smt.not_(problem.soundness_exclusion.predicate))
                 if in_domain != smt.FALSE:
                     branch = MismatchBranch("in_domain_mismatch", in_domain)

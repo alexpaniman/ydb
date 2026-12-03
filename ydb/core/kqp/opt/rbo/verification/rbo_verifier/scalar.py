@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Mapping, TypeAlias
 
 from . import decimal, floating, smt, stable_pickle
-from .ir import Expr, ValueType
+from .ir import NATIVE_UDF_FINGERPRINT_PREFIX, Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
 from .types import BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, VOID, family, integer_bounds, integer_width, is_scalar_type
 
@@ -147,6 +147,7 @@ class Encoder:
         self.script = script
         self.semantic_mode = semantic_mode
         self.binary64 = floating.Kernel(script) if semantic_mode is not None else None
+        self.uses_abstract_udf = False
         self._opaque: dict[tuple[object, ...], _OpaqueFunctions] = {}
         self.text_functions: dict[str, smt.Function] = {}
         self.text_size_exclusions = text_size_exclusions
@@ -812,6 +813,8 @@ class Encoder:
         assert expression.fingerprint is not None
         assert expression.result_type is not None
         assert expression.nullable is not None
+        if expression.fingerprint.startswith(NATIVE_UDF_FINGERPRINT_PREFIX):
+            self.uses_abstract_udf = True
         functions = self._opaque.get(application.key)
         if functions is None:
             functions = _OpaqueFunctions(

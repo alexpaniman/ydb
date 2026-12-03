@@ -303,7 +303,7 @@ class EndpointProbeHookTests(unittest.TestCase):
         for enabled, observer, observed_order, declined, certified in cases:
             source = SimpleNamespace(semantic_mode=None, unordered_result=False)
             enc = SimpleNamespace(register_parameters=Mock(), semantic_mode=None,
-                                  uses_abstract_integral_average=False, text_functions={}, parameters={}, list_parameters={})
+                                  uses_abstract_udf=False, uses_abstract_integral_average=False, text_functions={}, parameters={}, list_parameters={})
             exclusion = object()
             roots = iter((object(), object()))
 
