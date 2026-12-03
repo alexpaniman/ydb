@@ -236,6 +236,37 @@ or three partial rows from four input rows. The legacy optimizer also varied
 across executions. A difference between two runs therefore does not establish
 that the optimizers admit different result sets. [Four input rows](runtime_ut/clickbench_q4_seed.yql)
 
+## ClickBench width averages have a sharp binary64 boundary
+
+Q3, Q10, Q31, Q32 and Q33 average a signed Int16 resolution width. Their
+original Initial-to-Final endpoints prove through 274,877,906,945 rows per
+table. At the next row, a group can contain 2³⁸ copies of −32,768 and two
+copies of −32,767. The large block sums exactly to −2⁵³. Adding the two
+remaining values separately or pairing them first gives rounded means of
+−32,768 and −32,767.999999999993. Both arithmetic expressions reproduced
+in native YDB. For Q28, the URL-length average proves through 4,194,305 rows
+using the verifier’s stored-string width bound. Restricting URLs to four MiB
+raises that proof to 2,147,483,649 rows. Each following row count admits an
+arithmetic example with two distinct means.
+
+The input-group checker can also certify means on much larger tables. On
+100,002 native ClickBench rows, every group in Q3, Q4, Q10, Q28, Q31, Q32
+and Q33 satisfied the checker.
+The Q4 group contained 100,000 zero UserIDs, one 1 and one 2⁶². Both
+optimizer configurations returned 46115937865516.57.
+
+Generated SQL that averages DISTINCT Int64 values illustrates when these
+premises follow directly from the query. Restricting UserID to 0, 1, 3 and
+2⁵⁴ gives every subset a unique rounded sum. The entire result proves at
+10¹⁸ rows per table. Replacing 3 with 2 admits two means on the four-value
+group. In a paired native replay new RBO returned 4,503,599,627,370,496 and
+legacy returned 4,503,599,627,370,497. Legacy later produced the smaller
+value on the same input. A second query selecting 0, 1 and ±2⁵⁴ returned
+0.0 and 0.25 in the first pair and 0.0 in both configurations on a repeat.
+These observations establish variation across executions. Whether either
+optimizer excludes an outcome admitted by the other remains open.
+[Input-group checks and commands](native_adapter/README.md#checking-the-integers-reaching-avg)
+
 ## Three ClickBench rows change HAVING membership
 
 A generated query keeps the group when `AVG(UserID * 1099511627776l + 1l) > 0.0`.
