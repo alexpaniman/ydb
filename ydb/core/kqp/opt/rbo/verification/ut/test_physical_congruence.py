@@ -11,7 +11,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     SnapshotError, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, Table, UnionAll, UnionInput, UniqueKey, parse_snapshot,
 )
 from .test_join import SOLVER, _snapshot
-from .test_verify import aggregate_stage_snapshot, passive_double_snapshot
+from .test_verify import aggregate_stage_snapshot, passive_double_snapshot, passthrough_stage_snapshot
 from .test_window_rank import _snapshot as rank_spec, _staged_snapshot as staged_rank_spec
 from .test_window_sum import _snapshot as window_sum_spec
 
@@ -92,12 +92,14 @@ class EndpointCongruenceTest(unittest.TestCase):
         left = aggregate_stage_snapshot("avg", False, False, nullable_input=True)
         right = aggregate_stage_snapshot("avg", False, True, nullable_input=True)
         repeated = aggregate_stage_snapshot("avg", False, True, nullable_input=True, duplicate_input=True)
-        pairs = ((left, right), (left, repeated))
-        for cap, expected in ((2, [True, False]), (3, [False, False])):
+        plain = tuple(replace(snapshot, tables=left.tables) for snapshot in
+                      (passthrough_stage_snapshot(), passthrough_stage_snapshot({"kind": "map"})))
+        pairs = ((left, right), (left, repeated), plain)
+        for cap, expected in ((2, [True, False, True]), (3, [False, False, True])):
             rows = bundle.verify_group_bound(pairs, bound, cap)
             self.assertEqual([r["proved"] for r in rows], expected)
-            self.assertEqual([r["result_ordinal"] for r in rows], [0, 1])
-            self.assertTrue(all(len(r["initial_aggregates"]) == 1 for r in rows))
+            self.assertEqual([r["result_ordinal"] for r in rows], [0, 1, 2])
+            self.assertEqual([len(r["initial_aggregates"]) for r in rows], [1, 1, 0])
         self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(left), ValidatedPlan(right), bound))
         with self.assertRaisesRegex(verify.VerificationError, "nonnegative integer"):
             bundle.verify_group_bound(pairs, bound, -1)

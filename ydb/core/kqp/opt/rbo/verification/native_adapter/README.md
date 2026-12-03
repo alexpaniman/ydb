@@ -461,6 +461,8 @@ python3 -m native_adapter verify-group-bound --capture "$q17" \
 keys and capture digests to which it applies. The checker identifies the
 input bag and grouping keys on both sides before transferring a limit to
 the physical aggregate. A missing structural proof yields `UNKNOWN`.
+Each result slot is checked. A slot without an Initial aggregate has an
+empty `initial_aggregates` list and must prove on the ordinary input domain.
 The command runs offline. The caller checks the group-size premise against
 the intended data. The ordinary `verify-endpoint` command checks its
 original domain.

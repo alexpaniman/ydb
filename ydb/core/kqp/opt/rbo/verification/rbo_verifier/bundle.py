@@ -166,8 +166,6 @@ def verify_group_bound(pairs, row_bound, group_limit):
     slots = []
     for index, (left, right) in enumerate(validated):
         groups = [{"node": n.id, "input": n.input, "keys": list(n.keys)} for n in left.snapshot.plan.nodes if isinstance(n, Aggregate)]
-        if not groups:
-            raise VerificationError(f"result {index} has no Initial aggregate")
         proved = proves_endpoint(left, right, row_bound, initial_group_limit=group_limit)
         slots.append({"result_ordinal": index, "initial_aggregates": groups, "proved": proved})
     return slots
