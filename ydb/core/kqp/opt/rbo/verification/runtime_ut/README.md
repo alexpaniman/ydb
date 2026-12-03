@@ -89,6 +89,12 @@ Inspect `plan.json` and `rows.txt` in each run directory. The observed
 wrong result requires a particular order of partial merges and can vary
 between statements or runs.
 
+Run `constant_variance_frontier` with a fresh `--work` directory for the
+smallest positive integer that can give a nonzero deviation with four
+identical inputs. Its four primary keys were taken from an affected group
+in a 256-group replay. Both optimizers returned 0.25 on this four-row
+seed. Other executions of the same input returned zero.
+
 ## TPC-DS shuffle elimination
 
 The replay runs the original benchmark SQL twice over the same input, toggling

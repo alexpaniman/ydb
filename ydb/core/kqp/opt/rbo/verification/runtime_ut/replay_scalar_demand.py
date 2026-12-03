@@ -43,16 +43,24 @@ COLUMN_LIMITS = {
     "ordered_column_limit_width": (" ORDER BY id", 2**32 + 1),
     "ordered_column_limit_boundary": (" ORDER BY id", 2**32),
 }
+VARIANCE_CASES = ("constant_variance", "constant_variance_frontier")
 
 
 def inputs(case, count):
-    if case == "constant_variance":
+    if case in VARIANCE_CASES:
         schema = ("CREATE TABLE samples (id Int64 NOT NULL, v Int64 NOT NULL, grp Int32 NOT NULL, "
                   "seq Int32 NOT NULL, PRIMARY KEY (id)) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=16);")
-        query = ("PRAGMA YqlSelect = 'force';\n"
-                 "SELECT COUNT(*), STDDEV_SAMPLE(v), MIN(v), MAX(v) FROM samples WHERE seq <= 4;\n"
-                 "SELECT COUNT(*) FROM samples WHERE seq <= 4 HAVING STDDEV_SAMPLE(v) > 0.0;")
-        rows = [f"({i * 3870849312110101}l,6755399441055746l,1,{i})" for i in range(1, count + 1)]
+        if case == "constant_variance_frontier":
+            keys = (6657243955857192272, 8930327148264942513, 7055818653147882523, 3543325315892103824)
+            rows = [f"({key}l,3002399751580331l,7,{i})" for i, key in enumerate(keys[:count], 1)]
+            query = ("PRAGMA YqlSelect = 'force';\n"
+                     "SELECT grp, COUNT(*) AS n, STDDEV_SAMPLE(v) AS s FROM samples GROUP BY grp;\n"
+                     "SELECT grp, COUNT(*) AS n FROM samples GROUP BY grp HAVING STDDEV_SAMPLE(v)>0.0;")
+        else:
+            query = ("PRAGMA YqlSelect = 'force';\n"
+                     "SELECT COUNT(*), STDDEV_SAMPLE(v), MIN(v), MAX(v) FROM samples WHERE seq <= 4;\n"
+                     "SELECT COUNT(*) FROM samples WHERE seq <= 4 HAVING STDDEV_SAMPLE(v) > 0.0;")
+            rows = [f"({i * 3870849312110101}l,6755399441055746l,1,{i})" for i in range(1, count + 1)]
         return schema, query, "UPSERT INTO samples (id,v,grp,seq) VALUES " + ",".join(rows) + ";"
     if case in COLUMN_LIMITS:
         schema = ("CREATE TABLE outer_rows (id Int64 NOT NULL, v Int64, PRIMARY KEY (id)) "
@@ -139,12 +147,12 @@ def replay(work, case, count, new_rbo):
     out.mkdir(parents=True)
     schema, query, seed = inputs(case, count)
     for name, source in (("schema.yql", schema), ("seed.yql", seed), ("query.yql", query),
-                         ("config.conf", config(new_rbo, case == "q14", enable_shuffle_elimination=case == "constant_variance"))):
+                         ("config.conf", config(new_rbo, case == "q14", enable_shuffle_elimination=case in VARIANCE_CASES))):
         (out / name).write_text(source)
     with (out / "run.log").open("w") as log:
         proc = subprocess.run([
             KQPRUN / "kqprun", "--app-config", "config.conf",
-            *(("--udf", ROOT / "yql/essentials/udfs/common/math/libmath_udf.so") if case == "constant_variance" else ()),
+            *(("--udf", ROOT / "yql/essentials/udfs/common/math/libmath_udf.so") if case in VARIANCE_CASES else ()),
             "--scheme-query", "schema.yql",
             "--script-query", "seed.yql", "--script-query", "query.yql", "-C", "query", "-C", "query",
             "--node-count", "1", "--stats-mode", "none", "--stats-mode", "profile", "--plan-format", "json",
@@ -171,12 +179,13 @@ def replay(work, case, count, new_rbo):
     rows = (out / "rows.txt").read_text()
     sets = re.split(r"^Result set \d+:\n", rows, flags=re.MULTILINE)
     bodies = sets[1:] if len(sets) > 1 else sets
-    if len(bodies) != (2 if case in {"q14", "constant_variance"} else 1) or not all(body.startswith("columns {") for body in bodies):
+    expected_sets = 2 if case == "q14" or case in VARIANCE_CASES else 1
+    if len(bodies) != expected_sets or not all(body.startswith("columns {") for body in bodies):
         raise RuntimeError(f"incomplete query response in {out / 'rows.txt'}")
     result = {"rows_per_result": [len(re.findall(r"^rows \{", body, re.MULTILINE)) for body in bodies]}
     if case in COLUMN_LIMITS and COLUMN_LIMITS[case][0]:
         result["ids"] = [int(value) for value in re.findall(r"int64_value: (-?\d+)", rows)]
-    if case == "constant_variance":
+    if case in VARIANCE_CASES:
         deviation, = re.findall(r"double_value: (\S+)", bodies[0])
         result["sample_standard_deviation"] = float(deviation)
     return result
@@ -185,10 +194,10 @@ def replay(work, case, count, new_rbo):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=(*DATES, *GENERATED, *SIGNED_ZERO, *COLUMN_LIMITS, "top_payload", "q58_filtered",
-                                         "membership_limit_zero", "constant_variance"))
+                                         "membership_limit_zero", *VARIANCE_CASES))
     parser.add_argument("--work", type=Path, required=True, help="directory for fresh run subdirectories")
     args = parser.parse_args()
-    for count in ((3, 4) if args.case == "constant_variance" else (1, 2)):
+    for count in ((3, 4) if args.case in VARIANCE_CASES else (1, 2)):
         for new in (False, True):
             result = replay(args.work.resolve(), args.case, count, new)
             print(json.dumps({"case": args.case, "inner_rows": count, "new_rbo": new, **result}), flush=True)
