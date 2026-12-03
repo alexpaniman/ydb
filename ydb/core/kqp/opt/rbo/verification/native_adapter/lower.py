@@ -403,27 +403,43 @@ class Lowerer:
                 "invalid row argument")
         return node, argument, node["children"][1]
 
+    def row_members(self, body, argument):
+        """Find reads of this parameter, requiring every use to select a named member."""
+        require(body != argument, "whole-row lambda result")
+        pending, seen = [body], set()
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            node = self.archive.expressions[current]
+            args = node["children"]
+            if argument in args:
+                require(node["kind"] == "Callable" and unhex(node["content_hex"]) == "Member"
+                        and len(args) == 2 and args[0] == argument, "unexpected whole-row argument use")
+                yield self.atom(args[1]), node
+            else:
+                pending.extend(args)
+
     def expression(self, root, scope, consumer=None, projection=None):
         node, argument, body = self.lambda_body(root)
         annotated = struct_type(argument["type"], self.carriers) if argument["type"] is not None else dict(scope)
         if argument["type"] is None and self.subplans.types:
             # Newly constructed lambdas sometimes precede ComputeTypes.
             # Bind only actual direct members of their own row parameter.
-            pending, seen = [body], set()
-            while pending:
-                current = pending.pop()
-                if current in seen:
-                    continue
-                seen.add(current)
-                call = self.archive.expressions[current]
-                args = call["children"]
-                if (call["kind"] == "Callable" and unhex(call["content_hex"]) == "Member"
-                        and len(args) == 2 and args[0] == argument["id"]):
-                    name = self.atom(args[1])
-                    if name in self.subplans.types:
-                        annotated[name] = (scalar_type(call["type"]) if call["type"] is not None
-                                           else self.subplans.types[name])
-                pending.extend(args)
+            for name, call in self.row_members(body, argument["id"]):
+                if name in self.subplans.types:
+                    annotated[name] = (scalar_type(call["type"]) if call["type"] is not None
+                                       else self.subplans.types[name])
+        elif argument["type"] is not None:
+            # A captured prefix can precede type recomputation after a rewrite.
+            # A stale column is harmless only when the lambda cannot observe it.
+            stale = {name for name, signature in annotated.items()
+                     if scope.get(name) != signature and name not in self.subplans.types}
+            if stale:
+                require(stale.isdisjoint(name for name, _ in self.row_members(body, argument["id"])),
+                        "row argument annotation differs for a referenced input")
+                annotated = {name: signature for name, signature in annotated.items() if name not in stale}
         if self.subplans.types:
             scope = self.subplans.scope(scope, annotated, consumer)
         require(annotated.items() <= scope.items(), "row argument annotation differs from input schema")
