@@ -458,6 +458,7 @@ void CaptureQuery(TKikimrRunner& runner, const TOptions& options, const TFsPath&
             item["semantic_snapshot"] = filename;
         }
         if (options.NativeStructure) {
+            item["events"] = SerializeEvents(boundary.TransformationEvents);
             item["native_structure_error"] = boundary.NativeStructureError;
             if (!boundary.NativeStructureJson.empty()) {
                 const TString filename = TStringBuilder() << "native-structure-" << boundaryIndex << ".json";

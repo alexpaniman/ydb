@@ -1,0 +1,265 @@
+"""Measure typed expression shapes and their operator sites in native capture pairs."""
+
+import argparse
+from collections import Counter, defaultdict
+import hashlib
+import json
+from pathlib import Path
+import re
+
+from .archive import MAX_REFERENCES, NativeArchive, load_archive, load_json_artifact, require
+from .lower import Lowerer
+
+
+def expression_roots(op):
+    fields = op["fields"]
+    for entry in op["expressions"]:
+        # Root.source_root and Read.table embed the original translation and table
+        # declaration. They would reintroduce deleted calls after every rewrite.
+        if entry["role"] not in {"source_root", "table"}:
+            yield entry["role"], entry["root"]
+    for column in fields.get("definitions", ()):
+        yield "definition", column["expression"]
+    for predicate in fields.get("predicates", ()):
+        yield "join_filter", predicate
+    if fields.get("prefix"):
+        yield "prefix_points", fields["prefix"]["points"]
+    source = fields.get("source_read") or {}
+    yield "source_predicate", source.get("predicate")
+    for prefix in (*fields.get("range_point_prefixes", ()), *source.get("point_prefixes", ())):
+        yield "point_prefix", prefix["points"]
+
+
+def _type(node):
+    return node["type"]["text"] if node["type"] is not None else None
+
+
+def collect(archive, dispatch):
+    """Count distinct DAG nodes per expression attachment, never estimated executions."""
+    nodes = archive.expressions
+    shapes = {}
+    calls = {}
+    conditional = {}
+    handling = defaultdict(set)
+    parents = defaultdict(list)
+    for op in archive.operators.values():
+        for child in NativeArchive._edges(op):
+            parents[child].append(op["kind"])
+
+    def walk(key, scope):
+        node = nodes[key]
+        children = node["children"]
+        if node["kind"] == "Lambda" and children and nodes[children[0]]["kind"] == "Arguments":
+            scope = (*scope, *nodes[children[0]]["children"])
+        address = (key, scope)
+        if address in shapes:
+            return address
+        require(len(shapes) < MAX_REFERENCES, "inventory expression budget exceeded")
+        nested = [walk(child, scope) for child in children]
+        content = node["content_hex"]
+        if node["kind"] == "Argument" and key in scope:
+            content = ("bound", scope[::-1].index(key))
+        identity = [node["kind"], content, _type(node), node["flags"], node["has_side_effects"],
+                    node["position_aware"], node["cse_safe"], node["unordered_children"],
+                    [shapes[child][0] for child in nested]]
+        digest = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+        shapes[address] = digest, nested
+        if node["kind"] == "Callable":
+            name = bytes.fromhex(node["content_hex"]).decode("utf-8", "backslashreplace")
+            if name in {"If", "IfPresent", "Map", "FlatMap", "Coalesce", "And", "Or"}:
+                conditional[digest] = name
+            signature = [name, [_type(nodes[child]) for child in children], _type(node)]
+            if name == "Apply" and children:
+                fn = nodes[children[0]]
+                if fn["kind"] == "Callable" and bytes.fromhex(fn["content_hex"]) == b"Udf" and fn["children"]:
+                    udf_name = nodes[fn["children"][0]]
+                    if udf_name["kind"] == "Atom":
+                        signature[0] = "Apply:" + bytes.fromhex(udf_name["content_hex"]).decode("utf-8", "backslashreplace")
+            calls[digest] = signature
+            handling[digest].update(dispatch.get(key, ("not_dispatched",)))
+        return address
+
+    sites = defaultdict(Counter)
+    visits = 0
+    for op in archive.operators.values():
+        for role, root in expression_roots(op):
+            if root is None:
+                continue
+            site = (op["kind"], role, tuple(sorted(parents[op["id"]])),
+                    tuple(archive.operators[c]["kind"] for c in NativeArchive._edges(op)))
+            stack = [(walk(root, ()), ())]
+            seen = set()
+            while stack:
+                address, guards = stack.pop()
+                if (address, guards) in seen:
+                    continue
+                seen.add((address, guards))
+                visits += 1
+                require(visits <= MAX_REFERENCES, "inventory site budget exceeded")
+                digest, children = shapes[address]
+                if digest in calls:
+                    sites[digest][(*site, guards)] += 1
+                for index, child in enumerate(children):
+                    context = guards
+                    if digest in conditional and index:
+                        # Keep a call inside a conditional arm distinct from the
+                        # same syntax evaluated before that arm is selected.
+                        context = (*guards, (conditional[digest], index, shapes[children[0]][0]))
+                    stack.append((child, context))
+    return calls, sites, handling
+
+
+def compare(before, after, before_dispatch=None, after_dispatch=None):
+    left_names, left, left_handling = collect(before, before_dispatch or {})
+    right_names, right, right_handling = collect(after, after_dispatch or {})
+    names = left_names | right_names
+    rows = []
+    for digest in sorted(left.keys() | right.keys()):
+        a, b = left[digest], right[digest]
+        n, m = a.total(), b.total()
+        if not n:
+            change = "introduced"
+        elif not m:
+            change = "removed"
+        elif n != m:
+            change = "more_sites" if m > n else "fewer_sites"
+        elif a != b:
+            change = "site_changed"
+        else:
+            change = "retained"
+        name, args, result = names[digest]
+        def locations(counter):
+            return [{"operator": op, "role": role, "parents": parents, "children": children,
+                     "conditional_arms": guards, "count": count}
+                    for (op, role, parents, children, guards), count in sorted(counter.items())]
+        rows.append({"call": name, "args": args, "result": result, "shape": digest, "change": change,
+                     "before": locations(a), "after": locations(b),
+                     "before_handling": sorted(left_handling[digest]), "after_handling": sorted(right_handling[digest])})
+    return rows
+
+
+def _archive(directory, boundary):
+    name = boundary.get("native_structure", "")
+    require(isinstance(name, str) and re.fullmatch(r"native-structure-[0-9]+\.json", name)
+            and boundary.get("native_structure_error") == "", "missing native structure")
+    return load_archive(directory / name, with_digest=True)
+
+
+def _events(path, boundary):
+    result = boundary.get("events")
+    legacy = path.with_name("capture.json")
+    if result is None and legacy.is_file() and boundary["boundary"] == "Prefix":
+        result = load_json_artifact(legacy)[0].get("events")
+    if result is not None:
+        require(isinstance(result, list) and len(result) == boundary["transformation_count"]
+                and all(event["ordinal"] == i and event["name"] and event["stage"]
+                        and event["kind"] in {"RULE_APPLICATION", "ATOMIC_STAGE_COMMIT"}
+                        for i, event in enumerate(result, 1)), "inconsistent transformation history")
+    return result
+
+
+def _by_root(record):
+    slots = defaultdict(dict)
+    for boundary in record["boundaries"]:
+        slot = slots[boundary["root_ordinal"]]
+        side = "initial" if boundary["boundary"] == "Initial" else "candidate"
+        require(boundary["boundary"] in {"Initial", "Prefix", "Final"} and side not in slot,
+                "unexpected or repeated capture boundary")
+        slot[side] = boundary
+    require(slots and set(slots) == set(range(len(slots)))
+            and all(s.keys() == {"initial", "candidate"} for s in slots.values()), "incomplete capture")
+    for root, sides in slots.items():
+        a, b = sides["initial"], sides["candidate"]
+        require(a["root_count"] == b["root_count"] == len(slots) and a["result_ordinal"] == b["result_ordinal"]
+                and a["result_count"] == b["result_count"], f"inconsistent root {root}")
+    return slots
+
+
+class _ObservedLowerer(Lowerer):
+    def __init__(self, archive):
+        super().__init__(archive, endpoint=archive.raw["stage_graph_present"])
+        self.dispatch = defaultdict(set)
+
+    def scalar(self, node_id, *args, **kwargs):
+        try:
+            result = super().scalar(node_id, *args, **kwargs)
+        except (ValueError, KeyError, TypeError, RecursionError) as error:
+            if not hasattr(error, "inventory_node"):
+                error.inventory_node = node_id
+            self.dispatch[node_id].add("rejected" if error.inventory_node == node_id else "blocked_by_operand")
+            raise
+        self.dispatch[node_id].add("opaque" if result.expression["kind"] == "opaque" else "interpreted")
+        return result
+
+
+def _lower(archive):
+    lowerer = _ObservedLowerer(archive)
+    try:
+        lowerer.run(parsed=True)
+        status = {"status": "lowered"}
+    except (ValueError, KeyError, TypeError, RecursionError) as error:
+        status = {"status": "unsupported", "reason": str(error)}
+    return status, lowerer.dispatch
+
+
+def inventory(path, previous=None):
+    record, _ = load_json_artifact(path)
+    slots = _by_root(record)
+    if previous:
+        older, _ = load_json_artifact(previous)
+        require(all(older.get(k) == record.get(k) for k in (
+            "query_path", "query_mode", "language_version", "benchmark_column_store")), "prefix inputs differ")
+        prior = _by_root(older)
+        require(prior.keys() == slots.keys(), "prefix roots differ")
+    pairs = []
+    for root, slot in sorted(slots.items()):
+        initial, initial_hash = _archive(path.parent, slot["initial"])
+        boundary = slot["candidate"]
+        right, right_hash = _archive(path.parent, boundary)
+        history = _events(path, boundary)
+        left, left_hash = initial, initial_hash
+        event = None
+        if previous:
+            prev = prior[root]["candidate"]
+            require(boundary["boundary"] == prev["boundary"] == "Prefix" and record.get("requested_ordinal")
+                    == boundary["transformation_count"] == older.get("requested_ordinal", -2) + 1
+                    and prior[root]["initial"]["result_ordinal"] == slot["initial"]["result_ordinal"]
+                    and _archive(previous.parent, prior[root]["initial"])[1] == initial_hash,
+                    "prefixes need adjacent ordinals and identical Initial roots")
+            prior_history = _events(previous, prev)
+            require(history and prior_history is not None and history[:-1] == prior_history,
+                    "prefix histories missing or divergent")
+            left, left_hash = _archive(previous.parent, prev)
+            event = history[-1]
+        elif boundary["boundary"] == "Prefix" and record.get("requested_ordinal") == 1 and history:
+            event = history[0]
+        left_status, left_dispatch = _lower(left)
+        right_status, right_dispatch = _lower(right)
+        pairs.append({"root": root, "result": boundary["result_ordinal"], "event": event,
+                      "before_sha256": left_hash, "after_sha256": right_hash,
+                      "before_lowering": left_status, "after_lowering": right_status,
+                      "expressions": compare(left, right, left_dispatch, right_dispatch)})
+    return {"query": record["query_path"], "pairs": pairs}
+
+
+def main(arguments):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path, help="attempt.json or a capture directory")
+    parser.add_argument("--previous", type=Path, help="matching capture at the preceding event ordinal")
+    opts = parser.parse_args(arguments)
+    directory = opts.input.is_dir()
+    paths = sorted(opts.input.rglob("attempt.json")) if directory else [opts.input]
+    if not paths:
+        parser.error("no capture attempts")
+    failed = False
+    for path in paths:
+        previous = opts.previous
+        if previous and directory:
+            previous = previous / path.relative_to(opts.input)
+        try:
+            row = inventory(path, previous)
+        except (ValueError, OSError, TypeError, KeyError, RecursionError) as error:
+            row = {"error": str(error)}
+            failed = True
+        print(json.dumps({"attempt": str(path), **row}, ensure_ascii=True))
+    return int(failed)

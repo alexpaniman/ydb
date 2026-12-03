@@ -45,6 +45,9 @@ def main(arguments=None):
         from functools import partial
         from .endpoints import check_input_condition
         return check_input_condition(arguments[1:], partial(load_for_verification, endpoint=True), arguments[0])
+    if arguments[:1] == ["inventory"]:
+        from .inventory import main as inventory
+        return inventory(arguments[1:])
     if arguments[:1] == ["verify-source-tables"]:
         from functools import partial
         from .source_profile import main as verify_sources
@@ -64,6 +67,7 @@ def main(arguments=None):
         return verify(arguments[1:], native_loader=endpoint, native_capture_loader=partial(load_capture, load_endpoint=endpoint))
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("inventory", help="compare typed expression shapes and operator sites across capture pairs")
     inspect = commands.add_parser("inspect", help="inventory captured structures, without claiming a proof")
     inspect.add_argument("input", type=Path)
     commands.add_parser("verify", help="compare two native archives under the original logical observation")
