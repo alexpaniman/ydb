@@ -26,10 +26,13 @@ class ConstructionDeadlineTest(unittest.TestCase):
         common = {"native_structure_sha256": digest, "task_bound": 2}
         requested = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
                      "--table-rows", "B=0", "--solver", "z3", "--search-scalar-witness"]
+
         def loaded(path):
             return snapshot, str(path)
+
         for outcome in ("COUNTEREXAMPLE", "VERIFIED_BOUNDED", "UNKNOWN"):
             calls = []
+
             def check(settings, *args):
                 calls.append((settings.rows, settings.table_rows))
                 if len(settings.table_rows) == 1:
@@ -38,6 +41,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
                 if outcome == "COUNTEREXAMPLE":
                     result["witness"] = {"A": [{"x": 1}, {"x": 2}], "B": [], "C": [{}]}
                 return 0, result
+
             with self.subTest(outcome=outcome), mock.patch.object(cli, "_check", side_effect=check), redirect_stdout(io.StringIO()) as out:
                 code = cli.main([*requested, "--row-bounds", "0", "2", "1000"], native_loader=loaded)
                 zero, two, large = json.loads(out.getvalue())["results"]
