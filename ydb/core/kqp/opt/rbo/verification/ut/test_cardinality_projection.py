@@ -193,6 +193,22 @@ class CardinalityProjectionObligationTest(unittest.TestCase):
                 if not safe:
                     self.assertEqual(result.phase, "soundness")
 
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_exact_value_mismatch_can_have_a_total_guard_on_its_witness(self):
+        before = parse_snapshot(_snapshot())
+        after = parse_snapshot(_snapshot(staged=True, changed_value=True))
+        problem = verify.build_problem(before, after, 1, 2000)
+        result = verify.solve(problem, SOLVER, 1, 2000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        row, = result.witness["T"]
+        self.assertLessEqual(row["n"], 1)
+        self.assertNotEqual(row["v"], row["w"])
+        # If all present rows have a failing guard, successful executions
+        # agree on the empty table. That still leaves the failure unresolved.
+        r, = problem.witness["T"]
+        problem.script.assert_global(smt.or_(smt.not_(r.present), smt.lt(smt.ONE, r.cells["n"].value)))
+        self.assertEqual(verify.solve(problem, SOLVER, 1, 2000).status, "UNKNOWN")
+
 
 if __name__ == "__main__":
     unittest.main()
