@@ -104,13 +104,14 @@ row counts for both shuffle configurations. Repeated executions can give
 different outcomes on the same input.
 [Query and observed results](../FINDINGS.md#three-clickbench-rows-change-having-membership)
 
-Choose `q13`, `q17` or `q39`. The replay exits with status 1 when both queries
+Choose `q13`, `q17`, `q35` or `q39`. The replay exits with status 1 when both queries
 succeed and their full results differ. An execution error raises an exception.
 
 | Query | Input | Observed difference |
 |---|---|---|
 | Q13 | Five identical sales quantities of 2⁵² + 1 | The returned average was `4503599627370498` with shuffle elimination enabled and `4503599627370497` with it disabled. [Input rows](tpcds_q13_seed.yql) |
 | Q17 | Two rows each in store sales, store returns and catalog sales, with quantities 4 and 5 | Four joined rows gave an average of 4.5 in both runs. The sample standard deviation in each of the three quantity columns was `0.57735026918962573` enabled and `0.57735026918962584` disabled. [Input rows](tpcds_q17_seed.yql) |
+| Q35 | Five customers share a demographic row with `cd_dep_count = 3602879701896399` | The average dependent count was `3602879701896398.5` with shuffle elimination enabled and `3602879701896399` with it disabled. This synthetic count fits the benchmark schema. [Input rows](tpcds_q35_seed.yql) |
 | Q39 | Eight inventory rows with quantities from 0 to 26 | The two result sets contained one row each with shuffle elimination enabled and zero rows each with it disabled. The exact May standard deviation and mean are both 13. Rounding crosses the query's strict coefficient-of-variation threshold. [Input rows](tpcds_q39_seed.yql) |
 
 Use `inventory-variance` for the generated three-date HAVING query. One

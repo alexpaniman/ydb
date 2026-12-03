@@ -1,0 +1,19 @@
+UPSERT INTO `/Root/test/ds/date_dim` (d_date_sk, d_date_id, d_year, d_qoy) VALUES
+(1l, 'd'u, 1999l, 1l);
+
+UPSERT INTO `/Root/test/ds/customer_address` (ca_address_sk, ca_address_id, ca_state) VALUES
+(1l, 'a'u, 'TN'u);
+
+UPSERT INTO `/Root/test/ds/customer_demographics`
+(cd_demo_sk, cd_gender, cd_marital_status, cd_dep_count, cd_dep_employed_count, cd_dep_college_count) VALUES
+(1l, 'F'u, 'M'u, 3602879701896399l, 1l, 1l);
+
+UPSERT INTO `/Root/test/ds/customer` (c_customer_sk, c_customer_id, c_current_addr_sk, c_current_cdemo_sk) VALUES
+(29l, 'C0'u, 1l, 1l), (58l, 'C1'u, 1l, 1l), (87l, 'C2'u, 1l, 1l),
+(116l, 'C3'u, 1l, 1l), (145l, 'C4'u, 1l, 1l);
+
+UPSERT INTO `/Root/test/ds/store_sales` (ss_item_sk, ss_ticket_number, ss_sold_date_sk, ss_customer_sk) VALUES
+(1l, 29l, 1l, 29l), (1l, 58l, 1l, 58l), (1l, 87l, 1l, 87l), (1l, 116l, 1l, 116l), (1l, 145l, 1l, 145l);
+
+UPSERT INTO `/Root/test/ds/web_sales` (ws_item_sk, ws_order_number, ws_sold_date_sk, ws_bill_customer_sk) VALUES
+(1l, 29l, 1l, 29l), (1l, 58l, 1l, 58l), (1l, 87l, 1l, 87l), (1l, 116l, 1l, 116l), (1l, 145l, 1l, 145l);
