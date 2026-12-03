@@ -66,6 +66,40 @@ class SourceProfileTest(unittest.TestCase):
         self.assertEqual(bound.caps["events"], 0)
         self.assertFalse(bound.integer_ranges)
 
+    def test_integer_only_profile_after_many_distinct_spellings(self):
+        a, b = self.root / "a", self.root / "b"
+        a.write_text("v\n" + "".join(f"{n}\n" for n in range(5000)) + "0000\n")
+        b.write_text("v\n-99\n\\N\n+4999\n" + "0" * 70 + "\n")
+        source = source_profile.Source(paths=[a, b], integers={"v"})
+        layout = source_profile._layout(self.table, source)
+        measured = source_profile._measure(source, layout, ",")
+        self.assertEqual((measured["rows"], measured["integer_ranges"]), (5005, {"v": [-99, 4999]}))
+        with b.open("a") as out:
+            out.write("17.5\n")
+        with self.assertRaisesRegex(ValueError, "expected a decimal"):
+            source_profile._measure(source, layout, ",")
+
+    def test_size_mode_proves_for_valid_files_within_stated_limits(self):
+        path = self.root / "example.csv"
+        path.write_text('k,v,t\n1,2,"a\nb"\n3,4,c')
+        self.options = ["--measure-text-bytes", "events.t", "--csv-size-only"]
+        rc, report, prove, measure = self.check(path)
+        self.assertEqual(rc, 0)
+        measure.assert_not_called()
+        source = report["sources"]["events"]
+        self.assertEqual(source["row_upper_bound"], path.stat().st_size // 3)
+        self.assertEqual(source["max_text_bytes"], {"t": path.stat().st_size})
+        self.assertNotIn("sha256", source["files"][0])
+        self.assertNotIn("rows", source)
+        small, large = report["captures"][0]["checks"]
+        self.assertEqual(small["status"], "VERIFIED_BOUNDED_FOR_CSV_SIZE_AND_ROW_LIMITS")
+        self.assertEqual(large["status"], "VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS")
+        for extra in (("--measure-integer", "events.v"), ("--check-determines", "events:k=v"), ("--check-group-rows", "1")):
+            rc, report, prove, _ = self.check(path, extra=extra)
+            self.assertEqual(rc, 2)
+            prove.assert_not_called()
+            self.assertIn("require reading records", report["reason"])
+
     def test_invalid_integer_header_and_source(self):
         path = self.root / "bad"
         for text in ("k,v,t\n-1,2,a\n", "k,v,t\n2,32768,a\n", "k,v\n"):

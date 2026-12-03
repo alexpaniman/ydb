@@ -797,3 +797,14 @@ named files and also covers their subbags within the cap. The checker
 compares the hashes and counts of the join inputs with the original
 measurements. The SF1 run used this option for Q17, where eight scan
 occurrences over six tables yielded one joined row.
+
+For a fast first pass, add `--csv-size-only` and omit integer, dependency
+and group checks. The command reads each header and uses the shard size.
+A valid file with `k` fields per record and `B` bytes contains at most
+`floor(B/k)` data rows. Each stored raw text field fits within `B` bytes.
+The report gives these upper bounds. It omits widths too large to improve
+the verifier's Uint32 text limit. This mode checks the class of valid
+exports satisfying the reported limits. It leaves out body validation,
+hashes and observed row counts. `VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS`
+covers that class. `VERIFIED_BOUNDED_FOR_CSV_SIZE_AND_ROW_LIMITS` also
+requires the requested per-table row cap.

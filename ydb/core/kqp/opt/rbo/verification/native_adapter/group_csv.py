@@ -139,12 +139,17 @@ class GroupInput:
                 continue
             self.dropped += 1
 
-    def count(self, db, ids):
+    def count(self, db, ids, counts):
         joins = ", ".join(f"t{ids[t]} AS r{i}" for i, t in enumerate(self.tables))
         where = " WHERE " + " AND ".join(self.conditions) if self.conditions else ""
         keys = " GROUP BY " + ",".join(k.sql for k in self.keys) if self.keys else ""
         sql = "SELECT coalesce(max(n),0), coalesce(sum(n),0) FROM (SELECT count(*) AS n FROM " + joins + where + keys + ")"
-        maximum, rows = db.execute(sql, self.params).fetchone()
+        # Two buffered outputs can use exactly the same aggregate input.
+        # Count its bag once on this immutable database, including bindings.
+        key = sql, tuple(self.params)
+        if key not in counts:
+            counts[key] = db.execute(sql, self.params).fetchone()
+        maximum, rows = counts[key]
         return {"upper_group_rows": maximum, "joined_rows_upper": rows, "retained_keys": [k.sql for k in self.keys],
                 "omitted_conjuncts": self.dropped, "sql": sql,
                 "parameters": [v.hex() if isinstance(v, bytes) else v for v in self.params]}
@@ -209,9 +214,11 @@ def check_group_files(files, slots, pairs, catalog, bound, limit, delimiter, tim
             for i, (table, cols) in enumerate(sorted(indexes)):
                 db.execute(f"CREATE INDEX x{i} ON t{table} (" + ",".join(f"c{k}" for k in cols) + ")")
             db.execute("ANALYZE")
+            counts = {}
             for ordinal, group, plan in groups:
-                counts = plan.count(db, ids)
-                checks.append({"result_ordinal": ordinal, **group, **counts, "satisfied": counts["upper_group_rows"] <= limit})
+                measurement = plan.count(db, ids, counts)
+                checks.append({"result_ordinal": ordinal, **group, **measurement,
+                               "satisfied": measurement["upper_group_rows"] <= limit})
         except sqlite3.Error as error:
             raise ValueError(f"source group count: {error}") from error
         finally:

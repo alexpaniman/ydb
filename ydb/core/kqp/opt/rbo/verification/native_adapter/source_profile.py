@@ -3,6 +3,7 @@
 import argparse
 import json
 from dataclasses import dataclass, field
+from operator import itemgetter
 from pathlib import Path
 
 from rbo_verifier.bounds import TableRowBounds, base_table_resolver, bound_json, resolve_table_bounds
@@ -54,6 +55,49 @@ def _layout(table, source):
     return tuple(columns[n] for n in numeric), tuple(columns[n] for n in sorted(source.text)), dependencies
 
 
+def _measure_integer_range(rows, position, column, limits, interval):
+    # Quantities often repeat across millions of rows. A validated spelling
+    # cannot change the range again. Bound retained spellings for large keys.
+    seen = set()
+    count = 0
+    for raw in map(itemgetter(position), rows):
+        count += 1
+        if raw in seen:
+            continue
+        value = source_integer(raw, column, limits)
+        if len(seen) == 4096:
+            seen.clear()
+        if len(raw) <= 64:
+            seen.add(raw)
+        if value is not None:
+            if interval[0] is None or value < interval[0]:
+                interval[0] = value
+            if interval[1] is None or value > interval[1]:
+                interval[1] = value
+    return count
+
+
+def _measure_sizes(source, layout, delimiter):
+    files = []
+    widths = {}
+    for path in source.paths:
+        with source_records(path, delimiter) as (header, _, _, size):
+            for column in layout[1]:
+                if column.name not in header:
+                    raise ValueError(f"{path}: missing a requested source column")
+                widths[column.name] = max(widths.get(column.name, 0), size)
+            # k fields require k-1 delimiters and at least one preceding
+            # record separator per data row, including the header's.
+            files.append({"path": str(path), "bytes": size, "header_fields": len(header),
+                          "row_upper_bound": size // len(header)})
+    return {"row_upper_bound": sum(f["row_upper_bound"] for f in files), "files": files, "integer_ranges": {},
+            "max_text_bytes": {k: v for k, v in widths.items() if v < 2**32}, "dependencies": []}
+
+
+def _row_cap(source):
+    return source["rows"] if "rows" in source else source["row_upper_bound"]
+
+
 def _measure(source, layout, delimiter):
     numeric, text, deps = layout
     names = {column.name: i for i, column in enumerate(numeric)}
@@ -73,27 +117,28 @@ def _measure(source, layout, delimiter):
             text_fields = [header[c.name] for c in text]
             if not fields and not text_fields:
                 count = sum(1 for _ in rows)
-                files.append({"path": str(path), "sha256": digest.hexdigest(), "rows": count, "bytes": size})
-                continue
-            count = 0
-            for row in rows:
-                count += 1
-                values = [source_integer(row[i], c, limit) for i, c, limit in fields]
-                for interval, value in zip(ranges, values):
-                    if value is not None:
-                        if interval[0] is None or value < interval[0]:
-                            interval[0] = value
-                        if interval[1] is None or value > interval[1]:
-                            interval[1] = value
-                for j, i in enumerate(text_fields):
-                    widths[j] = max(widths[j], len(row[i].encode("utf-8")))
-                for j, (keys, dependent) in enumerate(positions):
-                    image = images[j]
-                    if image is not None:
-                        key = tuple(values[k] for k in keys)
-                        value = values[dependent]
-                        if None not in key and image.setdefault(key, value) != value:
-                            images[j] = None
+            elif len(fields) == 1 and not (deps or text_fields):
+                count = _measure_integer_range(rows, *fields[0], ranges[0])
+            else:
+                count = 0
+                for row in rows:
+                    count += 1
+                    values = [source_integer(row[i], c, limit) for i, c, limit in fields]
+                    for interval, value in zip(ranges, values):
+                        if value is not None:
+                            if interval[0] is None or value < interval[0]:
+                                interval[0] = value
+                            if interval[1] is None or value > interval[1]:
+                                interval[1] = value
+                    for j, i in enumerate(text_fields):
+                        widths[j] = max(widths[j], len(row[i].encode("utf-8")))
+                    for j, (keys, dependent) in enumerate(positions):
+                        image = images[j]
+                        if image is not None:
+                            key = tuple(values[k] for k in keys)
+                            value = values[dependent]
+                            if None not in key and image.setdefault(key, value) != value:
+                                images[j] = None
             files.append({"path": str(path), "sha256": digest.hexdigest(), "rows": count, "bytes": size})
     return {"rows": sum(f["rows"] for f in files), "files": files,
             "integer_ranges": {c.name: interval for c, interval in zip(numeric, ranges) if c.name in source.integers},
@@ -105,7 +150,7 @@ def _measure(source, layout, delimiter):
 def _bound(rows, tables):
     caps, intervals, widths, dependencies = {}, {}, {}, []
     for name, (layout, measured) in tables.items():
-        caps[name] = measured["rows"]
+        caps[name] = _row_cap(measured)
         intervals.update({(name, col): tuple(value) for col, value in measured["integer_ranges"].items() if value[0] is not None})
         widths.update({(name, col): value for col, value in measured["max_text_bytes"].items()})
         dependencies.extend(dep for dep, check in zip(layout[2], measured["dependencies"], strict=True) if check["holds"])
@@ -160,8 +205,11 @@ def _prove(pairs, tables, catalog, options, record):
             except (ValueError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
                 result["reason"] = str(error)
         if result.get("results") and all(slot["proved"] for slot in result["results"]):
-            full = all(info["rows"] <= rows for _, info in tables.values())
-            result["status"] = "VERIFIED_BOUNDED_FOR_SOURCE_CSV" if full else "VERIFIED_BOUNDED_FOR_SOURCE_SUBSETS"
+            full = all(_row_cap(info) <= rows for _, info in tables.values())
+            if options.csv_size_only:
+                result["status"] = "VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS" if full else "VERIFIED_BOUNDED_FOR_CSV_SIZE_AND_ROW_LIMITS"
+            else:
+                result["status"] = "VERIFIED_BOUNDED_FOR_SOURCE_CSV" if full else "VERIFIED_BOUNDED_FOR_SOURCE_SUBSETS"
             if not tables:
                 result["status"] = "VERIFIED_BOUNDED"
             if proof is None:
@@ -177,6 +225,7 @@ def main(arguments, load_endpoint):
     p.add_argument("--capture", type=Path, action="append", required=True, help="complete Final capture (repeatable)")
     p.add_argument("--source-utf8-csv", nargs=2, action="append", required=True, metavar=("TABLE", "FILE"))
     p.add_argument("--csv-delimiter", default=",")
+    p.add_argument("--csv-size-only", action="store_true", help="bound rows and text bytes from valid export sizes and headers")
     p.add_argument("--measure-integer", action="append", default=[], metavar="TABLE.COLUMN")
     p.add_argument("--measure-text-bytes", action="append", default=[], metavar="TABLE.COLUMN")
     p.add_argument("--check-determines", action="append", default=[], metavar="TABLE:KEY[,KEY...]=COLUMN")
@@ -192,6 +241,11 @@ def main(arguments, load_endpoint):
             raise ValueError("row bounds must be nonnegative and construction timeout positive")
         if options.source_query_timeout_ms <= 0 or (options.check_group_rows is not None and options.check_group_rows < 0):
             raise ValueError("group bound must be nonnegative and source query timeout positive")
+        if options.csv_size_only:
+            if options.measure_integer or options.check_determines or options.check_group_rows is not None:
+                raise ValueError("integer ranges, dependencies and joined group counts require reading records")
+            report["scope"] = "buffered_results_with_csv_size_limits"
+            del report["integer_null_markers"]
         if options.check_group_rows is not None:
             report["max_initial_group_rows"] = options.check_group_rows
         sources = _sources(options)
@@ -216,7 +270,8 @@ def main(arguments, load_endpoint):
                     if name in layouts and layouts[name] != (table.name, layout):
                         raise ValueError(f"{name}: source table identity or column declaration differs between captures")
                     if name not in layouts:
-                        measured = _measure(source, layout, options.csv_delimiter)
+                        measure = _measure_sizes if options.csv_size_only else _measure
+                        measured = measure(source, layout, options.csv_delimiter)
                         report["sources"][name] = {"table": table.name, **measured}
                         layouts[name] = table.name, layout
                     tables[table.name] = layout, report["sources"][name]

@@ -1,8 +1,10 @@
 import hashlib
+import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from native_adapter.group_csv import check_group_files
 from rbo_verifier.bounds import TableRowBounds
@@ -80,3 +82,17 @@ class GroupCsvTest(unittest.TestCase):
         self.a.write_text("name\nx\n")
         with self.assertRaisesRegex(ValueError, "missing required"):
             self.check([self.left], ["ak"])
+
+    def test_shared_select_is_counted_once_per_parameter_vector(self):
+        scans = [replace(self.left, predicate=Expr("eq", (col("ak"), Expr("literal", result_type="Uint64", value=n))))
+                 for n in (1, 1, 2)]
+        snapshots = [Snapshot((self.table,), Plan((scan,), "a", ("ak",), ())) for scan in scans]
+        slots = [{"result_ordinal": i, "initial_aggregates": [{"input": "a", "keys": ["ak"]}]} for i in range(3)]
+        db = sqlite3.connect(":memory:")
+        statements = []
+        db.set_trace_callback(statements.append)
+        with patch("native_adapter.group_csv.sqlite3.connect", return_value=db):
+            report = check_group_files([("events", self.a)], slots, [(s, s) for s in snapshots], [self.table],
+                                       TableRowBounds(100, {}), 1, "|", 10000)
+        self.assertEqual([c["upper_group_rows"] for c in report["checks"]], [1, 1, 0])
+        self.assertEqual(sum(stmt.startswith("SELECT coalesce(max(n)") for stmt in statements), 2)
