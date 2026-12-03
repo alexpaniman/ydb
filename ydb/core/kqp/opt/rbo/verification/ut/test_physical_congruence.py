@@ -7,8 +7,10 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, physical_cong
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, EmptySource, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput,
-    SnapshotError, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, Table, UnionAll, UnionInput, UniqueKey, parse_snapshot,
+    Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, EmptySource, Expr, Filter,
+    InSubplan, Join, JoinKey, Limit, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot,
+    SnapshotError, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, SubplanOutput, Table, UnionAll,
+    UnionInput, UniqueKey, parse_snapshot,
 )
 from .test_join import SOLVER, _snapshot
 from .test_verify import aggregate_stage_snapshot, passive_double_snapshot, passthrough_stage_snapshot
@@ -591,6 +593,11 @@ class EndpointCongruenceTest(unittest.TestCase):
             with self.subTest(cap=cap):
                 self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after),
                                                                      10**18, initial_group_limit=cap), proved)
+        false = Expr("literal", result_type="Bool", nullable=False, value=False)
+        nodes = tuple(replace(n, predicate=false) if n.id == "copy" else n for n in after.plan.nodes)
+        missing_groups = replace(after, plan=replace(after.plan, nodes=nodes))
+        self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(missing_groups),
+                                                             10**18, initial_group_limit=2))
 
     def test_grouped_padded_lanes_prove_group_presence_before_unwrapping(self):
         before, after = self.padded_lanes(AggregateTrait("v", "min", "m", "Int64", False, False, False))
