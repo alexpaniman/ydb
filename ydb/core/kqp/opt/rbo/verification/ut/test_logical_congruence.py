@@ -93,6 +93,8 @@ class LogicalCongruenceTest(unittest.TestCase):
 
         for n, interval, expected in ((10**18, f"{-2**63}..0", "bag"), (10**18, "-1..1", None),
                                       (10**6, "900..1000", "bag"), (10**12, "500..1000", "bag"),
+                                      (2**32, "250..1000", "bag"), (2**32 + 1, "250..1000", None),
+                                      (10**6, "249..1000", None), (2**32, f"{2**61}..{2**63-1}", "bag"),
                                       (2**40 + 1, "500..1000", None), (2**40 + 1, "950..1000", "bag"),
                                       (10**6, "0..1000", None), (2**64, "-8..0", None)):
             with self.subTest(n=n, interval=interval):
