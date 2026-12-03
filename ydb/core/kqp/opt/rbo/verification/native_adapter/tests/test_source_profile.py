@@ -146,3 +146,35 @@ class SourceProfileTest(unittest.TestCase):
         record = verify()
         self.assertEqual(record["checks"][0]["status"], "UNKNOWN")
         self.assertEqual(record["source_group_check"]["checks"][0]["upper_group_rows"], 2)
+
+    def test_exact_moments_do_not_imply_subset_proof(self):
+        source = self.root / "events.csv"
+        source.write_text("k,v,t\n1,0,a\n1,1,a\n1,1,a\n1,6,a\n")
+        scan = Scan("s", "events", (ScanColumn("k", "key"), ScanColumn("v", "arg")), None, None)
+        snapshot = Snapshot((self.table,), Plan((scan,), "s", ("key", "arg"), ()))
+        pairs = ((snapshot, snapshot),)
+        req = {"input": "s", "keys": ["key"], "argument": "arg", "type": "Int16", "function": "stddev_samp"}
+        slots = [{"result_ordinal": 0, "proved": True, "initial_moment_inputs": [req]}]
+        args = ["--capture", "a", "--rows", "3", "4", "10", "--check-moments", "--source-utf8-csv", "events", str(source)]
+        with patch.object(source_profile, "load_capture", return_value=(pairs, {})), \
+                patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"proved": False}]), \
+                patch.object(source_profile, "verify_average_inputs", return_value=slots), \
+                patch.object(source_profile, "_measure_groups", wraps=source_profile._measure_groups) as measure, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(source_profile.main(args, None), 2)
+        measure.assert_called_once()
+        record, = json.loads(out.getvalue())["captures"]
+        subbag, full, large = record["checks"]
+        self.assertEqual(subbag["status"], "UNKNOWN")
+        self.assertEqual(full["implied_by_row_bound"], 10)
+        self.assertEqual((large["method"], large["status"]), ("exact_source_moments", "VERIFIED_BOUNDED_FOR_SOURCE_CSV"))
+        self.assertEqual(subbag["source_moment_check_row_bound"], 10)
+        source.write_text("k,v,t\n1,6,a\n1,6,a\n1,6,a\n1,6,a\n")
+        args = ["--capture", "a", "--rows", "3", "--check-moments", "--source-utf8-csv", "events", str(source)]
+        with patch.object(source_profile, "load_capture", return_value=(pairs, {})), \
+                patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"proved": False}]), \
+                patch.object(source_profile, "verify_average_inputs", return_value=slots), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(source_profile.main(args, None), 0)
+        subbag, = json.loads(out.getvalue())["captures"][0]["checks"]
+        self.assertEqual((subbag["method"], subbag["status"]), ("source_moment_subbags", "VERIFIED_BOUNDED_FOR_SOURCE_SUBSETS"))

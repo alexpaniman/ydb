@@ -808,3 +808,58 @@ exports satisfying the reported limits. It leaves out body validation,
 hashes and observed row counts. `VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS`
 covers that class. `VERIFIED_BOUNDED_FOR_CSV_SIZE_AND_ROW_LIMITS` also
 requires the requested per-table row cap.
+
+### Checking actual integral AVG and sample-deviation groups
+
+`verify-avg-inputs` and `verify-moment-inputs` accept complete stored-row
+exports for the base tables in their reported group inputs. For example,
+the following command checks both buffered result slots of original
+TPC-DS Q39. The four files contain the inventory and dimension records
+for one database. They may include records eliminated by the query.
+
+```bash
+sources=()
+for table in inventory date_dim item warehouse; do
+    sources+=(--source-utf8-csv "/Root/test/ds/$table" "$data/$table")
+done
+python3 -m native_adapter verify-moment-inputs --capture "$q39" \
+  --rows 1000000000000000000 --csv-delimiter '|' --source-text-null-marker '' \
+  --source-query-timeout-ms 900000 "${sources[@]}"
+```
+
+Supply one record per stored row and all shards, preserving multiplicity.
+An export may project the named fields and omit unused columns. Column
+names, types and NULLs must match the captured database. Nullable
+integers accept empty fields and `\N`. For text, the default NULL marker
+is `\N` and an empty field is an empty string. Set
+`--source-text-null-marker ''` for generator files that encode text NULLs
+as empty fields. Any other text is read as verbatim UTF-8 bytes.
+
+The checker traces every group key, aggregate argument, input predicate
+and join to the Initial archive. Direct projections and exact integer
+and text equalities are supported. An unsupported predicate, computed
+projection or input limit leaves the histogram check open. The checker
+counts each distinct argument in its actual joined group. Duplicate
+dimension matches each contribute a copy. Multiple functions and result
+slots sharing that input use one ordered SQL histogram stream. A small
+filtered dimension can reject fact rows before indexing when the same
+join restriction holds for every occurrence of the fact table. All raw
+source records still count toward the table cap and digest.
+
+The report includes the SQL, bindings, source digests and per-function
+counts. A failed input condition records the first unproved group and up
+to eight histogram entries. For a varying small deviation the report
+gives the two attainable extrema. For an unproved average the report
+can give two concrete arithmetic reductions of the complete histogram.
+Each observation concerns the aggregate. `UNKNOWN` leaves equivalence of
+the buffered endpoint open.
+
+In a shared `verify-source-tables` batch, add `--check-moments` to try
+this check after ordinary endpoint congruence. A successful
+`exact_source_moments` result applies to the complete named exports.
+Deleting a row can make a previously stable deviation take two values.
+Smaller bounds that exclude any named full table require a separate
+proof for their subbags. The checker returns `source_moment_subbags` when
+every group certificate also covers deletion. For example, a bound on
+every proper subtotal of an integral AVG is preserved when source rows
+are removed. Those certificates can be reused at smaller row caps.

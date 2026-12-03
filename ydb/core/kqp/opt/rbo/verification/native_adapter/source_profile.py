@@ -7,7 +7,7 @@ from operator import itemgetter
 from pathlib import Path
 
 from rbo_verifier.bounds import TableRowBounds, base_table_resolver, bound_json, resolve_table_bounds
-from rbo_verifier.bundle import _union_catalog, verify_endpoint_congruence, verify_group_bound
+from rbo_verifier.bundle import _union_catalog, verify_average_inputs, verify_endpoint_congruence, verify_group_bound
 from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline
 from rbo_verifier.stages import TASKS
 from rbo_verifier.types import STRING_TYPES, integer_bounds
@@ -157,15 +157,22 @@ def _bound(rows, tables):
     return TableRowBounds(rows, caps, integer_ranges=intervals, dependencies=tuple(dependencies), text_byte_limits=widths)
 
 
-def _measure_groups(pairs, slots, tables, catalog, options):
+def _measure_groups(pairs, slots, tables, catalog, options, *, moments=False):
     from .group_csv import check_group_files
 
     exports = [(table, f["path"]) for table, (_, source) in tables.items() for f in source["files"]]
-    # Measure on the full files. The upper join retains only positive
-    # predicates, so removing source rows can only reduce each group.
     full_rows = max((source["rows"] for _, source in tables.values()), default=0)
-    measured = check_group_files(exports, slots, pairs, catalog, TableRowBounds(full_rows, {}), options.check_group_rows,
-                                 options.csv_delimiter, options.source_query_timeout_ms, only_group_tables=True)
+    bound = TableRowBounds(full_rows, {})
+    if moments:
+        from .moment_csv import check_moment_files
+        measured = check_moment_files(exports, slots, pairs, catalog, bound, options.csv_delimiter,
+                                      options.source_query_timeout_ms, "initial_moment_inputs", options.source_text_null_marker,
+                                      only_group_tables=True)
+    else:
+        # The upper join retains only positive predicates. Deletion can only
+        # reduce its group sizes, so this measurement also bounds subbags.
+        measured = check_group_files(exports, slots, pairs, catalog, bound, options.check_group_rows,
+                                     options.csv_delimiter, options.source_query_timeout_ms, only_group_tables=True)
     for table in measured["tables"]:
         files = tables[table["table"]][1]["files"]
         if [(f["sha256"], f["rows"]) for f in files] != [(f["sha256"], f["rows"]) for f in table["files"]]:
@@ -173,46 +180,74 @@ def _measure_groups(pairs, slots, tables, catalog, options):
     return measured
 
 
-def _check_bound(pairs, tables, catalog, options, record, bound):
+def _check_bound(pairs, tables, catalog, options, record, bound, full, result, moment_cache):
     with _construction_deadline(options.construction_timeout_ms):
         slots = verify_endpoint_congruence(pairs, bound)
-    if options.check_group_rows is None or all(s["proved"] for s in slots):
+    if all(s["proved"] for s in slots):
         return slots, "endpoint_congruence"
-    with _construction_deadline(options.construction_timeout_ms):
-        conditional = verify_group_bound(pairs, bound, options.check_group_rows)
-    if all(s["proved"] for s in conditional):
-        if "source_group_check" not in record:
-            try:
-                record["source_group_check"] = _measure_groups(pairs, conditional, tables, catalog, options)
-            except (OSError, ValueError) as error:
-                record["source_group_check"] = {"satisfied": False, "reason": str(error)}
-        if record["source_group_check"]["satisfied"]:
-            return conditional, "source_group_rows"
+    if options.check_group_rows is not None:
+        with _construction_deadline(options.construction_timeout_ms):
+            conditional = verify_group_bound(pairs, bound, options.check_group_rows)
+        if all(s["proved"] for s in conditional):
+            if "source_group_check" not in record:
+                try:
+                    record["source_group_check"] = _measure_groups(pairs, conditional, tables, catalog, options)
+                except (OSError, ValueError) as error:
+                    record["source_group_check"] = {"satisfied": False, "reason": str(error)}
+            if record["source_group_check"]["satisfied"]:
+                return conditional, "source_group_rows"
+    if options.check_moments:
+        with _construction_deadline(options.construction_timeout_ms):
+            conditional = verify_average_inputs(pairs, bound, include_deviation=True)
+        if all(s["proved"] for s in conditional):
+            signature = json.dumps(conditional, sort_keys=True)
+            if signature not in moment_cache:
+                try:
+                    measurement = _measure_groups(pairs, conditional, tables, catalog, options, moments=True)
+                except (OSError, ValueError) as error:
+                    measurement = {"satisfied": False, "reason": str(error)}
+                # The first check is shared at capture level. If a smaller
+                # domain changes which slots need a premise, bind its new
+                # measurement to that specific result.
+                destination = result if moment_cache else record
+                destination["source_moment_check"] = measurement
+                moment_cache[signature] = bound.default, measurement
+            origin, measurement = moment_cache[signature]
+            result["source_moment_check_row_bound"] = origin
+            if measurement["satisfied"]:
+                if measurement["subbags_stable"]:
+                    return conditional, "source_moment_subbags"
+                if full:
+                    return conditional, "exact_source_moments"
     return slots, "endpoint_congruence"
 
 
 def _prove(pairs, tables, catalog, options, record):
     checks = {}
+    moment_cache = {}
     proof = None
     for rows in sorted(set(options.rows), reverse=True):
         bound = _bound(rows, tables)
         result = {"task_bound": TASKS, **bound_json(bound)}
-        if proof is not None:
+        full = all(_row_cap(info) <= rows for _, info in tables.values())
+        # A stable mean or deviation of a complete bag can change under
+        # reassociation after deletion. Never carry it to a subbag domain.
+        if proof is not None and (proof["method"] != "exact_source_moments" or full):
             result.update(results=proof["results"], method=proof["method"], implied_by_row_bound=proof["row_bound"])
         else:
             try:
-                result["results"], result["method"] = _check_bound(pairs, tables, catalog, options, record, bound)
+                result["results"], result["method"] = _check_bound(pairs, tables, catalog, options, record, bound, full,
+                                                                   result, moment_cache)
             except (ValueError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
                 result["reason"] = str(error)
         if result.get("results") and all(slot["proved"] for slot in result["results"]):
-            full = all(_row_cap(info) <= rows for _, info in tables.values())
             if options.csv_size_only:
                 result["status"] = "VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS" if full else "VERIFIED_BOUNDED_FOR_CSV_SIZE_AND_ROW_LIMITS"
             else:
                 result["status"] = "VERIFIED_BOUNDED_FOR_SOURCE_CSV" if full else "VERIFIED_BOUNDED_FOR_SOURCE_SUBSETS"
             if not tables:
                 result["status"] = "VERIFIED_BOUNDED"
-            if proof is None:
+            if proof is None or proof["method"] == "exact_source_moments":
                 proof = result
         else:
             result["status"] = "UNKNOWN"
@@ -230,6 +265,8 @@ def main(arguments, load_endpoint):
     p.add_argument("--measure-text-bytes", action="append", default=[], metavar="TABLE.COLUMN")
     p.add_argument("--check-determines", action="append", default=[], metavar="TABLE:KEY[,KEY...]=COLUMN")
     p.add_argument("--check-group-rows", type=int, help="try a checked upper bound on the rows reaching each Initial group")
+    p.add_argument("--check-moments", action="store_true", help="try exact joined AVG and sample-deviation histograms on complete exports")
+    p.add_argument("--source-text-null-marker", default="\\N", help="exact spelling of a NULL text field for --check-moments")
     p.add_argument("--source-query-timeout-ms", type=int, default=30000, help="deadline for source join indexes and group counts")
     p.add_argument("--rows", "--row-bounds", type=int, nargs="+", default=[2])
     p.add_argument("--construction-timeout-ms", type=int, default=10000)
@@ -242,8 +279,8 @@ def main(arguments, load_endpoint):
         if options.source_query_timeout_ms <= 0 or (options.check_group_rows is not None and options.check_group_rows < 0):
             raise ValueError("group bound must be nonnegative and source query timeout positive")
         if options.csv_size_only:
-            if options.measure_integer or options.check_determines or options.check_group_rows is not None:
-                raise ValueError("integer ranges, dependencies and joined group counts require reading records")
+            if options.measure_integer or options.check_determines or options.check_group_rows is not None or options.check_moments:
+                raise ValueError("integer ranges, dependencies and joined aggregate inputs require reading records")
             report["scope"] = "buffered_results_with_csv_size_limits"
             del report["integer_null_markers"]
         if options.check_group_rows is not None:
