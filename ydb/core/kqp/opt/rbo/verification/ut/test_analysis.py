@@ -25,6 +25,12 @@ def _snapshot(*, staged=False):
     return Snapshot((Table("A", (Column("k", "Int64", False),), ()),), plan, graph)
 
 
+def _rank_project(sort):
+    rank = Expr("window_rank", result_type="Uint64", nullable=False, partition_by=(),
+                window_name="r", execution_order=0, order_by=sort.order, window_frame="rows_unbounded_preceding_current_row")
+    return Project("rank", sort.id, (Projection("a.k", Expr("column", column="a.k")), Projection("r", rank)), False)
+
+
 class AnalyzedPlanTest(unittest.TestCase):
     def test_logical_result_order_matches_evaluated_bags_and_sequences(self):
         base = _snapshot()
@@ -33,9 +39,7 @@ class AnalyzedPlanTest(unittest.TestCase):
         sort = Sort("sorted", scan.id, (SortOrder(x, True, True),), None, "undefined")
         count = Expr("literal", result_type="Uint64", nullable=False, value=1)
         union = UnionAll("union", (UnionInput(scan.id, (x,)), UnionInput(scan.id, (x,))), (x,), True)
-        rank = Expr("window_rank", result_type="Uint64", nullable=False, partition_by=(),
-                    window_name="r", execution_order=0, order_by=sort.order, window_frame="rows_unbounded_preceding_current_row")
-        window = Project("rank", sort.id, (Projection("r", rank),), False)
+        window = _rank_project(sort)
         group = Aggregate("group", sort.id, (x,), (), "undefined", False)
         cases = (
             ((scan, keep), x, False),
@@ -63,7 +67,7 @@ class AnalyzedPlanTest(unittest.TestCase):
 
     def test_separate_aggregate_observation_needs_no_symbolic_rows(self):
         base = _snapshot()
-        scan, keep = base.plan.nodes
+        scan = base.plan.nodes[0]
         group = Aggregate("groups", scan.id, ("a.k",), (), "undefined", False)
         anchor = replace(base, plan=Plan((scan, group), group.id, base.plan.output, ()))
         # A separate anchor specifies how the pair is observed. Its grouping
@@ -73,6 +77,26 @@ class AnalyzedPlanTest(unittest.TestCase):
                 base, replace(base, plan=replace(base.plan, nodes=(scan,), root=scan.id)),
                 10**18, observation_snapshot=anchor)
         self.assertEqual((problem.observation_kind, problem.proof_method), ("bag", "logical_bag_congruence"))
+
+    def test_limit_branches_after_rank_cannot_reuse_the_pre_window_sort(self):
+        base = _snapshot()
+        scan = base.plan.nodes[0]
+        sort = Sort("sorted", scan.id, (SortOrder("a.k", True, True),), None, "undefined")
+        rank = _rank_project(sort)
+        alias = Project("alias", rank.id, (Projection("k", Expr("column", column="a.k")),), True)
+        count = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        left, right = (Limit(label, alias.id, count, None, "undefined") for label in ("left", "right"))
+        union = UnionAll("both", (UnionInput(left.id, ("k",)), UnionInput(right.id, ("k",))), ("k",), False)
+        branches = replace(base, plan=Plan((scan, sort, rank, alias, left, right, union), union.id, ("k",), ()))
+        shared = replace(branches, plan=replace(branches.plan, nodes=(
+            scan, sort, rank, alias, left, replace(union, inputs=(union.inputs[0], union.inputs[0])))))
+        with self.assertRaisesRegex(verify.VerificationError, "correlated fan-out"):
+            verify.build_transformation_pair_problem(branches, shared, 2, observation_snapshot=branches)
+        # A fresh Sort after rank supplies an order shared by both Takes.
+        ordered = replace(sort, id="restored", input=alias.id, order=(SortOrder("k", True, True),))
+        restored = replace(branches, plan=replace(branches.plan, nodes=(
+            scan, sort, rank, alias, ordered, replace(left, input=ordered.id), replace(right, input=ordered.id), union)))
+        analysis.analyze_snapshot(restored)
 
     def test_limit_fanout_ignores_only_cardinality_certified_takes(self):
         base = _snapshot()
