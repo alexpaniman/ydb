@@ -256,6 +256,15 @@ def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, cons
             # one times three cannot be two modulo four), so 4*x wins. A
             # power-of-two x makes all these sums exact. NULL groups stay NULL.
             return True
+        if constant_input and max_rows == 5 and units <= (1 << 54) // 5 + 2:
+            # Scale the common integer x by its known power of two. The
+            # only five-input sums are RN(4x+x) and RN(RN(3x)+2x).
+            # They agree when 3x is exact. Otherwise, through 5|x| <=
+            # 2^54 both sums differ from 5x by at most one. Dividing by
+            # five rounds both to x (its ulp is 1/2 here). At the next
+            # integer, 5|x|=2^54+1, the sums round to 2^54. The following
+            # integer is even, so 3x is exact. The next odd integer fails.
+            return True
         # Every proper subtree is a sum of at most n-1 non-NULL inputs.
         # If those sums are exact, the last addition in any reduction tree
         # rounds the same total once. Both plans divide by the same count.

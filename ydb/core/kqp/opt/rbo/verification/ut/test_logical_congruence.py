@@ -491,14 +491,23 @@ class LogicalCongruenceTest(unittest.TestCase):
         table = Table("items", tuple(Column(k, "Int64", True) for k in ("x", "y")), ())
         scan = Scan("items", table.name, tuple(ScanColumn(k, k) for k in ("x", "y")), None, None)
         state = AverageStateType("Double", "Uint64", True, "integral_double_v1", "Int64", 2)
-        for column, bound, expected in (("x", 4, "bag"), ("x", 5, None), ("y", 3, None)):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        limit = (1 << 54) // 5 + 2
+        for column, n, maximum, expected in (("x", 4, None, "bag"), ("x", 5, None, None), ("y", 3, None, None),
+                                            ("x", 5, limit, "bag"), ("x", 5, limit + 1, None), ("y", 5, limit, None)):
             trait = AggregateTrait(column, "avg", "mean", "Double", True, False, False, state)
             group = Aggregate("g", scan.id, ("x",), (trait,), "undefined", False)
             snap = Snapshot((table,), Plan((scan, group), group.id, ("mean",), ()))
             schema = ValidatedPlan(snap).schemas
-            with self.subTest(column=column, bound=bound):
+            bound = n if maximum is None else resolve_table_bounds(
+                n, [], (table,), [f"items.{column}={-maximum}..{maximum}"])
+            with self.subTest(column=column, rows=n, maximum=maximum):
                 self.assertEqual(proven_observation(snap, snap, before_evaluation=True, preserve_scan_order=False,
                                                     schemas=(schema, schema), row_bound=bound), expected)
+        x = float(limit + 1)
+        self.assertEqual((4*x + x) / 5, x)
+        self.assertEqual(((2*x + x) + 2*x) / 5, x - 0.5)
 
     def test_lookup_result_can_determine_another_lookup(self):
         base = _snapshot("left")
