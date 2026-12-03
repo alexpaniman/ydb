@@ -466,6 +466,13 @@ class EndpointCongruenceTest(unittest.TestCase):
             with self.subTest(cap=cap):
                 self.assertEqual(read.column_items_limit.value if read.column_items_limit else None, effective)
                 self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
+            if cap == 2**32 + 1:
+                from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+
+                limited = TableRowBounds(10**18, {scan.table: 1})
+                self.assertTrue(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), limited))
+                unrelated = TableRowBounds(10**18, {base.tables[1].name: 1})
+                self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), unrelated))
 
     def test_nested_client_limit_checks_every_gather_and_storage_prefix(self):
         base = _snapshot(unique=False)
