@@ -860,6 +860,13 @@ this check after ordinary endpoint congruence. A successful
 Deleting a row can make a previously stable deviation take two values.
 Smaller bounds that exclude any named full table require a separate
 proof for their subbags. The checker returns `source_moment_subbags` when
-every group certificate also covers deletion. For example, a bound on
-every proper subtotal of an integral AVG is preserved when source rows
-are removed. Those certificates can be reused at smaller row caps.
+every group certificate also covers deletion. For sample deviations of
+up to eight non-NULL inputs, checking the full group already computes
+the attainable states for each smaller multiset. The verifier reuses
+those states to check the rounded deviations after every deletion.
+Integral AVG also checks whether differing sums still round to one mean
+at every attainable denominator, including retained zero-valued rows.
+For example, the deviations of `[0, 0, 1, 1]` remain stable under every
+deletion. The full group `[0, 1, 1, 6]` has a unique deviation, but
+deleting one copy of 1 admits two results. Only the first certificate
+can be reused at smaller row caps.

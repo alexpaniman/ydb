@@ -1,7 +1,7 @@
 """Small-group certificates for the native binary64 sample standard deviation."""
 
 from collections import Counter
-from functools import cache, lru_cache
+from functools import lru_cache
 from itertools import combinations_with_replacement, product
 from math import isqrt, ldexp
 from operator import itemgetter
@@ -59,21 +59,25 @@ def _merge_splits(multiplicities):
     return tuple(splits)
 
 
-def _deviation_range_checker():
-    # Keep one cache and one operation budget for all subbags of a SQL domain.
-    remaining = 8192
+class _DeviationRanges:
+    def __init__(self):
+        self.remaining = 8192
+        self.cache = {}
 
-    @cache
-    def states(bag):
-        nonlocal remaining
+    def states(self, bag):
+        if bag not in self.cache:
+            self.cache[bag] = self._reduce(bag)
+        return self.cache[bag]
+
+    def _reduce(self, bag):
         size = len(bag)
         if size == 2:
             x, y = map(float, bag)
             delta = y - x
             m2 = delta * delta / 2
             # Keep both row orders and the count-weighted merge mean.
-            remaining -= 3
-            if remaining < 0:
+            self.remaining -= 3
+            if self.remaining < 0:
                 raise _StateBudgetExceeded
             return {(x + delta / 2, m2), (y - delta / 2, m2), ((x + y) / 2, m2)}
         result = set()
@@ -81,9 +85,9 @@ def _deviation_range_checker():
             if i and value == bag[i - 1]:
                 continue
             singleton = float(value)
-            for mean, m2 in states(bag[:i] + bag[i + 1:]):
-                remaining -= 2
-                if remaining < 0:
+            for mean, m2 in self.states(bag[:i] + bag[i + 1:]):
+                self.remaining -= 2
+                if self.remaining < 0:
                     raise _StateBudgetExceeded
                 delta = singleton - mean
                 next_m2 = m2 + delta * delta * (size - 1) / size
@@ -96,9 +100,9 @@ def _deviation_range_checker():
         counts = Counter(bag)
         values = tuple(counts)
         for a, b, take_left, take_right in _merge_splits(tuple(counts.values())):
-            left, right = states(take_left(values)), states(take_right(values))
-            remaining -= len(left) * len(right) * (1 if a == b else 2)
-            if remaining < 0:
+            left, right = self.states(take_left(values)), self.states(take_right(values))
+            self.remaining -= len(left) * len(right) * (1 if a == b else 2)
+            if self.remaining < 0:
                 raise _StateBudgetExceeded
             for x, u in left:
                 for y, v in right:
@@ -112,12 +116,22 @@ def _deviation_range_checker():
                         result.add((mean, partial_m2 + squared_delta * b * a / size))
         return result
 
-    def deviation_range(bag):
+    def bounds(self, bag):
         # The final mean is unobserved by STDDEV_SAMPLE. Division and square
         # root are monotone, so only the extreme final M2 values need finishing.
-        moments = [m2 for _, m2 in states(bag)]
+        moments = [m2 for _, m2 in self.states(bag)]
         return tuple(_rounded_sqrt(x / (len(bag) - 1)) for x in (min(moments), max(moments)))
-    return deviation_range
+
+    def proper_subbags_stable(self, full):
+        # _reduce tries every distinct singleton removal. Once the full bag
+        # has been evaluated, the cache contains all its subbags of size >= 2.
+        for bag, states in self.cache.items():
+            if len(bag) < 3 or bag == full or len(states) == 1:
+                continue
+            low, high = self.bounds(bag)
+            if low != high:
+                return False
+        return True
 
 
 @lru_cache(maxsize=256)
@@ -128,7 +142,7 @@ def stable_variance_domain(values, per_value, rows):
         return True
     if rows > 8 or len(values) > 8:
         return False
-    check = _deviation_range_checker()
+    check = _DeviationRanges().bounds
     try:
         for size in range(3, rows + 1):
             for bag in combinations_with_replacement(values, size):
@@ -171,29 +185,39 @@ class DeviationGroup:
             if self.total <= 8:
                 self.observed.extend([converted] * copies)
 
-    def profile(self):
+    def profile(self, *, check_subbags=False):
         report = {"input_condition": DEVIATION_INPUT_CONDITION, "source_type": self.source_type,
                   "nonnull_count": self.total, "admitted": False, "method": None}
+        if check_subbags:
+            report["subbags_stable"] = False
         if self.total <= 2:
+            if check_subbags:
+                report["subbags_stable"] = True
             return {**report, "admitted": True, "method": "at_most_two_inputs"}
         if self.constant:
             magnitude = abs(self.first)
             units = magnitude // (magnitude & -magnitude) if magnitude else 0
             if exact_constant_variance(self.total, units):
+                if check_subbags:
+                    report["subbags_stable"] = True
                 return {**report, "admitted": True, "method": "constant_partial_means"}
         if self.total <= 8:
+            bag = tuple(sorted(self.observed))
+            ranges = _DeviationRanges()
             try:
-                low, high = _deviation_range_checker()(tuple(sorted(self.observed)))
+                low, high = ranges.bounds(bag)
             except _StateBudgetExceeded:
                 return report
+            if check_subbags and low == high:
+                report["subbags_stable"] = ranges.proper_subbags_stable(bag)
             return {**report, "admitted": low == high, "method": "all_reductions",
                     "min_stddev_hex": low.hex(), "max_stddev_hex": high.hex()}
         return report
 
 
-def deviation_profile(source_type, runs):
+def deviation_profile(source_type, runs, *, check_subbags=False):
     """Check one actual histogram of stored integers entering STDDEV_SAMPLE."""
     group = DeviationGroup(source_type)
     for value, copies in runs:
         group.add(value, copies)
-    return group.profile()
+    return group.profile(check_subbags=check_subbags)

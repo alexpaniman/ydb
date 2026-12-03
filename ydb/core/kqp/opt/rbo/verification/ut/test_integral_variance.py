@@ -1,6 +1,7 @@
 """Regression cases for native Welford state updates, merges and finalization."""
 
 from dataclasses import asdict, replace
+from itertools import combinations
 import math
 import unittest
 
@@ -14,6 +15,21 @@ from .test_integral_average import snapshot
 
 
 class IntegralVarianceTest(unittest.TestCase):
+    def test_subbags_respect_observed_multiplicities_and_every_reduction(self):
+        examples = [
+            ([], True), ([None, 0, 0, 1, 1], True), ([0, 1, 1, 6], False),
+            ([24, 103, 619, 968], False), ([3, 3, 3, 3, 3], True),
+            ([2**62, 2**62 + 1, 2**62 + 2, 2**62 + 3], True),
+        ]
+        for values, expected in examples:
+            with self.subTest(values=values):
+                group = deviation_profile("Int64", [(v, 1) for v in values], check_subbags=True)
+                self.assertTrue(group["admitted"])
+                self.assertEqual(group["subbags_stable"], expected)
+                separate = all(deviation_profile("Int64", [(v, 1) for v in subbag])["admitted"]
+                               for size in range(len(values) + 1) for subbag in combinations(values, size))
+                self.assertEqual(group["subbags_stable"], separate)
+
     def test_returned_deviation_and_all_proper_state_means(self):
         def check(values):
             return deviation_profile("Int64", [(v, 1) for v in values])

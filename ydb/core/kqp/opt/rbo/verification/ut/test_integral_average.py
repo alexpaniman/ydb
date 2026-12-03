@@ -101,6 +101,8 @@ class IntegralAverageTest(unittest.TestCase):
             with self.subTest(zeros=zeros):
                 self.assertEqual(group_profile("Int64", rows)["admitted"], fixed)
                 self.assertEqual(group_profile("Int64", rows, subbag_row_limit=10**18)["admitted"], subsets)
+                checked = group_profile("Int64", rows, check_subbags=True)
+                self.assertEqual((checked["admitted"], checked["subbags_stable"]), (fixed, subsets))
         self.assertTrue(group_profile("Int64", bag + [(0, 1)], subbag_row_limit=3)["admitted"])
         for signs in (1, -1):
             rows = [(signs * val, n) for val, n in bag] + [(0, 999998)]

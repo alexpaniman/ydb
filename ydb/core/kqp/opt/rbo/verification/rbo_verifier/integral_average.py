@@ -103,7 +103,7 @@ def _stable_reductions(counts, zeros, subbag_row_limit):
     return method, extrema
 
 
-def group_profile(source_type, runs, *, compare_reductions=False, subbag_row_limit=None):
+def group_profile(source_type, runs, *, compare_reductions=False, subbag_row_limit=None, check_subbags=False):
     """Check one actual AVG group or every subbag allowed by SQL multiplicity bounds."""
     domain = integer_bounds(source_type)
     if domain is None:
@@ -157,6 +157,15 @@ def group_profile(source_type, runs, *, compare_reductions=False, subbag_row_lim
     result = {"input_condition": AVG_INPUT_CONDITION, "source_type": source_type, "nonnull_count": count, "nonzero_count": nonzero,
               "scale": scale, "max_proper_positive_units": upper, "max_proper_negative_units": lower,
               "admitted": method is not None, "method": method}
+    if check_subbags:
+        # All other certificates already cover deletions up to the requested
+        # ceiling. Rounding just the full group's mean needs a separate check
+        # for every subbag, including its possible zero-valued inputs.
+        if method == "stable_group_mean":
+            subbag_method, _ = _stable_reductions(counts, count - nonzero, count)
+            result["subbags_stable"] = subbag_method is not None
+        else:
+            result["subbags_stable"] = method is not None
     if compare_reductions and 0 < count < 1 << 64:
         result["reductions"] = _compare_reductions(counts, count)
         if extrema is not None and subbag_row_limit is None:
