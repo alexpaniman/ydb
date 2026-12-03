@@ -67,6 +67,26 @@ def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=Fa
 
 
 class LogicalCongruenceTest(unittest.TestCase):
+    def test_integer_ranges_pushed_to_an_equal_join_column(self):
+        def endpoints(kind, cutoff):
+            snap = _snapshot(kind)
+            left, right, join = snap.plan.nodes
+            x, y = (Expr("column", column=c) for c in ("L.k", "R.k"))
+            small = Expr("literal", result_type="Int32", nullable=False, value=6)
+            wide = replace(small, result_type="Int64")
+            original = Filter("selected", join.id, Expr("gte", (small, x)))
+            l = Filter("l", left.id, Expr("lte", (x, wide)))
+            r = Filter("r", right.id, Expr("lte", (y, replace(wide, value=cutoff))))
+            return (replace(snap, plan=replace(snap.plan, nodes=(left, right, join, original), root=original.id)),
+                    replace(snap, plan=replace(snap.plan, nodes=(left, right, l, r, replace(join, left=l.id, right=r.id)))))
+
+        for kind, cutoff, expected in (("inner", 6, "bag"), ("inner", 5, None), ("full", 6, None)):
+            before, after = endpoints(kind, cutoff)
+            schemas = ValidatedPlan(before).schemas, ValidatedPlan(after).schemas
+            with self.subTest(kind=kind, cutoff=cutoff):
+                self.assertEqual(proven_observation(before, after, before_evaluation=True,
+                                                    preserve_scan_order=False, schemas=schemas), expected)
+
     def test_coefficient_filter_must_hide_every_rounded_group(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
 
