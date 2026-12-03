@@ -1718,3 +1718,32 @@ table. This narrows the earlier two-table WideFetch reproducer to one
 table and no stored rows. The archives capture the logical result and
 routing, and the engine error arises in the subsequent MiniKQL
 execution. [Earlier behavior](#an-empty-wide-iterator-can-fail-on-a-generated-inner-join-with-limit-0)
+
+## Shard count changes whether ordered LIMIT 1 unwraps a discarded row
+
+The original ordered String regression also reproduces through the YDB
+data-query API. Bulk-load the rows `(1, "present")` and `(2, NULL)` into
+the preceding column table and run the following query. Each replay
+creates a fresh table with its specified
+`AUTO_PARTITIONING_MIN_PARTITIONS_COUNT`.
+
+```sql
+SELECT UNWRAP(S) AS RequiredString
+FROM `/Root/RboRuntimeString`
+ORDER BY Id
+LIMIT 1;
+```
+
+New RBO returned `present` at one and two shards. It raised
+`Failed to unwrap empty optional` at four and sixteen shards.
+Legacy returned `present` at sixteen. Replacing the discarded NULL
+with `other`, filtering out NULL before sorting, or projecting S
+without UNWRAP made the sixteen-shard new-RBO query return `present`.
+The existing integration test also failed when run in isolation.
+
+The new plan maps the required string in the local TopSort stage
+before the merge and global limit. On the non-NULL control, the
+local stage read one row at one and two shards, and two rows at four
+and sixteen. The archived verifier reports UNKNOWN at two rows because
+its input condition requires the checked projection to be total.
+[Integration reproducer](integration_ut/optimizer_snapshot_pair_ut.cpp)
