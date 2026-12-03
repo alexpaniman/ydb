@@ -2058,3 +2058,85 @@ new large-bound constant-folding proofs in one run at 10^18. Its receipts
 record the requested uniform bound separately from the table caps used to
 find the Q54 input.
 [Native pair bound sweeps and witness search](native_adapter/README.md)
+
+## Deriving the original result order without constructing rows
+
+An adjacent rewrite uses the original query to determine whether to compare
+bags or sequences. The verifier can now read that contract from a fully
+lowered and validated logical plan. It follows the result through filters,
+limits and projections, accounting for windows that consume an order without
+publishing it. A sort, an ordered union and a bag-producing aggregate
+can therefore supply the observation at the same cost for a bound of two rows
+or 10^18. The two compared plans still undergo the ordinary proof or witness
+checks.
+
+| Maximum rows per table | Bounded proofs | Counterexamples | Inconclusive or above construction limit |
+|---:|---:|---:|---:|
+| 2 | 830 | 3 | 53 |
+| 1,000,000 | 698 | 3 | 185 |
+| 10^18 | 668 | 3 | 215 |
+
+These are all 886 changed stage pairs. The 94 additional proofs at each of
+the two larger bounds comprise 68 TPC-DS, 14 TPC-H and 12 ClickBench pairs.
+Of the 62 previously unresolved `Inline definitions` pairs at 10^18, 35
+now prove. A separate import and portable corpus run at 10^18 reproduced
+every one of the 94 with the same before, after and observation digests.
+Median elapsed time per case in that run was 1.51 seconds. Sparse witness
+search still returned concrete databases for the TPC-DS Q6, Q14 and Q54
+filter pushdowns. Replaying those concrete inputs against 30 related stage
+pairs reproduced the same three mismatches. Two pairs agreed on their fixed
+input and 25 were inconclusive. A separate two-row retry with 60 seconds
+each for construction and solving left all 17 deadline-limited cases
+inconclusive. One of those retries established that integral AVG could
+leave the modeled domain.
+
+The reference row evaluator and the new ordering analysis agreed on all
+163 distinct original archives at zero rows and on all 162 that the evaluator
+could construct at one row. The remaining one-row reference check reached
+the TPC-DS Q84 text-size guard. On 84 generated logical plan pairs, reversing
+a sort gave 18 concrete two-row witnesses under sequence observation and
+66 proofs under bag observation. The inputs covered grouping, ordered and
+unordered union, ranking, sorting after rank, filters, projections, limits
+and offsets.
+
+On four `Inline definitions` pairs at 128 rows (ClickBench Q1, Q3, Q7 and
+TPC-H Q6), end-to-end CLI time for the four checks fell from 6.92 to 4.36
+seconds. Both revisions proved all four pairs. Times are the average of two
+passes alternating revisions on one CPU. An eight-pair sample at two rows
+took 10.82 seconds before and 10.43 seconds after the change. On the separate
+1,727 individual rule events, proofs at 10^18 increased from 1,034 to 1,035
+with event 8 of GeneratedDigest-01. The 386 whole-query comparisons retained
+their previous outcomes, including 372 proofs at one million and 364 at 10^18.
+
+A profile of TPC-DS Q1 identified two costs in the native archive decoder. It was
+forming temporary sets for every correctly shaped object, and formatting a
+duplicate-field message even on a unique JSON key. The decoder now uses
+direct key-set comparison and formats that error only on the duplicate path.
+Checking 179 distinct native archives took 12.84 seconds, down from 16.88
+seconds, averaged over two alternating passes on one CPU. Comparing both
+decoders on the 1,049 distinct archives used across all 886 stages yielded
+identical digests, decoded documents, operators and expressions.
+
+Among the 215 remaining stage pairs at 10^18, the structural proof first
+stopped at integral AVG in 48 and sample standard deviation in six. Another
+29 first reached a final-phase aggregate, and 13 reached a lateral apply.
+This classifies the first failed structural check on each pair. A subsequent
+check may still fail if the first one is discharged. In all 27 remaining
+`Inline definitions` pairs, removing projections for inspection gave the
+same tree of other operator kinds, aggregate phases and functions, input
+ports and shared producers. A proof for these pairs would also need to track
+the actual projected expressions, demand for errors, and ordering through
+the shared tree.
+
+### Shared LIMIT branches after RANK
+
+A generated two-row case exposed a verifier admission error. Sort two keys,
+compute RANK, then take one row through each of two branches of the same
+projected stream and union their outputs. Compare that with taking one row
+once and using it twice. The row encoder allowed the two branches to choose
+different rows after rank, even though its shared-stream contract requires
+correlated choices. Before the fix it returned a counterexample with keys
+1 and 2. Recovering the sort from *before* rank had incorrectly bypassed
+the admission check for that correlation. The verifier now reports the
+unsupported fan-out. A fresh sort after rank passes admission. The regression
+exercises the ordinary transformation-pair entry point.
