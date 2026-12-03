@@ -344,6 +344,54 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "unsafe scalar"):
             column_range(reader, read, scan, table)
 
+    def test_closed_composite_range_uses_only_the_point_prefix_and_first_interval(self):
+        from native_adapter.lower import Lowerer
+        from native_adapter.storage import column_range
+
+        f = Fixture()
+        names = ["k", "day", "t"]
+        kinds = ["Int32", "Date", "Timestamp"]
+        table = {"primary_key": names, "columns": [{"name": n, "type": t, "nullable": False}
+                                                   for n, t in zip(names, kinds)]}
+        scan = {"columns": [{"source": n, "output": n} for n in names]}
+        read = f.raw["operators"][2]
+        read["fields"].update(storage_type=2, has_range_info=True, range_used_prefix_len=3,
+                              range_key_columns_hex=list(map(hx, names)), range_point_prefix_len=1,
+                              range_expected_max_ranges=1, range_main_table_hex=hx("T"), range_point_prefixes=[])
+
+        def call(name, *args):
+            return f.call(name, args, None)
+
+        def leaf(kind, op, n):
+            literal = f.call(kind, [f.expr("Atom", str(n))], data_type(kind))
+            return call("RangeFor", f.expr("Atom", op), literal, f.descriptor(kind))
+
+        cap = call("Uint64", f.expr("Atom", "10000"))
+        point = leaf("Int32", "==", 1)
+        wide_point = leaf("Int32", "===", 1)
+        day = leaf("Date", "==", 1)
+        span = call("RangeIntersect", leaf("Date", ">=", 2), leaf("Date", "<=", 3))
+        time = leaf("Timestamp", "===", 5)
+        empty = call("RangeIntersect", leaf("Timestamp", ">=", 6), leaf("Timestamp", "<=", 5))
+
+        def decode(first, second, third):
+            suffix = call("RangeMultiply", cap, second, third)
+            body = call("RangeUnion", call("RangeMultiply", cap, first, suffix))
+            root = call("RangeFinalize", call("RangeMultiply", cap, body))
+            next(r for r in read["expressions"] if r["role"] == "ranges")["root"] = root
+            return column_range(Lowerer(NativeArchive(f.raw)), read, scan, table)
+
+        def fields(predicate):
+            return [(t["left"]["column"], t["kind"], t["right"]["value"]) for t in predicate["args"]]
+
+        self.assertEqual(fields(decode(point, span, time)), [("k", "eq", 1), ("day", "gte", 2), ("day", "lte", 3)])
+        self.assertEqual(fields(decode(point, day, time)), [("k", "eq", 1), ("day", "eq", 1), ("t", "eq", 5)])
+        self.assertEqual(decode(point, span, empty), {"kind": "literal", "type": "Bool", "value": False})
+        with self.assertRaisesRegex(AdapterError, "same-type literal"):
+            decode(point, span, leaf("Int32", "==", 5))
+        with self.assertRaisesRegex(AdapterError, "same-type literal"):
+            decode(wide_point, day, time)
+
     def test_range_point_collection_validates_lambda_bindings_and_cap(self):
         from native_adapter.lower import Lowerer
         from native_adapter.storage import column_range

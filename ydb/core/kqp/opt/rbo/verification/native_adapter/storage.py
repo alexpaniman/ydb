@@ -50,6 +50,69 @@ def check_ordered_reads(snapshot, directions):
         require(scan.predicate is None or total(scan.predicate), "ordered read predicate may fail")
 
 
+def _closed_composite_range(reader, root, key, catalog, bindings, wrapper):
+    """Decode a right-nested product with one literal interval per key component."""
+    nodes = reader.archive.expressions
+
+    def name(term):
+        return unhex(nodes[term]["content_hex"])
+
+    def unwrap(term):
+        for _ in range(8):
+            op = name(term)
+            if op not in {"RangeIntersect", "RangeUnion"} or len(nodes[term]["children"]) != 1:
+                return term
+            term, = wrapper(term, op, 1, 1)
+        require(False, "excessive nesting in composite range")
+
+    conditions = []
+    prefix_is_point = True
+    empty = False
+    for index, field in enumerate(key):
+        root = unwrap(root)
+        last = index == len(key) - 1
+        if last:
+            component = root
+        else:
+            cap, component, root = wrapper(root, "RangeMultiply", 3, 3)
+            count, = wrapper(cap, "Uint64", 1, 1)
+            require(reader.atom(count) == "10000", "unexpected RangeMultiply cap")
+            component = unwrap(component)
+        leaves = wrapper(component, "RangeIntersect", 2, 2) if name(component) == "RangeIntersect" else [component]
+        endpoints = {}
+        kind = catalog[field]["type"]
+        for leaf in leaves:
+            op, operand, descriptor = wrapper(leaf, "RangeFor", 3, 3)
+            op = reader.atom(op)
+            # === uses a half-open encoding of a singleton on discrete keys.
+            # Only consume it on the last component, where no suffix depends on its shape.
+            allowed = {">=", "<="} if len(leaves) == 2 else ({"==", "==="} if last else {"=="})
+            require(op in allowed and op not in endpoints and name(operand) == kind and
+                    reader.descriptor(descriptor, require_annotation=True) == (kind, False),
+                    "expected same-type literal endpoints in closed composite range")
+            value = reader.scalar(operand, None, {}).expression
+            require(value["kind"] == "literal" and value["type"] == kind, "invalid composite range literal")
+            endpoints[op] = value
+        low = endpoints[">="] if len(leaves) == 2 else next(iter(endpoints.values()))
+        high = endpoints.get("<=", low)
+        empty |= low["value"] > high["value"]
+        if prefix_is_point:
+            outputs = [c["output"] for c in bindings if c["source"] == field]
+            require(len(outputs) == 1, "range key has no unique storage binding")
+            left = {"kind": "column", "column": outputs[0]}
+            if low == high:
+                conditions.append({"kind": "eq", "left": left, "right": low})
+            else:
+                conditions.extend(({"kind": "gte", "left": left, "right": low},
+                                   {"kind": "lte", "left": left, "right": high}))
+        # MiniKQL appends infinities to a non-point prefix. An empty suffix
+        # still empties the entire product, so decode the remaining components.
+        prefix_is_point &= low == high
+    if empty:
+        return {"kind": "literal", "type": "Bool", "value": False}
+    return conditions[0] if len(conditions) == 1 else {"kind": "and", "args": conditions}
+
+
 def column_range(reader, node, scan, table):
     """Interpret the ComputeNode passed to the ColumnShard source builder."""
     fields = node["fields"]
@@ -58,15 +121,15 @@ def column_range(reader, node, scan, table):
                   "range_main_table_hex", "range_point_prefixes"}, {"require_sorted_read"})
     require(fields["storage_type"] == 2 and fields["has_range_info"] is True, "expected a ranged column read")
     key = table.get("primary_key")
-    require(isinstance(key, list) and key and uint(fields["range_used_prefix_len"]) == 1
+    used = uint(fields["range_used_prefix_len"])
+    require(isinstance(key, list) and key and (used == 1 or used == len(key) and 2 <= used <= 32)
             and [unhex(k) for k in fields["range_key_columns_hex"]] == key, "unexpected physical range key")
     catalog = {c["name"]: c for c in table["columns"]}
     require(len(catalog) == len(table["columns"]), "ambiguous catalog column")
-    require(all(k in catalog and catalog[k]["type"] in INTEGER_TYPES and catalog[k]["nullable"] is False for k in key),
-            "range key must be a required integer")
-    column = catalog[key[0]]
-    bindings = [c["output"] for c in scan["columns"] + scan.get("predicate_columns", []) if c["source"] == key[0]]
-    require(len(bindings) == 1, "range key has no unique storage binding")
+    types = INTEGER_TYPES if used == 1 else INTEGER_TYPES | {"Date", "Datetime", "Timestamp"}
+    require(all(k in catalog and catalog[k]["type"] in types and catalog[k]["nullable"] is False for k in key),
+            "range key must have a supported required type")
+    scan_columns = scan["columns"] + scan.get("predicate_columns", [])
     nodes = reader.archive.expressions
     roles = reader.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
     require(roles["ranges"] is not None, "missing column range computation")
@@ -83,6 +146,11 @@ def column_range(reader, node, scan, table):
     cap, union = wrapper(product, "RangeMultiply", 2, 2)
     count, = wrapper(cap, "Uint64", 1, 1)
     require(reader.atom(count) == "10000", "unexpected RangeMultiply cap")
+    if used > 1:
+        return _closed_composite_range(reader, union, key, catalog, scan_columns, wrapper)
+    column = catalog[key[0]]
+    bindings = [c["output"] for c in scan_columns if c["source"] == key[0]]
+    require(len(bindings) == 1, "range key has no unique storage binding")
     operators = {"===": "eq", "==": "eq", "<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
 
     def comparison(root):

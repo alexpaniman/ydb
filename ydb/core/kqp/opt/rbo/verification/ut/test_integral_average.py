@@ -126,9 +126,10 @@ class IntegralAverageTest(unittest.TestCase):
     def test_average_after_distinct_respects_number_of_secondary_key_values(self):
         for secondary_maximum, expected in ((2, "bag"), (3, None)):
             raw = snapshot("Int64", True)
-            raw["plan"]["nodes"].insert(1, {"id": "pairs", "op": "aggregate", "input": "scan",
-                                             "phase": "undefined", "keys": ["k", "v"],
-                                             "distinct_all": False, "aggregates": []})
+            raw["plan"]["nodes"].insert(1, {
+                "id": "pairs", "op": "aggregate", "input": "scan", "phase": "undefined",
+                "keys": ["k", "v"], "distinct_all": False, "aggregates": [],
+            })
             raw["plan"]["nodes"][-1]["input"] = "pairs"
             plan = ValidatedPlan(parse_snapshot(raw))
             bound = resolve_table_bounds(10**18, [], plan.snapshot.tables,
