@@ -40,6 +40,32 @@ def _coefficient_upper(low, high, rows):
         return 0
     if rows <= 1:
         return -math.inf
+    if low > 0 and high <= 4 * low and rows <= 1 << 32:
+        # Let L and H be the rounded endpoint values. Rounding is monotone
+        # and commutes with scaling by four, so H <= 4L also holds for the
+        # converted leaves. For their true mean m, (H-x)(x-L) >= 0 gives
+        # M2/n <= (H-m)(m-L) <= m^2*(H-L)^2/(4HL) <= 9*m^2/16.
+        #
+        # Each computed Welford mean differs from its true child mean by
+        # <= 16*(n-1)*u*H, u=2^-53. Inductively the children are positive
+        # and below 2H. Their existing errors enter as a convex combination.
+        # The local rounded weighted products, sum and division add < 8uH;
+        # so do subtraction, division and addition in a sequential update.
+        # Counts are exact. Thus before rounding the subtraction, each
+        # delta differs from its true value by <= 32*n*u*H <= L/16384.
+        # As |true delta| <= 3L, the excess in a squared delta is at most
+        # L^2*(6/16384+1/16384^2). The sum of cross-term weights is at most
+        # 32n (charge the smaller child, as below). The total excess is
+        # < n*L^2/80. For n >= 3, sample division costs at most 3/2.
+        # For n=2 the singleton delta has no inherited mean error and the
+        # exact sample ratio squared is <= 2*((H-L)/(H+L))^2 <= 18/25.
+        #
+        # Through the squared ratio, inflating the nonnegative M2 terms
+        # costs <= 2n+12 roundings; deflating integral AVG costs <= 2n
+        # more (squaring its divisor). Their combined factor is below
+        # (1-u)^-(4n+12) < 9/8. Both 18/25 and (9/16+1/80)*3/2
+        # remain below one after inflation.
+        return 1
     if low <= 0 or high > 2 * low or rows > 1 << 48:
         return None
     # Every k*endpoint, 1 <= k <= rows, must be exactly representable.
