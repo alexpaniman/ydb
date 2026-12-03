@@ -1096,6 +1096,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     def normalize_equalities(rows):
         # SQL-TRUE equalities connect present values of one transitive type.
         # A spanning tree imposes the same values and excludes the same NULLs.
+        # A disjunction is already true if a complete arm is required by
+        # the surrounding conjunction, even when other arms admit NULL.
+        implied = {p for p in rows.predicates & disjunctions.keys()
+                   if any(arm <= rows.predicates for arm in disjunctions[p])}
+        if implied:
+            rows = replace(rows, predicates=rows.predicates - implied)
         components = {}
         ordinary = set()
 
@@ -1122,11 +1128,14 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         for x in components:
             groups[leader(x)].append(x)
         terms = set()
+        fixed_integers = {}
         for root, group in groups.items():
             # Keep restrictions on each component of a composite key visible
             # when several columns equal the same literal.
             root = min((x for x in group if x in literals), default=root)
             terms.update(call(Expr("eq"), (root, x)) for x in group if x != root or len(group) == 1)
+            if before_evaluation and root in literals and literals[root].result_type in INTEGER_TYPES:
+                fixed_integers.update((x, literals[root].value) for x in group)
         if before_evaluation:
             # A SQL-TRUE equality makes every member present and equal.
             # RBO can push one interval into several scans. Retain the
@@ -1136,6 +1145,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 op, args = comparisons[predicate]
                 if op.kind not in {"lt", "lte", "gt", "gte"}:
                     continue
+                if predicate in integer_ranges:
+                    field, low, high = integer_ranges[predicate]
+                    if field in fixed_integers and low <= fixed_integers[field] < high:
+                        ordinary.add(predicate)
+                        continue
                 field, literal = args
                 if (field in components and equality_types[field] in INTEGER_TYPES
                         and literal in literals and literals[literal].result_type in INTEGER_TYPES):

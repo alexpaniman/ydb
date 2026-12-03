@@ -718,13 +718,25 @@ def _through_projects(nodes, node):
     return node
 
 
-def _has_only_blocking_limits(plan):
+def _has_only_blocking_limits(snapshot):
     # A positive TopSort reads its input to completion. A streaming Take, or
     # a zero Take even after a sort, can avoid opening an input altogether.
-    nodes = plan.node_map()
-    for node in plan.nodes:
+    nodes = snapshot.plan.node_map()
+    single = nodes.keys()
+    if snapshot.stage_graph is not None:
+        tasks = stage_task_counts(snapshot)
+        single = {n for s in snapshot.stage_graph.stages if tasks[s.id] == 1 for n in s.nodes}
+    for node in snapshot.plan.nodes:
         if isinstance(node, Limit):
-            if node.offset is not None or not isinstance(_through_projects(nodes, nodes[node.input]), Sort):
+            source = nodes[node.input]
+            chain = [node.id]
+            while isinstance(source, Project):
+                chain.append(source.id)
+                source = nodes[source.input]
+            # A positive client Take over a positive single-stream Take
+            # still requests the first row from the underlying blocking sort.
+            serial_limit = isinstance(source, Limit) and source.id in single and all(n in single for n in chain)
+            if node.offset is not None or not (isinstance(source, Sort) or serial_limit):
                 return False
             count = node.count
         elif isinstance(node, Sort) and node.limit is not None:
@@ -736,6 +748,46 @@ def _has_only_blocking_limits(plan):
     return True
 
 
+def _lookup_survives_probe(lookup, probe, conditions, schemas, row_bound):
+    """Prove that a nonempty scalar input implies an eligible row of the probe scan."""
+    nodes = lookup.plan.node_map()
+    base = nodes[lookup.plan.root]
+    while isinstance(base, (Project, Filter)):
+        base = nodes[base.input]
+    if not isinstance(base, Scan) or base.table != probe.table or probe.pushed_limit is not None:
+        return False
+    predicates = ([probe.predicate] if probe.predicate is not None else []) + list(conditions)
+    if not predicates:
+        return True
+    bindings = {c.source: c.output for c in (*base.columns, *base.predicate_columns)}
+    aliases = {c.output: bindings[c.source] for c in (*probe.columns, *probe.predicate_columns) if c.source in bindings}
+
+    def rename(expr):
+        if expr.kind == "column":
+            return replace(expr, column=aliases[expr.column])
+        return replace(expr, args=tuple(rename(a) for a in expr.args))
+
+    try:
+        terms = tuple(rename(p) for p in predicates)
+    except KeyError:
+        return False
+    if base.predicate is not None:
+        terms += (base.predicate,)
+    narrowed = replace(base, predicate=terms[0] if len(terms) == 1 else Expr("and", terms))
+    restricted = replace(lookup, plan=replace(lookup.plan, nodes=tuple(
+        narrowed if n.id == base.id else n for n in lookup.plan.nodes)))
+    if _closed_lookup(restricted, restricted.plan.node_map(), restricted.plan.root, restricted.plan.output[0]) is None:
+        return False
+    try:
+        restricted_schemas = ValidatedPlan(restricted).schemas
+    except SnapshotError:
+        return False
+    # The same lookup bag survives the probe predicate, so one of those
+    # actual base rows must demand the scalar if the lookup has many rows.
+    return proven_observation(lookup, restricted, before_evaluation=True, row_bound=row_bound,
+                              schemas=(schemas, restricted_schemas), preserve_scan_order=False) == "bag"
+
+
 def _membership_scalars(before, after, candidate, schemas, row_bound):
     """Compare errors of a scalar evaluated while building a closed IN relation."""
     left = before.snapshot
@@ -744,12 +796,12 @@ def _membership_scalars(before, after, candidate, schemas, row_bound):
     members = [s for s in left.plan.subplans if isinstance(s, InSubplan)]
     if not members or not scalars or len(scalars) > 16 or len(scalars) + len(members) != len(left.plan.subplans):
         return False
-    if not _has_only_blocking_limits(left.plan) or not _has_only_blocking_limits(after.snapshot.plan):
+    if not _has_only_blocking_limits(left) or not _has_only_blocking_limits(after.snapshot):
         return False
 
-    # Only a bare equality consuming the scalar on a full scan is admitted.
-    # An empty consumer, a conditional expression or a filter between the
-    # table and the scalar call can suppress a cardinality failure.
+    # A conditional expression or an empty filtered probe can suppress a
+    # cardinality failure. A contributing lookup row must pass every other
+    # conjunct before its comparison with the scalar is needed.
     main = _plan_descendants(nodes, left.plan.root)
     filters = {_through_projects(nodes, nodes[m.root]).id for m in members
                if all(c in main and isinstance(nodes[c], Filter) and
@@ -762,27 +814,25 @@ def _membership_scalars(before, after, candidate, schemas, row_bound):
         if sub.dependencies or len(sub.consumers) != 1 or sub.consumers[0] not in filters:
             return False
         consumer = nodes[sub.consumers[0]]
-        if not isinstance(consumer, Filter) or consumer.predicate.kind != "eq":
+        if not isinstance(consumer, Filter):
             return False
         probe = nodes[consumer.input]
-        args = consumer.predicate.args
-        if (not isinstance(probe, Scan) or probe.predicate is not None or probe.pushed_limit is not None
-                or len(args) != 2 or any(a.kind != "column" for a in args)
-                or not any(a.column in before.schemas[probe.id] for a in args)
-                or Expr("column", column=sub.binding) not in args):
+        if not isinstance(probe, Scan):
             return False
-        base = nodes[sub.root]
-        while isinstance(base, (Project, Filter)):
-            base = nodes[base.input]
-        if (not isinstance(base, Scan) or base.table != probe.table
-                or not bound_at.isdisjoint(_plan_descendants(nodes, sub.root))):
+        terms = _conjuncts(consumer.predicate)
+        comparisons = [t for t in terms if t.kind == "eq" and not t.null_safe and len(t.args) == 2
+                       and all(a.kind == "column" for a in t.args) and Expr("column", column=sub.binding) in t.args
+                       and any(a.column in before.schemas[probe.id] for a in t.args)]
+        if len(comparisons) != 1 or not bound_at.isdisjoint(_plan_descendants(nodes, sub.root)):
             return False
         # More than one scalar row implies this table is nonempty. The IN
         # producer therefore invokes the scalar and propagates its failure
         # even when the main lookup has no rows. On success MIN has the same
         # value for both the empty relation and the singleton (including NULL).
         inner = _subtree(replace(left, plan=replace(left.plan, subplans=())), nodes, sub.root, (sub.output.column,))
-        pending.append((base.table, inner))
+        if not _lookup_survives_probe(inner, probe, [t for t in terms if t != comparisons[0]], before.schemas, row_bound):
+            return False
+        pending.append((probe.table, inner))
         name = "$scalar_min." + sub.binding
         if name in nodes:
             return False
@@ -813,12 +863,13 @@ def _membership_scalars(before, after, candidate, schemas, row_bound):
         key, = parent.keys
         other, field = (parent.right, key.left) if parent.left == checked.id else (parent.left, key.right)
         probe = right[other]
-        if field != value.output or not isinstance(probe, Scan) or probe.predicate is not None or probe.pushed_limit is not None:
+        if field != value.output or not isinstance(probe, Scan) or probe.pushed_limit is not None:
             return False
         group, sole = counted
         inner = _subtree(candidate, right, group.input, (sole.input,))
         maximum = input_cardinality_bound(inner, group.input, row_bound, schemas)
-        if maximum is None or maximum >= 1 << 64:
+        if (maximum is None or maximum >= 1 << 64
+                or probe.predicate is not None and not _lookup_survives_probe(inner, probe, (), schemas, row_bound)):
             return False
         match = next((i for i, (table, source) in enumerate(pending) if table == probe.table and
                       proven_observation(source, inner, before_evaluation=True, row_bound=row_bound,
