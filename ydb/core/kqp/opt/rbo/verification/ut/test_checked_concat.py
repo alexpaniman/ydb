@@ -1011,6 +1011,28 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
         ):
             verifier._check_checked_concat_eager_bound(snapshot, 3)
 
+    def test_only_matching_rows_count_toward_hiding_a_source_value(self):
+        from dataclasses import replace
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Filter
+
+        cross = parse_snapshot(_six_scan_snapshot())
+        equal = Expr("eq", (Expr("column", column="t0.id"), Expr("column", column="t1.id")))
+        nodes = tuple(replace(n, predicate=equal) if isinstance(n, Filter) else n for n in cross.plan.nodes)
+        joined = replace(cross, plan=replace(cross.plan, nodes=nodes))
+        caps = {f"T{i}": 1 for i in range(2, 6)}
+        for customers, copies, expected in ((10, 11, True), (10, 12, False), (2, 99, True), (2, 100, False)):
+            bound = TableRowBounds(10**18, {**caps, "T0": customers},
+                                   key_row_bounds=(KeyRowBound("T1", ("id",), copies),))
+            with self.subTest(customers=customers, copies=copies):
+                if expected:
+                    verifier._check_checked_concat_eager_bound(joined, bound)
+                else:
+                    with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
+                        verifier._check_checked_concat_eager_bound(joined, bound)
+                with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
+                    verifier._check_checked_concat_eager_bound(cross, bound)
+
     def test_unknown_producer_spine_fails_closed(self):
         raw = _logical_snapshot()
         raw["plan"]["nodes"].insert(

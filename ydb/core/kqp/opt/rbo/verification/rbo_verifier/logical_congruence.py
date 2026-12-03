@@ -627,6 +627,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         remaining = {**factor_bounds, factor: max(0, eligible - 1)}
         others = min(rows.max_rows, prod(remaining[f] for f in rows.factors))
         others = _product_row_bound(replace(rows, max_rows=others), unique_keys, owners, equalities, remaining)
+        if others and len(rows.factors) > 1 and rows.predicates:
+            copies = contributors_per_group(rows, (), fixed_factor=factor)
+            others = min(others, remaining[factor] * copies)
         return min(maximum, others + 1)
 
     def unique_join_side(node, lookup, lookup_left):
@@ -650,9 +653,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         return any(set(key) <= (present if nulls_distinct else matched)
                    for key, nulls_distinct in unique_keys.get(factor, {}).items())
 
-    def contributors_per_group(source, keys):
-        """Count compatible joined tuples for one fixed SQL grouping key."""
-        if not keys or len(source.factors) > 64:
+    def contributors_per_group(source, keys, *, fixed_factor=None):
+        """Bound joined tuples for a fixed grouping key or a single source row."""
+        if (not keys and fixed_factor is None) or len(source.factors) > 64:
             return source.max_rows
         # A true ordinary equality fixes both operands to the same present
         # value. NULL in a GROUP BY key is fixed too, but cannot activate a
@@ -705,6 +708,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
 
         fix(seeds)
         remaining = set(source.factors)
+        if fixed_factor is not None:
+            remaining.remove(fixed_factor)
+            fix(factor_fields.get(fixed_factor, ()))
         bound = 1
         while remaining:
             cap, factor = min((possibilities(f), f) for f in remaining)
