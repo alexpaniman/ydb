@@ -130,7 +130,7 @@ def parser(*, native=False, native_endpoints=False) -> argparse.ArgumentParser:
 
 
 def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_capture_loader=None,
-         native_observation_loader=None) -> int:
+         native_observation_loader=None, native_context_prover=None) -> int:
     native_endpoints = native_capture_loader is not None
     options = parser(native=native_loader is not None, native_endpoints=native_endpoints).parse_args(arguments)
     bundled = options.bundle is not None or options.capture is not None
@@ -218,13 +218,14 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         return max(codes.values())
 
     code, verdict = _check(options, native_loader, native_capture_loader, bundled, comparison_scope,
-                           native_observation_loader)
+                           native_observation_loader, native_context_prover)
     stream = sys.stderr if verdict["status"] in {"INVALID_ARGUMENT", "UNSUPPORTED", "SOLVER_ERROR"} else sys.stdout
     print(json.dumps(verdict, sort_keys=True), file=stream)
     return code
 
 
-def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None):
+def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None,
+           native_context_prover=None):
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
     observation_options = {} if observer is None else {"boundary_observer": observer}
     bound = options.rows
@@ -254,6 +255,9 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                     if isinstance(definition, ResultObservation):
                         observation_metadata["observation_source"] = "native_terminal_sort"
                     observation_options["observation_snapshot"] = definition
+                    if native_context_prover is not None and digests["before"] != digests["after"]:
+                        observation_options["native_context_prover"] = lambda: native_context_prover(
+                            options.before, options.after, digests)
                 observation_metadata["native_structure_sha256"] = digests
             elif options.diagnostic_observation_snapshot is not None:
                 try:

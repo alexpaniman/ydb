@@ -13,6 +13,7 @@ from unittest import mock
 
 from native_adapter import AdapterError, NativeArchive, load_archive, lower
 from native_adapter.cli import main
+from native_adapter.constant_context import proves_constant_context
 from native_adapter.lower import DEFAULT_SCALAR_HANDLERS, Lowerer
 from rbo_verifier.ir import ValueType, parse_snapshot
 from rbo_verifier.verify import VerificationError, build_problem, build_transformation_pair_problem, solve
@@ -137,6 +138,55 @@ class Fixture:
 
 
 class AdapterTest(unittest.TestCase):
+    def test_constant_fold_preserves_its_native_evaluation_context(self):
+        def fixture(*, folded, value=10):
+            f = Fixture()
+            threshold = next(n for n in f.expressions if n["content_hex"] == hx(">"))
+            threshold["children"][1] = (f.literal(value) if folded else
+                                        f.call("+", [f.literal(7), f.literal(3)], data_type()))
+            return f
+
+        before, after = fixture(folded=False), fixture(folded=True)
+        lower(before.raw)
+        lower(after.raw)
+        self.assertTrue(proves_constant_context(NativeArchive(before.raw), NativeArchive(after.raw)))
+
+        def rejects(mutator):
+            changed = copy.deepcopy(after.raw)
+            mutator(changed)
+            self.assertFalse(proves_constant_context(NativeArchive(before.raw), NativeArchive(changed)))
+
+        self.assertFalse(proves_constant_context(NativeArchive(before.raw), NativeArchive(fixture(folded=True, value=9).raw)))
+        rejects(lambda raw: raw["operators"][0].update(children=["o2"]))
+        rejects(lambda raw: raw["operators"][1].update(physical_properties_present=True))
+        rejects(lambda raw: raw["expressions"][-1].update(has_side_effects=True))
+        rejects(lambda raw: raw["expressions"][-1].update(position_aware=True))
+        rejects(lambda raw: next(n for n in raw["expressions"] if n["kind"] == "Argument").update(
+            dependency_scope={"outer": None, "inner": raw["operators"][1]["expressions"][0]["root"]}))
+        # A syntax/provenance operand may share the very same expression
+        # node as a filter. Its separate use must still match structurally.
+        for f in (before, after):
+            f.raw["operators"][0]["expressions"][0]["root"] = f.raw["operators"][1]["expressions"][0]["root"]
+        self.assertFalse(proves_constant_context(NativeArchive(before.raw), NativeArchive(after.raw)))
+
+    def test_constant_fold_checks_each_map_definition_and_its_output(self):
+        def fixture(folded):
+            f = Fixture()
+            def body(arg):
+                return f.literal(3) if folded else f.call("+", [f.literal(1), f.literal(2)], data_type())
+            expr = f.lambda_(body, data_type())
+            node = f.wrap("Map", f.scope | {"2": ("Int32", False)},
+                          {"definitions": [{"expression": expr, "output": "2"}], "need_to_push": False})
+            return f, node
+
+        before, _ = fixture(False)
+        after, project = fixture(True)
+        lower(before.raw)
+        lower(after.raw)
+        self.assertTrue(proves_constant_context(NativeArchive(before.raw), NativeArchive(after.raw)))
+        project["fields"]["definitions"][0]["output"] = "1"
+        self.assertFalse(proves_constant_context(NativeArchive(before.raw), NativeArchive(after.raw)))
+
     def test_pruned_row_fields_must_be_unobservable(self):
         f = Fixture()
         expected = lower(f.raw)
