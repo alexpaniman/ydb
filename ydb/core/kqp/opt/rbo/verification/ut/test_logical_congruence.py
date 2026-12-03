@@ -496,8 +496,9 @@ class LogicalCongruenceTest(unittest.TestCase):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
 
         limit = (1 << 54) // 5 + 2
-        for column, n, maximum, expected in (("x", 4, None, "bag"), ("x", 5, None, None), ("y", 3, None, None),
-                                            ("x", 5, limit, "bag"), ("x", 5, limit + 1, None), ("y", 5, limit, None)):
+        cases = (("x", 4, None, "bag"), ("x", 5, None, None), ("y", 3, None, None),
+                 ("x", 5, limit, "bag"), ("x", 5, limit + 1, None), ("y", 5, limit, None))
+        for column, n, maximum, expected in cases:
             trait = AggregateTrait(column, "avg", "mean", "Double", True, False, False, state)
             group = Aggregate("g", scan.id, ("x",), (trait,), "undefined", False)
             snap = Snapshot((table,), Plan((scan, group), group.id, ("mean",), ()))
