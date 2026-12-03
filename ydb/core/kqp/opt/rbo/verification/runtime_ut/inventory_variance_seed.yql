@@ -1,0 +1,6 @@
+UPSERT INTO `/Root/test/ds/inventory`
+    (inv_date_sk, inv_item_sk, inv_warehouse_sk, inv_quantity_on_hand)
+VALUES
+    (1l, 2l, 1l, 56l),
+    (2l, 2l, 1l, 851l),
+    (3l, 2l, 1l, 574l);
