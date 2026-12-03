@@ -1843,6 +1843,42 @@ captures. The original data-query stage witness independently has the same
 error-to-empty direction with its own input.
 [Selected-root capture instructions](native_adapter/README.md#inventory-typed-expressions-across-regression-captures)
 
+The four-row inputs also work with simple keys. Give the two dates keys and
+week sequences 1 and 2, the item key 1, and the store sale item key 1 and a
+NULL sold-date key. Set the month and day to December 16 and both years to
+1999 for event 12 or 1998 for event 14. With exactly those row presences and
+only those values fixed, SMT again ruled out every successful outcome before
+the rewrite and every error or nonempty result after it. All other columns
+were free within the schema constraints.
+
+To reproduce either adjacent comparison, run the following from the repository
+root with `work` set to a new directory and `RBO_Z3` set to an existing Z3
+executable. In these receipts the second root's Initial and Prefix archives
+have indices 1 and 3. Index 2 holds the first root's Final. Each verification
+command returns exit code 1 for the counterexample.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+export PYTHONPATH="$PWD/$v"
+for n in 11 12 13 14; do
+    "$v/prefix_capture/bin/kqp_rbo_prefix_capture" \
+        --schema ydb/core/kqp/ut/rbo/data/schema/tpcds.sql \
+        --query ydb/core/kqp/ut/rbo/data/yql-tpcds/q14.yql \
+        --benchmark-column-store --query-mode generic-spilling \
+        --rbo-transformation-prefix-root 1 --rbo-transformation-prefix-ordinal "$n" \
+        --rbo-transformation-prefix-output "$work/event-$n"
+done
+for n in 12 14; do
+    before="$work/event-$((n - 1))"
+    after="$work/event-$n"
+    python3 -m native_adapter inventory "$after/attempt.json" --previous "$before/attempt.json" \
+        > "$work/event-$n-inventory.json"
+    python3 -m native_adapter verify "$before/native-structure-3.json" "$after/native-structure-3.json" \
+        --observation "$after/native-structure-1.json" --rows 2 --solver "$RBO_Z3" \
+        --timeout-ms 25000 --construction-timeout-ms 20000
+done
+```
+
 The Q6 event-2 witness can be reduced to six rows. Two February 2000 dates
 have distinct month sequences 1 and 2. There is one row in each of item,
 customer, customer_address and store_sales. The customer key is 2 and the
@@ -1854,3 +1890,48 @@ is demanded. Fixing the six row presences and just their join and date keys
 in the SMT model ruled out success before the rule and ruled out errors and
 nonempty output after it. No model-domain exclusion was reachable. This
 check leaves the remaining column values free.
+
+## Large-bound verification of row-local pushdowns
+
+On the same 1,727 individual regression rewrites, the offline verifier proved
+1,174 at two rows per table and 957 at 10^18, up from 985 and 805 on the
+previous revision. Every earlier proof reproduced. At two rows 978 used
+structural congruence and 196 used SMT. Forty checks were inconclusive and
+513 were unsupported. Of the latter, 353 stopped at a Join with physical
+properties for which the unstaged archive lacks the full decision. On the
+88 complete regression queries, 62 proved at one row, 48 at two rows with
+a three-second solver budget, and 26 through 10^18 rows.
+
+The improvements cover stale, unreferenced row fields, correlated EXISTS
+over grouped or ordered inputs, pure joins inside membership probes, and
+unordered ColumnShard reads with a captured range or pushed filter. All 386
+benchmark endpoint captures retained their prior large-bound verdicts, with
+372 structural proofs through one million rows per table and 364 through
+10^18.
+
+An independent replay of all 886 changed benchmark stage pairs at two rows
+per table, including retries of timeouts, proved 826 pairs and reproduced
+two counterexamples. All 120 TPC-H and 117 ClickBench pairs proved. Among
+649 TPC-DS pairs, 589 proved and two yielded counterexamples. Of the 58
+inconclusive pairs, 30 could reach a scalar subquery cardinality guard,
+six could regroup integral AVG partial sums with different rounding, and
+five could exceed the text result size limit. The remaining 17 reached
+solver or construction deadlines. These counts describe stage pairs;
+a query can contribute several comparisons.
+
+Sixteen additional generated SQL queries exercise primary-key points,
+disjoint ranges, widened integer IN lists, comparisons crossing the Int32
+storage bounds, nullable text and integer comparisons, and combined range
+and OLAP filters. All sixteen changed between `Pruning I` and
+`Physical rewrites I`. Each proved equivalent at two rows and at 10^18.
+Recognizing the original bag observation let structural congruence discharge
+all sixteen large-bound checks.
+
+Three deliberately changed predicates produced single-row counterexamples
+even at the large bound. Changing `b > 3` to `b >= 3` kept a row with
+`b = 3`. Changing the fallback of `COALESCE(e > 1, FALSE)` to TRUE kept a
+row with `e IS NULL`. Changing `id < 2147483648l` to `id >= 2147483648l` on
+an Int32 column distinguished a row with `id = 0`. The first pair emitted
+the same 1,967-byte SMT formula at bounds 2 and 10^18. A separate LIMIT 1
+control agreed on every singleton and produced a real two-row mismatch.
+[Row-local proof and storage semantics](native_adapter/README.md)
