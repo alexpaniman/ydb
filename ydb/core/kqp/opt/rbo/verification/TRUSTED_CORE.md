@@ -838,6 +838,39 @@ over every reduction tree. After rounding, the coefficient stays below one.
 The same proof requires the AVG denominator and sample deviation to use the
 same input, and every observation of the group to pass the rejecting filter.
 
+For varying positive converted integers in $[L,H]$, set $r=H/L$ and
+$u=2^{-53}$. Each partial mean has absolute error at most $8(k-1)uH$.
+Across the admitted sizes it stays below $2H$. Write the Welford variance
+as the sum of squared child-mean differences with weights $ab/(a+b)$.
+The triangle inequality for these weighted differences bounds the computed
+sample coefficient before final rounding by the exact coefficient plus
+$8ur\sqrt{n(n+1)/3}$. This follows from the same cubic identity above.
+All count arithmetic is exact. There are at most two rounded M2 additions
+per ancestor, and at most one addition per ancestor in integral AVG.
+Through the squared ratio the inflation is at most $(1-u)^{-(4n+16)}$.
+
+The exact coefficient is at most $\sqrt{n/(n-1)}(r-1)/(2\sqrt r)$.
+This follows by summing $(H-x)(x-L)\ge 0$ and maximizing over the mean.
+For $n\ge8$ the following conservative bounds put the final coefficient
+strictly below one in every row of the table.
+
+| Input ratio | Maximum group size | Exact coefficient | Additive error | Rounding factor |
+|---|---:|---:|---:|---:|
+| 2 | $2^{48}$ | 0.38 | 0.29 | 1.07 |
+| 4 | $2^{46}$ | 0.81 | 0.15 | 1.02 |
+| 4.9 | $2^{40}$ | 0.95 | 0.003 | 1.001 |
+
+Conversion commutes with the factors two and four. An integer ratio at
+most 4.9 gives a converted ratio below 4.91. For two through seven members
+the maximum exact coefficient occurs at endpoints. Holding the other
+members fixed, the derivative of the sum of squares divided by the squared
+sum has the sign of $x\sum y-\sum y^2$, so an interior critical point is a
+minimum. With $k$ high endpoints, the squared coefficient is
+$nk(n-k)(r-1)^2/((n-1)(n+k(r-1))^2)$. Substitution of $r=4.91$ and
+$1\le k<n\le7$ gives a coefficient below 0.99 in every case. The additive
+error is below $10^{-12}$ and the rounding factor below $1+10^{-12}$ at
+those counts. A singleton has NaN sample deviation.
+
 A self-join can further restrict an observable group if the partner must
 come from a different group of the same input. A reserve within a capped
 key requires evidence that both groups share that key. For Q39 the join
