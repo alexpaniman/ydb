@@ -619,6 +619,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             factor, = rows.factors
             if unique_keys.get(factor) or factor_key_limits.get(factor):
                 maximum = min(maximum, eligible_factor_rows(factor, key_domains(rows.predicates)))
+        elif maximum > 1 and rows.predicates:
+            # With no grouping fields fixed, the same fanout argument bounds
+            # the entire join. Each selected row fixes the equality keys for
+            # the next factor. Keep the independent unique-key bound too.
+            maximum = min(maximum, contributors_per_group(rows, ()))
         return maximum
 
     def checked_demand(rows, columns):
@@ -664,8 +669,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                    for key, nulls_distinct in unique_keys.get(factor, {}).items())
 
     def contributors_per_group(source, keys, *, fixed_factor=None):
-        """Bound joined tuples for a fixed grouping key or a single source row."""
-        if (not keys and fixed_factor is None) or len(source.factors) > 64:
+        """Bound joined tuples after fixing zero or more fields or a source row."""
+        if len(source.factors) > 64:
             return source.max_rows
         # A true ordinary equality fixes both operands to the same present
         # value. NULL in a GROUP BY key is fixed too, but cannot activate a
