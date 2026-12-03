@@ -67,6 +67,35 @@ def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=Fa
 
 
 class LogicalCongruenceTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_row_local_filter_equivalence_lifts_from_one_row(self):
+        table = Table("items", (Column("x", "Int32", True),), ())
+        scan = Scan("s", table.name, (ScanColumn("x", "x"),), None, None)
+        column = Expr("column", column="x")
+
+        def threshold(op, value):
+            return Expr(op, (column, Expr("literal", result_type="Int32", value=value, nullable=False)))
+
+        before = Snapshot((table,), Plan((scan, Filter("f", "s", threshold("gt", 10))), "f", ("x",), ()))
+        huge = 10**18
+        for value, expected in ((11, "VERIFIED_BOUNDED"), (10, "COUNTEREXAMPLE")):
+            after = Snapshot((table,), Plan((replace(scan, predicate=threshold("gte", value)),), "s", ("x",), ()))
+            problem = build_transformation_pair_problem(before, after, huge, 3000, observation_snapshot=before)
+            self.assertEqual(problem.proof_method, "single_row_bag_smt")
+            self.assertEqual(len(problem.witness["items"]), 1)
+            result = solve(problem, SOLVER, huge, 3000)
+            self.assertEqual(result.status, expected)
+            if expected == "COUNTEREXAMPLE":
+                self.assertEqual(result.witness["items"], [{"x": 10}])
+
+        # Both plans agree on every singleton. LIMIT 1 distinguishes duplicate
+        # qualifying input rows, so the ordinary multi-row obligation is essential.
+        limit = Limit("l", "f", Expr("literal", result_type="Uint64", value=1, nullable=False), None, "undefined")
+        capped = replace(before, plan=replace(before.plan, nodes=(*before.plan.nodes, limit), root="l"))
+        problem = build_transformation_pair_problem(before, capped, 2, 3000, observation_snapshot=before)
+        self.assertNotEqual(problem.proof_method, "single_row_bag_smt")
+        self.assertEqual(solve(problem, SOLVER, 2, 3000).status, "COUNTEREXAMPLE")
+
     def test_integer_ranges_pushed_to_an_equal_join_column(self):
         def endpoints(kind, cutoff):
             snap = _snapshot(kind)

@@ -3304,8 +3304,10 @@ class ExistsSubplanSolverTest(unittest.TestCase):
         before = _exists_snapshot()
         scan = copy.deepcopy(before["plan"]["nodes"][1])
         scan.update(id="other", columns=[{"source": "x", "output": "other.x"}])
-        before["plan"]["nodes"].extend([scan, {"id": "joined", "op": "join", "left": "inner_scan",
-            "right": "other", "kind": "inner", "predicate": _equality("inner.x", "other.x")}])
+        before["plan"]["nodes"].extend([scan, {
+            "id": "joined", "op": "join", "left": "inner_scan", "right": "other",
+            "kind": "inner", "predicate": _equality("inner.x", "other.x"),
+        }])
         descriptor = before["plan"]["subplans"][0]
         descriptor["root"] = "joined"
         descriptor["predicate"] = {"kind": "or", "args": [_equality("outer.x", "inner.x"), _literal("Bool", False)]}

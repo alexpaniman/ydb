@@ -28,6 +28,7 @@ from .ir import (
     Snapshot,
     Sort,
     SortOrder,
+    _total_probe_expression,
     checked_concat_corridor,
     query_parameters,
 )
@@ -364,6 +365,26 @@ def build_transformation_prefix_problem(
     )
 
 
+def _row_local_table(snapshot: Snapshot) -> str | None:
+    """A bag produced by independently filtering and mapping each row of one base table."""
+    if snapshot.stage_graph is not None or snapshot.plan.subplans:
+        return None
+    nodes = snapshot.plan.node_map()
+    node = nodes[snapshot.plan.root]
+    while isinstance(node, (Project, Filter)):
+        if isinstance(node, Project):
+            if node.logical_window or any(c.error_on_null or c.require_total or c.require_at_most_one is not None
+                                          or not _total_probe_expression(c.expression) for c in node.columns):
+                return None
+        elif not _total_probe_expression(node.predicate):
+            return None
+        node = nodes[node.input]
+    if (isinstance(node, Scan) and node.pushed_limit is None and not snapshot.table_map()[node.table].derived_from
+            and (node.predicate is None or _total_probe_expression(node.predicate))):
+        return node.table
+    return None
+
+
 def build_transformation_pair_problem(
     before: Snapshot,
     after: Snapshot,
@@ -411,19 +432,20 @@ def build_transformation_pair_problem(
         # An earlier boundary may already have drifted from the query schema;
         # that is not a new schema defect in this adjacent transformation.
         raise VerificationError(f"observation snapshot is incompatible with pair output: {error}") from error
-    try:
-        script = smt.Script(timeout_ms)
-        scalar = ScalarEncoder(script, semantic_mode=observation_snapshot.semantic_mode)
-        anchor_sequence = _evaluate_boundary(
-            observation_snapshot, observation_validated,
-            Database(observation_snapshot, row_bound, script), scalar,
-            Router(script), "observation", [],
-        ).sequence
-        observed_order = anchor_sequence and not observation_snapshot.unordered_result
-    except (AnalysisError, RelationError, StageError, smt.SmtError) as error:
-        raise VerificationError(str(error)) from error
-    # Do not retain the discarded anchor DAG while constructing the pair.
-    del scalar, script
+    observed_order = False
+    if _row_local_table(observation_snapshot) is None:
+        try:
+            script = smt.Script(timeout_ms)
+            scalar = ScalarEncoder(script, semantic_mode=observation_snapshot.semantic_mode)
+            anchor_sequence = _evaluate_boundary(
+                observation_snapshot, observation_validated,
+                Database(observation_snapshot, row_bound, script), scalar,
+                Router(script), "observation", [],
+            ).sequence
+            observed_order = anchor_sequence and not observation_snapshot.unordered_result
+        except (AnalysisError, RelationError, StageError, smt.SmtError) as error:
+            raise VerificationError(str(error)) from error
+        del scalar, script
     return _build_problem(
         before, after, row_bound, timeout_ms, None, None, None,
         boundary_observer, None, separate_stage_choices=True, observed_order=observed_order,
@@ -846,7 +868,18 @@ def _build_problem(
                 return problem
             observation = "bag" if original_observed_order is False else ("sequence" if logical is not None else proof_order)
             return replace(problem, observation_kind=observation, proof_method=proof_method)
-        database = Database(before, row_bound, script, logical_key_compaction=(
+        database_bound = row_bound
+        if (allow_logical_terminal and separate_stage_choices and logical is None and observed_order is not True
+                and boundary_observer is None and (row_bound if isinstance(row_bound, int) else row_bound.default) > 1):
+            table = _row_local_table(before)
+            if table is not None and table == _row_local_table(after):
+                # Both plans distribute over bag union. A differing singleton
+                # witnesses a real mismatch, and equality on all admissible
+                # singletons lifts to any bag. The input caps and catalog
+                # constraints hold on every singleton subset of a legal table.
+                database_bound = 1 if isinstance(row_bound, int) else replace(row_bound, default=1)
+                proof_method = "single_row_bag_smt"
+        database = Database(before, database_bound, script, logical_key_compaction=(
             separate_stage_choices and before.stage_graph is None and after.stage_graph is None))
         router = Router(script)
         soundness_exclusions: list[MismatchBranch] = []
@@ -871,7 +904,7 @@ def _build_problem(
             mismatch = comparison.mismatch
         else:
             mismatch = None
-            if (allow_logical_terminal and separate_stage_choices and boundary_observer is None and observed_order is not None
+            if (allow_logical_terminal and separate_stage_choices and boundary_observer is None and proof_method is None and observed_order is not None
                     and before.stage_graph is None and after.stage_graph is None
                     and all(o.error == smt.FALSE for fam in (before_family, after_family) for o in fam.outcomes)):
                 from .logical_congruence import proven_observation
