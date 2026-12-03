@@ -555,6 +555,12 @@ still apply. For zero inputs both AVG and sample standard deviation can also
 use a rounded positive denominator through the full non-wrapping Uint64
 count range.
 
+The integer input is converted to binary64 before either aggregate updates
+its state. If both endpoints of an inclusive integer interval round to the
+same binary64 value, monotonicity makes that value common to every present
+input. The verifier rounds both endpoints to nearest with ties to even.
+The SQL comparisons and group keys retain their original integer values.
+
 When the lookup side can match at most one row, a left or right outer join
 preserves each occurrence of the other side. Lookup columns depend on the
 complete lookup relation and match predicate. Fixing a single preserved row

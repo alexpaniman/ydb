@@ -134,6 +134,24 @@ class LogicalCongruenceTest(unittest.TestCase):
             self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=n,
                                                 schemas=(schemas, schemas), preserve_scan_order=False), expected)
 
+        # At a power of two the lower and upper midpoints have different
+        # distances. Ties on both sides select the even significand.
+        center = 1 << 62
+        for kind, low, high, expected in (
+                ("Int64", center - 256, center + 512, "bag"), ("Int64", center - 257, center + 512, None),
+                ("Int64", -center - 512, -center + 256, "bag"), ("Int64", -center - 513, -center + 256, None),
+                ("Uint64", 2**64 - 1024, 2**64 - 1, "bag"), ("Uint64", 2**64 - 1025, 2**64 - 1, None)):
+            field = Column("v", kind, True)
+            source = replace(table, columns=(table.columns[0], field))
+            trait = replace(variance, state=VarianceStateType(kind, True))
+            group = replace(by_value, keys=("k",), aggregates=(trait,))
+            snap = Snapshot((source,), Plan((scan, group), group.id, ("s",), ()), semantic_mode=BINARY64_SEMANTIC_MODE)
+            schemas = ValidatedPlan(snap).schemas
+            bound = resolve_table_bounds(10**12, [], (source,), [f"items.v={low}..{high}"])
+            with self.subTest(kind=kind, low=low, high=high):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=bound,
+                                                    schemas=(schemas, schemas), preserve_scan_order=False), expected)
+
     def test_per_group_contributors_respect_nullable_composite_key_semantics(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
 
