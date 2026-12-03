@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from rbo_verifier.bounds import TableRowBounds, base_table_resolver, bound_json, resolve_table_bounds
-from rbo_verifier.bundle import _union_catalog, verify_endpoint_congruence
+from rbo_verifier.bundle import _union_catalog, verify_endpoint_congruence, verify_group_bound
 from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline
 from rbo_verifier.stages import TASKS
 from rbo_verifier.types import STRING_TYPES, integer_bounds
@@ -112,18 +112,51 @@ def _bound(rows, tables):
     return TableRowBounds(rows, caps, integer_ranges=intervals, dependencies=tuple(dependencies), text_byte_limits=widths)
 
 
-def _prove(pairs, tables, row_bounds, deadline):
+def _measure_groups(pairs, slots, tables, catalog, options):
+    from .group_csv import check_group_files
+
+    exports = [(table, f["path"]) for table, (_, source) in tables.items() for f in source["files"]]
+    # Measure on the full files. The upper join retains only positive
+    # predicates, so removing source rows can only reduce each group.
+    full_rows = max((source["rows"] for _, source in tables.values()), default=0)
+    measured = check_group_files(exports, slots, pairs, catalog, TableRowBounds(full_rows, {}), options.check_group_rows,
+                                 options.csv_delimiter, options.source_query_timeout_ms, only_group_tables=True)
+    for table in measured["tables"]:
+        files = tables[table["table"]][1]["files"]
+        if [(f["sha256"], f["rows"]) for f in files] != [(f["sha256"], f["rows"]) for f in table["files"]]:
+            raise ValueError("table export changed between the profile and group measurements")
+    return measured
+
+
+def _check_bound(pairs, tables, catalog, options, record, bound):
+    with _construction_deadline(options.construction_timeout_ms):
+        slots = verify_endpoint_congruence(pairs, bound)
+    if options.check_group_rows is None or all(s["proved"] for s in slots):
+        return slots, "endpoint_congruence"
+    with _construction_deadline(options.construction_timeout_ms):
+        conditional = verify_group_bound(pairs, bound, options.check_group_rows)
+    if all(s["proved"] for s in conditional):
+        if "source_group_check" not in record:
+            try:
+                record["source_group_check"] = _measure_groups(pairs, conditional, tables, catalog, options)
+            except (OSError, ValueError) as error:
+                record["source_group_check"] = {"satisfied": False, "reason": str(error)}
+        if record["source_group_check"]["satisfied"]:
+            return conditional, "source_group_rows"
+    return slots, "endpoint_congruence"
+
+
+def _prove(pairs, tables, catalog, options, record):
     checks = {}
     proof = None
-    for rows in sorted(set(row_bounds), reverse=True):
+    for rows in sorted(set(options.rows), reverse=True):
         bound = _bound(rows, tables)
         result = {"task_bound": TASKS, **bound_json(bound)}
         if proof is not None:
-            result.update(results=proof["results"], implied_by_row_bound=proof["row_bound"])
+            result.update(results=proof["results"], method=proof["method"], implied_by_row_bound=proof["row_bound"])
         else:
             try:
-                with _construction_deadline(deadline):
-                    result["results"] = verify_endpoint_congruence(pairs, bound)
+                result["results"], result["method"] = _check_bound(pairs, tables, catalog, options, record, bound)
             except (ValueError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
                 result["reason"] = str(error)
         if result.get("results") and all(slot["proved"] for slot in result["results"]):
@@ -136,7 +169,7 @@ def _prove(pairs, tables, row_bounds, deadline):
         else:
             result["status"] = "UNKNOWN"
         checks[rows] = result
-    return [checks[rows] for rows in dict.fromkeys(row_bounds)]
+    return [checks[rows] for rows in dict.fromkeys(options.rows)]
 
 
 def main(arguments, load_endpoint):
@@ -147,6 +180,8 @@ def main(arguments, load_endpoint):
     p.add_argument("--measure-integer", action="append", default=[], metavar="TABLE.COLUMN")
     p.add_argument("--measure-text-bytes", action="append", default=[], metavar="TABLE.COLUMN")
     p.add_argument("--check-determines", action="append", default=[], metavar="TABLE:KEY[,KEY...]=COLUMN")
+    p.add_argument("--check-group-rows", type=int, help="try a checked upper bound on the rows reaching each Initial group")
+    p.add_argument("--source-query-timeout-ms", type=int, default=30000, help="deadline for source join indexes and group counts")
     p.add_argument("--rows", "--row-bounds", type=int, nargs="+", default=[2])
     p.add_argument("--construction-timeout-ms", type=int, default=10000)
     options = p.parse_args(arguments)
@@ -155,6 +190,10 @@ def main(arguments, load_endpoint):
     try:
         if min(options.rows) < 0 or options.construction_timeout_ms <= 0:
             raise ValueError("row bounds must be nonnegative and construction timeout positive")
+        if options.source_query_timeout_ms <= 0 or (options.check_group_rows is not None and options.check_group_rows < 0):
+            raise ValueError("group bound must be nonnegative and source query timeout positive")
+        if options.check_group_rows is not None:
+            report["max_initial_group_rows"] = options.check_group_rows
         sources = _sources(options)
         layouts = {}
         for path in options.capture:
@@ -164,7 +203,8 @@ def main(arguments, load_endpoint):
                 with _construction_deadline(options.construction_timeout_ms):
                     pairs, meta = load_capture(path, load_endpoint)
                     record.update(meta)
-                    resolve = base_table_resolver(_union_catalog(pairs))
+                    catalog = _union_catalog(pairs)
+                    resolve = base_table_resolver(catalog)
                 tables = {}
                 for name, source in sources.items():
                     table = resolve(name, "--source-utf8-csv", allow_missing=True)
@@ -180,7 +220,7 @@ def main(arguments, load_endpoint):
                         report["sources"][name] = {"table": table.name, **measured}
                         layouts[name] = table.name, layout
                     tables[table.name] = layout, report["sources"][name]
-                record["checks"] = _prove(pairs, tables, options.rows, options.construction_timeout_ms)
+                record["checks"] = _prove(pairs, tables, catalog, options, record)
             except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
                 record.update(status="UNKNOWN", reason=str(error))
         unused = sorted(sources.keys() - layouts.keys())

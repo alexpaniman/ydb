@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from native_adapter import source_profile
-from rbo_verifier.ir import Column, Plan, Snapshot, Table
+from rbo_verifier.ir import Column, Plan, Scan, ScanColumn, Snapshot, Table
 
 
 class SourceProfileTest(unittest.TestCase):
@@ -78,3 +78,37 @@ class SourceProfileTest(unittest.TestCase):
         rc, report, _, _ = self.check(path, extra=("--source-utf8-csv", "unknown", str(path)))
         self.assertEqual(rc, 2)
         self.assertIn("no measurements for source tables: unknown", report["reason"])
+
+    def test_group_fallback_uses_complete_files_and_binds_their_hash(self):
+        source = self.root / "events.csv"
+        source.write_text("k,v,t\n1,7,a\n2,9,b\n")
+        scan = Scan("s", "events", (ScanColumn("k", "key"),), None, None)
+        snapshot = Snapshot((self.table,), Plan((scan,), "s", ("key",), ()))
+        pairs = ((snapshot, snapshot),)
+        group = {"result_ordinal": 0, "proved": True, "initial_aggregates": [{"input": "s", "keys": ["key"]}]}
+        options = ["--capture", "a", "--rows", "1", "--check-group-rows", "1", "--source-utf8-csv", "events", str(source)]
+
+        def verify(change=False):
+            def bound(*_):
+                if change:
+                    source.write_text("k,v,t\n3,7,a\n4,9,b\n")
+                return [group]
+
+            with patch.object(source_profile, "load_capture", return_value=(pairs, {})), \
+                    patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"proved": False}]), \
+                    patch.object(source_profile, "verify_group_bound", side_effect=bound), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                source_profile.main(options, None)
+            return json.loads(output.getvalue())["captures"][0]
+
+        record = verify()
+        check, = record["checks"]
+        self.assertEqual((check["method"], check["status"]), ("source_group_rows", "VERIFIED_BOUNDED_FOR_SOURCE_SUBSETS"))
+        self.assertEqual(record["source_group_check"]["checks"][0]["joined_rows_upper"], 2)
+        record = verify(change=True)
+        self.assertEqual(record["checks"][0]["status"], "UNKNOWN")
+        self.assertIn("changed", record["source_group_check"]["reason"])
+        source.write_text("k,v,t\n1,7,a\n1,9,b\n")
+        record = verify()
+        self.assertEqual(record["checks"][0]["status"], "UNKNOWN")
+        self.assertEqual(record["source_group_check"]["checks"][0]["upper_group_rows"], 2)
