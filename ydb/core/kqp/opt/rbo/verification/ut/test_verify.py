@@ -4487,14 +4487,14 @@ class BundleContractTest(unittest.TestCase):
         scan, project = snapshot.plan.nodes
 
         def succeeds(node):
-            return bundle._always_succeeds(replace(snapshot, plan=replace(snapshot.plan, nodes=(scan, node))))
+            return bundle._common_error_kind(replace(snapshot, plan=replace(snapshot.plan, nodes=(scan, node)))) is None
 
         self.assertTrue(succeeds(project))
         limit = ir.Limit("limit", scan.id, Expr("literal", value=2, result_type="Uint64", nullable=False), None, "final")
         self.assertTrue(succeeds(limit))
         self.assertFalse(succeeds(replace(limit, ensure_at_most_one=True)))
         for changes in ({"error_on_null": True}, {"require_at_most_one": "count"},
-                        {"expression": Expr("checked_concat")}):
+                        {"expression": Expr("checked_concat")}, {"expression": Expr("text_call", fingerprint="Concat")}):
             with self.subTest(changes=changes):
                 self.assertFalse(succeeds(replace(project, columns=(replace(project.columns[0], **changes),))))
 

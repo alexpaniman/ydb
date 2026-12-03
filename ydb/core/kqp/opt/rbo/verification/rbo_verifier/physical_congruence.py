@@ -493,14 +493,12 @@ def bounded_scalar_guards(snapshot, guards, row_bound):
     return True
 
 
-def _returned_scalar(before, candidate, schemas, row_bound):
-    """Compare the full bag whose cardinality and sole value the client observes."""
-    left = before.snapshot
-    if len(left.plan.subplans) != 1 or len(left.plan.output) != 1 or len(candidate.plan.output) != 1:
-        return False
+def _returned_binding(left):
+    if len(left.plan.subplans) != 1 or len(left.plan.output) != 1:
+        return None
     sub, = left.plan.subplans
     if not isinstance(sub, ScalarSubplan) or sub.dependencies or len(sub.consumers) != 1:
-        return False
+        return None
     # A scalar returned by SELECT without FROM is always demanded. Requiring
     # EmptySource here matters: an empty outer table can mask the logical error.
     initial = left.plan.node_map()
@@ -510,8 +508,34 @@ def _returned_scalar(before, candidate, schemas, row_bound):
             or any(c.expression.kind != "column" or c.error_on_null or c.require_total
                    or c.require_at_most_one is not None for c in consumer.columns)
             or not any(c.output == names[0] and c.expression.column == sub.binding for c in consumer.columns)):
-        return False
+        return None
+    return sub
 
+
+def returned_scalar_table(snapshot):
+    """A successful, always-demanded scalar over a whole base table has at most one row."""
+    sub = _returned_binding(snapshot)
+    if sub is None:
+        return None
+    nodes = snapshot.plan.node_map()
+    node = nodes[sub.root]
+    while isinstance(node, Project) and not node.logical_window and all(
+            c.expression.kind == "column" and not c.error_on_null and not c.require_total
+            and c.require_at_most_one is None for c in node.columns):
+        node = nodes[node.input]
+    if (isinstance(node, Scan) and node.predicate is None and node.pushed_limit is None
+            and snapshot.table_map()[node.table].derived_from is None):
+        return node.table
+    return None
+
+
+def _returned_scalar(before, candidate, schemas, row_bound):
+    """Compare the full bag whose cardinality and sole value the client observes."""
+    left = before.snapshot
+    sub = _returned_binding(left)
+    if sub is None or len(candidate.plan.output) != 1:
+        return False
+    initial = left.plan.node_map()
     nodes = candidate.plan.node_map()
     guards = [(n, c) for n in nodes.values() if isinstance(n, Project)
               for c in n.columns if c.require_at_most_one is not None]

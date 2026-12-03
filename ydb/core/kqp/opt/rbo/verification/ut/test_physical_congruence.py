@@ -153,6 +153,31 @@ class EndpointCongruenceTest(unittest.TestCase):
         zero = Limit("zero", result.id, Expr("literal", result_type="Uint64", nullable=False, value=0), None, "undefined")
         discarded = replace(left, plan=replace(left.plan, nodes=(*left.plan.nodes, zero), root=zero.id))
         self.assertFalse(proves(discarded, endpoint(), 2))
+        self.assertEqual(physical_congruence.returned_scalar_table(left), "A")
+        for variant in (empty_consumer, discarded, replace(left, plan=replace(left.plan, nodes=(
+                replace(scan, predicate=Expr("literal", result_type="Bool", nullable=False, value=False)), unit, result)))):
+            self.assertIsNone(physical_congruence.returned_scalar_table(variant))
+
+        # A buffered scalar over A fails on both sides when A has two or
+        # more rows. Its sibling AVG only needs to agree up to one row.
+        state = AverageStateType("Double", "Uint64", True, "integral_double_v1", "Int32", 2)
+        avg = AggregateTrait("v", "avg", "mean", "Double", True, False, False, state)
+        group = Aggregate("mean", scan.id, (), (avg,), "undefined", False)
+        logical = replace(left, plan=Plan((scan, group), group.id, ("mean",), ()))
+        physical = endpoint()
+        _, part, final, _ = physical.plan.nodes
+        part = replace(part, aggregates=(replace(avg, output="partial"),))
+        final = replace(final, aggregates=(replace(avg, input="partial"),))
+        source, sink = physical.stage_graph.stages
+        physical = replace(physical, plan=Plan((scan, part, final), final.id, ("mean",), ()),
+                           stage_graph=replace(physical.stage_graph, stages=(source, stage(sink.id, [final.id], [part.id]))))
+        bound = 10**18
+        self.assertFalse(proves(logical, physical, bound))
+        pairs = ((left, endpoint()), (logical, physical))
+        for ordered in (pairs, pairs[::-1]):
+            problem = bundle.build_bundle_problem(ordered, bound, 2000, use_physical_congruence=True)
+            self.assertEqual(problem.proof_method, "buffered_scalar_cardinality")
+            self.assertEqual(verify.solve(problem, SOLVER, bound, 2000).status, "VERIFIED_BOUNDED")
 
     def test_scalar_inside_membership_matches_failure_domain_and_success_rows(self):
         tables = tuple(Table(t, (Column("key", "Int64", False), Column("v", "Int64", True)), ()) for t in ("A", "B"))
