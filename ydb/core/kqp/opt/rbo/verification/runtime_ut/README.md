@@ -273,3 +273,13 @@ means](../FINDINGS.md#real-clickbench-fixture-widths-and-a-16-row-q4-rounding-re
 python3 ydb/core/kqp/opt/rbo/verification/runtime_ut/replay_scalar_demand.py \
   clickbench_q4 --work /var/tmp/clickbench-q4-replay
 ```
+
+The full-fixture replay bulk-loads all 105 fields into a fresh 16-shard
+column table in each optimizer mode. It checks the stored count and the
+exact Decimal sum of UserID against the CSV before running Q4. It saves
+each result and a separate profiled plan. Use a fresh work directory.
+
+```sh
+python3 ydb/core/kqp/opt/rbo/verification/runtime_ut/replay_clickbench_fixture.py \
+  /var/tmp/clickbench-q4-full --repeats 10
+```
