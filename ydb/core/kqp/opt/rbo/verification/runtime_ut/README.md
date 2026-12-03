@@ -260,3 +260,16 @@ that contribute to the output, including a NULL store-sale quantity.
 python3 ydb/core/kqp/opt/rbo/verification/runtime_ut/replay_tpcds_shuffle.py q17 \
   /tmp/tpcds-q17-sf10-replay --seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q17_sf10_seed.yql
 ```
+
+### ClickBench Q4 on the checked-in fixture
+
+Run the original Q4 in both optimizer modes on the first eight and sixteen
+rows of the functional ClickBench CSV. The replay preserves the complete rows,
+uses a 16-shard column store, and records the hexadecimal binary64 mean, plans
+and full results. A fresh work directory captures each repeat. [Observed
+means](../FINDINGS.md#real-clickbench-fixture-widths-and-a-16-row-q4-rounding-replay)
+
+```sh
+python3 ydb/core/kqp/opt/rbo/verification/runtime_ut/replay_scalar_demand.py \
+  clickbench_q4 --work /var/tmp/clickbench-q4-replay
+```
