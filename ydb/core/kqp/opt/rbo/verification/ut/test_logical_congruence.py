@@ -75,10 +75,11 @@ class LogicalCongruenceTest(unittest.TestCase):
             small = Expr("literal", result_type="Int32", nullable=False, value=6)
             wide = replace(small, result_type="Int64")
             original = Filter("selected", join.id, Expr("gte", (small, x)))
-            l = Filter("l", left.id, Expr("lte", (x, wide)))
-            r = Filter("r", right.id, Expr("lte", (y, replace(wide, value=cutoff))))
+            left_filter = Filter("l", left.id, Expr("lte", (x, wide)))
+            right_filter = Filter("r", right.id, Expr("lte", (y, replace(wide, value=cutoff))))
+            pushed = replace(join, left=left_filter.id, right=right_filter.id)
             return (replace(snap, plan=replace(snap.plan, nodes=(left, right, join, original), root=original.id)),
-                    replace(snap, plan=replace(snap.plan, nodes=(left, right, l, r, replace(join, left=l.id, right=r.id)))))
+                    replace(snap, plan=replace(snap.plan, nodes=(left, right, left_filter, right_filter, pushed))))
 
         for kind, cutoff, expected in (("inner", 6, "bag"), ("inner", 5, None), ("full", 6, None)):
             before, after = endpoints(kind, cutoff)

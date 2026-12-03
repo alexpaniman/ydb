@@ -60,10 +60,12 @@ When a column read has a range outside the C++ predicate exporter's vocabulary,
 the native archive retains its execution route and marks the read with
 `native_range`. The interpreter follows the serialized `RangeFinalize`,
 `RangeMultiply`, `RangeUnion`, `RangeIntersect` and `RangeFor` nodes for
-bounded unions and intersections of literal intervals on one required integer
-primary key. For a literal IN tuple it checks the collection, the equality
+bounded unions and intersections of literal intervals on a required integer
+key. Integral endpoints can have a different width or signedness from the
+key. A bound beyond the key type's domain describes a full or empty range
+according to the comparison. For a literal IN tuple it checks the collection, the equality
 producing each point, and the length test controlling range widening. It also
-supports points on the first column of a required composite integer key when
+supports points and intervals on the first column of a required composite integer key when
 both captured endpoints span every remaining column in catalog key order.
 It combines the resulting predicate with any pushed OLAP filter.
 Other marked range shapes require an offline handler before verification.
