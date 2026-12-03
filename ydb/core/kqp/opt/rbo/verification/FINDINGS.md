@@ -1973,3 +1973,73 @@ additional proof in this set compared byte-identical before and after native
 archives. The receipt identifies that case as `native_archive_identity`.
 All 386 maintained whole-query endpoint captures retained their prior outcomes,
 including 372 structural proofs at one million rows per table and 364 at 10^18.
+
+## Type annotation passes and TPC-DS Q54 filter pushdown
+
+All 91 changed constant-folding stages now prove with a bound of 10^18 rows
+per table, comprising 72 TPC-DS pairs and 19 TPC-H pairs. Ten of the eleven
+additional proofs compare changes to operator and lambda annotations. The
+verifier checks the inferred operator outputs and the types of the fields
+that each retyped row argument reads. The eleventh pair, TPC-DS Q21, folds
+binary64 division of finite normal literals. All eleven reproduced through
+the offline corpus runner. Changing a join field's type in each of the ten
+reannotated archives caused rejection. On 20 generated filters with refreshed
+annotations the verifier accepted all 20 correct integer folds and found a
+singleton counterexample for each off-by-one replacement.
+
+Across all 886 changed stages, native pair sweeps and retries gave the following
+results. All three mismatches were in TPC-DS at `Push filters before inlining`,
+on Q6, the second result of Q14, and Q54. The 53 inconclusive results at two
+rows were also in TPC-DS. At the two larger bounds every remaining pair reached
+the row-construction ceiling. The original observation and both native hashes
+matched across repeated checks.
+
+| Maximum rows per table | Bounded proofs | Counterexamples | Inconclusive or above construction limit |
+|---:|---:|---:|---:|
+| 2 | 830 | 3 | 53 |
+| 1,000,000 | 604 | 3 | 279 |
+| 10^18 | 574 | 3 | 309 |
+
+On the separate 1,727 regression rule events, 1,192 proved at two rows and
+1,034 proved at 10^18. All eleven additional large-bound rule proofs compared
+different native archives. All 386 whole-query endpoint captures retained
+their previous outcomes, including 364 structural proofs at 10^18.
+
+### The Q54 stage witness
+
+The `--search-scalar-witness` option found an eight-row database for Q54
+using two date rows and at most one row in every other input. The following
+simplified database also reproduced the mismatch. Columns omitted from the
+table below were NULL when nullable. Other required numeric fields were one
+and required text fields were `X`. Monetary values below use scaled integer
+units, as in the SMT input.
+
+| Table | Rows and relevant values |
+|---|---|
+| date_dim | Date keys 1 and 2, both March 1999, with month sequences 100 and 101 respectively |
+| item | Key 1, category Jewelry, class consignment |
+| customer | Key 1, current address key 1 |
+| customer_address | Key 1, county B, state X |
+| store | Key 1, county A, state X |
+| catalog_sales | Order 1, item 1, customer 1, sold date 2 |
+| store_sales | Ticket 1, item 1, customer 1, store 1, sold date 1, extended sales price 1000 |
+| web_sales | Empty |
+
+Q54 asks for the distinct month sequence plus one and plus three in scalar
+subqueries over March 1999. Each subquery has two distinct results on this
+database. With every cell fixed in the unrestricted two-row encoding, SMT
+ruled out a successful result before pushdown, and ruled out errors and
+nonempty results after pushdown. The model-domain exclusion was unreachable.
+
+Changing only the address county to A makes the store join match. Both plans
+then error. Keeping the county mismatch and giving both dates month sequence
+100 makes both plans succeed with empty results. Removing the second date
+and moving the catalog sale to date 1 also makes both succeed with empty
+results. These checks localize the observable difference to demand for the
+scalar result when the county predicate discards the join row.
+
+The original and simplified witnesses concern the same stage pair. The
+SHA-256 digests of the before, after and observation archives start with
+`d9796d1edb86`, `d3373a26698f` and `79966f52c26d`, respectively.
+The same small counterexample refutes equivalence at both larger bounds.
+[Native pair bound sweeps and witness search](native_adapter/README.md)
