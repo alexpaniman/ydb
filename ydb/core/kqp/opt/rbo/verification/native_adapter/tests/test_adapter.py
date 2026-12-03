@@ -137,6 +137,25 @@ class Fixture:
 
 
 class AdapterTest(unittest.TestCase):
+    def test_pruned_row_fields_must_be_unobservable(self):
+        f = Fixture()
+        expected = lower(f.raw)
+        arg = next(node for node in f.expressions if node["kind"] == "Argument")
+        # A retired field and a stale type on a retained field are both unused.
+        arg["type"] = struct_type(f.scope | {"0": ("Int64", False), "2": ("Int32", True)})
+        self.assertEqual(lower(f.raw), expected)
+        member = next(node for node in f.expressions if node["content_hex"] == hx("Member"))
+        member["children"][1] = f.expr("Atom", "0")
+        with self.assertRaisesRegex(AdapterError, "referenced input"):
+            lower(f.raw)
+        member["children"][1] = f.expr("Atom", "2")
+        with self.assertRaisesRegex(AdapterError, "referenced input"):
+            lower(f.raw)
+        member["content_hex"] = hx("Exists")
+        member["children"] = [arg["id"]]
+        with self.assertRaisesRegex(AdapterError, "whole-row"):
+            lower(f.raw)
+
     def test_terminal_observation_preserves_parameters_and_result_types(self):
         f = Fixture(nullable=True)
         param = f.call("Parameter", [f.expr("Atom", "$p"), f.descriptor("Bool")], data_type("Bool"))
