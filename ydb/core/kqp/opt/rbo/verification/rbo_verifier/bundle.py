@@ -13,11 +13,11 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import smt
-from .bounds import RowBound
 from .analysis import AnalysisError, _project_effects
+from .bounds import RowBound, TableRowBounds, table_rows
 from .ir import (
     Aggregate, Column, EmptySource, Filter, Join, Limit, Project, Scan, Snapshot, Sort, Table, UnionAll,
-    load_snapshot, query_parameters,
+    load_snapshot, query_parameters, snapshot_expressions,
 )
 from .relation import Database, MismatchBranch, RelationError, bundle_mismatch, check_bundle_choices, successful_family_reachable
 from .scalar import Encoder as ScalarEncoder
@@ -107,21 +107,26 @@ def _union_catalog(pairs: tuple[SnapshotPair, ...]) -> tuple[Table, ...]:
     )
 
 
-def _always_succeeds(snapshot: Snapshot) -> bool:
-    """Check observable query errors on one side of an already proved slot."""
+def _common_error_kind(snapshot: Snapshot) -> str | None:
+    """Classify any errors a certified slot can contribute to the buffered result."""
+    # A native Concat can be certified by comparing equal length failures.
+    # Dropping such a slot suffices for a proof, but an apparent mismatch
+    # then needs replay because the common error may mask it.
+    if any(e.kind == "text_call" and e.fingerprint in {"Concat", "Unicode.ToUpper"} for e in snapshot_expressions(snapshot)):
+        return "text_size"
     if snapshot.plan.subplans:
-        return False
+        return "modeled"
     for node in snapshot.plan.nodes:
         if isinstance(node, Project):
             effects = _project_effects(node)
             if effects.null_error_sources or effects.checked_concats or effects.require_totality:
-                return False
+                return "modeled"
         elif isinstance(node, Limit):
             if node.ensure_at_most_one:
-                return False
+                return "modeled"
         elif not isinstance(node, (Aggregate, EmptySource, Filter, Join, Scan, Sort, UnionAll)):
-            return False
-    return True
+            return "modeled"
+    return None
 
 
 def build_bundle_problem(
@@ -176,29 +181,51 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
         script = smt.Script(timeout_ms)
         pairs, validated, catalog, scalar = _prepare_bundle(pairs, row_bound, script)
         remaining = list(range(len(pairs)))
+        certified = set()
+        input_bound = row_bound
+        omitted_text_error = False
         if use_physical_congruence and boundary_observer is None:
-            from .physical_congruence import proves_endpoint
+            from .physical_congruence import proves_endpoint, returned_scalar_table
             # Each certificate is universal for fixed shared rows, parameters,
             # scalar functions and routing. Root-local choices are independent
             # in v1, so equality in every slot preserves the buffered tuple.
             certified = {i for i, (left, right) in enumerate(validated) if proves_endpoint(left, right, row_bound)}
             if len(certified) == len(pairs):
                 return _certified_problem(catalog, row_bound, script, scalar, "physical_plan_congruence")
-            # A common nonempty language of successful values cancels from
-            # the product for fixed shared inputs. A common error may mask
-            # another slot's mismatch, so keep any possibly failing slot.
-            remaining = [i for i in remaining if i not in certified or not _always_succeeds(pairs[i][1])]
-        database = Database(catalog, row_bound, script)
+            # Outside these caps at least one certified result necessarily
+            # fails on both sides. Under buffered tuple-or-error semantics
+            # such a database cannot distinguish the remaining results.
+            tables = catalog.table_map()
+            caps = {table: 1 for i in certified if (table := returned_scalar_table(pairs[i][0])) is not None
+                    and table_rows(row_bound, tables[table]) > 1}
+            if caps:
+                original = row_bound if isinstance(row_bound, TableRowBounds) else TableRowBounds(row_bound, {})
+                input_bound = replace(original, caps={**original.caps, **caps})
+                certified.update(i for i, (left, right) in enumerate(validated)
+                                 if i not in certified and proves_endpoint(left, right, input_bound))
+                if len(certified) == len(pairs):
+                    return _certified_problem(catalog, row_bound, script, scalar, "buffered_scalar_cardinality")
+            common_errors = {i: _common_error_kind(pairs[i][1]) for i in certified}
+            omitted_text_error = "text_size" in common_errors.values()
+            remaining = [i for i in remaining if i not in certified or common_errors[i] == "modeled"]
+        database = Database(catalog, input_bound, script)
         router = Router(script)
         exclusions = []
         families = []
         for index in remaining:
+            boundaries = validated[index]
+            if index in certified:
+                # This slot can mask a mismatch by failing on the shared
+                # input. Its Initial and Final outcome languages are equal.
+                # Evaluate the Initial semantics in independent choice scopes
+                # so its scalar errors are preserved on both sides.
+                boundaries = (boundaries[0], boundaries[0])
             families.append(tuple(
                 _evaluate_boundary(
-                    snapshot, plan, database, scalar, router, side, exclusions,
+                    plan.snapshot, plan, database, scalar, router, side, exclusions,
                     choice_scope=f"{side}:result:{index}",
                 )
-                for snapshot, plan, side in zip(pairs[index], validated[index], ("before", "after"))
+                for plan, side in zip(boundaries, ("before", "after"))
             ))
         if guard_search:
             final_guards = [b.predicate for b in exclusions if b.scalar_guard_side == "after"]
@@ -224,7 +251,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
         return _finish_problem(
             script, database.witness, mismatch, exclusions, scalar.semantic_mode,
             abstract_integral_average=scalar.uses_abstract_integral_average,
-            abstract_text=bool(scalar.text_functions),
+            abstract_text=bool(scalar.text_functions) or omitted_text_error,
             parameters=scalar.parameters, list_parameters=scalar.list_parameters,
         )
     except (AnalysisError, RelationError, StageError, smt.SmtError) as error:

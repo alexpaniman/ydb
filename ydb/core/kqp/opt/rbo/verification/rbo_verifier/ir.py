@@ -11,7 +11,7 @@ import re
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence, TypeAlias
+from typing import Any, Iterator, Mapping, Sequence, TypeAlias
 
 from . import decimal
 from .types import (
@@ -3181,13 +3181,7 @@ def _node_expressions(node: PlanNode) -> tuple[Expr, ...]:
     return ()
 
 
-def query_parameters(snapshot: Snapshot) -> dict[str, ValueType]:
-    """All used query inputs, including parameters in pruned/unreachable nodes.
-
-    Omission on one side is allowed: optimization can remove an unused input.
-    A surviving name must always retain exactly the same declared scalar type.
-    """
-    result: dict[str, ValueType] = {}
+def snapshot_expressions(snapshot: Snapshot) -> Iterator[Expr]:
     pending = [expression for node in snapshot.plan.nodes for expression in _node_expressions(node)]
     pending.extend(
         subplan.predicate for subplan in snapshot.plan.subplans
@@ -3196,6 +3190,17 @@ def query_parameters(snapshot: Snapshot) -> dict[str, ValueType]:
     while pending:
         expression = pending.pop()
         pending.extend(expression.args)
+        yield expression
+
+
+def query_parameters(snapshot: Snapshot) -> dict[str, ValueType]:
+    """All used query inputs, including parameters in pruned/unreachable nodes.
+
+    Omission on one side is allowed: optimization can remove an unused input.
+    A surviving name must always retain exactly the same declared scalar type.
+    """
+    result: dict[str, ValueType] = {}
+    for expression in snapshot_expressions(snapshot):
         if expression.kind not in {"parameter", "in_parameter"}:
             continue
         name = expression.parameter

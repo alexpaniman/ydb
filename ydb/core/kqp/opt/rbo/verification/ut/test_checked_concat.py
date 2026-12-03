@@ -1065,12 +1065,27 @@ class CheckedConcatProofTest(unittest.TestCase):
             return ValidatedPlan(parse_snapshot(raw))
 
         before = native(_root_project_snapshot(), ", ")
-        self.assertTrue(proves_endpoint(before, native(_staged_snapshot(), ", "), 1000))
+        after = native(_staged_snapshot(), ", ")
+        self.assertTrue(proves_endpoint(before, after, 1000))
         self.assertFalse(proves_endpoint(before, native(_staged_snapshot(), ": "), 1000))
         _, observed = _checked_text_endpoint(native(_logical_snapshot(), ", "))
         verifier._check_checked_concat_eager_bound(observed.snapshot, 100)
         with self.assertRaises(VerificationError):
             verifier._check_checked_concat_eager_bound(observed.snapshot, 101)
+
+        # A common Concat error could mask a mismatch in a sibling result.
+        from dataclasses import replace
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import build_bundle_problem
+        from .test_verify import passthrough_stage_snapshot
+
+        sibling = passthrough_stage_snapshot({"kind": "map"})
+        scan, project = sibling.plan.nodes
+        changed = replace(project.columns[0], expression=Expr("literal", result_type="Int64", nullable=False, value=0))
+        sibling = replace(sibling, plan=replace(sibling.plan, nodes=(scan, replace(project, columns=(changed,)))))
+        pairs = ((before.snapshot, after.snapshot), (passthrough_stage_snapshot(), sibling))
+        for bound, status in ((1, "UNKNOWN"), (0, "VERIFIED_BOUNDED")):
+            problem = build_bundle_problem(pairs, bound, 4000, use_physical_congruence=True)
+            self.assertEqual(solve(problem, SOLVER, bound, 4000).status, status)
 
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
         for delimiter, storage, safe in (("", "column", True), (",", "column", True),
