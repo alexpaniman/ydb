@@ -14,6 +14,45 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
 
 @unittest.skipUnless(hasattr(signal, "setitimer"), "requires POSIX timers")
 class ConstructionDeadlineTest(unittest.TestCase):
+    def test_sparse_scalar_probe_only_transfers_a_decoded_counterexample(self):
+        from .test_subplans import _scan_scalar_snapshot
+
+        raw = _scan_scalar_snapshot()
+        raw["schema"]["tables"] += [
+            {**raw["schema"]["tables"][0], "name": name} for name in ("B", "C")
+        ]
+        snapshot = cli.parse_snapshot(raw)
+        digest = {"before": "left", "after": "right", "observation": "anchor"}
+        common = {"native_structure_sha256": digest, "task_bound": 2}
+        requested = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
+                     "--table-rows", "B=0", "--solver", "z3", "--search-scalar-witness"]
+        def loaded(path):
+            return snapshot, str(path)
+        for outcome in ("COUNTEREXAMPLE", "VERIFIED_BOUNDED", "UNKNOWN"):
+            calls = []
+            def check(settings, *args):
+                calls.append((settings.rows, settings.table_rows))
+                if len(settings.table_rows) == 1:
+                    return 2, {**common, "row_bound": settings.rows, "status": "UNSUPPORTED", "table_row_bounds": {"B": 0}}
+                result = {**common, "row_bound": 2, "status": outcome, "table_row_bounds": {"A": 2, "B": 0, "C": 1}}
+                if outcome == "COUNTEREXAMPLE":
+                    result["witness"] = {"A": [{"x": 1}, {"x": 2}], "B": [], "C": [{}]}
+                return 0, result
+            with self.subTest(outcome=outcome), mock.patch.object(cli, "_check", side_effect=check), redirect_stdout(io.StringIO()) as out:
+                code = cli.main([*requested, "--row-bounds", "0", "2", "1000"], native_loader=loaded)
+                zero, two, large = json.loads(out.getvalue())["results"]
+                self.assertEqual(calls[-1], (2, ["A=2", "B=0", "C=1"]))
+                self.assertEqual(len(calls), 4)
+                self.assertEqual((code, zero["status"]), (2, "UNSUPPORTED"))
+                for row in (two, large):
+                    self.assertEqual(row["table_row_bounds"], {"B": 0})
+                    if outcome == "COUNTEREXAMPLE":
+                        self.assertEqual((row["status"], row["witness_row_bound"]), (outcome, 2))
+                        self.assertEqual(row["witness_table_row_bounds"], {"A": 2, "B": 0, "C": 1})
+                    else:
+                        self.assertEqual(row["status"], "UNSUPPORTED")
+                        self.assertNotIn("witness_table_row_bounds", row)
+
     def test_timeout_during_loading_building_or_rendering_is_unknown(self):
         def slow(*args, **kwargs):
             time.sleep(0.25)

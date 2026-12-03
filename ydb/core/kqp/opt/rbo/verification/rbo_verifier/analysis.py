@@ -15,13 +15,24 @@ from typing import Mapping
 from . import decimal
 from .ir import (
     Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, OuterBind, PlanNode, Project,
-    ScalarSubplan, Snapshot, Sort, Subplan, UnionAll, WINDOW_ROWS_KINDS,
-    plan_node_inputs, stage_input_slots, stage_task_counts, validate_snapshot,
+    PointLookup, ScalarSubplan, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_ROWS_KINDS,
+    _plan_descendants, plan_node_inputs, stage_input_slots, stage_task_counts, validate_snapshot,
 )
 
 
 class AnalysisError(ValueError):
     """A well-formed plan needs a relational behavior outside the model."""
+
+
+def source_table_sets(snapshot, roots):
+    """Base table identities scanned or looked up below each given root."""
+    catalog = snapshot.table_map()
+    nodes = snapshot.plan.node_map()
+    for root in roots:
+        subtree = (nodes[k] for k in _plan_descendants(nodes, root))
+        names = {catalog[n.table].derived_from or n.table for n in subtree if isinstance(n, (Scan, PointLookup))}
+        if names:
+            yield tuple(sorted(names))
 
 
 @dataclass(frozen=True, slots=True)

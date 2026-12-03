@@ -12,7 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Sequence
 
-from .ir import ResultObservation, SnapshotError, load_snapshot, parse_snapshot
+from .analysis import source_table_sets
+from .ir import ResultObservation, ScalarSubplan, SnapshotError, load_snapshot, parse_snapshot
 from .bounds import bound_json, resolve_table_bounds
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
@@ -93,6 +94,11 @@ def parser(*, native=False, native_endpoints=False) -> argparse.ArgumentParser:
         bounds.add_argument("--row-bounds", type=int, nargs="+", help="check several upper bounds on one native capture or transformation pair")
     else:
         result.set_defaults(row_bounds=None)
+    if native and not native_endpoints:
+        result.add_argument("--search-scalar-witness", action="store_true",
+                            help="on an inconclusive pair, try one smaller database with room for a scalar subquery error")
+    else:
+        result.set_defaults(search_scalar_witness=False)
     result.add_argument("--timeout-ms", type=int, default=10_000)
     result.add_argument(
         "--construction-timeout-ms", type=int,
@@ -172,11 +178,14 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
             comparison_scope,
         )
 
-    if options.row_bounds is not None:
+    if options.search_scalar_witness and not options.diagnostic_transformation_pair:
+        return _error("INVALID_ARGUMENT", "--search-scalar-witness requires a native transformation pair", comparison_scope)
+    if options.row_bounds is not None or options.search_scalar_witness:
+        requested = options.row_bounds or [options.rows]
         if ((options.capture is None and not options.diagnostic_transformation_pair)
-                or min(options.row_bounds) < 0 or options.solver is None
+                or min(requested) < 0 or options.solver is None
                 or options.emit_smt is not None or options.diagnose_nonempty_output):
-            return _error("INVALID_ARGUMENT", "--row-bounds requires a native transformation pair or --capture, --solver, nonnegative bounds and verdict-only output", comparison_scope)
+            return _error("INVALID_ARGUMENT", "a bound sweep or witness search requires a native pair or capture, a solver, nonnegative bounds and verdict-only output", comparison_scope)
         # Pin the admitted snapshots for the whole sweep. A construction
         # timeout may interrupt a load; functools.cache only retains returns.
         from functools import cache
@@ -191,10 +200,14 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         def context_once(before, after, digests):
             return context_proof(before, after, tuple(sorted(digests.items())))
 
+        def check(settings):
+            return _check(settings, pair_once, capture_once, bundled, comparison_scope, observation_once,
+                          context_once if native_context_prover is not None else None)
+
         results = {}
         proof = None
         codes = {}
-        for bound in sorted(set(options.row_bounds), reverse=True):
+        for bound in sorted(set(requested), reverse=True):
             if proof is not None:
                 implied = {**proof, "row_bound": bound, "implied_by_row_bound": proof["row_bound"]}
                 if "table_row_bounds" in proof:
@@ -202,19 +215,18 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
                 results[bound] = implied
                 continue
             settings = argparse.Namespace(**{**vars(options), "rows": bound})
-            rc, verdict = _check(settings, pair_once, capture_once, bundled, comparison_scope, observation_once,
-                                 context_once if native_context_prover is not None else None)
+            rc, verdict = check(settings)
             results[bound] = {**verdict, "row_bound": bound}
             codes[bound] = rc
             if verdict["status"] == "VERIFIED_BOUNDED":
                 proof = verdict
         # A concrete mismatch on this capture is also a mismatch at any
         # larger maximum. Preserve the domain requested for the larger check.
-        witness = None
+        witness = _scalar_witness(options, results, pair_once, check) if options.search_scalar_witness else None
         for bound, verdict in sorted(results.items()):
             if verdict["status"] == "COUNTEREXAMPLE" and "witness" in verdict:
                 witness = verdict
-            elif (witness is not None and verdict["status"] in {"UNKNOWN", "UNSUPPORTED"}
+            elif (witness is not None and bound >= witness["row_bound"] and verdict["status"] in {"UNKNOWN", "UNSUPPORTED"}
                   and (not options.diagnostic_transformation_pair or
                        verdict.get("native_structure_sha256") == witness["native_structure_sha256"])
                   and (not options.table_rows or "table_row_bounds" in verdict)
@@ -228,15 +240,56 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
                 if options.table_rows:
                     results[bound]["table_row_bounds"] = verdict["table_row_bounds"]
                 codes[bound] = 1
-        print(json.dumps({"comparison_scope": comparison_scope,
-                          "results": [results[n] for n in dict.fromkeys(options.row_bounds)]}, sort_keys=True))
-        return max(codes.values())
-
-    code, verdict = _check(options, native_loader, native_capture_loader, bundled, comparison_scope,
-                           native_observation_loader, native_context_prover)
+        if options.row_bounds is not None:
+            print(json.dumps({"comparison_scope": comparison_scope,
+                              "results": [results[n] for n in dict.fromkeys(requested)]}, sort_keys=True))
+            return max(codes.values())
+        code, verdict = codes[options.rows], results[options.rows]
+    else:
+        code, verdict = _check(options, native_loader, native_capture_loader, bundled, comparison_scope,
+                               native_observation_loader, native_context_prover)
     stream = sys.stderr if verdict["status"] in {"INVALID_ARGUMENT", "UNSUPPORTED", "SOLVER_ERROR"} else sys.stdout
     print(json.dumps(verdict, sort_keys=True), file=stream)
     return code
+
+
+def _scalar_witness(options, results, load, check):
+    # Keep room for two rows in scalar producers and one row in the other
+    # inputs, which can be needed to make the scalar result observable.
+    # Only a decoded mismatch from the ordinary pair verifier can escape.
+    direct = min((n for n, r in results.items() if r["status"] == "COUNTEREXAMPLE" and "witness" in r),
+                 default=None)
+    unresolved = [n for n, r in results.items() if r["status"] in {"UNKNOWN", "UNSUPPORTED"}
+                  and r.get("native_structure_sha256") and (direct is None or n < direct)
+                  and (not options.table_rows or "table_row_bounds" in r)]
+    if not unresolved:
+        return None
+    bound = max(unresolved)
+    try:
+        with _construction_deadline(options.construction_timeout_ms):
+            before, after = load(options.before)[0], load(options.after)[0]
+            sources = set()
+            for snapshot in (before, after):
+                roots = {s.root for s in snapshot.plan.subplans if isinstance(s, ScalarSubplan)}
+                for group in source_table_sets(snapshot, roots):
+                    sources.update(group)
+            if not sources:
+                return None
+            declared = results[bound].get("table_row_bounds", {})
+            base = {t.name: declared.get(t.name, bound) for t in before.tables if not t.derived_from}
+            caps = {name: min(n, 2 if name in sources else 1) for name, n in base.items()}
+    except (_ConstructionTimeout, _ConstructionDeadlineUnavailable):
+        return None
+    if caps == base:
+        return None
+    settings = argparse.Namespace(**{**vars(options), "rows": max(caps.values()),
+                                     "table_rows": [f"{name}={n}" for name, n in sorted(caps.items())]})
+    _, hit = check(settings)
+    if (hit["status"] == "COUNTEREXAMPLE" and "witness" in hit
+            and hit.get("native_structure_sha256") == results[bound]["native_structure_sha256"]):
+        hit["witness_table_row_bounds"] = hit.pop("table_row_bounds")
+        return hit
+    return None
 
 
 def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None,

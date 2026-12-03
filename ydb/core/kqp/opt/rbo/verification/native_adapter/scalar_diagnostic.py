@@ -7,10 +7,11 @@ from pathlib import Path
 import sys
 
 from rbo_verifier import smt
+from rbo_verifier.analysis import source_table_sets
 from rbo_verifier.bounds import bound_json, resolve_table_bounds, table_rows
 from rbo_verifier.bundle import _prepare_bundle, _union_catalog, build_scalar_guard_search
 from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions
-from rbo_verifier.ir import Expr, Filter, PointLookup, Project, ScalarSubplan, Scan, _conjuncts, _plan_descendants, expression_columns
+from rbo_verifier.ir import Expr, Filter, Project, ScalarSubplan, _conjuncts, expression_columns
 from rbo_verifier.physical_congruence import bounded_scalar_guards, scalar_guards_match_demanded_errors
 from rbo_verifier.stages import TASKS
 from rbo_verifier.verify import SolverError, VerificationError, decode_model_inputs, query_diagnostic_obligations
@@ -63,20 +64,11 @@ def _prefilter_scalar_comparisons(snapshot):
 
 
 def _search_bounds(pairs, tables, bound):
-    def sources(plan, roots):
-        catalog = plan.table_map()
-        nodes = plan.plan.node_map()
-        for root in roots:
-            subtree = (nodes[k] for k in _plan_descendants(nodes, root))
-            names = {catalog[n.table].derived_from or n.table for n in subtree if isinstance(n, (Scan, PointLookup))}
-            if names:
-                yield tuple(sorted(names))
-
     guard_tables = set()
     subplan_tables = set()
     for left, right in pairs:
-        guard_tables.update(sources(right, {n.input for n, _ in _guarded_columns(right.plan)}))
-        subplan_tables.update(sources(left, (s.root for s in left.plan.subplans if isinstance(s, ScalarSubplan))))
+        guard_tables.update(source_table_sets(right, {n.input for n, _ in _guarded_columns(right.plan)}))
+        subplan_tables.update(source_table_sets(left, (s.root for s in left.plan.subplans if isinstance(s, ScalarSubplan))))
     base = {t.name: table_rows(bound, t) for t in tables if not t.derived_from}
     tried = set()
     # A failing guard needs rows from its own producer. Try those sparse

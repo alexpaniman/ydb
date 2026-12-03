@@ -258,6 +258,16 @@ with `witness_row_bound`, preserving the larger check's table caps. Each
 direct check has its own construction and solver deadlines. The JSON array
 follows the requested order.
 
+For a transformation pair with a scalar subquery, add `--search-scalar-witness`
+to either form. If a requested domain is inconclusive, the verifier can make
+one extra attempt with at most two rows per scalar source table and one in
+each other table. This leaves enough rows for a cardinality error and a
+consumer that can demand the scalar. The extra check uses the same solver and
+construction budgets and honors every original input restriction. Only a
+decoded counterexample carries over. Its `witness_table_row_bounds` records
+the search caps, while `row_bound` describes the requested domain. An
+unsuccessful search leaves the original verdict in place.
+
 Add a repeatable table cap when one input needs a smaller bound. For example,
 `--rows 1000000 --table-rows /Root/test/ds/date_dim=1` checks up to a million
 rows in every other table. The `table_row_bounds` verdict field identifies
