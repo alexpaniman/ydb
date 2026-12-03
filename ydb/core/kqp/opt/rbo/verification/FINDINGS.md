@@ -1768,3 +1768,13 @@ UNKNOWN and 1,057 were unsupported. Both intermediate plans translated for
 establish whether output order was observable. These counts distinguish a gap
 in the observation check from a gap interpreting an intermediate expression.
 [Capture and inventory commands](native_adapter/README.md#inventory-typed-expressions-across-regression-captures)
+
+Replaying the same 1,727 pairs after deriving the result observation from
+terminal sorts raised two-row proofs from 622 to 964 with the same one-second
+solver timeout. This includes all 622 earlier proofs. Of the 345 pairs blocked
+on their original query's ordering, 306 proved equivalent, 28 reached a
+scalar-subquery cardinality guard and 11 reached unsupported choices inside a
+dependent join. Structural proofs covered 245 of these 345 pairs and 794 of
+all 1,727 through 10^18 rows per table. Replaying all 386 benchmark endpoints
+preserved their earlier results at both one million and 10^18 rows per table.
+[Observation semantics](native_adapter/README.md)

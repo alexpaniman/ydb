@@ -525,6 +525,17 @@ class StageGraph:
 
 
 @dataclass(frozen=True, slots=True)
+class ResultObservation:
+    """Original logical result interface for a diagnostic transformation pair."""
+
+    tables: tuple[Table, ...]
+    output: tuple[Column, ...]
+    ordered: bool
+    parameters: dict[str, ValueType]
+    semantic_mode: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class Snapshot:
     tables: tuple[Table, ...]
     plan: Plan
@@ -1909,6 +1920,15 @@ def parse_snapshot(value: Any) -> Snapshot:
     return snapshot
 
 
+def parse_catalog(value: Any) -> tuple[Table, ...]:
+    schema = _object(value, "snapshot.schema")
+    _keys(schema, {"tables"}, "snapshot.schema")
+    return tuple(
+        _parse_table(table, f"snapshot.schema.tables[{index}]")
+        for index, table in enumerate(_array(schema["tables"], "snapshot.schema.tables"))
+    )
+
+
 def parse_snapshot_with_schemas(value: Any) -> tuple[Snapshot, dict[str, dict[str, Column]]]:
     """Parse once and expose the inferred columns for native annotation checks."""
     obj = _object(value, "snapshot")
@@ -1920,12 +1940,7 @@ def parse_snapshot_with_schemas(value: Any) -> tuple[Snapshot, dict[str, dict[st
         _fail("snapshot.format", f"expected {FORMAT!r}")
     if type(obj["version"]) is not int or obj["version"] != VERSION:
         _fail("snapshot.version", f"expected version {VERSION}")
-    schema = _object(obj["schema"], "snapshot.schema")
-    _keys(schema, {"tables"}, "snapshot.schema")
-    tables = tuple(
-        _parse_table(table, f"snapshot.schema.tables[{index}]")
-        for index, table in enumerate(_array(schema["tables"], "snapshot.schema.tables"))
-    )
+    tables = parse_catalog(obj["schema"])
     raw_plan = _object(obj["plan"], "snapshot.plan")
     _keys(
         raw_plan,

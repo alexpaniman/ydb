@@ -4,9 +4,11 @@ import re
 from collections import Counter
 
 from rbo_verifier import decimal
-from rbo_verifier.ir import BINARY64_SEMANTIC_MODE, parse_snapshot_with_schemas
+from rbo_verifier.ir import (
+    BINARY64_SEMANTIC_MODE, Column, ResultObservation, ValueType, parse_catalog, parse_snapshot_with_schemas,
+)
 from rbo_verifier.types import (
-    DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type,
+    DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type, is_ordered_type,
 )
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
@@ -182,6 +184,22 @@ class Lowerer:
             key = key["arg"]
         return Scalar({"kind": "in", "lookup": key, "items": [v.expression for v in values]}, "Bool", False)
 
+    def list_parameter(self, collection):
+        annotation = collection["type"]
+        require(annotation and annotation["kind"] == 5 and len(collection["children"]) == 2, "invalid List Parameter")
+        name, nullable = scalar_type(annotation["item"])
+        require(name == "String", "list parameter requires String elements")
+        desc = self.archive.expressions[collection["children"][1]]
+        self.safe(desc)
+        printed = "List<String?>" if nullable else "List<String>"
+        require(desc["kind"] == "Callable" and unhex(desc["content_hex"]) == "ListType" and len(desc["children"]) == 1
+                and self.descriptor(desc["children"][0], require_annotation=True) == (name, nullable) and desc["type"] is not None
+                and desc["type"]["kind"] == 9 and desc["type"]["text"] == f"Type<{printed}>"
+                and annotation["text"] == printed, "List Parameter descriptor disagrees with its type")
+        parameter = self.atom(collection["children"][0])
+        require(len(parameter) > 1 and parameter.startswith("$"), "list parameter must be external")
+        return parameter, ValueType("List<Optional<String>>" if nullable else "List<String>", False)
+
     def sql_in(self, children, operand, annotated):
         require(len(children) == 3, "SqlIn needs a collection, lookup and options")
         collection, option_list = (self.archive.expressions[children[i]] for i in (0, 2))
@@ -203,21 +221,11 @@ class Lowerer:
         name = unhex(collection["content_hex"]) if collection["kind"] == "Callable" else None
         if name == "Parameter":
             require("nullsProcessed" not in options, "unsupported list parameter nullsProcessed option")
-            require(annotation["kind"] == 5 and len(collection["children"]) == 2, "invalid List Parameter")
-            item = scalar_type(annotation["item"])
-            require(item[0] == "String" and lookup.type == "String", "list parameter requires String elements and lookup")
-            desc = self.archive.expressions[collection["children"][1]]
-            self.safe(desc)
-            printed = "List<String?>" if item[1] else "List<String>"
-            require(desc["kind"] == "Callable" and unhex(desc["content_hex"]) == "ListType" and len(desc["children"]) == 1
-                    and self.descriptor(desc["children"][0], require_annotation=True) == item and desc["type"] is not None
-                    and desc["type"]["kind"] == 9 and desc["type"]["text"] == f"Type<{printed}>"
-                    and annotation["text"] == printed, "List Parameter descriptor disagrees with its type")
-            parameter = self.atom(collection["children"][0])
-            require(len(parameter) > 1 and parameter.startswith("$"), "list parameter must be external")
+            parameter, declaration = self.list_parameter(collection)
+            require(lookup.type == "String", "list parameter requires a String lookup")
             ansi = "ansi" in options
-            nullable = lookup.nullable or (ansi and item[1])
-            return Scalar({"kind": "in_parameter", "parameter_type": "List<Optional<String>>" if item[1] else "List<String>",
+            nullable = lookup.nullable or (ansi and declaration.name == "List<Optional<String>>")
+            return Scalar({"kind": "in_parameter", "parameter_type": declaration.name,
                            "lookup": lookup.expression, "name": parameter, "ansi": ansi, "type": "Bool",
                            "nullable": nullable}, "Bool", nullable)
         require(0 < len(collection["children"]) <= 512 and (collection["kind"] == "List" or name == "AsList"),
@@ -945,7 +953,7 @@ class Lowerer:
                 "incomplete routed stage membership")
         return {**routed, "stages": stages}
 
-    def run(self, *, parsed=False):
+    def prepare(self):
         if "execution_error" in self.raw:
             raise AdapterError(f"native stage capture failed: {self.raw['execution_error']}")
         require((self.raw["logical_complete"] or self.execution is not None)
@@ -972,6 +980,65 @@ class Lowerer:
         require(self.archive.operators[self.raw["root"]]["kind"] == "Root", "archive root must be Root")
         self.carrier_definitions, self.state_pads, self.integral_avg_sources = decimal_states.resolve_carriers(self.archive, scalar_type)
         self.subplans = Subplans(self.archive, lambda raw: row_type(raw, self.carriers))
+
+    def sorted_observation(self):
+        """Recover the logical result interface without evaluating the input of a terminal sort."""
+        self.prepare()
+        require(not self.execution, "result observation requires a logical archive")
+        for node in self.archive.operators.values():
+            require(node["complete"] and node["stage_id"] is None and not node["physical_properties_present"],
+                    "result observation requires complete logical operators")
+        node = self.archive.operators[self.raw["root"]]
+        while node["kind"] in {"Root", "Map", "Filter", "Limit"}:
+            require(len(node["children"]) == 1, "invalid result observation child count")
+            node = self.archive.operators[node["children"][0]]
+        require(node["kind"] in {"Sort", "TopSort"} and len(node["children"]) == 1,
+                "result observation requires a terminal sort")
+        child, = node["children"]
+        cut = self.archive.operators[child]
+        source = row_type(cut["type"])
+        require(source.keys() <= self.archive.registry.keys(), "sort input contains an unregistered IU")
+        # Only the captured row type crosses this cut. Normal operator lowering still
+        # validates the sort keys, every wrapper above it, and the result projection.
+        self.schemas[child] = source
+        self.tuple_outputs[child] = {}
+        output = self.operator(self.raw["root"])
+        sort = self.nodes[node["id"]]
+        require(sort["order"] and all(source[key["column"]][0] == "Double" or is_ordered_type(source[key["column"]][0])
+                                      for key in sort["order"]), "unsupported result observation sort keys")
+        require(sort["phase"] != "intermediate", "local sort cannot anchor global result order")
+        parameters = {}
+        for expr in self.archive.expressions.values():
+            if expr["kind"] != "Callable" or expr["content_hex"] != b"Parameter".hex():
+                continue
+            self.safe(expr)
+            if expr["type"] and expr["type"]["kind"] == 5:
+                name, declaration = self.list_parameter(expr)
+            else:
+                value = self.scalar(expr["id"], None, {})
+                name, declaration = value.expression["name"], ValueType(*value.signature)
+            require(parameters.setdefault(name, declaration) == declaration, f"inconsistent declarations of {name!r}")
+        mode = self.semantic_mode()
+        if mode is None:
+            # A hidden computation can select binary64 for the whole comparison.
+            # Let full lowering resolve ambiguous floating-point mode selection.
+            for expr in self.archive.expressions.values():
+                require("Double" not in (expr["type"] or {}).get("text", "") and expr["content_hex"] != b"Double".hex(),
+                        "result observation requires full floating-point mode selection")
+            for op in self.archive.operators.values():
+                if op["kind"] == "Aggregate":
+                    require(all(t["function"] not in {"avg", "variance_1_1"} for t in op["fields"]["traits"]),
+                            "result observation requires full aggregate mode selection")
+        return ResultObservation(parse_catalog(self.raw["catalog"]), tuple(Column(name, *t) for name, t in output.items()),
+                                 not self.raw.get("unordered_result", False), parameters, mode)
+
+    def semantic_mode(self):
+        if self.uses_binary64 or any(column["type"] == "Double" for table in self.tables.values() for column in table["columns"]):
+            return BINARY64_SEMANTIC_MODE
+        return None
+
+    def run(self, *, parsed=False):
+        self.prepare()
         for root in self.subplans.roots:
             self.operator(root)
         schema = self.operator(self.raw["root"])
@@ -996,10 +1063,11 @@ class Lowerer:
                     "stage_graph": None}
         if self.raw.get("unordered_result"):
             snapshot["unordered_result"] = True
-        if self.uses_binary64 or any(column["type"] == "Double" for table in self.tables.values() for column in table["columns"]):
-            snapshot["semantic_mode"] = BINARY64_SEMANTIC_MODE
+        mode = self.semantic_mode()
+        if mode is not None:
+            snapshot["semantic_mode"] = mode
         if self.execution is not None:
-            snapshot["stage_graph"] = self.routed_graph(graph)
+            snapshot["stage_graph"] = self.routed_graph(self.raw["stage_graph"])
         # The existing strict IR validator is a second check on every resulting
         # type, symbol, catalog fact, and operator combination.
         validated, inferred = parse_snapshot_with_schemas(snapshot)

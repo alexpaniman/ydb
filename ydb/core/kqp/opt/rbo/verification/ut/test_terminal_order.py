@@ -10,7 +10,7 @@ from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Project, SnapshotError, Sort, parse_snapshot
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order import certify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order import certify, logical_terminal
 
 
 def _col(name):
@@ -83,6 +83,26 @@ def _plans(**kwargs):
 
 
 class TerminalOrderAdmissionTest(unittest.TestCase):
+    def test_subplan_alias_stops_at_its_consumer(self):
+        for consumer in ("aliases", "result"):
+            raw = _raw()
+            plan = raw["plan"]
+            nodes = {n["id"]: n for n in plan["nodes"]}
+            aliases = nodes["aliases"]
+            aliases["input"] = "plain"
+            columns = [(p["output"], p["output"]) for p in aliases["columns"] if p["output"] != "key_alias"]
+            plan["nodes"].extend([_project("plain", "join", columns), dict(nodes["right"], id="sub")])
+            nodes[consumer]["columns"].append({"output": "flag", "expression": _col("$exists")})
+            if consumer == "aliases":
+                for n in ("post", "result"):
+                    nodes[n]["columns"].append({"output": "flag", "expression": _col("flag")})
+            plan["output"].append("flag")
+            plan["subplans"].append({"binding": "$exists", "kind": "exists", "root": "sub", "predicate": None,
+                                     "type": "Bool", "nullable": False, "dependencies": [], "consumers": [consumer]})
+            with self.subTest(consumer=consumer):
+                result = logical_terminal(ValidatedPlan(parse_snapshot(raw)))
+                self.assertEqual(result is None, consumer == "result")
+
     def test_exact_visible_aliases_nullable_keys_and_decimal_types_are_admitted(self):
         for kind in ("Int32", "String", "Utf8", "Date", "Timestamp64", "Decimal(5,0)", "Decimal(18,8)", "Decimal(35,4)"):
             for nullable, join_kind in product((False, True), ("inner", "left")):

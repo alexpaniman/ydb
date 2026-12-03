@@ -273,6 +273,9 @@ def logical_terminal(validated: ValidatedPlan) -> LogicalTerminal | None:
                 return None
             aliases = {p.output: p.expression.column for p in current.columns}
             visible = [aliases[name] for name in visible]
+            if not set(visible) <= validated.schemas[current.input].keys():
+                # A column supplied by a subplan is local to its consumer.
+                return None
         else:
             if current.phase != "undefined" or current.ensure_at_most_one or current.offset is not None:
                 return None
@@ -302,7 +305,8 @@ def logical_terminal(validated: ValidatedPlan) -> LogicalTerminal | None:
         while isinstance(node, Project) and not node.logical_window:
             projection = next(p for p in node.columns if p.output == column)
             if (projection.expression.kind != "column" or projection.error_on_null or projection.require_total
-                    or projection.require_at_most_one is not None):
+                    or projection.require_at_most_one is not None
+                    or projection.expression.column not in validated.schemas[node.input]):
                 break
             column = projection.expression.column
             node = nodes[node.input]

@@ -10,10 +10,16 @@ from .archive import AdapterError, MAX_BYTES, load_archive, require
 from .lower import Lowerer, SCOPE, lower
 
 
-def load_for_verification(path, *, endpoint=False):
+def load_for_verification(path, *, endpoint=False, observation=False):
     from rbo_verifier.ir import SnapshotError
     try:
         archive, digest = load_archive(path, with_digest=True)
+        if observation:
+            try:
+                return Lowerer(archive).sorted_observation(), digest
+            except (ValueError, KeyError, TypeError):
+                # Other output operators may need the full logical evaluation.
+                pass
         return Lowerer(archive, endpoint=endpoint).run(parsed=True), digest
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         raise SnapshotError(f"{path}: {error}") from error
@@ -57,8 +63,10 @@ def main(arguments=None):
         from .scalar_diagnostic import main as find
         return find(arguments[1:], partial(load_for_verification, endpoint=True))
     if arguments[:1] == ["verify"]:
+        from functools import partial
         from rbo_verifier.cli import main as verify
-        return verify([*arguments[1:], "--diagnostic-transformation-pair"], native_loader=load_for_verification)
+        return verify([*arguments[1:], "--diagnostic-transformation-pair"], native_loader=load_for_verification,
+                      native_observation_loader=partial(load_for_verification, observation=True))
     if arguments[:1] == ["verify-endpoint"]:
         from functools import partial
         from rbo_verifier.cli import main as verify

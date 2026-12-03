@@ -23,6 +23,7 @@ from .ir import (
     Join,
     Limit,
     Project,
+    ResultObservation,
     Scan,
     Snapshot,
     Sort,
@@ -369,7 +370,7 @@ def build_transformation_pair_problem(
     row_bound: RowBound,
     timeout_ms: int | None = None,
     *,
-    observation_snapshot: Snapshot,
+    observation_snapshot: Snapshot | ResultObservation,
     boundary_observer: BoundaryObserver | None = None,
 ) -> Problem:
     """Compare two boundaries under the original logical query's observation.
@@ -380,6 +381,11 @@ def build_transformation_pair_problem(
     Physical row selection is retained, with independent execution choices and
     shared routing contracts. Normal Initial/Final admission is unchanged.
     """
+    if isinstance(observation_snapshot, ResultObservation):
+        return _build_problem(before, after, row_bound, timeout_ms, None, None, None, boundary_observer, None,
+                              separate_stage_choices=True, observed_order=observation_snapshot.ordered,
+                              result_observation=observation_snapshot,
+                              allow_logical_terminal=True, allow_endpoint_bag_probe=True)
     if observation_snapshot.stage_graph is not None:
         raise VerificationError("transformation-pair observation requires a logical initial snapshot")
     if observation_snapshot is before or observation_snapshot == before:
@@ -421,7 +427,7 @@ def build_transformation_pair_problem(
     return _build_problem(
         before, after, row_bound, timeout_ms, None, None, None,
         boundary_observer, None, separate_stage_choices=True, observed_order=observed_order,
-        allow_endpoint_bag_probe=True,
+        allow_logical_terminal=True, allow_endpoint_bag_probe=True,
     )
 
 
@@ -652,14 +658,14 @@ def _check_checked_concat_eager_bound(
             )
 
 
-def _problem_snapshots(snapshots: tuple[Snapshot, ...]) -> tuple[Snapshot, ...]:
+def _problem_snapshots(snapshots: tuple[Snapshot, ...], *, required_mode: str | None = None) -> tuple[Snapshot, ...]:
     """One scalar interpretation for both sides and every buffered result.
 
     Passive snapshots retain their original wire contract. If any root requires
     binary64, interpret every Double as bits and promote legacy AVG order tags;
     otherwise leave even the snapshot objects unchanged.
     """
-    if not any(snapshot.semantic_mode == BINARY64_SEMANTIC_MODE for snapshot in snapshots):
+    if required_mode != BINARY64_SEMANTIC_MODE and not any(snapshot.semantic_mode == BINARY64_SEMANTIC_MODE for snapshot in snapshots):
         return snapshots
 
     def order(items: tuple[SortOrder, ...]) -> tuple[SortOrder, ...]:
@@ -766,13 +772,24 @@ def _build_problem(
     *,
     separate_stage_choices: bool = False,
     observed_order: bool | None = None,
+    result_observation: ResultObservation | None = None,
     allow_physical_congruence: bool = False,
     allow_terminal_order_certificate: bool = False,
     allow_logical_terminal: bool = False,
     allow_endpoint_bag_probe: bool = False,
 ) -> Problem:
-    before, after = _problem_snapshots((before, after))
+    before, after = _problem_snapshots((before, after), required_mode=result_observation.semantic_mode if result_observation else None)
     before_validated, after_validated = _validate_pair(before, after, row_bound)
+    if result_observation is not None:
+        if before.tables != result_observation.tables:
+            raise VerificationError("observation and transformation pair have different ordered table schemas")
+        if tuple((c.name, c.value_type) for c in before_validated.output_schema) != tuple(
+                (c.name, c.value_type) for c in result_observation.output):
+            raise VerificationError("observation snapshot is incompatible with pair output names or types")
+        for side in (before, after):
+            for name, declaration in query_parameters(side).items():
+                if name in result_observation.parameters and result_observation.parameters[name] != declaration:
+                    raise VerificationError(f"query parameter {name!r} has inconsistent declared types across transformation snapshots")
     logical = None
     proof_method = None
     originals = before, after
@@ -814,6 +831,10 @@ def _build_problem(
                 before, after, before_evaluation=True, row_bound=row_bound,
                 schemas=(before_validated.schemas, after_validated.schemas),
             )
+            # A separate Initial can expose sequence differences between middle
+            # plans. Bag congruence alone cannot establish that observation.
+            if observed_order is True and proof_order == "bag":
+                proof_order = None
         text_size_exclusions = {}
         scalar = ScalarEncoder(script, semantic_mode=before.semantic_mode, text_size_exclusions=text_size_exclusions)
         scalar.register_parameters(query_parameters(before))
@@ -823,7 +844,7 @@ def _build_problem(
             problem = _certified_problem(before, row_bound, script, scalar, proof_method)
             if physical_proof:
                 return problem
-            observation = "sequence" if logical is not None else ("bag" if observed_order is False else proof_order)
+            observation = "bag" if original_observed_order is False else ("sequence" if logical is not None else proof_order)
             return replace(problem, observation_kind=observation, proof_method=proof_method)
         database = Database(before, row_bound, script, logical_key_compaction=(
             separate_stage_choices and before.stage_graph is None and after.stage_graph is None))
@@ -853,11 +874,12 @@ def _build_problem(
             if (allow_logical_terminal and separate_stage_choices and boundary_observer is None and observed_order is not None
                     and before.stage_graph is None and after.stage_graph is None
                     and all(o.error == smt.FALSE for fam in (before_family, after_family) for o in fam.outcomes)):
-                from .logical_congruence import equivalent
+                from .logical_congruence import proven_observation
                 # Both complete evaluations above retain the type, aggregate
                 # headroom and resource checks. Domain exclusions still precede
                 # this sufficient algebraic proof in the solver protocol.
-                if equivalent(before, after):
+                congruence = proven_observation(before, after)
+                if congruence == "sequence" or (congruence == "bag" and not observed_order):
                     proof_method = "logical_bag_congruence"
                     branch = MismatchBranch(proof_method, smt.FALSE)
                     mismatch = FamilyMismatch(smt.FALSE, (branch,), (branch,))
@@ -897,7 +919,8 @@ def _build_problem(
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
     )
     if separate_stage_choices:
-        return replace(problem, observation_kind="sequence" if observed_order or logical is not None else "bag",
+        sequence = observed_order or (logical is not None and original_observed_order is not False)
+        return replace(problem, observation_kind="sequence" if sequence else "bag",
                        proof_method=proof_method)
     return problem
 
