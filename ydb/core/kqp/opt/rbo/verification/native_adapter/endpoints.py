@@ -67,7 +67,8 @@ def check_input_condition(arguments, load_endpoint, command):
     group_rows = command == "verify-group-bound"
     if group_rows:
         parser.add_argument("--max-group-rows", type=int, required=True)
-    source_check = command in {"verify-concat-inputs", "verify-scalar-lookups"}
+        parser.add_argument("--source-query-timeout-ms", type=int, default=30000, help="deadline for source join indexes and group counts")
+    source_check = group_rows or command in {"verify-concat-inputs", "verify-scalar-lookups"}
     if source_check:
         parser.add_argument("--source-utf8-csv", nargs=2, action="append", default=[], metavar=("TABLE", "FILE"),
                             help="check the required source fields in a complete plain UTF-8 table export (repeatable for shards)")
@@ -93,7 +94,7 @@ def check_input_condition(arguments, load_endpoint, command):
     try:
         if command == "verify-concat-inputs" and options.csv_size_only and not options.source_utf8_csv:
             raise ValueError("--csv-size-only requires --source-utf8-csv")
-        if options.rows < 0 or (group_rows and options.max_group_rows < 0) or options.construction_timeout_ms <= 0:
+        if options.rows < 0 or (group_rows and (options.max_group_rows < 0 or options.source_query_timeout_ms <= 0)) or options.construction_timeout_ms <= 0:
             raise ValueError("row bounds must be nonnegative and construction timeout positive")
         with _construction_deadline(options.construction_timeout_ms):
             pairs, metadata = load_capture(options.capture, load_endpoint)
@@ -133,7 +134,11 @@ def check_input_condition(arguments, load_endpoint, command):
                 report["status"] = "VERIFIED_BOUNDED"
         if (source_check and options.source_utf8_csv
                 and report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL"}):
-            if command == "verify-scalar-lookups":
+            if group_rows:
+                from .group_csv import check_group_files
+                checked = check_group_files(options.source_utf8_csv, slots, pairs, catalog, bound, options.max_group_rows,
+                                            options.csv_delimiter, options.source_query_timeout_ms)
+            elif command == "verify-scalar-lookups":
                 from .scalar_csv import check_scalar_files
                 checked = check_scalar_files(options.source_utf8_csv, slots, pairs, catalog, bound, options.csv_delimiter)
             else:

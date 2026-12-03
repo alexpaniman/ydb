@@ -722,9 +722,27 @@ input bag and grouping keys on both sides before transferring a limit to
 the physical aggregate. A missing structural proof yields `UNKNOWN`.
 Each result slot is checked. A slot without an Initial aggregate has an
 empty `initial_aggregates` list and must prove on the ordinary input domain.
-The command runs offline. The caller checks the group-size premise against
-the intended data. The ordinary `verify-endpoint` command checks its
-original domain.
+Supply complete exports of the referenced tables to check the group-size
+premise offline. Without these files the caller must establish the premise.
+
+```bash
+sources=()
+for table in date_dim store_sales store_returns catalog_sales item store; do
+    sources+=(--source-utf8-csv "/Root/test/ds/$table" "$data/$table")
+done
+python3 -m native_adapter verify-group-bound --capture "$q17" \
+  --rows 1000000000000000000 --max-group-rows 1 --csv-delimiter '|' \
+  --source-query-timeout-ms 180000 "${sources[@]}"
+```
+
+The checker traces direct columns, inner joins and filters in the Initial
+archive. SQLite counts an upper bound on the rows reaching each group,
+preserving duplicate records and separate occurrences of the same table.
+Omitting a predicate can add rows. Omitting a computed grouping key can
+merge groups. Both changes preserve the upper bound. Outer joins and
+other unsupported input operators leave the check open. The report
+includes the SQL, bound parameters, table and column mappings, row counts
+and file digests. The SQL deadline includes index creation and counting.
 
 For SF1 Q17, the join across the three fact tables, item and store had
 190 groups by item ID, description and state, each with a single input
@@ -768,7 +786,14 @@ successful query it returns the per-table caps, measured facts, proof for
 every result slot, and any smaller bounds implied by that proof.
 `VERIFIED_BOUNDED_FOR_SOURCE_CSV` covers the named files at the requested
 bound. `VERIFIED_BOUNDED_FOR_SOURCE_SUBSETS` covers their subbags within
-the cap when a full table exceeds it. The same proof holds for other
-schema-valid inputs satisfying all reported bounds. Tables omitted from
+the cap when a full table exceeds it. An endpoint-congruence proof also
+holds for other schema-valid inputs satisfying all reported bounds. Tables omitted from
 the command are symbolic up to the requested row bound. `UNKNOWN` means
 endpoint congruence did not establish the result within the given limits.
+
+Add `--check-group-rows 1` to try the source group check for queries still
+open after profiling. This proof uses the actual joined input of the
+named files and also covers their subbags within the cap. The checker
+compares the hashes and counts of the join inputs with the original
+measurements. The SF1 run used this option for Q17, where eight scan
+occurrences over six tables yielded one joined row.
