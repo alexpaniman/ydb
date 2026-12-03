@@ -2,7 +2,7 @@
 
 import re
 
-from rbo_verifier.types import INTEGER_TYPES, STRING_TYPES
+from rbo_verifier.types import INTEGER_TYPES, STRING_TYPES, integer_bounds
 from .archive import keys, require, uint, unhex
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
 
@@ -48,11 +48,21 @@ def column_range(reader, node, scan, table):
         require(op in operators and reader.descriptor(descriptor, require_annotation=True) == (column["type"], False),
                 "unsupported column range comparison or key descriptor")
         literal = nodes[operand]
-        require(literal["kind"] == "Callable" and unhex(literal["content_hex"]) == column["type"],
-                "column range operand must be a matching typed integer literal")
+        source_type = unhex(literal["content_hex"])
+        require(literal["kind"] == "Callable" and source_type in INTEGER_TYPES,
+                "column range operand must be a typed integer literal")
         value = reader.scalar(operand, None, {}).expression
-        require(value["kind"] == "literal" and value["type"] == column["type"], "invalid column range literal")
-        return {"kind": operators[op], "left": {"kind": "column", "column": bindings[0]}, "right": value}
+        require(value["kind"] == "literal" and value["type"] == source_type, "invalid column range literal")
+        low, end = integer_bounds(column["type"])
+        n = value["value"]
+        if not low <= n < end:
+            # ExpandRangeFor uses StrictCast, then RoundDown or RoundUp
+            # for inequalities. Outside a required integer key's domain
+            # the resulting range is either empty or the whole domain.
+            matches = op in {"<", "<="} if n >= end else op in {">", ">="}
+            return {"kind": "literal", "type": "Bool", "value": matches}
+        return {"kind": operators[op], "left": {"kind": "column", "column": bindings[0]},
+                "right": {**value, "type": column["type"]}}
 
     def args(term, name, arity):
         return wrapper(term, name, arity, arity)
@@ -131,15 +141,14 @@ def column_range(reader, node, scan, table):
         return {"kind": "in", "lookup": {"kind": "column", "column": bindings[0]}, "items": values}
 
     if len(key) > 1:
-        # A finite set of points on the first component times the complete
-        # suffix selects precisely those prefixes of the lexicographic key.
-        # The point list is capped at 64; this product cannot trigger widening.
-        require(uint(fields["range_point_prefix_len"]) == 1, "expected a single point prefix")
+        # Multiplying by the complete suffix preserves membership of the
+        # first component. RangeMultiply pads non-point intervals with
+        # infinities and preserves their open/closed endpoint flags.
+        require(uint(fields["range_point_prefix_len"]) <= 1, "unexpected point prefix length")
         product, = args(union, "RangeUnion", 1)
-        cap, points, suffix = args(product, "RangeMultiply", 3)
+        cap, union, suffix = args(product, "RangeMultiply", 3)
         literal_number(cap, "Uint64", 10000)
         full_range(suffix, [catalog[k]["type"] for k in key[1:]])
-        return literal_points(points)
 
     # On a single key, set union/intersection can only reuse the endpoints of
     # its leaf intervals. At most 128 leaves of at most 64 points stay below
