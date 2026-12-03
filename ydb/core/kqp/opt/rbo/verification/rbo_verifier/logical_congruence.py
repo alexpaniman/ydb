@@ -15,7 +15,7 @@ from math import prod
 
 from . import decimal, smt
 from .bounds import column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
-from .group_cardinality import coefficient_filter_rejects, companion_group_rows
+from .group_cardinality import coefficient_filter_rejects, companion_group_rows, exact_constant_variance
 from .integral_average import group_profile, integral_average_input, rounded_integer
 from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral_arithmetic_finite_abs_bound
 from .types import (
@@ -230,10 +230,6 @@ def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, cons
     if trait.state is not None and trait.state.kind in {"binary64_variance_v1", "integral_double_v1"}:
         if units is None:
             return False
-        # A binary64 sum of integers divisible by 2**k is exact while its
-        # coefficient fits in 53 bits. Integer inputs and their sums here
-        # stay far below the binary64 exponent limit.
-        exact_products = max_rows * max(1, units) <= 1 << 53
         # With zero as the sole present value even a rounded positive count
         # yields +0 on division. Keep integral AVG's Uint64 count in range.
         zero_only = units == 0 and max_rows < 1 << 64
@@ -243,11 +239,6 @@ def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, cons
         # Reversing the inputs negates the rounded difference. Its square is
         # unchanged, including equal inputs. No integral source can overflow
         # binary64 here. The updated mean is unused by sample finalization.
-        # With one common x, a pair's mean is exactly x even for a
-        # rounded Int64 conversion. A third contributor still has zero
-        # delta. Any rounding of the three-row mean cannot affect its M2.
-        # For larger groups, exact x*n + x*m and n+m keep each merged
-        # weighted mean equal to x. Sequential updates also have zero delta.
         # Three integers on adjacent points of a power-of-two grid have
         # exact two-row means when their grid coordinates fit in +/-2**52.
         # Translate and scale to {0, 1, 2}. For {0, 1, 2}, every first
@@ -257,7 +248,7 @@ def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, cons
         # Only the two-row mean is consumed by the final update or merge.
         stable_triple = max_rows <= 3 and three_point_span and units <= 1 << 52
         return not trait.distinct and (max_rows <= 2 or stable_triple or zero_only
-                                       or constant_input and (max_rows <= 3 or exact_products))
+                                       or constant_input and exact_constant_variance(max_rows, units))
     if trait.function == "avg" and trait.state is not None and trait.state.kind == "integral_double_v1":
         if constant_input and max_rows <= 4:
             # Each present group member converts to the same binary64 x. For

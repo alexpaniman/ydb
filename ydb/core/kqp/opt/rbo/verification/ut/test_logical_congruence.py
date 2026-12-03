@@ -141,6 +141,9 @@ class LogicalCongruenceTest(unittest.TestCase):
                                       (2**40, f"{2**32}..{5*2**32-1}", "bag"),
                                       (2**40, f"{2**32+1}..{5*(2**32+1)-1}", None),
                                       (2**48, "500..1000", "bag"), (2**48 + 1, "950..1000", None),
+                                      (10**18, "512..512", "bag"), (10**18, "512..513", None),
+                                      (10**18, f"{2**62 - 256}..{2**62 + 512}", "bag"),
+                                      (10**18, f"{2**62 - 257}..{2**62 + 512}", None),
                                       (10**6, "0..1000", None), (2**64, "-8..0", None)):
             with self.subTest(n=n, interval=interval):
                 self.assertEqual(proof((scan, group, keep), interval, n), expected)
@@ -203,11 +206,11 @@ class LogicalCongruenceTest(unittest.TestCase):
         scan = Scan("read", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
         variance = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int32", True))
         for key, interval, n, expected in (
-                ("v", None, 2**22, "bag"), ("v", None, 2**22 + 1, None),
+                ("v", None, 2**22 + 1, "bag"), ("v", None, 2**22 + 2, None),
                 ("k", None, 3, None), ("k", "7..8", 3, "bag"),
                 ("k", "-1..1", 3, "bag"), ("k", "0..3", 3, None), ("k", "0..2", 4, None),
-                ("k", "-7..-7", 2**53 // 7, "bag"), ("k", "-7..-7", 2**53 // 7 + 1, None),
-                ("k", "-1024..-1024", 2**53, "bag"), ("k", "-1024..-1024", 2**53 + 1, None),
+                ("k", "-7..-7", 2**53 // 7 + 1, "bag"), ("k", "-7..-7", 2**53 // 7 + 2, None),
+                ("k", "-1024..-1024", 2**64 - 1, "bag"), ("k", "-1024..-1024", 2**64, None),
                 ("k", "1023..1024", 5, None),
                 ("k", "0..0", 2**64 - 1, "bag"), ("k", "0..0", 2**64, None)):
             with self.subTest(key=key, interval=interval, n=n):
@@ -229,6 +232,16 @@ class LogicalCongruenceTest(unittest.TestCase):
         for n, expected in ((3, "bag"), (4, None)):
             self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=n,
                                                 schemas=(schemas, schemas), preserve_scan_order=False), expected)
+
+        # With four or five copies the largest odd weight in a proper
+        # partial mean is three. One more input unit can change HAVING.
+        first = (1 << 53) // 3 + 1
+        for n in (4, 5):
+            for value, expected in ((first - 2, "bag"), (first - 1, "bag"), (first, None), (-first, None)):
+                bound = resolve_table_bounds(n, [], (table,), [f"items.v={value}..{value}"])
+                with self.subTest(n=n, value=value):
+                    self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=bound,
+                                                        schemas=(schemas, schemas), preserve_scan_order=False), expected)
 
         # At a power of two the lower and upper midpoints have different
         # distances. Ties on both sides select the even significand.

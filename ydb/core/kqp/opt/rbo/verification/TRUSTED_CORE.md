@@ -555,6 +555,26 @@ still apply. For zero inputs both AVG and sample standard deviation can also
 use a rounded positive denominator through the full non-wrapping Uint64
 count range.
 
+More precisely, only means of proper partial states enter a later delta.
+If there are at most $n$ contributors, let $j$ be the largest odd integer
+strictly below $n$. After removing a common power-of-two scale from the
+inputs, $j|x| \le 2^{53}$ suffices for every proper weighted product and
+weighted sum to be exact. The odd part of each proper count is at most
+$j$. The final mean may round because the result uses only M2 and count.
+For four or five copies this checks the weight three.
+
+For a fixed signed power of two, multiplying each partial count by the
+value scales it exactly. Round-to-nearest commutes with that scale when
+adding two weighted counts, so the resulting mean equals the input even
+when the count has rounded. All products stay in the normal finite range.
+Indeed, for positive representable counts $a,b$, the rounded sum is at
+most $a+b+\min(a,b)$ since the larger operand is itself representable.
+Induction therefore bounds the computed count of $n$ leaves by $n^2$.
+The admitted $n<2^{64}$ and integer input magnitudes keep all scaled
+counts below $2^{192}$. For a positive such input integral AVG remains
+positive. Its coefficient is zero for two or more present values, and
+the singleton and all-NULL cases also fail a strict positive filter.
+
 The integer input is converted to binary64 before either aggregate updates
 its state. If both endpoints of an inclusive integer interval round to the
 same binary64 value, monotonicity makes that value common to every present
