@@ -605,12 +605,6 @@ class Lowerer:
             self.templates.add(children[0])
             return relational.grouping_sets(node, template, self.schemas[template["input"]], sources[0],
                                             schema, self.internal_node)
-        if kind == "CBOTree":
-            self.roles(node, set())
-            root = relational.packed_root(node, self.archive.operators)
-            packed = self.operator(root)
-            return {"op": "project", "input": root, "ordered": True,
-                    "columns": [relational.column(name, name) for name in packed]}
         if kind in {"Window", "Replicate"}:
             self.roles(node, set())
             if kind == "Window":
@@ -873,6 +867,13 @@ class Lowerer:
                 columns.append({"output": output, "expression": {"kind": "column", "column": item["id"]}})
             require(columns, "root output must not be empty")
             semantic = {"id": node_id, "op": "project", "input": children[0], "columns": columns, "ordered": True}
+        elif kind == "CBOTree":
+            self.roles(node, set())
+            packed = relational.packed_root(node, self.archive.operators)
+            schema = self.operator(packed)
+            self.carriers = dict(self.tuple_outputs[packed])
+            semantic = {"id": node_id, "op": "project", "input": packed, "ordered": True,
+                        "columns": [relational.column(name, name) for name in schema]}
         else:
             if kind in {"Limit", "Sort", "TopSort"}:
                 schema = dict(source)
@@ -975,7 +976,7 @@ class Lowerer:
             self.operator(root)
         schema = self.operator(self.raw["root"])
         require(self.reachable == self.archive.operators.keys(), "unreachable operators are not silently ignored")
-        retired = self.templates | self.subplans.close_exists(self.nodes, self.schemas)
+        retired = self.templates | self.subplans.close_boolean(self.nodes, self.schemas)
         if retired:
             used = set()
             pending = [self.raw["root"], *(d["root"] for d in self.subplans.descriptors.values())]

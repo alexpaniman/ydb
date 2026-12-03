@@ -456,7 +456,7 @@ class ExistsSubplan:
 
 @dataclass(frozen=True, slots=True)
 class InSubplan:
-    """An uncorrelated IN binding with the result nullability of its consumer."""
+    """Membership in a closed inner bag, optionally filtered per outer row."""
 
     binding: str
     root: str
@@ -464,6 +464,9 @@ class InSubplan:
     output: SubplanOutput
     consumers: tuple[str, ...]
     nullable: bool = False
+    dependencies: tuple[str, ...] = ()
+    predicate: Expr | None = None
+    element: Expr | None = None
 
 
 Subplan: TypeAlias = ScalarSubplan | ExistsSubplan | InSubplan
@@ -1793,6 +1796,8 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
         "exists": {"predicate"},
         "in": {"lookup", "output"},
     }[kind]
+    if kind == "in":
+        variant_keys.update(obj.keys() & {"predicate", "element"})
     _keys(obj, common_keys | variant_keys, path)
     binding = _string(obj["binding"], f"{path}.binding")
     root = _string(obj["root"], f"{path}.root")
@@ -1834,11 +1839,13 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
     if kind == "in":
         if scalar_type != BOOL:
             _fail(f"{path}.type", "an IN binding must have type 'Bool'")
-        if dependencies:
-            _fail(
-                f"{path}.dependencies",
-                "this IN binding must be uncorrelated",
-            )
+        predicate = obj.get("predicate")
+        if "element" in obj and predicate is None:
+            _fail(f"{path}.element", "an explicit IN element requires a correlated predicate")
+        if dependencies and predicate is None:
+            _fail(f"{path}.dependencies", "IN binding must be uncorrelated without a correlation predicate")
+        if predicate is not None and not dependencies:
+            _fail(f"{path}.dependencies", "correlated IN predicate requires outer dependencies")
 
         lookup = _parse_subplan_output(obj["lookup"], f"{path}.lookup")
         output = _parse_subplan_output(obj["output"], f"{path}.output")
@@ -1862,6 +1869,9 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
             binding=binding,
             root=root,
             lookup=lookup,
+            dependencies=dependencies,
+            predicate=_parse_expr(predicate, f"{path}.predicate") if predicate is not None else None,
+            element=_parse_expr(obj["element"], f"{path}.element") if "element" in obj else None,
             output=output,
             nullable=nullable,
             consumers=consumers,
@@ -3186,8 +3196,9 @@ def snapshot_expressions(snapshot: Snapshot) -> Iterator[Expr]:
     pending = [expression for node in snapshot.plan.nodes for expression in _node_expressions(node)]
     pending.extend(
         subplan.predicate for subplan in snapshot.plan.subplans
-        if isinstance(subplan, ExistsSubplan) and subplan.predicate is not None
+        if isinstance(subplan, (ExistsSubplan, InSubplan)) and subplan.predicate is not None
     )
+    pending.extend(sub.element for sub in snapshot.plan.subplans if isinstance(sub, InSubplan) and sub.element is not None)
     while pending:
         expression = pending.pop()
         pending.extend(expression.args)
@@ -4317,7 +4328,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             if len(subplan.consumers) != 1:
                 _fail(
                     f"{path}.consumers",
-                    "an EXISTS binding must have exactly one Filter consumer",
+                    "an EXISTS binding must have exactly one consumer",
                 )
         elif isinstance(subplan, ScalarSubplan):
             _unique(subplan.dependencies, f"{path}.dependencies")
@@ -4327,10 +4338,14 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     "a correlated scalar binding must have exactly one consumer",
                 )
         elif isinstance(subplan, InSubplan):
+            if bool(subplan.dependencies) != (subplan.predicate is not None) or (
+                subplan.element is not None and subplan.predicate is None
+            ):
+                _fail(f"{path}.predicate", "correlated IN requires its outer dependencies and predicate together")
             if len(subplan.consumers) != 1:
                 _fail(
                     f"{path}.consumers",
-                    "an IN binding must have exactly one Filter consumer",
+                    "an IN binding must have exactly one consumer",
                 )
         else:
             raise AssertionError(f"unknown subplan class {type(subplan).__name__}")
@@ -4342,24 +4357,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     f"{path}.consumers",
                     f"references unknown node {consumer_id!r}",
                 )
-            allowed_consumer = (
-                isinstance(consumer, (Project, Filter))
-                if isinstance(subplan, ScalarSubplan)
-                else isinstance(consumer, Filter)
-            )
-            if not allowed_consumer:
-                _fail(
-                    f"{path}.consumers",
-                    (
-                        "scalar subplan consumers must be Project or Filter nodes"
-                        if isinstance(subplan, ScalarSubplan)
-                        else (
-                            "an EXISTS consumer must be a Filter node"
-                            if isinstance(subplan, ExistsSubplan)
-                            else "an IN consumer must be a Filter node"
-                        )
-                    ),
-                )
+            if not isinstance(consumer, (Project, Filter)):
+                _fail(f"{path}.consumers", "subplan consumers must be Project or Filter nodes")
             if subplan.binding not in _node_expression_columns(consumer):
                 _fail(
                     f"{path}.consumers",
@@ -4371,7 +4370,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 and not subplan.nullable
                 and (subplan.lookup.nullable or subplan.output.nullable)
             ):
-                assert isinstance(consumer, Filter)
+                if not isinstance(consumer, Filter):
+                    _fail(f"{path}.consumers", "projecting nullable IN inputs requires a nullable Boolean binding")
                 _validate_positive_nullable_in_binding(
                     consumer.predicate,
                     subplan.binding,
@@ -5310,7 +5310,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             if subplan.predicate is not None:
                 assert subplan.dependencies
                 consumer = nodes[subplan.consumers[0]]
-                assert isinstance(consumer, Filter)
+                assert isinstance(consumer, (Project, Filter))
                 outer_schema = schemas[consumer.input]
                 predicate = subplan.predicate
                 predicate_schema = dict(schema)
@@ -5386,12 +5386,12 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 subplan.output.type,
                 subplan.output.nullable,
             )
-            if actual_output is None:
+            if subplan.element is None and actual_output is None:
                 _fail(
                     f"{path}.output",
                     "declared IN output column is not produced by its root",
                 )
-            if actual_output != expected_output:
+            if subplan.element is None and actual_output != expected_output:
                 _fail(
                     f"{path}.output",
                     "declared IN output schema does not match its root",
@@ -5406,8 +5406,41 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 )
 
             consumer = nodes[subplan.consumers[0]]
-            assert isinstance(consumer, Filter)
+            assert isinstance(consumer, (Project, Filter))
             outer_schema = schemas[consumer.input]
+            if subplan.predicate is not None:
+                _unique(subplan.dependencies, f"{path}.dependencies")
+                # A closed scan of immutable rows is the same input for each probe.
+                # A limit, a throwing projection or a nested binding could require a
+                # fresh outcome for each consumer row and may not be shared this way.
+                source = nodes[subplan.root]
+                while isinstance(source, Project) and all(
+                    c.expression.kind == "column" and not c.error_on_null and not c.require_total
+                    and c.require_at_most_one is None for c in source.columns
+                ) and source.id not in virtual_columns:
+                    source = nodes[source.input]
+                if not isinstance(source, Scan) or source.pushed_limit is not None or source.predicate is not None:
+                    _fail(f"{path}.root", "correlated IN requires an unfiltered scan with column aliases")
+                deps = set(subplan.dependencies)
+                if not deps <= outer_schema.keys() or not deps.isdisjoint(schema):
+                    _fail(f"{path}.dependencies", "missing or shadowed outer IN dependency")
+                scope = {k: outer_schema[k] for k in deps} | schema
+                pending = [subplan.predicate]
+                if subplan.element is not None:
+                    element = _infer_expr(subplan.element, scope, f"{path}.element", binary64_mode=binary64_mode)
+                    if element != expected_output.value_type:
+                        _fail(f"{path}.element", "correlated IN element disagrees with the declared output")
+                    pending.append(subplan.element)
+                while pending:
+                    term = pending.pop()
+                    pure = term.kind in {"column", "literal", "null", "eq", "lt", "lte", "gt", "gte",
+                                         "and", "or", "not", "exists", "if", "if_present", "bound"}
+                    if not pure and not (term.kind in {"add", "sub", "mul", "cast_integral", "widen_integral"}
+                                         and term.result_type in INTEGER_TYPES):
+                        _fail(f"{path}.predicate", "correlated IN requires a total scalar predicate")
+                    pending.extend(term.args)
+                if _infer_expr(subplan.predicate, scope, f"{path}.predicate", binary64_mode=binary64_mode).name != BOOL:
+                    _fail(f"{path}.predicate", "correlated IN predicate must be Boolean")
             actual_lookup = outer_schema.get(subplan.lookup.column)
             expected_lookup = Column(
                 subplan.lookup.column,

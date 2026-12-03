@@ -795,7 +795,7 @@ def _membership_scalars(before, after, candidate, schemas, row_bound):
     nodes = left.plan.node_map()
     scalars = [s for s in left.plan.subplans if isinstance(s, ScalarSubplan)]
     members = [s for s in left.plan.subplans if isinstance(s, InSubplan)]
-    if not members or not scalars or len(scalars) > 16 or len(scalars) + len(members) != len(left.plan.subplans):
+    if not members or any(m.dependencies for m in members) or not scalars or len(scalars) > 16 or len(scalars) + len(members) != len(left.plan.subplans):
         return False
     if not _has_only_blocking_limits(left) or not _has_only_blocking_limits(after.snapshot):
         return False

@@ -1747,3 +1747,24 @@ local stage read one row at one and two shards, and two rows at four
 and sixteen. The archived verifier reports UNKNOWN at two rows because
 its input condition requires the checked projection to be total.
 [Integration reproducer](integration_ut/optimizer_snapshot_pair_ut.cpp)
+
+## Typed expressions and proofs across individual optimizer rules
+
+The regression inventory uses 85 SQL inputs from the decorrelation, projected
+subquery, UDF folding and JSON pushdown tests, plus three generated digest
+controls. On the same native captures at two rows per table and a three-second
+solver timeout, the verifier at `51ff5ad1975` admitted 17 endpoint comparisons
+and proved 15. With typed digest and hex-decode contracts, correlated membership
+and packed join trees, it admitted 52 and proved 40. Raising the solver timeout
+to 20 seconds proved one more. All 52 admitted endpoints have a proof at one
+row per table, and 24 have structural proofs through 10^18 rows per table.
+[Corpus generator](tools/regression_inputs.py)
+
+The 86 single-root inputs yielded 1,727 adjacent transformations across 34
+rule and stage names before physical stage assignment. At two rows per table
+and a one-second solver timeout, 622 pairs proved equivalent, 48 returned
+UNKNOWN and 1,057 were unsupported. Both intermediate plans translated for
+1,015 pairs. In 345 of those the original query could not be translated to
+establish whether output order was observable. These counts distinguish a gap
+in the observation check from a gap interpreting an intermediate expression.
+[Capture and inventory commands](native_adapter/README.md#inventory-typed-expressions-across-regression-captures)

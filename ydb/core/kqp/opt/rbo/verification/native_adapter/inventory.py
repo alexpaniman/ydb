@@ -248,7 +248,12 @@ def main(arguments):
     parser.add_argument("--previous", type=Path, help="matching capture at the preceding event ordinal")
     opts = parser.parse_args(arguments)
     directory = opts.input.is_dir()
-    paths = sorted(opts.input.rglob("attempt.json")) if directory else [opts.input]
+    if directory:
+        paths = {path for path in opts.input.rglob("attempt.json")}
+        paths.update(marker.with_name("attempt.json") for marker in opts.input.rglob("started.json"))
+        paths = sorted(paths)
+    else:
+        paths = [opts.input]
     if not paths:
         parser.error("no capture attempts")
     failed = False

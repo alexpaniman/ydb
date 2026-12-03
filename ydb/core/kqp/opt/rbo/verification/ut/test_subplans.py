@@ -3911,6 +3911,54 @@ class InSubplanSolverTest(unittest.TestCase):
 
                     self.assertEqual(result.status, "VERIFIED_BOUNDED")
 
+    def test_correlated_membership_filters_before_null_and_match(self):
+        raw = _in_snapshot(lookup_nullable=True, output_nullable=True)
+        descriptor = raw["plan"]["subplans"][0]
+        outer = {"kind": "column", "column": "outer.k"}
+        inner = {"kind": "column", "column": "inner.k"}
+        member = {"kind": "column", "column": IN_BINDING}
+        descriptor.update(nullable=True, dependencies=["outer.k"], predicate={"kind": "eq", "left": outer, "right": inner})
+        raw["plan"]["nodes"][2] = {"id": "main_filter", "op": "project", "input": "outer_scan", "ordered": False,
+                                   "columns": [{"output": "known", "expression": {"kind": "exists", "arg": member}}]}
+        raw["plan"]["output"] = ["known"]
+        # Equality excludes every NULL from the qualifying bag. Even a NULL
+        # probe sees an empty bag and returns a present FALSE.
+        expected = copy.deepcopy(raw)
+        expected["plan"]["nodes"].pop(1)
+        expected["plan"]["subplans"] = []
+        expected["plan"]["nodes"][-1]["columns"][0]["expression"] = _literal("Bool", True)
+        self.assertEqual(self._solve(raw, expected).status, "VERIFIED_BOUNDED")
+        descriptor["predicate"] = _literal("Bool", True)
+        self.assertEqual(self._solve(raw, expected).status, "COUNTEREXAMPLE")
+        # A computed element can use the current probe. Reading the stored
+        # inner key instead changes which outer rows have a match.
+        raw["plan"]["nodes"][2]["columns"][0]["expression"] = member
+        changed = copy.deepcopy(raw)
+        descriptor["element"] = outer
+        self.assertEqual(self._solve(raw, changed).status, "COUNTEREXAMPLE")
+        descriptor["element"] = _literal("Bool", True)
+        with self.assertRaisesRegex(SnapshotError, "disagrees with the declared output"):
+            parse_snapshot(raw)
+
+    def test_projection_preserves_null_membership(self):
+        raw = _in_snapshot(lookup_nullable=True, output_nullable=True)
+        raw["plan"]["subplans"][0]["nullable"] = True
+        member = {"kind": "column", "column": IN_BINDING}
+        raw["plan"]["nodes"][2] = {"id": "main_filter", "op": "project", "input": "outer_scan",
+                                   "ordered": False, "columns": [{"output": "probe", "expression": member}]}
+        raw["plan"]["output"] = ["probe"]
+        self.assertEqual(self._solve(raw, raw).status, "VERIFIED_BOUNDED")
+        # A nonempty set containing only NULL yields UNKNOWN for an unmatched probe.
+        # This expression replaces that NULL with a present FALSE of the same type.
+        changed = copy.deepcopy(raw)
+        changed["plan"]["nodes"][2]["columns"][0]["expression"] = {
+            "kind": "if", "condition": {"kind": "exists", "arg": member}, "then": member,
+            "else": _literal("Bool", False), "type": "Bool", "nullable": True}
+        self.assertEqual(self._solve(raw, changed).status, "COUNTEREXAMPLE")
+        raw["plan"]["subplans"][0]["nullable"] = False
+        with self.assertRaisesRegex(SnapshotError, "requires a nullable Boolean binding"):
+            parse_snapshot(raw)
+
     def test_three_valued_in_binding_under_not(self):
         raw = _in_snapshot(lookup_nullable=True, output_nullable=True, negate=True)
         raw["plan"]["subplans"][0]["nullable"] = True
@@ -4757,7 +4805,7 @@ class ExistsSubplanValidationTest(unittest.TestCase):
     def test_consumer_and_error_outcome_shapes_fail_closed(self):
         raw = _exists_snapshot()
         raw["plan"]["subplans"][0]["consumers"] = ["outer_scan"]
-        with self.assertRaisesRegex(SnapshotError, "must be a Filter"):
+        with self.assertRaisesRegex(SnapshotError, "must be Project or Filter"):
             parse_snapshot(raw)
 
         raw = _exists_snapshot()
@@ -4771,7 +4819,7 @@ class ExistsSubplanValidationTest(unittest.TestCase):
         )
         raw["plan"]["root"] = "second_filter"
         raw["plan"]["subplans"][0]["consumers"].append("second_filter")
-        with self.assertRaisesRegex(SnapshotError, "exactly one Filter consumer"):
+        with self.assertRaisesRegex(SnapshotError, "exactly one consumer"):
             parse_snapshot(raw)
 
         raw = _exists_snapshot(limit_inner=True)
@@ -5207,8 +5255,7 @@ class InSubplanValidationTest(unittest.TestCase):
                 },
             ],
         }
-        with self.assertRaisesRegex(SnapshotError, "IN consumer must be a Filter"):
-            parse_snapshot(raw)
+        parse_snapshot(raw)
 
         raw = _in_snapshot()
         raw["plan"]["nodes"].append(
@@ -5226,7 +5273,7 @@ class InSubplanValidationTest(unittest.TestCase):
         raw["plan"]["subplans"][0]["consumers"].append("second_filter")
         with self.assertRaisesRegex(
             SnapshotError,
-            "exactly one Filter consumer",
+            "exactly one consumer",
         ):
             parse_snapshot(raw)
 
