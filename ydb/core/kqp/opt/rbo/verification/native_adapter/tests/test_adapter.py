@@ -900,6 +900,51 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(rows[0]["native_capture_sha256"], "capture")
         self.assertTrue(all("implied_by_row_bound" not in v for v in rows[1:]))
 
+    def test_pair_bound_sweep_pins_plans_observation_and_domain(self):
+        from rbo_verifier import cli
+        args = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
+                "--solver", "z3", "--row-bounds", "0", "100", "4", "1", "4"]
+        loader = mock.Mock(side_effect=lambda path: (object(), str(path)))
+        anchor = mock.Mock(return_value=(object(), "original"))
+        prover = mock.Mock(return_value=None)
+        problem = mock.Mock(observation_kind="bag", proof_method=None)
+        def build(before, after, bound, timeout, **kwargs):
+            self.assertIsNone(kwargs["native_context_prover"]())
+            if bound == 100:
+                raise VerificationError("model too large")
+            return problem
+        def solve_bound(problem, solver, bound, timeout):
+            status = "COUNTEREXAMPLE" if bound == 4 else "VERIFIED_BOUNDED"
+            result = mock.Mock(status=status)
+            result.to_json.return_value = {"status": status, "row_bound": bound, "task_bound": 2}
+            if bound == 4:
+                result.to_json.return_value["witness"] = {"T": [{"k": 3}]}
+            return result
+        with (mock.patch.object(cli, "build_transformation_pair_problem", side_effect=build) as builder,
+              mock.patch.object(cli, "solve", side_effect=solve_bound), redirect_stdout(io.StringIO()) as output):
+            rc = cli.main(args, native_loader=loader, native_observation_loader=anchor, native_context_prover=prover)
+        self.assertEqual(rc, 1)
+        self.assertEqual(loader.call_count, 2)
+        anchor.assert_called_once_with(Path("anchor"))
+        hashes = {"before": "before", "after": "after", "observation": "original"}
+        prover.assert_called_once_with(Path("before"), Path("after"), hashes)
+        self.assertEqual([call.args[2] for call in builder.call_args_list], [100, 4, 1])
+        zero, large, four, one = json.loads(output.getvalue())["results"]
+        self.assertTrue(all(r["native_structure_sha256"] == hashes for r in (zero, large, four, one)))
+        self.assertEqual((zero["implied_by_row_bound"], large["witness_row_bound"]), (1, 4))
+        self.assertEqual(large["witness"], four["witness"])
+
+        # A deadline before the anchor was loaded leaves no admitted pair for
+        # that attempt. Never apply a later witness to it.
+        anchor.side_effect = [cli._ConstructionTimeout("loading expired"), (object(), "original")]
+        with (mock.patch.object(cli, "build_transformation_pair_problem", side_effect=build),
+              mock.patch.object(cli, "solve", side_effect=solve_bound), redirect_stdout(io.StringIO()) as output):
+            rc = cli.main(args, native_loader=loader, native_observation_loader=anchor, native_context_prover=prover)
+        self.assertEqual(rc, 2)
+        large = json.loads(output.getvalue())["results"][1]
+        self.assertEqual(large["status"], "UNKNOWN")
+        self.assertNotIn("witness_row_bound", large)
+
     def test_in_result_type_agrees_with_the_registry_and_legacy_consumer(self):
         f = Fixture(nullable=True)
         scan = copy.deepcopy(f.raw["operators"][2])

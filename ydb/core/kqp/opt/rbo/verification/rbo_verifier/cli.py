@@ -89,8 +89,8 @@ def parser(*, native=False, native_endpoints=False) -> argparse.ArgumentParser:
     bounds = result.add_mutually_exclusive_group()
     bounds.add_argument("--rows", type=int, default=2, help="symbolic row slots per table")
     add_input_restrictions(result)
-    if native_endpoints:
-        bounds.add_argument("--row-bounds", type=int, nargs="+", help="check several upper bounds on one Final capture")
+    if native or native_endpoints:
+        bounds.add_argument("--row-bounds", type=int, nargs="+", help="check several upper bounds on one native capture or transformation pair")
     else:
         result.set_defaults(row_bounds=None)
     result.add_argument("--timeout-ms", type=int, default=10_000)
@@ -173,12 +173,24 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         )
 
     if options.row_bounds is not None:
-        if (options.capture is None or min(options.row_bounds) < 0 or options.solver is None
+        if ((options.capture is None and not options.diagnostic_transformation_pair)
+                or min(options.row_bounds) < 0 or options.solver is None
                 or options.emit_smt is not None or options.diagnose_nonempty_output):
-            return _error("INVALID_ARGUMENT", "--row-bounds requires --capture, --solver, nonnegative bounds and verdict-only output", comparison_scope)
-        # A capture is immutable for the sweep. Cache only a completed load.
+            return _error("INVALID_ARGUMENT", "--row-bounds requires a native transformation pair or --capture, --solver, nonnegative bounds and verdict-only output", comparison_scope)
+        # Pin the admitted snapshots for the whole sweep. A construction
+        # timeout may interrupt a load; functools.cache only retains returns.
         from functools import cache
-        load_once = cache(native_capture_loader)
+        capture_once = cache(native_capture_loader) if options.capture is not None else None
+        pair_once = cache(native_loader) if options.diagnostic_transformation_pair else None
+        observation_once = cache(native_observation_loader) if native_observation_loader is not None else None
+
+        @cache
+        def context_proof(before, after, hashes):
+            return native_context_prover(before, after, dict(hashes))
+
+        def context_once(before, after, digests):
+            return context_proof(before, after, tuple(sorted(digests.items())))
+
         results = {}
         proof = None
         codes = {}
@@ -190,7 +202,8 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
                 results[bound] = implied
                 continue
             settings = argparse.Namespace(**{**vars(options), "rows": bound})
-            rc, verdict = _check(settings, native_loader, load_once, bundled, comparison_scope)
+            rc, verdict = _check(settings, pair_once, capture_once, bundled, comparison_scope, observation_once,
+                                 context_once if native_context_prover is not None else None)
             results[bound] = {**verdict, "row_bound": bound}
             codes[bound] = rc
             if verdict["status"] == "VERIFIED_BOUNDED":
@@ -202,6 +215,8 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
             if verdict["status"] == "COUNTEREXAMPLE" and "witness" in verdict:
                 witness = verdict
             elif (witness is not None and verdict["status"] in {"UNKNOWN", "UNSUPPORTED"}
+                  and (not options.diagnostic_transformation_pair or
+                       verdict.get("native_structure_sha256") == witness["native_structure_sha256"])
                   and (not options.table_rows or "table_row_bounds" in verdict)
                   and all(not requested or (field in witness and verdict.get(field) == witness[field])
                           for requested, field in ((options.integer_range, "integer_ranges"),
@@ -342,7 +357,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         )
         return 1, verdict
     except (SnapshotError, VerificationError) as error:
-        return 2, _scoped({"status": "UNSUPPORTED", "reason": str(error)}, comparison_scope, observation_metadata if restricted else None)
+        return 2, _scoped({"status": "UNSUPPORTED", "reason": str(error)}, comparison_scope,
+                          observation_metadata if restricted or "native_structure_sha256" in observation_metadata else None)
     except SolverError as error:
         return 2, _scoped({"status": "SOLVER_ERROR", "reason": str(error)}, comparison_scope, observation_metadata if restricted else None)
 
