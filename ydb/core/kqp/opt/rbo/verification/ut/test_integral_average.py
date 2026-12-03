@@ -13,6 +13,7 @@ except ImportError:
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, floating, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import AggregateTrait, AverageStateType, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import INTEGER_TYPES, integer_bounds
@@ -100,8 +101,6 @@ class IntegralAverageTest(unittest.TestCase):
                 self.assertEqual(proof, expected)
 
     def test_filtered_storage_domain_bounds_avg_on_both_sides_of_zero(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
-
         plan = ValidatedPlan(parse_snapshot(snapshot("Int64", True)))
         for low, high in ((1, 100), (-100, 1), (-100, -1)):
             for n, expected in (((1 << 53) // 100 + 1, "bag"), ((1 << 53) // 100 + 2, None)):
@@ -109,6 +108,33 @@ class IntegralAverageTest(unittest.TestCase):
                 proof = proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True, row_bound=bound,
                                            schemas=(plan.schemas, plan.schemas), preserve_scan_order=False)
                 self.assertEqual(proof, expected)
+
+    def test_partial_sums_respect_value_multiplicity_within_each_group(self):
+        for nullable, grouped in product((False, True), repeat=2):
+            raw = snapshot("Int64", nullable, grouped)
+            for keys, radius, expected in ((["v"], 134217727, "bag"), (["v"], 134217728, None),
+                                           (["k"], 134217727, "bag" if grouped else None),
+                                           (["k", "v"], 134217727, "bag" if grouped else None)):
+                with self.subTest(nullable=nullable, grouped=grouped, keys=keys, radius=radius):
+                    raw["schema"]["tables"][0]["unique_keys"] = [{"columns": keys, "nulls_distinct": True}]
+                    plan = ValidatedPlan(parse_snapshot(raw))
+                    bound = resolve_table_bounds(10**18, [], plan.snapshot.tables, [f"T.v={-radius}..{radius}"])
+                    self.assertEqual(proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True,
+                                                        row_bound=bound, schemas=(plan.schemas, plan.schemas),
+                                                        preserve_scan_order=False), expected)
+
+    def test_average_after_distinct_respects_number_of_secondary_key_values(self):
+        for secondary_maximum, expected in ((2, "bag"), (3, None)):
+            raw = snapshot("Int64", True)
+            raw["plan"]["nodes"].insert(1, {"id": "pairs", "op": "aggregate", "input": "scan",
+                                             "phase": "undefined", "keys": ["k", "v"],
+                                             "distinct_all": False, "aggregates": []})
+            raw["plan"]["nodes"][-1]["input"] = "pairs"
+            plan = ValidatedPlan(parse_snapshot(raw))
+            bound = resolve_table_bounds(10**18, [], plan.snapshot.tables,
+                                         ["T.v=-90000000..90000000", f"T.k=1..{secondary_maximum}"])
+            self.assertEqual(proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True, row_bound=bound,
+                                                schemas=(plan.schemas, plan.schemas), preserve_scan_order=False), expected)
 
     def test_all_integer_types_and_nullabilities_parse_with_exact_phase_types(self):
         for source_type, nullable, grouped, split in product(INTEGER_TYPES, (False, True), (False, True), (False, True)):
