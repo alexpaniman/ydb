@@ -52,3 +52,43 @@ class InventoryTest(unittest.TestCase):
             paths[1].write_text(json.dumps(record))
             with self.assertRaisesRegex(AdapterError, "divergent"):
                 inventory(paths[1], paths[0])
+
+    def test_selected_ordinal_in_a_later_root(self):
+        events = [{"name": "Push", "stage": "Test", "kind": "RULE_APPLICATION", "ordinal": i} for i in (1, 2)]
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for ordinal in (1, 2):
+                directory = Path(tmp) / str(ordinal)
+                directory.mkdir()
+                boundaries = []
+                for i, side in enumerate(("Initial", "Initial", "Initial", "Final", "Prefix")):
+                    name = f"native-structure-{i}.json"
+                    (directory / name).write_text(json.dumps(Fixture().raw))
+                    root = i % 3
+                    history = events[:ordinal] if side == "Prefix" else []
+                    boundaries.append({"boundary": side, "root_ordinal": root, "root_count": 3,
+                                       "result_ordinal": 2 - root, "result_count": 3, "native_structure": name,
+                                       "native_structure_error": "", "transformation_count": len(history), "events": history})
+                record = {"query_path": "test.yql", "requested_root": 1, "requested_ordinal": ordinal,
+                          "preparation_succeeded": False, "boundaries": boundaries}
+                path = directory / "attempt.json"
+                path.write_text(json.dumps(record))
+                paths.append(path)
+            # The frozen Initial predates earlier roots' rewrites to shared nodes.
+            self.assertIsNone(inventory(paths[0])["pairs"][0]["event"])
+            pair, = inventory(paths[1], paths[0])["pairs"]
+            self.assertEqual((pair["root"], pair["result"], pair["event"]), (1, 1, events[1]))
+            for field, value in (("requested_root", 2), ("requested_ordinal", 3), ("preparation_succeeded", True)):
+                paths[1].write_text(json.dumps({**record, field: value}))
+                with self.assertRaises(AdapterError):
+                    inventory(paths[1])
+            paths[1].write_text(json.dumps(record))
+            sibling = paths[1].parent / boundaries[3]["native_structure"]
+            sibling.write_text(sibling.read_text() + "\n")
+            with self.assertRaisesRegex(AdapterError, "sibling"):
+                inventory(paths[1], paths[0])
+            # A legacy attempt cannot opt in to accepting missing later roots.
+            del record["requested_root"]
+            paths[1].write_text(json.dumps(record))
+            with self.assertRaisesRegex(AdapterError, "incomplete capture"):
+                inventory(paths[1])

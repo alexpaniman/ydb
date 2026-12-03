@@ -109,6 +109,10 @@ public:
         return std::nullopt;
     }
 
+    virtual std::optional<ui64> GetTransformationPrefixTargetForRoot(ui32 /*rootOrdinal*/) const {
+        return GetTransformationPrefixTarget();
+    }
+
     virtual TString GetTransformationStageTarget() const {
         return {};
     }

@@ -41,6 +41,7 @@ struct TOptions {
     ui32 LanguageVersion = NYql::GetMaxLangVersion();
     TString OutputPath;
     ui64 TransformationOrdinal = 0;
+    std::optional<ui32> TransformationRoot;
     TString Stage;
     bool Final = false;
     bool BenchmarkColumnStore = false;
@@ -52,6 +53,7 @@ class TRecordingSink final : public IRBOSemanticSnapshotSink {
 public:
     explicit TRecordingSink(const TOptions& options)
         : TransformationOrdinal(options.TransformationOrdinal)
+        , TransformationRoot(options.TransformationRoot)
         , Stage(options.Stage)
         , NativeStructure(options.NativeStructure)
     {
@@ -62,8 +64,11 @@ public:
         Results.push_back(std::move(result));
     }
 
-    std::optional<ui64> GetTransformationPrefixTarget() const override {
-        return TransformationOrdinal ? std::optional<ui64>(TransformationOrdinal) : std::nullopt;
+    std::optional<ui64> GetTransformationPrefixTargetForRoot(ui32 rootOrdinal) const override {
+        if (!TransformationOrdinal || (TransformationRoot && *TransformationRoot != rootOrdinal)) {
+            return std::nullopt;
+        }
+        return TransformationOrdinal;
     }
 
     TString GetTransformationStageTarget() const override {
@@ -81,6 +86,7 @@ public:
 
 private:
     const ui64 TransformationOrdinal;
+    const std::optional<ui32> TransformationRoot;
     const TString Stage;
     const bool NativeStructure;
     std::mutex Mutex;
@@ -128,6 +134,10 @@ TOptions ParseOptions(int argc, char** argv) {
             "One-based optimizer transformation event to capture")
         .RequiredArgument("N")
         .StoreResult(&result.TransformationOrdinal);
+    options.AddLongOption("rbo-transformation-prefix-root",
+            "Capture this zero-based optimizer root at the requested event, completing earlier roots normally")
+        .RequiredArgument("ROOT")
+        .StoreResult(&result.TransformationRoot);
     options.AddLongOption("rbo-stop-after-stage",
             "Capture every root after this optimizer stage in one preparation, including native structures")
         .RequiredArgument("STAGE")
@@ -154,7 +164,10 @@ TOptions ParseOptions(int argc, char** argv) {
         ythrow yexception()
             << "choose one of a positive --rbo-transformation-prefix-ordinal, --rbo-stop-after-stage, or --rbo-final";
     }
-    if (!result.Stage.empty() || result.Final) {
+    if (result.TransformationRoot && !result.TransformationOrdinal) {
+        ythrow yexception() << "--rbo-transformation-prefix-root requires a positive --rbo-transformation-prefix-ordinal";
+    }
+    if (!result.Stage.empty() || result.Final || result.TransformationRoot) {
         result.NativeStructure = true;
     }
     return result;
@@ -429,6 +442,9 @@ void CaptureQuery(TKikimrRunner& runner, const TOptions& options, const TFsPath&
         attempt["requested_stage"] = options.Stage;
     } else {
         attempt["requested_ordinal"] = options.TransformationOrdinal;
+        if (options.TransformationRoot) {
+            attempt["requested_root"] = *options.TransformationRoot;
+        }
     }
     attempt["preparation_succeeded"] = prepared.Success();
     attempt["preparation_issues"] = prepared.Issues().ToString();
@@ -480,6 +496,11 @@ void CaptureQuery(TKikimrRunner& runner, const TOptions& options, const TFsPath&
     if (!options.Stage.empty()) {
         ValidateStageCapture(options.Stage, boundaries);
         Cout << options.QueryPath << ": NATIVE_STAGE_CAPTURED" << Endl;
+        return;
+    }
+    if (options.TransformationRoot) {
+        ValidateRootPrefixCapture(*options.TransformationRoot, options.TransformationOrdinal, boundaries);
+        Cout << options.QueryPath << ": NATIVE_ROOT_CAPTURED" << Endl;
         return;
     }
     auto capture = ClassifyCapture(

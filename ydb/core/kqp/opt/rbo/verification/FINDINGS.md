@@ -1824,9 +1824,24 @@ On fresh per-rule captures, the verifier isolated Q6 at optimizer event 2
 and Q54 at event 5. Each event was a single application of
 `Push filter into join`. Q6 events 3, 4 and 5 all proved at two rows.
 For Q14's second result, the two stage boundaries enclose 15 applications
-of this rule. The ordinal capture stops while processing the first root,
-so those captures establish the stage-level difference for the second
-result without identifying which application produced it.
+of this rule. The data-query capture reaches these stage boundaries, but
+finishing its first root requires spilling a shared aggregate.
+
+With the same Q14 SQL in generic-spilling mode, the selected-root capture
+completed the first root before stopping at each requested event on the second.
+The verifier checked all 15 adjacent pairs for events 2 through 16 at two rows
+per table with a 25-second solver timeout. Thirteen proved equivalent.
+Events 12 and 14 each had a four-row counterexample. Both move a filter into
+a join. Event 12 affects the scalar lookup of the week of December 16, 1999.
+Event 14 affects the corresponding lookup for 1998. Each witness contains two
+qualifying dates with different week sequences, one item, and one store sale
+with a NULL sold-date key. Web and catalog sales are empty. With each complete
+input fixed, SMT ruled out success before and ruled out errors and nonempty
+results after the event. The model-domain exclusion was unreachable in both
+cases. These are verdicts for the second result on the spilling-enabled
+captures. The original data-query stage witness independently has the same
+error-to-empty direction with its own input.
+[Selected-root capture instructions](native_adapter/README.md#inventory-typed-expressions-across-regression-captures)
 
 The Q6 event-2 witness can be reduced to six rows. Two February 2000 dates
 have distinct month sequences 1 and 2. There is one row in each of item,
