@@ -236,6 +236,32 @@ or three partial rows from four input rows. The legacy optimizer also varied
 across executions. A difference between two runs therefore does not establish
 that the optimizers admit different result sets. [Four input rows](runtime_ut/clickbench_q4_seed.yql)
 
+## Three ClickBench rows change HAVING membership
+
+A generated query keeps the group when `AVG(UserID * 1099511627776l + 1l) > 0.0`.
+The three UserIDs were 0, −8,193 and 8,193. The converted binary64 inputs
+are 1, −A and A, where A is 8,193 × 2⁴⁰. Adding the two large values first
+leaves a mean of ⅓. Either other first pair loses the 1 and leaves zero.
+Across the six assignments to the same three row keys, five pairs of
+shuffle-enabled and shuffle-disabled executions differed in membership.
+On the retained seed, the enabled run returned no rows and the disabled
+run returned one row with mean `0.33333333333333331`.
+Another paired execution on this seed returned no rows in either mode.
+[Query](runtime_ut/clickbench_avg_threshold.yql) and [input rows](runtime_ut/clickbench_avg_threshold_seed.yql)
+
+For symmetric integer UserIDs −m, 0 and m, 8,193 is the smallest positive
+magnitude that changes membership under binary64 addition. Through 8,191
+all converted inputs and partial sums fit exactly. At 8,192 the possible
+means are ⅓ and ⅔. All 12 YDB runs at this magnitude kept a row. At 8,193
+the IEEE payloads for the two outcomes are `0000000000000000` and
+`3fd5555555555555`. On the larger magnitude 1,048,576 seed, repeated
+executions with the same configuration produced both outcomes.
+
+Removing `+ 1` makes every AVG input a multiple of 2⁴⁰. The offline
+endpoint proof then covers up to 1,073,741,825 rows per base table. With
+the offset present the verifier proves through two rows and returns
+`UNKNOWN` at three.
+
 ## Generated null-safe left join fails during preparation
 
 The TPC-H column-store schema has a nullable Int64 supplier key and a nullable

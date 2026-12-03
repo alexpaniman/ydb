@@ -1,4 +1,4 @@
-"""Compare native TPC-DS results with shuffle elimination enabled and disabled."""
+"""Compare native benchmark results with shuffle elimination enabled and disabled."""
 
 import argparse
 import json
@@ -14,6 +14,8 @@ KQPRUN = ROOT / "ydb/tests/tools/kqprun"
 
 
 def seed_path(query):
+    if query == "clickbench-avg-threshold":
+        return HERE / "clickbench_avg_threshold_seed.yql"
     if query == "inventory-variance":
         return HERE / "inventory_variance_seed.yql"
     if query == "q13-positive":
@@ -22,13 +24,18 @@ def seed_path(query):
 
 
 def prepare_inputs(work, query, seed=None):
+    storage = " WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);"
+    if query == "clickbench-avg-threshold":
+        schema = (BENCHMARK / "schema/clickbench.sql").read_text().rstrip()
+        (work / "schema.yql").write_text(schema.removesuffix(";") + storage + "\n")
+        (work / "query.yql").write_bytes((HERE / "clickbench_avg_threshold.yql").read_bytes())
+        return
     seed = seed or seed_path(query)
     tables = re.findall(r"^UPSERT INTO `/Root/test/ds/(\w+)`", seed.read_text(), re.MULTILINE)
     schema = (BENCHMARK / "schema/tpcds.sql").read_text()
     statements = {name: ddl for ddl, name in re.findall(
         r"(CREATE TABLE `/Root/test/ds/(\w+)` \([^;]*\));", schema
     )}
-    storage = " WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);"
     (work / "schema.yql").write_text("\n".join(
         statements[name] + storage for name in dict.fromkeys(tables)
     ))
@@ -83,7 +90,8 @@ def run(work, query, enabled, seed=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("query", choices=("q13", "q13-positive", "q17", "q17-threshold", "q39", "inventory-variance"))
+    parser.add_argument("query", choices=("q13", "q13-positive", "q17", "q17-threshold", "q39",
+                                          "inventory-variance", "clickbench-avg-threshold"))
     parser.add_argument("output", type=Path, help="new directory for both plans, full results and logs")
     parser.add_argument("--seed", type=Path, help="use these benchmark table UPSERTs in both runs")
     options = parser.parse_args()
