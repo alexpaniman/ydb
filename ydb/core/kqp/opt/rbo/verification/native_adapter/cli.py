@@ -41,7 +41,7 @@ def archive_digest(path):
 
 def main(arguments=None):
     arguments = list(sys.argv[1:] if arguments is None else arguments)
-    if arguments and arguments[0] in {"verify-group-bound", "verify-scalar-lookups", "verify-avg-inputs", "verify-concat-inputs"}:
+    if arguments and arguments[0] in {"verify-group-bound", "verify-scalar-lookups", "verify-avg-inputs", "verify-moment-inputs", "verify-concat-inputs"}:
         from functools import partial
         from .endpoints import check_input_condition
         return check_input_condition(arguments[1:], partial(load_for_verification, endpoint=True), arguments[0])
@@ -68,18 +68,22 @@ def main(arguments=None):
     commands.add_parser("verify-scalar-lookups", help="prove endpoints when each reported Initial scalar lookup returns at most one row")
     commands.add_parser("verify-avg-inputs", help="prove endpoints subject to the integer inputs of each reported Initial AVG")
     commands.add_parser("verify-concat-inputs", help="prove endpoints subject to the byte lengths on each Initial Concat input row")
-    profile = commands.add_parser("check-avg-group", help="check the input condition for one integral AVG group")
-    profile.add_argument("--type", required=True, help="integer type of the original AVG argument")
-    profile.add_argument("--counts", type=argparse.FileType("r"), default=sys.stdin,
-                         help="JSONL pairs [value or null, nonnegative multiplicity] (default: stdin)")
-    profile.add_argument("--compare-reductions", action="store_true", help="evaluate two binary64 reductions of this histogram")
+    commands.add_parser("verify-moment-inputs", help="prove endpoints subject to the reported integral AVG and STDDEV_SAMPLE groups")
+    avg = commands.add_parser("check-avg-group", help="check the input condition for one integral AVG group")
+    deviation = commands.add_parser("check-stddev-group", help="check the input condition for one integral STDDEV_SAMPLE group")
+    for profile in (avg, deviation):
+        profile.add_argument("--type", required=True, help="integer type of the original aggregate argument")
+        profile.add_argument("--counts", type=argparse.FileType("r"), default=sys.stdin,
+                             help="JSONL pairs [value or null, nonnegative multiplicity] (default: stdin)")
+    avg.add_argument("--compare-reductions", action="store_true", help="evaluate two binary64 reductions of this histogram")
     commands.add_parser("find-scalar-input", help="find a concrete replay candidate for a final scalar cardinality guard")
     convert = commands.add_parser("lower", help="lower reviewed operators and captured execution routes")
     convert.add_argument("input", type=Path)
     convert.add_argument("--output", type=Path, required=True)
     options = parser.parse_args(arguments)
-    if options.command == "check-avg-group":
+    if options.command in {"check-avg-group", "check-stddev-group"}:
         from rbo_verifier.integral_average import group_profile
+        from rbo_verifier.integral_variance import deviation_profile
         try:
             def runs():
                 for line in options.counts:
@@ -87,7 +91,10 @@ def main(arguments=None):
                     if not isinstance(pair, list) or len(pair) != 2:
                         raise ValueError("expected one [value, multiplicity] pair per line")
                     yield pair
-            result = group_profile(options.type, runs(), compare_reductions=options.compare_reductions)
+            if options.command == "check-stddev-group":
+                result = deviation_profile(options.type, runs())
+            else:
+                result = group_profile(options.type, runs(), compare_reductions=options.compare_reductions)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["admitted"] else 2
         except (ValueError, OSError) as error:

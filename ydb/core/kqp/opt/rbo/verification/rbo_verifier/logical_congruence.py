@@ -17,6 +17,7 @@ from . import decimal, smt
 from .bounds import column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
 from .group_cardinality import coefficient_filter_rejects, companion_group_rows, exact_constant_variance
 from .integral_average import group_profile, integral_average_input, rounded_integer
+from .integral_variance import integral_deviation_input, stable_variance_domain
 from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral_arithmetic_finite_abs_bound
 from .types import (
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_ordered_type,
@@ -459,7 +460,7 @@ def _match_scan_occurrences(signature):
 
 def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
                schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(),
-               group_limits=None, initial_group_limit=None, avg_inputs=None, record_avg_inputs=False,
+               group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
                concat_inputs=None, record_concat_inputs=False):
     if snapshot.stage_graph is not None:
         raise _OutsideAlgebra
@@ -1630,9 +1631,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             rejected = None
             if before_evaluation:
                 assumed_maximum = None
-                if group_limits is not None or avg_inputs is not None:
+                if group_limits is not None or moment_inputs is not None:
                     shape = source.bag(), keys
-                    if (initial_group_limit is not None or record_avg_inputs) and node is nodes[node_id]:
+                    if (initial_group_limit is not None or record_moment_inputs) and node is nodes[node_id]:
                         # Anchor the premise on an actual Initial group over a
                         # positive relational input. A folded deduplication
                         # can consume more rows than the original aggregate.
@@ -1650,9 +1651,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                                         for n in (nodes[k] for k in inputs))):
                             if initial_group_limit is not None:
                                 group_limits[shape] = initial_group_limit
-                            if record_avg_inputs and snapshot.semantic_mode is not None:
-                                avg_inputs.update((shape, source.columns[t.input], t.state.source_type)
-                                                  for t in node.aggregates if integral_average_input(t))
+                            if record_moment_inputs and snapshot.semantic_mode is not None:
+                                moment_inputs.update((shape, source.columns[t.input], t.function, t.state.source_type)
+                                                    for t in node.aggregates if integral_average_input(t)
+                                                    or include_deviation and integral_deviation_input(t))
                     # The other endpoint needs the identical bag *and* keys,
                     # including predicates, aliases and repeated occurrences.
                     assumed_maximum = group_limits.get(shape) if group_limits is not None else None
@@ -1667,8 +1669,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 group_constants = set(keys)
                 for t in node.aggregates:
                     value = source.columns[t.input]
-                    if (avg_inputs is not None and integral_average_input(t)
-                            and (shape, value, t.state.source_type) in avg_inputs):
+                    if (moment_inputs is not None and (integral_average_input(t) or include_deviation and integral_deviation_input(t))
+                            and (shape, value, t.function, t.state.source_type) in moment_inputs):
                         continue
                     magnitude = integral_magnitudes.get(value)
                     divisor = max(integral_divisors.get(value, 1), divisors.get(value, 1))
@@ -1716,13 +1718,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         # joined table can still be duplicated by the other side.
                         per_value = joined_row_bound(source, keys | {value}, nonnull=(value,))
                         maximum = source.max_rows if group_maximum is None else group_maximum
+                        choices = integer_choices(value, source.predicates)
+                        if choices is not None and snapshot.semantic_mode is not None:
+                            lo, end = integer_bounds(t.state.source_type)
+                            allowed = ((x, min(per_value, maximum)) for x in choices if lo <= x < end)
+                            if group_profile(t.state.source_type, allowed, subbag_row_limit=maximum)["admitted"]:
+                                continue
                         if per_value < maximum:
-                            choices = integer_choices(value, source.predicates)
-                            if choices is not None and snapshot.semantic_mode is not None:
-                                lo, end = integer_bounds(t.state.source_type)
-                                allowed = ((x, per_value) for x in choices if lo <= x < end)
-                                if group_profile(t.state.source_type, allowed, subbag_row_limit=maximum)["admitted"]:
-                                    continue
                             lo, hi = stored_integer_intervals.get(value, (-units * divisor, units * divisor))
                             start, stop = intervals.get(value, (lo, hi + 1))
                             low = max(-units, (max(lo, start) + divisor - 1) // divisor)
@@ -1745,8 +1747,25 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                             companion = max(0, capacity - reserve)
                         companion_bounds[node.id] = companion
                     observable = companion_bounds[node.id]
-                    if observable is None or not _total_aggregate(t, single_scan, observable, *facts):
-                        raise _OutsideAlgebra
+                    if observable is not None and _total_aggregate(t, single_scan, observable, *facts):
+                        continue
+                    if snapshot.semantic_mode is not None and integral_deviation_input(t):
+                        lo, end = integer_bounds(t.state.source_type)
+                        start, stop = intervals.get(value, (lo, end))
+                        low, high = stored_integer_intervals.get(value, (lo, end - 1))
+                        low, high = max(low, start), min(high, stop - 1)
+                        choices = integer_choices(value, source.predicates)
+                        if choices is None and high - low < 8:
+                            choices = range(low, high + 1)
+                        if choices is not None and len(choices) <= 8:
+                            allowed = tuple(sorted(x for x in choices if low <= x <= high and x % divisor == 0))
+                            maximum = source.max_rows if group_maximum is None else group_maximum
+                            if observable is not None:
+                                maximum = min(maximum, observable)
+                            copies = joined_row_bound(source, keys | {value}, nonnull=(value,))
+                            if stable_variance_domain(allowed, copies, maximum):
+                                continue
+                    raise _OutsideAlgebra
             # A comparison on grouping keys accepts or discards the entire
             # group, including its NULL members. A keyless aggregate always
             # produces a row, so no input predicate moves across it.
@@ -1892,7 +1911,7 @@ def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_colum
 
 def proven_observation(before, after, *, before_evaluation=False, row_bound=decimal.INF,
                        schemas=(None, None), preserve_scan_order=True, initial_group_limit=None, exact_avg_inputs=False,
-                       bounded_concat_inputs=False):
+                       bounded_concat_inputs=False, exact_moment_inputs=False):
     """Return the common observation kind for a sufficient logical proof."""
     if before.semantic_mode != after.semantic_mode:
         return None
@@ -1907,14 +1926,15 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
         for fold_counts in ((True,) if before_evaluation else (False, True)):
             for label_pair in strategies:
                 group_limits = {} if initial_group_limit is not None else None
-                avg_inputs = set() if exact_avg_inputs else None
+                moment_inputs = set() if exact_avg_inputs or exact_moment_inputs else None
                 concat_inputs = set() if bounded_concat_inputs else None
                 left, right = (
                     _signature(snapshot, intern, before_evaluation=before_evaluation, fold_counts=fold_counts,
                                row_bound=row_bound, schemas=schema, preserve_scan_order=preserve_scan_order,
                                scan_labels=scan_labels, group_limits=group_limits,
                                initial_group_limit=initial_group_limit if side == 0 else None,
-                               avg_inputs=avg_inputs, record_avg_inputs=exact_avg_inputs and side == 0,
+                               moment_inputs=moment_inputs, record_moment_inputs=moment_inputs is not None and side == 0,
+                               include_deviation=exact_moment_inputs,
                                concat_inputs=concat_inputs, record_concat_inputs=bounded_concat_inputs and side == 0)
                     for side, (snapshot, schema, scan_labels) in enumerate(zip((before, after), schemas, label_pair))
                 )

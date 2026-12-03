@@ -7,6 +7,7 @@ TEST_SRCS(
     test_checked_concat.py
     test_cli_budget.py
     test_integral_average.py
+    test_integral_variance.py
     test_ir.py
     test_analysis.py
     test_join.py

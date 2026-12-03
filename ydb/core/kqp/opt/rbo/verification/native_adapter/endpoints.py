@@ -55,6 +55,7 @@ def load_capture(path, load_endpoint):
 def check_input_condition(arguments, load_endpoint, command):
     from rbo_verifier.bounds import bound_json, resolve_table_bounds
     from rbo_verifier.integral_average import AVG_INPUT_CONDITION
+    from rbo_verifier.integral_variance import DEVIATION_INPUT_CONDITION
     from rbo_verifier.bundle import _union_catalog, verify_average_inputs, verify_concat_inputs, verify_group_bound, verify_scalar_lookup_bound
     from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions
     from rbo_verifier.stages import TASKS
@@ -72,6 +73,9 @@ def check_input_condition(arguments, load_endpoint, command):
         report = {"scope": "buffered_results_with_initial_scalar_lookup_limit", "max_initial_scalar_rows": 1}
     elif command == "verify-avg-inputs":
         report = {"scope": "buffered_results_with_initial_avg_inputs", "input_condition": AVG_INPUT_CONDITION}
+    elif command == "verify-moment-inputs":
+        report = {"scope": "buffered_results_with_initial_moment_inputs", "input_conditions": {
+            "avg": AVG_INPUT_CONDITION, "stddev_samp": DEVIATION_INPUT_CONDITION}}
     elif command == "verify-concat-inputs":
         report = {"scope": "buffered_results_with_initial_concat_inputs", "input_condition": "concat_row_bytes_v1"}
     else:
@@ -89,6 +93,9 @@ def check_input_condition(arguments, load_endpoint, command):
             if command == "verify-avg-inputs":
                 slots = verify_average_inputs(pairs, bound)
                 premise = "initial_average_inputs"
+            elif command == "verify-moment-inputs":
+                slots = verify_average_inputs(pairs, bound, include_deviation=True)
+                premise = "initial_moment_inputs"
             elif command == "verify-scalar-lookups":
                 slots = verify_scalar_lookup_bound(pairs, bound)
                 premise = "initial_scalar_lookups"
