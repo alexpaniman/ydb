@@ -330,6 +330,26 @@ every attempt. The output records the capture hashes, both bounds and attempts.
 
 ### Checking calendar lookups
 
+`verify-scalar-lookups` checks the complete buffered result on inputs where
+each reported Initial scalar lookup returns zero or one row. It compares the
+lookup bag, including duplicate and NULL rows, to the input of the physical
+COUNT/MIN guard. It then verifies the rest of the original endpoints under
+that condition. The output identifies each lookup by result ordinal, root,
+binding and value column. An empty list means the slot proved unconditionally.
+
+```sh
+python3 -m native_adapter verify-scalar-lookups --capture "$q14" --rows 1000000000000000000
+```
+
+Q6 and both Q14 results prove through `10^18` with these query-local
+conditions alone. On Q14 the first slot proves unconditionally. The second
+requires at most one date row for each of the two dates it looks up. On Q6,
+DISTINCT makes multiple matching dates with the same month sequence safe,
+including multiple NULLs. Calendar rows outside the lookup can take arbitrary
+values. Q54 proves through 100,000,005,000,000 rows per table. Adding
+`--table-rows /Root/test/ds/store=10000001000` extends Q54 to `10^18` for
+the other tables by bounding the join feeding its Decimal sum.
+
 `--determines TABLE:KEY[,KEY...]=COLUMN` declares a functional dependency on
 integer columns in one base table. Present rows that agree on all key values
 must agree on the result, including whether it is NULL. A NULL in any key

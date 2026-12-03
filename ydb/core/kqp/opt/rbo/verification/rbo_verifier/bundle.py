@@ -176,6 +176,17 @@ def verify_group_bound(pairs, row_bound, group_limit):
     return slots
 
 
+def verify_scalar_lookup_bound(pairs, row_bound):
+    """Prove every result slot on the intersection of its reported Initial lookup premises."""
+    from .physical_congruence import prove_scalar_lookup_bound
+    _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    slots = []
+    for index, (left, right) in enumerate(validated):
+        lookups = prove_scalar_lookup_bound(left, right, row_bound)
+        slots.append({"result_ordinal": index, "proved": lookups is not None, "initial_scalar_lookups": lookups})
+    return slots
+
+
 def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_congruence, *, guard_search):
     try:
         script = smt.Script(timeout_ms)
