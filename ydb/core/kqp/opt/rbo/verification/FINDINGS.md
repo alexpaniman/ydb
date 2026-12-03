@@ -1583,3 +1583,31 @@ preserves the measured group-size limit. The bounded endpoint proof thus
 covers every subset of this SF10 input. The reduced replay uses 23 base
 rows and reproduces all 15 columns in both configurations.
 [SF10 replay seed](runtime_ut/tpcds_q17_sf10_seed.yql)
+
+## Complete TPC-DS generator exports at SF1 and SF10
+
+The offline native verifier proved the complete buffered Initial-to-Final
+results for 98 of 99 original queries at each scale. Both runs used the
+two-task model and a default ceiling of 10¹⁸ rows per table. Each scale
+included the complete exports of all 24 tables. The source checks
+recorded every shard's row count and SHA-256 digest.
+
+| Scale | Source rows | Proved using header and size bounds alone | Proved with measured table bounds alone | Additional proof using joined rows |
+| --- | ---: | ---: | ---: | --- |
+| SF1 | 19,557,335 | 87 | 97 | Q17 |
+| SF10 | 191,496,628 | 87 | 97 | Q17 |
+
+At SF1, 86 queries proved from measured row counts alone. Seven more
+used measured integer ranges, Q84 used a text byte bound, and Q6, Q14
+and Q54 used checked dependencies in the calendar. For Q17 the checker
+traced eight scan occurrences in the Initial archive to six base tables.
+It found one joined row at SF1 and three at SF10, with at most one row
+in each group. Adding a second matching catalog sale in a reduced SF1
+input raised the measured group maximum to two. The one-row premise
+then failed and the two-row premise proved.
+
+Q39 remains open for bit-exact results on both complete exports. Paired
+native executions on the generated rows in its query window returned
+different projected coefficients at both scales. The unrestricted corpus
+still proves 372 of 386 queries at one million rows per table and 364 at
+10¹⁸. [Q39 native observations](#q39-on-tpc-ds-sf1-inventory)
