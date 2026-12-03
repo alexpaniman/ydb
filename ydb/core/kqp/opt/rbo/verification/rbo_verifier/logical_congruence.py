@@ -215,7 +215,8 @@ def _bounded_average_sums(low, high, rows, per_value):
     return max(largest_sum(low, high), largest_sum(-high, -low)) <= 1 << 53
 
 
-def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, constant_input, three_point_span):
+def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, constant_input, three_point_span,
+                     finite_inputs=False):
     if trait.unwrap:
         return False
     if trait.function in {"min", "max", "distinct"} and trait.state is None:
@@ -291,7 +292,13 @@ def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, cons
     # Finite sums cannot overflow in any visitation order. Decimal's special
     # values follow the same associative summary used by the row evaluator.
     target = decimal.parse_type(accumulator)
-    return target is not None and finite_sum_bound < 10**target.precision
+    if target is None:
+        return False
+    limit = 10**target.precision
+    # At exactly the limit, a subtree reaching signed infinity used every
+    # nonzero finite input. All remaining additions are zeros or absent.
+    # An explicit opposite infinity would invalidate that reasoning.
+    return finite_sum_bound < limit or (trait.function == "sum" and finite_inputs and finite_sum_bound == limit)
 
 
 def _only_integral_average_produces_double(snapshot, nodes):
@@ -488,6 +495,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     literals = {}
     finite_bounds = {}
     finite_totals = {}
+    finite_decimals = set()
     sum_bound_terms = {}
     union_layouts = {}
     catalog = snapshot.table_map()
@@ -908,8 +916,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         if kind is not None:
             if expr.kind == "literal":
                 finite_bounds[key] = abs(expr.value.scaled) if expr.value.kind == decimal.FINITE else 0
+                if expr.value.kind == decimal.FINITE:
+                    finite_decimals.add(key)
             elif expr.kind == "null":
                 finite_bounds[key] = 0
+                finite_decimals.add(key)
             elif expr.kind in {"add", "sub"} and all(a in finite_bounds for a in args):
                 sum_bound_terms[key] = args
                 finite_bounds[key] = decimal_additive_finite_abs_bound(
@@ -1345,6 +1356,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         value = rows.columns[c.output]
                         finite_bounds[value] = min(finite_bounds[value], cap)
                         finite_totals[factor, value] = cap
+                        finite_decimals.add(value)
             key_limits = table_key_row_bounds(row_bound, table)
             # Even a key column omitted by this projection has a single
             # value per base row. Its finite domain bounds the multiplicity
@@ -1501,6 +1513,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 bounds = [finite_bound(source, arm.node, arm.columns[i]) for arm, source in zip(node.inputs, sources)]
                 if all(b is not None for b in bounds):
                     finite_bounds[columns[name]] = max(bounds)
+                    if all(source.columns[arm.columns[i]] in finite_decimals for arm, source in zip(node.inputs, sources)):
+                        finite_decimals.add(columns[name])
                     finite_totals[union, columns[name]] = sum(finite_sum_bound(source, arm.node, arm.columns[i])
                                                               for arm, source in zip(node.inputs, sources))
             rows = _Rows(frozenset((union,)), frozenset(), columns, min(decimal.INF, sum(s.max_rows for s in sources)))
@@ -1558,6 +1572,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         values = {k: intern(("lookup column", match, v)) for k, v in probe.columns.items()}
                         reverse_unique = unique_join_side(node, kept, not lookup_left)
                         for k, v in probe.columns.items():
+                            if v in finite_decimals:
+                                finite_decimals.add(values[k])
                             if v in finite_bounds:
                                 finite_bounds[values[k]] = finite_bounds[v]
                                 if reverse_unique:
@@ -1590,6 +1606,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 rows = _Rows(frozenset((join,)), lifted, projected, min(decimal.INF, bound))
                 for side in (left, right):
                     for name, value in side.columns.items():
+                        if value in finite_decimals:
+                            finite_decimals.add(projected[name])
                         if value in finite_bounds:
                             finite_bounds[projected[name]] = finite_bounds[value]
                 # Each produced row fixes all its columns, including NULL extensions.
@@ -1668,7 +1686,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     units = _aggregate_units(t, magnitude, divisor, converted)
                     constant = value in group_constants or value in literals or converted is not None
                     three_point_span = domain_size is not None and domain_size - 1 <= 2 * divisor
-                    facts = (finite_sum_bound(source, node.input, t.input), units, constant, three_point_span)
+                    facts = (finite_sum_bound(source, node.input, t.input), units, constant, three_point_span,
+                             value in finite_decimals)
                     if _total_aggregate(t, single_scan, source.max_rows, *facts):
                         continue
                     if keys or assumed_maximum is not None:
@@ -1683,7 +1702,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         if amount is not None:
                             facts = (min(facts[0], group_maximum * amount), *facts[1:])
                         if value in group_constants:
-                            facts = (facts[0], units, True, three_point_span)
+                            facts = (facts[0], units, True, three_point_span, facts[4])
                         if _total_aggregate(t, single_scan, group_maximum, *facts):
                             continue
                     if (bound_root is not None or t.state is None or t.state.kind not in
@@ -1737,6 +1756,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             def group_key(name):
                 value = source.columns[name]
                 key = intern(("group key", group, value))
+                if value in finite_decimals:
+                    finite_decimals.add(key)
                 if value in stored_text:
                     stored_text[key] = stored_text[value]
                 if value in equality_types:
@@ -1781,7 +1802,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         if trait.function == "sum":
                             # The groups partition their input bag, so the sum of
                             # their absolute finite totals cannot exceed its bound.
-                            finite_totals[group, output] = finite_sum_bound(source, node.input, trait.input)
+                            total = finite_sum_bound(source, node.input, trait.input)
+                            finite_totals[group, output] = total
+                            if not moved and source.columns[trait.input] in finite_decimals and total < decimal.INF:
+                                finite_decimals.add(output)
                 else:
                     raise _OutsideAlgebra
             lifted = (projected_predicates(moved, {source.columns[name]: group_key(name) for name in node.keys})

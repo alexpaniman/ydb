@@ -267,6 +267,24 @@ These observations establish variation across executions. Whether either
 optimizer excludes an outcome admitted by the other remains open.
 [Input-group checks and commands](native_adapter/README.md#checking-the-integers-reaching-avg)
 
+## Three finite Decimal values change HAVING membership
+
+Let M be the largest finite Decimal(35,0), $10^{35}-1$. The three rows
+with primary keys 1, 2 and 3 contained the values 1, M and −1 respectively.
+The query counted the rows subject to `HAVING SUM(v) > M`, with M supplied
+as a Decimal literal. In the first paired execution new RBO returned
+one row containing 3 and legacy returned no rows. A repeat on the same
+input returned no rows in either configuration. The companion SELECT of
+the sum produced positive infinity or M. Each SELECT can execute its own
+reduction. The paired runs establish variation in query results.
+
+The scalar expressions (M + 1) + (−1) and M + (1 + (−1)) produced positive
+infinity and M, respectively, in both native optimizers. The input's sum
+of absolute values is $10^{35}+1$. At an absolute sum of exactly $10^{35}$,
+a finite-input reduction reaching infinity has exhausted its nonzero
+values. Both captured SELECTs prove at $10^{18}$ rows under that input
+bound. [Decimal input bounds](native_adapter/README.md#bounding-decimal-sums-across-joins)
+
 ## Three ClickBench rows change HAVING membership
 
 A generated query keeps the group when `AVG(UserID * 1099511627776l + 1l) > 0.0`.
