@@ -28,7 +28,7 @@ def source_paths(files, catalog, required, option):
 def source_records(path, delimiter):
     if len(delimiter) != 1 or delimiter in {'"', '\r', '\n', '\0'}:
         raise ValueError("the CSV delimiter must be one character distinct from the quote and record delimiters")
-    with path.open(encoding="utf-8", newline="") as stream, _FIELD_LIMIT_LOCK:
+    with _FIELD_LIMIT_LOCK, path.open(encoding="utf-8", newline="") as stream:
         size = os.fstat(stream.fileno()).st_size
         # The csv parser limit is process-wide. No field in a raw shard
         # contains more characters than the file contains bytes.

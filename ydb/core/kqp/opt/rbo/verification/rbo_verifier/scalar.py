@@ -708,8 +708,8 @@ class Encoder:
                     if self.text_size_exclusions is None:
                         raise smt.SmtError("Concat may exceed the MiniKQL ui32 result length")
                     sizes = [self._byte_length(arg) for arg in args]
-                    self.text_size_exclusions[smt.and_(smt.not_(missing),
-                        smt.lt(smt.int_value(2**32-1), smt.add(*sizes)))] = None
+                    overflow = smt.lt(smt.int_value(2**32-1), smt.add(*sizes))
+                    self.text_size_exclusions[smt.and_(smt.not_(missing), overflow)] = None
                     max_bytes = 2**32-1
             elif name == "Substring":
                 max_bytes = args[0].max_text_bytes

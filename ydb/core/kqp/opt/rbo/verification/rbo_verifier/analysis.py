@@ -15,7 +15,7 @@ from typing import Mapping
 from . import decimal
 from .ir import (
     Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, OuterBind, PlanNode, Project,
-    ScalarSubplan, Snapshot, Sort, Subplan, UnionAll, WINDOW_ROWS_KINDS, _plan_descendants,
+    ScalarSubplan, Snapshot, Sort, Subplan, UnionAll, WINDOW_ROWS_KINDS,
     plan_node_inputs, stage_input_slots, stage_task_counts, validate_snapshot,
 )
 

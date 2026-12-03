@@ -727,6 +727,7 @@ class Evaluator:
                 Column(mapping.output, source_columns[mapping.source].type, source_columns[mapping.source].nullable)
                 for mapping in node.columns
             )
+
             def scan_values(row, mappings):
                 values = {}
                 for mapping in mappings:
@@ -2632,7 +2633,8 @@ class Evaluator:
             if node.kind in {"inner", "left"} and right_unique and right_unique <= {k.right for k in exact}:
                 admission = _DirectUniqueRhs(node, right)
             elif node.kind in {"inner", "right"} and left_unique and left_unique <= {k.left for k in exact}:
-                reversed_node = replace(node, left=node.right, right=node.left,
+                reversed_node = replace(
+                    node, left=node.right, right=node.left,
                     kind="inner" if node.kind == "inner" else "left",
                     keys=tuple(JoinKey(k.right, k.left, k.equal_nulls) for k in node.keys))
                 return self._compact_direct_unique_rhs_join(
@@ -6492,7 +6494,7 @@ def bundle_mismatch(
     if both_succeed != smt.FALSE:
         for i, (left, right, ordered) in enumerate(normalized):
             a, b = successful(left), successful(right)
-            equal = tuple(tuple(_relations_equal(l.relation, r.relation, scalar, ordered) for r in b) for l in a)
+            equal = tuple(tuple(_relations_equal(lhs.relation, rhs.relation, scalar, ordered) for rhs in b) for lhs in a)
             slot = _language_mismatch(a, b, equal, tuple(zip(*equal)), universal=universal)
             branches.append(MismatchBranch(f"successful_result_{i}", smt.and_(both_succeed, slot.counterexample)))
     return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), tuple(branches))
