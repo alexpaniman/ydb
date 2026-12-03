@@ -238,7 +238,19 @@ class EndpointCongruenceTest(unittest.TestCase):
         different_join = replace(result, keys=(JoinKey("lookup", "pv"),))
         self.assertFalse(proves(left, substitute(right, different_join)))
         for emptied in (replace(probe, table="B"), replace(probe, predicate=Expr("exists", (col("pv"),)))):
-            self.assertFalse(proves(substitute(left, emptied), substitute(right, emptied)))
+            lazy = substitute(left, emptied)
+            eager = substitute(right, emptied)
+            self.assertFalse(proves(lazy, eager))
+            slots = bundle.verify_scalar_lookup_bound(((left, right), (lazy, eager)), 10**18)
+            self.assertEqual(slots, [
+                {"result_ordinal": 0, "proved": True, "initial_scalar_lookups": []},
+                {"result_ordinal": 1, "proved": True,
+                 "initial_scalar_lookups": [{"root": "values", "binding": "scalar", "column": "v"}]},
+            ])
+            for wrong in (nullable, different_join, replace(scalar_rows, predicate=Expr("exists", (col("v"),)))):
+                slot, = bundle.verify_scalar_lookup_bound(((lazy, substitute(eager, wrong)),), 10**18)
+                self.assertFalse(slot["proved"])
+                self.assertIsNone(slot["initial_scalar_lookups"])
         # A zero-limit main result can cancel its IN producer.
         zero = Limit("zero", member.id, Expr("literal", result_type="Uint64", nullable=False, value=0), None, "undefined")
         self.assertFalse(proves(replace(left, plan=replace(left.plan, nodes=(*left.plan.nodes, zero), root=zero.id)), right))

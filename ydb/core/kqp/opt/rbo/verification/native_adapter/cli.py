@@ -41,10 +41,11 @@ def archive_digest(path):
 
 def main(arguments=None):
     arguments = list(sys.argv[1:] if arguments is None else arguments)
-    if arguments[:1] == ["verify-group-bound"]:
+    if arguments[:1] in (["verify-group-bound"], ["verify-scalar-lookups"]):
         from functools import partial
-        from .endpoints import check_group_bound
-        return check_group_bound(arguments[1:], partial(load_for_verification, endpoint=True))
+        from .endpoints import check_input_condition
+        return check_input_condition(arguments[1:], partial(load_for_verification, endpoint=True),
+                                     scalar_lookups=arguments[0] == "verify-scalar-lookups")
     if arguments[:1] == ["find-scalar-input"]:
         from functools import partial
         from .scalar_diagnostic import main as find
@@ -64,6 +65,8 @@ def main(arguments=None):
     inspect.add_argument("input", type=Path)
     commands.add_parser("verify", help="compare two native archives under the original logical observation")
     commands.add_parser("verify-endpoint", help="compare a logical initial archive with a routed final archive")
+    commands.add_parser("verify-group-bound", help="prove endpoints subject to a limit per Initial aggregate group")
+    commands.add_parser("verify-scalar-lookups", help="prove endpoints when each reported Initial scalar lookup returns at most one row")
     commands.add_parser("find-scalar-input", help="find a concrete replay candidate for a final scalar cardinality guard")
     convert = commands.add_parser("lower", help="lower reviewed operators and captured execution routes")
     convert.add_argument("input", type=Path)

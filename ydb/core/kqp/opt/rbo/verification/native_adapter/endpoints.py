@@ -52,23 +52,27 @@ def load_capture(path, load_endpoint):
         raise SnapshotError(f"{path}: {error}") from error
 
 
-def check_group_bound(arguments, load_endpoint):
+def check_input_condition(arguments, load_endpoint, *, scalar_lookups):
     from rbo_verifier.bounds import bound_json, resolve_table_bounds
-    from rbo_verifier.bundle import _union_catalog, verify_group_bound
+    from rbo_verifier.bundle import _union_catalog, verify_group_bound, verify_scalar_lookup_bound
     from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions
     from rbo_verifier.stages import TASKS
 
-    parser = argparse.ArgumentParser(description="Check all result slots assuming a limit on rows per Initial aggregate group")
+    parser = argparse.ArgumentParser(description="Check all result slots subject to the reported Initial row limits")
     parser.add_argument("--capture", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=2)
-    parser.add_argument("--max-group-rows", type=int, required=True)
+    if not scalar_lookups:
+        parser.add_argument("--max-group-rows", type=int, required=True)
     parser.add_argument("--construction-timeout-ms", type=int, default=10000)
     add_input_restrictions(parser)
     options = parser.parse_args(arguments)
-    report = {"scope": "buffered_results_with_initial_group_limit", "max_initial_group_rows": options.max_group_rows,
-              "row_bound": options.rows, "task_bound": TASKS}
+    if scalar_lookups:
+        report = {"scope": "buffered_results_with_initial_scalar_lookup_limit", "max_initial_scalar_rows": 1}
+    else:
+        report = {"scope": "buffered_results_with_initial_group_limit", "max_initial_group_rows": options.max_group_rows}
+    report.update(row_bound=options.rows, task_bound=TASKS)
     try:
-        if min(options.rows, options.max_group_rows) < 0 or options.construction_timeout_ms <= 0:
+        if options.rows < 0 or (not scalar_lookups and options.max_group_rows < 0) or options.construction_timeout_ms <= 0:
             raise ValueError("row bounds must be nonnegative and construction timeout positive")
         with _construction_deadline(options.construction_timeout_ms):
             pairs, metadata = load_capture(options.capture, load_endpoint)
@@ -76,10 +80,13 @@ def check_group_bound(arguments, load_endpoint):
             bound = resolve_table_bounds(options.rows, options.table_rows, _union_catalog(pairs), options.integer_range,
                                          options.determines, options.max_text_bytes, options.max_key_rows)
             report.update(bound_json(bound))
-            slots = verify_group_bound(pairs, bound, options.max_group_rows)
+            slots = (verify_scalar_lookup_bound(pairs, bound) if scalar_lookups
+                     else verify_group_bound(pairs, bound, options.max_group_rows))
             report["results"] = slots
             report["status"] = "VERIFIED_BOUNDED_CONDITIONAL" if all(s["proved"] for s in slots) else "UNKNOWN"
+            if scalar_lookups and all(s["initial_scalar_lookups"] == [] for s in slots):
+                report["status"] = "VERIFIED_BOUNDED"
     except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
         report.update(status="UNKNOWN", reason=str(error))
     print(json.dumps(report, sort_keys=True))
-    return 0 if report["status"] == "VERIFIED_BOUNDED_CONDITIONAL" else 2
+    return 0 if report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL"} else 2

@@ -9,7 +9,7 @@ from .bounds import table_rows
 from .subquery_congruence import grouped_scalar_filters, restricted_membership
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection, ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
-    _conjuncts, _plan_descendants, column_shard_routes, plan_node_inputs, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
+    _conjuncts, _plan_descendants, column_shard_routes, plan_node_inputs, snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .types import INTEGER_TYPES, STRING_TYPES, is_ordered_type, shuffle_key_type
@@ -525,6 +525,113 @@ def bounded_scalar_guards(snapshot, guards, row_bound):
             return False
     analyze_validated(validated)
     return True
+
+
+def _closed_lookup(snapshot, nodes, root, column):
+    """Extract a deterministic lookup whose evaluation cannot itself fail."""
+    ids = _plan_descendants(nodes, root)
+    if any(ids.intersection(s.consumers) for s in snapshot.plan.subplans):
+        return None
+    for key in ids:
+        node = nodes[key]
+        if isinstance(node, Project):
+            if node.logical_window or any(c.require_total or c.error_on_null or c.require_at_most_one is not None
+                                          for c in node.columns):
+                return None
+        elif isinstance(node, Aggregate):
+            if not (node.distinct_all or node.keys and not node.aggregates):
+                return None
+        elif isinstance(node, Scan):
+            if node.pushed_limit is not None:
+                return None
+        elif not isinstance(node, (EmptySource, Filter)):
+            return None
+    fragment = _subtree(replace(snapshot, plan=replace(snapshot.plan, subplans=())), nodes, root, (column,))
+    for expr in snapshot_expressions(fragment):
+        if expr.kind in {"add", "sub", "mul"} and expr.result_type in INTEGER_TYPES:
+            continue
+        if expr.kind not in {"column", "literal", "null", "bound", "parameter", "if", "if_present", "exists",
+                             "and", "or", "not", "eq", "lt", "lte", "gt", "gte", "in"}:
+            return None
+    return fragment
+
+
+def prove_scalar_lookup_bound(before, after, row_bound):
+    """Return the Initial scalar lookups required to have at most one row, or None if unproved."""
+    if proves_endpoint(before, after, row_bound):
+        return []
+    left, right = before.snapshot, after.snapshot
+    candidate = _logical_endpoint(right, after.schemas, row_bound=row_bound)
+    if candidate is None:
+        return None
+    inputs = []
+    original = left.plan.node_map()
+    for sub in left.plan.subplans:
+        if isinstance(sub, ScalarSubplan) and not sub.dependencies:
+            lookup = _closed_lookup(left, original, sub.root, sub.output.column)
+            if lookup is not None:
+                inputs.append((sub, lookup))
+    if not inputs:
+        return None
+
+    nodes = candidate.plan.node_map()
+    physical = right.plan.node_map()
+    schemas = ValidatedPlan(candidate).schemas
+    matches = {}
+    for node in nodes.values():
+        if not isinstance(node, Project) or physical.get(node.id) != node:
+            continue
+        for column in node.columns:
+            if column.require_at_most_one is None:
+                continue
+            counted = _counted_scalar(nodes, node, column, schemas)
+            if counted is None:
+                continue
+            group, sole = counted
+            target = _closed_lookup(candidate, nodes, group.input, sole.input)
+            if target is None:
+                continue
+            for sub, lookup in inputs:
+                if sole.output_type == sub.output.type and proven_observation(
+                    lookup, target, before_evaluation=True, row_bound=row_bound,
+                    schemas=(before.schemas, schemas), preserve_scan_order=False,
+                ) == "bag":
+                    matches[node.id, column.output] = sub
+                    break
+    if not matches:
+        return None
+
+    # On a zero-or-one bag, MIN yields exactly the scalar value (including
+    # NULL for no rows) and COUNT cannot fail the matched physical Ensure.
+    # Leave unrelated lookups and guards intact for the full endpoint proof.
+    aggregates = []
+    descriptors = []
+    premises = []
+    for sub in left.plan.subplans:
+        if sub in matches.values():
+            premises.append({"binding": sub.binding, "root": sub.root, "column": sub.output.column})
+            name = "$lookup_min." + sub.binding
+            if name in original:
+                return None
+            value = sub.output.column
+            trait = AggregateTrait(value, "min", value, sub.output.type, True, False, False)
+            aggregates.append(Aggregate(name, sub.root, (), (trait,), "undefined", False))
+            sub = replace(sub, root=name, output=replace(sub.output, nullable=True))
+        descriptors.append(sub)
+    checked = tuple(replace(n, columns=tuple(
+        replace(c, require_at_most_one=None) if (n.id, c.output) in matches else c for c in n.columns
+    )) if isinstance(n, Project) else n for n in right.plan.nodes)
+    try:
+        lhs = ValidatedPlan(replace(left, plan=replace(left.plan, nodes=left.plan.nodes + tuple(aggregates),
+                                                      subplans=tuple(descriptors))))
+        rhs = ValidatedPlan(replace(right, plan=replace(right.plan, nodes=checked)))
+    except SnapshotError:
+        return None
+    if not proves_endpoint(lhs, rhs, row_bound):
+        return None
+    analyze_validated(before)
+    analyze_validated(after)
+    return premises
 
 
 def _returned_binding(left):
