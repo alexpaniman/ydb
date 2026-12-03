@@ -241,6 +241,10 @@ class EndpointCongruenceTest(unittest.TestCase):
             lazy = substitute(left, emptied)
             eager = substitute(right, emptied)
             self.assertFalse(proves(lazy, eager))
+            guards = [(checked, checked.columns[0])]
+            for lhs, rhs, expected in ((left, right, True), (lazy, eager, False)):
+                self.assertEqual(physical_congruence.scalar_guards_match_demanded_errors(
+                    ValidatedPlan(lhs), ValidatedPlan(rhs), guards, 10**18), expected)
             slots = bundle.verify_scalar_lookup_bound(((left, right), (lazy, eager)), 10**18)
             self.assertEqual(slots, [
                 {"result_ordinal": 0, "proved": True, "initial_scalar_lookups": []},

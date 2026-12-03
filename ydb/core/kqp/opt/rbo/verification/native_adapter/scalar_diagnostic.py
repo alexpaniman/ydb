@@ -8,34 +8,43 @@ import sys
 
 from rbo_verifier import smt
 from rbo_verifier.bounds import bound_json, resolve_table_bounds, table_rows
-from rbo_verifier.bundle import _union_catalog, build_scalar_guard_search
+from rbo_verifier.bundle import _prepare_bundle, _union_catalog, build_scalar_guard_search
 from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions
 from rbo_verifier.ir import PointLookup, Project, ScalarSubplan, Scan, _plan_descendants
-from rbo_verifier.physical_congruence import bounded_scalar_guards
+from rbo_verifier.physical_congruence import bounded_scalar_guards, scalar_guards_match_demanded_errors
 from rbo_verifier.stages import TASKS
 from rbo_verifier.verify import SolverError, VerificationError, decode_model_inputs, query_diagnostic_obligations
 
 from .endpoints import load_capture
 
 
+def _guarded_columns(plan):
+    return [(n, c) for n in plan.nodes if isinstance(n, Project)
+            for c in n.columns if c.require_at_most_one is not None]
+
+
 def _search_bounds(pairs, tables, bound):
+    def sources(plan, roots):
+        catalog = plan.table_map()
+        nodes = plan.plan.node_map()
+        for root in roots:
+            subtree = (nodes[k] for k in _plan_descendants(nodes, root))
+            names = {catalog[n.table].derived_from or n.table for n in subtree if isinstance(n, (Scan, PointLookup))}
+            if names:
+                yield tuple(sorted(names))
+
+    guard_tables = set()
     subplan_tables = set()
-    for left, _ in pairs:
-        nodes = left.plan.node_map()
-        catalog = left.table_map()
-        for sub in left.plan.subplans:
-            if isinstance(sub, ScalarSubplan):
-                sources = set()
-                for node_id in _plan_descendants(nodes, sub.root):
-                    node = nodes[node_id]
-                    if isinstance(node, (Scan, PointLookup)):
-                        sources.add(catalog[node.table].derived_from or node.table)
-                if sources:
-                    subplan_tables.add(tuple(sorted(sources)))
+    for left, right in pairs:
+        guard_tables.update(sources(right, {n.input for n, _ in _guarded_columns(right.plan)}))
+        subplan_tables.update(sources(left, (s.root for s in left.plan.subplans if isinstance(s, ScalarSubplan))))
     base = {t.name: table_rows(bound, t) for t in tables if not t.derived_from}
     tried = set()
-    for sources in sorted(subplan_tables, key=lambda s: (len(s), s)) or [tuple(base)]:
-        caps = {name: min(2, n) if name in sources else 0 for name, n in base.items()}
+    # A failing guard needs rows from its own producer. Try those sparse
+    # databases before unrelated scalar subqueries, then the full domain.
+    ordered = sorted(guard_tables | subplan_tables, key=lambda s: (s not in guard_tables, len(s), s))
+    for source_tables in ordered or [tuple(base)]:
+        caps = {name: min(2, n) if name in source_tables else 0 for name, n in base.items()}
         key = tuple(caps.values())
         if caps != base and key not in tried:
             yield replace(bound, caps=caps)
@@ -45,15 +54,22 @@ def _search_bounds(pairs, tables, bound):
 
 def find_inputs(pairs, tables, bound, solver, timeout_ms, construction_ms):
     report = {"scope": "scalar_cardinality_replay_input", **bound_json(bound), "task_bound": TASKS, "attempts": []}
-    guarded = [(right, [(n, c) for n in right.plan.nodes if isinstance(n, Project)
-                        for c in n.columns if c.require_at_most_one is not None]) for _, right in pairs]
-    guarded = [(right, guards) for right, guards in guarded if guards]
+    guarded = {i: guards for i, (_, right) in enumerate(pairs) if (guards := _guarded_columns(right.plan))}
     if not guarded:
         return {**report, "status": "NO_FINAL_GUARD"}
     try:
         with _construction_deadline(construction_ms):
-            if all(bounded_scalar_guards(plan, guards, bound) for plan, guards in guarded):
-                return {**report, "status": "NO_CANDIDATE", "proof_method": "scalar_guard_cardinality"}
+            _, validated, _, _ = _prepare_bundle(pairs, bound, smt.Script())
+            method = "scalar_guard_cardinality"
+            for index, guards in guarded.items():
+                before, after = validated[index]
+                if bounded_scalar_guards(after.snapshot, guards, bound):
+                    continue
+                if not scalar_guards_match_demanded_errors(before, after, guards, bound):
+                    break
+                method = "scalar_guard_matches_initial_error"
+            else:
+                return {**report, "status": "NO_CANDIDATE", "proof_method": method}
     except (_ConstructionTimeout, ValueError):
         pass
     for search in _search_bounds(pairs, tables, bound):
