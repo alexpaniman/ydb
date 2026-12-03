@@ -468,6 +468,9 @@ private:
                 const auto& read = static_cast<const TOpRead&>(source);
                 fields["storage_type"] = static_cast<ui32>(read.StorageType);
                 fields["sort_direction"] = static_cast<ui32>(read.SortDir);
+                if (read.RequireSortedRead) {
+                    fields["require_sorted_read"] = true;
+                }
                 fields["table_identity"] = NJson::TJsonValue(NJson::JSON_NULL);
                 try { fields["table_identity"] = TableReference(read, Cluster).Identity; }
                 catch (const std::exception& error) { fields["table_error"] = error.what(); complete = false; }
@@ -498,7 +501,7 @@ private:
                     fields["range_point_prefixes"] = PointPrefixes(read.RangeInfo->PointPrefixes);
                 }
                 complete = complete && !read.OlapFilterLambda && !read.Limit && !read.OriginalPredicate &&
-                    !read.RangeInfo && read.SortDir == ESortDir::None &&
+                    !read.RangeInfo && read.SortDir == ESortDir::None && !read.RequireSortedRead &&
                     (read.StorageType == NYql::EStorageType::RowStorage ||
                      read.StorageType == NYql::EStorageType::ColumnStorage);
                 break;

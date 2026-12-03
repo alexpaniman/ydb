@@ -12,7 +12,7 @@ from rbo_verifier.types import (
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
 from . import decimal_states, relational
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
-from .storage import column_range, olap_filter, storage_predicate
+from .storage import check_ordered_reads, column_range, olap_filter, storage_predicate
 from .subplans import Subplans
 from .udfs import UdfCalls
 
@@ -80,6 +80,7 @@ class Lowerer:
         self.endpoint = endpoint
         self.execution = self.raw.get("execution") if endpoint else None
         self.stage_expansions = {}
+        self.read_directions = {}
         self.handlers = DEFAULT_SCALAR_HANDLERS if scalar_handlers is None else scalar_handlers
         self.nodes = {}
         self.schemas = {}
@@ -763,6 +764,18 @@ class Lowerer:
             require(semantic["columns"] == [{"source": unhex(c["column_hex"]), "output": c["id"]}
                                             for c in fields["columns"]], "physical read columns disagree")
             schema = row_type(node["type"])
+            direction = uint(fields["sort_direction"])
+            require(direction in (0, 1, 2) and uint(semantic.get("native_sort_direction", 0)) == direction
+                    and ("native_sort_direction" in semantic) == bool(direction),
+                    "physical read sort direction differs from native operator")
+            if "require_sorted_read" in fields:
+                require(fields["require_sorted_read"] is True and direction, "invalid sorted-read requirement")
+            if direction:
+                semantic = dict(semantic)
+                self.read_directions[node_id] = semantic.pop("native_sort_direction")
+                roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
+                limit = self.scalar(roles["limit"], None, {}).expression if roles["limit"] is not None else None
+                require(limit == semantic["pushed_limit"], "ordered read limit differs from native expression")
             if semantic.get("predicate") is not None:
                 semantic = {**semantic, "predicate": storage_predicate(semantic["predicate"], schema)}
             if "native_olap_filter" in semantic:
@@ -989,6 +1002,12 @@ class Lowerer:
         # The existing strict IR validator is a second check on every resulting
         # type, symbol, catalog fact, and operator combination.
         validated, inferred = parse_snapshot_with_schemas(snapshot)
+        if self.read_directions:
+            check_ordered_reads(validated, self.read_directions)
+            for node_id in self.read_directions:
+                self.nodes[node_id]["pushed_limit"] = None
+            if parsed:
+                validated, inferred = parse_snapshot_with_schemas(snapshot)
         # A final aggregate's recorded type can remain optional after the
         # physical builder's coalesce or checked unwrap. Follow those outputs
         # through operators that preserve non-null values.

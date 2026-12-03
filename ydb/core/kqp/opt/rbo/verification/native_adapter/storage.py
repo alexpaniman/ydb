@@ -2,9 +2,52 @@
 
 import re
 
+from rbo_verifier.ir import Sort, plan_node_inputs
 from rbo_verifier.types import INTEGER_TYPES, STRING_TYPES, integer_bounds
 from .archive import keys, require, uint, unhex
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
+
+
+def check_ordered_reads(snapshot, directions):
+    """Prove that the next local sort absorbs each ordered ColumnShard prefix."""
+    graph = snapshot.stage_graph
+    owners = {node: stage for stage in graph.stages for node in stage.nodes}
+    consumers = {node: [] for node in directions}
+    for node in snapshot.plan.nodes:
+        for child in plan_node_inputs(node):
+            if child in consumers:
+                consumers[child].append(node)
+    nodes = snapshot.plan.node_map()
+    tables = snapshot.table_map()
+
+    def total(expr):
+        return expr.kind in {"column", "literal", "null", "eq", "ne", "lt", "lte", "gt", "gte", "in",
+                             "and", "or", "not", "exists"} and all(total(arg) for arg in expr.args)
+
+    for node_id, direction in directions.items():
+        scan = nodes[node_id]
+        stage = owners[node_id]
+        parents = consumers[node_id]
+        require(scan.storage == stage.source_storage == "column" and len(parents) == 1
+                and isinstance(parents[0], Sort) and owners[parents[0].id] is stage
+                and all(out.node != node_id for out in stage.outputs),
+                "ordered read requires a single direct task-local sort")
+        sort = parents[0]
+        table = tables[scan.table]
+        aliases = {c.output: c.source for c in scan.columns}
+        key = table.primary_key
+        columns = table.column_map()
+        require(key and all(columns[k].type in INTEGER_TYPES and not columns[k].nullable for k in key)
+                and tuple(aliases.get(o.column) for o in sort.order[:len(key)]) == key
+                and all(o.ascending == (direction == 1) for o in sort.order[:len(key)]),
+                "ordered read and sort must agree on the complete required integer primary key")
+        # A row outside its shard's first J has at least J better rows in the
+        # same task. It cannot reach the local top K when J >= K, even when
+        # several shards feed one task. The full primary key excludes ties.
+        limit = scan.column_items_limit
+        require(limit is None or (sort.limit is not None and sort.limit.value <= limit.value),
+                "ordered shard prefix is smaller than the task-local sort requires")
+        require(scan.predicate is None or total(scan.predicate), "ordered read predicate may fail")
 
 
 def column_range(reader, node, scan, table):
@@ -12,7 +55,7 @@ def column_range(reader, node, scan, table):
     fields = node["fields"]
     keys(fields, {"storage_type", "sort_direction", "table_identity", "columns", "has_range_info",
                   "range_key_columns_hex", "range_used_prefix_len", "range_point_prefix_len", "range_expected_max_ranges",
-                  "range_main_table_hex", "range_point_prefixes"})
+                  "range_main_table_hex", "range_point_prefixes"}, {"require_sorted_read"})
     require(fields["storage_type"] == 2 and fields["has_range_info"] is True, "expected a ranged column read")
     key = table.get("primary_key")
     require(isinstance(key, list) and key and uint(fields["range_used_prefix_len"]) == 1
