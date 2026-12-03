@@ -827,6 +827,17 @@ constants. The remaining lookups can still bound row counts. Repeated copies
 of a fixed quantity then use the constant-input AVG and variance rules with
 the bound on contributors to that group.
 
+The coefficient filter can also discard a group with one repeated integer
+through 2^50 contributors, including full-width Int64 quantities. Rounded
+partial weighted means can give this group a nonzero sample deviation.
+For a positive converted quantity $x$, each child mean of size $k$
+has absolute error at most $8(k-1)2^{-53}x$. The squared errors entering
+the variance merge have weights $ab/(a+b)$ for children of sizes $a,b$.
+The identity $(a+b)^3-a^3-b^3=3ab(a+b)$ bounds their accumulated effect
+over every reduction tree. After rounding, the coefficient stays below one.
+The same proof requires the AVG denominator and sample deviation to use the
+same input, and every observation of the group to pass the rejecting filter.
+
 A self-join can further restrict an observable group if the partner must
 come from a different group of the same input. A reserve within a capped
 key requires evidence that both groups share that key. For Q39 the join
