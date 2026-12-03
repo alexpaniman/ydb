@@ -1,0 +1,22 @@
+UPSERT INTO `/Root/test/ds/warehouse` (w_warehouse_sk, w_warehouse_id, w_warehouse_name) VALUES
+    (1l, "AAAAAAAABAAAAAAA"u, "Conventional childr"u);
+UPSERT INTO `/Root/test/ds/item` (i_item_sk, i_item_id) VALUES
+    (1111l, "AAAAAAAAHFEAAAAA"u);
+UPSERT INTO `/Root/test/ds/date_dim` (d_date_sk, d_date_id, d_year, d_moy) VALUES
+    (2450906l, "AAAAAAAAKNFGFCAA"u, 1998l, 4l),
+    (2450913l, "AAAAAAAABOFGFCAA"u, 1998l, 4l),
+    (2450920l, "AAAAAAAAIOFGFCAA"u, 1998l, 4l),
+    (2450927l, "AAAAAAAAPOFGFCAA"u, 1998l, 4l),
+    (2450941l, "AAAAAAAANPFGFCAA"u, 1998l, 5l),
+    (2450948l, "AAAAAAAAEAGGFCAA"u, 1998l, 5l),
+    (2450955l, "AAAAAAAALAGGFCAA"u, 1998l, 5l),
+    (2450962l, "AAAAAAAACBGGFCAA"u, 1998l, 5l);
+UPSERT INTO `/Root/test/ds/inventory` (inv_date_sk, inv_item_sk, inv_warehouse_sk, inv_quantity_on_hand) VALUES
+    (2450906l, 1111l, 1l, 103l),
+    (2450913l, 1111l, 1l, 968l),
+    (2450920l, 1111l, 1l, 619l),
+    (2450927l, 1111l, 1l, 24l),
+    (2450941l, 1111l, 1l, 23l),
+    (2450948l, 1111l, 1l, 929l),
+    (2450955l, 1111l, 1l, NULL),
+    (2450962l, 1111l, 1l, NULL);
