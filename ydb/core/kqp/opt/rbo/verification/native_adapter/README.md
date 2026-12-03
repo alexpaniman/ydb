@@ -322,6 +322,10 @@ every attempt. The output records the capture hashes, both bounds and attempts.
 * `CANDIDATE` includes the database under `candidate.witness` and any parameter values.
   Execute both optimizer modes on this input to establish the client-visible outcome.
   A producer can be lazy, and a query may fail first for a different reason.
+  Each attempt reports its Initial filter order. The search tries the captured
+  consumer first. For a comparison with an uncorrelated scalar, it can also
+  try evaluating independent AND conjuncts first. This replay hypothesis lets
+  an empty probe skip the scalar. Only the diagnostic uses this alternative order.
 * `NO_CANDIDATE` means the diagnostic condition is unsatisfiable at the full
   requested bounds. A validated COUNT/MIN lookup can establish this directly
   if its input holds at most one row. The diagnostic can also prove that
