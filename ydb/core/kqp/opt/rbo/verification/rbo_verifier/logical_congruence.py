@@ -1653,8 +1653,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                                 group_limits[shape] = initial_group_limit
                             if record_moment_inputs and snapshot.semantic_mode is not None:
                                 moment_inputs.update((shape, source.columns[t.input], t.function, t.state.source_type)
-                                                    for t in node.aggregates if integral_average_input(t)
-                                                    or include_deviation and integral_deviation_input(t))
+                                                     for t in node.aggregates if integral_average_input(t)
+                                                     or include_deviation and integral_deviation_input(t))
                     # The other endpoint needs the identical bag *and* keys,
                     # including predicates, aliases and repeated occurrences.
                     assumed_maximum = group_limits.get(shape) if group_limits is not None else None

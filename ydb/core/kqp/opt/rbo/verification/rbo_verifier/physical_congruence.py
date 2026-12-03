@@ -8,7 +8,8 @@ from .analysis import ValidatedPlan, _order_insensitive_limits, _project_effects
 from .bounds import table_rows
 from .subquery_congruence import grouped_scalar_filters, restricted_membership
 from .ir import (
-    RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection, ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
+    RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
+    ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
     _conjuncts, _plan_descendants, column_shard_routes, plan_node_inputs, snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
@@ -395,7 +396,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
 def _subtree(snapshot, nodes, root, output):
     keep = _plan_descendants(nodes, root)
     return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(n for n in snapshot.plan.nodes if n.id in keep),
-                                         root=root, output=tuple(output)))
+                                          root=root, output=tuple(output)))
 
 
 def _window_join(snapshot, schemas, join, nodes, row_bound):
@@ -425,7 +426,7 @@ def _window_join(snapshot, schemas, join, nodes, row_bound):
     right_keys = tuple(k.right for k in join.keys)
     detail = schemas[join.left]
     inputs = schemas[group.input]
-    if any(detail[l].value_type != inputs[r].value_type for l, r in zip(left_keys, right_keys)):
+    if any(detail[lhs].value_type != inputs[rhs].value_type for lhs, rhs in zip(left_keys, right_keys)):
         return None
     right = _subtree(snapshot, nodes, group.input, (*right_keys, trait.input))
     left = _subtree(snapshot, nodes, join.left, left_keys)
@@ -444,7 +445,7 @@ def _window_join(snapshot, schemas, join, nodes, row_bound):
         window = Expr("window_" + trait.function, result_type=trait.output_type, nullable=True,
                       window_input=value, partition_by=left_keys)
         outputs = [Projection(name, Expr("column", column=name)) for name in detail]
-        outputs.extend(Projection(r, Expr("column", column=l)) for l, r in zip(left_keys, right_keys))
+        outputs.extend(Projection(rhs, Expr("column", column=lhs)) for lhs, rhs in zip(left_keys, right_keys))
         outputs.append(Projection(trait.output, window))
         return Project(join.id, join.left, tuple(outputs), False)
     return None
@@ -623,7 +624,7 @@ def prove_scalar_lookup_bound(before, after, row_bound):
     )) if isinstance(n, Project) else n for n in right.plan.nodes)
     try:
         lhs = ValidatedPlan(replace(left, plan=replace(left.plan, nodes=left.plan.nodes + tuple(aggregates),
-                                                      subplans=tuple(descriptors))))
+                                                       subplans=tuple(descriptors))))
         rhs = ValidatedPlan(replace(right, plan=replace(right.plan, nodes=checked)))
     except SnapshotError:
         return None
@@ -958,7 +959,7 @@ def _split_scalar_group(left, right, left_factor, right_factor, row_bound):
         return False
     aliases = dict(zip(right_output, left_output))
     initial_traits = {t.output: t for t in initial.aggregates}
-    if (len(right_output) != len(left_output) or any(aliases[r] != l for l, r in zip(left_output, right_output))
+    if (len(right_output) != len(left_output) or any(aliases[rhs] != lhs for lhs, rhs in zip(left_output, right_output))
             or set(aliases) != {t.output for t in final.aggregates} or set(aliases.values()) != set(initial_traits)
             or len(aliases) != len(initial_traits)):
         return False
@@ -1110,7 +1111,7 @@ def _split_scalar_groups(before, after, row_bound):
         keep = _plan_descendants(left_nodes, group.id)
         left_plan = replace(left.plan, root=group.id, output=columns, nodes=tuple(n for n in left.plan.nodes if n.id in keep))
         if not _split_scalar_group(replace(left, plan=left_plan), replace(right, plan=right_plan, stage_graph=subgraph),
-                                   initial[positions], final[positions], row_bound):
+                                   (group, columns), (root, output), row_bound):
             return False
     tasks = stage_task_counts(right)
     return (all(tasks[s.id] == 1 for s in graph.stages if s.id not in consumed)

@@ -39,6 +39,7 @@ def temporal_arithmetic(operation: str, left: str, right: str) -> tuple[str, boo
         return (right, True) if operation == "add" else None
     return ("Interval", False) if operation == "sub" else None
 
+
 INTEGER_TYPES = frozenset(
     {
         "Int8",

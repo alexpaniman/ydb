@@ -91,9 +91,9 @@ def _union_catalog(pairs: tuple[SnapshotPair, ...]) -> tuple[Table, ...]:
     for before, _ in pairs:
         for table in before.tables:
             if table.name in tables and (tables[table.name].unique_keys != table.unique_keys
-                                          or tables[table.name].derived_from != table.derived_from
-                                          or tables[table.name].primary_key != table.primary_key
-                                          or tables[table.name].uniform_column_shard_keys != table.uniform_column_shard_keys):
+                                         or tables[table.name].derived_from != table.derived_from
+                                         or tables[table.name].primary_key != table.primary_key
+                                         or tables[table.name].uniform_column_shard_keys != table.uniform_column_shard_keys):
                 raise VerificationError(f"bundle table {table.name!r} has conflicting unique keys")
             tables[table.name] = table
             merged = columns.setdefault(table.name, {})
@@ -208,7 +208,7 @@ def verify_average_inputs(pairs, row_bound, *, include_deviation=False):
                             entry["function"] = function
                         inputs.append(entry)
             proved = bool(inputs) and proves_endpoint(left, right, row_bound, exact_avg_inputs=not include_deviation,
-                                                       exact_moment_inputs=include_deviation)
+                                                      exact_moment_inputs=include_deviation)
         label = "initial_moment_inputs" if include_deviation else "initial_average_inputs"
         slots.append({"result_ordinal": index, "proved": proved, label: inputs})
     return slots

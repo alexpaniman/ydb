@@ -887,7 +887,7 @@ def _build_problem(
     # query's sequence observation, justified here by the private certificate.
     if text_size_exclusions:
         soundness_exclusions.append(MismatchBranch("text_result_size", smt.or_(*text_size_exclusions),
-                                                  "a text result may exceed the size limit"))
+                                                   "a text result may exceed the size limit"))
     problem = _finish_problem(
         script, database.witness, mismatch, soundness_exclusions, scalar.semantic_mode,
         abstract_integral_average=scalar.uses_abstract_integral_average,
@@ -986,6 +986,7 @@ def query_solver(
         else timeout_ms
     )
     budget = _SolverBudget.start(effective_timeout)
+
     def values_with_text_inputs(timeout):
         values = requested(timeout) if callable(requested) else requested
         bounded = (term for present, missing, value, _ in problem.script.bounded_text_inputs

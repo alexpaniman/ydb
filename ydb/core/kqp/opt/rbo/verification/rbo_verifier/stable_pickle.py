@@ -12,11 +12,13 @@ from .types import STABLE_PICKLE_TYPES
 
 TYPES = STABLE_PICKLE_TYPES
 
+
 @dataclass(frozen=True)
 class Functions:
     encode: smt.Function
     null: smt.Function
     value: smt.Function
+
 
 class Kernel:
     def __init__(self, script):

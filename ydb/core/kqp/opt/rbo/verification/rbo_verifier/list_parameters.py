@@ -99,7 +99,7 @@ def prepare_witnesses(script: smt.Script, parameters: Mapping[str, ListParameter
                 # budget; the internal UF identifier is short and unique.
                 alias = script.fresh_constant(f"list:{parameter.membership.name}:rank:{rank}", smt.BOOL)
                 script.assert_global(smt.eq(alias, smt.and_(parameter.has_non_null,
-                                                          parameter.membership(smt.int_value(rank)))))
+                                                            parameter.membership(smt.int_value(rank)))))
                 aliases.append(alias)
             parameter.rank_values = tuple(aliases)
         elif len(parameter.rank_values) != len(ranks):
