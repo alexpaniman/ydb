@@ -1,0 +1,10 @@
+UPSERT INTO `/Root/test/ds/date_dim` (d_date_sk, d_date_id, d_year, d_month_seq) VALUES
+(1l, "d"u, 1998l, 1212l);
+UPSERT INTO `/Root/test/ds/item` (i_item_sk, i_item_id, i_product_name, i_brand, i_class, i_category) VALUES
+(1l, "i"u, "p"u, "b"u, "c"u, "t"u);
+UPSERT INTO `/Root/test/ds/inventory` (inv_date_sk, inv_item_sk, inv_warehouse_sk, inv_quantity_on_hand) VALUES
+(1l, 1l, 3l, 4503599627370497l),
+(1l, 1l, 35l, 4503599627370497l),
+(1l, 1l, 43l, 4503599627370497l),
+(1l, 1l, 18l, 4503599627370497l),
+(1l, 1l, 32l, 4503599627370497l);

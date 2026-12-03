@@ -1435,6 +1435,28 @@ output on that input. Both native runs matched all 3,033 rows in the first
 result and all 125 in the second byte-for-byte. The combined result SHA-256
 was `79aec3ed911424f3862c46db0d78f51ea28cbd95aefe5636a6c78bf0094ebd4c`.
 
+## The remaining one-million-row proof obligations
+
+After rebasing onto `733da37e48c7`, 372 of the 386 new-RBO benchmark
+captures proved through one million rows per table without additional
+input facts. Small native executions of 13 of the other 14 exhibited a
+visible result or error difference. The verifier compares complete
+buffered outputs including binary64 values and error outcomes.
+
+| Queries | Rebased native observation |
+|---|---|
+| TPC-DS Q7, Q13, Q17, Q22, Q26, Q27, Q35, Q85 | Changing shuffle elimination changed returned binary64 values on each query's five-contributor fixture. |
+| ClickBench Q4 | With the same three rows, configuration and 16 shards, new RBO returned both 3002399751580330.5 and 3002399751580331.5 across three executions. |
+| TPC-DS Q39 | Six inventory rows put item 101 on opposite sides of the second statement's April filter in paired executions. |
+| TPC-DS Q6, Q14, Q54 | With two matching date rows and empty sales, each raised a scalar-cardinality error under new RBO and completed under legacy. One matching date was a successful control in both modes. |
+| TPC-DS Q84 | Both optimizers returned the same 100 rows. With 11 customers and ten matching returns, a native trace counted 110 complete names formed under new RBO and 100 under legacy. An error on the original SQL remains unconfirmed. |
+
+These are observed execution outcomes. Floating-point variation also
+occurs between executions with identical optimizer settings. The scalar
+witnesses compare successful completion with a query error. All 14
+captures have conditional proofs that state the required input facts.
+[Native replay instructions](runtime_ut/README.md)
+
 ## Q17 on TPC-DS SF1 sales and returns
 
 The vendored generator produced 2,880,404 store sales, 287,514 store

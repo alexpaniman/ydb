@@ -152,6 +152,12 @@ The May quantities have exact coefficient of variation 1. In one pair the
 enabled configuration returned one row in the first result and the disabled
 configuration returned zero. A repeat on the same seed returned one in both.
 
+The same replay accepts `q7`, `q22`, `q26`, `q27` and `q85` with their
+default seeds. Each has five qualifying integral quantities of 2⁵² + 1 in
+the benchmark's AVG. A paired run returned 4503599627370498 with shuffle
+elimination enabled and 4503599627370497 with it disabled. Q22 and Q27
+return several groups. Look at the AVG column in the saved result files.
+
 To exercise the second Q39 result, pass
 `--seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q39_second_threshold_seed.yql`
 to the same replay. Four April quantities have mean 132 and exact sample

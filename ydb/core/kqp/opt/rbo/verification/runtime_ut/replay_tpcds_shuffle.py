@@ -92,8 +92,9 @@ def run(work, query, enabled, seed=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("query", choices=("q13", "q13-positive", "q17", "q17-threshold", "q35", "q39",
-                                          "inventory-variance", "clickbench-avg-threshold"))
+    parser.add_argument("query", choices=("q7", "q13", "q13-positive", "q17", "q17-threshold", "q22",
+                                          "q26", "q27", "q35", "q39", "q85", "inventory-variance",
+                                          "clickbench-avg-threshold"))
     parser.add_argument("output", type=Path, help="new directory for both plans, full results and logs")
     parser.add_argument("--seed", type=Path, help="use these benchmark table UPSERTs in both runs")
     options = parser.parse_args()

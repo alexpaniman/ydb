@@ -1,0 +1,14 @@
+UPSERT INTO `/Root/test/ds/date_dim` (d_date_sk, d_date_id, d_year, d_month_seq) VALUES
+(1l, "d"u, 1998l, 1212l);
+UPSERT INTO `/Root/test/ds/customer_demographics` (cd_demo_sk, cd_gender, cd_marital_status, cd_education_status) VALUES
+(1l, "F"u, "W"u, "Primary"u);
+UPSERT INTO `/Root/test/ds/item` (i_item_sk, i_item_id, i_product_name, i_brand, i_class, i_category) VALUES
+(1l, "i"u, "p"u, "b"u, "c"u, "t"u);
+UPSERT INTO `/Root/test/ds/promotion` (p_promo_sk, p_promo_id, p_channel_email) VALUES
+(1l, "p"u, "N"u);
+UPSERT INTO `/Root/test/ds/catalog_sales` (cs_item_sk, cs_order_number, cs_quantity, cs_promo_sk, cs_sold_date_sk, cs_bill_cdemo_sk) VALUES
+(1l, 29l, 4503599627370497l, 1l, 1l, 1l),
+(1l, 59l, 4503599627370497l, 1l, 1l, 1l),
+(1l, 66l, 4503599627370497l, 1l, 1l, 1l),
+(1l, 4l, 4503599627370497l, 1l, 1l, 1l),
+(1l, 20l, 4503599627370497l, 1l, 1l, 1l);
