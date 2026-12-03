@@ -1,0 +1,14 @@
+PRAGMA YqlSelect = 'force';
+
+SELECT s.ss_ticket_number
+FROM `store_sales` AS s
+WHERE s.ss_sold_date_sk IN (
+    SELECT d.d_date_sk
+    FROM `date_dim` AS d
+    WHERE d.d_week_seq = (
+        SELECT x.d_week_seq
+        FROM `date_dim` AS x
+        WHERE x.d_year = 2000l
+    )
+)
+LIMIT 0;

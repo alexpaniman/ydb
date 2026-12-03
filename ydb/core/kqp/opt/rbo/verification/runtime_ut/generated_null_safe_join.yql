@@ -1,0 +1,6 @@
+PRAGMA YqlSelect = 'force';
+
+SELECT l.l_orderkey, n.n_nationkey
+FROM lineitem AS l
+LEFT JOIN nation AS n
+    ON l.l_suppkey IS NOT DISTINCT FROM n.n_regionkey;

@@ -6,6 +6,381 @@ are different evidence. The [archived finding inventory](history/pre-audit-refac
 retains the original observations and fix commits; do not read its milestone
 statuses as fresh results.
 
+## A grouped query with HAVING TRUE fails in new RBO preparation
+
+With two probe rows whose value is 3, the following query returns the group
+`(3, 2)` under the legacy optimizer. New RBO with fallback disabled raises
+`INTERNAL_ERROR` during preparation. The diagnostic points to
+`ProcessAggregationsInHaving` and reports `Invalid number of filters for HAVING.`
+
+```sql
+PRAGMA YqlSelect = 'force';
+SELECT p.val, COUNT(*) AS n FROM probes AS p GROUP BY p.val HAVING TRUE;
+```
+
+The same error reproduced with `HAVING p.val = 3` and three comparisons of
+the grouping key to scalar lookups, including one returning MIN. Four controls
+returned `(3, 2)` in both modes. They used `HAVING COUNT(*) > 0`, a MIN of
+the grouping key in HAVING, a WHERE after grouping, and a WHERE before grouping.
+The failing preparation produced no pair of endpoint snapshots.
+
+## Four identical integers can have a reported sample standard deviation of 0.5
+
+A 16-shard column table contained four copies of the exactly representable
+Int64 value 6,755,399,441,055,746. A filter selected all four rows. Legacy
+YDB returned count 4, identical minimum and maximum, and sample standard
+deviation 0.5. Its second statement returned a group for
+`HAVING STDDEV_SAMPLE(v) > 0.0`. New RBO returned zero and discarded the
+group on that run. Each statement can choose its own aggregation schedule.
+
+In a fresh replay on exactly four input rows, **both optimizers returned
+0.5**. New RBO consumed three partial rows in the first statement. Its
+second statement consumed two and discarded the group. In a separate
+eight-row table, new RBO kept the group for the same HAVING condition
+with four qualifying values and three partial rows.
+Three qualifying copies, one shard, and four copies of the small integer 4
+each returned zero in the controls. Other runs on the same values also
+returned zero. The incorrect output depends on how partial states merge.
+
+The Welford merge computes a count-weighted mean. With this value x,
+combining one copy with two can round the mean to x + 1 in binary64, even
+though the partial squared deviations are both zero. Merging one more x
+then gives squared deviations totaling 0.75. Dividing by 3 and taking the
+square root gives 0.5. The native verifier proves a constant integer case
+through three contributors and requires an exact weighted mean for a
+larger group of nonzero values. [Replay the data and inspect the plans](runtime_ut/README.md#standard-deviation-of-identical-integers)
+
+## A ColumnShard LIMIT of 4,294,967,297 can return just one row
+
+On December 3, a one-shard column table held three distinct IDs. Both
+optimizer modes returned one row for LIMIT 4,294,967,297, two for LIMIT
+4,294,967,298, and all three for LIMIT 4,294,967,296. LIMIT 4,294,967,296
+OFFSET 1 with ORDER BY returned zero rows. The expected result has two rows.
+The one-row result also reproduced without ORDER BY.
+
+The unordered query's Initial RBO tree takes a 64-bit limit over a scan.
+Its Final tree also pushes that limit into the column read. The scan request
+passes ItemsLimit to a constructor taking ui32. A low word of one therefore
+stops that reader after one row. A zero low word disables the storage limit.
+The final Take still uses the original 64-bit count.
+
+The offline verifier previously proved the unordered pair at two rows because
+it modeled the pushed count at full width. With the storage conversion in
+the interpreter, Z3 finds two input rows, `(id, v) = (1, 0), (0, 0)`.
+The SQL admits both IDs. Replaying these exact inputs returned one ID in
+both optimizer modes. Replaying only the first row returned that ID in both.
+[Run the width and zero-low-word controls](runtime_ut/README.md#columnshard-scan-limit-width)
+
+## TPC-DS Q58 and two generated error-demand variants
+
+On the December 3 worktree the original Q58 passed the native endpoint proof
+at 10¹⁸ rows per table. In paired YDB executions with empty sales tables, two
+qualifying dates caused the scalar-cardinality error in both modes. This held
+for equal week numbers, two NULL weeks and a NULL paired with a present week.
+Zero or one qualifying date returned zero rows in both modes. With one
+matching item and one sale per channel, both optimizers returned the same full
+result row with one qualifying date and raised the error with two.
+
+Adding `d_year == 1999l` to all three week membership filters changes when
+the scalar is evaluated. Both qualifying dates in the seed have NULL years,
+so the membership filter can discard both rows before reading the scalar.
+Legacy returned zero rows. New RBO raised `PRECONDITION_FAILED`. The same
+difference reproduced in a two-table query with one sale and with no sales.
+An independent empty table supplying the probe also reproduced it.
+
+A diagnostic solver query found a concrete input for the independent-table
+variant below. Store sales and items were empty. The two dates had keys
+−1 and 0, both had year 2000 and week 0. Replaying all decoded columns in YDB
+returned zero rows under legacy and raised the scalar-cardinality error under
+new RBO. Replaying just the first date returned zero rows under both. The
+ordinary two-row verifier verdict is UNKNOWN because an eager guard can fail.
+
+```sql
+SELECT s.ss_ticket_number
+FROM store_sales AS s
+WHERE s.ss_sold_date_sk IN (
+    SELECT i.i_item_sk FROM item AS i
+    WHERE i.i_brand_id = (SELECT d.d_week_seq FROM date_dim AS d WHERE d.d_year = 2000)
+);
+```
+
+Changing only LIMIT 100 to LIMIT 0 on full Q58 returned zero rows in both
+modes on the two-date seed. In a two-table reduction with LIMIT 0 and an
+empty sales table, repeated executions also exposed a MiniKQL error. With
+two qualifying dates, legacy could return zero rows or raise the scalar
+cardinality error. New RBO could return zero rows or fail in WideFetch.
+[Replay the generated cases](runtime_ut/README.md#scalar-subquery-demand)
+
+## An empty wide iterator can fail on a generated inner join with LIMIT 0
+
+A two-table reduction needs no scalar subquery. The left table was empty,
+and the right table contained one row. The query selected the left ID from
+an inner equijoin with LIMIT 0. Legacy returned zero rows twice. Across four
+new-RBO runs on four shards, three returned `PRECONDITION_FAILED` for an
+unsupported WideFetch and one returned `INTERNAL_ERROR` from NarrowMap,
+which expected a wide flow. With LIMIT 1 both modes returned zero rows twice.
+
+The compiled new-RBO program emits `FromFlow(EmptyIterator(Flow<Multi<Int64>>))`
+from a wide stage and uses another EmptyIterator as the input of NarrowMap.
+The legacy program keeps the typed join pipeline below Take. The offline
+proof verified the Initial and Final trees at two rows per table. This failure occurs during subsequent
+MiniKQL lowering or execution. The replay saves both compiled programs.
+With two matching pairs, four other runs reproduced the error under new RBO.
+They selected one column, selected two columns, added OFFSET 1, or added
+ORDER BY. Legacy returned zero rows in all four cases. A single-table
+LIMIT 0 returned zero rows in both modes. LIMIT 1 OFFSET 1 on the join
+returned one row in both modes. Initial-to-Final proofs cover all six of
+these queries at 10¹⁸ rows per table and two modeled tasks.
+[Run the reduced joins](runtime_ut/README.md#scalar-subquery-demand)
+
+## A discarded customer name can raise an error in a generated Q84 variant
+
+On the December 3 worktree at `5ef592bb4ca`, a three-table reduction of
+Q84 returned the first customer by ID and unwrapped the selected name.
+Both customers matched the same household and income band. The first
+customer was named Ann and the second had a NULL name. Legacy returned
+`(a, Ann)`. New RBO raised `PRECONDITION_FAILED`. Its compiled TopSort
+constructed the tuple containing `Unwrap` on input. The legacy plan
+applied `Unwrap` after its WideTopSort. With one customer both succeeded.
+[Generated SQL and replay](runtime_ut/README.md#errors-on-rows-discarded-by-topsort)
+
+With the six original tables and `LIMIT 100`, every customer matched every
+return. Only the last customer in sort order had a NULL name. With 10
+customers and 11 returns both modes raised the error. With 11 customers
+and 10 returns, legacy returned 100 rows and new RBO raised it. With two
+customers the first differing return count was 100. At 99 both modes
+raised the error. In these tests the checked payload was `Unwrap`.
+The original Q84 payload concatenates the names.
+
+## DISTINCT on stored Double zeros changes cardinality
+
+On the December 3 worktree at `5ef592bb4ca`, a four-shard column table
+contained two rows, with Double values `-0.0` and `+0.0`. Both optimizers read
+back both signs in primary-key order. With the same forced YqlSelect frontend,
+`SELECT DISTINCT fp` returned one zero under new RBO and both signs under the
+legacy optimizer. Counting the resulting rows returned 1 and 2, respectively.
+Swapping the signs assigned to the primary keys preserved the difference.
+It also reproduced on a single storage shard. The companion
+`SELECT fp, COUNT(*) FROM inputs GROUP BY fp` returned one group of size two
+in both optimizer modes on both one and four shards.
+
+Returning the DISTINCT subquery as a scalar succeeded under new RBO and
+raised a cardinality error under legacy in four paired minimal-table runs.
+Two equal positive zeros or two equal negative zeros yielded a single scalar
+in both modes. Both physical plans included a HashV2 shuffle between aggregate
+stages. The new-RBO representative could have either sign. Verification of
+Double grouping remains open. Run `zero_distinct` or `zero_scalar` to reproduce
+the cardinality difference. [Replay instructions](runtime_ut/README.md#scalar-subquery-demand)
+
+## TPC-DS Q6, Q14 and Q54 can raise a scalar error with empty sales tables
+
+On the December 3 worktree at `5ef592bb4ca`, both optimizers ran the original
+SQL with `PRAGMA YqlSelect = 'force'` and fallback disabled. Each database had
+two dates with different primary keys. Every other table was empty. These inputs
+satisfy the declared schema. They need no sales, customer or item rows.
+
+| Query | Two qualifying dates | Legacy optimizer | New RBO |
+|---|---|---|---|
+| Q6 | February 2000, different month sequences | Zero rows | Scalar cardinality error |
+| Q14 | December 16, 1999, different week sequences | One row in result 1, zero in result 2 | Scalar cardinality error in statement 2 |
+| Q54 | March 1999, different month sequences | Zero rows | Scalar cardinality error |
+| Q58 | February 19, 1998, different week sequences | Scalar cardinality error | Scalar cardinality error |
+
+The offline scalar diagnostic also found inputs on the unmodified Q6, Q14
+and Q54 captures. Replaying all three reproduced the runtime difference.
+Q14 needed only two December 16, 1998 dates with identical week sequences.
+Q54 reproduced with one NULL month sequence and one non-NULL sequence. A
+two-result generated query returned the values 42 and 0 under the legacy
+optimizer and a scalar cardinality error in new RBO.
+
+With one qualifying date, all four queries succeeded in both modes. Q14 used
+spilling in both modes. The other three used ordinary execution. The benchmark
+endpoint verifier returns `UNKNOWN` at two rows because its totality check finds
+a reachable cardinality guard. The differing results above come from paired
+engine executions. [Reproduce the cases and inspect both plans](runtime_ut/README.md#scalar-subquery-demand)
+
+A two-table reduction projects an uncorrelated `SELECT DISTINCT v` from an
+empty outer table. The Initial plan binds the scalar in the outer Project.
+The Final plan computes the distinct inner values, counts them and sends the
+checked value from its own stage into a cross join. With two distinct inner
+values, new RBO raises `Scalar subquery returned more than one row` and the
+legacy optimizer returns an empty result. A scalar in a filter or a join
+filter reproduced the difference. Removing the outer FROM forces the scalar
+for one result row, and both optimizers then raise the error.
+
+Generated month lookups on a separate empty probe table reproduced the
+distinction between one value and one row. With two separate rows for the
+same month, both carrying 3, `SELECT DISTINCT val` succeeded in both modes.
+Removing DISTINCT made new RBO raise the cardinality error while legacy
+still returned zero rows. With DISTINCT, two NULLs also succeeded in both
+modes, while a NULL together with 3 reproduced the divergence. The legacy
+physical program embeds the cardinality check in the outer filter. The new
+physical program checks the scalar in its own stage.
+
+The generated `conditional_filter` case has a populated outer table. Its only
+row has ID 10 and value 7. The filter uses `IF(a.v = 0, a.v = (SELECT b.v FROM
+inner_rows AS b), TRUE)`. With two inner rows, legacy returned ID 10 and new
+RBO raised `PRECONDITION_FAILED`. With one inner row both returned ID 10.
+The result also reproduced with a nullable Boolean flag set to false. In
+controls that moved the conditional into the SELECT list or used COALESCE
+there, both optimizers reported a cardinality error on the two-row input.
+
+## ClickBench Q4 returns three rounded averages on four rows
+
+On the full ClickBench column-store schema with 16 shards, the original
+`SELECT AVG(UserID) FROM hits` returned `2251799813685248`,
+`2251799813685248.5` and `2251799813685249` across four new-RBO executions
+of the same seed. The exact mean is `2251799813685248.75`. All four runs used
+the same configuration and table contents. The final aggregate consumed two
+or three partial rows from four input rows. The legacy optimizer also varied
+across executions. A difference between two runs therefore does not establish
+that the optimizers admit different result sets. [Four input rows](runtime_ut/clickbench_q4_seed.yql)
+
+## Generated null-safe left join fails during preparation
+
+The TPC-H column-store schema has a nullable Int64 supplier key and a nullable
+Int32 region key. A left join using `IS NOT DISTINCT FROM` on these columns,
+with only the order key projected from lineitem, produced an Initial plan with
+a residual predicate and no equality keys. Preparation stopped in
+`rules/inline_join_filters.cpp` with `No key columns when inlining join filter`
+in both data and generic-spilling modes. The capture contains one Initial root
+and no Final root. [Query](runtime_ut/generated_null_safe_join.yql)
+
+Three controls prepared successfully in data mode. Each one changed a single
+part of the query to ordinary equality, to an inner join, or to an additional
+ordinary equality key. Projecting the complete lineitem primary key got past
+join-filter inlining and prepared successfully with spilling enabled.
+
+## TPC-DS Q39 changes result membership with shuffle elimination
+
+On the December 2 worktree at `5ef592bb4ca`, the native new-RBO query runner
+executed both statements of TPC-DS Q39 with fallback disabled and spilling
+enabled. The two configurations used the same SQL, schema and rows. Enabling
+shuffle elimination returned one row in each result set. Disabling it returned
+two empty result sets. Three fresh runs per configuration produced those counts.
+
+The fixture has one warehouse, one item, eight dates and eight inventory rows.
+April quantities are `0, 0, 3`. May quantities are `0, 0, 26, 13, 26`.
+The exact May mean and sample standard deviation are both 13. A diagnostic
+run that relaxed only the coefficient filter exposed the computed May ratios
+of `1.0000000000000002` and `1.0`, respectively. The original strict
+`> 1` comparison explains the change in membership. Both configurations
+returned the same April ratio of `1.7320508075688772`.
+
+A second seed uses two April inventory rows and three May rows. In one pair
+of native executions the original Q39 returned May coefficients
+`1.1456439237389602` and `1.14564392373896`. The two result sets had one
+and zero rows under both configurations. A repeat on the same seed agreed
+bit-for-bit, so an individual replay can yield either outcome.
+[Five-row seed](runtime_ut/tpcds_q39_five_rows_seed.yql)
+
+The offline verifier proves both result sets together through four rows per
+table. Every returned pair needs a qualifying April and May group, with at
+least two inventory rows in each. Paired engine controls with two rows in
+each month returned one row in the first result and zero in the second.
+With one April row and three May rows, both results were empty in both modes.
+
+Five rows also suffice to change membership in the unmodified query. Two
+April quantities are 0 and 3. The May quantities 125829300, 44040255 and
+415236690 have exact mean and sample standard deviation 195035415. Four of
+six assignments of the May quantities to the three date keys returned one
+row in one configuration and no rows in the other. The second result set
+was always empty. On the linked assignment, a diagnostic that changed both
+`> 1` filters to `>= 1` exposed May coefficients of `1.0000000000000002`
+and `1.0`. A repeat of the original query on that same assignment returned
+one row in both configurations. [Five-row membership fixture](runtime_ut/tpcds_q39_five_rows_threshold_seed.yql)
+
+The manual replay saves both physical plans, result sets and engine logs. It
+uses the benchmark's query and column definitions. [Replay instructions](runtime_ut/README.md#tpc-ds-shuffle-elimination)
+
+Separate five-row runtime fixtures exposed a one-ULP integral AVG difference
+in TPC-DS Q7, Q13, Q17, Q22, Q26, Q27, Q35 and Q85. Five qualifying inputs
+to the observed AVG were all `4503599627370497`. With shuffle elimination
+enabled, each query returned `4503599627370498` in that lane. With it disabled,
+each returned `4503599627370497`. For Q35 the partial aggregation received
+three rows on one task and two on the other in the enabled plan, and all five
+on one task in the disabled plan. ClickBench Q4 showed the same values when
+changing the hits table from sixteen shards to one. These are native runtime
+comparisons. The offline verifier's bit-exact proofs remain bounded by its
+audited rounding conditions.
+
+Three qualifying AVG inputs of 1, 2⁵³ and 1 already suffice for Q7, Q13,
+Q17, Q22, Q26, Q27 and Q85. At least one output row of each query returned
+`3002399751580330.5` with shuffle elimination enabled and
+`3002399751580331.5` with it disabled. Independent IEEE binary64 SMT
+evaluation of the two addition orders followed by division by three
+produced the exact payloads `4325555555555555` and `4325555555555557`
+in hexadecimal. ClickBench Q4 showed the same pair on sixteen and one
+physical shard, respectively. A fresh Q13 run on the three-row input
+also returned identical values, consistent with variation in visitation
+order. The Q13 replay uses five identical quantities. [Q13 fixture](runtime_ut/tpcds_q13_seed.yql)
+
+A three-sale Q13 input also exposed cancellation. Ticket numbers 29, 4 and 20
+carried quantities 1, 2⁶⁰ and −2⁶⁰ respectively. One run returned
+`0.33333333333333331` with shuffle elimination enabled and `0` with it
+disabled. Across six assignments of these quantities to those tickets, two
+pairs of executions disagreed. All six assignments to tickets 29, 59 and 66
+agreed across configurations. Adding `HAVING Avg(ss_quantity) > 0.0` to Q13
+made the difference visible in the row count. The enabled run returned one
+row and the disabled run returned zero on the same input.
+[Cancellation fixture](runtime_ut/tpcds_q13_cancellation_seed.yql)
+
+Two paired runs of the HAVING variant reproduced that row-count difference.
+The first profile recorded two output rows from the partial aggregation with
+shuffle elimination enabled and one with it disabled.
+Adding `ss_quantity >= 1l AND ss_quantity <= 100l` to its
+WHERE clause instead gave a bounded proof through 90,071,992,547,409 rows
+per table. The same bound held for the signed interval from −100 to 100.
+At the next row the sufficient bound on the absolute partial sum exceeds
+2⁵³. The native verifier also proved variants restricted to
+`ss_quantity = 7` or `ss_quantity IN (-7, 0, 7)` at one million rows per
+table. A lower bound alone and the disjunction `ss_quantity >= 100 OR
+ss_quantity <= 1` both left the million-row run inconclusive.
+
+Q17 also diverged using only quantities 4 and 5. Two store sales with
+matching returns joined two catalog sales for the same item and customer.
+Each of the three aggregates consumed four joined rows and returned an
+average of 4.5 in both plans. All three sample standard deviations changed
+from `0.57735026918962573` enabled to `0.57735026918962584` disabled.
+The three coefficients of variation also changed. The end-to-end verifier
+proved Q17 at one row per table. This fixture reaches the next bound.
+[Q17 fixture](runtime_ut/tpcds_q17_seed.yql)
+
+A generated Q17 variant applies `HAVING STDDEV_SAMPLE(ss_quantity) >
+0.57735026918962573` to the same groups. The enabled plan emitted two partial
+variance states, merged them into one group and filtered it out. The disabled
+plan emitted one partial state and kept item `i`. All three paired executions
+gave the same row-membership difference. The verifier proved this variant at
+one row per table and reached its 12-second construction deadline at two.
+[Generated query](runtime_ut/tpcds_q17_threshold.yql)
+
+### Bounded Q17 and Q39 replays with 4,096 item groups
+
+Limiting the number of contributors per group proves the original Q17 and
+both Q39 results through `10^18` rows per table. Q17 used at most one item
+per business ID, two store sales per item and one catalog sale per item and
+billing customer. Q39 used at most four inventory rows per item and
+warehouse. The five-row Q39 membership witness and two-catalog-sale Q17
+witness above exceed these respective limits. [Verifier commands](native_adapter/README.md#bounding-rows-per-key)
+
+For an independent engine check, 4,096 generated groups were loaded for
+each query, then executed with new RBO shuffle elimination enabled and
+disabled. The full outputs matched byte-for-byte. Q17 returned 100 rows.
+Q39 returned 4,096 rows in its first result and 2,048 in its second from
+16,384 inventory rows. Half the groups used negative inventory quantities,
+permitted by the schema, to exercise Q39's second threshold.
+
+## Scalar subquery cardinality in TPC-DS Q6, Q54 and Q58
+
+With the original queries and all other tables empty, the native new RBO
+returned an empty result for a single matching date. Two matching date
+rows with distinct month sequences (Q6 and Q54) or week sequences (Q58)
+raised `PRECONDITION_FAILED` with “Scalar subquery returned more than one
+row”. The Q58 control with one sale per channel and one item returned a
+row with one matching date and raised the same error with two. These runs
+establish that the scalar error can be observable even when the sales tables
+are empty. The Q58 proof now compares this failure on both endpoints. The other cases retain their model-domain exclusion.
+
 ## Current-main refresh (2026-10-26): validation pending
 
 The verifier and all 25 dedicated fix branches now descend from fetched main
