@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+import io
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -36,23 +37,30 @@ def source_integer(raw, column, limits):
     return value
 
 
+class _HashedInput(io.FileIO):
+    """Hash the original bytes as the buffered CSV reader consumes the file."""
+
+    def __init__(self, path):
+        super().__init__(path, "rb")
+        self.digest = hashlib.sha256()
+
+    def readinto(self, buffer):
+        size = super().readinto(buffer)
+        self.digest.update(memoryview(buffer)[:size])
+        return size
+
+
 @contextmanager
 def source_records(path, delimiter):
     if len(delimiter) != 1 or delimiter in {'"', '\r', '\n', '\0'}:
         raise ValueError("the CSV delimiter must be one character distinct from the quote and record delimiters")
-    with _FIELD_LIMIT_LOCK, path.open(encoding="utf-8", newline="") as stream:
+    with (_FIELD_LIMIT_LOCK, _HashedInput(path) as raw,
+          io.TextIOWrapper(io.BufferedReader(raw), encoding="utf-8", newline="") as stream):
         size = os.fstat(stream.fileno()).st_size
         # The csv parser limit is process-wide. No field in a raw shard
         # contains more characters than the file contains bytes.
         original = csv.field_size_limit()
-        digest = hashlib.sha256()
-
-        def lines():
-            for line in stream:
-                digest.update(line.encode("utf-8"))
-                yield line
-
-        reader = csv.reader(lines(), delimiter=delimiter, strict=True)
+        reader = csv.reader(stream, delimiter=delimiter, strict=True)
         try:
             csv.field_size_limit(max(original, size))
             header = next(reader, [])
@@ -65,7 +73,7 @@ def source_records(path, delimiter):
                         raise ValueError(f"{path}:{reader.line_num}: unexpected number of CSV fields")
                     yield row
 
-            yield {name: i for i, name in enumerate(header)}, records(), digest, size
+            yield {name: i for i, name in enumerate(header)}, records(), raw.digest, size
         except csv.Error as error:
             raise ValueError(f"{path}:{reader.line_num}: {error}") from error
         finally:

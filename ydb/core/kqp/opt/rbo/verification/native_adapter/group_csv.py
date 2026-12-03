@@ -179,16 +179,37 @@ class GroupInput:
                 "parameters": [v.hex() if isinstance(v, bytes) else v for v in self.params]}
 
 
-def _source_value(raw, column, limits, text_null_marker):
+def _column_parser(column, text_null_marker):
+    limits = integer_bounds(column.type)
     if limits:
-        return _number(source_integer(raw, column, limits))
+        # Dates, warehouse keys and quantities often repeat across millions
+        # of rows. Stop retaining spellings for high-cardinality columns.
+        cache = {}
+
+        def integer(raw):
+            nonlocal cache
+            if cache is not None and raw in cache:
+                return cache[raw]
+            value = _number(source_integer(raw, column, limits))
+            if cache is not None:
+                if len(cache) == 4096:
+                    cache = None
+                elif len(raw) <= 64:
+                    cache[raw] = value
+            return value
+
+        return integer
     if text_null_marker is None:
-        return _text(raw)
-    if raw == text_null_marker:
-        if not column.nullable:
-            raise ValueError(f"{column.name}: NULL marker for a non-nullable text field")
-        return None
-    return raw.encode("utf-8")
+        return _text
+
+    def text(raw):
+        if raw == text_null_marker:
+            if not column.nullable:
+                raise ValueError(f"{column.name}: NULL marker for a non-nullable text field")
+            return None
+        return raw.encode("utf-8")
+
+    return text
 
 
 def _common_join_filters(plans):
@@ -237,11 +258,10 @@ def _load_table(db, index, table, shards, fields, delimiter, text_null_marker, a
         with source_records(path, delimiter) as (header, rows, digest, _):
             if any(col.name not in header for col in cols):
                 raise ValueError(f"{path}: missing required aggregate-input column")
-            positions = [(header[c.name], c, integer_bounds(c.type)) for c in cols]
+            positions = [(header[c.name], _column_parser(c, text_null_marker)) for c in cols]
             if scanned:
                 start = db.total_changes
-                values = (tuple(_source_value(row[i], c, limits, text_null_marker) for i, c, limits in positions)
-                          for row in rows)
+                values = (tuple(parse(row[i]) for i, parse in positions) for row in rows)
                 insert = f"INSERT INTO t{index} VALUES ({placeholders})"
                 if key_filters:
                     count = 0
