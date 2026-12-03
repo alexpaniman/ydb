@@ -459,7 +459,8 @@ def _match_scan_occurrences(signature):
 
 def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
                schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(),
-               group_limits=None, initial_group_limit=None, avg_inputs=None, record_avg_inputs=False):
+               group_limits=None, initial_group_limit=None, avg_inputs=None, record_avg_inputs=False,
+               concat_inputs=None, record_concat_inputs=False):
     if snapshot.stage_graph is not None:
         raise _OutsideAlgebra
     instances = Counter()
@@ -1445,6 +1446,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         raise _OutsideAlgebra from None
                     if corridor is None or corridor.producer.id != node.id:
                         raise _OutsideAlgebra
+                    args = tuple((schema[a.column].type, inputs[a.column]) for a in expr.args)
+                    value = intern(("checked concat", source.bag(), replace(expr, args=()), args))
+                    if concat_inputs is not None:
+                        # The caller bounded this typed expression on every row
+                        # of its Initial producer. Transfer the premise only to
+                        # the same eligible bag and the same ordered arguments.
+                        if record_concat_inputs:
+                            concat_inputs.add(value)
+                        if value not in concat_inputs:
+                            raise _OutsideAlgebra
+                        return value
                     maximum = checked_demand(source, [a.column for a in expr.args])
                     for selector in corridor.selectors:
                         limit = selector.count if isinstance(selector, Limit) else selector.limit
@@ -1452,8 +1464,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                             raise _OutsideAlgebra
                     # Every eligible argument tuple reaches the result at least
                     # once. Its value and failure share the same typed inputs.
-                    args = tuple((schema[a.column].type, inputs[a.column]) for a in expr.args)
-                    return intern(("checked concat", source.bag(), replace(expr, args=()), args))
+                    return value
                 if expr.kind not in {"window_rank", "window_sum", "window_avg"} and expr.kind not in WINDOW_ROWS_KINDS:
                     return scalar(expr, inputs, project, schema, contexts)
                 if node.id in bindings:
@@ -1880,7 +1891,8 @@ def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_colum
 
 
 def proven_observation(before, after, *, before_evaluation=False, row_bound=decimal.INF,
-                       schemas=(None, None), preserve_scan_order=True, initial_group_limit=None, exact_avg_inputs=False):
+                       schemas=(None, None), preserve_scan_order=True, initial_group_limit=None, exact_avg_inputs=False,
+                       bounded_concat_inputs=False):
     """Return the common observation kind for a sufficient logical proof."""
     if before.semantic_mode != after.semantic_mode:
         return None
@@ -1896,12 +1908,14 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
             for label_pair in strategies:
                 group_limits = {} if initial_group_limit is not None else None
                 avg_inputs = set() if exact_avg_inputs else None
+                concat_inputs = set() if bounded_concat_inputs else None
                 left, right = (
                     _signature(snapshot, intern, before_evaluation=before_evaluation, fold_counts=fold_counts,
                                row_bound=row_bound, schemas=schema, preserve_scan_order=preserve_scan_order,
                                scan_labels=scan_labels, group_limits=group_limits,
                                initial_group_limit=initial_group_limit if side == 0 else None,
-                               avg_inputs=avg_inputs, record_avg_inputs=exact_avg_inputs and side == 0)
+                               avg_inputs=avg_inputs, record_avg_inputs=exact_avg_inputs and side == 0,
+                               concat_inputs=concat_inputs, record_concat_inputs=bounded_concat_inputs and side == 0)
                     for side, (snapshot, schema, scan_labels) in enumerate(zip((before, after), schemas, label_pair))
                 )
                 if left == right:

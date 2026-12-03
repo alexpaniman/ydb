@@ -207,6 +207,17 @@ def verify_average_inputs(pairs, row_bound):
     return slots
 
 
+def verify_concat_inputs(pairs, row_bound):
+    """Check all buffered results on the intersection of their Initial byte-length premises."""
+    from .physical_congruence import prove_concat_inputs
+    _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    slots = []
+    for index, (left, right) in enumerate(validated):
+        inputs = prove_concat_inputs(left, right, row_bound)
+        slots.append({"result_ordinal": index, "proved": inputs is not None, "initial_concat_inputs": inputs})
+    return slots
+
+
 def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_congruence, *, guard_search):
     try:
         script = smt.Script(timeout_ms)

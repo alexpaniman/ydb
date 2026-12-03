@@ -1,7 +1,7 @@
 """Sufficient conditions for interpreting a physical endpoint as one logical bag or sequence."""
 
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import chain
 
 from .analysis import ValidatedPlan, _order_insensitive_limits, _project_effects, analyze_validated
@@ -1258,6 +1258,13 @@ def _grouped_union_replacement(before, after, row_bound, initial_group_limit=Non
     return _logical_endpoint(right, after.schemas, group_cut=(checked.id, replacement))
 
 
+@dataclass
+class _CheckedText:
+    fingerprint: str
+    plan: ValidatedPlan
+    length_condition: dict
+
+
 def _checked_text_endpoint(plan):
     """Expose one row-local concatenation's result and possible failure together."""
     candidates = [(node, col) for node in plan.snapshot.plan.nodes if isinstance(node, Project)
@@ -1267,22 +1274,31 @@ def _checked_text_endpoint(plan):
         return None
     node, col = candidates[0]
     inputs = []
+    length_terms = []
+    literal_bytes = 0
     schema = plan.schemas[node.input]
 
+    def column_shape(expr, null_bytes):
+        source = schema[expr.column]
+        if source.type not in STRING_TYPES:
+            return None
+        if expr.column not in inputs:
+            inputs.append(expr.column)
+        length_terms.append({"column": expr.column, "if_null_bytes": null_bytes})
+        return ("column", inputs.index(expr.column), source.type, source.nullable)
+
     def shape(expr):
+        nonlocal literal_bytes
         if expr.kind == "column":
-            source = schema[expr.column]
-            if source.type not in STRING_TYPES:
-                return None
-            if expr.column not in inputs:
-                inputs.append(expr.column)
-            return ("column", inputs.index(expr.column), source.type, source.nullable)
+            return column_shape(expr, 0)
         if expr.kind == "literal" and expr.result_type in STRING_TYPES:
+            literal_bytes += len(expr.value.encode("utf-8"))
             return ("literal", expr.result_type, expr.value)
         if (expr.kind == "if_present" and expr.args[0].kind == "column" and expr.args[1] == Expr("bound", depth=0)
                 and expr.args[2].kind == "literal" and expr.args[2].result_type in STRING_TYPES):
-            source = shape(expr.args[0])
-            return ("coalesce", source, shape(expr.args[2])) if source is not None else None
+            optional, _, fallback = expr.args
+            source = column_shape(optional, len(fallback.value.encode("utf-8")))
+            return ("coalesce", source, ("literal", fallback.result_type, fallback.value)) if source is not None else None
         if expr.kind == "text_call" and expr.fingerprint == "Concat":
             args = tuple(shape(arg) for arg in expr.args)
             if None not in args:
@@ -1303,7 +1319,11 @@ def _checked_text_endpoint(plan):
     try:
         # This checks the complete rootward dataflow on the actual staged side,
         # including eager projections, Merge and TopSort demand.
-        return fingerprint, ValidatedPlan(snapshot)
+        # All lengths are nonnegative, so their sum bounds each intermediate
+        # concatenation even when the parent could return NULL.
+        condition = {"node": node.id, "input": node.input, "output": col.output, "literal_bytes": literal_bytes,
+                     "columns": length_terms, "max_bytes": (1 << 32) - 1}
+        return _CheckedText(fingerprint, ValidatedPlan(snapshot), condition)
     except SnapshotError:
         return None
 
@@ -1354,9 +1374,35 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact
         left = _checked_text_endpoint(before)
         if left is not None:
             right = _checked_text_endpoint(after)
-            if right is not None and left[0] == right[0]:
-                return proves_endpoint(left[1], right[1], row_bound)
+            if right is not None and left.fingerprint == right.fingerprint:
+                return proves_endpoint(left.plan, right.plan, row_bound)
         return False
     analyze_validated(before)
     analyze_validated(after)
     return True
+
+
+def prove_concat_inputs(before, after, row_bound):
+    """Prove the result when every reported Initial input row fits the native string width."""
+    if proves_endpoint(before, after, row_bound):
+        return []
+    left = _checked_text_endpoint(before)
+    if left is None:
+        return None
+    right = _checked_text_endpoint(after)
+    if right is None or left.fingerprint != right.fingerprint:
+        return None
+    initial, final = left.plan, right.plan
+    folded = _logical_endpoint(final.snapshot, final.schemas, row_bound=row_bound)
+    if folded is None:
+        return None
+    try:
+        schemas = ValidatedPlan(folded).schemas
+    except SnapshotError:
+        return None
+    if proven_observation(initial.snapshot, folded, before_evaluation=True, row_bound=row_bound,
+                          schemas=(initial.schemas, schemas), preserve_scan_order=False, bounded_concat_inputs=True) is None:
+        return None
+    analyze_validated(initial)
+    analyze_validated(final)
+    return [left.length_condition]

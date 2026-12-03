@@ -191,6 +191,35 @@ def _staged_snapshot():
     return raw
 
 
+def _staged_top_snapshot():
+    physical = _logical_snapshot()
+    _, _, sort, _, limit = physical["plan"]["nodes"]
+    sort.update(phase="intermediate", limit=limit["count"])
+    limit["phase"] = "final"
+    graph = _staged_snapshot()["stage_graph"]
+    graph["stages"][0].update(nodes=["scan", "checked", "sort"], outputs=[{"index": 0, "node": "sort"}])
+    graph["stages"][1].update(nodes=["alias", "limit"], inputs=["sort"], outputs=[{"index": 0, "node": "limit"}])
+    graph["edges"][0].update(kind="merge", order=sort["order"])
+    physical["stage_graph"] = graph
+    return physical
+
+
+def _native_concat(raw, delimiter=", ", *, fallback="", reverse=False, repeat_first=False):
+    from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+
+    def name(column):
+        return {"kind": "if_present", "optional": _column(column), "present": {"kind": "bound", "depth": 0},
+                "missing": _literal("String", fallback), "type": "String", "nullable": False}
+
+    def concat(left, right):
+        return {"kind": "text_call", "name": "Concat", "args": [left, right], "type": "String", "nullable": False}
+
+    left, right = ("a.first", "a.last") if reverse else ("a.last", "a.first")
+    payload = concat(concat(name(left), _literal("String", delimiter)), name(right))
+    raw["plan"]["nodes"][1]["columns"][1]["expression"] = concat(payload, name(right)) if repeat_first else payload
+    return ValidatedPlan(parse_snapshot(raw))
+
+
 def _staged_alias_snapshot():
     raw = _staged_snapshot()
     raw["plan"]["nodes"].append({
@@ -1110,25 +1139,13 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
 @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3 for solver tests")
 class CheckedConcatProofTest(unittest.TestCase):
     def test_native_concat_keeps_the_delimiter_and_eager_row_bound(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import _checked_text_endpoint, proves_endpoint
 
-        def native(raw, delimiter):
-            def name(column):
-                return {"kind": "if_present", "optional": _column(column), "present": {"kind": "bound", "depth": 0},
-                        "missing": _literal("String", ""), "type": "String", "nullable": False}
-
-            def concat(left, right):
-                return {"kind": "text_call", "name": "Concat", "args": [left, right], "type": "String", "nullable": False}
-            projection = raw["plan"]["nodes"][1]["columns"][1]
-            projection["expression"] = concat(concat(name("a.last"), _literal("String", delimiter)), name("a.first"))
-            return ValidatedPlan(parse_snapshot(raw))
-
-        before = native(_root_project_snapshot(), ", ")
-        after = native(_staged_snapshot(), ", ")
+        before = _native_concat(_root_project_snapshot(), ", ")
+        after = _native_concat(_staged_snapshot(), ", ")
         self.assertTrue(proves_endpoint(before, after, 1000))
-        self.assertFalse(proves_endpoint(before, native(_staged_snapshot(), ": "), 1000))
-        _, observed = _checked_text_endpoint(native(_logical_snapshot(), ", "))
+        self.assertFalse(proves_endpoint(before, _native_concat(_staged_snapshot(), ": "), 1000))
+        observed = _checked_text_endpoint(_native_concat(_logical_snapshot(), ", ")).plan
         verifier._check_checked_concat_eager_bound(observed.snapshot, 100)
         with self.assertRaises(VerificationError):
             verifier._check_checked_concat_eager_bound(observed.snapshot, 101)
@@ -1153,23 +1170,40 @@ class CheckedConcatProofTest(unittest.TestCase):
             raw = _logical_snapshot()
             if storage:
                 raw["plan"]["nodes"][0]["storage"] = storage
-            plan = native(raw, delimiter)
+            plan = _native_concat(raw, delimiter)
             with self.subTest(delimiter=delimiter, storage=storage):
                 result = proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True,
                                             schemas=(plan.schemas, plan.schemas), row_bound=10**6)
                 self.assertEqual(result is not None, safe)
 
+    def test_conditional_concat_compares_eligible_rows_and_counts_every_byte_term(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import prove_concat_inputs
+
+        def endpoint(raw, **options):
+            return _native_concat(raw, "é", fallback="雪", repeat_first=True, **options)
+
+        initial = endpoint(_logical_snapshot())
+        final = endpoint(_staged_top_snapshot())
+        self.assertEqual(prove_concat_inputs(initial, final, 100), [])
+        self.assertEqual(prove_concat_inputs(initial, final, 101), [{
+            "node": "checked", "input": "scan", "output": "name", "max_bytes": 2**32 - 1, "literal_bytes": 2,
+            "columns": [{"column": name, "if_null_bytes": 3} for name in ("a.last", "a.first", "a.first")],
+        }])
+        self.assertIsNone(prove_concat_inputs(initial, endpoint(_staged_top_snapshot(), reverse=True), 101))
+        self.assertIsNone(prove_concat_inputs(initial, _native_concat(_staged_top_snapshot(), "; "), 101))
+        other = _staged_top_snapshot()
+        other["schema"]["tables"][0]["name"] = "B"
+        other["plan"]["nodes"][0]["table"] = "B"
+        self.assertIsNone(prove_concat_inputs(initial, endpoint(other), 101))
+        self.assertIsNone(prove_concat_inputs(ValidatedPlan(parse_snapshot(_logical_snapshot())),
+                                              ValidatedPlan(parse_snapshot(_staged_top_snapshot())), 101))
+
     def test_local_top_and_merge_require_every_checked_row(self):
         logical = _logical_snapshot()
-        physical = _logical_snapshot()
-        _, checked, sort, _, limit = physical["plan"]["nodes"]
-        sort.update(phase="intermediate", limit=limit["count"])
-        limit["phase"] = "final"
-        graph = _staged_snapshot()["stage_graph"]
-        graph["stages"][0].update(nodes=["scan", "checked", "sort"], outputs=[{"index": 0, "node": "sort"}])
-        graph["stages"][1].update(nodes=["alias", "limit"], inputs=["sort"], outputs=[{"index": 0, "node": "limit"}])
-        graph["edges"][0].update(kind="merge", order=sort["order"])
-        physical["stage_graph"] = graph
+        physical = _staged_top_snapshot()
+        _, checked, sort, _, _ = physical["plan"]["nodes"]
+        graph = physical["stage_graph"]
         before, after = parse_snapshot(logical), parse_snapshot(physical)
         for enabled in (False, True):
             problem = build_problem(before, after, 2, 4000, use_physical_congruence=enabled)
