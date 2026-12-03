@@ -40,7 +40,7 @@ _PURE = frozenset({
 })
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 _FALSE = replace(_TRUE, value=False)
-_TRANSITIVE_TYPES = INTEGER_TYPES | STRING_TYPES
+_TRANSITIVE_TYPES = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys()
 
 
 @dataclass(frozen=True)
@@ -915,7 +915,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     kind = equality_types.get(field)
                     literal_type = literals[literal].result_type
                     if (kind in INTEGER_TYPES and literal_type in INTEGER_TYPES
-                            or kind in STRING_TYPES and literal_type == kind):
+                            or kind in _TRANSITIVE_TYPES and literal_type == kind):
                         finite_key_domains[key] = (field, 1)
                         if kind in INTEGER_TYPES and field not in literals:
                             value = literals[literal].value
