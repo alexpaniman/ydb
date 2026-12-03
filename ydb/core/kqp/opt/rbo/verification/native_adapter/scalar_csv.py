@@ -6,7 +6,7 @@ from rbo_verifier.group_cardinality import _integer_constant
 from rbo_verifier.ir import Aggregate, Filter, Project, Scan, _conjuncts
 from rbo_verifier.types import INTEGER_TYPES, integer_bounds
 
-from .source_csv import source_paths, source_records
+from .source_csv import source_integer, source_paths, source_records
 
 
 @dataclass(frozen=True)
@@ -103,18 +103,6 @@ def _source_lookup(snapshot, root):
     return Lookup(table.name, filters, keys)
 
 
-def _integer(raw, column, limits):
-    if raw in ("", "\\N") and column.nullable:
-        return None
-    digits = raw[1:] if raw.startswith(("-", "+")) else raw
-    if not (digits.isascii() and digits.isdecimal()):
-        raise ValueError(f"{column.name}: expected a decimal {column.type} or a nullable integer marker")
-    value = int(raw)
-    if not limits[0] <= value < limits[1]:
-        raise ValueError(f"{column.name}: integer outside {column.type}")
-    return value
-
-
 def _measure(table, shards, lookups, cap, delimiter):
     fields = sorted({name for lookup in lookups for name, _ in lookup.filters}
                     | {name for lookup in lookups for name in (lookup.group_columns or ())})
@@ -136,7 +124,7 @@ def _measure(table, shards, lookups, cap, delimiter):
             rows = 0
             for row in records:
                 rows += 1
-                values = [_integer(row[i], col, limits) for i, (col, limits) in zip(positions, types)]
+                values = [source_integer(row[i], col, limits) for i, (col, limits) in zip(positions, types)]
                 for lookup, conditions, keys in rules:
                     if all(values[i] in allowed for i, allowed in conditions):
                         matches[lookup] += 1

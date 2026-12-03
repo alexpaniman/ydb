@@ -169,8 +169,10 @@ def base_table_resolver(tables):
         if not identity["sys_view"]:
             aliases.setdefault(identity["path"], set()).add(table.name)
 
-    def base_table(name, option):
+    def base_table(name, option, *, allow_missing=False):
         matches = aliases.get(name, set())
+        if not matches and allow_missing:
+            return None
         if len(matches) != 1:
             raise ValueError(f"{option} references an unknown or ambiguous table {name!r}")
         table_id, = matches

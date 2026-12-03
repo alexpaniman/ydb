@@ -737,3 +737,38 @@ At SF10, the original 1998 query had three groups, each with a single
 contributor. Both physical configurations returned identical rows. The
 same proof covers every row subset of this generator instance.
 [SF10 results and reduced seed](../FINDINGS.md#q17-on-tpc-ds-sf10-sales-and-returns)
+
+### Proving several captured queries from the same table exports
+
+`verify-source-tables` counts and hashes each named table's shards once per
+batch. It can also measure inclusive integer ranges, maximum UTF-8 byte
+lengths, and integer functional dependencies across shard boundaries.
+For example, to check both calendar lookups on complete pipe-delimited
+generator exports, run the following command.
+
+```sh
+python3 -m native_adapter verify-source-tables --capture "$q6" --capture "$q14" \
+  --source-utf8-csv /Root/test/ds/date_dim "$data/date_dim" --csv-delimiter '|' \
+  --check-determines /Root/test/ds/date_dim:d_year,d_moy=d_month_seq \
+  --check-determines /Root/test/ds/date_dim:d_year,d_moy,d_dom=d_date_sk \
+  --rows 2 1000000 1000000000000000000
+```
+
+Add `--measure-integer TABLE.COLUMN` or `--measure-text-bytes TABLE.COLUMN`
+for further source bounds. Repeat `--source-utf8-csv TABLE FILE` for every
+shard in the intended table. Supply complete, schema-valid raw UTF-8
+exports with headers. Empty fields and `\N` represent NULL in nullable
+integer columns. Text byte limits include the raw spellings of potential
+NULLs. A dependency covers equal non-NULL determinants, including when
+their dependent values are NULL. A conflicting dependency appears as
+`holds: false` and supplies no proof assumption.
+
+The checker tries the largest requested row bound first. For each
+successful query it returns the per-table caps, measured facts, proof for
+every result slot, and any smaller bounds implied by that proof.
+`VERIFIED_BOUNDED_FOR_SOURCE_CSV` covers the named files at the requested
+bound. `VERIFIED_BOUNDED_FOR_SOURCE_SUBSETS` covers their subbags within
+the cap when a full table exceeds it. The same proof holds for other
+schema-valid inputs satisfying all reported bounds. Tables omitted from
+the command are symbolic up to the requested row bound. `UNKNOWN` means
+endpoint congruence did not establish the result within the given limits.
