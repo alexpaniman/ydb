@@ -43,6 +43,10 @@ public:
         , StatisticsMode(statisticsMode)
     {}
 
+    // Select before starting metadata loads. Ordinary compilation does not
+    // inspect tablet order or construct storage-layout proof evidence.
+    void EnableColumnShardLayoutCapture() { CaptureColumnShardLayout = true; }
+
     NThreading::TFuture<NYql::IKikimrGateway::TTableMetadataResult> LoadTableMetadata(
         const TString& cluster, const TString& table, const NYql::IKikimrGateway::TLoadTableMetadataSettings& settings, const TString& database,
         const TIntrusiveConstPtr<NACLib::TUserToken>& userToken);
@@ -89,6 +93,7 @@ private:
     TVector<NKikimrKqp::TKqpTableMetadataProto> CollectedSchemeData;
     TMutex Lock;
     bool NeedCollectSchemeData;
+    bool CaptureColumnShardLayout = false;
     TActorSystem* ActorSystem;
     NYql::TKikimrConfiguration::TPtr Config;
     TKqpTempTablesState::TConstPtr TempTablesState;

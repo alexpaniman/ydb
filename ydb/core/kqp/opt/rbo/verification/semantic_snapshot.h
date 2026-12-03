@@ -36,6 +36,7 @@ struct TSemanticSnapshotCatalogTableV1 {
     std::optional<TString> DerivedFrom;
     // Exact physical key identity; never inferred from a uniqueness constraint.
     std::optional<TVector<TString>> PrimaryKey;
+    TVector<TString> UniformColumnShardKeys = {};
 };
 
 // Capture this once from the initial plan, then reuse it for both exports.  In
@@ -147,7 +148,8 @@ private:
     void Deliver(TRBOSemanticSnapshotBoundaryResultV1 result) noexcept;
     void AttachNativeStructure(
         TOpRoot& root, const TRBOContext& ctx,
-        TRBOSemanticSnapshotBoundaryResultV1& result) noexcept;
+        TRBOSemanticSnapshotBoundaryResultV1& result,
+        TRBOContext* contextForMissingTypes = nullptr) noexcept;
 
     IRBOSemanticSnapshotSink* Sink = nullptr;
     std::optional<TSemanticSnapshotCatalogV1> Catalog;

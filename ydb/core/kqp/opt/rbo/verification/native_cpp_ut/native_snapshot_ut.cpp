@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 #include <ydb/core/kqp/opt/rbo/verification/semantic_snapshot.h>
 #include <ydb/core/kqp/opt/rbo/verification/read_range_diagnostics_impl.h>
+#include <ydb/core/kqp/provider/yql_kikimr_column_table_metadata.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/scheme_types/scheme_decimal_type.h>
@@ -956,11 +957,25 @@ TSemanticSnapshotExportResult NativeOlapDatePredicate(
         constant = ctx.NewCallable(pos, "Just", {constant});
         constant->SetTypeAnn(mutation == "wrong_just_type" ? optionalBool : optionalDate);
     }
-    auto predicate = ctx.NewCallable(pos, comparison, {cast, constant});
+    TExprNode::TPtr predicate;
+    if (comparison == "SqlIn") {
+        auto items = ctx.NewList(pos, {constant});
+        items->SetTypeAnn(ctx.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{optionalDate}));
+        predicate = ctx.NewCallable(pos, "SqlIn", {items, cast, ctx.NewList(pos, {})});
+    } else {
+        predicate = mutation == "self" ? ctx.NewCallable(pos, comparison, {member, member})
+                                       : ctx.NewCallable(pos, comparison, {cast, constant});
+    }
     predicate->SetTypeAnn(optionalBool);
     auto fallback = ctx.NewCallable(pos, "Bool", {ctx.NewAtom(pos, mutation == "true_fallback" ? "true" : "false")});
     fallback->SetTypeAnn(boolean);
     auto body = ctx.NewCallable(pos, "Coalesce", {predicate, fallback});
+    if (comparison == "SqlIn") {
+        auto value = ctx.NewArgument(pos, "present");
+        value->SetTypeAnn(boolean);
+        auto handler = ctx.NewLambda(pos, ctx.NewArguments(pos, {value}), TExprNode::TPtr(value));
+        body = ctx.NewCallable(pos, "IfPresent", {predicate, handler, fallback});
+    }
     body->SetTypeAnn(boolean);
     TIntrusivePtr<IOperator> input = read;
     if (pushed) {
@@ -998,7 +1013,7 @@ TSemanticSnapshotExportResult NativeOlapDatePredicate(
 
 
 TSemanticSnapshotExportResult NativeNarrowDecimalZero(bool folded, bool staged, ui8 precision,
-    bool changeJust = false, bool malformedDescriptor = false)
+    bool changeJust = false, bool malformedDescriptor = false, bool widenFallback = false, TStringBuf arithmetic = {})
 {
     TFixture fixture("String", false, "Int32", precision);
     auto& ctx = fixture.Expr;
@@ -1034,7 +1049,24 @@ TSemanticSnapshotExportResult NativeNarrowDecimalZero(bool folded, bool staged, 
     }
     auto just = ctx.NewCallable(pos, "Just", {justValue});
     just->SetTypeAnn(optional);
-    auto coalesce = ctx.NewCallable(pos, "Coalesce", {member, zero});
+    auto fallback = zero;
+    if (widenFallback) {
+        const auto* narrow = ctx.MakeType<TDataExprParamsType>(NUdf::EDataSlot::Decimal, "7", "2");
+        auto narrowDescriptor = ExpandType(pos, *narrow, ctx);
+        narrowDescriptor->SetTypeAnn(ctx.MakeType<TTypeExprType>(narrow));
+        auto inner = ctx.NewCallable(pos, "SafeCast", {sourceZero, narrowDescriptor});
+        inner->SetTypeAnn(narrow);
+        fallback = ctx.NewCallable(pos, "SafeCast", {inner, descriptor});
+        fallback->SetTypeAnn(decimal);
+    }
+    auto amount = member;
+    if (arithmetic) {
+        auto two = ctx.NewCallable(pos, "Int32", {ctx.NewAtom(pos, "2")});
+        two->SetTypeAnn(int32);
+        amount = ctx.NewCallable(pos, arithmetic, {member, two});
+        amount->SetTypeAnn(optional);
+    }
+    auto coalesce = ctx.NewCallable(pos, "Coalesce", {amount, fallback});
     coalesce->SetTypeAnn(decimal);
     const auto zeroOutput = fixture.Registry.Add(TInfoUnit("", "zero"));
     const auto filledOutput = fixture.Registry.Add(TInfoUnit("", "filled"));
@@ -1617,7 +1649,12 @@ TSemanticSnapshotExportResult NativeCompiledLike(
         auto first = typed("Apply", {match, input}, boolean);
         auto second = typed("Apply", {makeMatch("%x%y%"), input}, boolean);
         const TStringBuf operation = junction == "NotOr" ? "Or" : junction;
-        auto body = typed(operation, {first, second}, boolean);
+        auto body = junction == "Single" ? first : typed(operation, {first, second}, boolean);
+        if (junction == "Bounded") {
+            auto low = typed(">=", {member, literal("String", "a", string)}, boolean);
+            auto high = typed("<", {member, literal("String", mutation == "changed_bound" ? "a" : "b", string)}, boolean);
+            body = typed("And", {first, low, high}, boolean);
+        }
         if (junction == "NotOr") {
             body = typed("Not", {body}, boolean);
         }
@@ -1637,8 +1674,13 @@ TSemanticSnapshotExportResult NativeCompiledLike(
             auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {argument}), std::move(body));
             auto column = ctx.NewCallable(pos, "KqpOlapApplyColumnArg", {
                 ExpandType(pos, *row->GetTypeAnn(), ctx), ctx.NewAtom(pos, ToString(fixture.Group))});
-            auto apply = ctx.NewCallable(pos, "KqpOlapApply", {
-                lambda, ctx.NewList(pos, {column}), ctx.NewAtom(pos, "")});
+            TExprNode::TListType children{lambda, ctx.NewList(pos, {column}), ctx.NewAtom(pos, "")};
+            if (mutation == "like_hint" || mutation == "wrong_hint") {
+                children.push_back(ctx.NewList(pos, {ctx.NewAtom(pos, "0"),
+                    ctx.NewAtom(pos, mutation == "wrong_hint" ? "%x%" : "%a%b%", TNodeFlags::BinaryContent),
+                    ctx.NewAtom(pos, "", TNodeFlags::BinaryContent), ctx.NewAtom(pos, "true")}));
+            }
+            auto apply = ctx.NewCallable(pos, "KqpOlapApply", std::move(children));
             auto flow = ctx.NewArgument(pos, "flow");
             auto filter = ctx.NewCallable(pos, "KqpOlapFilter", {flow, apply});
             read->OlapFilterLambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {flow}), std::move(filter));
@@ -2195,8 +2237,64 @@ TSemanticSnapshotExportResult NativeRowLiteralRange(
     return fixture.Export(root);
 }
 
+TSemanticSnapshotExportResult NativeCompositeColumnRange(bool pushed, TStringBuf prefixOp = "==", TStringBuf upperOp = "<=") {
+    TFixture fixture("Int64", true, "Date");
+    auto& ctx = fixture.Expr;
+    const auto pos = TPositionHandle();
+    fixture.Table->Metadata->KeyColumnNames = {"k", "x", "g"};
+    UNIT_ASSERT(fixture.Table->Load(ctx));
+    auto read = fixture.Read();
+    read->StorageType = NYql::EStorageType::ColumnStorage;
+    TIntrusivePtr<IOperator> input = read;
+    auto literal = [&](TStringBuf type, TStringBuf atom) {
+        auto expr = ctx.NewCallable(pos, type, {ctx.NewAtom(pos, atom)});
+        expr->SetTypeAnn(ctx.MakeType<TDataExprType>(*NUdf::FindDataSlot(type)));
+        return expr;
+    };
+    auto k = literal("Int32", "62"), low = literal("Date", "15887"), high = literal("Date", "15917");
+    if (pushed) {
+        auto rangeFor = [&](TStringBuf op, const TExprNode::TPtr& value) {
+            auto type = ExpandType(pos, *value->GetTypeAnn(), ctx);
+            return ctx.NewCallable(pos, "RangeFor", {ctx.NewAtom(pos, op), value, type});
+        };
+        auto interval = ctx.NewCallable(pos, "RangeIntersect", {rangeFor(">=", low), rangeFor(upperOp, high)});
+        auto absent = ctx.NewCallable(pos, "Nothing", {ExpandType(pos,
+            *ctx.MakeType<TOptionalExprType>(ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Int64)), ctx)});
+        auto boundary = ctx.NewList(pos, {absent, literal("Int32", "0")});
+        auto suffix = ctx.NewCallable(pos, "AsRange", {ctx.NewList(pos, {boundary, boundary})});
+        auto product = ctx.NewCallable(pos, "RangeMultiply", {literal("Uint64", "10000"), rangeFor(prefixOp, k), interval, suffix});
+        read->RangeInfo = TOpRead::TRangeInfo{
+            .ComputeNode = ctx.NewCallable(pos, "RangeFinalize", {product}),
+            .KeyColumns = {"k", "x", "g"}, .UsedPrefixLen = 2, .PointPrefixLen = 1, .ExpectedMaxRanges = 1,
+        };
+    } else {
+        auto row = ctx.NewArgument(pos, "row");
+        row->SetTypeAnn(read->Type->Cast<TListExprType>()->GetItemType());
+        const auto* boolean = ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Bool);
+        auto compare = [&](TStringBuf op, TInfoUnitId field, const TExprNode::TPtr& value) {
+            auto member = ctx.NewCallable(pos, "Member", {row, ctx.NewAtom(pos, ToString(field))});
+            member->SetTypeAnn(value->GetTypeAnn());
+            auto pred = ctx.NewCallable(pos, op, {member, value});
+            pred->SetTypeAnn(boolean);
+            return pred;
+        };
+        auto pred = ctx.NewCallable(pos, "And", {compare(prefixOp, fixture.Key, k),
+            compare(">=", fixture.Other, low), compare(upperOp, fixture.Other, high)});
+        pred->SetTypeAnn(boolean);
+        auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {row}), std::move(pred));
+        auto filter = MakeIntrusive<TOpFilter>(read, pos, TExpression(lambda, &ctx, &fixture.ExpressionProps));
+        filter->Type = read->Type;
+        input = filter;
+    }
+    TOpRoot root(input, pos, {{fixture.Key, "counter"}, {fixture.Other, "day"}});
+    if (pushed) {
+        read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(read->StorageType).Id();
+    }
+    return fixture.Export(root);
+}
+
 TSemanticSnapshotExportResult NativeInt32ReadPoint(bool pushed, bool staged, i32 pointValue,
-    bool wrongDescriptor = false, bool pruneKey = false)
+    bool wrongDescriptor = false, bool pruneKey = false, std::optional<bool> fullRange = {})
 {
     TFixture fixture;
     const auto pos = TPositionHandle();
@@ -2214,6 +2312,17 @@ TSemanticSnapshotExportResult NativeInt32ReadPoint(bool pushed, bool staged, i32
         descriptor->SetTypeAnn(ctx.MakeType<TTypeExprType>(wrongDescriptor
             ? ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Int64) : int32));
         auto point = ctx.NewCallable(pos, "RangeFor", {ctx.NewAtom(pos, "==="), value, descriptor});
+        if (fullRange) {
+            auto optional = ExpandType(pos, *ctx.MakeType<TOptionalExprType>(int32), ctx);
+            auto absent = ctx.NewCallable(pos, "Nothing", {optional});
+            auto zero = ctx.NewCallable(pos, "Int32", {ctx.NewAtom(pos, "0")});
+            auto boundary = ctx.NewList(pos, {absent, zero});
+            auto full = ctx.NewCallable(pos, "AsRange", {ctx.NewList(pos, {boundary, boundary})});
+            auto condition = ctx.NewCallable(pos, "Bool", {ctx.NewAtom(pos, *fullRange ? "true" : "false")});
+            condition->SetTypeAnn(boolean);
+            auto branch = ctx.NewCallable(pos, "If", {condition, full, ctx.NewCallable(pos, "RangeEmpty", {})});
+            point = ctx.NewCallable(pos, "RangeIntersect", {branch});
+        }
         auto ranges = ctx.NewCallable(pos, "RangeUnion", {point});
         auto cap = ctx.NewCallable(pos, "Uint64", {ctx.NewAtom(pos, "10000")});
         cap->SetTypeAnn(uint64);
@@ -2230,6 +2339,9 @@ TSemanticSnapshotExportResult NativeInt32ReadPoint(bool pushed, bool staged, i32
         auto member = ctx.NewCallable(pos, "Member", {row, ctx.NewAtom(pos, ToString(fixture.Key))});
         member->SetTypeAnn(int32);
         auto comparison = ctx.NewCallable(pos, "==", {member, value});
+        if (fullRange) {
+            comparison = ctx.NewCallable(pos, "Bool", {ctx.NewAtom(pos, *fullRange ? "true" : "false")});
+        }
         comparison->SetTypeAnn(boolean);
         auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {row}), std::move(comparison));
         auto filter = MakeIntrusive<TOpFilter>(read, pos,
@@ -2899,6 +3011,63 @@ TSemanticSnapshotCatalogCaptureResult NativeUniqueConstraintCatalog(TStringBuf m
 } // namespace
 
 Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
+    Y_UNIT_TEST(ColumnShardHashRequiresTheExecutorsOrderedUniformLayout) {
+        NKikimrSchemeOp::TColumnTableDescription table;
+        table.SetColumnShardCount(2);
+        auto* layout = table.MutableSharding();
+        layout->AddColumnShards(101);
+        layout->AddColumnShards(203);
+        auto* hash = layout->MutableHashSharding();
+        hash->AddColumns("k");
+        UNIT_ASSERT(!TKikimrColumnTableMetadata::IsUniformConsistency64(table));
+        hash->SetFunction(NKikimrSchemeOp::TColumnTableSharding::THashSharding::HASH_FUNCTION_CONSISTENCY_64);
+        UNIT_ASSERT(TKikimrColumnTableMetadata::IsUniformConsistency64(table));
+        for (ui32 i : {1U, 0U}) {
+            auto* shard = layout->AddShardsInfo();
+            shard->SetSequenceIdx(i);
+            shard->SetTabletId(layout->GetColumnShards(i));
+            shard->SetIsOpenForRead(true);
+            shard->SetIsOpenForWrite(true);
+        }
+        UNIT_ASSERT(TKikimrColumnTableMetadata::IsUniformConsistency64(table));
+        layout->MutableShardsInfo(0)->SetSequenceIdx(0);
+        UNIT_ASSERT(!TKikimrColumnTableMetadata::IsUniformConsistency64(table));
+        layout->MutableShardsInfo(0)->SetSequenceIdx(1);
+        hash->AddTabletsForConsistency();
+        UNIT_ASSERT(!TKikimrColumnTableMetadata::IsUniformConsistency64(table));
+    }
+    Y_UNIT_TEST(InSubplanUsesItsRegisteredOptionalResult) {
+        const auto make = [](bool optionalResult, bool optionalMember) {
+            TFixture f("Int32");
+            const auto pos = TPositionHandle();
+            const auto* int32 = f.Expr.MakeType<TDataExprType>(NUdf::EDataSlot::Int32);
+            const auto* boolean = f.Expr.MakeType<TDataExprType>(NUdf::EDataSlot::Bool);
+            auto inner = f.Read();
+            inner->GetColumns() = TUnorderedIUs{f.Group};
+            f.SetType(*inner, {{f.Group, f.Expr.MakeType<TOptionalExprType>(int32)}});
+            auto outer = f.Read();
+            const auto binding = f.Registry.Add(TInfoUnit("", "membership"));
+            auto member = MakeColumnAccess(binding, pos, &f.Expr, &f.ExpressionProps);
+            if (optionalMember) {
+                member.GetExpressionBody()->SetTypeAnn(f.Expr.MakeType<TOptionalExprType>(boolean));
+            } else {
+                member.GetExpressionBody()->SetTypeAnn(boolean);
+            }
+            auto consumer = MakeIntrusive<TOpFilter>(outer, pos, member);
+            consumer->Type = outer->Type;
+            TOpRoot root(consumer, pos, {{f.Key, "key"}});
+            root.PlanProps.Subplans.Add(binding, inner, ESubplanType::IN_SUBPLAN, TOrderedIUs<>{f.Key}, f.Group, optionalResult);
+            consumer->BindExpressionPlanProps(&root.PlanProps);
+            return f.Export(root);
+        };
+        for (const bool optional : {false, true}) {
+            const auto snapshot = Parse(make(optional, optional));
+            UNIT_ASSERT_VALUES_EQUAL(snapshot["plan"]["subplans"][0]["nullable"].GetBooleanSafe(), optional);
+            const auto mismatch = make(optional, !optional);
+            UNIT_ASSERT(!mismatch.IsSupported());
+        }
+    }
+
     Y_UNIT_TEST(NativeStructurePersistsTypedLogicalConformanceFixtures) {
         for (const TString name : {"filtered", "unfiltered", "analytical"}) {
             TFixture f;
@@ -2989,6 +3158,27 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         UNIT_ASSERT(!read->Props.OutputIUs); // Capture does not materialize caches.
     }
 
+    Y_UNIT_TEST(NativeStructureTypesSurviveUnsupportedSemanticCatalogColumn) {
+        TFixture f("String", false, "Double");
+        auto read = f.Read();
+        read->Type = nullptr;
+        TOpRoot root(read, TPositionHandle(), {{f.Key, "key"}});
+        root.PlanProps.InfoUnitRegistry = f.Registry;
+        TNativeCaptureSink sink;
+        sink.NativeStructure = true;
+        TSemanticSnapshotPairCaptureV1 capture(&sink);
+        capture.CaptureInitial(root, f.Rbo);
+        const auto& result = sink.Results.at(0);
+        UNIT_ASSERT_C(result.UnsupportedReason.Contains("Unsupported metadata for column"), result.UnsupportedReason);
+        UNIT_ASSERT_C(result.NativeStructureError.empty(), result.NativeStructureError);
+        NJson::TJsonValue raw;
+        UNIT_ASSERT(NJson::ReadJsonTree(result.NativeStructureJson, &raw, true));
+        UNIT_ASSERT(raw["catalog_complete"].GetBoolean());
+        const auto& item = raw["operators"].GetArray().at(1)["type"]["item"];
+        UNIT_ASSERT_VALUES_EQUAL(item["kind"].GetIntegerSafe(), 3);  // Struct
+        UNIT_ASSERT_VALUES_EQUAL(item["items"].GetArray().size(), 2);
+    }
+
     Y_UNIT_TEST(NativeStructureIsOptInAndSurvivesSemanticRejection) {
         for (const bool enabled : {false, true}) {
             TFixture f;
@@ -3028,6 +3218,13 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         const auto staged = Parse(ExportNativeStructureSnapshotV1(root, f.Rbo, &catalog.Catalog));
         UNIT_ASSERT(staged["stage_graph_present"].GetBoolean());
         UNIT_ASSERT(!staged["logical_complete"].GetBoolean());
+        UNIT_ASSERT_C(staged.Has("execution"), staged["execution_error"].GetStringSafe());
+        UNIT_ASSERT_VALUES_EQUAL(staged["execution"]["graph"]["root_stage"].GetString(), "s0");
+        UNIT_ASSERT_VALUES_EQUAL(staged["execution"]["reads"]["o1"]["op"].GetString(), "scan");
+        root.PlanProps.StageGraph.AddStage();
+        const auto invalid = Parse(ExportNativeStructureSnapshotV1(root, f.Rbo, &catalog.Catalog));
+        UNIT_ASSERT(!invalid.Has("execution"));
+        UNIT_ASSERT(invalid.Has("execution_error"));
     }
 
     Y_UNIT_TEST(NativeStructureCapturesCatalogInsidePackedTree) {
@@ -3692,6 +3889,45 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
             UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, after.Json, true), "VERIFIED_BOUNDED");
             UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, changed.Json, true), "COUNTEREXAMPLE");
         }
+    }
+
+    Y_UNIT_TEST(NativeSizeExportsByteLengthAndChecksResultNullability) {
+        const auto capture = [](const TString& type, bool nullable, bool resultNullable) {
+            TFixture f(type, !nullable);
+            const auto pos = TPositionHandle();
+            const auto annotation = [&](NUdf::EDataSlot slot, bool optional) -> const TTypeAnnotationNode* {
+                const auto* data = f.Expr.MakeType<TDataExprType>(slot);
+                if (optional) {
+                    return f.Expr.MakeType<TOptionalExprType>(data);
+                }
+                return data;
+            };
+            const auto* inputType = annotation(*NUdf::FindDataSlot(type), nullable);
+            const auto* outputType = annotation(NUdf::EDataSlot::Uint32, resultNullable);
+            auto input = f.Read();
+            input->GetColumns() = {f.Group};
+            f.SetType(*input, {{f.Group, inputType}});
+            auto member = MakeColumnAccess(f.Group, pos, &f.Expr, &f.ExpressionProps);
+            member.GetExpressionBody()->SetTypeAnn(inputType);
+            auto size = f.Expr.NewCallable(pos, "Size", {member.GetExpressionBody()});
+            size->SetTypeAnn(outputType);
+            auto lambda = f.Expr.NewLambda(pos, member.GetLambda()->ChildPtr(0), std::move(size));
+            const auto output = f.Registry.Add(TInfoUnit("", "length"));
+            auto map = MakeIntrusive<TOpMap>(input, pos,
+                TMapIUs{{output, TMapElement(TExpression(lambda, &f.Expr, &f.ExpressionProps))}});
+            f.SetType(*map, {{f.Group, inputType}, {output, outputType}});
+            TOpRoot root(map, pos, {{output, "length"}});
+            return f.Export(root);
+        };
+        for (const TString& type : {TString("String"), TString("Utf8")}) {
+            for (const bool nullable : {false, true}) {
+                const auto raw = capture(type, nullable, nullable);
+                Parse(raw);
+                UNIT_ASSERT_STRING_CONTAINS(raw.Json, "\"text_call\"");
+                UNIT_ASSERT(!capture(type, nullable, !nullable).IsSupported());
+            }
+        }
+        UNIT_ASSERT(!capture("Int32", false, false).IsSupported());
     }
 
     Y_UNIT_TEST(NativeCompiledLikePreservesRequiredAndNullableText) {
@@ -4470,6 +4706,43 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         }
     }
 
+    Y_UNIT_TEST(NativeDateMembershipAfterConstantFolding) {
+        const auto membership = NativeOlapDatePredicate("Utf8", true, "SqlIn", true, false);
+        Parse(membership);
+        for (const ui16 days : {11334, 11335}) {
+            const auto comparison = NativeOlapDatePredicate("Utf8", true, "==", true, true, days);
+            Parse(comparison);
+            UNIT_ASSERT_VALUES_EQUAL(Verify(membership.Json, comparison.Json),
+                days == 11334 ? "VERIFIED_BOUNDED" : "COUNTEREXAMPLE");
+        }
+        UNIT_ASSERT(!NativeOlapDatePredicate("Utf8", true, "SqlIn", true, false, 11334, "wrong_literal_type").IsSupported());
+    }
+
+    Y_UNIT_TEST(NativeOlapSelfComparisonAndLikeHint) {
+        for (const TString type : {"Utf8", "Int64"}) {
+            const auto before = NativeOlapDatePredicate(type, true, "==", false, false, 0, "self");
+            const auto after = NativeOlapDatePredicate(type, true, "==", false, true, 0, "self");
+            Parse(before);
+            Parse(after);
+            UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, after.Json), "VERIFIED_BOUNDED");
+        }
+        const auto before = NativeCompiledLike(false, true, false, false, false, "Single");
+        const auto hinted = NativeCompiledLike(false, true, false, false, false, "Single", true, "like_hint");
+        Parse(before);
+        Parse(hinted);
+        UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, hinted.Json), "VERIFIED_BOUNDED");
+        UNIT_ASSERT(!NativeCompiledLike(false, true, false, false, false, "Single", true, "wrong_hint").IsSupported());
+        UNIT_ASSERT(!NativeCompiledLike(false, true, false, false, false, "Or", true, "like_hint").IsSupported());
+        const auto bounds = NativeCompiledLike(true, false, false, false, false, "Bounded");
+        const auto pushed = NativeCompiledLike(true, false, false, false, false, "Bounded", true);
+        const auto changed = NativeCompiledLike(true, false, false, false, false, "Bounded", true, "changed_bound");
+        Parse(bounds);
+        Parse(pushed);
+        Parse(changed);
+        UNIT_ASSERT_VALUES_EQUAL(Verify(bounds.Json, pushed.Json), "VERIFIED_BOUNDED");
+        UNIT_ASSERT_VALUES_EQUAL(Verify(bounds.Json, changed.Json), "COUNTEREXAMPLE");
+    }
+
     Y_UNIT_TEST(NativePushedDateCastComparisonsRejectMalformedApply) {
         for (const TStringBuf mutation : {"wrong_target", "wrong_literal_type", "wrong_just_type",
                                           "true_fallback", "wrong_binding", "typed_cast", "extra_lambda_arg"}) {
@@ -4478,6 +4751,17 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         }
     }
 
+
+    Y_UNIT_TEST(NativeConditionalFullKeyRange) {
+        const auto all = NativeInt32ReadPoint(false, false, 0, false, false, true);
+        const auto full = NativeInt32ReadPoint(true, true, 0, false, false, true);
+        const auto empty = NativeInt32ReadPoint(true, true, 0, false, false, false);
+        Parse(all);
+        Parse(full);
+        Parse(empty);
+        UNIT_ASSERT_VALUES_EQUAL(Verify(all.Json, full.Json), "VERIFIED_BOUNDED");
+        UNIT_ASSERT_VALUES_EQUAL(Verify(all.Json, empty.Json), "COUNTEREXAMPLE");
+    }
 
     Y_UNIT_TEST(NativeReadPointKeepsPrunedKeyPrivateToPredicate) {
         const auto before = NativeInt32ReadPoint(false, false, 42, false, true);
@@ -4505,7 +4789,23 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
                 UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, changed.Json, !staged), "COUNTEREXAMPLE");
             }
         }
+        const auto nested = NativeNarrowDecimalZero(false, false, 35, false, false, true);
+        const auto folded = NativeNarrowDecimalZero(true, true, 35);
+        Parse(nested);
+        Parse(folded);
+        UNIT_ASSERT_VALUES_EQUAL(Verify(nested.Json, folded.Json), "VERIFIED_BOUNDED");
         UNIT_ASSERT(!NativeNarrowDecimalZero(false, false, 7, false, true).IsSupported());
+    }
+
+    Y_UNIT_TEST(NativeOptionalDecimalArithmeticWithZeroFallback) {
+        const auto initial = NativeNarrowDecimalZero(false, false, 7, false, false, false, "DecimalMul");
+        const auto folded = NativeNarrowDecimalZero(true, true, 7, false, false, false, "DecimalMul");
+        const auto changed = NativeNarrowDecimalZero(true, true, 7, false, false, false, "DecimalDiv");
+        Parse(initial);
+        Parse(folded);
+        Parse(changed);
+        UNIT_ASSERT_VALUES_EQUAL(Verify(initial.Json, folded.Json), "VERIFIED_BOUNDED");
+        UNIT_ASSERT_VALUES_EQUAL(Verify(initial.Json, changed.Json), "COUNTEREXAMPLE");
     }
 
 
@@ -4802,6 +5102,18 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
                     "COUNTEREXAMPLE");
             }
         }
+    }
+
+    Y_UNIT_TEST(NativeCompositeColumnRangePreservesEachBoundary) {
+        const auto before = NativeCompositeColumnRange(false);
+        const auto after = NativeCompositeColumnRange(true);
+        const auto exclusive = NativeCompositeColumnRange(true, "==", "<");
+        Parse(before);
+        Parse(after);
+        Parse(exclusive);
+        UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, after.Json), "VERIFIED_BOUNDED");
+        UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, exclusive.Json), "COUNTEREXAMPLE");
+        UNIT_ASSERT(!NativeCompositeColumnRange(true, ">=").IsSupported());
     }
 
     Y_UNIT_TEST(NativeRowLiteralRangesMatchLogicalIntervalPredicates) {

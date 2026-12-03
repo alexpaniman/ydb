@@ -86,21 +86,19 @@ void ValidateOutput(const TCaptureOutput& capture) {
     }
 }
 
-} // namespace
-
-void ValidateStageCapture(TStringBuf stage,
+void ValidateNativeCapture(ERBOSemanticSnapshotBoundaryV1 expected, TStringBuf stage,
     const TVector<TRBOSemanticSnapshotBoundaryResultV1>& boundaries)
 {
     const size_t roots = boundaries.size() / 2;
-    if (stage.empty() || !roots || boundaries.size() % 2) {
-        ythrow yexception() << "missing initial or stage boundaries for " << stage;
+    if (!roots || boundaries.size() % 2) {
+        ythrow yexception() << "missing initial or candidate boundaries";
     }
     // The optimizer freezes every initial root before processing any candidate.
     for (size_t i = 0; i < roots; ++i) {
         const auto& initial = boundaries[i];
         const auto& candidate = boundaries[roots + i];
         if (initial.Boundary != ERBOSemanticSnapshotBoundaryV1::Initial ||
-            candidate.Boundary != ERBOSemanticSnapshotBoundaryV1::TransformationPrefix ||
+            candidate.Boundary != expected ||
             !initial.CompletedStage.empty() || candidate.CompletedStage != stage ||
             initial.RootOrdinal != i || candidate.RootOrdinal != i ||
             initial.RootCount != roots || candidate.RootCount != roots ||
@@ -108,10 +106,23 @@ void ValidateStageCapture(TStringBuf stage,
             initial.NativeStructureJson.empty() || candidate.NativeStructureJson.empty() ||
             !initial.NativeStructureError.empty() || !candidate.NativeStructureError.empty())
         {
-            ythrow yexception() << "incomplete native stage capture for root " << i << " after " << stage;
+            ythrow yexception() << "incomplete native capture for root " << i;
         }
         ValidateEvents(candidate.TransformationEvents, candidate.TransformationEvents.size());
     }
+}
+
+} // namespace
+
+void ValidateStageCapture(TStringBuf stage, const TVector<TRBOSemanticSnapshotBoundaryResultV1>& boundaries) {
+    if (stage.empty()) {
+        ythrow yexception() << "stage name is empty";
+    }
+    ValidateNativeCapture(ERBOSemanticSnapshotBoundaryV1::TransformationPrefix, stage, boundaries);
+}
+
+void ValidateFinalCapture(const TVector<TRBOSemanticSnapshotBoundaryResultV1>& boundaries) {
+    ValidateNativeCapture(ERBOSemanticSnapshotBoundaryV1::Final, {}, boundaries);
 }
 
 TCaptureOutput ClassifyCapture(

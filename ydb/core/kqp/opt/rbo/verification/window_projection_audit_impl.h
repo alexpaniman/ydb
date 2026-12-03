@@ -295,7 +295,14 @@
                 Unsupported("Rank requires one bounded private Project");
             }
             if (const auto* consumers = parents.FindPtr(project); consumers && consumers->size() > 1) {
-                Unsupported("Rank Project may not fan out");
+                // Stage graph admission checks the complete set of same-stage
+                // Replicate ports and their column bijections. All read one
+                // evaluated rank from their common producer.
+                if (!StageGraphPresent || !AllOf(*consumers, [](const IOperator* op) {
+                    return op->GetKind() == EOperator::Replicate;
+                })) {
+                    Unsupported("Rank Project may not fan out");
+                }
             }
             count += ranks.size();
         }

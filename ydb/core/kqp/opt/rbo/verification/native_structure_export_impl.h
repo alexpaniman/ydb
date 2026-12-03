@@ -46,6 +46,9 @@ public:
             item["binding"] = ToString(binding);
             item["root"] = OperatorId(entry.Plan.Get());
             item["kind"] = static_cast<ui32>(entry.Type);
+            if (entry.Type == ESubplanType::IN_SUBPLAN) {
+                item["optional_result"] = entry.OptionalResult;
+            }
             item["tuple"] = Ids(entry.Tuple.Items());
             item["dependencies"] = Ids(entry.DependentIUs);
             item["result"] = entry.ResultIU
@@ -82,6 +85,16 @@ public:
         }
         result["operators"] = std::move(operators);
         result["stage_graph_present"] = stageGraphPresent;
+        if (stageGraphPresent && result["catalog_complete"].GetBoolean() &&
+            Root.PlanProps.Subplans.Empty() && !Root.PlanProps.PgSyntax &&
+            !Root.PlanProps.WithEffects && !Root.PlanProps.WithReturning)
+        {
+            try {
+                result["execution"] = Execution();
+            } catch (const std::exception& error) {
+                result["execution_error"] = error.what();
+            }
+        }
         auto expressions = JsonArray();
         for (size_t i = 0; i < Expressions.size(); ++i) {
             expressions.AppendValue(Expression(*Expressions[i]));
@@ -97,6 +110,41 @@ public:
     }
 
 private:
+    NJson::TJsonValue Execution() {
+        // Use the physical exporter's routing and read audits independently of
+        // its scalar and aggregate handlers. The offline adapter checks those
+        // handlers against the captured typed operators.
+        TSnapshotOperatorViewScope viewScope;
+        ValidateSnapshotTopology(Root);
+        TPlanExporter reads(Root, *Catalog, Cluster, true);
+        TVector<IOperator*> order;
+        THashMap<const IOperator*, TIntegralAverageOrderingColumns> averages;
+        const THashMap<const IOperator*, TDecimalAverageCarrierTypes> carriers;
+        auto storage = JsonMap();
+        THashSet<const IOperator*> visited;
+        VisitOperators(Root.GetInput(), visited, [&](IOperator& op) {
+            CheckSnapshotProperties(op, true);
+            if (op.GetKind() == EOperator::Source) {
+                const auto& id = OperatorIds.at(&op);
+                storage[id] = reads.ExportStorageRead(static_cast<TOpRead&>(op), id);
+            }
+            order.push_back(&op);
+            // Double ordering needs a separately established physical contract.
+            averages.emplace(&op, TIntegralAverageOrderingColumns{});
+        });
+        CheckSnapshotProperties(Root, false);
+        order.push_back(&Root);
+        averages.emplace(&Root, TIntegralAverageOrderingColumns{});
+        // Native Double order uses the runtime binary64 comparator, including
+        // completed integral AVG. The offline reader checks its scalar producer.
+        TStageGraphExporter stages(Root, *Catalog, Cluster, OperatorIds, order, averages,
+            carriers, OperatorIds.at(&Root), true);
+        auto execution = JsonMap();
+        execution["graph"] = stages.Export();
+        execution["reads"] = std::move(storage);
+        return execution;
+    }
+
     static constexpr size_t MaxNodes = 65536;
     static constexpr size_t MaxBytes = 16 * 1024 * 1024;
 
@@ -648,6 +696,9 @@ private:
                 const auto& join = static_cast<const TOpJoin&>(source);
                 fields["join_kind"] = join.JoinKind;
                 fields["preserve_input_order"] = join.PreserveInputOrder;
+                if (join.Props.UseBlockHashJoin.has_value()) {
+                    fields["use_block_hash_join"] = *join.Props.UseBlockHashJoin;
+                }
                 fields["keys"] = JoinKeys(join.JoinKeys);
                 auto predicates = JsonArray();
                 for (const auto& predicate : join.JoinFilters) { predicates.AppendValue(ExpressionId(predicate.Node.Get())); }

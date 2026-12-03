@@ -47,6 +47,11 @@ public:
                 throw;
             }
         }
+        if (Read.StorageType == NYql::EStorageType::ColumnStorage &&
+            Table.PrimaryKey && Table.PrimaryKey->size() > 1)
+        {
+            return ExportCompositeColumnRange();
+        }
         if (Range.KeyColumns.size() != 1 || Range.UsedPrefixLen != 1) {
             Unsupported(
                 "Read range must constrain exactly one complete key prefix");
@@ -140,6 +145,24 @@ public:
                     "Finite point-set read range has more than one union argument");
             }
             result = ExportFinitePointSet(body);
+        } else if (body.IsCallable("RangeIntersect") && rangeUnion.ChildrenSize() == 1) {
+            // The extractor can wrap a constant full/empty range in a unary
+            // intersection. Its condition then decides whether any key passes.
+            const auto& intersect = Callable(rangeUnion.ChildPtr(0), "RangeIntersect", 1, 1, 4);
+            ExactKeyRangeListType(intersect, false, "singleton intersection");
+            const auto& branch = Callable(intersect.ChildPtr(0), "If", 3, 3, 5);
+            ExactKeyRangeListType(branch, false, "conditional range");
+            const auto& condition = Callable(branch.ChildPtr(0), "Bool", 1, 1, 6);
+            ExactScalarType(condition, "Bool", false, "range condition");
+            Node(condition.ChildPtr(0), 7);
+            CheckFullKeyRange(*branch.Child(1), 6);
+            const auto& empty = Callable(branch.ChildPtr(2), "RangeEmpty", 0, 0, 6);
+            ExactKeyRangeListType(empty, false, "empty alternative");
+            if (Range.PointPrefixLen != 0 || !Range.PointPrefixes.empty()) {
+                Unsupported("Conditional full range has unexpected point prefixes");
+            }
+            CheckExpectedMaxRanges(1);
+            result = LiteralExpr(condition);
         } else {
             TStringBuilder shape;
             shape << body.Content() << "[";
@@ -245,6 +268,155 @@ private:
         if (optional) { check(*data, false); }
     }
 
+    void CheckUnboundedSuffix(const TExprNode& suffix, const TVector<TString>& suffixTypes, size_t depth) {
+        IndexRangeAnnotation(suffix, suffixTypes, true, true, "suffix AsRange");
+        const auto& pair = Node(suffix.ChildPtr(0), depth + 1);
+        if (!pair.IsList() || pair.ChildrenSize() != 2) {
+            Unsupported("Computed range suffix must contain exactly two boundaries");
+        }
+        IndexRangeAnnotation(pair, suffixTypes, false, false, "suffix pair");
+        for (const auto& side : pair.Children()) {
+            const auto& boundary = Node(side, depth + 2);
+            if (!boundary.IsList() || boundary.ChildrenSize() != suffixTypes.size() + 1) {
+                Unsupported("Computed range suffix has a wrong boundary width");
+            }
+            IndexBoundaryAnnotation(boundary.GetTypeAnn(), suffixTypes, false, "suffix boundary");
+            for (size_t i = 0; i < suffixTypes.size(); ++i) {
+                const auto& absent = Callable(boundary.ChildPtr(i), "Nothing", 1, 1, depth + 3);
+                ExactScalarType(absent, suffixTypes[i], true, "suffix infinity");
+                IndexDataDescriptor(*absent.Child(0), suffixTypes[i], true, "suffix infinity", depth + 4);
+            }
+            const auto flag = Int32Literal(*boundary.Child(suffixTypes.size()), "suffix infinity inclusion", depth + 3);
+            if (flag["value"].GetIntegerSafe() != 0) {
+                Unsupported("Computed range full suffix must use the exact zero inclusion marker");
+            }
+        }
+    }
+
+    // A single interval can be composed by intersecting bounds or by
+    // appending another interval to an equality prefix. Once a component
+    // ranges over several values, RangeMultiply can widen a restricted suffix.
+    struct TKeySpan {
+        size_t Width = 0;
+        bool Point = false;
+        TVector<NJson::TJsonValue> Predicates;
+    };
+
+    TKeySpan ColumnRange(const TExprNode& node, const TVector<TString>& types, size_t start, size_t depth) {
+        Node(node, depth);
+        if (start >= types.size()) { Unsupported("Computed range exceeds the primary key width"); }
+        TKeySpan span;
+        if (node.IsCallable("RangeFor") && node.ChildrenSize() == 3) {
+            const auto& op = Node(node.ChildPtr(0), depth + 1);
+            const auto& bound = Node(node.ChildPtr(1), depth + 1);
+            const auto& type = types[start];
+            if (!op.IsAtom() || !bound.IsCallable(type) || bound.ChildrenSize() != 1 ||
+                !Node(bound.ChildPtr(0), depth + 2).IsAtom())
+            {
+                Unsupported("Composite RangeFor requires a direct literal of its key type");
+            }
+            TStringBuf comparison;
+            if (op.IsAtom({"==", "==="})) { comparison = "eq"; }
+            else if (op.IsAtom(">=")) { comparison = "gte"; }
+            else if (op.IsAtom("<=")) { comparison = "lte"; }
+            else if (op.IsAtom(">")) { comparison = "gt"; }
+            else if (op.IsAtom("<")) { comparison = "lt"; }
+            else { Unsupported("Composite RangeFor has an unsupported comparison"); }
+            IndexDataDescriptor(*node.Child(2), type, false, "RangeFor key", depth + 1);
+            ExactScalarType(bound, type, false, "RangeFor bound");
+            const auto* binding = ResolveOlapColumn(Range.KeyColumns[start], Columns);
+            if (binding->Type != type || binding->Nullable) {
+                Unsupported("Computed range column differs from the physical key");
+            }
+            span.Width = 1;
+            span.Point = comparison == "eq";
+            span.Predicates.push_back(BinaryExpr(comparison, ColumnExpr(binding->Output), LiteralExpr(bound)));
+        } else if (node.IsCallable("AsRange") && node.ChildrenSize() == 1) {
+            const auto& pair = Node(node.ChildPtr(0), depth + 1);
+            if (!pair.IsList() || pair.ChildrenSize() != 2 || !pair.Head().IsList() ||
+                pair.Head().ChildrenSize() < 2 || pair.Head().ChildrenSize() - 1 > types.size() - start)
+            {
+                Unsupported("Invalid unbounded composite range");
+            }
+            span.Width = pair.Head().ChildrenSize() - 1;
+            CheckUnboundedSuffix(node, {types.begin() + start, types.begin() + start + span.Width}, depth);
+        } else if (node.IsCallable("If") && node.ChildrenSize() == 3) {
+            const auto& cond = Callable(node.ChildPtr(0), "Bool", 1, 1, depth + 1);
+            ExactScalarType(cond, "Bool", false, "range condition");
+            Node(cond.ChildPtr(0), depth + 2);
+            auto condition = LiteralExpr(cond);
+            span = ColumnRange(*node.Child(1), types, start, depth + 1);
+            const auto& empty = Callable(node.ChildPtr(2), "RangeEmpty", 0, 0, depth + 1);
+            IndexRangeAnnotation(empty, {types.begin() + start, types.begin() + start + span.Width}, true, true, "empty branch");
+            if (!condition["value"].GetBooleanSafe()) { span.Predicates = {std::move(condition)}; }
+        } else if (node.IsCallable("RangeUnion") && node.ChildrenSize() == 1) {
+            span = ColumnRange(node.Head(), types, start, depth + 1);
+        } else if (node.IsCallable("RangeIntersect") && node.ChildrenSize()) {
+            for (const auto& child : node.Children()) {
+                auto term = ColumnRange(*child, types, start, depth + 1);
+                if (span.Width && span.Width != term.Width) { Unsupported("Intersected ranges differ in width"); }
+                span.Width = term.Width;
+                span.Point |= term.Point;
+                for (auto& pred : term.Predicates) { span.Predicates.push_back(std::move(pred)); }
+            }
+        } else if (node.IsCallable("RangeMultiply") && node.ChildrenSize() >= 2) {
+            Uint64Literal(node.Head(), ExtractorRangeCap, "composite range cap", depth + 1);
+            span.Point = true;
+            for (size_t i = 1; i < node.ChildrenSize(); ++i) {
+                auto term = ColumnRange(*node.Child(i), types, start + span.Width, depth + 1);
+                if (!span.Point && !term.Predicates.empty()) {
+                    Unsupported("A restricted range suffix requires a point prefix");
+                }
+                span.Width += term.Width;
+                span.Point &= term.Point;
+                for (auto& pred : term.Predicates) { span.Predicates.push_back(std::move(pred)); }
+            }
+        } else {
+            Unsupported("Composite read range is outside the single-interval algebra");
+        }
+        IndexRangeAnnotation(node, {types.begin() + start, types.begin() + start + span.Width}, true, true, "computed range");
+        return span;
+    }
+
+    NJson::TJsonValue ExportCompositeColumnRange() {
+        if (Range.KeyColumns != *Table.PrimaryKey || !Range.UsedPrefixLen ||
+            Range.UsedPrefixLen > Range.KeyColumns.size() || Range.PointPrefixLen > Range.UsedPrefixLen ||
+            !TKqpTable(Read.TableCallable).SysView().StringValue().empty())
+        {
+            Unsupported("Computed composite range needs the physical primary key in catalog order");
+        }
+        CheckExpectedMaxRanges(1);
+        TVector<TString> types;
+        for (const auto& key : Range.KeyColumns) {
+            auto column = std::find_if(Table.Columns.begin(), Table.Columns.end(), [&](const auto& c) { return c.Name == key; });
+            if (column == Table.Columns.end() || column->Nullable ||
+                !(IsIntegerType(column->Type) || column->Type == "Date" || column->Type == "Datetime" || column->Type == "Timestamp"))
+            {
+                Unsupported("Composite column range needs required integral or date/time keys");
+            }
+            types.push_back(column->Type);
+        }
+        // Column storage consumes ComputeNode, including when a separate
+        // LiteralRange exists for a row-storage reader.
+        const auto& finalize = Callable(Range.ComputeNode, "RangeFinalize", 1, 1);
+        IndexRangeAnnotation(finalize, types, false, true, "RangeFinalize");
+        auto span = ColumnRange(finalize.Head(), types, 0, 2);
+        if (span.Width != types.size()) { Unsupported("Finalized range does not cover the complete key"); }
+        auto result = JsonMap();
+        if (span.Predicates.empty()) {
+            result["kind"] = "literal"; result["type"] = "Bool"; result["value"] = true;
+        } else if (span.Predicates.size() == 1) {
+            result = std::move(span.Predicates.front());
+        } else {
+            result["kind"] = "and";
+            auto args = JsonArray();
+            for (auto& pred : span.Predicates) { args.AppendValue(std::move(pred)); }
+            result["args"] = std::move(args);
+        }
+        AuditExactScalarExpression(result);
+        return result;
+    }
+
     NJson::TJsonValue ExportComputedDecimalIndexPrefix() {
         // Exact observed row-storage index shape: one Decimal equality point,
         // followed by one fully unbounded required String/Utf8 suffix. No list
@@ -315,28 +487,7 @@ private:
         { Unsupported("Computed Decimal index equality bound did not export exactly"); }
 
         const auto& suffix = Callable(product.ChildPtr(2), "AsRange", 1, 1, 5);
-        IndexRangeAnnotation(suffix, suffixTypes, true, true, "suffix AsRange");
-        const auto& pair = Node(suffix.ChildPtr(0), 6);
-        if (!pair.IsList() || pair.ChildrenSize() != 2) {
-            Unsupported("Computed Decimal index suffix must contain exactly two boundaries");
-        }
-        IndexRangeAnnotation(pair, suffixTypes, false, false, "suffix pair");
-        for (const auto& side : pair.Children()) {
-            const auto& boundary = Node(side, 7);
-            if (!boundary.IsList() || boundary.ChildrenSize() != suffixTypes.size() + 1) {
-                Unsupported("Computed Decimal index suffix has a wrong boundary width");
-            }
-            IndexBoundaryAnnotation(boundary.GetTypeAnn(), suffixTypes, false, "suffix boundary");
-            for (size_t i = 0; i < suffixTypes.size(); ++i) {
-                const auto& absent = Callable(boundary.ChildPtr(i), "Nothing", 1, 1, 8);
-                ExactScalarType(absent, suffixTypes[i], true, "suffix infinity");
-                IndexDataDescriptor(*absent.Child(0), suffixTypes[i], true, "suffix infinity", 9);
-            }
-            const auto flag = Int32Literal(*boundary.Child(suffixTypes.size()), "suffix infinity inclusion", 8);
-            if (flag["value"].GetIntegerSafe() != 0) {
-                Unsupported("Computed Decimal index full suffix must use the exact zero inclusion marker");
-            }
-        }
+        CheckUnboundedSuffix(suffix, suffixTypes, 5);
         // Decimal RangeFor ==/=== intersects its point with the non-NaN
         // domain. RangeMultiply preserves the point's inclusion flags when
         // appending infinities. Thus this exact physical range is SQL equality,

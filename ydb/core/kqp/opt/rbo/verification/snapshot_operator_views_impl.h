@@ -180,11 +180,12 @@ struct TSnapshotSubplanEntry {
     TVector<TInfoUnit> DependentIUs;
     std::optional<TInfoUnit> ResultIU;
     ESubplanType Type;
+    bool OptionalResult;
 };
 
 TSnapshotSubplanEntry SnapshotSubplanEntry(const TSubplanEntry& entry) {
     return {entry.Plan, SnapshotIUs(entry.Tuple), SnapshotIUs(entry.DependentIUs),
-        entry.ResultIU ? std::optional<TInfoUnit>(SnapshotIU(*entry.ResultIU)) : std::nullopt, entry.Type};
+        entry.ResultIU ? std::optional<TInfoUnit>(SnapshotIU(*entry.ResultIU)) : std::nullopt, entry.Type, entry.OptionalResult};
 }
 
 TVector<TInfoUnit> SnapshotSubplanBindings(const TSubplans& subplans) {
