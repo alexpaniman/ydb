@@ -232,7 +232,9 @@ class OfflineWorkflowTest(unittest.TestCase):
         pidfile = self.root / "descendant.pid"
         code = ("import os,pathlib,signal,time; "
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); "
+                f"pidfile=pathlib.Path({str(pidfile)!r}); "
+                "pending=pidfile.with_suffix('.tmp'); "
+                "pending.write_text(str(os.getpid())); pending.replace(pidfile); "
                 "time.sleep(10)")
         return pidfile, code
 
