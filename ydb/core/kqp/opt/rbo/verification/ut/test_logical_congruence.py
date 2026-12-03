@@ -111,6 +111,8 @@ class LogicalCongruenceTest(unittest.TestCase):
                 ("v", None, 2**22, "bag"), ("v", None, 2**22 + 1, None),
                 ("k", None, 3, None), ("k", "7..8", 3, None),
                 ("k", "-7..-7", 2**53 // 7, "bag"), ("k", "-7..-7", 2**53 // 7 + 1, None),
+                ("k", "-1024..-1024", 2**53, "bag"), ("k", "-1024..-1024", 2**53 + 1, None),
+                ("k", "1023..1024", 5, None),
                 ("k", "0..0", 2**64 - 1, "bag"), ("k", "0..0", 2**64, None)):
             with self.subTest(key=key, interval=interval, n=n):
                 group = Aggregate("groups", scan.id, (key,), (variance,), "undefined", False)
@@ -270,10 +272,12 @@ class LogicalCongruenceTest(unittest.TestCase):
         choice = Expr("or", (Expr("eq", (val, limit)), Expr("eq", (val, floor))))
         state = AverageStateType("Double", "Uint64", True, "integral_double_v1", "Int64", 2)
         trait = AggregateTrait("v", "avg", "mean", "Double", True, False, False, state)
-        maximum = (1 << 53) // 100
+        maximum = (1 << 53) // 100 + 1
+        multiples = (1 << 53) // 25 + 1
         for predicate, bound, expected in (
-            (between, maximum, "bag"), (between, maximum + 1, None), (choice, maximum, "bag"),
-            (choice, maximum + 1, None), (high, 1000, None), (low, 1000, None),
+            (between, maximum, "bag"), (between, maximum + 1, None), (choice, multiples, "bag"),
+            (choice, multiples + 1, None), (high, 1000, None), (low, 1000, None),
+            (Expr("or", (choice, Expr("eq", (val, replace(limit, value=99))))), multiples, None),
             (Expr("or", (between, Expr("eq", (other, limit)))), 1000, None),
             (Expr("not", (between,)), 1000, None),
         ):

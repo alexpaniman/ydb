@@ -329,10 +329,10 @@ Two paired runs of the HAVING variant reproduced that row-count difference.
 The first profile recorded two output rows from the partial aggregation with
 shuffle elimination enabled and one with it disabled.
 Adding `ss_quantity >= 1l AND ss_quantity <= 100l` to its
-WHERE clause instead gave a bounded proof through 90,071,992,547,409 rows
-per table. The same bound held for the signed interval from −100 to 100.
-At the next row the sufficient bound on the absolute partial sum exceeds
-2⁵³. The native verifier also proved variants restricted to
+WHERE clause instead gives a bounded proof through 90,071,992,547,410 rows
+per table. The same bound holds for the signed interval from −100 to 100.
+At this bound every proper partial sum is exact and the last addition
+rounds the same total. The native verifier also proved variants restricted to
 `ss_quantity = 7` or `ss_quantity IN (-7, 0, 7)` at one million rows per
 table. A lower bound alone and the disjunction `ss_quantity >= 100 OR
 ss_quantity <= 1` both left the million-row run inconclusive.

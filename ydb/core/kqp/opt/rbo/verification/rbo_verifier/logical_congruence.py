@@ -165,7 +165,13 @@ def _single_scan_aggregate(nodes):
     )
 
 
-def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, integral_magnitude, constant_input=False):
+def _integer_divisor(value):
+    # The low bit is the greatest power of two dividing a nonzero integer.
+    # Zero is divisible by the modulus of every supported integer type.
+    return (value & -value) or (1 << 64)
+
+
+def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, integral_magnitude, constant_input, divisor):
     if trait.unwrap:
         return False
     if trait.function in {"min", "max", "distinct"} and trait.state is None:
@@ -183,7 +189,11 @@ def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, integral_ma
         magnitude = max(-limits[0], limits[1] - 1)
         if integral_magnitude is not None:
             magnitude = min(magnitude, integral_magnitude)
-        exact_products = max_rows * max(1, magnitude) <= 1 << 53
+        # A binary64 sum of integers divisible by 2**k is exact while its
+        # coefficient fits in 53 bits. Integer inputs and their sums here
+        # stay far below the binary64 exponent limit.
+        units = magnitude // divisor
+        exact_products = max_rows * max(1, units) <= 1 << 53
         # With zero as the sole present value even a rounded positive count
         # yields +0 on division. Keep integral AVG's Uint64 count in range.
         zero_only = magnitude == 0 and max_rows < 1 << 64
@@ -208,7 +218,11 @@ def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, integral_ma
             # one times three cannot be two modulo four), so 4*x wins. A
             # power-of-two x makes all these sums exact. NULL groups stay NULL.
             return True
-        return single_scan or max_rows <= 2 or zero_only or exact_products
+        # Every proper subtree is a sum of at most n-1 non-NULL inputs.
+        # If those sums are exact, the last addition in any reduction tree
+        # rounds the same total once. Both plans divide by the same count.
+        exact_children = (max_rows - 1) * units <= 1 << 53 and max_rows < 1 << 64
+        return single_scan or max_rows <= 2 or zero_only or exact_children
     if finite_sum_bound is None:
         return False
     if trait.function == "avg" and trait.state is not None and trait.state.kind == "decimal" and max_rows < 1 << 64:
@@ -437,6 +451,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     measured_text = {}
     text_scan_factors = {}
     integral_magnitudes = {}
+    integral_divisors = {}
     constant_integer_fields = set()
     disjunctions = {}
     # A true predicate restricts this value to at most this many distinct
@@ -447,6 +462,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     integer_images = {}
     null_conditions = {}
     integer_ranges = {}
+    predicate_divisors = {}
 
     def filtered_intervals(predicates):
         intervals = {}
@@ -693,6 +709,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         if expr.kind == "eq":
             args = tuple(sorted(args))
         key = intern(("call", replace(expr, args=()), args))
+        if expr.kind in {"add", "sub", "mul"} and expr.result_type in INTEGER_TYPES:
+            left, right = (integral_divisors.get(a, 1) for a in args)
+            # Wrapping to the result width preserves these factors of two.
+            divisor = min(left * right, 1 << 64) if expr.kind == "mul" else min(left, right)
+            if divisor > 1:
+                integral_divisors[key] = divisor
         if expr.kind in {"add", "sub"} and expr.result_type in INTEGER_TYPES:
             for source, constant in (args, args[::-1]):
                 if constant in literals and literals[constant].result_type in INTEGER_TYPES:
@@ -757,6 +779,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             literals[key] = expr
             if expr.result_type in INTEGER_TYPES:
                 integral_magnitudes[key] = abs(expr.value)
+                integral_divisors[key] = _integer_divisor(expr.value)
         elif expr.kind == "eq" and not expr.null_safe:
             equalities[key] = args
             if before_evaluation:
@@ -771,6 +794,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         if kind in INTEGER_TYPES and field not in literals:
                             value = literals[literal].value
                             integer_ranges[key] = field, value, value + 1
+                            predicate_divisors[key] = field, _integer_divisor(value)
         return key
 
     def byte_bound(expr, columns, bindings, limits):
@@ -916,6 +940,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 if len(intervals) == len(terms) and len({field for field, _, _ in intervals}) == 1:
                     integer_ranges[union] = (intervals[0][0], min(low for _, low, _ in intervals),
                                              max(high for _, _, high in intervals))
+                    divisor = min(predicate_divisors.get(p, (None, 1))[1] for part in terms for p in part)
+                    if divisor > 1:
+                        predicate_divisors[union] = intervals[0][0], divisor
             return common | {union}
         if expr.kind == "if_present":
             optional, present, missing = expr.args
@@ -1141,6 +1168,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     integral_magnitudes[value] = max(abs(interval[0]), abs(interval[1]))
                     if interval[0] == interval[1]:
                         constant_integer_fields.add(value)
+                        integral_divisors[value] = _integer_divisor(interval[0])
             equality_types.update({field: declared[name].type for name, field in fields.items()})
             factor_fields[factor] = tuple(fields.values())
             factor_key_limits[factor] = [
@@ -1378,19 +1406,27 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 source = replace(source, max_rows=product_bound(source))
             keys = frozenset(source.columns[key] for key in node.keys)
             if before_evaluation:
-                intervals = filtered_intervals(source.predicates) if any(
-                    t.function in {"avg", "stddev_samp"} for t in node.aggregates) else {}
+                intervals = {}
+                divisors = {}
+                if any(t.function in {"avg", "stddev_samp"} for t in node.aggregates):
+                    intervals = filtered_intervals(source.predicates)
+                    for predicate in predicate_divisors.keys() & source.predicates:
+                        field, scale = predicate_divisors[predicate]
+                        divisors[field] = max(divisors.get(field, 1), scale)
                 group_maximum = None
                 for t in node.aggregates:
                     value = source.columns[t.input]
                     magnitude = integral_magnitudes.get(value)
+                    divisor = max(integral_divisors.get(value, 1), divisors.get(value, 1))
                     constant = value in keys or value in literals or value in constant_integer_fields
                     if value in intervals:
                         low, high = intervals[value]
                         selected = max(abs(low), abs(high - 1)) if low < high else 0
                         magnitude = min(magnitude, selected) if magnitude is not None else selected
                         constant = constant or high <= low + 1
-                    facts = (finite_sum_bound(source, node.input, t.input), magnitude, constant)
+                        if high == low + 1:
+                            divisor = max(divisor, _integer_divisor(low))
+                    facts = (finite_sum_bound(source, node.input, t.input), magnitude, constant, divisor)
                     if _total_aggregate(t, single_scan, source.max_rows, *facts):
                         continue
                     if keys:
@@ -1398,7 +1434,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                             group_maximum = contributors_per_group(source, keys)
                         amount = finite_bound(source, node.input, t.input)
                         if amount is not None:
-                            facts = (min(facts[0], group_maximum * amount), magnitude, constant)
+                            facts = (min(facts[0], group_maximum * amount), magnitude, constant, divisor)
                         if _total_aggregate(t, single_scan, group_maximum, *facts):
                             continue
                     if (bound_root is not None or t.state is None or t.state.kind not in
