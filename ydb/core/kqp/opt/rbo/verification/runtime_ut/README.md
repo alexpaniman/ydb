@@ -5,6 +5,132 @@ bounded semantic verifier. Run one diagnostic by test name; running the whole
 manual target still fails deliberately on the unresolved Decimal witness
 described below.
 
+## Scalar subquery demand
+
+The replay executes the original `q6`, `q14`, `q54` or `q58`, or a generated
+`projected`, `filtered`, `joined`, `terminal`, `conditional_filter`, `zero_distinct` or `zero_scalar` query. Each case runs with one
+and two inner rows against both optimizer modes using the same SQL frontend.
+The output includes each result-set size or the engine's scalar-cardinality
+error. Each run saves its schema, seed, SQL, config, physical plan, compiled program, log and
+protobuf results in a fresh subdirectory.
+
+```bash
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes ydb/tests/tools/kqprun
+python3 ydb/core/kqp/opt/rbo/verification/runtime_ut/replay_scalar_demand.py q6 \
+  --work /tmp/tpcds-scalar-replay
+```
+
+On original Q58, two matching dates cause a scalar-cardinality error in both
+modes, including when both weeks are NULL. Run `q58_filtered` to add
+`d_year == 1999` to each membership filter. The seed has no rows matching
+that year. With two qualifying dates, legacy returned zero rows and new RBO
+raised the scalar-cardinality error.
+
+Run `join_limit_zero` and `join_limit_one` for the two-table engine
+counterexample. The left input is empty, the right input has one or two
+rows, and the query returns the left ID from an inner join. Inspect
+`program.yql` in the output directory. With LIMIT 0 the new-RBO compiled
+program feeds a wide-typed EmptyIterator into FromFlow and NarrowMap.
+Runtime reported a wide-flow error. With LIMIT 1 both modes returned zero
+rows.
+
+Run `join_sorted_zero` or `join_offset_zero` for a populated join. Each
+has one or two matching pairs. The former adds ORDER BY, and the latter
+adds OFFSET 1. With two pairs, both returned zero rows under legacy and
+raised wide-flow errors under new RBO. The `join_offset_one` control
+retains OFFSET 1 and returns one row under both optimizers on that input.
+
+Run `membership_limit_zero` for a related two-table reduction including a
+scalar. With two qualifying dates and empty sales, observed legacy outcomes
+included a scalar-cardinality error and zero rows. New RBO returned zero rows
+or raised a MiniKQL error about unsupported `WideFetch`.
+[Generated SQL](generated_membership_limit_zero.yql)
+
+## ColumnShard scan limit width
+
+Run `replay_scalar_demand.py column_limit_width --work /tmp/rbo-column-limit`
+to execute `SELECT id FROM outer_rows LIMIT 4294967297ul` with the two
+solver-decoded rows. Both optimizers returned one row on the two-row input.
+The `column_limit_boundary` control changes only the limit to 4,294,967,296
+and returns both rows. Each replay also includes the one-row input.
+The scan narrows the request to 32 bits and treats zero as an absent cap.
+
+## Errors on rows discarded by TopSort
+
+Run `replay_scalar_demand.py top_payload --work /tmp/rbo-top-payload` with the
+runner built above. This three-table reduction of Q84 sorts customers by ID
+and returns one name. Customer `a` has the name `Ann`. Customer `z` has a
+NULL name. With only `a` both optimizers returned `(a, Ann)`. With both rows
+the legacy optimizer returned `(a, Ann)` and new RBO raised
+`PRECONDITION_FAILED` while unwrapping the discarded name.
+The original Q84 uses a checked concatenation. [Generated SQL](generated_top_payload.yql)
+
+## Standard deviation of identical integers
+
+Run the three- and four-row fixtures with the Math UDF available beside
+the local `kqprun` build.
+
+```bash
+python3 ydb/core/kqp/opt/rbo/verification/runtime_ut/replay_scalar_demand.py \
+  constant_variance --work /tmp/constant-variance-replay
+```
+
+Each mode reads a fresh 16-shard column table. All values are the same
+Int64, and the filter includes every row. The first statement returns the
+count, sample standard deviation, minimum and maximum. The second keeps
+the group only when the sample standard deviation is positive. Both
+fixtures should return a deviation of zero and an empty second result.
+Inspect `plan.json` and `rows.txt` in each run directory. The observed
+wrong result requires a particular order of partial merges and can vary
+between statements or runs.
+
+## TPC-DS shuffle elimination
+
+The replay runs the original benchmark SQL twice over the same input, toggling
+shuffle elimination in the native new RBO. Build the runner and Math UDF from
+the repository root. Give each replay a new directory for both physical plans,
+full protobuf results and engine logs.
+
+```bash
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes \
+  ydb/tests/tools/kqprun yql/essentials/udfs/common/math
+python3 ydb/core/kqp/opt/rbo/verification/runtime_ut/replay_tpcds_shuffle.py q17 \
+  /tmp/tpcds-q17-replay
+```
+
+Choose `q13`, `q17` or `q39`. The replay exits with status 1 when both queries
+succeed and their full results differ. An execution error raises an exception.
+
+| Query | Input | Observed difference |
+|---|---|---|
+| Q13 | Five identical sales quantities of 2⁵² + 1 | The returned average was `4503599627370498` with shuffle elimination enabled and `4503599627370497` with it disabled. [Input rows](tpcds_q13_seed.yql) |
+| Q17 | Two rows each in store sales, store returns and catalog sales, with quantities 4 and 5 | Four joined rows gave an average of 4.5 in both runs. The sample standard deviation in each of the three quantity columns was `0.57735026918962573` enabled and `0.57735026918962584` disabled. [Input rows](tpcds_q17_seed.yql) |
+| Q39 | Eight inventory rows with quantities from 0 to 26 | The two result sets contained one row each with shuffle elimination enabled and zero rows each with it disabled. The exact May standard deviation and mean are both 13. Rounding crosses the query's strict coefficient-of-variation threshold. [Input rows](tpcds_q39_seed.yql) |
+
+Pass `--seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q39_five_rows_seed.yql`
+with `q39` to exercise a one-ULP difference in the returned May coefficient.
+Both modes returned one row in the first result and zero in the second.
+Floating-point visitation order can vary between runs on the same seed.
+
+For a five-row membership change in the original Q39, use `q39` with
+`--seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q39_five_rows_threshold_seed.yql`.
+The May quantities have exact coefficient of variation 1. In one pair the
+enabled configuration returned one row in the first result and the disabled
+configuration returned zero. A repeat on the same seed returned one in both.
+
+Run `q13 --seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q13_cancellation_seed.yql`
+with the replay command above for three ticket quantities of 1, 2⁶⁰ and −2⁶⁰.
+One pair of runs returned an average of one third and zero. The
+`q13-positive` variant selects that seed automatically and adds
+`HAVING Avg(ss_quantity) > 0.0`. It returned one row with shuffle
+elimination enabled and zero rows with it disabled.
+
+Pass `q17-threshold` to run a generated Q17 variant on the same small seed.
+Its HAVING filter compares the sample standard deviation with
+0.57735026918962573. The profile reported two partial rows with shuffle
+elimination enabled and one with it disabled. In three pairs of runs, the
+filter returned zero rows when enabled and item `i` when disabled.
+
 ## Shared-IU String `IN`
 
 The minimized q56/q60 shape uses two `item` rows with the same `i_item_id` and

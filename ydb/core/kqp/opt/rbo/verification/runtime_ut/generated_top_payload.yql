@@ -1,0 +1,13 @@
+PRAGMA TablePathPrefix = '/Root/test/ds';
+PRAGMA YqlSelect = 'force';
+PRAGMA AnsiImplicitCrossJoin;
+
+SELECT c_customer_id AS customer_id,
+       Unwrap(c_first_name, 'top payload was null') AS customername
+FROM `customer`, `household_demographics`, `income_band`
+WHERE c_current_hdemo_sk = hd_demo_sk
+  AND hd_income_band_sk = ib_income_band_sk
+  AND ib_lower_bound >= 32287
+  AND ib_upper_bound <= 82287
+ORDER BY c_customer_id
+LIMIT 1;

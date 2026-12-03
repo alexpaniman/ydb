@@ -1,0 +1,16 @@
+UPSERT INTO `/Root/test/ds/date_dim` (d_date_sk, d_date_id, d_year, d_month_seq) VALUES
+(1l, "d"u, 2001l, 1212l);
+UPSERT INTO `/Root/test/ds/customer_demographics` (cd_demo_sk, cd_gender, cd_marital_status, cd_education_status) VALUES
+(1l, "F"u, "D"u, "2 yr Degree"u);
+UPSERT INTO `/Root/test/ds/store` (s_store_sk, s_store_id, s_state) VALUES
+(1l, "s"u, "TN"u);
+UPSERT INTO `/Root/test/ds/customer_address` (ca_address_sk, ca_address_id, ca_country, ca_state) VALUES
+(1l, "a"u, "United States"u, "CO"u);
+UPSERT INTO `/Root/test/ds/household_demographics` (hd_demo_sk, hd_dep_count) VALUES
+(1l, 3l);
+UPSERT INTO `/Root/test/ds/store_sales` (ss_item_sk, ss_ticket_number, ss_quantity, ss_store_sk, ss_promo_sk, ss_sold_date_sk, ss_cdemo_sk, ss_hdemo_sk, ss_addr_sk, ss_net_profit, ss_sales_price) VALUES
+(1l, 29l, 4503599627370497l, 1l, 1l, 1l, 1l, 1l, 1l, CAST(120 AS Decimal(7,2)), CAST(120 AS Decimal(7,2))),
+(1l, 59l, 4503599627370497l, 1l, 1l, 1l, 1l, 1l, 1l, CAST(120 AS Decimal(7,2)), CAST(120 AS Decimal(7,2))),
+(1l, 66l, 4503599627370497l, 1l, 1l, 1l, 1l, 1l, 1l, CAST(120 AS Decimal(7,2)), CAST(120 AS Decimal(7,2))),
+(1l, 4l, 4503599627370497l, 1l, 1l, 1l, 1l, 1l, 1l, CAST(120 AS Decimal(7,2)), CAST(120 AS Decimal(7,2))),
+(1l, 20l, 4503599627370497l, 1l, 1l, 1l, 1l, 1l, 1l, CAST(120 AS Decimal(7,2)), CAST(120 AS Decimal(7,2)));

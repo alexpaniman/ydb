@@ -1,0 +1,13 @@
+UPSERT INTO `/Root/test/ds/warehouse` (w_warehouse_sk, w_warehouse_id, w_warehouse_name)
+VALUES (1l, "w"u, "w"u);
+
+UPSERT INTO `/Root/test/ds/item` (i_item_sk, i_item_id)
+VALUES (1l, "i"u);
+
+UPSERT INTO `/Root/test/ds/date_dim` (d_date_sk, d_date_id, d_moy, d_year) VALUES
+    (35l, "d35"u, 4l, 1998l), (63l, "d63"u, 4l, 1998l),
+    (14l, "d14"u, 5l, 1998l), (33l, "d33"u, 5l, 1998l), (49l, "d49"u, 5l, 1998l);
+
+UPSERT INTO `/Root/test/ds/inventory` (inv_date_sk, inv_item_sk, inv_warehouse_sk, inv_quantity_on_hand) VALUES
+    (35l, 1l, 1l, 0l), (63l, 1l, 1l, 3l),
+    (14l, 1l, 1l, 125829300l), (33l, 1l, 1l, 44040255l), (49l, 1l, 1l, 415236690l);

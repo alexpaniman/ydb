@@ -1,0 +1,15 @@
+UPSERT INTO `/Root/test/ds/date_dim` (d_date_sk, d_date_id, d_quarter_name) VALUES
+(1l, "d"u, "1998Q1"u);
+UPSERT INTO `/Root/test/ds/store` (s_store_sk, s_store_id, s_state) VALUES
+(1l, "s"u, "TN"u);
+UPSERT INTO `/Root/test/ds/item` (i_item_sk, i_item_id) VALUES
+(1l, "i"u);
+UPSERT INTO `/Root/test/ds/store_sales` (ss_item_sk, ss_ticket_number, ss_sold_date_sk, ss_customer_sk, ss_quantity, ss_store_sk) VALUES
+(1l, 29l, 1l, 1l, 4l, 1l),
+(1l, 4l, 1l, 1l, 5l, 1l);
+UPSERT INTO `/Root/test/ds/store_returns` (sr_item_sk, sr_ticket_number, sr_returned_date_sk, sr_customer_sk, sr_return_quantity) VALUES
+(1l, 29l, 1l, 1l, 4l),
+(1l, 4l, 1l, 1l, 5l);
+UPSERT INTO `/Root/test/ds/catalog_sales` (cs_item_sk, cs_order_number, cs_sold_date_sk, cs_bill_customer_sk, cs_quantity) VALUES
+(1l, 29l, 1l, 1l, 4l),
+(1l, 4l, 1l, 1l, 5l);
