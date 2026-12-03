@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Sequence
 
-from .ir import SnapshotError, load_snapshot, parse_snapshot
+from .ir import ResultObservation, SnapshotError, load_snapshot, parse_snapshot
 from .bounds import bound_json, resolve_table_bounds
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
@@ -129,7 +129,8 @@ def parser(*, native=False, native_endpoints=False) -> argparse.ArgumentParser:
     return result
 
 
-def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_capture_loader=None) -> int:
+def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_capture_loader=None,
+         native_observation_loader=None) -> int:
     native_endpoints = native_capture_loader is not None
     options = parser(native=native_loader is not None, native_endpoints=native_endpoints).parse_args(arguments)
     bundled = options.bundle is not None or options.capture is not None
@@ -216,13 +217,14 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
                           "results": [results[n] for n in dict.fromkeys(options.row_bounds)]}, sort_keys=True))
         return max(codes.values())
 
-    code, verdict = _check(options, native_loader, native_capture_loader, bundled, comparison_scope)
+    code, verdict = _check(options, native_loader, native_capture_loader, bundled, comparison_scope,
+                           native_observation_loader)
     stream = sys.stderr if verdict["status"] in {"INVALID_ARGUMENT", "UNSUPPORTED", "SOLVER_ERROR"} else sys.stdout
     print(json.dumps(verdict, sort_keys=True), file=stream)
     return code
 
 
-def _check(options, native_loader, native_capture_loader, bundled, comparison_scope):
+def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None):
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
     observation_options = {} if observer is None else {"boundary_observer": observer}
     bound = options.rows
@@ -237,15 +239,21 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             elif native_loader is not None:
                 snapshots = {}
                 digests = {}
-                for role, path in (("observation", options.diagnostic_observation_snapshot),
-                                   ("before", options.before), ("after", options.after)):
+                for role, path in (("before", options.before), ("after", options.after),
+                                   ("observation", options.diagnostic_observation_snapshot)):
                     if path is None:
                         continue
                     if path not in snapshots:
-                        snapshots[path] = native_loader(path)
+                        loader = native_observation_loader if role == "observation" and native_observation_loader else native_loader
+                        snapshots[path] = loader(path)
                     digests[role] = snapshots[path][1]
                 if options.diagnostic_observation_snapshot is not None:
-                    observation_options["observation_snapshot"] = snapshots[options.diagnostic_observation_snapshot][0]
+                    definition = snapshots[options.diagnostic_observation_snapshot][0]
+                    if digests["before"] == digests["observation"]:
+                        definition = snapshots[options.before][0]
+                    if isinstance(definition, ResultObservation):
+                        observation_metadata["observation_source"] = "native_terminal_sort"
+                    observation_options["observation_snapshot"] = definition
                 observation_metadata["native_structure_sha256"] = digests
             elif options.diagnostic_observation_snapshot is not None:
                 try:

@@ -145,6 +145,18 @@ input, the verifier reuses its parsed plan and ordering observation. The same
 check on saved outputs from `lower` uses `python3 -m rbo_verifier` with
 `--diagnostic-transformation-pair --diagnostic-observation-snapshot initial.json`.
 
+When comparing two later boundaries, the original plan supplies the result
+schema and determines whether the query observes a sequence. For a terminal
+logical Sort or TopSort, the adapter can derive that interface from the typed
+input to the sort and the Root, Map, Filter and Limit operators above it. A
+successful receipt using this path records `observation_source=native_terminal_sort`.
+Unsupported predicates and correlated subqueries below that sort can then stay
+uninterpreted in the original plan. Both compared plans still undergo full
+translation. The verifier checks the original catalog, output names, types,
+nullability and external parameter declarations against the pair. An explicit
+unordered-result flag selects bag comparison while preserving the rows selected
+by LIMIT. Other original plan shapes use the complete logical evaluator.
+
 The ordinary endpoint verifier rejects these logical-only final snapshots. An
 adjacent transformation proof is not a proof of the full optimizer pipeline.
 Existing fully exported semantic endpoints continue to use the offline corpus

@@ -13,8 +13,8 @@ from unittest import mock
 
 from native_adapter import AdapterError, NativeArchive, load_archive, lower
 from native_adapter.cli import main
-from native_adapter.lower import DEFAULT_SCALAR_HANDLERS
-from rbo_verifier.ir import parse_snapshot
+from native_adapter.lower import DEFAULT_SCALAR_HANDLERS, Lowerer
+from rbo_verifier.ir import ValueType, parse_snapshot
 from rbo_verifier.verify import VerificationError, build_problem, build_transformation_pair_problem, solve
 
 
@@ -137,6 +137,36 @@ class Fixture:
 
 
 class AdapterTest(unittest.TestCase):
+    def test_terminal_observation_preserves_parameters_and_result_types(self):
+        f = Fixture(nullable=True)
+        param = f.call("Parameter", [f.expr("Atom", "$p"), f.descriptor("Bool")], data_type("Bool"))
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(lambda _: param, data_type("Bool"))
+        sort = f.wrap("Sort", f.scope, {"phase": "Undefined", "order": [
+            {"column": "1", "ascending": True, "nulls_first": True}]}, [{"role": "limit", "root": None}])
+        desc = f.call("ListType", [f.descriptor("String", True)], {"kind": 9, "text": "Type<List<String?>>", "flags": 0})
+        f.call("Parameter", [f.expr("Atom", "$items"), desc],
+               {"kind": 5, "text": "List<String?>", "flags": 0, "item": data_type("String", True)})
+        interface = Lowerer(f.raw).sorted_observation()
+        self.assertEqual(interface.parameters, {"$p": ValueType("Bool", False), "$items": ValueType("List<Optional<String>>", False)})
+        self.assertEqual(interface.output, parse_snapshot(lower(f.raw)).output_schema())
+        self.assertTrue(interface.ordered)
+        changed = Fixture(nullable=True)
+        nullable = changed.call("Parameter", [changed.expr("Atom", "$p"), changed.descriptor("Bool", True)], data_type("Bool", True))
+        changed.raw["operators"][1]["expressions"][0]["root"] = changed.lambda_(lambda _: nullable, data_type("Bool", True))
+        middle = parse_snapshot(lower(changed.raw))
+        without_parameter = parse_snapshot(lower(Fixture(nullable=True).raw))
+        with self.assertRaisesRegex(VerificationError, "inconsistent declared types"):
+            build_transformation_pair_problem(without_parameter, middle, 2, observation_snapshot=interface)
+        f.raw["unordered_result"] = True
+        self.assertFalse(Lowerer(f.raw).sorted_observation().ordered)
+        sort["fields"]["phase"] = "Intermediate"
+        with self.assertRaisesRegex(AdapterError, "local sort"):
+            Lowerer(f.raw).sorted_observation()
+        sort["fields"]["phase"] = "Undefined"
+        sort["fields"]["order"][0]["column"] = "absent"
+        with self.assertRaisesRegex(AdapterError, "sort column is absent"):
+            Lowerer(f.raw).sorted_observation()
+
     def test_check_avg_group_reads_compact_runs_and_reports_numeric_variation(self):
         for data, admitted, varies in (("[0,999999999999999998]\n[1,1]\n[9007199254740992,1]\n", True, False),
                                       ("[1,2]\n[9007199254740992,1]\n", False, True)):
@@ -878,6 +908,49 @@ class SolverTest(unittest.TestCase):
         initial, final = parse_snapshot(lower(before)), parse_snapshot(lower(after))
         problem = build_transformation_pair_problem(initial, final, 2, 2000, observation_snapshot=initial)
         return solve(problem, SOLVER, 2, 2000).status
+
+    def test_terminal_observation_keeps_direction_selection_and_endpoint_checks(self):
+        original = Fixture(nullable=True)
+        sort = original.wrap("Sort", original.scope, {"phase": "Undefined", "order": [
+            {"column": "1", "ascending": True, "nulls_first": True}]}, [{"role": "limit", "root": None}])
+        original.wrap("Map", original.scope, {"need_to_push": False, "definitions": []})
+        count = original.lambda_(lambda _: original.call("Uint64", [original.expr("Atom", "1")], data_type("Uint64")),
+                                 data_type("Uint64"))
+        before = copy.deepcopy(original.raw)
+        sort["fields"]["order"][0].update(ascending=False, nulls_first=False)
+        after = copy.deepcopy(original.raw)
+        # A scalar in the original filter has no value model. It must neither
+        # constrain the comparison's table nor become an admissible endpoint.
+        predicate = next(e for e in original.expressions if e["content_hex"] == hx(">"))
+        predicate["content_hex"] = hx("UnmodeledPredicate")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def compare(left, right, bound):
+                paths = [root / name for name in ("left", "right", "initial")]
+                for path, data in zip(paths, (left, right, original.raw)):
+                    path.write_text(json.dumps(data))
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    main(["verify", str(paths[0]), str(paths[1]), "--observation", str(paths[2]), "--rows", str(bound),
+                          "--timeout-ms", "3000", "--solver", SOLVER])
+                return json.loads(output.getvalue())
+
+            difference = compare(before, after, 2)
+            self.assertEqual(difference["status"], "COUNTEREXAMPLE")
+            self.assertEqual(difference["observation_kind"], "sequence")
+            self.assertEqual(difference["observation_source"], "native_terminal_sort")
+            self.assertIn("witness", difference)
+            self.assertEqual(compare(before, before, 10**18)["status"], "VERIFIED_BOUNDED")
+            self.assertEqual(compare(original.raw, before, 2)["status"], "UNSUPPORTED")
+            original.raw["unordered_result"] = True
+            bag = compare(before, after, 2)
+            self.assertEqual((bag["status"], bag["observation_kind"]), ("VERIFIED_BOUNDED", "bag"))
+            top = next(op for op in after["operators"] if op["kind"] == "Sort")
+            top["kind"] = "TopSort"
+            top["expressions"][0]["root"] = count
+            self.assertEqual(compare(before, after, 2)["status"], "COUNTEREXAMPLE")
+            original.raw["catalog"]["tables"][0]["unique_keys"].append({"columns": ["k"], "nulls_distinct": False})
+            self.assertEqual(compare(before, before, 2)["status"], "UNSUPPORTED")
 
     def test_replay_search_checks_whether_a_probe_filter_can_skip_the_scalar(self):
         from native_adapter.scalar_diagnostic import find_inputs
