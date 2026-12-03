@@ -3,6 +3,7 @@
 import math
 import struct
 
+from .integral_average import rounded_integer
 from .ir import Filter, Join, Limit, Project, Scan, Sort, _conjuncts, _plan_descendants, plan_node_inputs
 from .types import DOUBLE, INTEGER_TYPES, integer_bounds
 
@@ -29,6 +30,21 @@ def _float_constant(expr):
     return None
 
 
+def exact_constant_variance(rows, units):
+    """All non-NULL inputs have one converted value, in units of a common power of two."""
+    if rows >= 1 << 64:
+        return False
+    if rows <= 3 or units <= 1:
+        # A pair has its exact mean. The third mean is not used until a
+        # fourth row arrives. For x = +/-2^k, even rounded child counts
+        # satisfy RN(x*a + x*b) = x*RN(a+b), so every mean remains x.
+        return True
+    # Only proper partial means feed a later delta. Powers of two in any
+    # proper count are exact scale factors for its product with x.
+    largest_odd_weight = 2 * (rows // 2) - 1
+    return largest_odd_weight * units <= 1 << 53
+
+
 def _coefficient_upper(low, high, rows, constant_input=False):
     """Upper bound for a non-NaN sample deviation divided by the integral AVG of the same bag."""
     if low > high or rows >= 1 << 64:
@@ -40,6 +56,11 @@ def _coefficient_upper(low, high, rows, constant_input=False):
         return 0
     if rows <= 1:
         return -math.inf
+    common = rounded_integer(low)
+    if common > 0 and common == rounded_integer(high) and exact_constant_variance(rows, common // (common & -common)):
+        # For a common positive input even a rounded integral AVG stays
+        # positive, and the sample deviation is zero or singleton NaN.
+        return 0
     if (constant_input or low == high) and rows <= 1 << 50:
         # Fix the common converted value x within this group. Negative, zero
         # and all-NULL groups give a nonpositive, NaN or NULL coefficient.
