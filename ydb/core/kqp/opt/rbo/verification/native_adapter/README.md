@@ -62,7 +62,10 @@ the native archive retains its execution route and marks the read with
 `RangeMultiply`, `RangeUnion`, `RangeIntersect` and `RangeFor` nodes for
 bounded unions and intersections of literal intervals on one required integer
 primary key. For a literal IN tuple it checks the collection, the equality
-producing each point, and the length test controlling range widening. It combines the resulting predicate with any pushed OLAP filter.
+producing each point, and the length test controlling range widening. It also
+supports points on the first column of a required composite integer key when
+both captured endpoints span every remaining column in catalog key order.
+It combines the resulting predicate with any pushed OLAP filter.
 Other marked range shapes require an offline handler before verification.
 
 The type of a new optimizer expression can be absent until the next type pass.
