@@ -205,6 +205,26 @@ def _aggregate_units(trait, magnitude, divisor, converted):
     return maximum // divisor
 
 
+def _bounded_average_sums(low, high, rows, per_value):
+    """Check all proper partial sums of integer coefficients with bounded multiplicity."""
+    members = min(rows, max(0, high - low + 1) * per_value)
+    if members >= 1 << 64:
+        return False
+    if members <= 2:
+        return True
+
+    def largest_sum(first, last):
+        # Fill the largest coefficients first. Ignore opposite-sign values:
+        # they can never increase this one-sided extremum.
+        slots = min(members - 1, max(0, last - max(1, first) + 1) * per_value)
+        full, extra = divmod(slots, per_value)
+        return per_value * full * (2 * last - full + 1) // 2 + extra * (last - full)
+
+    # If all proper subtrees are exact, the root rounds the same integer sum
+    # in every reduction order. A common power-of-two scale preserves this.
+    return max(largest_sum(low, high), largest_sum(-high, -low)) <= 1 << 53
+
+
 def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, constant_input, three_point_span):
     if trait.unwrap:
         return False
@@ -670,7 +690,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         return any(set(key) <= (present if nulls_distinct else matched)
                    for key, nulls_distinct in unique_keys.get(factor, {}).items())
 
-    def joined_row_bound(source, keys=(), *, fixed_factor=None, count_factor=None):
+    def joined_row_bound(source, keys=(), *, fixed_factor=None, count_factor=None, nonnull=()):
         """Bound joined tuples, or participating rows of one factor, with given fields or a row fixed."""
         if len(source.factors) > 64:
             return source.max_rows
@@ -679,7 +699,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         # NULLS DISTINCT unique key without separate evidence of presence.
         links = defaultdict(set)
         domains = key_domains(source.predicates)
-        present = required_values.union(domains)
+        present = required_values.union(domains, nonnull)
         seeds = set(keys) | {k for k, count in domains.items() if count <= 1}
         for predicate in source.predicates:
             if predicate in equalities:
@@ -1601,6 +1621,19 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     if (bound_root is not None or t.state is None or t.state.kind not in
                             {"binary64_variance_v1", "integral_double_v1"}):
                         raise _OutsideAlgebra
+                    if (t.function == "avg" and t.state.kind == "integral_double_v1" and not t.unwrap
+                            and not t.distinct and units is not None and converted is None):
+                        # Fix the group keys and argument together. A key on a
+                        # joined table can still be duplicated by the other side.
+                        per_value = joined_row_bound(source, keys | {value}, nonnull=(value,))
+                        maximum = source.max_rows if group_maximum is None else group_maximum
+                        if per_value < maximum:
+                            lo, hi = stored_integer_intervals.get(value, (-units * divisor, units * divisor))
+                            start, stop = intervals.get(value, (lo, hi + 1))
+                            low = max(-units, (max(lo, start) + divisor - 1) // divisor)
+                            high = min(units, min(hi, stop - 1) // divisor)
+                            if _bounded_average_sums(low, high, maximum, per_value):
+                                continue
                     if not t.unwrap and not t.distinct:
                         if rejected is None:
                             limit = source.max_rows if group_maximum is None else group_maximum
@@ -1632,6 +1665,15 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 key = intern(("group key", group, value))
                 if value in stored_text:
                     stored_text[key] = stored_text[value]
+                if value in equality_types:
+                    equality_types[key] = equality_types[value]
+                if value in required_values:
+                    required_values.add(key)
+                if value in stored_integer_intervals:
+                    stored_integer_intervals[key] = stored_integer_intervals[value]
+                    integral_magnitudes[key] = integral_magnitudes[value]
+                if value in field_domain_sizes:
+                    field_domain_sizes[key] = field_domain_sizes[value]
                 return key
             columns = {} if node.distinct_all else {name: group_key(name) for name in node.keys}
             if node.keys and not node.aggregates and not node.distinct_all:
@@ -1680,6 +1722,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         for key, nulls_distinct in unique_keys.get(origin, {}).items():
                             if key and set(key) <= keys:
                                 unique_keys[group].setdefault(tuple(projected[k] for k in key), nulls_distinct)
+                factor_key_limits[group] = [(frozenset(key), nulls_distinct, 1)
+                                            for key, nulls_distinct in unique_keys[group].items()]
         elif isinstance(node, Sort) and node.phase == "undefined":
             source = visit(node.input)
             source.bag()
