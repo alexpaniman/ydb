@@ -57,9 +57,39 @@ RowBound = int | TableRowBounds
 
 
 def table_rows(bound: RowBound, table: Table) -> int:
-    if isinstance(bound, TableRowBounds):
-        return bound.caps.get(table.derived_from or table.name, bound.default)
-    return bound
+    maximum = bound.caps.get(table.derived_from or table.name, bound.default) if isinstance(bound, TableRowBounds) else bound
+    if table.derived_from:
+        return maximum
+    limits = [(k.columns, k.nulls_distinct, 1) for k in table.unique_keys]
+    limits.extend((k.columns, False, k.maximum) for k in table_key_row_bounds(bound, table))
+    if not limits:
+        return maximum
+    columns = table.column_map()
+    for key, nulls_distinct, copies in limits:
+        # A per-key cap covers NULL as one value. A nullable UNIQUE key
+        # with NULLS DISTINCT permits arbitrarily many rows with NULL.
+        if not copies:
+            return 0
+        capacity = copies
+        for name in key:
+            column = columns[name]
+            if nulls_distinct and column.nullable:
+                break
+            interval = column_integer_range(bound, table, name)
+            if interval is not None:
+                size = interval[1] - interval[0] + 1
+            elif (domain := integer_bounds(column.type)) is not None:
+                size = domain[1] - domain[0]
+            elif column.type == "Bool":
+                size = 2
+            else:
+                break
+            capacity *= size + int(column.nullable)
+            if capacity >= maximum:
+                break
+        else:
+            maximum = capacity
+    return maximum
 
 
 def bound_json(bound: RowBound) -> dict:

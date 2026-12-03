@@ -117,11 +117,14 @@ class UniqueConstraintTest(unittest.TestCase):
         for limit in (0, 1, 2, 4):
             bounds = resolve_table_bounds(4, [], snapshot.tables, key_row_bounds=[f"T:v,u={limit}"])
             self.assertEqual(bound_json(bounds)["key_row_bounds"], [{"table": "T", "columns": ["u", "v"], "max": limit}])
+            if limit == 0:
+                self.assertEqual(len(Database(snapshot, bounds, smt.Script()).witness["T"]), 0)
+                continue
             for keys in (((None, 0), (None, 0), (None, 0), None), (("a", None), ("a", None), ("b", None), ("a", 0)),
                          (None, None, None, None), ((None, None), (None, None), None, None)):
                 script = smt.Script()
                 database = Database(snapshot, bounds, script)
-                for slot, (row, key) in enumerate(zip(database.relations["T"].rows, keys)):
+                for slot, (row, key) in enumerate(zip(database.relations["T"].rows, keys, strict=True)):
                     script.assert_global(row.present if key is not None else smt.not_(row.present))
                     script.assert_global(smt.eq(row.values["pk"].value, smt.int_value(slot)))
                     if key is None:
@@ -141,6 +144,24 @@ class UniqueConstraintTest(unittest.TestCase):
         for args in (["T:u,v=-1"], ["T:u,u=2"], ["T:u,v=2", "T:v,u=3"], ["T:missing=1"], ["T:=1"]):
             with self.assertRaises(ValueError):
                 resolve_table_bounds(4, [], snapshot.tables, key_row_bounds=args)
+
+    def test_finite_key_capacity_applies_even_when_the_scan_omits_the_key(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds, table_rows
+
+        for nullable, distinct_nulls, copies, expected in (
+                (False, True, None, 6), (True, True, None, 40),
+                (True, False, None, 9), (True, True, 2, 18), (True, True, 0, 0)):
+            raw = document()
+            table = raw["schema"]["tables"][0]
+            table["columns"][1].update(type="Int32", nullable=nullable)
+            table["columns"][2].update(type="Int32", nullable=False)
+            table["unique_keys"][1]["nulls_distinct"] = distinct_nulls
+            snap = parse_snapshot(raw)
+            bound = resolve_table_bounds(40, [], snap.tables, ["T.u=11..12", "T.v=-1..1"],
+                                         key_row_bounds=[] if copies is None else [f"T:u,v={copies}"])
+            with self.subTest(nullable=nullable, distinct_nulls=distinct_nulls, copies=copies):
+                self.assertEqual(table_rows(bound, snap.tables[0]), expected)
+                self.assertEqual(len(Database(snap, bound, smt.Script()).witness["T"]), expected)
 
     def test_base_row_caps_apply_to_index_rows_and_witness_slots(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import column_integer_range, resolve_table_bounds
