@@ -67,6 +67,44 @@ def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=Fa
 
 
 class LogicalCongruenceTest(unittest.TestCase):
+    def test_coefficient_filter_must_hide_every_rounded_group(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        table = Table("items", tuple(Column(k, "Int64", True) for k in ("v", "other")), ())
+        scan = Scan("read", table.name, tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None)
+        variance = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int64", True))
+        mean = AggregateTrait("v", "avg", "a", "Double", True, False, False,
+                              AverageStateType("Double", "Uint64", True, "integral_double_v1", "Int64", 2))
+        group = Aggregate("g", scan.id, (), (variance, mean), "undefined", False)
+
+        def col(name):
+            return Expr("column", column=name)
+
+        one = Expr("literal", result_type="Double", nullable=False, value=0x3ff0000000000000)
+        ratio = Expr("div", (col("s"), col("a")), result_type="Double", nullable=True)
+        keep = Filter("selected", group.id, Expr("gt", (ratio, one)))
+
+        def proof(nodes, interval, bound):
+            snapshot = Snapshot((table,), Plan(nodes, nodes[-1].id, ("a",), ()), semantic_mode=BINARY64_SEMANTIC_MODE)
+            schema = ValidatedPlan(snapshot).schemas
+            limits = resolve_table_bounds(bound, [], (table,), [f"items.v={interval}"])
+            return proven_observation(snapshot, snapshot, before_evaluation=True, row_bound=limits,
+                                      schemas=(schema, schema), preserve_scan_order=False)
+
+        for n, interval, expected in ((10**18, f"{-2**63}..0", "bag"), (10**18, "-1..1", None),
+                                      (10**6, "900..1000", "bag"), (10**12, "500..1000", "bag"),
+                                      (2**40 + 1, "500..1000", None), (2**40 + 1, "950..1000", "bag"),
+                                      (10**6, "0..1000", None), (2**64, "-8..0", None)):
+            with self.subTest(n=n, interval=interval):
+                self.assertEqual(proof((scan, group, keep), interval, n), expected)
+        # A visible branch can observe the rounded aggregate even when
+        # every row of the other branch is filtered out.
+        union = UnionAll("both", (UnionInput(group.id, ("a",)), UnionInput(keep.id, ("a",))), ("a",), False)
+        wrong = replace(group, aggregates=(variance, replace(mean, input="other")))
+        for nodes in ((scan, group), (scan, group, keep, union), (scan, wrong, keep),
+                      (scan, group, replace(keep, predicate=Expr("gte", (ratio, one))))):
+            self.assertIsNone(proof(nodes, "900..1000", 10**6))
+
     def test_checked_text_width_uses_only_guards_below_the_payload(self):
         table = Table("names", tuple(Column(k, "Utf8", True) for k in ("first", "last")), ())
         scan = Scan("read", table.name, tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None, storage="column")

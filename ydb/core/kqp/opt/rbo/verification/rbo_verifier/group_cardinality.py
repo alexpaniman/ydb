@@ -1,9 +1,9 @@
-"""Contributor bounds for the observable groups of a self-join."""
+"""Bounds on the cardinality and observable values of filtered groups."""
 
 import math
 import struct
 
-from .ir import Filter, Join, Limit, Project, Scan, Sort, _conjuncts, _plan_descendants
+from .ir import Filter, Join, Limit, Project, Scan, Sort, _conjuncts, _plan_descendants, plan_node_inputs
 from .types import DOUBLE, INTEGER_TYPES, integer_bounds
 
 
@@ -27,6 +27,97 @@ def _float_constant(expr):
     if expr.kind == "cast_double" and expr.args[0].kind == "literal" and expr.args[0].result_type in INTEGER_TYPES:
         return float(expr.args[0].value)
     return None
+
+
+def _coefficient_upper(low, high, rows):
+    """Upper bound for a non-NaN sample deviation divided by the integral AVG of the same bag."""
+    if low > high or rows >= 1 << 64:
+        return None
+    if high <= 0:
+        # A negative integer makes the sum strictly negative in any order.
+        # A zero mean then requires all present inputs to be zero: their
+        # deviation is zero or NaN. Neither case gives a positive ratio.
+        return 0
+    if rows <= 1:
+        return -math.inf
+    if low <= 0 or high > 2 * low or rows > 1 << 48:
+        return None
+    # Every k*endpoint, 1 <= k <= rows, must be exactly representable.
+    # Monotonicity then keeps weighted means and AVG in [low, high].
+    # Sequential updates stay there too: subtraction in this interval is
+    # exact (Sterbenz), and the rounded step lies between zero and delta.
+    if any(rows * (x // (x & -x)) > 1 << 53 for x in (low, high)):
+        return None
+    if rows <= 1 << 40:
+        # An update or weighted merge introduces <= 4*u*high absolute
+        # mean error (u=2^-53); all preceding mean errors take a convex
+        # combination. Thus each delta differs from the exact difference
+        # of its child means by <= 8*u*rows*high <= low/512.
+        # The exact cross terms sum to the population M2, <= n*low^2/4
+        # by the range bound high-low <= low. Replacing the deltas adds
+        # <= n*low^2*40*(2/512+1/512^2), using the smaller-child charge
+        # below. The sum is < 0.41*n*low^2. Rounding through the squared
+        # output ratio costs < 9/8, sample division at most 2, and AVG
+        # is at least low. The rounded coefficient is therefore < 1.
+        return 1
+    # A Welford merge adds at most (high-low)^2 * min(a,b) before
+    # rounding. Charge one unit to each leaf in the smaller child. Its
+    # group size at least doubles each time, so each leaf is charged at
+    # most floor(log2(rows)) times. A sequential update has b=1.
+    # Each term incurs at most 2*rows+12 roundings through the final
+    # division and square root (counting root error twice when squared).
+    # For rows <= 2^48 their combined relative factor is < 2. Sample
+    # division contributes rows/(rows-1) <= 2. NULL and NaN never pass >.
+    if 4 * (rows.bit_length() - 1) * (high - low)**2 <= low**2:
+        return 1
+    return None
+
+
+def coefficient_filter_rejects(plan, nodes, group, intervals, rows):
+    """Every use of this group's output goes through a rejecting filter."""
+    if plan.subplans or group.id == plan.root:
+        return False
+    roles = {}
+    bounds = {}
+    for t in group.aggregates:
+        if t.unwrap or t.distinct or t.state is None or t.input not in intervals:
+            continue
+        if ((t.function, t.state.kind) in {("avg", "integral_double_v1"), ("stddev_samp", "binary64_variance_v1")}
+                and t.state.source_type in INTEGER_TYPES):
+            roles[t.output] = (t.function, t.input)
+            if t.input not in bounds:
+                bounds[t.input] = _coefficient_upper(*intervals[t.input], rows)
+    if not any(cap is not None for cap in bounds.values()):
+        return False
+
+    def upper(expr):
+        if expr.kind == "null" and expr.result_type == DOUBLE:
+            return -math.inf
+        if expr.kind == "if" and expr.result_type == DOUBLE:
+            yes, no = (upper(branch) for branch in expr.args[1:])
+            return max(yes, no) if yes is not None and no is not None else None
+        if expr.kind == "div" and expr.result_type == DOUBLE and all(a.kind == "column" for a in expr.args):
+            numerator, denominator = (roles.get(a.column) for a in expr.args)
+            if numerator and numerator[0] == "stddev_samp" and denominator == ("avg", numerator[1]):
+                return bounds[numerator[1]]
+        return _float_constant(expr)
+
+    parents = {}
+    for node in nodes.values():
+        for child in plan_node_inputs(node):
+            parents[child] = None if child in parents else node
+    node = parents.get(group.id)
+    while isinstance(node, Project) and _row_local(node) and all(c.expression.kind == "column" for c in node.columns):
+        roles = {c.output: roles[c.expression.column] for c in node.columns if c.expression.column in roles}
+        node = parents.get(node.id)
+    if not isinstance(node, Filter):
+        return False
+    for term in _conjuncts(node.predicate):
+        if term.kind == "gt" and not term.null_safe:
+            limit, threshold = upper(term.args[0]), _float_constant(term.args[1])
+            if limit is not None and threshold is not None and limit <= threshold:
+                return True
+    return False
 
 
 def _singleton_upper(expr, columns):
