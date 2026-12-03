@@ -1069,7 +1069,7 @@ def _checked_text_endpoint(plan):
         return None
 
 
-def proves_endpoint(before, after, row_bound):
+def proves_endpoint(before, after, row_bound, *, initial_group_limit=None):
     """Both inputs are validated. Row-locality, totality and headroom are checked again on the folded plan."""
     candidate = _logical_endpoint(after.snapshot, after.schemas)
     if candidate is None:
@@ -1085,7 +1085,8 @@ def proves_endpoint(before, after, row_bound):
     except SnapshotError:
         return False
     proved = proven_observation(before.snapshot, candidate, before_evaluation=True, row_bound=row_bound,
-                                schemas=(before.schemas, schemas), preserve_scan_order=False)
+                                schemas=(before.schemas, schemas), preserve_scan_order=False,
+                                initial_group_limit=initial_group_limit)
     if proved is None and _returned_scalar(before, candidate, schemas, row_bound):
         proved = "bag"
     if proved is None and before.snapshot.plan.subplans and _membership_scalars(before, after, candidate, schemas, row_bound):

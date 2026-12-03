@@ -140,7 +140,7 @@ def build_scalar_guard_search(pairs: tuple[SnapshotPair, ...], row_bound: RowBou
     return _build_bundle(pairs, row_bound, timeout_ms, None, False, guard_search=True)
 
 
-def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_congruence, *, guard_search):
+def _prepare_bundle(pairs, row_bound, script):
     if not pairs:
         raise VerificationError("a result bundle must contain at least one result")
     snapshots = _problem_snapshots(tuple(snapshot for pair in pairs for snapshot in pair))
@@ -148,14 +148,35 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
     for before, after in pairs:
         _check_boundary_roles(before, after)
     validated = tuple(_validate_pair(before, after, row_bound) for before, after in pairs)
+    # Database consumes only the catalog. Keep each root's validated plan and
+    # analysis separate: local node IDs are not global bundle identities.
+    catalog = replace(pairs[0][0], tables=_union_catalog(pairs))
+    scalar = ScalarEncoder(script, semantic_mode=snapshots[0].semantic_mode)
+    for snapshot in snapshots:
+        scalar.register_parameters(query_parameters(snapshot))
+    return pairs, validated, catalog, scalar
+
+
+def verify_group_bound(pairs, row_bound, group_limit):
+    """Prove buffered endpoint equality conditional on the Initial group sizes."""
+    from .physical_congruence import proves_endpoint
+    if type(group_limit) is not int or group_limit < 0:
+        raise VerificationError("a group row limit must be a nonnegative integer")
+    _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    slots = []
+    for index, (left, right) in enumerate(validated):
+        groups = [{"node": n.id, "input": n.input, "keys": list(n.keys)} for n in left.snapshot.plan.nodes if isinstance(n, Aggregate)]
+        if not groups:
+            raise VerificationError(f"result {index} has no Initial aggregate")
+        proved = proves_endpoint(left, right, row_bound, initial_group_limit=group_limit)
+        slots.append({"result_ordinal": index, "initial_aggregates": groups, "proved": proved})
+    return slots
+
+
+def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_congruence, *, guard_search):
     try:
         script = smt.Script(timeout_ms)
-        # Database consumes only the catalog. Keep each root's validated plan and
-        # analysis separate: local node IDs are not global bundle identities.
-        catalog = replace(pairs[0][0], tables=_union_catalog(pairs))
-        scalar = ScalarEncoder(script, semantic_mode=snapshots[0].semantic_mode)
-        for snapshot in snapshots:
-            scalar.register_parameters(query_parameters(snapshot))
+        pairs, validated, catalog, scalar = _prepare_bundle(pairs, row_bound, script)
         remaining = list(range(len(pairs)))
         if use_physical_congruence and boundary_observer is None:
             from .physical_congruence import proves_endpoint

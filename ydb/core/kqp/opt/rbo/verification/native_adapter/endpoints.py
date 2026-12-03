@@ -1,6 +1,8 @@
 """Pair all result slots of a completed Final capture on one shared database."""
 
 from pathlib import Path
+import argparse
+import json
 import re
 
 from rbo_verifier.ir import SnapshotError
@@ -48,3 +50,36 @@ def load_capture(path, load_endpoint):
                               "native_structure_sha256": digests}
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         raise SnapshotError(f"{path}: {error}") from error
+
+
+def check_group_bound(arguments, load_endpoint):
+    from rbo_verifier.bounds import bound_json, resolve_table_bounds
+    from rbo_verifier.bundle import _union_catalog, verify_group_bound
+    from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions
+    from rbo_verifier.stages import TASKS
+
+    parser = argparse.ArgumentParser(description="Check all result slots assuming a limit on rows per Initial aggregate group")
+    parser.add_argument("--capture", type=Path, required=True)
+    parser.add_argument("--rows", type=int, default=2)
+    parser.add_argument("--max-group-rows", type=int, required=True)
+    parser.add_argument("--construction-timeout-ms", type=int, default=10000)
+    add_input_restrictions(parser)
+    options = parser.parse_args(arguments)
+    report = {"scope": "buffered_results_with_initial_group_limit", "max_initial_group_rows": options.max_group_rows,
+              "row_bound": options.rows, "task_bound": TASKS}
+    try:
+        if min(options.rows, options.max_group_rows) < 0 or options.construction_timeout_ms <= 0:
+            raise ValueError("row bounds must be nonnegative and construction timeout positive")
+        with _construction_deadline(options.construction_timeout_ms):
+            pairs, metadata = load_capture(options.capture, load_endpoint)
+            report.update(metadata)
+            bound = resolve_table_bounds(options.rows, options.table_rows, _union_catalog(pairs), options.integer_range,
+                                         options.determines, options.max_text_bytes, options.max_key_rows)
+            report.update(bound_json(bound))
+            slots = verify_group_bound(pairs, bound, options.max_group_rows)
+            report["results"] = slots
+            report["status"] = "VERIFIED_BOUNDED_CONDITIONAL" if all(s["proved"] for s in slots) else "UNKNOWN"
+    except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
+        report.update(status="UNKNOWN", reason=str(error))
+    print(json.dumps(report, sort_keys=True))
+    return 0 if report["status"] == "VERIFIED_BOUNDED_CONDITIONAL" else 2
