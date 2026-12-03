@@ -15,12 +15,13 @@ def column_range(reader, node, scan, table):
                   "range_main_table_hex", "range_point_prefixes"})
     require(fields["storage_type"] == 2 and fields["has_range_info"] is True, "expected a ranged column read")
     key = table.get("primary_key")
-    require(isinstance(key, list) and len(key) == 1 and uint(fields["range_used_prefix_len"]) == 1
-            and [unhex(k) for k in fields["range_key_columns_hex"]] == key, "expected one complete physical range key")
-    physical = [c for c in table["columns"] if c["name"] == key[0]]
-    require(len(physical) == 1, "range key is missing or ambiguous in catalog")
-    column = physical[0]
-    require(column["type"] in INTEGER_TYPES and column["nullable"] is False, "range key must be a required integer")
+    require(isinstance(key, list) and key and uint(fields["range_used_prefix_len"]) == 1
+            and [unhex(k) for k in fields["range_key_columns_hex"]] == key, "unexpected physical range key")
+    catalog = {c["name"]: c for c in table["columns"]}
+    require(len(catalog) == len(table["columns"]), "ambiguous catalog column")
+    require(all(k in catalog and catalog[k]["type"] in INTEGER_TYPES and catalog[k]["nullable"] is False for k in key),
+            "range key must be a required integer")
+    column = catalog[key[0]]
     bindings = [c["output"] for c in scan["columns"] + scan.get("predicate_columns", []) if c["source"] == key[0]]
     require(len(bindings) == 1, "range key has no unique storage binding")
     nodes = reader.archive.expressions
@@ -53,24 +54,37 @@ def column_range(reader, node, scan, table):
         require(value["kind"] == "literal" and value["type"] == column["type"], "invalid column range literal")
         return {"kind": operators[op], "left": {"kind": "column", "column": bindings[0]}, "right": value}
 
+    def args(term, name, arity):
+        return wrapper(term, name, arity, arity)
+
+    def literal_number(term, name, value):
+        atom, = args(term, name, 1)
+        require(reader.atom(atom) == str(value), "unexpected range limit")
+
+    def expr_list(term, low, high):
+        item = nodes[term]
+        reader.safe(item)
+        require(item["kind"] == "List" and low <= len(item["children"]) <= high, "invalid range tuple")
+        return item["children"]
+
+    def full_range(root, types):
+        endpoints, = args(root, "AsRange", 1)
+        for endpoint in expr_list(endpoints, 2, 2):
+            *values, flag = expr_list(endpoint, len(types) + 1, len(types) + 1)
+            for value, type_name in zip(values, types):
+                optional, = args(value, "Nothing", 1)
+                # The outer OptionalType can be newly introduced without an
+                # annotation. Its typed item fixes the endpoint type.
+                require(reader.descriptor(optional) == (type_name, True) and
+                        reader.descriptor(nodes[optional]["children"][0], require_annotation=True) == (type_name, False),
+                        "invalid full range endpoint")
+            literal_number(flag, "Int32", 0)
+
     def literal_points(root):
         # The predicate extractor maps a present tuple of constants to point
         # ranges and widens to a full scan if their count exceeds its cap.
         # Check the dataflow through both lambdas, including which collection
         # the count and union consume.
-        def args(term, name, arity):
-            return wrapper(term, name, arity, arity)
-
-        def literal_number(term, name, value):
-            atom, = args(term, name, 1)
-            require(reader.atom(atom) == str(value), "unexpected range limit")
-
-        def expr_list(term, low, high):
-            item = nodes[term]
-            reader.safe(item)
-            require(item["kind"] == "List" and low <= len(item["children"]) <= high, "invalid range tuple")
-            return item["children"]
-
         def untyped_handler(term):
             fn, param, body = reader.lambda_body(term)
             require(fn["type"] is None and param["type"] is None and nodes[fn["children"][0]]["type"] is None,
@@ -113,17 +127,19 @@ def column_range(reader, node, scan, table):
                 and reader.descriptor(descriptor, require_annotation=True) == (column["type"], False),
                 "expected equality on the range element")
         require(args(missing, "RangeEmpty", 1) == [descriptor], "invalid absent range collection")
-        endpoints, = args(full, "AsRange", 1)
-        for endpoint in expr_list(endpoints, 2, 2):
-            empty, flag = expr_list(endpoint, 2, 2)
-            optional, = args(empty, "Nothing", 1)
-            # OptionalType can be newly introduced and still unannotated.
-            # Its own constructor and typed item fully specify the type.
-            require(reader.descriptor(optional) == (column["type"], True) and
-                    reader.descriptor(nodes[optional]["children"][0], require_annotation=True) == (column["type"], False),
-                    "invalid full range endpoint")
-            literal_number(flag, "Int32", 0)
+        full_range(full, [column["type"]])
         return {"kind": "in", "lookup": {"kind": "column", "column": bindings[0]}, "items": values}
+
+    if len(key) > 1:
+        # A finite set of points on the first component times the complete
+        # suffix selects precisely those prefixes of the lexicographic key.
+        # The point list is capped at 64; this product cannot trigger widening.
+        require(uint(fields["range_point_prefix_len"]) == 1, "expected a single point prefix")
+        product, = args(union, "RangeUnion", 1)
+        cap, points, suffix = args(product, "RangeMultiply", 3)
+        literal_number(cap, "Uint64", 10000)
+        full_range(suffix, [catalog[k]["type"] for k in key[1:]])
+        return literal_points(points)
 
     # On a single key, set union/intersection can only reuse the endpoints of
     # its leaf intervals. At most 128 leaves of at most 64 points stay below

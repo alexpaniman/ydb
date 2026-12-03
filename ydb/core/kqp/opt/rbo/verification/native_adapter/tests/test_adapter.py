@@ -307,6 +307,25 @@ class AdapterTest(unittest.TestCase):
         result = column_range(reader, read, scan, table)
         self.assertEqual(result["lookup"], {"kind": "column", "column": "key"})
         self.assertEqual([entry["value"] for entry in result["items"]], [6, 9])
+        composite_table = {**table, "primary_key": ["k", "x", "z"],
+                           "columns": [*table["columns"], {"name": "z", "type": "Int64", "nullable": False}]}
+        composite = copy.deepcopy(read)
+        composite["fields"]["range_key_columns_hex"] = list(map(hx, composite_table["primary_key"]))
+        empty32, empty64 = (call("Nothing", f.descriptor(t, optional=True)) for t in ("Int32", "Int64"))
+        flag = number("Int32", 0)
+        low, high = (sequence(empty32, empty64, flag) for _ in range(2))
+        suffix = call("AsRange", sequence(low, high))
+        product = call("RangeMultiply", cap, points, suffix)
+        composite_root = call("RangeFinalize", call("RangeMultiply", cap, call("RangeUnion", product)))
+        next(role for role in composite["expressions"] if role["role"] == "ranges")["root"] = composite_root
+        prefix_reader = Lowerer(NativeArchive(f.raw))
+        self.assertEqual(column_range(prefix_reader, composite, scan, composite_table), result)
+        end = prefix_reader.archive.expressions[high]
+        for bad in ([empty64, empty32, flag], [empty32, flag], [empty32, empty64, cap]):
+            with self.subTest(suffix=bad), self.assertRaises(AdapterError):
+                end["children"] = bad
+                column_range(prefix_reader, composite, scan, composite_table)
+        end["children"] = [empty32, empty64, flag]
         optional = next(e for e in f.expressions if e["content_hex"] == hx("OptionalType"))
         optional["type"] = None
         self.assertEqual(column_range(reader, read, scan, table), result)
