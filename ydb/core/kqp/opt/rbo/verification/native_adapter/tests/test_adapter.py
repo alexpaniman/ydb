@@ -163,10 +163,14 @@ class AdapterTest(unittest.TestCase):
         rejects(lambda raw: raw["expressions"][-1].update(position_aware=True))
         rejects(lambda raw: next(n for n in raw["expressions"] if n["kind"] == "Argument").update(
             dependency_scope={"outer": None, "inner": raw["operators"][1]["expressions"][0]["root"]}))
-        # A syntax/provenance operand may share the very same expression
-        # node as a filter. Its separate use must still match structurally.
+        # The original translation is provenance. Sharing its nodes with
+        # an executable expression does not make it an additional consumer.
         for f in (before, after):
             f.raw["operators"][0]["expressions"][0]["root"] = f.raw["operators"][1]["expressions"][0]["root"]
+        self.assertTrue(proves_constant_context(NativeArchive(before.raw), NativeArchive(after.raw)))
+        # A non-value operand may also share that node. Its syntax is checked.
+        for f in (before, after):
+            f.raw["operators"][2]["expressions"][0]["root"] = f.raw["operators"][1]["expressions"][0]["root"]
         self.assertFalse(proves_constant_context(NativeArchive(before.raw), NativeArchive(after.raw)))
 
     def test_constant_fold_checks_each_map_definition_and_its_output(self):
@@ -185,6 +189,34 @@ class AdapterTest(unittest.TestCase):
         lower(after.raw)
         self.assertTrue(proves_constant_context(NativeArchive(before.raw), NativeArchive(after.raw)))
         project["fields"]["definitions"][0]["output"] = "1"
+        self.assertFalse(proves_constant_context(NativeArchive(before.raw), NativeArchive(after.raw)))
+
+    def test_constant_fold_in_sql_in_keeps_lookup_and_options(self):
+        def fixture(folded):
+            f = Fixture()
+            def body(row):
+                item = f.literal(3) if folded else f.call("+", [f.literal(1), f.literal(2)], data_type())
+                items = f.expr("List", children=[item], annotation={"kind": 2, "text": "Tuple<Int32>", "flags": 0})
+                f.expressions[-1].update(state=3 if folded else 6, constraints_available=not folded,
+                                         dependency_scope=None if folded else {"inner": None, "outer": None})
+                return f.call("SqlIn", [items, f.member(row, "1"), f.expr("List")], data_type("Bool"))
+            f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(body, data_type("Bool"))
+            return f
+
+        before, after = fixture(False), fixture(True)
+        lower(before.raw)
+        lower(after.raw)
+        self.assertTrue(proves_constant_context(NativeArchive(before.raw), NativeArchive(after.raw)))
+        other = copy.deepcopy(after.raw)
+        target = next(n for n in other["expressions"] if n["type"] and n["type"]["text"] == "Tuple<Int32>")
+        target["state"] = 11  # Execution error
+        self.assertFalse(proves_constant_context(NativeArchive(before.raw), NativeArchive(other)))
+        other = fixture(True)
+        call = next(n for n in other.expressions if n["content_hex"] == hx("SqlIn"))
+        call["children"][2] = other.expr("List", children=[other.expr("List", children=[other.expr("Atom", "ansi")])])
+        self.assertFalse(proves_constant_context(NativeArchive(before.raw), NativeArchive(other.raw)))
+        member = next(n for n in reversed(after.expressions) if n["content_hex"] == hx("Member"))
+        member["children"][1] = after.expr("Atom", "0")
         self.assertFalse(proves_constant_context(NativeArchive(before.raw), NativeArchive(after.raw)))
 
     def test_pruned_row_fields_must_be_unobservable(self):

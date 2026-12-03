@@ -4,6 +4,7 @@ from datetime import date
 import unittest
 
 from native_adapter import AdapterError, lower
+from native_adapter.constant_context import proves_constant_context
 from . import test_adapter as fixtures
 
 
@@ -82,6 +83,26 @@ class UdfTest(unittest.TestCase):
         flag["content_hex"] = fixtures.hx("unexpected-setting")
         with self.assertRaisesRegex(AdapterError, "settings differ"):
             lower(f.raw)
+
+    def test_constant_interval_substitution_checks_the_udf_and_its_operand(self):
+        def fixture(folded):
+            f = fixtures.Fixture()
+            u = Calls(f)
+            def body(row):
+                literal = u.literal("Interval", -14 * 86400000000)
+                days = (f.call("Just", [literal], u.annotation("Interval?")) if folded else
+                        u.apply("DateTime2.IntervalFromDays", ("Int32",), "Interval?", [f.literal(-14)], blocks=True))
+                return f.call("IsNotDistinctFrom", [literal, days], u.annotation("Bool"))
+            f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(body, u.annotation("Bool"))
+            return f
+
+        before, after = fixture(False), fixture(True)
+        lower(before.raw)
+        lower(after.raw)
+        self.assertTrue(proves_constant_context(fixtures.NativeArchive(before.raw), fixtures.NativeArchive(after.raw)))
+        strict = next(n for n in before.expressions if n["content_hex"] == fixtures.hx("strict"))
+        strict["content_hex"] = fixtures.hx("other")
+        self.assertFalse(proves_constant_context(fixtures.NativeArchive(before.raw), fixtures.NativeArchive(after.raw)))
 
     def test_shared_hash_and_unreplayed_abstract_mismatch(self):
         f = fixtures.Fixture()

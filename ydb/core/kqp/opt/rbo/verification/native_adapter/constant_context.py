@@ -12,12 +12,12 @@ from .lower import Lowerer
 # descriptor, UDF configuration, quoted program or member name is not a site
 # where comparing the result of evaluating two data expressions is sufficient.
 _VALUE_CALLS = {
-    "And", "Or", "Not", "If", "Coalesce", "Exists", "Just", "==", "!=", "<", "<=", ">", ">=",
+    "And", "Or", "Not", "If", "Coalesce", "Exists", "Just", "==", "!=", "IsNotDistinctFrom", "<", "<=", ">", ">=",
     "+", "-", "*", "/", "DecimalAdd", "DecimalSub", "DecimalMul", "DecimalDiv",
 }
 _CONSTANT_CALLS = _VALUE_CALLS | {
     "Bool", "Int8", "Int16", "Int32", "Int64", "Uint8", "Uint16", "Uint32", "Uint64",
-    "Date", "Datetime", "Timestamp", "Decimal", "String", "Utf8", "SafeCast", "Nothing", "OptionalType", "DataType",
+    "Date", "Datetime", "Timestamp", "Interval", "Decimal", "String", "Utf8", "SafeCast", "Nothing", "OptionalType", "DataType",
 }
 _LINKS = {"id", "children", "dependency_scope", "result"}
 
@@ -33,11 +33,23 @@ def _closed_value(lowerer, root, encoder):
         seen.add(key)
         node = nodes[key]
         lowerer.safe(node, unordered=True)
-        if (node["kind"] not in {"Atom", "Callable"} or node["kind"] == "Callable"
-                and unhex(node["content_hex"]) not in _CONSTANT_CALLS
-                or any((node["dependency_scope"] or {}).values())):
+        if (node["kind"] not in {"Atom", "Callable"} or any((node["dependency_scope"] or {}).values())
+                or node["state"] not in {0, 3, 6}):
             return None
-        pending.extend(node["children"])
+        if node["kind"] == "Atom":
+            continue
+        name = unhex(node["content_hex"])
+        if name == "Apply":
+            pending.extend(lowerer.udfs.application(key, "DateTime2.IntervalFromDays", ("Int32",), "Interval?", blocks=True))
+        elif name == "Map" and len(node["children"]) == 2:
+            # The validated calendar lambda can only read its own TM argument.
+            # The date and offset are the only remaining runtime inputs.
+            _, day, offset = lowerer.udfs.calendar_shift_operands(*node["children"])
+            pending.extend((day, offset))
+        elif name in _CONSTANT_CALLS:
+            pending.extend(node["children"])
+        else:
+            return None
     lowerer.scalar_budget = 0
     scalar = lowerer.scalar(root, None, {})
     expr = _parse_expr(scalar.expression, "closed native constant")
@@ -56,6 +68,29 @@ def _closed_value(lowerer, root, encoder):
     return scalar.signature, value.is_null, None if value.is_null == smt.TRUE else value.value
 
 
+def _same_in_items(before, after, a, b, encoder):
+    """The first SqlIn operand can be a typed sequence of closed values."""
+    x, y = before.archive.expressions[a], after.archive.expressions[b]
+    # TypeComplete and ConstrComplete can describe the same fully typed
+    # constant collection. Preserve populated constraints and runtime state.
+    skip = {"children", "id", "state", "constraints_available", "dependency_scope"}
+    for node in (x, y):
+        if (node["kind"] != "List" and (node["kind"] != "Callable" or unhex(node["content_hex"]) != "AsList")
+                or node["state"] not in {0, 3, 6} or node["constraints_text_hex"] or node["type"] is None
+                or any((node["dependency_scope"] or {}).values())):
+            return False
+    before.safe(x)
+    after.safe(y)
+    if (len(x["children"]) != len(y["children"])
+            or {k: v for k, v in x.items() if k not in skip} != {k: v for k, v in y.items() if k not in skip}):
+        return False
+    for cx, cy in zip(x["children"], y["children"]):
+        first = _closed_value(before, cx, encoder)
+        if first is None or first != _closed_value(after, cy, encoder):
+            return False
+    return True
+
+
 def _strings(value):
     if isinstance(value, dict):
         for item in value.values():
@@ -71,6 +106,10 @@ def _operator_roots(node):
     fields = dict(node["fields"])
     roots = {(e["role"],): (e["root"], (node["kind"], e["role"]) == ("Filter", "predicate"))
              for e in node["expressions"]}
+    if node["kind"] == "Root":
+        # TOpRoot::Node records its original translation. Execution uses the
+        # operator child and the ordered result columns.
+        del roots[("source_root",)]
     if node["kind"] == "Map":
         fields["definitions"] = [dict(d) for d in fields["definitions"]]
         for i, d in enumerate(fields["definitions"]):
@@ -114,7 +153,6 @@ def proves_constant_context(left, right):
     seen = set()
     forward, reverse = {}, {}
     scopes = []
-    folded = False
     while work:
         a, b, value_site = work.pop()
         if a is None or b is None:
@@ -139,7 +177,6 @@ def proves_constant_context(left, right):
                     return False
             except (ValueError, KeyError, TypeError):
                 return False
-            folded = True
             continue
         forward[a], reverse[b] = b, a
         # The same enclosing lambda must own every retained bound occurrence.
@@ -149,10 +186,18 @@ def proves_constant_context(left, right):
         if sx is not None:
             scopes.extend((sx[k], sy[k]) for k in ("outer", "inner"))
         work.append((x["result"], y["result"], False))
-        values = value_site and x["kind"] == "Callable" and unhex(x["content_hex"]) in _VALUE_CALLS
+        call = unhex(x["content_hex"]) if value_site and x["kind"] == "Callable" else None
         for i, (cx, cy) in enumerate(zip(x["children"], y["children"])):
-            work.append((cx, cy, values or (value_site and x["kind"] == "Lambda" and i == 1)))
-    return folded and all((a is None and b is None) or (a in forward and forward[a] == b) for a, b in scopes)
+            if call == "SqlIn" and i == 0:
+                try:
+                    if _same_in_items(before, after, cx, cy, encoder):
+                        continue
+                except (ValueError, KeyError, TypeError):
+                    pass
+            operand = (call in _VALUE_CALLS or call == "SqlIn" and i == 1 or call == "Unwrap" and i == 0
+                       or call == "Ensure" and i < 2 or value_site and x["kind"] == "Lambda" and i == 1)
+            work.append((cx, cy, operand))
+    return all((a is None and b is None) or (a in forward and forward[a] == b) for a, b in scopes)
 
 
 def check_files(left, right, digests):

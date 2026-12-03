@@ -993,7 +993,7 @@ def _native_context_problem(before, after, row_bound, timeout_ms, prover, observ
     scalar = ScalarEncoder(script, semantic_mode=before.semantic_mode)
     scalar.register_parameters(query_parameters(before))
     scalar.register_parameters(query_parameters(after))
-    problem = _certified_problem(before, row_bound, script, scalar, "native_constant_context")
+    problem = _certified_problem(before, row_bound, script, scalar, "native_expression_congruence")
     return replace(problem, observation_kind=observation)
 
 
