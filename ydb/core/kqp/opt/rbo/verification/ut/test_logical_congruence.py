@@ -1181,7 +1181,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         total = Aggregate("total", "j", (), (replace(subtotal, input="subtotal", output="amount"),), "undefined", False)
         true = Expr("literal", result_type="Bool", nullable=False, value=True)
         for key, cap, expected in (("id", None, "bag"), ("bucket", None, None),
-                                   ("bucket", 10**17-1, "bag"), ("bucket", 10**17, None)):
+                                   ("bucket", 10**17, "bag"), ("bucket", 10**17+1, None)):
             join = Join("j", grouped.id, lookup.id, "inner", (JoinKey("k", key),), true)
             plan = Plan((scan, grouped, lookup, join, total), total.id, ("amount",), ())
             snap = Snapshot((fact, dim), plan)
@@ -1191,6 +1191,29 @@ class LogicalCongruenceTest(unittest.TestCase):
             with self.subTest(key=key, cap=cap):
                 self.assertEqual(proven_observation(snap, snap, before_evaluation=True,
                                                     schemas=(schemas, schemas), row_bound=bound), expected)
+
+    def test_decimal_absolute_sum_boundary_rejects_an_explicit_opposite_infinity(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        kind = "Decimal(35,0)"
+        amounts = Table("amounts", (Column("v", kind, False),), ())
+        scan = Scan("scan", amounts.name, (ScanColumn("v", "v"),), None, None)
+        other = replace(scan, id="other")
+        for literal, cap, expected in ((decimal.Literal(decimal.FINITE, 0), decimal.INF, "bag"),
+                                       (decimal.Literal(decimal.FINITE, 0), decimal.INF+1, None),
+                                       (decimal.Literal(decimal.NEG_INF), decimal.INF, None),
+                                       (decimal.Literal(decimal.NEG_INF), decimal.INF-1, "bag")):
+            expr = Expr("literal", result_type=kind, nullable=False, value=literal)
+            extra = Project("extra", other.id, (Projection("v", expr),), False)
+            merged = UnionAll("both", (UnionInput(scan.id, ("v",)), UnionInput(extra.id, ("v",))), ("v",), False)
+            trait = AggregateTrait("v", "sum", "s", kind, True, False, False)
+            agg = Aggregate("total", merged.id, (), (trait,), "undefined", False)
+            snap = Snapshot((amounts,), Plan((scan, other, extra, merged, agg), agg.id, ("s",), ()))
+            schema = ValidatedPlan(snap).schemas
+            bound = resolve_table_bounds(10**18, [], snap.tables, decimal_abs_sums=[f"amounts.v={cap}"])
+            with self.subTest(literal=literal, cap=cap):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True,
+                                                    schemas=(schema, schema), row_bound=bound), expected)
 
     def test_decimal_sum_headroom_across_disjoint_groups(self):
         table = Table("items", (Column("k", "Int64", False), Column("v", "Decimal(23,2)", True)), ())

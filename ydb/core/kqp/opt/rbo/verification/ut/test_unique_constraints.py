@@ -88,6 +88,13 @@ class UniqueConstraintTest(unittest.TestCase):
                                     check=True, timeout=5)
             with self.subTest(values=values):
                 self.assertEqual(result.stdout.strip(), expected)
+        wide = resolve_table_bounds(1, [], snap.tables, decimal_abs_sums=[f"T.u={decimal.INF+2}"])
+        script = smt.Script()
+        row, = Database(snap, wide, script).relations["T"].rows
+        cell = row.values["u"]
+        script.assert_global(smt.and_(row.present, smt.not_(cell.is_null), smt.eq(cell.value, smt.int_value(-decimal.INF))))
+        result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True, check=True, timeout=5)
+        self.assertEqual(result.stdout.strip(), "unsat")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_functional_dependency_in_the_shared_smt_database(self):

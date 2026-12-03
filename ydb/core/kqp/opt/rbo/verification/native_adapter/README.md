@@ -510,15 +510,15 @@ and item keys may use their full declared domains.
 ```sh
 python3 -m native_adapter verify-endpoint --capture "$q25" --solver "$z3" \
   --rows 1000000000000000000 \
-  --max-decimal-abs-sum /Root/test/ds/store_sales.ss_net_profit=99999999999999999 \
-  --max-decimal-abs-sum /Root/test/ds/store_returns.sr_net_loss=99999999999999999 \
-  --max-decimal-abs-sum /Root/test/ds/catalog_sales.cs_net_profit=99999999999999999
+  --max-decimal-abs-sum /Root/test/ds/store_sales.ss_net_profit=100000000000000000 \
+  --max-decimal-abs-sum /Root/test/ds/store_returns.sr_net_loss=100000000000000000 \
+  --max-decimal-abs-sum /Root/test/ds/catalog_sales.cs_net_profit=100000000000000000
 ```
 
 In Q77 the four relevant columns are catalog sales' extended price and net
 profit and catalog returns' return amount and net loss. A bound of
 10,000,000,000,000,000 cents on each suffices at the same table size.
-In Q54 a bound of 99,999,999,999,999,999 cents on
+In Q54 a bound of 100,000,000,000,000,000 cents on
 `store_sales.ss_ext_sales_price` suffices together with the previously
 described March month-sequence lookup condition.
 

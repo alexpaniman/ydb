@@ -923,6 +923,15 @@ group, UNION ALL row or NULL-extended outer join row. Following true join
 equalities and unique keys then bounds how many copies of that row can
 contribute to a subsequent SUM. A self-join accounts for each occurrence.
 
+With finite inputs, an absolute sum of exactly $10^{35}$ in scaled units
+also gives an order-independent Decimal SUM. If a partial sum reaches this
+limit in either sign, it has consumed all the nonzero inputs. The signed
+infinity it produces then combines only with zero or NULL. Otherwise every
+partial sum is finite. The proof keeps the strict inequality when a non-NULL
+input could itself be infinite or NaN. A group SUM may supply a known finite
+value to a later aggregate only when its input is finite and it has strict
+headroom before any group-key filters are moved.
+
 For Decimal SUM, disjoint groups partition the input's absolute finite
 contributions. In a one-to-one outer lookup, each matched subtotal can
 occur once and a missing match supplies NULL. The proof checks uniqueness
