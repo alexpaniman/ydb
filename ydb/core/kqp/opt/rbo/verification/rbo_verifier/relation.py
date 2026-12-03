@@ -2315,31 +2315,28 @@ class Evaluator:
         unknowns = []
         for inner_row in relation.rows:
             match = inner_row.present
-            if isinstance(subplan, InSubplan):
-                outer_value = outer_row.values[subplan.lookup.column]
-                inner_value = inner_row.values[subplan.output.column]
-                if subplan.nullable:
-                    unknowns.append(smt.and_(inner_row.present, smt.or_(outer_value.is_null, inner_value.is_null)))
-                match = smt.and_(
-                    match,
-                    smt.not_(outer_value.is_null),
-                    smt.not_(inner_value.is_null),
-                    smt.eq(outer_value.value, inner_value.value),
-                )
-            elif subplan.predicate is not None:
-                assert subplan.dependencies
-                outer_bindings = {
-                    dependency: outer_row.values[dependency]
-                    for dependency in subplan.dependencies
-                }
+            if subplan.predicate is not None:
+                scope = {k: outer_row.values[k] for k in subplan.dependencies} | dict(inner_row.values)
                 match = smt.and_(
                     match,
                     self.scalar.is_true(
                         self.scalar.evaluate(
                             subplan.predicate,
-                            outer_bindings | dict(inner_row.values),
+                            scope,
                         )
                     ),
+                )
+            if isinstance(subplan, InSubplan):
+                outer_value = outer_row.values[subplan.lookup.column]
+                inner_value = (inner_row.values[subplan.output.column] if subplan.element is None
+                               else self.scalar.evaluate(subplan.element, scope))
+                if subplan.nullable:
+                    unknowns.append(smt.and_(match, smt.or_(outer_value.is_null, inner_value.is_null)))
+                match = smt.and_(
+                    match,
+                    smt.not_(outer_value.is_null),
+                    smt.not_(inner_value.is_null),
+                    smt.eq(outer_value.value, inner_value.value),
                 )
             matches.append(match)
         matched = smt.or_(*matches)

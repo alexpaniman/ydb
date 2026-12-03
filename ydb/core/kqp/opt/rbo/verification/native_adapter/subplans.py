@@ -17,8 +17,7 @@ class Subplans:
                     "invalid subplan binding or root")
             native_kind = uint(entry["kind"])
             dependencies = [string(i) for i in array(entry["dependencies"])]
-            require(native_kind <= 2 and (not dependencies or native_kind != 1),
-                    "unsupported correlated IN or unknown subplan")
+            require(native_kind <= 2, "unknown subplan kind")
             require(len(set(dependencies)) == len(dependencies) and set(dependencies) <= archive.registry.keys(),
                     "invalid subplan dependencies")
             kind = ("scalar", "in", "exists")[native_kind]
@@ -67,23 +66,47 @@ class Subplans:
                 descriptor["lookup"] = {"column": lookup, "type": name, "nullable": nullable}
         return source | {binding: self.types[binding] for binding in extras}
 
-    def close_exists(self, nodes, schemas):
-        """Move correlated Filter evaluation to the per-outer-row EXISTS predicate."""
+    def close_boolean(self, nodes, schemas):
+        """Lift the row predicate of a captured EXISTS or IN over a closed inner input."""
         retired = set()
+        consumers = {node for descriptor in self.descriptors.values() for node in descriptor["consumers"]}
         for descriptor in self.descriptors.values():
-            if descriptor["kind"] != "exists" or not descriptor["dependencies"]:
+            kind = descriptor["kind"]
+            if kind not in {"exists", "in"} or not descriptor["dependencies"]:
                 continue
-            require(len(descriptor["consumers"]) == 1, "correlated EXISTS needs one Filter consumer")
+            label = "correlated " + kind.upper()
+            require(len(descriptor["consumers"]) == 1, f"{label} needs one consumer")
             consumer = nodes[descriptor["consumers"][0]]
-            require(consumer["op"] == "filter", "correlated EXISTS consumer must be a Filter")
+            require(consumer["op"] in {"filter", "project"}, f"unexpected {label} consumer")
             outer_schema = schemas[consumer["input"]]
             cursor = nodes[descriptor["root"]]
             while cursor["op"] == "project":
-                require(all(c["expression"]["kind"] == "column" for c in cursor["columns"]),
-                        "correlated EXISTS projection must contain only column aliases")
+                output = descriptor["output"]["column"] if kind == "in" else None
+                aliases = {}
+                selected = None
+                require(cursor["id"] not in consumers, f"{label} cannot drop a subplan consumer")
+                for c in cursor["columns"]:
+                    expr = c["expression"]
+                    require(c.keys() == {"output", "expression"}, f"{label} cannot discard a checked projection")
+                    if c["output"] == output and "element" not in descriptor:
+                        selected = expr
+                    else:
+                        require(expr["kind"] in {"column", "literal", "null"}, f"{label} cannot discard a computed projection")
+                    if expr["kind"] == "column":
+                        aliases[c["output"]] = expr["column"]
+                if "element" in descriptor:
+                    require(len(aliases) == len(cursor["columns"]), "correlated IN element requires column aliases below it")
+                    descriptor["element"] = _rename_columns(descriptor["element"], aliases)
+                elif kind == "in":
+                    require(selected is not None, "correlated IN output absent from projection")
+                    if selected["kind"] == "column":
+                        descriptor["output"]["column"] = selected["column"]
+                    else:
+                        descriptor["element"] = selected
                 retired.add(cursor["id"])
                 cursor = nodes[cursor["input"]]
-            require(cursor["op"] == "filter", "correlated EXISTS requires a Filter over captured dependencies")
+            require(cursor["op"] == "filter" and cursor["id"] not in consumers,
+                    f"{label} requires a Filter over captured dependencies")
             predicate = cursor["predicate"]
             retired.add(cursor["id"])
             cursor = nodes[cursor["input"]]
@@ -91,13 +114,19 @@ class Subplans:
             while cursor["op"] == "outer_bind":
                 local, outer = cursor["output"], cursor["dependency"]
                 require(local not in renames and outer_schema.get(outer) == (cursor["type"], cursor["nullable"]),
-                        "EXISTS capture type differs from its consumer")
+                        f"{label} capture type differs from its consumer")
                 renames[local] = outer
                 retired.add(cursor["id"])
                 cursor = nodes[cursor["input"]]
             require(sorted(renames.values()) == sorted(descriptor["dependencies"])
                     and schemas[cursor["id"]].keys().isdisjoint(renames.values()),
-                    "EXISTS captures disagree with registry or collide with inner columns")
+                    f"{label} captures disagree with registry or collide with inner columns")
+            if "element" in descriptor:
+                descriptor["element"] = _rename_columns(descriptor["element"], renames)
+            elif kind == "in":
+                output = descriptor["output"]
+                require(schemas[cursor["id"]].get(output["column"]) == (output["type"], output["nullable"]),
+                        "correlated IN output must be a closed inner column")
             descriptor["predicate"] = _rename_columns(predicate, renames)
             descriptor["root"] = cursor["id"]
         return retired

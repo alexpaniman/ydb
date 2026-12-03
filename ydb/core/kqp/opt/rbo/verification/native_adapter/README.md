@@ -870,3 +870,54 @@ For example, the deviations of `[0, 0, 1, 1]` remain stable under every
 deletion. The full group `[0, 1, 1, 6]` has a unique deviation, but
 deleting one copy of 1 admits two results. Only the first certificate
 can be reused at smaller row caps.
+
+### Inventory typed expressions across regression captures
+
+From the repository root, materialize the column-store decorrelation and projection
+regression queries, constant-folding and JSON pushdown fixtures, and three labelled
+digest controls. `inputs.json` records the originating C++ file and SQL hash.
+
+```bash
+export PYTHONPATH="$PWD/ydb/core/kqp/opt/rbo/verification"
+v=ydb/core/kqp/opt/rbo/verification
+capture="$v/prefix_capture/bin/kqp_rbo_prefix_capture"
+python3 "$v/tools/regression_inputs.py" "$work/input"
+for n in 1 2; do
+    "$capture" --schema "$work/input/schema.sql" --query-dir "$work/input/queries" \
+        --query-mode generic --native-structure --rbo-transformation-prefix-ordinal "$n" \
+        --rbo-transformation-prefix-output "$work/rule-$n"
+done
+python3 -m native_adapter inventory "$work/rule-1" > "$work/first.jsonl"
+python3 -m native_adapter inventory "$work/rule-2" --previous "$work/rule-1" > "$work/second.jsonl"
+```
+
+Set `work` to an output directory before running. The capture executable can exit
+nonzero on an unsupported C++ semantic export while still retaining native structures
+and transformation history in each query's `attempt.json`. The inventory reads those
+attempts directly. A `--rbo-final` capture works with the same inventory command.
+The JSONL contains one record per attempt, including a diagnostic for incomplete
+captures. A rule name requires adjacent prefixes with the same Initial bytes, root,
+result, preparation settings and event history, or a single first-event capture.
+Initial-to-Final differences across multiple rules have no single-rule attribution.
+
+Each expression has its callable, annotated argument and result types, subtree hash,
+and before/after counts by operator, role, adjacent operator kinds and conditional
+arm. Untyped nodes retain a null annotation. Differences show added or removed
+shapes, changed sites, or increased/decreased site counts. Counts describe syntax
+in the retained DAG. Runtime multiplicities and equivalence require the verifier.
+The native scalar dispatcher reports interpreted calls, shared opaque calls, direct
+rejections, and calls blocked by an operand. A call may remain undispatched when a
+larger pattern consumes it or lowering stops earlier. Operator-level roots include
+projections and join filters. The original source translation and table declarations
+are excluded. Raw structural identity alone never grants a proof or a purity contract.
+
+For correlated membership over a scan, the interpreter can lift a captured
+Filter and its outer bindings into the membership probe. For each outer row it
+evaluates the predicate, then compares the lookup with the qualifying inner
+values. One equal value wins over any NULL. With zero qualifying rows the
+result is FALSE even for a NULL lookup. A qualifying NULL comparison with
+no match gives UNKNOWN in a nullable binding. Projections and NOT can observe
+all three outcomes. Total integral expressions may use the outer row in both
+the predicate and the returned value. The bounded evaluator shares the closed
+inner scan and charges the existing outer-by-inner pair budget. A structural
+proof over the two input bags avoids allocating those pairs when it applies.

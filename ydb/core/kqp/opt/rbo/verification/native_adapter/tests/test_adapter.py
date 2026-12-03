@@ -825,6 +825,15 @@ class AdapterTest(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(AdapterError):
                 lower(raw)
 
+    def test_exists_keeps_observable_projection_errors(self):
+        from native_adapter.subplans import Subplans
+        plans = Subplans(NativeArchive(Fixture().raw), None)
+        plans.descriptors["z"] = {"kind": "exists", "dependencies": ["k"], "root": "p", "consumers": ["c"]}
+        nodes = {"c": {"op": "filter", "input": "outer"}, "p": {"id": "p", "op": "project", "input": "f",
+                 "columns": [{"expression": {"kind": "column", "column": "x"}, "output": "v", "error_on_null": True}]}}
+        with self.assertRaisesRegex(AdapterError, "cannot discard"):
+            plans.close_boolean(nodes, {"outer": {}})
+
     def test_scalar_metadata_is_not_erased(self):
         for field, value in (("position_aware", True), ("has_side_effects", True),
                              ("cse_safe", False), ("unordered_children", True)):
@@ -1183,6 +1192,9 @@ class SolverTest(unittest.TestCase):
                       {"index": 1, "rebindings": [{"id": "0", "value": "2"}, {"id": "1", "value": "3"}]})
         f.raw["operators"][0]["fields"]["columns"][0]["id"] = "2"
         f.raw["operators"][0]["fields"]["columns"][1]["id"] = "3"
+        self.assertEqual(self.verdict(initial, f.raw), "VERIFIED_BOUNDED")
+        # Before ComputeTypes, the packed root still defines the wrapper's row.
+        packed["type"] = None
         self.assertEqual(self.verdict(initial, f.raw), "VERIFIED_BOUNDED")
         packed["children"] = ["o1"]
         with self.assertRaisesRegex(AdapterError, "CBOTree boundary"):

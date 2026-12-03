@@ -23,8 +23,8 @@ from .types import (
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_ordered_type,
 )
 from .ir import (
-    Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project,
-    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_ROWS_KINDS, _conjuncts, _disjuncts, _plan_descendants, checked_concat_corridor,
+    Aggregate, AggregateTrait, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project,
+    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_ROWS_KINDS, _conjuncts, _disjuncts, _plan_descendants, checked_concat_corridor, expression_columns,
 )
 
 
@@ -1281,13 +1281,23 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 columns[sub.binding] = exists(inner, matches)
             else:
                 assert isinstance(sub, InSubplan)
-                # Raw key equality and SQL equality differ on Decimal NaN.
-                # IR validation permits nullable IN only as a direct positive
-                # filter conjunct, where FALSE and UNKNOWN both discard the row.
+                # Only a positive Filter conjunct can identify SQL UNKNOWN with FALSE.
+                # Preserve all three outcomes wherever membership itself is observed.
                 if decimal.is_type(sub.lookup.type) or sub.lookup.type == DOUBLE:
                     raise _OutsideAlgebra
-                key = call(Expr("eq"), (columns[sub.lookup.column], inner.columns[sub.output.column]))
-                columns[sub.binding] = exists(inner, frozenset((key,)))
+                deps = {k: columns[k] for k in sub.dependencies}
+                scope = deps | inner.columns
+                matches = conjuncts(sub.predicate, scope) if sub.predicate else frozenset()
+                element = scalar(sub.element, scope) if sub.element is not None else inner.columns[sub.output.column]
+                if sub.nullable and (sub.lookup.nullable or sub.output.nullable):
+                    direct = Expr("column", column=sub.binding)
+                    if not isinstance(node, Filter) or any(
+                            c != direct and sub.binding in expression_columns(c) for c in _conjuncts(node.predicate)):
+                        columns[sub.binding] = intern(("nullable SQL membership", inner.bag(), matches, columns[sub.lookup.column],
+                                                      element))
+                        continue
+                key = call(Expr("eq"), (columns[sub.lookup.column], element))
+                columns[sub.binding] = exists(inner, matches | {key})
         return source, columns
 
     # Compile ordered column copies once. Only the names are reusable: a
@@ -1421,7 +1431,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     raise _OutsideAlgebra
             schema = schemas[node.input] if schemas is not None else None
             if schema is not None and node.id in bindings:
-                schema = {**schema, **{sub.binding: sub.output for sub in bindings[node.id]}}
+                schema = {**schema, **{
+                    sub.binding: sub.output if isinstance(sub, ScalarSubplan) else
+                    Column(sub.binding, "Bool", isinstance(sub, InSubplan) and sub.nullable)
+                    for sub in bindings[node.id]}}
 
             choice = None
             if node.logical_window and any(c.expression.kind in WINDOW_ROWS_KINDS for c in node.columns):

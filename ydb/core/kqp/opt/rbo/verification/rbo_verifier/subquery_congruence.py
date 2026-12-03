@@ -82,11 +82,13 @@ def restricted_membership(validated):
     if snapshot.stage_graph or snapshot.semantic_mode or len(plan.subplans) != 1:
         return
     sub, = plan.subplans
-    if (not isinstance(sub, InSubplan) or sub.lookup.type != sub.output.type
+    if (not isinstance(sub, InSubplan) or sub.dependencies or sub.lookup.type != sub.output.type
             or sub.lookup.type not in INTEGER_TYPES | STRING_TYPES or sub.lookup.nullable or sub.output.nullable):
         return
     nodes = plan.node_map()
     consumer = nodes[sub.consumers[0]]
+    if not isinstance(consumer, Filter):
+        return
     # Both reads of the outer relation must supply the same bag of keys.
     # The subsequent signature check requires total predicates on every row.
     outer = _plan_descendants(nodes, consumer.input)
