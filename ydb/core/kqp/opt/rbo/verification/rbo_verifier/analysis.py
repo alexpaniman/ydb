@@ -83,6 +83,29 @@ class AnalyzedPlan:
     project_effects: Mapping[str, ProjectEffects]
     lateral_closed_inputs: Mapping[str, tuple[str, ...]]
 
+    def logical_result_ordered(self) -> bool:
+        """Recover the logical evaluator's root observation without constructing rows."""
+        if self.snapshot.stage_graph is not None:
+            raise AnalysisError("logical result order requires a logical snapshot")
+        if self.snapshot.unordered_result:
+            return False
+        node = self.nodes[self.snapshot.plan.root]
+        while isinstance(node, (Project, Filter, OuterBind, Limit)):
+            if isinstance(node, Project):
+                effects = self.project_effects[node.id]
+                # Rank and ROWS select an internal visitation order. Neither
+                # that order nor the order entering a logical Window is public.
+                if node.logical_window or effects.ranks or effects.row_windows:
+                    return False
+            node = self.nodes[node.input]
+        if isinstance(node, Sort):
+            return True
+        if isinstance(node, UnionAll):
+            return node.ordered
+        if isinstance(node, (Scan, EmptySource, PointLookup, Join, LateralApply, Aggregate)):
+            return False
+        raise AnalysisError(f"unknown logical result order for {type(node).__name__}")
+
 
 def analyze_snapshot(snapshot: Snapshot) -> AnalyzedPlan:
     """Validate once, then derive facts without permitting downstream mutation."""

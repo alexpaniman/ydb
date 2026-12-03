@@ -399,8 +399,8 @@ def build_transformation_pair_problem(
     """Compare two boundaries under the original logical query's observation.
 
     Incidental intermediate ordering must not redefine query equivalence. Derive
-    bag/sequence semantics with the existing evaluator in an isolated script:
-    no anchor-only axioms, errors or exclusions constrain the pair obligation.
+    bag/sequence semantics from the validated logical result operators. No
+    anchor-only axioms, errors or exclusions constrain the pair obligation.
     Physical row selection is retained, with independent execution choices and
     shared routing contracts. Normal Initial/Final admission is unchanged.
     """
@@ -448,17 +448,9 @@ def build_transformation_pair_problem(
                 return problem
             native_context_prover = None
         try:
-            script = smt.Script(timeout_ms)
-            scalar = ScalarEncoder(script, semantic_mode=observation_snapshot.semantic_mode)
-            anchor_sequence = _evaluate_boundary(
-                observation_snapshot, observation_validated,
-                Database(observation_snapshot, row_bound, script), scalar,
-                Router(script), "observation", [],
-            ).sequence
-            observed_order = anchor_sequence and not observation_snapshot.unordered_result
-        except (AnalysisError, RelationError, StageError, smt.SmtError) as error:
+            observed_order = analyze_validated(observation_validated).logical_result_ordered()
+        except AnalysisError as error:
             raise VerificationError(str(error)) from error
-        del scalar, script
     return _build_problem(
         before, after, row_bound, timeout_ms, None, None, None,
         boundary_observer, None, separate_stage_choices=True, observed_order=observed_order,
