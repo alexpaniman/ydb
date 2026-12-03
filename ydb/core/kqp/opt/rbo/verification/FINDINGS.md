@@ -1611,3 +1611,22 @@ native executions on the generated rows in its query window returned
 different projected coefficients at both scales. The unrestricted corpus
 still proves 372 of 386 queries at one million rows per table and 364 at
 10¹⁸. [Q39 native observations](#q39-on-tpc-ds-sf1-inventory)
+
+## Removing one row makes the original Q39 coefficient vary
+
+A six-row inventory input to the original Q39 uses April quantities
+`0, 1, 1, 6` and May quantities `0, 10` for one item and warehouse.
+The native verifier traced the grouping keys and quantity to both
+captured Initial aggregates. Every covered reduction gives the April
+coefficient 1.35400640077266. All eight native runs returned that value.
+Both shuffle configurations returned one row in the first result and
+zero in the second.
+
+Removing the April row with date key 2450920 leaves quantities
+`0, 1, 6`. The two attainable sample-deviation extrema give April
+coefficients 1.3776643944275648 and 1.377664394427565. Eight native
+runs returned both values. Each run used the same five inventory rows,
+with new RBO enabled and optimizer fallback disabled. The AVG stayed
+2.3333333333333335. This example exercises the verifier's distinction
+between a proof on a whole exported table and a proof covering deletion
+from that table. [Six-row input](runtime_ut/tpcds_q39_subbag_stability_seed.yql)
