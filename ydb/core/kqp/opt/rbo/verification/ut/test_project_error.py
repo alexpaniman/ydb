@@ -788,6 +788,18 @@ class RequiredTotalityTest(unittest.TestCase):
         raw["plan"]["root"] = "discard"
         return raw
 
+    def test_unwrap_proof_needs_non_null_on_its_own_input(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
+        for where in (False, True):
+            raw = self._raw(reject_null=where)
+            raw["schema"]["tables"][0]["columns"][0]["type"] = "Utf8"
+            snapshot = parse_snapshot(raw)
+            schemas = ValidatedPlan(snapshot).schemas
+            proof = proven_observation(snapshot, snapshot, before_evaluation=True,
+                                       row_bound=10**6, schemas=(schemas, schemas))
+            self.assertEqual(proof is not None, where)
+
     def test_hook_is_mandatory_and_observes_edge_input_once_before_projection(self):
         snapshot = parse_snapshot(self._raw())
         script = smt.Script()
@@ -869,7 +881,10 @@ class RequiredTotalityTest(unittest.TestCase):
                     expected = (not reject_null and constants[witness.present.atom]
                                 and constants[witness.cells["text"].is_null.atom])
                     self.assertEqual(_ground(predicate, constants), expected)
-                statuses = ("unsat", "unsat") if reject_null else ("sat",)
+                if reject_null:
+                    statuses = ("unsat",) if predicate == smt.FALSE else ("unsat", "unsat")
+                else:
+                    statuses = ("sat",)
                 responses = [subprocess.CompletedProcess(["z3"], 0, status + "\n", "") for status in statuses]
                 with mock.patch.object(verify, "_run_solver", side_effect=responses) as run:
                     query = verify.query_solver(problem, "z3")

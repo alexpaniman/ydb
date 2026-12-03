@@ -246,8 +246,9 @@ class LogicalTerminal:
 def logical_terminal(validated: ValidatedPlan) -> LogicalTerminal | None:
     """Expose the bag below a full logical ORDER BY with visible, exact keys.
 
-    For a nonbinding LIMIT each bag gives exactly its tie-respecting sequences.
-    The caller checks the limit against actual candidate slots on BOTH sides.
+    A bag determines all its tie-respecting sequences and their top-K prefixes.
+    When bag equality has not been proved, the caller checks both limits before
+    using bag inequality as evidence of a sequence mismatch.
     All pre-sort effects remain in the model. Only direct projections may
     follow the sort, and no subplan may observe a replaced node.
     """

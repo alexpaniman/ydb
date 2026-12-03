@@ -260,7 +260,7 @@ class TerminalOrderBuilderScopeTest(unittest.TestCase):
         scalar = SimpleNamespace(register_parameters=lambda value: None, semantic_mode=None,
                                  uses_abstract_integral_average=False, text_functions={}, parameters={}, list_parameters={})
         with mock.patch.object(smt, "Script", return_value=object()), \
-                mock.patch.object(verify, "Database", return_value=object()), \
+                mock.patch.object(verify, "Database", return_value=SimpleNamespace(witness={})), \
                 mock.patch.object(verify, "ScalarEncoder", return_value=scalar), \
                 mock.patch.object(verify, "Router", return_value=object()), \
                 mock.patch.object(verify, "_evaluate_boundary", return_value=object()), \

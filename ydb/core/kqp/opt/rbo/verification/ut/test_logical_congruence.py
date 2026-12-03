@@ -1,15 +1,39 @@
 """Cross-check the sufficient logical equality certificate against the SMT row semantics."""
+import copy
+import subprocess
 import unittest
+from unittest import mock
 from dataclasses import replace
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import grouped_scalar_filters, restricted_membership
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Expr, Filter, JoinKey, Plan, Project, Projection, Sort, SortOrder,
+    Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection,
+    Scan, ScanColumn, Snapshot, SnapshotError, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
+    BINARY64_SEMANTIC_MODE, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, input_cardinality_bound, proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, verify
 from .test_join import SOLVER, _snapshot
+from .test_subplans import _correlated_scalar_snapshot, _exists_snapshot, _in_snapshot, _lower_in_snapshot
+from .test_union_all_variadic import _snapshot as union_spec
+from .test_verify import scalar_subplan_inline_snapshot
+from .test_window_rank import _snapshot as rank_spec
+from .test_window_sum import _snapshot as window_sum_spec
+
+
+def sum_requiring_headroom(nodes):
+    # Each row contributes almost 10**16 to a Decimal(35,0) accumulator.
+    amount = Expr("literal", result_type="Decimal(16,0)", nullable=False,
+                  value=decimal.Literal("finite", 10**16 - 1))
+    amounts = Project("amounts", nodes[-1].id, (Projection("v", amount),), False)
+    total = AggregateTrait("v", "sum", "n", "Decimal(35,0)", True, False, False)
+    group = Aggregate("total", amounts.id, (), (total,), "undefined", False)
+    return Plan((*nodes, amounts, group), group.id, ("n",), ())
 
 
 def grouped_pair():
@@ -26,7 +50,905 @@ def grouped_pair():
     return before, after
 
 
+def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=False):
+    columns = tuple(Column(name, "Int64", True) for name in ("k", "x", "extra"))
+    table = Table("t", columns, ())
+    scan = Scan("scan", "t", tuple(ScanColumn(c.name, c.name) for c in columns), None, None)
+    count = AggregateTrait("x", "count", "n", "Uint64", False, True, False)
+    group = Aggregate("counts", scan.id, ("k",), (count,), "undefined", False)
+    dedup = Aggregate("pairs", scan.id, inner_keys, (), "undefined", False)
+    expanded = replace(group, input=dedup.id, aggregates=(replace(count, distinct=False),))
+    k = Expr("literal", result_type="Uint64", nullable=False, value=1)
+    sort = Sort("sorted", group.id, (SortOrder("n", False, False),), None, "undefined")
+    limit = Limit("limited", sort.id, k, None, "undefined", False)
+    top = replace(sort, order=(SortOrder("n", after_ascending, False),), limit=replace(k, value=after_limit))
+    return (Snapshot((table,), Plan((scan, group, sort, limit), limit.id, ("k", "n"), ())),
+            Snapshot((table,), Plan((scan, dedup, expanded, top), top.id, ("k", "n"), ())))
+
+
 class LogicalCongruenceTest(unittest.TestCase):
+    def test_checked_text_width_uses_only_guards_below_the_payload(self):
+        table = Table("names", tuple(Column(k, "Utf8", True) for k in ("first", "last")), ())
+        scan = Scan("read", table.name, tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None, storage="column")
+        first, last = (Expr("column", column=c.name) for c in table.columns)
+        separator = Expr("literal", result_type="Utf8", nullable=False, value=", ")
+
+        def concat(a, b):
+            return Expr("text_call", (a, b), fingerprint="Concat", result_type="Utf8", nullable=True)
+        payload = concat(concat(last, separator), first)
+        uint = Expr("literal", result_type="Uint32", nullable=False, value=2**31 - 1)
+
+        def at_most(field, bound):
+            raw = Expr("utf8_bytes", (field,), result_type="String", nullable=True)
+            size = Expr("text_call", (raw,), fingerprint="Size", result_type="Uint32", nullable=True)
+            return Expr("lte", (size, replace(uint, value=bound)))
+
+        short, full = at_most(first, uint.value - 1), at_most(first, uint.value)
+        either = Expr("or", (short, at_most(last, 32)))
+        missing = Expr("not", (Expr("exists", (first,)),))
+        for predicate, early, storage, safe in (
+                (full, True, "column", False), (short, True, "column", True), (short, False, "column", False),
+                (either, True, "column", True), (Expr("or", (short, missing)), True, "column", True),
+                (Expr("or", (full, missing)), True, "column", False), (full, False, "row", True)):
+            read = replace(scan, storage=storage)
+            where = Filter("selected", read.id if early else "payload", predicate)
+            project = Project("payload", where.id if early else read.id,
+                              (Projection("name", payload), Projection("first", first), Projection("last", last)), False)
+            nodes = (read, where, project) if early else (read, project, where)
+            snap = Snapshot((table,), Plan(nodes, nodes[-1].id, ("name",), ()))
+            schemas = ValidatedPlan(snap).schemas
+            with self.subTest(predicate=predicate, early=early, storage=storage):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=10**18,
+                                                    schemas=(schemas, schemas)), "bag" if safe else None)
+
+    def test_variance_needs_one_common_value_and_exact_weighted_means(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        table = Table("items", (Column("k", "Int32", False), Column("v", "Int32", True)), ())
+        scan = Scan("read", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        variance = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int32", True))
+        for key, interval, n, expected in (
+                ("v", None, 2**22, "bag"), ("v", None, 2**22 + 1, None),
+                ("k", None, 3, None), ("k", "7..8", 3, None),
+                ("k", "-7..-7", 2**53 // 7, "bag"), ("k", "-7..-7", 2**53 // 7 + 1, None),
+                ("k", "0..0", 2**64 - 1, "bag"), ("k", "0..0", 2**64, None)):
+            with self.subTest(key=key, interval=interval, n=n):
+                group = Aggregate("groups", scan.id, (key,), (variance,), "undefined", False)
+                snap = Snapshot((table,), Plan((scan, group), group.id, ("s",), ()), semantic_mode=BINARY64_SEMANTIC_MODE)
+                bound = n if interval is None else resolve_table_bounds(n, [], (table,), [f"items.v={interval}"])
+                schemas = ValidatedPlan(snap).schemas
+                proof = proven_observation(snap, snap, before_evaluation=True, row_bound=bound,
+                                           schemas=(schemas, schemas), preserve_scan_order=False)
+                self.assertEqual(proof, expected)
+
+        # A large fixed input can round the weighted mean at the third
+        # contributor. The fourth can then have a nonzero delta.
+        table = replace(table, columns=(table.columns[0], Column("v", "Int64", True)))
+        variance = replace(variance, state=VarianceStateType("Int64", True))
+        by_value = Aggregate("groups", scan.id, ("v",), (variance,), "undefined", False)
+        snap = Snapshot((table,), Plan((scan, by_value), by_value.id, ("s",), ()), semantic_mode=BINARY64_SEMANTIC_MODE)
+        schemas = ValidatedPlan(snap).schemas
+        for n, expected in ((3, "bag"), (4, None)):
+            self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=n,
+                                                schemas=(schemas, schemas), preserve_scan_order=False), expected)
+
+    def test_per_group_contributors_respect_nullable_composite_key_semantics(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        scan = Scan("read", "T", tuple(ScanColumn(k, k) for k in ("key", "slot", "v")), None, None)
+        variance = AggregateTrait("v", "stddev_samp", "s", "Double", False, False, False, VarianceStateType("Int64", False))
+        group = Aggregate("g", scan.id, ("key",), (variance,), "undefined", False)
+        columns = (Column("key", "Int64", True), Column("slot", "Int32", False), Column("v", "Int64", False))
+        for nulls_distinct, cap, slots, expected in (
+                (False, None, 2, "bag"), (True, None, 2, None),
+                (True, 1, 2, "bag"), (False, None, 3, None),
+                (True, 2, 1, "bag"), (True, 2, 2, None)):
+            table = Table("T", columns, (UniqueKey(("key", "slot"), nulls_distinct),))
+            snapshot = Snapshot((table,), Plan((scan, group), group.id, ("s",), ()), semantic_mode=BINARY64_SEMANTIC_MODE)
+            bound = resolve_table_bounds(10**12, [], (table,), integer_ranges=[f"T.slot=1..{slots}"],
+                                         key_row_bounds=[f"T:key,slot={cap}"] if cap else [])
+            schemas = ValidatedPlan(snapshot).schemas
+            with self.subTest(nulls_distinct=nulls_distinct, cap=cap, slots=slots):
+                self.assertEqual(proven_observation(snapshot, snapshot, before_evaluation=True, row_bound=bound,
+                                                    schemas=(schemas, schemas), preserve_scan_order=False), expected)
+
+    def test_self_join_observes_distinct_variance_groups(self):
+        table = Table("items", (Column("k", "Int32", False), Column("v", "Int64", True)), ())
+        scan = Scan("read", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        variance = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int64", True))
+        group = Aggregate("groups", scan.id, ("k",), (variance,), "undefined", False)
+
+        def col(name):
+            return Expr("column", column=name)
+
+        one = Expr("literal", result_type="Int32", nullable=False, value=1)
+        zero = Expr("literal", result_type="Double", nullable=False, value=0)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        for key, left_guard, right_guard, join_kind, bound, expected in (
+            (2, None, None, "cross", 3, "bag"), (2, None, None, "cross", 4, None),
+            (2, "positive", "positive", "cross", 4, "bag"), (2, "positive", "positive", "cross", 5, None),
+            (1, "positive", "positive", "cross", 3, None), (2, "positive", None, "cross", 4, None),
+            (2, "positive", "positive", "left", 3, None),
+            (2, "alternative", "positive", "cross", 4, None), (2, "nan", "positive", "cross", 4, None),
+            (2, "conditional", "positive", "cross", 4, None),
+        ):
+            nodes = [scan, group]
+            for side, wanted, guard in (("l", 1, left_guard), ("r", key, right_guard)):
+                binding = Project(side, group.id, tuple(Projection(side + k, col(k)) for k in ("k", "s")), True)
+                predicate = Expr("eq", (col(side + "k"), replace(one, value=wanted)))
+                s = col(side + "s")
+                if guard:
+                    check = Expr("gt", (s, zero))
+                    if guard == "alternative":
+                        check = Expr("or", (check, predicate))
+                    elif guard == "nan":
+                        check = Expr("is_nan_double", (s,), result_type="Bool", nullable=True)
+                    elif guard == "conditional":
+                        one_double = replace(zero, value=0x3ff0000000000000)
+                        check = Expr("gt", (Expr("if", (predicate, one_double, s), result_type="Double", nullable=True), zero))
+                    predicate = Expr("and", (predicate, check))
+                nodes.extend((binding, Filter(side + "f", side, predicate)))
+            join = Join("pairs", "lf", "rf", join_kind, (), truth)
+            snap = Snapshot((table,), Plan((*nodes, join), join.id, ("ls", "rs"), ()), semantic_mode=BINARY64_SEMANTIC_MODE)
+            schema = ValidatedPlan(snap).schemas
+            with self.subTest(key=key, checks=(left_guard, right_guard), join=join_kind, bound=bound):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=bound,
+                                                    preserve_scan_order=False, schemas=(schema, schema)), expected)
+                self.assertIsNone(input_cardinality_bound(snap, group.id, bound, schema))
+                if join_kind == "cross":
+                    filters = [n for n in nodes if isinstance(n, Filter)]
+                    post = Filter("selected_pairs", join.id, Expr("and", tuple(f.predicate for f in filters)))
+                    base = tuple(n for n in nodes if not isinstance(n, Filter))
+                    plan = replace(snap.plan, nodes=(*base, replace(join, left="l", right="r"), post), root=post.id)
+                    above = replace(snap, plan=plan)
+                    schema = ValidatedPlan(above).schemas
+                    self.assertEqual(proven_observation(above, above, before_evaluation=True, row_bound=bound,
+                                                        preserve_scan_order=False, schemas=(schema, schema)), expected)
+
+    def test_companion_must_share_the_capped_grouping_fields(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        table = Table("items", (Column("bucket", "Int32", False), Column("month", "Int32", False),
+                                Column("v", "Int64", True)), ())
+        scan = Scan("read", table.name, tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None)
+        variance = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int64", True))
+        group = Aggregate("groups", scan.id, ("bucket", "month"), (variance,), "undefined", False)
+        nodes = [scan, group]
+        zero = Expr("literal", result_type="Double", nullable=False, value=0)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+        def col(name):
+            return Expr("column", column=name)
+
+        for side, month in (("l", 1), ("r", 2)):
+            binding = Project(side, group.id, tuple(Projection(side + k, col(k)) for k in ("bucket", "month", "s")), False)
+            literal = Expr("literal", result_type="Int32", nullable=False, value=month)
+            predicate = Expr("and", (Expr("eq", (col(side + "month"), literal)), Expr("gt", (col(side + "s"), zero))))
+            nodes.extend((binding, Filter(side + "f", side, predicate)))
+        bound = resolve_table_bounds(10**12, [], (table,), key_row_bounds=["items:bucket=4"])
+        for right_key, expected in (("rbucket", "bag"), ("rmonth", None), (None, None)):
+            keys = (JoinKey("lbucket", right_key),) if right_key else ()
+            join = Join("pairs", "lf", "rf", "inner" if keys else "cross", keys, truth)
+            snap = Snapshot((table,), Plan((*nodes, join), join.id, ("ls", "rs"), ()), semantic_mode=BINARY64_SEMANTIC_MODE)
+            schemas = ValidatedPlan(snap).schemas
+            with self.subTest(right_key=right_key):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=bound,
+                                                    preserve_scan_order=False, schemas=(schemas, schemas)), expected)
+
+    def test_self_join_group_predicates_must_precede_selection(self):
+        table = Table("items", (Column("k", "Int32", True),), ())
+        scan = Scan("read", table.name, (ScanColumn("k", "k"),), None, None)
+        group = Aggregate("groups", scan.id, ("k",), (), "undefined", False)
+        aliases = tuple(Project(name, group.id, (Projection(name, Expr("column", column="k")),), False)
+                        for name in ("left_key", "right_key"))
+        terms = tuple(Expr("eq", (Expr("column", column=n.id),
+                                  Expr("literal", result_type="Int32", nullable=False, value=i)))
+                      for i, n in enumerate(aliases))
+        predicate = Expr("and", terms)
+        join = Join("pairs", aliases[0].id, aliases[1].id, "cross", (),
+                    Expr("literal", result_type="Bool", nullable=False, value=True))
+        take = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        for filter_first in (True, False):
+            only = Limit("take", "match" if filter_first else join.id, take, None, "undefined")
+            match = Filter("match", join.id if filter_first else only.id, predicate)
+            tail = (match, only) if filter_first else (only, match)
+            plan = Plan((scan, group, *aliases, join, *tail), tail[-1].id, ("left_key",), ())
+            schemas = ValidatedPlan(Snapshot((table,), plan)).schemas
+            with self.subTest(filter_first=filter_first):
+                self.assertEqual(companion_group_rows(plan, plan.node_map(), group, schemas),
+                                 (1, frozenset()) if filter_first else None)
+
+    def test_filtered_integer_average_respects_the_magnitude_of_every_contributor(self):
+        table = Table("items", tuple(Column(k, "Int64", True) for k in ("v", "other")), ())
+        scan = Scan("read", table.name, tuple(ScanColumn(k, k) for k in ("v", "other")), None, None)
+        val, other = (Expr("column", column=c.name) for c in table.columns)
+        limit = Expr("literal", result_type="Int64", nullable=False, value=100)
+        floor = replace(limit, value=-100)
+        low = Expr("lte", (floor, val))
+        high = Expr("lte", (val, limit))
+        between = Expr("and", (low, high))
+        choice = Expr("or", (Expr("eq", (val, limit)), Expr("eq", (val, floor))))
+        state = AverageStateType("Double", "Uint64", True, "integral_double_v1", "Int64", 2)
+        trait = AggregateTrait("v", "avg", "mean", "Double", True, False, False, state)
+        maximum = (1 << 53) // 100
+        for predicate, bound, expected in (
+            (between, maximum, "bag"), (between, maximum + 1, None), (choice, maximum, "bag"),
+            (choice, maximum + 1, None), (high, 1000, None), (low, 1000, None),
+            (Expr("or", (between, Expr("eq", (other, limit)))), 1000, None),
+            (Expr("not", (between,)), 1000, None),
+        ):
+            selected = Filter("selected", scan.id, predicate)
+            group = Aggregate("mean", selected.id, (), (trait,), "undefined", False)
+            snap = Snapshot((table,), Plan((scan, selected, group), group.id, ("mean",), ()))
+            schema = ValidatedPlan(snap).schemas
+            with self.subTest(predicate=predicate, bound=bound):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=bound,
+                                                    preserve_scan_order=False, schemas=(schema, schema)), expected)
+
+    def test_composite_unique_lookup_needs_every_key_and_excludes_repeated_nulls(self):
+        table = Table("items", tuple(Column(k, "Int32", True) for k in ("a", "b")),
+                      (UniqueKey(("a", "b"), True),))
+        scan = Scan("read", table.name, (ScanColumn("a", "a"), ScanColumn("b", "b")), None, None)
+        a, b = (Expr("column", column=k) for k in ("a", "b"))
+        one = Expr("literal", result_type="Int32", nullable=False, value=1)
+        two = replace(one, value=2)
+        fixed = Expr("eq", (a, one))
+        for conditions, expected in (
+            ((fixed,), 100),
+            ((fixed, Expr("eq", (b, one))), 1),
+            ((fixed, Expr("lte", (one, b)), Expr("lt", (b, two))), 1),
+            ((fixed, Expr("lte", (b, two)), Expr("lte", (one, b))), 2),
+            ((fixed, Expr("lt", (b, one)), Expr("gt", (b, one))), 0),
+            ((fixed, Expr("not", (Expr("exists", (b,)),))), 100),
+        ):
+            condition = Expr("and", conditions) if len(conditions) > 1 else conditions[0]
+            selected = Filter("selected", scan.id, condition)
+            snap = Snapshot((table,), Plan((scan, selected), selected.id, ("a",), ()))
+            with self.subTest(conditions=conditions):
+                self.assertEqual(input_cardinality_bound(snap, selected.id, 100, ValidatedPlan(snap).schemas), expected)
+
+    def test_group_cardinality_from_required_finite_membership(self):
+        table = Table("items", tuple(Column(k, "String", True) for k in ("x", "y")), ())
+        scan = Scan("items", table.name, tuple(ScanColumn(k, k) for k in ("x", "y")), None, None)
+
+        def choices(key):
+            return Expr("in", (Expr("column", column=key), *(
+                Expr("literal", result_type="String", nullable=False, value=v) for v in ("a", "a", "b"))))
+
+        a, b = choices("x"), choices("y")
+        for predicate, keys, expected in (
+            (a, ("x",), 2), (a, ("x", "y"), 100),
+            (Expr("and", (a, b)), ("x", "y"), 4),
+            (Expr("not", (a,)), ("x",), 100), (Expr("or", (a, b)), ("x",), 100),
+        ):
+            filtered = Filter("selected", scan.id, predicate)
+            group = Aggregate("groups", filtered.id, keys, (), "undefined", False)
+            snap = Snapshot((table,), Plan((scan, filtered, group), group.id, keys, ()))
+            with self.subTest(predicate=predicate.kind, keys=keys):
+                self.assertEqual(input_cardinality_bound(snap, group.id, 100, ValidatedPlan(snap).schemas), expected)
+
+    def test_dependency_bounds_distinct_images_and_separately_bounds_rows(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        columns = tuple(Column(k, "Int32", True) for k in ("a", "b", "v", "id"))
+        scan = Scan("read", "t", tuple(ScanColumn(k, k) for k in ("a", "b", "v")), None, None)
+        a, b, v = (Expr("column", column=k) for k in ("a", "b", "v"))
+        one = Expr("literal", result_type="Int32", nullable=False, value=1)
+        eq_a, eq_b = (Expr("eq", (c, one)) for c in (a, b))
+        missing = Expr("not", (Expr("exists", (b,)),))
+        for rhs, nulls_distinct, cond, expected_rows, expected_groups in (
+                ("v", False, eq_b, 100, 1), ("v", False, missing, 100, 100),
+                ("id", False, eq_b, 1, 1), ("id", True, eq_b, 100, 100),
+                ("id", False, missing, 100, 100), ("v", False, Expr("eq", (v, one)), 100, 1)):
+            table = Table("t", columns, (UniqueKey(("id",), nulls_distinct),))
+            filt = Filter("selected", scan.id, Expr("and", (eq_a, cond)))
+            expr = Expr("sub", (one, v), result_type="Int32", nullable=True)
+            project = Project("image", filt.id, (Projection("i", expr),), False)
+            group = Aggregate("groups", project.id, ("i",), (), "undefined", False)
+            snap = Snapshot((table,), Plan((scan, filt, project, group), group.id, ("i",), ()))
+            bound = resolve_table_bounds(100, [], (table,), dependencies=[f"t:a,b={rhs}"])
+            schemas = ValidatedPlan(snap).schemas
+            with self.subTest(rhs=rhs, key=nulls_distinct, predicate=cond):
+                self.assertEqual(input_cardinality_bound(snap, filt.id, bound, schemas), expected_rows)
+                self.assertEqual(input_cardinality_bound(snap, group.id, bound, schemas), expected_groups)
+
+    def test_grouped_lookup_keeps_source_key_only_for_fields_of_one_occurrence(self):
+        table = Table("items", (Column("id", "Int32", True), Column("v", "Int32", True)),
+                      (UniqueKey(("id",), True),))
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        first = Scan("first", table.name, (ScanColumn("id", "id"), ScanColumn("v", "a")), None, None)
+        second = Scan("second", table.name, (ScanColumn("v", "b"),), None, None)
+        probe = Scan("probe", table.name, (ScanColumn("v", "p"),), None, None)
+        cross = Join("pairs", first.id, second.id, "cross", (), truth)
+        for field in ("a", "b"):
+            for aliases in (False, True):
+                keys = ("id", field)
+                traits = tuple(AggregateTrait(k, "distinct", k + "_out", "Int32", True, False, False)
+                               for k in keys) if aliases else ()
+                group = Aggregate("groups", cross.id, keys, traits, "undefined", aliases)
+                joined = Join("matches", probe.id, group.id, "inner",
+                              (JoinKey("p", "id_out" if aliases else "id"),), truth)
+                snap = Snapshot((table,), Plan((first, second, probe, cross, group, joined), joined.id, ("p",), ()))
+                rows = input_cardinality_bound(snap, joined.id, 100, ValidatedPlan(snap).schemas)
+                with self.subTest(field=field, aliases=aliases):
+                    if field == "a":
+                        self.assertEqual(rows, 100)
+                    else:
+                        self.assertGreater(rows, 100)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_group_key_average_four_members_and_first_rounding_difference(self):
+        # Integral conversion gives a normal finite binary64 or zero. Scaling a
+        # normal significand by a power of two and changing its sign commute
+        # with these additions throughout the range of four Int64/Uint64 inputs.
+        query = """
+(set-logic QF_FPBV)
+(declare-const fraction (_ BitVec 52))
+(define-fun x () (_ FloatingPoint 11 53) (fp #b0 (_ bv1075 11) fraction))
+(define-fun twice () (_ FloatingPoint 11 53) (fp.add RNE x x))
+(define-fun three () (_ FloatingPoint 11 53) (fp.add RNE twice x))
+(assert (not (fp.eq (fp.add RNE twice twice) (fp.add RNE three x))))
+(check-sat)
+"""
+        actual = subprocess.run([SOLVER, "-in"], input=query, text=True, capture_output=True, check=True, timeout=15)
+        self.assertEqual(actual.stdout.strip(), "unsat")
+        x = float(2**52 + 1)
+        self.assertNotEqual(((2*x + x) + 2*x) / 5, (4*x + x) / 5)
+
+        table = Table("items", tuple(Column(k, "Int64", True) for k in ("x", "y")), ())
+        scan = Scan("items", table.name, tuple(ScanColumn(k, k) for k in ("x", "y")), None, None)
+        state = AverageStateType("Double", "Uint64", True, "integral_double_v1", "Int64", 2)
+        for column, bound, expected in (("x", 4, "bag"), ("x", 5, None), ("y", 3, None)):
+            trait = AggregateTrait(column, "avg", "mean", "Double", True, False, False, state)
+            group = Aggregate("g", scan.id, ("x",), (trait,), "undefined", False)
+            snap = Snapshot((table,), Plan((scan, group), group.id, ("mean",), ()))
+            schema = ValidatedPlan(snap).schemas
+            with self.subTest(column=column, bound=bound):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True, preserve_scan_order=False,
+                                                    schemas=(schema, schema), row_bound=bound), expected)
+
+    def test_lookup_result_can_determine_another_lookup(self):
+        base = _snapshot("left")
+        dim = Scan("D", "D", (ScanColumn("k", "D.k"),), None, None)
+        second = Join("second", base.plan.root, dim.id, "inner", (JoinKey("R.k", "D.k"),),
+                      Expr("literal", result_type="Bool", nullable=False, value=True))
+        plan = Plan((*base.plan.nodes, dim, second), second.id, ("L.k",), ())
+        for keys, expected in (((UniqueKey(("k",), True),), 100), ((), 10000)):
+            table = Table("D", (Column("k", "Int64", True),), keys)
+            snap = Snapshot((*base.tables, table), plan)
+            self.assertEqual(input_cardinality_bound(snap, second.id, 100, ValidatedPlan(snap).schemas), expected)
+
+    def test_optional_scalar_preserves_the_outer_unique_join_bound(self):
+        outer = _snapshot()
+        table = Table("S", (Column("k", "Int64", False),), (UniqueKey(("k",), False),))
+        scan = Scan("s", table.name, (ScanColumn("k", "s.k"),), None, None)
+        predicate = Expr("eq", (Expr("column", column="s.k"), Expr("literal", result_type="Int64", nullable=False, value=7)))
+        one = Filter("selected", scan.id, predicate)
+        projected = Project("result", outer.plan.root, (Projection("v", Expr("column", column="$scalar")),), False)
+        sub = ScalarSubplan("$scalar", one.id, SubplanOutput("s.k", "Int64", False), (projected.id,))
+        plan = Plan((*outer.plan.nodes, scan, one, projected), projected.id, ("v",), (sub,))
+        for source, expected in ((table, 100), (replace(table, unique_keys=()), None)):
+            snap = Snapshot((*outer.tables, source), plan)
+            self.assertEqual(input_cardinality_bound(snap, projected.id, 100, ValidatedPlan(snap).schemas), expected)
+
+    def test_shared_alias_chain_retains_every_union_input_and_its_column(self):
+        base = _snapshot(unique=False)
+        scan = base.plan.nodes[0]
+        source = scan.columns[0].output
+        previous = source
+        nodes = [scan]
+        for i in range(16):
+            name = f"copy{i}"
+            nodes.append(Project(name, nodes[-1].id, (Projection(name, Expr("column", column=previous)),), True))
+            previous = name
+        arm = UnionInput(nodes[-1].id, (previous,))
+        union = UnionAll("result", (arm,) * 12, ("v",), False)
+        after = replace(base, plan=Plan((*nodes, union), union.id, ("v",), ()))
+        direct = replace(union, inputs=(UnionInput(scan.id, (source,)),) * 12)
+        before = replace(base, plan=Plan((scan, direct), direct.id, ("v",), ()))
+        self.assertEqual(proven_observation(before, after, before_evaluation=True), "bag")
+        missing_arm = replace(union, inputs=union.inputs[:-1])
+        changed = replace(after, plan=replace(after.plan, nodes=(*nodes, missing_arm)))
+        self.assertIsNone(proven_observation(before, changed, before_evaluation=True))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_distinct_grouping_and_binding_limit(self):
+        for options, status in (
+            ({}, "VERIFIED_BOUNDED"),
+            ({"inner_keys": ("k", "x", "extra")}, "COUNTEREXAMPLE"),
+            ({"after_limit": 2}, "COUNTEREXAMPLE"),
+            ({"after_ascending": True}, "COUNTEREXAMPLE"),
+        ):
+            with self.subTest(**options):
+                before, after = distinct_count_pair(**options)
+                # Disable the optimized certificate while retaining independent tie choices.
+                with mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence.proven_observation",
+                                return_value=None):
+                    reference = build_transformation_pair_problem(before, after, 3, 10000, observation_snapshot=before)
+                self.assertEqual(solve(reference, SOLVER, 3, 10000).status, status)
+                actual = build_transformation_pair_problem(before, after, 3, 10000, observation_snapshot=before)
+                self.assertEqual(solve(actual, SOLVER, 3, 10000).status, status)
+                self.assertEqual(actual.proof_method is not None, status == "VERIFIED_BOUNDED")
+
+    def test_early_bag_proof_preserves_error_and_multiplicity_checks(self):
+        before, after = grouped_pair()
+
+        def minimum(s):
+            group = s.plan.nodes[-1]
+            trait = replace(group.aggregates[0], input="L.k", function="min", output_type="Int64", output_nullable=True)
+            return replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes[:-1], replace(group, aggregates=(trait,)))))
+        before, after = map(minimum, (before, after))
+        self.assertTrue(equivalent(before, after, before_evaluation=True))
+        with mock.patch.object(verify, "Database", side_effect=AssertionError("allocated input rows")):
+            problem = build_transformation_pair_problem(before, after, 50, 1000, observation_snapshot=before)
+            self.assertEqual(problem.proof_method, "logical_bag_congruence")
+            self.assertEqual(solve(problem, "unused", 50, 1000).status, "VERIFIED_BOUNDED")
+        self.assertEqual(len(problem.witness["L"]), 50)
+        self.assertIs(problem.witness["L"], problem.witness["L"])
+        group = after.plan.nodes[-1]
+        projected = Project("checked", group.id, (Projection("v", Expr("column", column="n"), error_on_null=True),), False)
+        checked = replace(after, plan=Plan((*after.plan.nodes, projected), projected.id, ("v",), ()))
+        self.assertFalse(equivalent(checked, checked, before_evaluation=True))
+        changed_join = replace(after.plan.nodes[-2], kind="cross", keys=())
+        changed = replace(after, plan=replace(after.plan, nodes=(*after.plan.nodes[:-2], changed_join, group)))
+        self.assertFalse(equivalent(before, changed, before_evaluation=True))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_matched_join_average_still_checks_rounding_domain(self):
+        before, _ = grouped_pair()
+        group = before.plan.nodes[-1]
+        state = AverageStateType("Double", "Uint64", False, "integral_double_v1", "Int64", 2)
+        trait = replace(group.aggregates[0], function="avg", output_type="Double", state=state)
+        plan = replace(before.plan, nodes=(*before.plan.nodes[:-1], replace(group, aggregates=(trait,))))
+        snap = replace(before, plan=plan)
+        self.assertFalse(equivalent(snap, snap, before_evaluation=True))
+        problem = build_transformation_pair_problem(snap, snap, 2, 3000, observation_snapshot=snap)
+        self.assertEqual(problem.proof_method, "logical_bag_congruence")
+        verdict = solve(problem, SOLVER, 2, 3000)
+        self.assertEqual(verdict.status, "UNKNOWN")
+        self.assertIn("model-domain exclusion is reachable", verdict.reason)
+
+    def assert_agrees_with_rows(self, before, after, status, bound=2):
+        with mock.patch.object(verify, "_evaluate_boundary", wraps=verify._evaluate_boundary) as evaluate:
+            actual = build_transformation_pair_problem(before, after, bound, 5000, observation_snapshot=before)
+            self.assertEqual(evaluate.called, status != "VERIFIED_BOUNDED")
+        self.assertEqual(solve(actual, SOLVER, bound, 5000).status, status)
+        with mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence.proven_observation",
+                        return_value=None):
+            reference = build_transformation_pair_problem(before, after, bound, 5000, observation_snapshot=before)
+        self.assertEqual(solve(reference, SOLVER, bound, 5000).status, status)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_nested_union_keeps_duplicate_arms_and_positional_fields(self):
+        left = union_spec(nested=True)
+        right = union_spec()
+        self.assert_agrees_with_rows(parse_snapshot(left), parse_snapshot(right), "VERIFIED_BOUNDED")
+        for changed in ("field", "extra arm"):
+            altered = copy.deepcopy(right)
+            inputs = altered["plan"]["nodes"][-1]["inputs"]
+            if changed == "field":
+                inputs[1]["columns"] = ["t1.x"]
+            else:
+                inputs.append(copy.deepcopy(inputs[0]))
+            self.assert_agrees_with_rows(parse_snapshot(left), parse_snapshot(altered), "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_outer_join_to_distinct_keys_preserves_exists_marker(self):
+        before = parse_snapshot(_exists_snapshot())
+        outer, inner, selected = before.plan.nodes
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        false = replace(true, value=False)
+        group = Aggregate("groups", inner.id, ("inner.x",), (), "undefined", False)
+        for distinct, missing in ((True, False), (False, False), (True, True)):
+            with self.subTest(distinct=distinct, missing=missing):
+                keyed = Project("keyed", group.id if distinct else inner.id, (
+                    Projection("inner.x", Expr("column", column="inner.x")), Projection("seen", true)), False)
+                join = Join("lookup", outer.id, keyed.id, "left", (JoinKey("outer.x", "inner.x"),), true)
+                marker = Expr("if_present", args=(Expr("column", column="seen"), Expr("bound", depth=0),
+                                                  true if missing else false), result_type="Bool", nullable=False)
+                nodes = (outer, inner) + ((group,) if distinct else ()) + (
+                    keyed, join, replace(selected, input=join.id, predicate=marker))
+                after = replace(before, plan=replace(before.plan, nodes=nodes, subplans=()))
+                problem = build_transformation_pair_problem(before, after, 2, 4000, observation_snapshot=before)
+                self.assertEqual(problem.proof_method == "logical_bag_congruence", distinct and not missing)
+                reference = build_logical_kernel_problem_for_tests(before, after, 2, 4000)
+                status = "VERIFIED_BOUNDED" if distinct and not missing else "COUNTEREXAMPLE"
+                self.assertEqual(solve(reference, SOLVER, 2, 4000).status, status)
+                if distinct and not missing:
+                    zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+                    pred = Expr("gt", args=(Expr("column", column="inner.x"), zero))
+                    filtered_keys = Filter("selected_keys", group.id, pred)
+                    after = replace(after, plan=replace(after.plan, nodes=(
+                        outer, inner, group, filtered_keys, replace(keyed, input=filtered_keys.id), join, nodes[-1])))
+                    restricted = replace(before, plan=replace(before.plan, nodes=(outer, replace(inner, predicate=pred), selected)))
+                    self.assert_agrees_with_rows(restricted, after, "VERIFIED_BOUNDED")
+                    self.assert_agrees_with_rows(before, after, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_grouped_scalar_guard_requires_every_group_key_to_be_fixed(self):
+        def candidate(lowered, fixed_key, wrong_value=False):
+            snap = scalar_subplan_inline_snapshot(lowered)
+            table, other = snap.tables
+            snap = replace(snap, tables=(replace(table, columns=tuple(
+                replace(c, nullable=True) if c.name == "x" else c for c in table.columns)), other))
+            a, b, group = snap.plan.nodes[:3]
+            literal = Expr("literal", result_type="Int32", nullable=False, value=2)
+            where = Filter("selected", a.id, Expr("eq", (Expr("column", column=fixed_key), literal)))
+            group = replace(group, input=where.id, keys=("a.k",))
+            nodes = [a, b, where, group]
+            if lowered:
+                marker = Expr("literal", result_type="Uint64", nullable=False, value=1)
+                chosen = Expr("column", column="a.k" if wrong_value else "sub.value")
+                project = Project("numbered", group.id, (Projection("one", marker), Projection("v", chosen)), True)
+                count = AggregateTrait("one", "count", "rows", "Uint64", False, False, False)
+                minimum = AggregateTrait("v", "min", "v", "Int64", True, False, False)
+                summary = Aggregate("summary", project.id, (), (count, minimum), "undefined", False)
+                guarded = Projection("sub.value", Expr("column", column="v"), require_at_most_one="rows")
+                checked = Project("checked", summary.id, (guarded,), True)
+                nodes.extend((project, summary, checked, replace(snap.plan.nodes[-2], right=checked.id)))
+            nodes.append(snap.plan.nodes[-1])
+            return ValidatedPlan(replace(snap, plan=replace(snap.plan, nodes=tuple(nodes)), stage_graph=None))
+
+        for key, wrong, expected in (("a.k", False, "bag"), ("a.x", False, None), ("a.k", True, None)):
+            before, after = candidate(False, key), candidate(True, key, wrong)
+            proof = proven_observation(before.snapshot, after.snapshot, before_evaluation=True, row_bound=10**12,
+                                       schemas=(before.schemas, after.schemas), preserve_scan_order=False)
+            self.assertEqual(proof, expected)
+            if key == "a.k":
+                reference = build_logical_kernel_problem_for_tests(before.snapshot, after.snapshot, 2, 4000)
+                self.assertEqual(solve(reference, SOLVER, 2, 4000).status,
+                                 "COUNTEREXAMPLE" if wrong else "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_scalar_projection_requires_one_row_and_a_present_condition(self):
+        false = Expr("literal", result_type="Bool", nullable=False, value=False)
+
+        def candidate(staged, count, omit):
+            snap = scalar_subplan_inline_snapshot(staged)
+            a, b, aggregate = snap.plan.nodes[:3]
+            trait, = aggregate.aggregates
+            if count:
+                trait = replace(trait, function="count", output_type="Uint64", output_nullable=False)
+                aggregate = replace(aggregate, aggregates=(trait,))
+            project = snap.plan.nodes[-1]
+            value = project.columns[1].expression
+            zero = Expr("literal", result_type=trait.output_type, nullable=False, value=0)
+            positive = Expr("gt", (value, zero))
+            if not staged:
+                positive = Expr("if_present", (positive, Expr("bound", depth=0), false), result_type="Bool", nullable=False)
+            missing = Expr("null", result_type="Int64", nullable=True)
+            one = Expr("literal", result_type="Int64", nullable=False, value=1)
+            observed = Expr("if", (positive, missing, one), result_type="Int64", nullable=True)
+            project = replace(project, columns=(project.columns[0], Projection("result", observed)))
+            nodes = [a, b, aggregate]
+            root = aggregate.id
+            if omit:
+                nodes.append(Filter("empty", root, false))
+                root = "empty"
+            subplans = ()
+            if staged:
+                nodes.append(replace(snap.plan.nodes[-2], right=root))
+            else:
+                sub, = snap.plan.subplans
+                subplans = (replace(sub, root=root, output=replace(sub.output, type=trait.output_type, nullable=trait.output_nullable)),)
+            plan = replace(snap.plan, nodes=(*nodes, project), subplans=subplans)
+            return replace(snap, plan=plan, stage_graph=None)
+
+        for count, omit, expected in ((True, False, "VERIFIED_BOUNDED"), (False, False, "COUNTEREXAMPLE"),
+                                      (True, True, "COUNTEREXAMPLE")):
+            with self.subTest(count=count, omit=omit):
+                self.assert_agrees_with_rows(candidate(False, count, omit), candidate(True, count, omit), expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_restricting_membership_preserves_hits_and_misses(self):
+        for negate in (False, True):
+            before = parse_snapshot(_in_snapshot(negate=negate))
+            after, = restricted_membership(ValidatedPlan(before))
+            domain_filter, project, domain, members = after.plan.nodes[-4:]
+            empty = replace(domain_filter, predicate=Expr("literal", result_type="Bool", nullable=False, value=False))
+            for where, expected in ((domain_filter, "VERIFIED_BOUNDED"), (empty, "COUNTEREXAMPLE")):
+                nodes = (*after.plan.nodes[:-4], where, project, domain, members)
+                changed = replace(after, plan=replace(after.plan, nodes=nodes))
+                with self.subTest(negate=negate, expected=expected):
+                    problem = build_logical_kernel_problem_for_tests(before, changed, 2, 4000)
+                    self.assertEqual(solve(problem, SOLVER, 2, 4000).status, expected)
+        for lookup, output in ((True, False), (False, True)):
+            nullable = parse_snapshot(_in_snapshot(lookup_nullable=lookup, output_nullable=output))
+            self.assertEqual(list(restricted_membership(ValidatedPlan(nullable))), [])
+
+    def test_subquery_filter_respects_unknown_under_not(self):
+        for nullable, negate, join_kind, expected in (
+            (True, False, "left_semi", "VERIFIED_BOUNDED"),
+            (False, True, "left_anti", "VERIFIED_BOUNDED"),
+            (True, False, "left_anti", "COUNTEREXAMPLE"),
+        ):
+            raw = _in_snapshot(lookup_nullable=nullable, output_nullable=nullable, negate=negate)
+            self.assert_agrees_with_rows(parse_snapshot(raw), parse_snapshot(_lower_in_snapshot(raw, join_kind)), expected)
+        with self.assertRaisesRegex(SnapshotError, "direct positive"):
+            parse_snapshot(_in_snapshot(lookup_nullable=True, output_nullable=True, negate=True))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_rank_keeps_the_input_and_peer_order(self):
+        raw = rank_spec(rank_count=1)
+        snap = parse_snapshot(raw)
+        self.assert_agrees_with_rows(snap, snap, "VERIFIED_BOUNDED")
+        rank = raw["plan"]["nodes"][-1]["columns"][-1]["expression"]
+        rank["order_by"][0]["ascending"] = not rank["order_by"][0]["ascending"]
+        self.assert_agrees_with_rows(snap, parse_snapshot(raw), "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_partitioned_decimal_sum_keeps_its_partition(self):
+        raw = window_sum_spec()
+        raw["schema"]["tables"][0]["columns"][1].update(type="String", nullable=True)
+        column = raw["plan"]["nodes"][-1]["columns"][-1]
+        column["expression"] = column["expression"]["left"]
+        snap = parse_snapshot(raw)
+        self.assert_agrees_with_rows(snap, snap, "VERIFIED_BOUNDED")
+        column["expression"]["partition_by"] = "item"
+        self.assert_agrees_with_rows(snap, parse_snapshot(raw), "COUNTEREXAMPLE")
+
+    def test_window_over_disjoint_group_sums_preserves_the_total_input_magnitude(self):
+        raw = window_sum_spec()
+        raw["schema"]["tables"][0]["columns"][2]["type"] = "Decimal(30,2)"
+        plan = ValidatedPlan(parse_snapshot(raw))
+        for rows, expected in ((10**5, "bag"), (10**5 + 1, None)):
+            proof = proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True, row_bound=rows,
+                                       schemas=(plan.schemas, plan.schemas), preserve_scan_order=False)
+            self.assertEqual(proof, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_outer_join_keeps_on_and_where_separate(self):
+        base = _snapshot(kind="left")
+        left, right, join = base.plan.nodes
+        pred = Expr("eq", args=(Expr("column", column="R.k"), Expr("literal", result_type="Int64", nullable=False, value=0)))
+        on = replace(base, plan=replace(base.plan, nodes=(left, right, replace(join, predicate=pred))))
+        where = Filter("selected", join.id, pred)
+        filtered = replace(base, plan=replace(base.plan, root=where.id, nodes=(*base.plan.nodes, where)))
+        self.assert_agrees_with_rows(on, on, "VERIFIED_BOUNDED")
+        self.assert_agrees_with_rows(on, filtered, "COUNTEREXAMPLE")
+        selected = replace(right, predicate=pred)
+        for kind, expected in (("left", "VERIFIED_BOUNDED"), ("right", "COUNTEREXAMPLE"),
+                               ("full", "COUNTEREXAMPLE")):
+            with self.subTest(kind=kind):
+                source = replace(base, plan=replace(base.plan, nodes=(left, right, replace(join, kind=kind, predicate=pred))))
+                pushed = replace(base, plan=replace(base.plan, nodes=(left, selected, replace(join, kind=kind))))
+                self.assert_agrees_with_rows(source, pushed, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_comparisons_follow_only_preserved_rows_and_group_keys(self):
+        base = _snapshot(kind="left", unique=False)
+        left, right, join = base.plan.nodes
+        zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+        for kind, field, expected in (("left", "L.k", "VERIFIED_BOUNDED"), ("right", "R.k", "VERIFIED_BOUNDED"),
+                                      ("full", "L.k", "COUNTEREXAMPLE")):
+            with self.subTest(kind=kind):
+                pred = Expr("gt", args=(Expr("column", column=field), zero))
+                joined = replace(join, kind=kind)
+                early = replace(left, predicate=pred) if field == "L.k" else left
+                other = replace(right, predicate=pred) if field == "R.k" else right
+                pushed = replace(base, plan=replace(base.plan, nodes=(early, other, joined)))
+                where = Filter("selected", joined.id, pred)
+                after = replace(base, plan=replace(base.plan, nodes=(left, right, joined, where), root=where.id))
+                self.assert_agrees_with_rows(pushed, after, expected)
+
+        pred = Expr("gt", args=(Expr("column", column="L.k"), zero))
+        count = AggregateTrait("L.k", "count", "n", "Uint64", False, False, False)
+        group = Aggregate("counts", left.id, ("L.k",), (count,), "undefined", False)
+        early = replace(base, plan=Plan((replace(left, predicate=pred), group), group.id, ("L.k", "n"), ()))
+        where = Filter("selected", group.id, pred)
+        late = replace(base, plan=Plan((left, group, where), where.id, early.plan.output, ()))
+        self.assert_agrees_with_rows(early, late, "VERIFIED_BOUNDED")
+        global_group = replace(group, keys=())
+        before = replace(base, plan=Plan((replace(left, predicate=pred), global_group), group.id, ("n",), ()))
+        where = replace(where, predicate=Expr("gt", args=(Expr("column", column="n"), replace(zero, result_type="Uint64"))))
+        after = replace(base, plan=Plan((left, global_group, where), where.id, ("n",), ()))
+        self.assert_agrees_with_rows(before, after, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_constant_folding_uses_fixed_width_arithmetic(self):
+        base = _snapshot()
+        scan = base.plan.nodes[0]
+
+        def literal(n):
+            return Expr("literal", result_type="Int32", nullable=False, value=n)
+
+        def project(expr):
+            node = Project("p", scan.id, (Projection("v", expr),), False)
+            return replace(base, plan=Plan((scan, node), node.id, ("v",), ()))
+
+        addition = Expr("add", args=(literal(2**31 - 1), literal(1)), result_type="Int32", nullable=False)
+        self.assert_agrees_with_rows(project(addition), project(literal(-2**31)), "VERIFIED_BOUNDED")
+        self.assert_agrees_with_rows(project(addition), project(literal(0)), "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_key_headroom_does_not_assume_uniqueness(self):
+        before, after = grouped_pair()
+        state = AverageStateType("Double", "Uint64", False, "integral_double_v1", "Int64", 2)
+
+        def average(snap, with_key):
+            group = snap.plan.nodes[-1]
+            trait = replace(group.aggregates[0], function="avg", output_type="Double", state=state)
+            tables = tuple(replace(t, unique_keys=(UniqueKey(("k",), True),))
+                           if t.name == "R" and with_key else t for t in snap.tables)
+            return replace(snap, tables=tables, plan=replace(snap.plan, nodes=(
+                *snap.plan.nodes[:-1], replace(group, aggregates=(trait,)))))
+
+        for with_key, bound, expected in ((True, 2, "VERIFIED_BOUNDED"), (True, 3, "UNKNOWN"), (False, 2, "UNKNOWN")):
+            left, right = average(before, with_key), average(after, with_key)
+            problem = build_transformation_pair_problem(left, right, bound, 3000, observation_snapshot=left)
+            self.assertEqual(solve(problem, SOLVER, bound, 3000).status, expected)
+
+    def test_outer_rows_can_determine_unique_dimension_matches(self):
+        source = _snapshot("left", unique=False)
+        outer = source.plan.nodes[-1]
+        dimension = Scan("dimension", "D", (ScanColumn("k", "D.k"),), None, None)
+        join = Join("lookup", outer.id, dimension.id, "inner", (JoinKey("R.k", "D.k"),), outer.predicate)
+        plan = sum_requiring_headroom((*source.plan.nodes, dimension, join))
+        for unique, expected in ((True, "bag"), (False, None)):
+            keys = (UniqueKey(("k",), False),) if unique else ()
+            table = Table("D", (Column("k", "Int64", False),), keys)
+            snapshot = replace(source, tables=(*source.tables, table), plan=plan)
+            schemas = ValidatedPlan(snapshot).schemas
+            with self.subTest(unique=unique):
+                self.assertEqual(proven_observation(snapshot, snapshot, before_evaluation=True,
+                                                    row_bound=10_000_000, schemas=(schemas, schemas)), expected)
+
+    def test_outer_lookup_bounds_require_unique_matches_under_the_join_null_policy(self):
+        bound = 10**10
+        for side in ("left", "right"):
+            base = _snapshot(side, unique=False)
+            a, b, join = base.plan.nodes
+            cases = ((True, True, True, None), (True, False, True, "bag"),
+                     (True, True, False, "bag"), (False, False, False, None))
+            for unique, distinct_nulls, raw, expected in cases:
+                dims = (UniqueKey(("k",), distinct_nulls),) if unique else ()
+                tables = tuple(replace(t, columns=(Column("k", "Int64", True),),
+                                       unique_keys=dims if t.name == ("R" if side == "left" else "L") else ()) for t in base.tables)
+                edge = replace(join, keys=(replace(join.keys[0], equal_nulls=raw),))
+                snap = Snapshot(tables, sum_requiring_headroom((a, b, edge)))
+                schemas = ValidatedPlan(snap).schemas
+                with self.subTest(side=side, unique=unique, distinct_nulls=distinct_nulls, raw=raw):
+                    self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=bound,
+                                                        schemas=(schemas, schemas)), expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_removing_an_unobserved_outer_lookup_requires_one_match(self):
+        for side in ("left", "right"):
+            base = _snapshot(side, unique=False)
+            a, b, join = base.plan.nodes
+            kept, probe = (a, b) if side == "left" else (b, a)
+            for unique in (False, True):
+                keys = (UniqueKey(("k",), False),) if unique else ()
+                tables = tuple(replace(t, unique_keys=keys) if t.name == probe.table else t for t in base.tables)
+                before = Snapshot(tables, replace(base.plan, output=(kept.columns[0].output,)))
+                after = Snapshot(tables, Plan((kept,), kept.id, before.plan.output, ()))
+                schemas = (ValidatedPlan(before).schemas, ValidatedPlan(after).schemas)
+                with self.subTest(side=side, unique=unique):
+                    self.assertEqual(proven_observation(before, after, before_evaluation=True, schemas=schemas),
+                                     "bag" if unique else None)
+                    problem = build_logical_kernel_problem_for_tests(before, after, 2, 4000)
+                    self.assertEqual(solve(problem, SOLVER, 2, 4000).status, "VERIFIED_BOUNDED" if unique else "COUNTEREXAMPLE")
+            # The match predicate remains observable when the lookup supplies a result.
+            live = replace(before, plan=replace(before.plan, output=(probe.columns[0].output,)))
+            never = replace(join, predicate=replace(join.predicate, value=False))
+            changed = replace(live, plan=replace(live.plan, nodes=(a, b, never)))
+            schemas = (ValidatedPlan(live).schemas, ValidatedPlan(changed).schemas)
+            self.assertIsNone(proven_observation(live, changed, before_evaluation=True, schemas=schemas))
+            problem = build_logical_kernel_problem_for_tests(live, changed, 2, 4000)
+            self.assertEqual(solve(problem, SOLVER, 2, 4000).status, "COUNTEREXAMPLE")
+
+    def test_two_independent_rows_can_fix_a_composite_dimension_key(self):
+        base = _snapshot(unique=False)
+        a, b, join = base.plan.nodes
+        product = replace(join, kind="cross", keys=())
+        fields = (Column("a", "Int64", False), Column("b", "Int64", False))
+        dimension = Table("D", fields, (UniqueKey(("a", "b"), False),))
+        scan = Scan("d", dimension.name, tuple(ScanColumn(c.name, c.name) for c in fields), None, None)
+        keys = (JoinKey("L.k", "a"), JoinKey("R.k", "b"))
+        for count in (1, 2):
+            lookup = Join("lookup", product.id, scan.id, "inner", keys[:count], join.predicate)
+            snap = Snapshot((*base.tables, dimension), sum_requiring_headroom((a, b, product, scan, lookup)))
+            schemas = ValidatedPlan(snap).schemas
+            self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=10**9, schemas=(schemas, schemas)),
+                             "bag" if count == 2 else None)
+
+    def test_count_after_join_preserves_uint64_wrap(self):
+        before, after = grouped_pair()
+        schemas = (ValidatedPlan(before).schemas, ValidatedPlan(after).schemas)
+        # A many-to-many group may have over 2**64 contributing rows.
+        self.assertEqual(proven_observation(before, after, before_evaluation=True,
+                                            row_bound=2**40, schemas=schemas), "bag")
+        group = after.plan.nodes[-1]
+        changed = replace(group, aggregates=(replace(group.aggregates[0], distinct=True),))
+        after = replace(after, plan=replace(after.plan, nodes=(*after.plan.nodes[:-1], changed)))
+        self.assertIsNone(proven_observation(before, after, before_evaluation=True, row_bound=2**40,
+                                             schemas=(schemas[0], ValidatedPlan(after).schemas)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_grouped_scalar_lookup_matches_each_correlated_invocation(self):
+        def verdict(before, after):
+            problem = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+            return solve(problem, SOLVER, 2, 5000).status
+
+        for function in ("count", "sum", "avg"):
+            before = parse_snapshot(_correlated_scalar_snapshot(function, composite=True))
+            sub, = before.plan.subplans
+            value = Expr("column", column=sub.binding)
+            if function == "count":
+                pred = Expr("eq", (value, Expr("literal", result_type="Uint64", nullable=False, value=0)))
+            else:
+                pred = Expr("not", (Expr("exists", (value,)),))
+            root = Filter(before.plan.root, "outer_scan", pred)
+            plan = replace(before.plan, nodes=tuple(root if n.id == root.id else n for n in before.plan.nodes), output=("outer.k",))
+            before = replace(before, plan=plan)
+            candidates = list(grouped_scalar_filters(ValidatedPlan(before)))
+            self.assertTrue(candidates)
+            for after in candidates:
+                self.assertEqual(verdict(before, after), "VERIFIED_BOUNDED")
+            after = candidates[0]
+            lookup = next(n for n in after.plan.nodes if isinstance(n, Join) and n.right == "scalar_aggregate")
+            omitted_key = replace(lookup, keys=lookup.keys[:1])
+            nodes = tuple(omitted_key if n == lookup else n for n in after.plan.nodes)
+            self.assertEqual(verdict(before, replace(after, plan=replace(after.plan, nodes=nodes))), "COUNTEREXAMPLE")
+            if function == "count":
+                # With no matching inner rows, each outer occurrence must see zero.
+                defaults = next(n for n in after.plan.nodes if isinstance(n, Project) and n.input == lookup.id)
+                count = defaults.columns[-1]
+                one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+                bad = replace(count, expression=replace(count.expression, args=(*count.expression.args[:2], one)))
+                modified = replace(defaults, columns=(*defaults.columns[:-1], bad))
+                nodes = tuple(modified if n == defaults else n for n in after.plan.nodes)
+                self.assertEqual(verdict(before, replace(after, plan=replace(after.plan, nodes=nodes))), "COUNTEREXAMPLE")
+
+    def test_union_cardinality_uses_unique_matches_before_and_after_each_arm(self):
+        source = _snapshot(unique=False)
+        first = source.plan.nodes[-1]
+        arm = UnionInput(first.id, ("L.k",))
+        union = UnionAll("both", (arm, arm), ("key",), False)
+        dimension = Scan("dimension", "D", (ScanColumn("k", "D.k"),), None, None)
+        joined = Join("lookup", union.id, dimension.id, "inner", (JoinKey("key", "D.k"),), first.predicate)
+        plan = sum_requiring_headroom((*source.plan.nodes, union, dimension, joined))
+        key = (UniqueKey(("k",), True),)
+        for inner, outer, expected in ((key, key, "bag"), ((), key, None), (key, (), None)):
+            tables = (source.tables[0], replace(source.tables[1], unique_keys=inner),
+                      Table("D", (Column("k", "Int64", False),), outer))
+            snap = Snapshot(tables, plan)
+            schemas = ValidatedPlan(snap).schemas
+            with self.subTest(inner=inner, outer=outer):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True,
+                                                    schemas=(schemas, schemas), row_bound=10**10), expected)
+
+    def test_decimal_sum_headroom_across_disjoint_groups(self):
+        table = Table("items", (Column("k", "Int64", False), Column("v", "Decimal(23,2)", True)), ())
+        scan = Scan("items", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        total = AggregateTrait("v", "sum", "subtotal", "Decimal(35,2)", True, False, False)
+        groups = Aggregate("groups", scan.id, ("k",), (total,), "undefined", False)
+        value = Expr("column", column="subtotal")
+        twice = Expr("add", args=(value, value), result_type=total.output_type, nullable=True)
+        amounts = Project("amounts", groups.id, (Projection("v", twice),), False)
+        result = Aggregate("result", amounts.id, (), (replace(total, output="total"),), "undefined", False)
+        for repeat, bound, expected in ((False, 1_000_000, "bag"), (False, 10**12, None),
+                                        (True, 100_000, "bag"), (True, 1_000_000, None)):
+            nodes = (scan, groups, amounts)
+            if repeat:
+                copies = replace(scan, id="copies", columns=(ScanColumn("k", "other"),))
+                cross = Join("cross", amounts.id, copies.id, "cross", (), Expr("literal", result_type="Bool", nullable=False, value=True))
+                nodes += (copies, cross)
+            plan = Plan((*nodes, replace(result, input=nodes[-1].id)), result.id, ("total",), ())
+            snap = Snapshot((table,), plan)
+            schemas = ValidatedPlan(snap).schemas
+            with self.subTest(repeat=repeat, rows=bound):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True,
+                                                    schemas=(schemas, schemas), row_bound=bound), expected)
+        for operation, expected in (("div", "bag"), ("mul", None)):
+            expr = replace(twice, kind=operation, args=(value, Expr("column", column="k")))
+            projected = replace(amounts, columns=(Projection("v", expr),))
+            snap = Snapshot((table,), Plan((scan, groups, projected, result), result.id, ("total",), ()))
+            schemas = ValidatedPlan(snap).schemas
+            with self.subTest(operation=operation):
+                self.assertEqual(proven_observation(snap, snap, before_evaluation=True,
+                                                    schemas=(schemas, schemas), row_bound=1_000_000), expected)
+
     def test_grouped_join_predicates_and_multiplicity(self):
         before, after = grouped_pair()
         self.assertTrue(equivalent(before, after))
@@ -55,7 +977,71 @@ class LogicalCongruenceTest(unittest.TestCase):
         left, right, join = base.plan.nodes
         other = Project(right.id, left.id, (Projection("R.k", Expr("column", column="L.k")),), True)
         shared = replace(base, plan=replace(base.plan, nodes=(left, other, join)))
-        self.assertFalse(equivalent(shared, shared))
+        self.assertTrue(equivalent(shared, shared))
+        cross = replace(shared, plan=replace(shared.plan, nodes=(left, other, replace(join, kind="cross", keys=()))))
+        self.assertFalse(equivalent(shared, cross))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_expanded_self_join_copies_keep_independent_rows_and_predicates(self):
+        table = Table("t", (Column("k", "Int64", False),), ())
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+        def arm(left, right, *, swap=False, comparison="lt"):
+            scans = [Scan(name, "t", (ScanColumn("k", name),), None, None) for name in (left, right)]
+            if swap:
+                scans.reverse()
+            join = Join("join" + left, scans[0].id, scans[1].id, "cross", (), true)
+            args = (Expr("column", column=left), Expr("column", column=right))
+            selected = Filter("selected" + left, join.id, Expr(comparison, args))
+            return (*scans, join, selected), UnionInput(selected.id, (left,))
+
+        shared, port = arm("a", "b")
+        union = UnionAll("both", (port, port), ("value",), False)
+        before = Snapshot((table,), Plan((*shared, union), union.id, union.output, ()))
+        first, x = arm("a", "b", swap=True)
+        for comparison, expected in (("lt", "VERIFIED_BOUNDED"), ("lte", "COUNTEREXAMPLE")):
+            second, y = arm("c", "d", swap=True, comparison=comparison)
+            nodes = (*first, *second, replace(union, inputs=(x, y)))
+            after = replace(before, plan=replace(before.plan, nodes=nodes))
+            schemas = (ValidatedPlan(before).schemas, ValidatedPlan(after).schemas)
+            self.assertEqual(proven_observation(before, after, before_evaluation=True,
+                                                row_bound=10**12, schemas=schemas),
+                             "bag" if comparison == "lt" else None)
+            reference = build_logical_kernel_problem_for_tests(before, after, 2, 4000)
+            self.assertEqual(solve(reference, SOLVER, 2, 4000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_self_join_permutation_keeps_row_identity_and_nullable_string_equalities(self):
+        table = Table("t", (Column("key", "String", True), Column("value", "Int64", False)), ())
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+        def plan(names, order, edges, outputs):
+            def column(i, field):
+                return Expr("column", column=names[i] + field)
+
+            scans = [Scan(name, "t", tuple(ScanColumn(k, name + k) for k in ("key", "value")), None, None)
+                     for name in names]
+            join = Join("pair", names[order[0]], names[order[1]], "cross", (), true)
+            triple = replace(join, id="triple", left=join.id, right=names[order[2]])
+            tests = tuple(Expr("eq", args=(column(i, "key"), column(j, "key"))) for i, j in edges)
+            where = Filter("selected", triple.id, Expr("and", args=tests))
+            project = Project("result", where.id, tuple(Projection(str(i), column(j, "value"))
+                                                        for i, j in enumerate(outputs)), True)
+            return Snapshot((table,), Plan((*scans, join, triple, where, project), project.id, ("0", "1"), ()))
+
+        before = plan("abc", (0, 1, 2), ((0, 1), (1, 2)), (0, 1))
+        for edges, outputs, status in (
+            (((0, 1), (1, 2), (0, 2)), (0, 1), "VERIFIED_BOUNDED"),
+            (((0, 1), (1, 2), (0, 2)), (0, 0), "COUNTEREXAMPLE"),
+            (((0, 1), (2, 2)), (0, 1), "COUNTEREXAMPLE"),
+        ):
+            after = plan("xyz", (2, 0, 1), edges, outputs)
+            observed = proven_observation(before, after, before_evaluation=True, row_bound=1_000_000,
+                                          schemas=(ValidatedPlan(before).schemas, ValidatedPlan(after).schemas),
+                                          preserve_scan_order=False)
+            self.assertEqual(observed, "bag" if status == "VERIFIED_BOUNDED" else None)
+            reference = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+            self.assertEqual(solve(reference, SOLVER, 2, 5000).status, status)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_regular_row_model_proof_and_key_mutation(self):

@@ -12,9 +12,13 @@ except ImportError:
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, floating, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import AggregateTrait, AverageStateType, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import INTEGER_TYPES, integer_bounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_logical_kernel_problem_for_tests, solve
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
+    build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
+)
 
 SOLVER = yatest_common.binary_path("contrib/tools/z3/z3") if yatest_common is not None else os.environ.get("RBO_Z3")
 
@@ -48,6 +52,36 @@ def snapshot(source_type, nullable, grouped=False, split=False, binary64=False):
 
 
 class IntegralAverageTest(unittest.TestCase):
+    def test_average_of_stored_byte_size_respects_the_exact_binary64_boundary(self):
+        for storage, limit in ((None, 2**21), ("row", 2**29), ("column", 2**22)):
+            raw = snapshot("Uint32", False)
+            raw["schema"]["tables"][0]["columns"][1]["type"] = "Utf8"
+            scan, group = raw["plan"]["nodes"]
+            if storage is not None:
+                scan["storage"] = storage
+            size = {"kind": "text_call", "name": "Size", "args": [{"kind": "column", "column": "v"}],
+                    "type": "Uint32", "nullable": False}
+            raw["plan"]["nodes"].insert(1, {"id": "size", "op": "project", "ordered": True,
+                                            "input": "scan", "columns": [{"output": "length", "expression": size}]})
+            group["input"] = "size"
+            group["aggregates"][0]["input"] = "length"
+            plan = ValidatedPlan(parse_snapshot(raw))
+            for bound, expected in ((limit, "bag"), (limit + 1, None)):
+                proof = proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True, row_bound=bound,
+                                           schemas=(plan.schemas, plan.schemas), preserve_scan_order=False)
+                self.assertEqual(proof, expected)
+
+    def test_filtered_storage_domain_bounds_avg_on_both_sides_of_zero(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        plan = ValidatedPlan(parse_snapshot(snapshot("Int64", True)))
+        for low, high in ((1, 100), (-100, 1), (-100, -1)):
+            for n, expected in (((1 << 53) // 100, "bag"), ((1 << 53) // 100 + 1, None)):
+                bound = resolve_table_bounds(n, [], plan.snapshot.tables, [f"T.v={low}..{high}"])
+                proof = proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True, row_bound=bound,
+                                           schemas=(plan.schemas, plan.schemas), preserve_scan_order=False)
+                self.assertEqual(proof, expected)
+
     def test_all_integer_types_and_nullabilities_parse_with_exact_phase_types(self):
         for source_type, nullable, grouped, split in product(INTEGER_TYPES, (False, True), (False, True), (False, True)):
             parse_snapshot(snapshot(source_type, nullable, grouped, split))
@@ -86,13 +120,53 @@ class IntegralAverageTest(unittest.TestCase):
                 self.assertEqual(solve(problem, SOLVER, 2, 2000).status, "VERIFIED_BOUNDED")
 
     @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
-    def test_count_above_two_remains_an_explicit_gap(self):
-        for source_type in ("Int8", "Uint64"):
-            before = parse_snapshot(snapshot(source_type, False))
-            problem = build_logical_kernel_problem_for_tests(before, before, 3, 2000)
-            verdict = solve(problem, SOLVER, 3, 2000)
-            self.assertEqual(verdict.status, "UNKNOWN")
-            self.assertIn("model-domain exclusion is reachable", verdict.reason)
+    def test_multirow_integral_avg_exact_sum_and_rounding_boundary(self):
+        for source_type, expected in (("Int8", "VERIFIED_BOUNDED"), ("Uint32", "VERIFIED_BOUNDED"), ("Uint64", "UNKNOWN")):
+            before = parse_snapshot(snapshot(source_type, True))
+            after = parse_snapshot(snapshot(source_type, True, split=True))
+            problem = build_logical_kernel_problem_for_tests(before, after, 4, 3000)
+            verdict = solve(problem, SOLVER, 4, 3000)
+            self.assertEqual(verdict.status, expected)
+            if expected == "UNKNOWN":
+                self.assertIn("model-domain exclusion is reachable", verdict.reason)
+                self.assertIn("integral AVG may round differently", verdict.reason)
+
+    def test_exact_sum_requires_headroom_for_every_partial_sum(self):
+        state = AverageStateType("Double", "Uint64", False, "integral_double_v1", "Int64", 2)
+        trait = AggregateTrait("v", "avg", "result", "Double", True, False, False, state)
+        for numbers, expected in (((1, -3, 5), True), ((2**53, 1, -(2**53)), False)):
+            values = tuple(Value("Int64", smt.FALSE, smt.int_value(n)) for n in numbers)
+            encoder = Encoder(smt.Script())
+            result = aggregate.integral_average_value(
+                trait, "undefined", values, (smt.TRUE,) * 3, encoder.integral_integer_average)
+            self.assertEqual(result.average_metadata.exact_sum, smt.bool_value(expected))
+        # Equal (count, min, max) does not identify a three-member average.
+        encoder = Encoder(smt.Script())
+
+        def mean(middle):
+            vals = tuple(Value("Int64", smt.FALSE, smt.int_value(n)) for n in (1, middle, 5))
+            return aggregate.integral_average_value(trait, "undefined", vals, (smt.TRUE,) * 3,
+                                                    encoder.integral_integer_average).value
+        self.assertNotEqual(mean(2), mean(3))
+
+    @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
+    def test_same_full_width_average_schedule_only(self):
+        for binary64 in (False, True):
+            before = parse_snapshot(snapshot("Int64", True, binary64=binary64))
+            same = build_transformation_pair_problem(before, before, 8, 2000, observation_snapshot=before)
+            self.assertEqual(same.proof_method, "logical_bag_congruence")
+            self.assertEqual(same.semantic_mode, before.semantic_mode)
+            self.assertEqual(solve(same, SOLVER, 8, 2000).status, "VERIFIED_BOUNDED")
+            split = parse_snapshot(snapshot("Int64", True, split=True, binary64=binary64))
+            reassociated = build_transformation_pair_problem(before, split, 3, 2000, observation_snapshot=before)
+            self.assertEqual(solve(reassociated, SOLVER, 3, 2000).status, "UNKNOWN")
+
+    def test_binary64_schedule_certificate_distinguishes_average_arguments(self):
+        spec = snapshot("Int32", False, binary64=True)
+        before = parse_snapshot(spec)
+        spec["plan"]["nodes"][-1]["aggregates"][0]["input"] = "k"
+        after = parse_snapshot(spec)
+        self.assertFalse(equivalent(before, after, before_evaluation=True))
 
     @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
     def test_omitted_scalar_row_is_an_abstract_mismatch_candidate(self):

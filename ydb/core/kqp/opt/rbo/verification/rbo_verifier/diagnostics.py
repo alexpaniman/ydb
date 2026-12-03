@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import smt
+from .bounds import RowBound, bound_json
 from .relation import (
     MismatchBranch, Relation, RelationError, RelationFamily, Row,
     combine_families, successful_family_reachable,
@@ -52,7 +53,7 @@ def diagnose_nonempty_outputs(
     problem: Problem,
     observer: NonemptyOutputObserver,
     solver: str | Path,
-    row_bound: int,
+    row_bound: RowBound,
     timeout_ms: int = 10_000,
 ) -> dict[str, object]:
     """Check domain exclusions first, then each complete boundary separately.
@@ -63,7 +64,7 @@ def diagnose_nonempty_outputs(
     report: dict[str, object] = {
         "observation": "successful_nonempty_output",
         "scope": "bounded_model",
-        "row_bound": row_bound,
+        **bound_json(row_bound),
         "task_bound": TASKS,
         "meaning": "Some successful complete execution has a row in at least one result slot.",
         "caveat": "SAT is modeled reachability, not a runtime witness or exhaustive operator/branch coverage.",

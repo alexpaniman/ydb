@@ -6,6 +6,10 @@ BOOL = "Bool"
 DATE = "Date"
 DOUBLE = "Double"
 VOID = "Void"
+# DataShard cells are capped at 16 MiB. ColumnShard Arrow binary offsets
+# are nonnegative signed 32-bit integers. This bound holds for either store.
+MAX_STORED_TEXT_BYTES = 2**31 - 1
+STORED_TEXT_BYTES = {"row": 16 * 1024**2, "column": MAX_STORED_TEXT_BYTES}
 
 # Mirrors NYql::NUdf::MAX_DATE.  Date is an unsigned day-since-epoch value and
 # this upper bound is non-inclusive.
@@ -132,6 +136,17 @@ def static_in_comparison_compatible(left: str, right: str) -> bool:
         or integer_comparison_compatible(left, right)
         or string_comparison_compatible(left, right)
     )
+
+
+def shuffle_key_type(hash_function: str, scalar_type: str) -> str:
+    """Identity of the per-key runtime hash used in a DQ partition vector."""
+    if scalar_type in STRING_TYPES:
+        return "String/Utf8"
+    if hash_function == "HashV2" and scalar_type in INTEGER_TYPES:
+        # Row and block V2 hash the unwrapped DataType. Both reach
+        # GetIntegerHash<T>, whose integral std::hash is a cast to size_t.
+        return "integer"
+    return scalar_type
 
 
 def string_comparison_compatible(left: str, right: str) -> bool:

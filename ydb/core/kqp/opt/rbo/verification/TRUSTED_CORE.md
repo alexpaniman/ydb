@@ -8,6 +8,14 @@ The [archive](history/README.md) is evidence history, not the current contract.
 The [findings ledger](FINDINGS.md) separates current runtime reproductions,
 fixed regressions, bounded routing findings, and model false positives.
 
+DQ HashV2 uses the same partition function for equal mathematical integers
+across supported widths on the 64-bit YDB runtime built with bundled libc++.
+Both row and block paths hash the unwrapped DataType. Integer hashing converts
+the value to `size_t` before the common hash combination and spreading steps.
+ColumnShardHashV1 retains its separate key representation. The native reader
+uses this rule both in the row evaluator and in partitioned join proofs.
+
+
 ## Symbolic query inputs
 
 Scalar `Parameter(name, type)` leaves are captured with their exact source name,
@@ -124,8 +132,232 @@ remains audited on later consumers. At most one fresh copy per projection is
 allowed. Computation, stage changes, selectors, dropped results and duplicate
 new copies reject.
 Both checked values and failure conditions remain observable. Up to two direct
-COUNT DISTINCT traits use independent per-trait membership sets; the pair budget
-accounts for both sets.
+COUNT DISTINCT traits share a membership mask when they use the same argument.
+The pair budget accounts for each distinct argument.
+
+Ordinary COUNT adds one per non-NULL input in a Uint64 accumulator.
+MiniKQL's scalar count update and block aggregate both use unsigned addition,
+including the merge of partial counts. Matching contributor bags therefore
+give the same count modulo 2**64 even for many-to-many joins. AVG has its own
+count lane and retains its separate headroom and rounding checks.
+
+The logical congruence proof gives each scan occurrence an independent row
+variable. For reordered self-joins it can use the occurrences' contributions
+to result columns and predicates to propose a per-table permutation. The proof
+compares the full signatures again under that bijection. If the optimizer
+inlines a shared subtree, surviving aliases in its first copy can suggest
+labels for subsequent copies. The verifier composes ordered column renames
+once and reuses their field mapping. Each visit still binds an independent row.
+Ordinary equalities
+between integers or strings of the same type can share a spanning tree since
+every participating value must be present for the conjunction to be TRUE.
+Its unordered UNION ALL signature keeps every arm and follows each
+output column through its corresponding input port. An EXISTS predicate can
+represent a semi-join. Nullable IN uses that rule only in a direct positive
+filter conjunct, where FALSE and UNKNOWN each discard the outer row. A scalar
+subplan can enter a product only if it is uncorrelated and produces exactly one
+row. A Project can use that row after the verifier has checked its calculation
+for every input. COUNT is present on empty input, so comparing it with an
+integer literal produces a present Boolean even through a scalar binding.
+When a filter fixes every integer grouping key to a literal, at most one
+group survives. For a scalar integer or Decimal result, a keyless MIN then
+returns the sole value or NULL on empty input. A physical cardinality guard
+can be discharged when the verifier bounds its actual Uint64 count by one.
+For a single scalar of a modeled MIN type returned directly over EmptySource, both endpoints
+must evaluate the scalar even when its inner relation is empty. The verifier
+compares the two inner bags and checks that the physical keyless aggregate
+counts a required field, retains the minimum of the returned field and cannot
+overflow Uint64. Zero rows return NULL, one row returns its value (including
+NULL), and multiple rows fail the returned Ensure. Only column copies, ordering
+of a singleton, positive limits without offset, and a cross join with one
+EmptySource row can intervene. An outer scan can be empty and does not qualify.
+Bool MIN and MAX reduce the present non-NULL inputs with FALSE ordered before
+TRUE. In explicit binary64 mode, a stored Double is a nullable or required
+unsigned 64-bit payload. Storage uniqueness on Double keys is excluded. The
+bag proof can copy these payloads through projections and aggregate other
+fields. Grouping stored Doubles and returning them through a scalar subplan
+still require separate admission.
+For a scalar filtered by outer-to-inner equality, the verifier can group the
+inner input by the correlation keys. It checks every component, including
+the common equality in each branch of a disjunction. Ordinary equality
+excludes inner NULL keys. The distinct eligible outer keys supply missing
+groups, with zero for COUNT and NULL for SUM, AVG, MIN and MAX. Scalar
+projections run after restoring the empty-group result. Attaching one
+summary per key preserves duplicate outer rows. The verifier validates the
+constructed plan and compares its full signature with the captured endpoint.
+For IN with non-NULL integer or string keys, the verifier can restrict the
+inner input to keys from the eligible outer join. Each eligible outer row
+contributes its key to that domain, preserving both membership and its negation.
+The signature keeps outer-join matches separate from filters on the result.
+Comparisons on available fields can follow the preserved side through a left or
+right outer join. A comparison on integer or string grouping keys can follow
+the entire group. Keyless aggregates keep their empty-input result.
+For a keyless aggregation split over UNION ALL, the verifier checks which
+branch supplies each COUNT, SUM or Decimal AVG and that every other branch
+supplies typed NULL. The AVG carrier retains its sum and count through the
+union. The verifier compares each complete branch, including its routing, to
+the corresponding initial aggregate on the same database. All branches must
+reach one final task. The final count restores zero on empty input. A serial
+cross join of these one-row results preserves their product when each
+disjoint subtree supplies the correct result columns at every ordinal.
+For terminal sorting and limits it compares the key expressions, directions,
+NULL ordering, offsets and limits along with the observed values.
+An audited passive Double projection preserves its value and nullness when
+its fingerprint and all three ordered Optional<Int64> arguments agree.
+
+For a buffered result bundle, the solver can discharge the whole tuple when
+every result slot has a physical endpoint certificate for the requested bound.
+The verifier first validates the shared catalog, parameter declarations and
+scalar mode. Each slot proof holds for fixed shared inputs and routing.
+The bundle permits independent local choices at each slot, so the component
+proofs preserve the joint outcomes. For a partially certified bundle, a
+certified slot can cancel from the joint comparison if its final plan always
+produces a successful outcome. For fixed shared inputs its nonempty set of
+successful values is equal on both sides. A slot that can produce an error
+stays in the joint comparison because its error can mask differences in
+other results. All slots contribute their catalog and parameter declarations.
+Merge interleavings are local to the result slot even when different roots
+reuse the same physical edge IDs.
+
+A per-task Top followed by Merge may project the sort columns under new
+names. The proof traces the complete Merge order through ordered aliases to
+the local Sort. Additional projected expressions may use total integer
+arithmetic. The global Take must cover the same local prefix. A preceding
+global Take can then be removed when its prefix covers the following OFFSET
+and LIMIT. Unordered per-shard read caps use the effective storage width.
+
+The bounded evaluator factors the successful tuple into independent result
+slots for each fixed input. A complete execution requires an enabled outcome
+in every slot. A successful tuple exists when every slot can succeed. An
+error exists when all slots are enabled and at least one can fail. The
+comparator checks these conditions on both sides and compares each successful
+slot language only when both sides can produce a tuple. Binary64 mode also
+compares error against success across all enabled schedule pairs. The
+shared-choice audit rejects dependent result roots before this factorization.
+
+The scalar-cardinality diagnostic asks for simultaneous Initial success and
+a reachable Final guard on the same input. It excludes other modeled domain
+failures. Only a paired engine replay determines which guards are evaluated
+and what the client sees.
+
+Explicit text byte limits tighten the maximum size tracked on each base
+column and its index projections. The SMT rank assigned to a literal denotes
+its exact bytes. Other ranks can represent many strings in the same interval.
+The solver can rule out equality with an oversized literal. It retains interval
+ranks even when their chosen representative is long, so it admits every legal
+input for proofs. An exact counterexample requires all present non-NULL
+representatives to fit their declared byte limits. Model timeouts and
+oversized representatives yield UNKNOWN on this domain.
+
+Native running Decimal SUM and MAX use the inclusive ROWS prefix in an
+ascending partition sort. Functions in one Window share its permutation of
+equal keys. Separate Window operators can choose different permutations.
+The physical proof places every partition on one task and matches the input
+bag, partition, peer order, argument and window occurrence. A repeated visit
+to a shared running Window requires the row evaluator. Prefix SUM also
+requires enough Decimal headroom for every subset of the input.
+
+A closed IN set may be built by a filter that compares an unfiltered table
+column directly with a scalar from the same table. If the scalar returns two
+rows, that table is necessarily nonempty and the filter invokes the scalar.
+The IN producer propagates its cardinality error even for an empty outer
+lookup. On the physical side the checked output of a stage supplies the key
+of an inner join with the full table scan. Its global COUNT must count NULL
+rows and stay below Uint64 wraparound. The proof pairs the bags supplying
+each check, including the scalar value. For the success cases a keyless MIN
+returns NULL on empty input and the sole value on a singleton. The ordinary
+endpoint proof then compares the full result with these MINs. A streaming or
+zero limit, a conditional binding, and a filtered or independent probe table
+fall outside this rule.
+
+A checked concatenation may precede a task-local TopSort and a matching
+Merge into the result stage when every eligible argument tuple is demanded. The proof
+compares both the typed arguments and their input bag, preserving the
+possible string-size error on each row. Primary-key joins can tighten the
+upper bound on the number of eligible rows. Each selector on the checked
+output must retain every distinct checked argument tuple. When one scan
+supplies all operands, fix any eligible row of that scan. A prefix longer
+than the maximum number of joined rows contributed by *other* rows of this
+scan contains at least one copy. The count excludes only this scan
+occurrence and uses the same primary-key join bounds. Each copy of these
+arguments has the same value and failure predicate.
+An intermediate full sort followed by a matching Merge also preserves
+every row when the final output has no selector. For a totality proof of
+nested concatenations, the verifier sums the byte bounds on their operands
+and checks each intermediate result. A conditional takes the larger of its
+branch bounds, including the fallback of an optional stored field. Two
+column-store strings of at most 2³¹−1 bytes each leave room for a one-byte
+separator in a result of at most 2³²−1 bytes.
+
+For a physical endpoint the partition proof checks that the union of task
+bags contains each row with its original multiplicity. Matching pairs meet
+on the probe task in a broadcast join or at a common destination of equivalent
+hash keys. A Map from a final group retains the input shuffle's task indices
+when the group exposes every routing key. The join compares those keys in
+shuffle order and checks both hash versions. For a ColumnShardHashV1 shuffle into a join with a
+direct Map from a column scan, the capture checks the scheme-cache version,
+uniform consistency hash, tablet order and active layout. The Map carries that
+scan's shard-to-task placement to the consumer. The verifier applies the same
+symbolic placement to the ordered integer storage keys and to the opposite
+shuffle's keys. It discharges join locality only when each corresponding pair
+is a join equality. Other scans have independent placements. A gather makes all partial groups
+available to one task. A shuffle
+on grouping keys also puts all partials of a group together. A map preserves
+task ownership. Group keys can identify the owning task through a complete
+unique scan key, column aliases, filters and a join side present in every
+output row. A nullable key with NULLs distinct cannot establish this property.
+ANSI rank and whole-partition aggregates use the full input partition when
+their stage is serial or the partition keys establish the same task ownership.
+A rank's local definition name can change while its peer order and partition
+stay identical. Top-K elimination only crosses row-wise projections.
+For an unordered global LIMIT with OFFSET over a serial gather, each task can
+keep a local cap of at least LIMIT + OFFSET. The gather still has enough
+rows to skip, and every allowed returned subset can be included in the
+local selections. This applies to an unordered scan, aggregate or join and
+to a pushed ColumnShard scan cap. A global count of zero observes an empty
+result for any local cap. The proof still checks the operators below the cap.
+
+The scan request carries a 64-bit ItemsLimit. ColumnShard converts it to a
+32-bit unsigned integer when it constructs the reader, and a stored zero
+disables the limit. The bounded stage evaluator applies that effective limit
+independently to each modeled source partition. The original 64-bit cap
+remains on the read in the archive and on a separate final SQL LIMIT.
+
+Two DISTINCT phases can collapse into one when the final keys are aliases of
+partial grouping keys. The final output keeps its declared aliases. Combining
+direct partial and final traits requires compatible types, empty-group behavior
+and arithmetic headroom for every visitation order. A grouped Decimal SUM
+partitions its inputs, which bounds the sum of absolute finite group totals.
+Any whole-window partition over those groups uses at most that same total.
+UNION ALL adds the bounds of its arms. In a product of relations the verifier
+multiplies each total by the maximum number of row tuples from the other
+factors. This accounts for repeated groups and for join filters discarding
+arbitrary subsets. Local top-K can feed a merge
+with matching keys followed by the same global limit. Restricting any legal
+global order to each producer gives local orders that realize it, including ties.
+This also permits top-K on individual arms below a global top-K on UNION ALL.
+The branch order must agree with the outer sort through its positional union
+port and projection aliases. Both limits must use the same K and zero offset.
+The certificate checks row-local projections, exchanges, root observation and
+consumer uses before applying these rules. A replicated producer can feed
+multiple distinct rename ports, each optionally followed by a task-local
+partial aggregate. The verifier checks the route and aggregate of each port.
+The replicated prefix must be deterministic and free of limits or tie-order
+choices. Reordered self-joins over these ports bind independent row
+occurrences even when both branches refer to one scan node.
+An observer requesting task
+values uses the explicit row evaluator, as does canonical SMT export.
+For a whole-partition Decimal SUM or AVG lowered to a grouped inner join,
+the verifier compares the two input bags projected onto every partition key
+and the aggregate argument. It requires a NULL-safe equality for each key,
+one matching summary per partition, the same aggregate state and finite
+sum and count bounds. These checks cover nullable partitions and repeated rows.
+
+At 16 or more table slots, each unique key uses one SMT DISTINCT over tuples.
+Present rows subject to the constraint have tag zero. Each absent or NULL-exempt
+row has its own positive tag. For keys with equal NULLs, a NULL field carries a
+fixed payload so its hidden value cannot distinguish two keys. This encoding
+preserves the same allowed databases as the pairwise constraints at smaller bounds.
 The shared [RelationError boundary](rbo_verifier/errors.py) classifies unsupported
 relational semantics consistently across the extracted kernels and their callers.
 
@@ -261,15 +493,134 @@ AVG preserves source nullability. Exporter admission mirrors `GetAvgResultType`
 and RBO aggregate type annotation, and still requires one direct matching
 intermediate/final state edge with identical ordered grouping keys.
 
-The kernel stores count and source-range minimum/maximum. Final NULL depends
-on count zero, including a present required intermediate carrier for an empty
-task. Per-source extrema bounds include the whole Uint64 domain. The existing
-mandatory proof that every AVG sees at most two non-NULL values is retained:
-within that domain the rounded finite binary64 sum is independent of ordering,
-and count/minimum/maximum identify its complete input multiset. Larger groups
-remain unproved (UNKNOWN when the model-domain exclusion is reachable). Float/Double/Bool AVG, distinct AVG and indirect integral
+The kernel carries the integer total, count and source extrema through partial
+states. A completed scalar AVG is NULL for zero contributors. For at most two
+contributors, count and extrema identify the input multiset. For larger groups,
+the verifier bounds the magnitude of every partial sum by the maximum possible
+number of contributors times the maximum absolute input. If this and the count
+fit in the exact integer range of binary64, all visits and merges produce the
+same integer total. An ordinary equality on every component of an integer
+unique key permits at most one matching row per probe. The logical proof
+propagates that fact through inner joins to bound group size. A union adds the
+row bounds of its arms, and an outer join uses the bounds of its two inputs.
+Different input rows may supply different components of one unique key. A row
+can be removed from the cardinality bound only if the remaining rows still
+determine its whole key through the join equalities.
+A required positive membership test bounds the number of distinct grouping
+keys by the number of literal alternatives. For composite groups each key
+needs its own bound. A disjunction with an unrestricted alternative supplies
+no such bound. A predicate moved above the group restricts only its consumers.
+The same bounds limit matching rows when they cover an entire unique key.
+Integer inequalities contribute the size of their intersection in the
+declared integer domain. A Boolean filter selects one present Boolean value.
+An `IS NULL` filter admits at most one distinct group on that field, while
+a nullable unique key can still have multiple matching NULL rows.
+When the AVG argument is itself a grouping key, every present member converts
+to the same binary64 value. Through four members every reduction order gives
+the same rounded sum. At five members the two reductions of five copies of
+`2^52 + 1` can give different averages.
+
+An explicit integer range bounds every present, non-NULL base-column value
+in the shared SMT database. Each scan of the column, including through a
+derived index, can use the maximum absolute endpoint when checking aggregate
+headroom. The verdict carries the range with the catalog identity. Uniform
+corpus and bisection runs reject verdicts containing these extra assumptions.
+
+A declared integer functional dependency maps a tuple of present integer
+keys to one nullable integer. One SMT function serves all slots of the same
+base table. Each present row with non-NULL keys constrains the function at
+its tuple. The dependent column's exclusive upper type bound encodes NULL.
+Under a filter restricting every determinant to a non-NULL finite domain,
+the number of distinct dependent values, including NULL, is at most the
+product of those domain sizes. Adding or subtracting an integer literal
+preserves this upper bound. If the dependent column is a unique key that
+also identifies NULL, the determinant tuple identifies at most one matching
+row. The same holds for a nonnullable unique dependent.
+
+Grouping by several fields of one row occurrence preserves any complete
+unique key among those fields and its NULL policy. Repetition in an input
+join can duplicate that row before grouping. Its other fields still have
+one value per occurrence. DistinctAll aliases carry the same grouped values.
+
+For sample standard deviation over integers, grouping by the argument or
+restricting it to a single value makes every non-NULL input in the group
+equal to the same integer x. When all counts and products of x and a count
+fit in the exact binary64 integer range, the sequential Welford update has
+zero delta and the merged weighted mean is exactly x. The squared-deviation
+accumulator stays positive zero. Through three contributors the result also
+holds for a full-width constant integer. Merging two identical converted
+values gives their exact mean. Rounding the mean of three cannot influence
+the deviation until another contributor arrives. The normal empty and singleton finish paths
+still apply. For zero inputs both AVG and sample standard deviation can also
+use a rounded positive denominator through the full non-wrapping Uint64
+count range.
+
+When the lookup side can match at most one row, a left or right outer join
+preserves each occurrence of the other side. Lookup columns depend on the
+complete lookup relation and match predicate. Fixing a single preserved row
+also fixes the lookup columns used in subsequent joins. If the preserved side is unique
+instead, the total matched and unmatched output is bounded by the sum of the
+two input sizes. A unique key
+that permits repeated NULLs requires a present match on each component.
+Each output row of a group or union can determine a unique dimension match.
+Decimal SUM and
+AVG use the resulting bound and the maximum finite argument magnitude to
+check accumulator headroom. One shared rounded division models integral AVG. A
+reachable unsafe sum yields UNKNOWN. For a matching single-phase AVG over a
+single scan, total row-local maps and filters preserve which scan rows
+contribute to each group. Matching
+the original visitation and partition choices proves the same result even for
+full-width inputs. The same argument applies in binary64 mode when integral
+AVG alone produces Double values and the output only aliases them.
+For an integral AVG, comparisons in the aggregate's input can bound the
+absolute value of every contributor. The proof intersects ordinary integer
+inequalities and equalities in a conjunction. Across alternatives on the
+same expression it takes the interval containing every alternative. A group
+of at most N rows with magnitude at most M has every partial sum within
+N × M of zero. If both that product and the count fit in the exact integer
+range through 2⁵³, all addition orders and the final rounded division agree.
+These restrictions come from the query itself and apply only to the rows it
+passes to that aggregate.
+For AVG of the byte size of a stored string, a signed 32-bit upper bound on
+the cell length gives an exact binary64 sum through 4,194,304 input rows.
+That storage bound also allows direct `Unicode.ToUpper` on required or
+optional Utf8. Each output code point uses at most twice its input byte
+length, and a NULL input returns NULL.
+A DataShard scan supplies a 16 MiB per-cell bound, giving an exact byte-length
+sum for AVG through 536,870,912 rows. A ColumnShard scan
+supplies the signed 32-bit Arrow byte-offset bound. A Project can tighten
+these widths using predicates on its input, including equality to a text
+literal, an upper bound on the byte count, and a NULL branch with an explicit
+fallback. A byte substring also fits its requested length. For disjunctions
+the checker can consider up to eight combinations and must establish that
+every admitted combination fits before moving a checked concatenation.
+Float/Double/Bool AVG, distinct AVG and indirect integral
 state transport remain unsupported. A counterexample involving the abstract
 non-binary64 result carrier still requires runtime replay.
+
+For integer `STDDEV_SAMP`, the physical congruence proof admits at most two
+contributing rows per group. With two present inputs, the sequential and
+two-singleton Welford reductions square the same rounded difference up to
+sign, divide by two, and finish with count two. No converted integer, difference
+or square can overflow binary64. The merged mean does not enter the final
+square root. The empty and singleton cases use the same initialization and
+finish on both sides. This is an IEEE round-to-nearest-even argument in the
+structural proof. The reference row encoding still treats binary64 arithmetic
+as shared uninterpreted primitives. At three inputs even the integers 0, 1
+and 3 can yield different rounded sample deviations.
+
+A self-join can further restrict the groups that contribute to its output.
+When both sides read the same grouped bag and require distinct integer values
+of one grouping key, a returned pair consumes at least one source row in each
+group. If a strict predicate in each arm also rules out a singleton, each
+partner needs at least two rows. For example, a singleton sample deviation
+is NULL or NaN, and neither passes an ordinary `> 0` filter. Under a total
+input bound of four, every returned pair in that case consists of two
+two-row groups. A larger group leaves too few rows for its partner.
+The verifier traces aliases, comparisons and both alternatives of a CASE,
+checks the source for row-local operations, and uses predicates below row
+selection. This argument tightens the contributor bound only while proving
+the final observation. [Implementation](rbo_verifier/group_cardinality.py)
 
 ### Native ANSI Rank
 
@@ -293,6 +644,13 @@ catalog types and distinct source/output identities; private values are scoped
 to predicate evaluation and cannot become downstream columns. Empty visible
 rows still retain their presence and bag multiplicity. Native and Python
 mutations change a private key predicate and must produce a counterexample.
+
+On column storage a composite primary-key read uses the computed range
+expression. For required integral and date/time keys the exporter follows
+typed equality and interval bounds through intersection and multiplication.
+A restricted suffix requires an equality prefix. Unbounded components must
+carry the physical key types and infinity markers. Each admitted expression
+produces at most one interval, which keeps it within the extractor's cap.
 
 Closed And/Or/Not compositions of compiled LIKE leaves preserve the existing
 leaf audit, including matching member types, constant patterns and reviewed
@@ -400,3 +758,44 @@ changed-prefix counterexamples, and rejected metadata/settings/range mutations.
 Native execution and SMT verification remain separate validation gates. Concrete
 inspection and runtime replay currently reject index/lookup witnesses explicitly;
 these proofs must not be reported as replay-confirmed.
+
+
+### Routed native aggregate endpoints
+
+The optional execution payload reuses the C++ scan and StageGraph audits.
+The Python adapter checks membership and edges against the native operator
+records and validates the resulting semantic IR. The source-stage translator
+and YQL interpreter share the reviewed StringContains and EndsWith operations
+on text columns and literal patterns.
+
+A grouped final aggregate over a NULL-padded UNION ALL may unwrap a lane when
+its contributing branch supplies a nonnullable partial for every key. The
+physical congruence check compares each keyed branch over the shared input
+with its logical projection, checks that transports preserve multiplicities
+and that the final tasks own whole groups, then checks the remaining result
+ordering and limits. Integral AVG still requires sufficient binary64 headroom
+at the requested row bound. Unmatched shapes continue through the task evaluator.
+
+### Per-key multiplicity and aggregate contributors
+
+An explicit `--max-key-rows` bound counts present rows for each tuple of
+base-column values. Two NULLs at the same key position compare equal for
+this purpose. The SMT encoding assigns each present row an occurrence number
+below the cap and requires the packed key and occurrence to be distinct.
+There is an assignment precisely when every key respects the cap. A zero
+cap forces the table to be empty. Every restricted verdict records its caps.
+
+For a fixed GROUP BY key, a successful inner join fixes both sides of each
+ordinary same-type equality. The certificate picks one input at a time,
+bounds the number of compatible rows using known key values and finite
+domains, then fixes the fields of that row for subsequent inputs. The product
+bounds contributors to that group. A nullable catalog UNIQUE key with
+distinct NULLs requires evidence that every key field is present. The
+global bound on groups and output rows is computed separately.
+
+A self-join can further restrict an observable group if the partner must
+come from a different group of the same input. A reserve within a capped
+key requires evidence that both groups share that key. For Q39 the join
+fixes the same item and warehouse, the dates select distinct months and each
+coefficient filter excludes singleton groups. Four inventory rows per item
+and warehouse therefore leave at most two contributors on each side.

@@ -895,7 +895,8 @@ class CheckedConcatEvaluationTest(unittest.TestCase):
         self.assertEqual(result, scalar.evaluate(opaque, source_row.values))
 
     def test_eager_failure_survives_a_limiting_sort_that_discards_the_row(self):
-        # WideTopSort drains every input field before selecting its output.
+        # The reference evaluator preserves errors on its materialized input.
+        # The public proof separately checks demand on the runtime sort path.
         raw = _root_project_snapshot()
         raw["plan"]["nodes"].append(
             {
@@ -973,9 +974,28 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
         verifier._check_checked_concat_eager_bound(snapshot, 2)
         with self.assertRaisesRegex(
             VerificationError,
-            "729 rows at row bound 3.*exceeding Limit 'limit' bound 100",
+            "487 rows at row bound 3.*exceeding Limit 'limit' bound 100",
         ):
             verifier._check_checked_concat_eager_bound(snapshot, 3)
+
+    def test_one_representative_per_source_row_is_enough(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+
+        raw = _six_scan_snapshot()
+        caps = {f"T{i}": 1 for i in range(2, 6)}
+        caps.update(T0=2, T1=99)
+        snapshot = parse_snapshot(raw)
+        verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**6, caps))
+        with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
+            verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**6, {**caps, "T1": 100}))
+        verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**6, {"T0": 1}))
+        # Splitting the two name fields across scans breaks the shared origin.
+        raw["schema"]["tables"][1]["columns"].append({"name": "last", "type": "String", "nullable": True})
+        raw["plan"]["nodes"][1]["columns"].append({"source": "last", "output": "t1.last"})
+        project = next(n for n in raw["plan"]["nodes"] if n["id"] == "checked")
+        project["columns"][1]["expression"] = _checked_concat("t1.last", "t0.first")
+        with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
+            verifier._check_checked_concat_eager_bound(parse_snapshot(raw), TableRowBounds(10**6, {"T0": 1}))
 
     def test_limiting_sort_uses_the_same_bound(self):
         raw = _six_scan_snapshot()
@@ -1022,13 +1042,79 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
 
         with self.assertRaisesRegex(
             VerificationError,
-            "729 rows at row bound 3.*exceeding Limit 'limit' bound 100",
+            "487 rows at row bound 3.*exceeding Limit 'limit' bound 100",
         ):
             build_problem(before, after, 3)
 
 
 @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3 for solver tests")
 class CheckedConcatProofTest(unittest.TestCase):
+    def test_native_concat_keeps_the_delimiter_and_eager_row_bound(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import _checked_text_endpoint, proves_endpoint
+
+        def native(raw, delimiter):
+            def name(column):
+                return {"kind": "if_present", "optional": _column(column), "present": {"kind": "bound", "depth": 0},
+                        "missing": _literal("String", ""), "type": "String", "nullable": False}
+
+            def concat(left, right):
+                return {"kind": "text_call", "name": "Concat", "args": [left, right], "type": "String", "nullable": False}
+            projection = raw["plan"]["nodes"][1]["columns"][1]
+            projection["expression"] = concat(concat(name("a.last"), _literal("String", delimiter)), name("a.first"))
+            return ValidatedPlan(parse_snapshot(raw))
+
+        before = native(_root_project_snapshot(), ", ")
+        self.assertTrue(proves_endpoint(before, native(_staged_snapshot(), ", "), 1000))
+        self.assertFalse(proves_endpoint(before, native(_staged_snapshot(), ": "), 1000))
+        _, observed = _checked_text_endpoint(native(_logical_snapshot(), ", "))
+        verifier._check_checked_concat_eager_bound(observed.snapshot, 100)
+        with self.assertRaises(VerificationError):
+            verifier._check_checked_concat_eager_bound(observed.snapshot, 101)
+
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
+        for delimiter, storage, safe in (("", "column", True), (",", "column", True),
+                                         (", ", "column", False), ("é", "column", False), (",", None, False)):
+            raw = _logical_snapshot()
+            if storage:
+                raw["plan"]["nodes"][0]["storage"] = storage
+            plan = native(raw, delimiter)
+            with self.subTest(delimiter=delimiter, storage=storage):
+                result = proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True,
+                                            schemas=(plan.schemas, plan.schemas), row_bound=10**6)
+                self.assertEqual(result is not None, safe)
+
+    def test_local_top_and_merge_require_every_checked_row(self):
+        logical = _logical_snapshot()
+        physical = _logical_snapshot()
+        _, checked, sort, _, limit = physical["plan"]["nodes"]
+        sort.update(phase="intermediate", limit=limit["count"])
+        limit["phase"] = "final"
+        graph = _staged_snapshot()["stage_graph"]
+        graph["stages"][0].update(nodes=["scan", "checked", "sort"], outputs=[{"index": 0, "node": "sort"}])
+        graph["stages"][1].update(nodes=["alias", "limit"], inputs=["sort"], outputs=[{"index": 0, "node": "limit"}])
+        graph["edges"][0].update(kind="merge", order=sort["order"])
+        physical["stage_graph"] = graph
+        before, after = parse_snapshot(logical), parse_snapshot(physical)
+        for enabled in (False, True):
+            problem = build_problem(before, after, 2, 4000, use_physical_congruence=enabled)
+            self.assertEqual(solve(problem, SOLVER, 2, 4000).status, "VERIFIED_BOUNDED")
+            self.assertEqual(problem.mismatch_branches[0].name == "physical_plan_congruence", enabled)
+        with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
+            build_problem(before, after, 101, use_physical_congruence=True)
+        checked["columns"][1]["expression"]["kind"] = "opaque"
+        mutant = build_problem(before, parse_snapshot(physical), 1, 4000, use_physical_congruence=True)
+        self.assertEqual(solve(mutant, SOLVER, 1, 4000).status, "COUNTEREXAMPLE")
+
+        checked["columns"][1]["expression"]["kind"] = "checked_concat"
+        sort["limit"] = None
+        for raw in (logical, physical):
+            raw["plan"]["nodes"].pop()
+            raw["plan"]["root"] = "alias"
+        graph["stages"][1].update(nodes=["alias"], outputs=[{"index": 0, "node": "alias"}])
+        problem = build_problem(parse_snapshot(logical), parse_snapshot(physical), 10**6, 4000, use_physical_congruence=True)
+        self.assertEqual(problem.proof_method, "physical_plan_congruence")
+
     def test_text_types_preserve_values_and_failure_across_stage_gather(self):
         for first, last, result_type in (("Utf8", "Utf8", "Utf8"), ("Utf8", "Utf8", "String"),
                                          ("String", "Utf8", "String"), ("Utf8", "String", "String")):

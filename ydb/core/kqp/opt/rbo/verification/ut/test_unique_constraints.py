@@ -1,19 +1,23 @@
-"""Grounded uniqueness laws and strict physical-key metadata, without a solver."""
+"""Grounded uniqueness laws and strict physical-key metadata, and differential SMT checks."""
 import copy
+import subprocess
 import unittest
 from dataclasses import replace
-from itertools import product
+from itertools import combinations, product
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import _union_catalog
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     SnapshotError, UniqueKey, parse_snapshot, validate_snapshot)
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database, _packed_unique_key
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import _check_catalogs, VerificationError
 from ydb.core.kqp.opt.rbo.verification.replay.model import primary_key, ReplayError
 if __package__:
+    from .test_join import SOLVER
     from .test_point_lookup import document as lookup_document, bind
 else:
+    from test_join import SOLVER
     from test_point_lookup import document as lookup_document, bind
 
 
@@ -57,6 +61,145 @@ def ground(term, bindings):
 
 
 class UniqueConstraintTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_functional_dependency_in_the_shared_smt_database(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import bound_json, resolve_table_bounds
+
+        data = document()
+        table = data["schema"]["tables"][0]
+        table["columns"][1]["type"] = "Int32"
+        table["columns"].append({"name": "y", "type": "Uint64", "nullable": True})
+        table["unique_keys"] = table["unique_keys"][:1]
+        snap = parse_snapshot(data)
+        dep = "T:v,u=y"
+        bounds = resolve_table_bounds(2, [], snap.tables, dependencies=[dep])
+        self.assertEqual(bound_json(bounds)["functional_dependencies"],
+                         [{"table": "T", "columns": ["u", "v"], "determines": "y"}])
+        for specs in ([dep, "T:u,v=y"], ["T:u,u=y"], ["T:=y"], ["T:u,v=v"], ["X:u=y"], ["T:u=junk"]):
+            with self.subTest(specs=specs), self.assertRaises(ValueError):
+                resolve_table_bounds(2, [], snap.tables, dependencies=specs)
+        # Compare with an independent nullable tuple law. Include the maximum
+        # unsigned payload adjacent to the SMT code for a missing value.
+        maximum = 2**64 - 1
+        for keys, values, present in (
+                (((1, 2), (1, 2)), (maximum, maximum), True),
+                (((1, 2), (1, 2)), (None, None), True),
+                (((1, 2), (1, 2)), (maximum, None), True),
+                (((1, 2), (1, 2)), (3, 4), True),
+                (((1, 2), (1, 3)), (3, 4), True),
+                (((None, 2), (None, 2)), (3, 4), True),
+                (((1, 2), (1, 2)), (3, 4), False)):
+            script = smt.Script()
+            db = Database(snap, bounds, script)
+            for slot, row in enumerate(db.relations["T"].rows):
+                script.assert_global(row.present if not slot or present else smt.not_(row.present))
+                for name, value in zip(("pk", "u", "v", "y"), (slot, *keys[slot], values[slot])):
+                    cell = row.values[name]
+                    script.assert_global(cell.is_null if value is None else smt.not_(cell.is_null))
+                    if value is not None:
+                        script.assert_global(smt.eq(cell.value, smt.int_value(value)))
+            allowed = not present or keys[0] != keys[1] or None in keys[0] or values[0] == values[1]
+            result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True,
+                                    stdout=subprocess.PIPE, check=True, timeout=5)
+            with self.subTest(keys=keys, values=values, present=present):
+                self.assertEqual(result.stdout.strip(), "sat" if allowed else "unsat")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_key_row_cap_counts_null_tuples_and_exempts_absent_rows(self):
+        from collections import Counter
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import bound_json, resolve_table_bounds
+
+        raw = document()
+        table = raw["schema"]["tables"][0]
+        table["columns"][1]["type"] = "Utf8"
+        table["unique_keys"] = table["unique_keys"][:1]
+        snapshot = parse_snapshot(raw)
+        for limit in (0, 1, 2, 4):
+            bounds = resolve_table_bounds(4, [], snapshot.tables, key_row_bounds=[f"T:v,u={limit}"])
+            self.assertEqual(bound_json(bounds)["key_row_bounds"], [{"table": "T", "columns": ["u", "v"], "max": limit}])
+            for keys in (((None, 0), (None, 0), (None, 0), None), (("a", None), ("a", None), ("b", None), ("a", 0)),
+                         (None, None, None, None), ((None, None), (None, None), None, None)):
+                script = smt.Script()
+                database = Database(snapshot, bounds, script)
+                for slot, (row, key) in enumerate(zip(database.relations["T"].rows, keys)):
+                    script.assert_global(row.present if key is not None else smt.not_(row.present))
+                    script.assert_global(smt.eq(row.values["pk"].value, smt.int_value(slot)))
+                    if key is None:
+                        continue
+                    for name, value in zip(("u", "v"), key):
+                        cell = row.values[name]
+                        script.assert_global(cell.is_null if value is None else smt.not_(cell.is_null))
+                        if value is not None:
+                            term = script.string_atom(value) if name == "u" else smt.int_value(value)
+                            script.assert_global(smt.eq(cell.value, term))
+                expected = max(Counter(k for k in keys if k is not None).values(), default=0) <= limit
+                result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
+                                        timeout=5, check=True)
+                with self.subTest(cap=limit, keys=keys):
+                    self.assertEqual(result.stdout.strip(), "sat" if expected else "unsat")
+
+        for args in (["T:u,v=-1"], ["T:u,u=2"], ["T:u,v=2", "T:v,u=3"], ["T:missing=1"], ["T:=1"]):
+            with self.assertRaises(ValueError):
+                resolve_table_bounds(4, [], snapshot.tables, key_row_bounds=args)
+
+    def test_base_row_caps_apply_to_index_rows_and_witness_slots(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import column_integer_range, resolve_table_bounds
+
+        snapshot = parse_snapshot(lookup_document(index=True))
+        bounds = resolve_table_bounds(10**6, ["T=2"], snapshot.tables)
+        db = Database(snapshot, bounds, smt.Script())
+        self.assertEqual(len(db.relations["I"].rows), 2)
+        self.assertEqual(len(db.witness["T"]), 2)
+        self.assertNotIn("I", db.witness)
+        index = snapshot.table_map()["I"]
+        key = "k"
+        named = f"T.{key}=0..1"
+        restricted = resolve_table_bounds(2, [], snapshot.tables, [named])
+        self.assertEqual(column_integer_range(restricted, index, key), (0, 1))
+        for specs in ([f"I.{key}=0..1"], [named, named], ["T.unknown=0..1"], ["T.flag=0..1"],
+                      [f"T.{key}=2..1"], [f"T.{key}=0..{2**65}"], [f"T.{key}=0.5..1"]):
+            with self.subTest(specs=specs), self.assertRaises(ValueError):
+                resolve_table_bounds(2, [], snapshot.tables, specs)
+        for arguments in (["I=1"], ["absent=0"], ["T=2", "T=1"], ["T=-1"]):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                resolve_table_bounds(4, arguments, snapshot.tables)
+        path = "/Root/имя"
+
+        def identity(cluster):
+            return f"cluster:1:{cluster};path:{len(path.encode())}:{path};path_id:3:1:2;sys_view:0:;version:1:1;"
+
+        a, b = [replace(snapshot.tables[0], name=identity(c)) for c in ("a", "b")]
+        self.assertEqual(resolve_table_bounds(9, [f"{path}=1"], (a, a)).caps, {a.name: 1})
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            resolve_table_bounds(9, [f"{path}=1"], (a, b))
+        other = parse_snapshot(lookup_document())
+        db = Database(other, resolve_table_bounds(3, ["P=0"], other.tables), smt.Script())
+        self.assertEqual([len(db.witness[k]) for k in ("T", "P")], [3, 0])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_packed_constraint_is_equivalent_to_all_row_pairs(self):
+        snap = parse_snapshot(document())
+        table = replace(snap.tables[0], unique_keys=(), primary_key=None)
+        for nulls_distinct in (False, True):
+            script = smt.Script()
+            rows = Database(replace(snap, tables=(table,)), 4, script).relations[table.name].rows
+            key = UniqueKey(("u", "v"), nulls_distinct)
+            conflicts = []
+            for left, right in combinations(rows, 2):
+                equal = []
+                for name in key.columns:
+                    a, b = left.values[name], right.values[name]
+                    equal.append(Encoder.not_distinct(a, b))
+                    if nulls_distinct:
+                        equal.extend((smt.not_(a.is_null), smt.not_(b.is_null)))
+                conflicts.append(smt.and_(left.present, right.present, *equal))
+            pairwise = smt.not_(smt.or_(*conflicts))
+            packed = _packed_unique_key(script, key, rows)
+            script.assert_global(smt.not_(smt.eq(pairwise, packed)))
+            result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True,
+                                    stdout=subprocess.PIPE, check=True, timeout=5)
+            self.assertEqual(result.stdout.strip(), "unsat")
+
     def test_original_composite_prefix_null_and_decimal_storage_identity(self):
         snap = parse_snapshot(document())
         script = smt.Script()

@@ -6,10 +6,12 @@ import math
 import subprocess
 import time
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, TypeAlias
 
 from . import smt
+from .bounds import RowBound, bound_json, table_rows
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
     Aggregate,
@@ -75,6 +77,33 @@ class _ProcessDeadlineExceeded(RuntimeError):
 BoundaryObserver: TypeAlias = Callable[[str, RelationFamily], None]
 ComparisonObserver: TypeAlias = Callable[[FamilyComparison], None]
 RequestedValues: TypeAlias = Iterable[smt.Term] | Callable[[int | None], Iterable[smt.Term]]
+
+
+class _ProvenInputs(Mapping[str, tuple[WitnessRow, ...]]):
+    """Keep inputs accessible to diagnostics after a proof discharges the mismatch."""
+
+    def __init__(self, snapshot: Snapshot, row_bound: RowBound, script: smt.Script):
+        self.snapshot = snapshot
+        self.row_bound = row_bound
+        self.script = script
+
+    @cached_property
+    def rows(self) -> Mapping[str, tuple[WitnessRow, ...]]:
+        # No table slots are needed for UNSAT. Materializing slots on demand
+        # still goes through Database's ordinary allocation and resource checks.
+        try:
+            return Database(self.snapshot, self.row_bound, self.script).witness
+        except RelationError as error:
+            raise VerificationError(str(error)) from error
+
+    def __getitem__(self, table: str) -> tuple[WitnessRow, ...]:
+        return self.rows[table]
+
+    def __iter__(self) -> Iterator[str]:
+        return (t.name for t in self.snapshot.tables if t.derived_from is None)
+
+    def __len__(self) -> int:
+        return sum(t.derived_from is None for t in self.snapshot.tables)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +190,7 @@ class Problem:
 @dataclass(frozen=True, slots=True)
 class Result:
     status: str
-    row_bound: int
+    row_bound: RowBound
     task_bound: int = TASKS
     witness: Mapping[str, list[dict[str, Any]]] | None = None
     reason: str | None = None
@@ -172,7 +201,7 @@ class Result:
     def to_json(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "status": self.status,
-            "row_bound": self.row_bound,
+            **bound_json(self.row_bound),
             "task_bound": self.task_bound,
         }
         if self.witness is not None:
@@ -254,7 +283,7 @@ class _SolverBudget:
 def build_problem(
     before: Snapshot,
     after: Snapshot,
-    row_bound: int,
+    row_bound: RowBound,
     timeout_ms: int | None = None,
     *,
     before_node_observer: NodeObserver | None = None,
@@ -262,7 +291,9 @@ def build_problem(
     after_edge_observer: EdgeObserver | None = None,
     boundary_observer: BoundaryObserver | None = None,
     comparison_observer: ComparisonObserver | None = None,
+    use_physical_congruence: bool = False,
 ) -> Problem:
+    """Build the canonical row encoding, or opt into the solver-only structural proof."""
     _check_boundary_roles(before, after)
     return _build_problem(
         before,
@@ -274,6 +305,7 @@ def build_problem(
         after_edge_observer,
         boundary_observer,
         comparison_observer,
+        allow_physical_congruence=use_physical_congruence,
         allow_terminal_order_certificate=True,
         allow_endpoint_bag_probe=True,
     )
@@ -282,7 +314,7 @@ def build_problem(
 def build_logical_kernel_problem_for_tests(
     before: Snapshot,
     after: Snapshot,
-    row_bound: int,
+    row_bound: RowBound,
     timeout_ms: int | None = None,
 ) -> Problem:
     """Bypass boundary roles only for direct tests of the logical kernel."""
@@ -306,7 +338,7 @@ def build_logical_kernel_problem_for_tests(
 def build_transformation_prefix_problem(
     before: Snapshot,
     after: Snapshot,
-    row_bound: int,
+    row_bound: RowBound,
     timeout_ms: int | None = None,
     *,
     boundary_observer: BoundaryObserver | None = None,
@@ -333,7 +365,7 @@ def build_transformation_prefix_problem(
 def build_transformation_pair_problem(
     before: Snapshot,
     after: Snapshot,
-    row_bound: int,
+    row_bound: RowBound,
     timeout_ms: int | None = None,
     *,
     observation_snapshot: Snapshot,
@@ -392,7 +424,7 @@ def build_transformation_pair_problem(
     )
 
 
-def _integral_average_count_gt_two(
+def _inexact_integral_average(
     relation: Relation,
     output: str,
 ) -> smt.Term:
@@ -413,6 +445,7 @@ def _integral_average_count_gt_two(
             smt.and_(
                 row.present,
                 smt.not_(value.is_null),
+                smt.not_(value.average_metadata.exact_sum),
                 smt.not_(
                     smt.lt(
                         value.average_metadata.count,
@@ -472,7 +505,7 @@ def _integral_average_observer(
                     f"{scope}:{node_id}:{outputs}"
                 ),
                 lambda relation: smt.or_(*(
-                    _integral_average_count_gt_two(relation, trait.output)
+                    _inexact_integral_average(relation, trait.output)
                     for trait in traits
                 )),
             )
@@ -483,6 +516,7 @@ def _integral_average_observer(
                         f"{scope}:{node_id}:{outputs}"
                     ),
                     predicate,
+                    "integral AVG may round differently when partial sums are regrouped",
                 )
             )
 
@@ -494,6 +528,8 @@ def _required_totality_observer(
     side: str,
     script: smt.Script,
     exclusions: list[MismatchBranch],
+    *,
+    choice_scope: str | None = None,
 ) -> NodeObserver | None:
     """Rule out each guarded failure on actual routed Project inputs.
 
@@ -509,12 +545,13 @@ def _required_totality_observer(
     }
     if not checked:
         return None
+    boundary = side if choice_scope is None else choice_scope
 
     def observe(scope: str, node_id: str, source: RelationFamily) -> None:
         columns = checked[node_id]
         unwraps = tuple(column for column in columns if column.require_total)
         if unwraps:
-            name = f"{side}:string_unwrap_non_total:{scope}:{node_id}"
+            name = f"{boundary}:string_unwrap_non_total:{scope}:{node_id}"
             predicate = successful_family_reachable(
                 source, script, name,
                 lambda relation: smt.or_(*(
@@ -522,11 +559,11 @@ def _required_totality_observer(
                     for row in relation.rows for column in unwraps
                 )),
             )
-            exclusions.append(MismatchBranch(name, predicate))
+            exclusions.append(MismatchBranch(name, predicate, "a required unwrap may receive NULL"))
         guards = tuple(sorted({column.require_at_most_one for column in columns
                                if column.require_at_most_one is not None}))
         if guards:
-            name = f"{side}:scalar_cardinality_non_total:{scope}:{node_id}"
+            name = f"{boundary}:scalar_cardinality_non_total:{scope}:{node_id}"
             predicate = successful_family_reachable(
                 source, script, name,
                 lambda relation: smt.or_(*(
@@ -535,7 +572,7 @@ def _required_totality_observer(
                     for row in relation.rows for guard in guards
                 )),
             )
-            exclusions.append(MismatchBranch(name, predicate))
+            exclusions.append(MismatchBranch(name, predicate, "a scalar subquery cardinality guard may fail", side))
 
     return observe
 
@@ -543,11 +580,12 @@ def _required_totality_observer(
 def _checked_concat_producer_bound(
     snapshot: Snapshot,
     producer_input: str,
-    row_bound: int,
+    row_bound: RowBound,
 ) -> int:
-    """Conservatively bound the exact q84 scan/filter/cross spine."""
+    """Bound a scan/filter/join producer before tightening it with unique keys."""
 
     nodes = snapshot.plan.node_map()
+    tables = snapshot.table_map()
     cache: dict[str, int] = {}
 
     def bound(node_id: str) -> int:
@@ -555,7 +593,7 @@ def _checked_concat_producer_bound(
             return cache[node_id]
         node = nodes[node_id]
         if isinstance(node, Scan):
-            result = row_bound
+            result = table_rows(row_bound, tables[node.table])
         elif isinstance(node, Filter):
             result = bound(node.input)
         elif isinstance(node, Join) and node.kind in {"cross", "inner"}:
@@ -574,24 +612,41 @@ def _checked_concat_producer_bound(
 
 def _check_checked_concat_eager_bound(
     snapshot: Snapshot,
-    row_bound: int,
+    row_bound: RowBound,
 ) -> None:
     corridor = checked_concat_corridor(snapshot)
     if corridor is None or not corridor.selectors:
         return
+    logical = snapshot
+    schemas = ValidatedPlan(snapshot).schemas
+    if snapshot.stage_graph is not None:
+        # Bound the union of producer task bags. A broadcast can multiply a
+        # bag; only use logical join cardinalities after checking routing
+        # and the matching local TopSort / final Merge on the actual graph.
+        from .physical_congruence import _logical_endpoint
+        logical = _logical_endpoint(snapshot, schemas)
+        if logical is None:
+            raise VerificationError("checked_concat demand requires multiplicity-preserving stage routing")
     maximum = _checked_concat_producer_bound(
         snapshot,
         corridor.producer.input,
         row_bound,
     )
+    from .logical_congruence import input_cardinality_bound
+    expr = next(c.expression for c in corridor.producer.columns if c.output == corridor.output)
+    keyed = input_cardinality_bound(logical, corridor.producer.input, row_bound, schemas,
+                                    checked_columns=tuple(a.column for a in expr.args))
+    if keyed is not None:
+        maximum = min(maximum, keyed)
     for selector in corridor.selectors:
         limit = selector.count if isinstance(selector, Limit) else selector.limit
-        assert limit is not None and type(limit.value) is int
+        if limit is None or limit.kind != "literal" or type(limit.value) is not int:
+            raise VerificationError("checked_concat demand requires a literal selector bound")
         if maximum > limit.value:
             operation = "Limit" if isinstance(selector, Limit) else "TopSort"
             raise VerificationError(
-                f"checked_concat Project {corridor.producer.id!r} may eagerly "
-                f"evaluate {maximum} rows at row bound {row_bound}, exceeding "
+                f"checked_concat Project {corridor.producer.id!r} needs coverage of up to "
+                f"{maximum} rows at row bound {row_bound}, exceeding "
                 f"{operation} {selector.id!r} bound {limit.value}"
             )
 
@@ -630,9 +685,9 @@ def _problem_snapshots(snapshots: tuple[Snapshot, ...]) -> tuple[Snapshot, ...]:
 def _validate_pair(
     before: Snapshot,
     after: Snapshot,
-    row_bound: int,
+    row_bound: RowBound,
 ) -> tuple[ValidatedPlan, ValidatedPlan]:
-    if row_bound < 0:
+    if isinstance(row_bound, int) and row_bound < 0:
         raise VerificationError("row bound must not be negative")
     _check_checked_concat_eager_bound(before, row_bound)
     _check_checked_concat_eager_bound(after, row_bound)
@@ -678,7 +733,7 @@ def _evaluate_boundary(
     context = analyze_validated(validated)
     scope = side if choice_scope is None else choice_scope
     observed = _integral_average_observer(snapshot, scope, scalar.script, exclusions, node_observer)
-    totality = _required_totality_observer(snapshot, scope, scalar.script, exclusions)
+    totality = _required_totality_observer(snapshot, side, scalar.script, exclusions, choice_scope=scope)
     if snapshot.stage_graph is None:
         return Evaluator(
             snapshot, database, scalar,
@@ -700,7 +755,7 @@ def _evaluate_boundary(
 def _build_problem(
     before: Snapshot,
     after: Snapshot,
-    row_bound: int,
+    row_bound: RowBound,
     timeout_ms: int | None,
     before_node_observer: NodeObserver | None,
     after_node_observer: NodeObserver | None,
@@ -710,6 +765,7 @@ def _build_problem(
     *,
     separate_stage_choices: bool = False,
     observed_order: bool | None = None,
+    allow_physical_congruence: bool = False,
     allow_terminal_order_certificate: bool = False,
     allow_logical_terminal: bool = False,
     allow_endpoint_bag_probe: bool = False,
@@ -744,12 +800,32 @@ def _build_problem(
             observed_order = False
     try:
         script = smt.Script(timeout_ms)
-        database = Database(before, row_bound, script, logical_key_compaction=(
-            separate_stage_choices and before.stage_graph is None and after.stage_graph is None))
+        proof_order = None
+        physical_proof = False
+        if allow_physical_congruence and all(observer is None for observer in (
+                before_node_observer, after_node_observer, after_edge_observer, boundary_observer, comparison_observer)):
+            from .physical_congruence import proves_endpoint
+            physical_proof = proves_endpoint(before_validated, after_validated, row_bound)
+        if (allow_logical_terminal and boundary_observer is None
+                and (logical is None or logical[0].limit == logical[1].limit)):
+            from .logical_congruence import proven_observation
+            proof_order = proven_observation(
+                before, after, before_evaluation=True, row_bound=row_bound,
+                schemas=(before_validated.schemas, after_validated.schemas),
+            )
         text_size_exclusions = {}
         scalar = ScalarEncoder(script, semantic_mode=before.semantic_mode, text_size_exclusions=text_size_exclusions)
         scalar.register_parameters(query_parameters(before))
         scalar.register_parameters(query_parameters(after))
+        if proof_order is not None or physical_proof:
+            proof_method = "physical_plan_congruence" if physical_proof else "logical_bag_congruence"
+            problem = _certified_problem(before, row_bound, script, scalar, proof_method)
+            if physical_proof:
+                return problem
+            observation = "sequence" if logical is not None else ("bag" if observed_order is False else proof_order)
+            return replace(problem, observation_kind=observation, proof_method=proof_method)
+        database = Database(before, row_bound, script, logical_key_compaction=(
+            separate_stage_choices and before.stage_graph is None and after.stage_graph is None))
         router = Router(script)
         soundness_exclusions: list[MismatchBranch] = []
         before_family = _evaluate_boundary(
@@ -764,16 +840,6 @@ def _build_problem(
             soundness_exclusions, after_node_observer, after_edge_observer,
             choice_scope="after" if separate_stage_choices else None,
         )
-        if logical is not None and any(
-            term.limit is not None and any(sum(row.present != smt.FALSE for row in outcome.relation.rows) > term.limit
-                                           for outcome in family.outcomes)
-            for term, family in zip(logical, (before_family, after_family))
-        ):
-            # A binding LIMIT can mask a bag difference. Restore the original
-            # sequence problem so both counterexamples and proofs remain exact.
-            return _build_problem(*originals, row_bound, timeout_ms, None, None, None, None, None,
-                                  separate_stage_choices=True, allow_endpoint_bag_probe=True,
-                                  observed_order=original_observed_order)
         if boundary_observer is not None:
             boundary_observer("before", before_family)
             boundary_observer("after", after_family)
@@ -794,6 +860,17 @@ def _build_problem(
                     proof_method = "logical_bag_congruence"
                     branch = MismatchBranch(proof_method, smt.FALSE)
                     mismatch = FamilyMismatch(smt.FALSE, (branch,), (branch,))
+            if logical is not None and (mismatch is None or logical[0].limit != logical[1].limit):
+                # Equal bags imply equal prefixes under matching sort keys and LIMIT.
+                # A bag difference can be hidden, so a potentially binding LIMIT
+                # with no such proof needs the original sequence comparison.
+                if any(term.limit is not None and any(
+                    sum(row.present != smt.FALSE for row in outcome.relation.rows) > term.limit
+                    for outcome in family.outcomes
+                ) for term, family in zip(logical, (before_family, after_family))):
+                    return _build_problem(*originals, row_bound, timeout_ms, None, None, None, None, None,
+                                          separate_stage_choices=True, allow_endpoint_bag_probe=True,
+                                          observed_order=original_observed_order)
             if (mismatch is None and allow_endpoint_bag_probe and certificate is None
                     and (observed_order is None or (separate_stage_choices and observed_order is False))
                     and all(observer is None for observer in (
@@ -809,9 +886,10 @@ def _build_problem(
     # for transformation diagnostics; the original Initial still declares the
     # query's sequence observation, justified here by the private certificate.
     if text_size_exclusions:
-        soundness_exclusions.append(MismatchBranch("text_result_size", smt.or_(*text_size_exclusions)))
+        soundness_exclusions.append(MismatchBranch("text_result_size", smt.or_(*text_size_exclusions),
+                                                  "a text result may exceed the size limit"))
     problem = _finish_problem(
-        script, database, mismatch, soundness_exclusions, scalar.semantic_mode,
+        script, database.witness, mismatch, soundness_exclusions, scalar.semantic_mode,
         abstract_integral_average=scalar.uses_abstract_integral_average,
         abstract_text=bool(scalar.text_functions),
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
@@ -822,9 +900,17 @@ def _build_problem(
     return problem
 
 
+def _certified_problem(snapshot, row_bound, script, scalar, method):
+    branch = MismatchBranch(method, smt.FALSE)
+    problem = _finish_problem(script, _ProvenInputs(snapshot, row_bound, script),
+                              FamilyMismatch(smt.FALSE, (branch,), (branch,)), [], scalar.semantic_mode,
+                              parameters=scalar.parameters, list_parameters=scalar.list_parameters)
+    return replace(problem, proof_method=method)
+
+
 def _finish_problem(
     script: smt.Script,
-    database: Database,
+    witness: Mapping[str, tuple[WitnessRow, ...]],
     mismatch: FamilyMismatch,
     soundness_exclusions: list[MismatchBranch],
     semantic_mode: str | None = None,
@@ -860,7 +946,7 @@ def _finish_problem(
     )
     return Problem(
         script=script,
-        witness=database.witness,
+        witness=witness,
         mismatch_branches=mismatch.branches,
         semantic_mismatch=semantic_mismatch,
         soundness_exclusion=soundness_exclusion,
@@ -891,6 +977,8 @@ def query_solver(
     requested_values: RequestedValues = (),
     timeout_ms: int | None = None,
 ) -> SolverQuery:
+    if problem.observation_kind == "scalar_cardinality_replay_input":
+        raise VerificationError("a scalar replay-input search has no equivalence verdict")
     requested = requested_values if callable(requested_values) else tuple(requested_values)
     effective_timeout = (
         problem.script.timeout_ms
@@ -898,7 +986,7 @@ def query_solver(
         else timeout_ms
     )
     budget = _SolverBudget.start(effective_timeout)
-    if problem.soundness_exclusion is not None:
+    if problem.soundness_exclusion is not None and problem.soundness_exclusion.predicate != smt.FALSE:
         exactness = _query_obligation(
             problem,
             solver,
@@ -907,11 +995,16 @@ def query_solver(
             problem.soundness_exclusion,
         )
         if exactness.status == "sat":
+            # The solver checked the disjunction. Attribute its result only
+            # when all surviving disjuncts have the same explanation.
+            reasons = {b.domain_reason for b in problem.soundness_exclusions if b.predicate != smt.FALSE}
+            reason = "a model-domain exclusion is reachable within the bound"
+            if len(reasons) == 1 and None not in reasons:
+                reason += " (" + reasons.pop() + ")"
             return SolverQuery(
                 "unknown",
                 {},
-                "a model-domain exclusion is reachable within "
-                "the bound; equivalence is inconclusive",
+                reason,
                 "soundness",
             )
         if exactness.status == "unknown":
@@ -928,13 +1021,26 @@ def query_solver(
                 f"{exactness.status!r}"
             )
 
-    # The shared integral-AVG carrier deliberately over-approximates exact
-    # binary64 results.  UNSAT is a proof, but SAT is only a replay candidate:
-    # distinct (count, min, max) tuples can round to the same Double.  Avoid a
-    # model query and never report such a candidate as a counterexample.
-    exact_requested = (
-        () if problem.abstract_text or problem.abstract_integral_average or problem.semantic_mode is not None else requested
-    )
+    if ((problem.proof_method == "logical_bag_congruence" or isinstance(problem.witness, _ProvenInputs))
+            and problem.semantic_mismatch is not None
+            and problem.semantic_mismatch.predicate == smt.FALSE):
+        # The certificate has discharged the mismatch. Any independent domain
+        # obligations have already been checked above.
+        return SolverQuery("unsat", {})
+
+    def values_with_text_inputs(timeout):
+        values = requested(timeout) if callable(requested) else requested
+        bounded = (term for present, missing, value, _ in problem.script.bounded_text_inputs
+                   for term in (present, missing, value) if term.operation == "symbol")
+        return tuple(dict.fromkeys((*values, *bounded)))
+
+    # Integral AVG and binary64 primitives can over-approximate rounded results.
+    # An abstract mismatch needs replay before it can become a counterexample.
+    exact_requested = requested
+    if problem.abstract_text or problem.abstract_integral_average or problem.semantic_mode is not None:
+        exact_requested = ()
+    elif problem.script.bounded_text_inputs:
+        exact_requested = values_with_text_inputs
 
     def classify_exact(query: SolverQuery) -> SolverQuery:
         if query.status == "sat" and problem.abstract_text:
@@ -946,7 +1052,11 @@ def query_solver(
                 "the all-schedules sufficient proof is inconclusive",
                 "abstract",
             )
-        if query.status != "sat" or not problem.abstract_integral_average:
+        if query.status != "sat":
+            return query
+        if not problem.abstract_integral_average:
+            if problem.script.bounded_text_inputs and (reason := _text_witness_error(problem, query.values)):
+                return SolverQuery("unknown", {}, reason, "abstract")
             return query
         return SolverQuery(
             "unknown",
@@ -1036,6 +1146,8 @@ def query_diagnostic_obligations(
     branches: Iterable[MismatchBranch],
     solver: str | Path,
     timeout_ms: int,
+    *,
+    include_inputs: bool = False,
 ) -> Iterator[SolverQuery]:
     """Raw predicate checks under a separate deadline, without proof classification.
 
@@ -1046,7 +1158,7 @@ def query_diagnostic_obligations(
     budget = _SolverBudget.start(timeout_ms)
     for branch in branches:
         diagnostic = replace(problem, semantic_mismatch=branch)
-        yield _query_obligation(diagnostic, solver, (), budget, branch)
+        yield _query_obligation(diagnostic, solver, problem.witness_values if include_inputs else (), budget, branch)
 
 
 def _query_obligation(
@@ -1182,38 +1294,57 @@ def _query_obligation(
 def solve(
     problem: Problem,
     solver: str | Path,
-    row_bound: int,
+    row_bound: RowBound,
     timeout_ms: int | None = None,
 ) -> Result:
-    requested = problem.witness_values if problem.list_parameters else problem.witness_values()
+    defer_witness = problem.list_parameters or isinstance(problem.witness, _ProvenInputs)
+    requested = problem.witness_values if defer_witness else problem.witness_values()
     query = query_solver(problem, solver, requested, timeout_ms)
     if query.status == "unsat":
         return Result("VERIFIED_BOUNDED", row_bound, semantic_mode=problem.semantic_mode)
     if query.status == "unknown":
-        if query.phase == "model" and problem.semantic_mode is None and not problem.list_parameters:
+        if (query.phase == "model" and problem.semantic_mode is None
+                and not problem.list_parameters and not problem.script.bounded_text_inputs):
             return Result("COUNTEREXAMPLE", row_bound, reason=query.reason)
         return Result("UNKNOWN", row_bound, reason=query.reason, semantic_mode=problem.semantic_mode)
     if query.status != "sat":
         raise SolverError(f"unexpected solver status {query.status!r}")
 
-    parameter_values = decode_parameters(problem.parameters, query.values, problem.script.string_literals)
     try:
-        parameter_values.update(decode_lists(problem.list_parameters, query.values, problem.script.string_literals))
+        inputs = decode_model_inputs(problem, query.values)
     except ListWitnessError as error:
         return Result("UNKNOWN", row_bound, reason=str(error), semantic_mode=problem.semantic_mode)
+    return Result("COUNTEREXAMPLE", row_bound, **inputs)
+
+
+def _text_witness_error(problem, values):
+    literals = problem.script.string_literals
+    for present, is_null, value, limit in problem.script.bounded_text_inputs:
+        if term_value(present, values) and not term_value(is_null, values):
+            text = decode_string_atom(term_value(value, values), literals)
+            if len(text.encode("utf-8")) > limit:
+                return "string order representative exceeds its input byte limit; no concrete witness established"
+    return None
+
+
+def decode_model_inputs(problem: Problem, values: Mapping[str, bool | int | str]) -> dict[str, Any]:
+    if problem.script.bounded_text_inputs and (reason := _text_witness_error(problem, values)):
+        raise VerificationError(reason)
+    strings = problem.script.string_literals
+    parameter_values = decode_parameters(problem.parameters, values, strings)
+    parameter_values.update(decode_lists(problem.list_parameters, values, strings))
     declarations = {
         name: {"type": value.type, "nullable": value.is_null != smt.FALSE}
         for name, value in problem.parameters.items()
     }
     declarations.update({name: {"type": value.type, "nullable": False}
                          for name, value in problem.list_parameters.items()})
-    return Result(
-        "COUNTEREXAMPLE",
-        row_bound,
-        witness=decode_witness(problem.witness, query.values, problem.script.string_literals),
-        parameters=parameter_values or None,
-        parameter_types=declarations if problem.list_parameters else None,
-    )
+    result = {"witness": decode_witness(problem.witness, values, strings)}
+    if parameter_values:
+        result["parameters"] = parameter_values
+    if problem.list_parameters:
+        result["parameter_types"] = declarations
+    return result
 
 
 def _check_catalogs(before: Snapshot, after: Snapshot) -> None:

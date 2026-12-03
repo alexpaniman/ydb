@@ -8,7 +8,7 @@ from typing import Mapping, TypeAlias
 from . import decimal, floating, smt, stable_pickle
 from .ir import Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
-from .types import BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, MICROS_PER_UNIT, VOID, family, integer_bounds, integer_width, is_scalar_type
+from .types import BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, VOID, family, integer_bounds, integer_width, is_scalar_type
 
 
 DecimalSumState = decimal.DecimalSumState
@@ -56,13 +56,15 @@ class IntegralAverageState:
     minimum: smt.Term
     maximum: smt.Term
     count_bound: int
+    total: smt.Term
 
 
 @dataclass(frozen=True, slots=True)
 class IntegralAverageCertificate:
-    """Node-local cardinality certificate for one completed integral AVG."""
+    """A completed AVG is exact for at most two values or an exactly representable sum."""
 
     count: smt.Term
+    exact_sum: smt.Term = smt.FALSE
 
 
 AverageMetadata: TypeAlias = (
@@ -78,8 +80,8 @@ def average_metadata_terms(
     if isinstance(metadata, DecimalAverageState):
         return (metadata.sum, metadata.count)
     if isinstance(metadata, IntegralAverageState):
-        return (metadata.count, metadata.minimum, metadata.maximum)
-    return (metadata.count,)
+        return (metadata.count, metadata.minimum, metadata.maximum, metadata.total)
+    return (metadata.count, metadata.exact_sum)
 
 
 def decimal_sum_state_terms(
@@ -151,6 +153,7 @@ class Encoder:
         self._stable_pickle = stable_pickle.Kernel(script)
         self._checked_concat_failure: dict[tuple[object, ...], smt.Function] = {}
         self._integral_average: smt.Function | None = None
+        self._rounded_average: smt.Function | None = None
         # Query inputs belong to the database valuation, never to an execution
         # choice. One encoder is shared by both plans and all stage invocations.
         self.parameters: dict[str, Value] = {}
@@ -203,24 +206,34 @@ class Encoder:
         minimum: smt.Term,
         maximum: smt.Term,
         source_type: str = "Int64",
+        total: smt.Term | None = None,
     ) -> smt.Term:
-        """Shared carrier, interpreted exactly only after proving count <= 2."""
-
+        """For >2 contributors the caller must certify every partial sum is exact."""
         if self.binary64 is not None:
-            # The existing domain exclusion still proves count <= 2. Finite
-            # Fixed-width integer casts and their two-term sum cannot overflow binary64; their
-            # runtime sum is independent of the two input/partition orders.
             lower = self.binary64.from_integer(minimum, source_type)
             upper = self.binary64.from_integer(maximum, source_type)
             pair = self.binary64.div(self.binary64.add(lower, upper), floating.literal_bits(0x4000000000000000))
-            return smt.ite(smt.eq(count, smt.ONE), lower.bits, pair.bits)
-        if self._integral_average is None:
-            self._integral_average = self.script.fresh_function(
-                "integral_integer_average_at_most_two",
-                (smt.INT, smt.INT, smt.INT),
-                smt.INT,
-            )
-        return self._integral_average(count, minimum, maximum)
+            small = smt.ite(smt.eq(count, smt.ONE), lower.bits, pair.bits)
+        else:
+            if self._integral_average is None:
+                self._integral_average = self.script.fresh_function(
+                    "integral_integer_average_at_most_two", (smt.INT, smt.INT, smt.INT), smt.INT)
+            small = self._integral_average(count, minimum, maximum)
+        if total is None:
+            return small
+
+        # Use the same small-group carrier even when two plans have different
+        # static bounds on the number of contributors.
+        if self.binary64 is not None:
+            numerator = self.binary64.from_integer(total, "Int64")
+            denominator = self.binary64.from_integer(count, "Uint64")
+            rounded = self.binary64.div(numerator, denominator).bits
+        else:
+            if self._rounded_average is None:
+                self._rounded_average = self.script.fresh_function(
+                    "rounded_integral_average", (smt.INT, smt.INT), smt.INT)
+            rounded = self._rounded_average(total, count)
+        return smt.ite(smt.lt(count, smt.int_value(3)), small, rounded)
 
     def evaluate(
         self,
@@ -403,16 +416,16 @@ class Encoder:
                         right.type,
                     )
                 if expression.kind in {"add", "sub"}:
-                    finite_abs_bound = _decimal_additive_finite_abs_bound(
-                        left,
-                        right,
+                    finite_abs_bound = decimal_additive_finite_abs_bound(
+                        left.decimal_finite_abs_bound,
+                        right.decimal_finite_abs_bound,
                         expression.result_type,
                     )
                 else:
-                    finite_abs_bound = _decimal_integral_arithmetic_finite_abs_bound(
+                    finite_abs_bound = decimal_integral_arithmetic_finite_abs_bound(
                         expression.kind,
-                        left,
-                        right,
+                        left.decimal_finite_abs_bound,
+                        right.type,
                         expression.result_type,
                     )
                 return Value(
@@ -673,13 +686,15 @@ class Encoder:
                 missing = smt.or_(args[0].is_null, smt.not_(self.text_functions[name](*terms)))
                 return Value("Utf8", missing, args[0].value, max_text_bytes=args[0].max_text_bytes)
             if name == "Unicode.ToUpper":
+                if args[0].is_null == smt.TRUE:
+                    return self.null(expression.result_type)
                 # util/charset/wide.cpp maps one code point to one code point.
                 # ASCII stays ASCII. Every other input uses >=2 bytes and its
                 # output uses <=4 bytes. MiniKQL uses ui32 for string length.
                 if args[0].max_text_bytes is None or 2 * args[0].max_text_bytes >= 2**32:
                     raise smt.SmtError("Unicode.ToUpper result size cannot be bounded by ui32")
                 max_bytes = 2 * args[0].max_text_bytes
-                missing = smt.FALSE
+                missing = args[0].is_null
             elif name == "Concat":
                 if any(arg.is_null == smt.TRUE for arg in args):
                     return self.null(expression.result_type)
@@ -1076,52 +1091,49 @@ def _selected_decimal_finite_abs_bound(
     )
 
 
-def _decimal_additive_finite_abs_bound(
-    left: Value,
-    right: Value,
+def decimal_additive_finite_abs_bound(
+    left: int | None,
+    right: int | None,
     result_type: str,
 ) -> int | None:
     """Bound every finite Decimal add/sub result from bounded operands."""
 
-    if (
-        left.decimal_finite_abs_bound is None
-        or right.decimal_finite_abs_bound is None
-    ):
+    if left is None or right is None:
         return None
     decimal_type = decimal.parse_type(result_type)
     assert decimal_type is not None
     return min(
         10**decimal_type.precision - 1,
-        left.decimal_finite_abs_bound + right.decimal_finite_abs_bound,
+        left + right,
     )
 
 
-def _decimal_integral_arithmetic_finite_abs_bound(
+def decimal_integral_arithmetic_finite_abs_bound(
     kind: str,
-    left: Value,
-    right: Value,
+    left: int | None,
+    right_type: str | None,
     result_type: str,
 ) -> int | None:
     """Bound finite Decimal products and quotients with an integral right side."""
 
-    if left.decimal_finite_abs_bound is None or family(right.type) != "int":
+    if left is None or right_type not in INTEGER_TYPES:
         return None
     if kind == "div":
         # Every nonzero integral divisor has absolute value at least one.
         # Rounded division therefore cannot increase the coefficient's
         # magnitude.  A zero divisor and a special left operand produce only
         # Decimal specials, outside the finite-bound contract.
-        return left.decimal_finite_abs_bound
+        return left
 
     assert kind == "mul"
-    right_bounds = integer_bounds(right.type)
+    right_bounds = integer_bounds(right_type)
     decimal_type = decimal.parse_type(result_type)
     assert right_bounds is not None and decimal_type is not None
     right_lower, right_upper = right_bounds
     right_abs_bound = max(abs(right_lower), abs(right_upper - 1))
     return min(
         10**decimal_type.precision - 1,
-        left.decimal_finite_abs_bound * right_abs_bound,
+        left * right_abs_bound,
     )
 
 

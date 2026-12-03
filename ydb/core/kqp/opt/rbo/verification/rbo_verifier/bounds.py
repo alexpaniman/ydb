@@ -1,0 +1,215 @@
+"""Explicit row and value bounds for the shared symbolic input database."""
+
+from dataclasses import dataclass, field
+import re
+from types import MappingProxyType
+from typing import Mapping
+
+from .ir import Table, decode_table_identity
+from .types import STRING_TYPES, integer_bounds
+
+
+@dataclass(frozen=True)
+class FunctionalDependency:
+    table: str
+    columns: tuple[str, ...]
+    dependent: str
+
+
+@dataclass(frozen=True, order=True)
+class KeyRowBound:
+    table: str
+    columns: tuple[str, ...]
+    maximum: int
+
+    def __post_init__(self):
+        if type(self.maximum) is not int or self.maximum < 0:
+            raise ValueError("key row limits must be nonnegative integers")
+
+
+@dataclass(frozen=True)
+class TableRowBounds:
+    default: int
+    caps: Mapping[str, int]
+    integer_ranges: Mapping[tuple[str, str], tuple[int, int]] = field(default_factory=dict)
+    dependencies: tuple[FunctionalDependency, ...] = ()
+    text_byte_limits: Mapping[tuple[str, str], int] = field(default_factory=dict)
+    key_row_bounds: tuple[KeyRowBound, ...] = ()
+
+    def __post_init__(self):
+        if type(self.default) is not int or self.default < 0:
+            raise ValueError("row bound must be a nonnegative integer")
+        if any(type(n) is not int or n < 0 for n in self.caps.values()):
+            raise ValueError("table row caps must be nonnegative integers")
+        object.__setattr__(self, "caps", MappingProxyType({k: min(self.default, v) for k, v in self.caps.items()}))
+        if any(type(n) is not int or not 0 <= n < 2**32 for n in self.text_byte_limits.values()):
+            raise ValueError("text byte limits must fit a Uint32")
+        object.__setattr__(self, "text_byte_limits", MappingProxyType(dict(self.text_byte_limits)))
+        intervals = {}
+        for key, (low, high) in self.integer_ranges.items():
+            if type(low) is not int or type(high) is not int or high < low:
+                raise ValueError("integer ranges require inclusive integer endpoints in ascending order")
+            intervals[key] = (low, high)
+        object.__setattr__(self, "integer_ranges", MappingProxyType(intervals))
+
+
+RowBound = int | TableRowBounds
+
+
+def table_rows(bound: RowBound, table: Table) -> int:
+    if isinstance(bound, TableRowBounds):
+        return bound.caps.get(table.derived_from or table.name, bound.default)
+    return bound
+
+
+def bound_json(bound: RowBound) -> dict:
+    if isinstance(bound, TableRowBounds):
+        result = {"row_bound": bound.default}
+        if bound.caps or not (bound.integer_ranges or bound.dependencies or bound.text_byte_limits or bound.key_row_bounds):
+            result["table_row_bounds"] = dict(bound.caps)
+        if bound.integer_ranges:
+            result["integer_ranges"] = [
+                {"table": table, "column": column, "min": low, "max": high}
+                for (table, column), (low, high) in sorted(bound.integer_ranges.items())
+            ]
+        if bound.text_byte_limits:
+            result["max_text_bytes"] = [{"table": table, "column": column, "max": n}
+                                        for (table, column), n in sorted(bound.text_byte_limits.items())]
+        if bound.key_row_bounds:
+            result["key_row_bounds"] = [{"table": k.table, "columns": list(k.columns), "max": k.maximum}
+                                        for k in bound.key_row_bounds]
+        if bound.dependencies:
+            result["functional_dependencies"] = [
+                {"table": d.table, "columns": list(d.columns), "determines": d.dependent}
+                for d in bound.dependencies
+            ]
+        return result
+    return {"row_bound": bound}
+
+
+def column_integer_range(bound: RowBound, table: Table, column: str) -> tuple[int, int] | None:
+    if isinstance(bound, TableRowBounds):
+        return bound.integer_ranges.get((table.derived_from or table.name, column))
+    return None
+
+
+def column_text_limit(bound: RowBound, table: Table, column: str) -> int | None:
+    if isinstance(bound, TableRowBounds):
+        return bound.text_byte_limits.get((table.derived_from or table.name, column))
+    return None
+
+
+def table_dependencies(bound: RowBound, table: Table) -> tuple[FunctionalDependency, ...]:
+    if isinstance(bound, TableRowBounds):
+        return tuple(d for d in bound.dependencies if d.table == (table.derived_from or table.name))
+    return ()
+
+
+def table_key_row_bounds(bound: RowBound, table: Table) -> tuple[KeyRowBound, ...]:
+    if isinstance(bound, TableRowBounds):
+        return tuple(k for k in bound.key_row_bounds if k.table == (table.derived_from or table.name))
+    return ()
+
+
+def resolve_table_bounds(default: int, specifications: list[str], tables, integer_ranges=(), dependencies=(),
+                         text_byte_limits=(), key_row_bounds=()) -> TableRowBounds:
+    aliases = {}
+    catalog = {}
+    for table in tables:
+        aliases.setdefault(table.name, set()).add(table.name)
+        catalog[table.name] = table
+        try:
+            identity = decode_table_identity(table.name)
+        except ValueError:
+            continue
+        if not identity["sys_view"]:
+            aliases.setdefault(identity["path"], set()).add(table.name)
+
+    def base_table(name, option):
+        matches = aliases.get(name, set())
+        if len(matches) != 1:
+            raise ValueError(f"{option} references an unknown or ambiguous table {name!r}")
+        table_id, = matches
+        table = catalog[table_id]
+        if table.derived_from is not None:
+            raise ValueError(f"{option} must name the base table of index {name!r}")
+        return table
+
+    caps = {}
+    for specification in specifications:
+        name, sep, count = specification.rpartition("=")
+        if not name or not sep or not count.isascii() or not count.isdecimal():
+            raise ValueError("--table-rows requires TABLE=NONNEGATIVE_INTEGER")
+        table_id = base_table(name, "--table-rows").name
+        if table_id in caps:
+            raise ValueError(f"--table-rows repeats table {name!r}")
+        caps[table_id] = int(count)
+    intervals = {}
+    for specification in integer_ranges:
+        qualified, _, interval = specification.rpartition("=")
+        table_name, _, column = qualified.rpartition(".")
+        match = re.fullmatch(r"(-?[0-9]+)\.\.(-?[0-9]+)", interval)
+        if not table_name or not column or not match:
+            raise ValueError("--integer-range requires TABLE.COLUMN=MIN..MAX")
+        table = base_table(table_name, "--integer-range")
+        declaration = table.column_map().get(column)
+        limits = integer_bounds(declaration.type) if declaration is not None else None
+        if limits is None:
+            raise ValueError(f"--integer-range requires a declared integer column, got {qualified!r}")
+        low, high = map(int, match.groups())
+        if not limits[0] <= low <= high < limits[1]:
+            raise ValueError(f"--integer-range for {qualified!r} must be an inclusive interval within {declaration.type}")
+        key = table.name, column
+        if key in intervals:
+            raise ValueError(f"--integer-range repeats column {qualified!r}")
+        intervals[key] = low, high
+    text_limits = {}
+    for specification in text_byte_limits:
+        qualified, _, width = specification.rpartition("=")
+        name, _, column = qualified.rpartition(".")
+        if not name or not column or not re.fullmatch(r"[0-9]+", width):
+            raise ValueError("--max-text-bytes requires TABLE.COLUMN=BYTES")
+        table = base_table(name, "--max-text-bytes")
+        declaration = table.column_map().get(column)
+        if declaration is None or declaration.type not in STRING_TYPES:
+            raise ValueError(f"--max-text-bytes requires a String or Utf8 column, got {qualified!r}")
+        key = table.name, column
+        if key in text_limits:
+            raise ValueError(f"--max-text-bytes repeats column {qualified!r}")
+        text_limits[key] = int(width)
+    key_limits = {}
+    for specification in key_row_bounds:
+        qualified, _, maximum = specification.rpartition("=")
+        name, _, names = qualified.rpartition(":")
+        columns = tuple(sorted(names.split(",")))
+        if not name or not all(columns) or not re.fullmatch(r"[0-9]+", maximum):
+            raise ValueError("--max-key-rows requires TABLE:COLUMN[,COLUMN...]=N")
+        table = base_table(name, "--max-key-rows")
+        declared = table.column_map()
+        if len(set(columns)) != len(columns) or any(
+                c not in declared or (integer_bounds(declared[c].type) is None and declared[c].type not in STRING_TYPES)
+                for c in columns):
+            raise ValueError("--max-key-rows requires distinct integer, String or Utf8 columns")
+        key = table.name, columns
+        if key in key_limits:
+            raise ValueError(f"--max-key-rows repeats key {qualified!r}")
+        key_limits[key] = KeyRowBound(table.name, columns, int(maximum))
+    resolved = set()
+    for specification in dependencies:
+        source, _, dependent = specification.rpartition("=")
+        name, _, determinants = source.rpartition(":")
+        columns = tuple(sorted(determinants.split(",")))
+        if not name or not all(columns) or not dependent:
+            raise ValueError("--determines requires TABLE:COLUMN[,COLUMN...]=COLUMN")
+        if dependent in columns or len(set(columns)) != len(columns):
+            raise ValueError("--determines requires distinct column names")
+        table = base_table(name, "--determines")
+        declared = table.column_map()
+        if any(c not in declared or integer_bounds(declared[c].type) is None for c in (*columns, dependent)):
+            raise ValueError(f"--determines requires declared integer columns, got {specification!r}")
+        dependency = FunctionalDependency(table.name, columns, dependent)
+        if dependency in resolved:
+            raise ValueError(f"--determines repeats dependency {specification!r}")
+        resolved.add(dependency)
+    return TableRowBounds(default, caps, intervals, tuple(sorted(resolved, key=lambda d: (d.table, d.columns, d.dependent))),
+                          text_limits, tuple(sorted(key_limits.values())))

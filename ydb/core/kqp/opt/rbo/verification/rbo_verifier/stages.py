@@ -15,6 +15,7 @@ from .ir import (
     Snapshot,
     Stage,
     StageEdge,
+    column_shard_routes,
     stage_input_slots,
     stage_task_counts,
 )
@@ -34,7 +35,7 @@ from .relation import (
     single,
 )
 from .scalar import Encoder as ScalarEncoder, Value
-from .types import DOUBLE, family
+from .types import DOUBLE, shuffle_key_type
 from .value_transport import ValueTransportError, merge_exclusive_values
 
 
@@ -72,16 +73,13 @@ class Router:
         return self._sources[key]
 
     def hash_task(self, edge: StageEdge, row: Row) -> smt.Term:
-        values = tuple(row.values[key] for key in edge.keys)
         assert edge.hash_function is not None
-        # String and Utf8 have the same raw-byte hash in MiniKQL.  Sharing the
-        # symbolic function is required when comparison-compatible cross-type
-        # keys carry the same bytes through independently typed plans.
-        key_types = tuple(
-            "String/Utf8" if family(value.type) == "string" else value.type
-            for value in values
-        )
-        key = (edge.hash_function, key_types)
+        return self.key_task(edge.hash_function, edge.keys, row)
+
+    def key_task(self, hash_function: str, keys: tuple[str, ...], row: Row) -> smt.Term:
+        values = tuple(row.values[key] for key in keys)
+        key_types = tuple(shuffle_key_type(hash_function, value.type) for value in values)
+        key = (hash_function, key_types)
         function = self._hashes.get(key)
         arguments = tuple(
             term
@@ -90,7 +88,7 @@ class Router:
         )
         if function is None:
             function = self.script.fresh_function(
-                f"{edge.hash_function}:task",
+                f"{hash_function}:task",
                 tuple(term.sort for term in arguments),
                 smt.BOOL,
             )
@@ -132,6 +130,12 @@ class Evaluator:
             raise StageError("an evaluator context may only be shared by one snapshot")
         self._context = _context
         self.schemas = _context.schemas
+        routes = column_shard_routes(snapshot, self.schemas)
+        # Each scan has its own shard-to-task placement. Only the matching
+        # shuffle inherits its mapping through the executor's Map input.
+        self.shard_routers = {source: Router(router.script) for source, _ in routes.values()}
+        self.shard_keys = {source: keys for source, keys in routes.values()}
+        self.shuffle_routers = {edge: self.shard_routers[source] for edge, (source, _) in routes.items()}
         self.task_counts = stage_task_counts(snapshot)
         self.stages = self.graph.stage_map()
         self.nodes = _context.nodes
@@ -258,7 +262,10 @@ class Evaluator:
         def source_partition(relation: Relation, task_index: int) -> Relation:
             rows = []
             for slot, row in enumerate(relation.rows):
-                task = self.router.source_task(scan.table, slot)
+                if stage.id in self.shard_keys:
+                    task = self.shard_routers[stage.id].key_task("ColumnShardHashV1", self.shard_keys[stage.id], row)
+                else:
+                    task = self.router.source_task(scan.table, slot)
                 belongs = smt.not_(task) if task_index == 0 else task
                 rows.append(
                     Row(
@@ -285,11 +292,12 @@ class Evaluator:
             )
             for task in range(TASKS)
         )
-        if scan.pushed_limit is not None:
+        items_limit = scan.column_items_limit
+        if items_limit is not None:
             scan_partitions = tuple(
                 limit_family(
                     partition,
-                    scan.pushed_limit,
+                    items_limit,
                     None,
                     self.scalar.script,
                     f"{self.choice_scope}stage:{stage.id}:task:{task}:scan:{scan.id}:pushed_limit",
@@ -345,11 +353,12 @@ class Evaluator:
                 return Partitions((family,))
             if tasks != TASKS:
                 raise StageError("hash shuffle exceeds the two-task bound")
+            router = self.shuffle_routers[edge.id] if edge.hash_function == "ColumnShardHashV1" else self.router
 
             def hash_partition(relation: Relation, task_index: int) -> Relation:
                 rows = []
                 for row in relation.rows:
-                    task = self.router.hash_task(edge, row)
+                    task = router.hash_task(edge, row)
                     belongs = smt.not_(task) if task_index == 0 else task
                     rows.append(
                         Row(
@@ -433,7 +442,7 @@ class Evaluator:
                     edge.order,
                     tuple(groups),
                     self.scalar.script,
-                    f"merge:{edge.id}",
+                    f"{self.choice_scope}merge:{edge.id}",
                 ),
             ))
         raise AssertionError(f"unknown connection kind {edge.kind!r}")
