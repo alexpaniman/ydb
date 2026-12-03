@@ -370,6 +370,29 @@ These observations establish variation across executions. Whether either
 optimizer excludes an outcome admitted by the other remains open.
 [Input-group checks and commands](native_adapter/README.md#checking-the-integers-reaching-avg)
 
+### Real ClickBench fixture widths and a 16-row Q4 rounding replay
+
+The 100,000 records in the checked-in ClickBench fixture have URLs up to
+500 bytes and ResolutionWidth in 0 through 6,607. Python and the SQLite CSV
+importer independently reproduced these measurements. Under those two column
+bounds, 38 of the 39 captured queries verify through a trillion rows per
+table. The unrestricted count at that bound is 32. Q28 verifies through
+18,014,398,509,482 rows with the URL bound alone. Q3 verifies through
+1,363,281,255,448 with the resolution width range alone.
+
+On the first 16 complete records of the same fixture, two paired executions of
+the original Q4 differed by 64 (eight binary64 steps). The first pair returned
+54,675,732,684,487,808 in legacy and 54,675,732,684,487,744 in new RBO. The
+repeat returned 54,675,732,684,487,744 and 54,675,732,684,487,680 respectively.
+Both modes varied with execution order. Each scan saw 16 rows and the final
+aggregate consumed five or six partial states. A third paired replay differed by 192
+(24 binary64 steps). On the first eight records, two pairs agreed and a
+third differed by one binary64 step. The three-row selection and first four
+records agreed in both paired comparisons.
+The 32-, 64- and 1,024-row prefixes also produced differences. The offline
+checker found unequal arithmetic reductions of the complete 100,000-row UserID
+histogram. [Native replay](runtime_ut/README.md#clickbench-q4-on-the-checked-in-fixture)
+
 ## Three finite Decimal values change HAVING membership
 
 Let M be the largest finite Decimal(35,0), $10^{35}-1$. The three rows

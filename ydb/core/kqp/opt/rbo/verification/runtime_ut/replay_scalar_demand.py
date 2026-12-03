@@ -1,6 +1,8 @@
 """Replay a small input and its control in both optimizer modes."""
 
 import argparse
+import csv
+from itertools import islice
 import json
 from pathlib import Path
 import re
@@ -46,7 +48,36 @@ COLUMN_LIMITS = {
 VARIANCE_CASES = ("constant_variance", "constant_variance_frontier")
 
 
+def clickbench_q4_inputs(count):
+    schema = (BENCHMARK / "schema/clickbench.sql").read_text()
+    fields = re.findall(r"^\s+(\w+)\s+(\w+)\s+NOT NULL", schema, flags=re.MULTILINE)
+    schema = schema.replace("\n);", "\n) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=16);")
+    query = "PRAGMA YqlSelect = 'force';\n" + (BENCHMARK / "yql-clickbench/q4.yql").read_text()
+
+    def literal(scalar_type, value):
+        if scalar_type in {"String", "Bytes"}:
+            # Latin-1 maps CSV bytes one-to-one, including invalid UTF-8.
+            payload = (chr(b) if 32 <= b < 127 and b not in (34, 92) else f"\\x{b:02x}" for b in value.encode("latin-1"))
+            return '"' + "".join(payload) + '"'
+        if scalar_type == "Timestamp":
+            return f'Timestamp("{value.replace(" ", "T")}Z")'
+        if scalar_type == "Date":
+            return f'Date("{value}")'
+        return str(int(value)) + {"Int16": "s", "Int32": "", "Int64": "l"}[scalar_type]
+
+    fixture = ROOT / "ydb/tests/functional/clickbench/data/hits.csv"
+    with fixture.open(encoding="latin-1", newline="") as stream:
+        rows = ["(" + ",".join(literal(t, v) for (_, t), v in zip(fields, row, strict=True)) + ")"
+                for row in islice(csv.reader(stream, strict=True), count)]
+    if len(rows) != count:
+        raise ValueError(f"expected {count} ClickBench fixture rows")
+    seed = "UPSERT INTO hits (" + ", ".join(name for name, _ in fields) + ") VALUES\n" + ",\n".join(rows) + ";"
+    return schema, query, seed
+
+
 def inputs(case, count):
+    if case == "clickbench_q4":
+        return clickbench_q4_inputs(count)
     if case in VARIANCE_CASES:
         schema = ("CREATE TABLE samples (id Int64 NOT NULL, v Int64 NOT NULL, grp Int32 NOT NULL, "
                   "seq Int32 NOT NULL, PRIMARY KEY (id)) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=16);")
@@ -183,6 +214,9 @@ def replay(work, case, count, new_rbo):
     if len(bodies) != expected_sets or not all(body.startswith("columns {") for body in bodies):
         raise RuntimeError(f"incomplete query response in {out / 'rows.txt'}")
     result = {"rows_per_result": [len(re.findall(r"^rows \{", body, re.MULTILINE)) for body in bodies]}
+    if case == "clickbench_q4":
+        mean, = re.findall(r"double_value: (\S+)", rows)
+        result["mean_binary64"] = float(mean).hex()
     if case in COLUMN_LIMITS and COLUMN_LIMITS[case][0]:
         result["ids"] = [int(value) for value in re.findall(r"int64_value: (-?\d+)", rows)]
     if case in VARIANCE_CASES:
@@ -194,10 +228,13 @@ def replay(work, case, count, new_rbo):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=(*DATES, *GENERATED, *SIGNED_ZERO, *COLUMN_LIMITS, "top_payload", "q58_filtered",
-                                         "membership_limit_zero", *VARIANCE_CASES))
+                                         "membership_limit_zero", "clickbench_q4", *VARIANCE_CASES))
     parser.add_argument("--work", type=Path, required=True, help="directory for fresh run subdirectories")
     args = parser.parse_args()
-    for count in ((3, 4) if args.case in VARIANCE_CASES else (1, 2)):
+    counts = (3, 4) if args.case in VARIANCE_CASES else (1, 2)
+    if args.case == "clickbench_q4":
+        counts = (8, 16)
+    for count in counts:
         for new in (False, True):
             result = replay(args.work.resolve(), args.case, count, new)
             print(json.dumps({"case": args.case, "inner_rows": count, "new_rbo": new, **result}), flush=True)
