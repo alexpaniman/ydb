@@ -422,6 +422,32 @@ keys spanning different assignments to the date keys, the first two new
 RBO result sizes were 9 and 8. The legacy sizes were 12 and 17. Replacing
 505 with 494 gave two empty results in both configurations. [Eight-row positive fixture](runtime_ut/tpcds_q39_positive_threshold_seed.yql)
 
+Six inventory rows also change membership in the **second** result. Item 101
+has April quantities 7, 423, 91 and 7, and May quantities 1 and 10. Its
+exact April mean is 132 and its exact sample deviation is 198. Binary64
+aggregation can produce April coefficients of 1.4999999999999998, 1.5 or
+1.5000000000000002. Only the last passes the second statement's strict
+`inv1.cov > 1.5` filter. Z3 confirmed reductions producing each value.
+In a native replay, shuffle elimination enabled returned one row in both
+statements. Disabled and legacy each returned one row in the first
+statement and zero in the second. The first statement returned exactly
+1.5 in all three runs. Each statement computes its own aggregate.
+[Six-row second-result fixture](runtime_ut/tpcds_q39_second_threshold_seed.yql)
+
+With 256 item keys at this boundary, two runs per configuration retained
+26 and 21 of them with shuffle elimination enabled, 35 and 37 with it
+disabled, and 48 and 34 with legacy. All runs agreed on the 64 control keys.
+For nullable integer quantities from 0 to 1,000 and at most five inventory
+rows, all reduction orders give the same keys in both results. A key
+qualifying in both months then has two or three contributors per month.
+With three, at fixed integer sum
+`S` the exact sample variance increases with the integer sum of squares
+`Q` as `(3Q − S²) / 6`. Checking the adjacent square sums with outward
+rounding and all attainable equalities (790 triples at 1 and 20 at 1.5)
+fixes both comparisons. The projected coefficients can still vary at five
+rows. The six-row fixture reaches the first possible membership change in
+this domain.
+
 The manual replay saves both physical plans, result sets and engine logs. It
 uses the benchmark's query and column definitions. [Replay instructions](runtime_ut/README.md#tpc-ds-shuffle-elimination)
 
