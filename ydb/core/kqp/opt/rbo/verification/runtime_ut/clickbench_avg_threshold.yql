@@ -1,0 +1,2 @@
+PRAGMA YqlSelect = 'force';
+SELECT AVG(UserID * 1099511627776l + 1l) AS mean FROM `/Root/hits` HAVING AVG(UserID * 1099511627776l + 1l) > 0.0;

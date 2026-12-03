@@ -98,6 +98,12 @@ python3 ydb/core/kqp/opt/rbo/verification/runtime_ut/replay_tpcds_shuffle.py q17
   /tmp/tpcds-q17-replay
 ```
 
+The same runner accepts `clickbench-avg-threshold` to replay the generated
+three-row ClickBench query on 16 shards. It records full plans, results and
+row counts for both shuffle configurations. Repeated executions can give
+different outcomes on the same input.
+[Query and observed results](../FINDINGS.md#three-clickbench-rows-change-having-membership)
+
 Choose `q13`, `q17` or `q39`. The replay exits with status 1 when both queries
 succeed and their full results differ. An execution error raises an exception.
 
