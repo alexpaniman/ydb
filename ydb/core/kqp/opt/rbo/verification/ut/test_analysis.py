@@ -7,7 +7,7 @@ from unittest.mock import patch
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import analysis, relation, smt, stages, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Limit, Plan, Project, Projection, Scan, ScanColumn,
-    Snapshot, Stage, StageEdge, StageGraph, StageOutput, Table, UnionAll, UnionInput,
+    Snapshot, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, Table, UnionAll, UnionInput,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 
@@ -26,6 +26,54 @@ def _snapshot(*, staged=False):
 
 
 class AnalyzedPlanTest(unittest.TestCase):
+    def test_logical_result_order_matches_evaluated_bags_and_sequences(self):
+        base = _snapshot()
+        scan, keep = base.plan.nodes
+        x = "a.k"
+        sort = Sort("sorted", scan.id, (SortOrder(x, True, True),), None, "undefined")
+        count = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        union = UnionAll("union", (UnionInput(scan.id, (x,)), UnionInput(scan.id, (x,))), (x,), True)
+        rank = Expr("window_rank", result_type="Uint64", nullable=False, partition_by=(),
+                    window_name="r", execution_order=0, order_by=sort.order, window_frame="rows_unbounded_preceding_current_row")
+        window = Project("rank", sort.id, (Projection("r", rank),), False)
+        group = Aggregate("group", sort.id, (x,), (), "undefined", False)
+        cases = (
+            ((scan, keep), x, False),
+            ((scan, union), x, True),
+            ((scan, replace(union, ordered=False)), x, False),
+            ((scan, sort, replace(keep, input=sort.id)), x, True),
+            ((scan, sort, group), x, False),
+            ((scan, sort, window), "r", False),
+        )
+        for nodes, output, ordered in cases:
+            for bound in (0, 2):
+                limit = Limit("take", nodes[-1].id, count, None, "undefined")
+                plan = Plan((*nodes, limit), limit.id, (output,), ())
+                snapshot = replace(base, plan=plan)
+                with self.subTest(root=nodes[-1], bound=bound):
+                    facts = analysis.analyze_snapshot(snapshot)
+                    script = smt.Script()
+                    evaluated = relation.Evaluator(snapshot, relation.Database(snapshot, bound, script),
+                                                   Encoder(script), _context=facts).root()
+                    self.assertEqual(evaluated.sequence, ordered)
+                    self.assertEqual(facts.logical_result_ordered(), evaluated.sequence)
+                    self.assertFalse(analysis.analyze_snapshot(replace(snapshot, unordered_result=True)).logical_result_ordered())
+        with self.assertRaisesRegex(analysis.AnalysisError, "logical snapshot"):
+            analysis.analyze_snapshot(_snapshot(staged=True)).logical_result_ordered()
+
+    def test_separate_aggregate_observation_needs_no_symbolic_rows(self):
+        base = _snapshot()
+        scan, keep = base.plan.nodes
+        group = Aggregate("groups", scan.id, ("a.k",), (), "undefined", False)
+        anchor = replace(base, plan=Plan((scan, group), group.id, base.plan.output, ()))
+        # A separate anchor specifies how the pair is observed. Its grouping
+        # and its rows contribute nothing to the equivalence obligation.
+        with patch.object(verify, "Database", side_effect=AssertionError("allocated input rows")):
+            problem = verify.build_transformation_pair_problem(
+                base, replace(base, plan=replace(base.plan, nodes=(scan,), root=scan.id)),
+                10**18, observation_snapshot=anchor)
+        self.assertEqual((problem.observation_kind, problem.proof_method), ("bag", "logical_bag_congruence"))
+
     def test_limit_fanout_ignores_only_cardinality_certified_takes(self):
         base = _snapshot()
 

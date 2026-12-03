@@ -194,7 +194,12 @@ uninterpreted in the original plan. Both compared plans still undergo full
 translation. The verifier checks the original catalog, output names, types,
 nullability and external parameter declarations against the pair. An explicit
 unordered-result flag selects bag comparison while preserving the rows selected
-by LIMIT. Other original plan shapes use the complete logical evaluator.
+by LIMIT. For a fully lowered logical original, the verifier reads the same
+observation from its validated result operators without allocating input rows.
+Sort and ordered UnionAll produce sequences. Filters and limits retain their
+input's ordering contract. A logical Window, rank or ROWS calculation drops
+the public sequence even when its input is sorted. This analysis supplies only
+the observation. Proving a rewrite still requires comparing the two plans.
 
 The ordinary endpoint verifier rejects these logical-only final snapshots. An
 adjacent transformation proof is not a proof of the full optimizer pipeline.
