@@ -255,7 +255,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                     if isinstance(definition, ResultObservation):
                         observation_metadata["observation_source"] = "native_terminal_sort"
                     observation_options["observation_snapshot"] = definition
-                    if native_context_prover is not None and digests["before"] != digests["after"]:
+                    if native_context_prover is not None:
                         observation_options["native_context_prover"] = lambda: native_context_prover(
                             options.before, options.after, digests)
                 observation_metadata["native_structure_sha256"] = digests

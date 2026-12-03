@@ -89,8 +89,8 @@ singleton is already a valid counterexample. Receipts for this method record
 require other proof methods. A row-local original query also establishes a bag
 observation directly, which allows existing structural proofs to run at large bounds.
 
-The `native_constant_context` proof checks a constant fold in its original
-logical program. It matches the operator graph, output fields, subplan
+The `native_expression_congruence` proof compares the executable logical
+programs and permits closed scalar substitutions. It matches the operator graph, output fields, subplan
 consumers, expression sharing and lambda bindings. A changed value operand
 must be closed and total. Both sides must have the same type, nullability,
 NULL status and value under the scalar encoder. This can establish equality

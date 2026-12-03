@@ -249,7 +249,7 @@ class UdfCalls:
         return Scalar({"kind": "is_nan_double" if result == "Bool" else "sqrt_double", "arg": operand(src).expression,
                        "type": result, "nullable": False}, result, False)
 
-    def shifted_date(self, source, handler, operand):
+    def calendar_shift_operands(self, source, handler):
         name = self.name(source)
         require(name in {"DateTime2.ShiftMonths", "DateTime2.ShiftYears"}, "unsupported calendar resource producer")
         split, amount = self.application(source, name, (TM, "Int32"), TM + "?", user=("Date", "Int32"))
@@ -260,6 +260,10 @@ class UdfCalls:
             _value_type(lam, "Date")
         arg, = self.application(body, "DateTime2.MakeDate", (TM,), "Date", blocks=True)
         require(arg == bound["id"], "MakeDate must consume the shifted resource")
+        return name, day, amount
+
+    def shifted_date(self, source, handler, operand):
+        name, day, amount = self.calendar_shift_operands(source, handler)
         day, amount = operand(day).expression, operand(amount).expression
         require(day["kind"] == amount["kind"] == "literal", "calendar shifts require literal dates and offsets")
         original = EPOCH + timedelta(days=day["value"])
