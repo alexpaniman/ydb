@@ -240,8 +240,17 @@ join predicates require the selected BlockHashJoin implementation. The reader
 also checks each Replicate stage output against the producer port index.
 
 Use `--row-bounds 1 2 4 10 1000000` in place of `--rows 1000` to check a
-series of bounds on the same capture. The command loads the native plans once
-and checks the largest bound first. A proof covers every database within its
+series of bounds on the same Final capture or a transformation pair. For a
+rule pair, supply the original observation along with both snapshots.
+
+```bash
+python3 -m native_adapter verify before.json after.json --observation initial.json \
+  --row-bounds 2 1000000 1000000000000000000 --solver /path/to/z3
+```
+
+The command pins the admitted inputs and checks the largest bound first.
+Each transformation-pair result identifies the before, after and observation
+archives by digest once all three have loaded. A proof covers every database within its
 bound, so smaller requested bounds can cite that result with
 `implied_by_row_bound`. A decoded counterexample also refutes larger
 requested bounds on the same capture. A larger unresolved check can cite it
