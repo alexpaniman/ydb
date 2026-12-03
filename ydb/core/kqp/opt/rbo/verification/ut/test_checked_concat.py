@@ -1033,6 +1033,19 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
                 with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
                     verifier._check_checked_concat_eager_bound(cross, bound)
 
+        # Each return can match two customers, even when the customer
+        # table is large. Fifty returns fit the limit under this reverse cap.
+        for returns in (50, 51):
+            bound = TableRowBounds(10**18, {**caps, "T1": returns},
+                                   key_row_bounds=(KeyRowBound("T0", ("id",), 2),))
+            if returns == 50:
+                verifier._check_checked_concat_eager_bound(joined, bound)
+            else:
+                with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
+                    verifier._check_checked_concat_eager_bound(joined, bound)
+            with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
+                verifier._check_checked_concat_eager_bound(cross, bound)
+
     def test_unknown_producer_spine_fails_closed(self):
         raw = _logical_snapshot()
         raw["plan"]["nodes"].insert(
