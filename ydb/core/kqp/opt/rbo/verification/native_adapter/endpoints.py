@@ -54,6 +54,7 @@ def load_capture(path, load_endpoint):
 
 def check_input_condition(arguments, load_endpoint, *, scalar_lookups, exact_avg_inputs=False):
     from rbo_verifier.bounds import bound_json, resolve_table_bounds
+    from rbo_verifier.integral_average import AVG_INPUT_CONDITION
     from rbo_verifier.bundle import _union_catalog, verify_average_inputs, verify_group_bound, verify_scalar_lookup_bound
     from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions
     from rbo_verifier.stages import TASKS
@@ -70,7 +71,7 @@ def check_input_condition(arguments, load_endpoint, *, scalar_lookups, exact_avg
     if scalar_lookups:
         report = {"scope": "buffered_results_with_initial_scalar_lookup_limit", "max_initial_scalar_rows": 1}
     elif exact_avg_inputs:
-        report = {"scope": "buffered_results_with_initial_avg_inputs", "input_condition": "integral_avg_group_v1"}
+        report = {"scope": "buffered_results_with_initial_avg_inputs", "input_condition": AVG_INPUT_CONDITION}
     else:
         report = {"scope": "buffered_results_with_initial_group_limit", "max_initial_group_rows": options.max_group_rows}
     report.update(row_bound=options.rows, task_bound=TASKS)

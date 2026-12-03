@@ -1,8 +1,12 @@
 """Sufficient input bounds for order-independent native integral AVG."""
 
 from collections import Counter
+from itertools import product
 
 from .types import INTEGER_TYPES, integer_bounds
+
+
+AVG_INPUT_CONDITION = "integral_avg_final_mean_v2"
 
 
 def integral_average_input(trait):
@@ -22,35 +26,91 @@ def rounded_integer(value):
     return lower * unit
 
 
-def _stable_subbag_sums(values):
-    """Every subbag must have a single possible binary64 sum."""
-    sums = [0] * (1 << len(values))
-    for mask in range(1, len(sums)):
-        first = mask & -mask
-        if mask == first:
-            sums[mask] = values[first.bit_length() - 1]
+def _rounded_mean_units(total, count):
+    """Return the rounded binary64 mean in units of 2**-116, using integer arithmetic."""
+    # The smallest nonzero magnitude is at least 1/2**64. Its binary64
+    # spacing is 2**-116. Every possible mean is on this fixed-point grid.
+    denominator = rounded_integer(count)
+    scaled = total << 116
+    unit = 1 << max(0, (abs(scaled) // denominator).bit_length() - 53)
+    divisor = unit * denominator
+    lower, remainder = divmod(scaled, divisor)
+    if 2 * remainder > divisor or (2 * remainder == divisor and lower % 2):
+        lower += 1
+    return lower * unit
+
+
+def _stable_reductions(counts, zeros, subbag_row_limit):
+    """Compute attainable extrema over ordered additions, compressed by equal leaves."""
+    # Across all subbags, a value with m copies has (m+1)(m+2)/2
+    # assignments to a left child, a right child and the unused copies.
+    work = 1
+    for copies in counts.values():
+        work *= (copies + 1) * (copies + 2) // 2
+        if work > 8192:
+            return None, None
+
+    values = tuple(counts)
+    full = tuple(counts.values())
+    empty = (0,) * len(full)
+    bounds = {}
+    unique_sums = True
+    for bag in product(*(range(n + 1) for n in full)):
+        size = sum(bag)
+        if size == 0 or (subbag_row_limit is not None and size > subbag_row_limit):
             continue
-        # Every binary tree splits at the root. Put the first leaf on
-        # the right to visit each unordered bipartition precisely once.
-        rest = mask ^ first
-        sums[mask] = rounded_integer(sums[first] + sums[rest])
-        left = (rest - 1) & rest
-        while left:
-            if rounded_integer(sums[left] + sums[mask ^ left]) != sums[mask]:
-                return False
-            left = (left - 1) & rest
-    return True
+        if size == 1:
+            value = values[bag.index(1)]
+            bounds[bag] = (value, value)
+            continue
+
+        low = high = None
+        for left in product(*(range(n + 1) for n in bag)):
+            if left == empty or left == bag:
+                continue
+            right = tuple(n - k for n, k in zip(bag, left))
+            if left > right:
+                continue
+            left_low, left_high = bounds[left]
+            right_low, right_high = bounds[right]
+            lo, hi = left_low + right_low, left_high + right_high
+            low = lo if low is None else min(low, lo)
+            high = hi if high is None else max(high, hi)
+        # Rounded addition is monotone. Each extremum is attainable by
+        # composing the corresponding child trees at this split.
+        low, high = rounded_integer(low), rounded_integer(high)
+        bounds[bag] = low, high
+        if low == high:
+            continue
+        unique_sums = False
+        if subbag_row_limit is not None:
+            # Zeros change the denominator alone. A power-of-two count
+            # preserves distinct sums exactly and rules out the certificate.
+            last_count = min(size + zeros, subbag_row_limit)
+            if (1 << (size - 1).bit_length()) <= last_count:
+                return None, None
+            denominators = range(size, last_count + 1)
+        elif bag == full:
+            denominators = (size + zeros,)
+        else:
+            continue
+        if any(_rounded_mean_units(low, n) != _rounded_mean_units(high, n) for n in denominators):
+            return None, bounds[bag] if bag == full else None
+    extrema = bounds.get(full)
+    if unique_sums:
+        return "stable_subbag_sums", extrema
+    method = "stable_subbag_means" if subbag_row_limit is not None else "stable_group_mean"
+    return method, extrema
 
 
-def group_profile(source_type, runs, *, compare_reductions=False):
-    """Check a group's (integer or NULL, multiplicity) pairs in one pass."""
+def group_profile(source_type, runs, *, compare_reductions=False, subbag_row_limit=None):
+    """Check one actual AVG group or every subbag allowed by SQL multiplicity bounds."""
     domain = integer_bounds(source_type)
     if domain is None:
         raise ValueError("the AVG source must be an integer type")
     count = nonzero = positive = negative = combined_bits = 0
     least_positive = least_negative = None
-    small_values = []
-    counts = Counter() if compare_reductions else None
+    counts = Counter()
     for value, copies in runs:
         if type(copies) is not int or copies < 0:
             raise ValueError("multiplicities must be nonnegative integers")
@@ -64,14 +124,13 @@ def group_profile(source_type, runs, *, compare_reductions=False):
         converted = rounded_integer(value)
         if counts is not None:
             counts[converted] += copies
+            # Either condition alone exceeds the reduction search budget.
+            # Diagnostics still need the complete histogram for their examples.
+            if not compare_reductions and (len(counts) > 8 or counts[converted] > 126):
+                counts = None
         amount = abs(converted)
         combined_bits |= amount
         nonzero += copies
-        if small_values is not None:
-            if nonzero <= 8:
-                small_values.extend([converted] * copies)
-            else:
-                small_values = None
         if value > 0:
             positive += amount * copies
             least_positive = amount if least_positive is None else min(least_positive, amount)
@@ -86,19 +145,26 @@ def group_profile(source_type, runs, *, compare_reductions=False):
     # can be a proper subtree. The root may round once in either plan.
     upper = (positive - (least_positive or 0) if not negative else positive) // scale
     lower = (negative - (least_negative or 0) if not positive else negative) // scale
-    method = None
-    if count < 1 << 64:
+    method = extrema = None
+    members = count if subbag_row_limit is None else min(count, subbag_row_limit)
+    if members < 1 << 64:
         if nonzero <= 2:
             method = "at_most_two_nonzero"
         elif max(upper, lower) <= 1 << 53:
             method = "proper_subtotal_bound"
-        elif small_values is not None and _stable_subbag_sums(small_values):
-            method = "stable_subbag_sums"
-    result = {"source_type": source_type, "nonnull_count": count, "nonzero_count": nonzero,
+        elif counts is not None:
+            method, extrema = _stable_reductions(counts, count - nonzero, subbag_row_limit)
+    result = {"input_condition": AVG_INPUT_CONDITION, "source_type": source_type, "nonnull_count": count, "nonzero_count": nonzero,
               "scale": scale, "max_proper_positive_units": upper, "max_proper_negative_units": lower,
               "admitted": method is not None, "method": method}
-    if counts is not None and 0 < count < 1 << 64:
+    if compare_reductions and 0 < count < 1 << 64:
         result["reductions"] = _compare_reductions(counts, count)
+        if extrema is not None and subbag_row_limit is None:
+            low, high = extrema
+            result["attainable_extrema"] = {
+                "min_sum": low, "max_sum": high,
+                "min_mean_hex": (float(low) / float(count)).hex(), "max_mean_hex": (float(high) / float(count)).hex(),
+            }
     return result
 
 

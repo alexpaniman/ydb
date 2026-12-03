@@ -1710,7 +1710,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                             if choices is not None and snapshot.semantic_mode is not None:
                                 lo, end = integer_bounds(t.state.source_type)
                                 allowed = ((x, per_value) for x in choices if lo <= x < end)
-                                if group_profile(t.state.source_type, allowed)["admitted"]:
+                                if group_profile(t.state.source_type, allowed, subbag_row_limit=maximum)["admitted"]:
                                     continue
                             lo, hi = stored_integer_intervals.get(value, (-units * divisor, units * divisor))
                             start, stop = intervals.get(value, (lo, hi + 1))

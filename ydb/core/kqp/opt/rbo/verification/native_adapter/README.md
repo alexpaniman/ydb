@@ -536,6 +536,8 @@ column and integer type. A slot that already proves unconditionally has an
 empty list. Use the joined, filtered input to the named group when checking
 the condition, counting every copy of a value. Different groups and different
 arguments can have different distributions.
+Both commands identify the current condition as `integral_avg_final_mean_v2`.
+Earlier `integral_avg_group_v1` admissions remain sufficient for this condition.
 
 ```sh
 python3 -m native_adapter verify-avg-inputs --capture "$capture" --rows 1000000000000000000
@@ -553,10 +555,11 @@ with a quintillion non-NULL inputs and two nonzero values.
 ```
 
 The checker verifies Uint64 count headroom and sufficient conditions for
-order-independent binary64 addition. It rounds each distinct integer as the
+an order-independent binary64 mean. It rounds each distinct integer as the
 engine does and tests bounds on proper partial sums, removing any common
-power of two. For up to eight nonzero observations it can also check every
-subbag and split. NULLs drop out of AVG. Zeros still contribute to its
+power of two. For small histograms it can also compute the extreme rounded
+sums over every reduction tree and check their final division. Repeated
+values share states. NULLs drop out of AVG. Zeros still contribute to its
 denominator. The condition applies to each group individually. A histogram
 supplied by the caller establishes the condition for the values it contains.
 
@@ -567,6 +570,13 @@ value. Different means demonstrate arithmetic sensitivity. Whether the
 optimizer endpoints can realize different client outcomes requires an
 endpoint check or native replay. Agreement of the two examples alone leaves
 the admission verdict unaffected.
+
+When the histogram search finishes, `--compare-reductions` also reports
+`attainable_extrema` with the minimum and maximum rounded sums and their
+final means. For example, nonzero inputs −8, 5 and 2⁵³ admit sums 2⁵³−4
+and 2⁵³−3. With 999,998 additional zeros the means are identical. With
+999,997 zeros the two sums give different means. SQL-derived certificates
+check each group the query can select, including its possible zero counts.
 
 ### Checking a limit on the rows reaching a group
 
