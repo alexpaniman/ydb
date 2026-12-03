@@ -156,8 +156,7 @@ def table_key_row_bounds(bound: RowBound, table: Table) -> tuple[KeyRowBound, ..
     return ()
 
 
-def resolve_table_bounds(default: int, specifications: list[str], tables, integer_ranges=(), dependencies=(),
-                         text_byte_limits=(), key_row_bounds=(), decimal_abs_sums=()) -> TableRowBounds:
+def base_table_resolver(tables):
     aliases = {}
     catalog = {}
     for table in tables:
@@ -180,6 +179,12 @@ def resolve_table_bounds(default: int, specifications: list[str], tables, intege
             raise ValueError(f"{option} must name the base table of index {name!r}")
         return table
 
+    return base_table
+
+
+def resolve_table_bounds(default: int, specifications: list[str], tables, integer_ranges=(), dependencies=(),
+                         text_byte_limits=(), key_row_bounds=(), decimal_abs_sums=()) -> TableRowBounds:
+    base_table = base_table_resolver(tables)
     caps = {}
     for specification in specifications:
         name, sep, count = specification.rpartition("=")

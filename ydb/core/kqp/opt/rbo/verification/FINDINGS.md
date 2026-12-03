@@ -198,6 +198,41 @@ unrestricted ColumnShard scans. Under an explicit 8 MiB bound on just
 the first name, original Q84 proves through 10¹⁸ rows per table.
 [Documented analytical limits](../../../../../docs/en/core/concepts/_includes/limits-ydb.md)
 
+The checked Arrow binary builder limits a values buffer to `INT32_MAX − 1`.
+The array validator accepts an endpoint offset equal to the buffer size,
+and the ColumnShard scan actor can return an existing array. The verifier
+uses the signed offset bound for an unrestricted scan.
+[Arrow builder](../../../../../../contrib/libs/apache/arrow/cpp/src/arrow/array/builder_binary.h)
+[Array validation](../../../../../../contrib/libs/apache/arrow/cpp/src/arrow/array/validate.cc)
+[ColumnShard scan](../../../../tx/columnshard/engines/reader/actor/actor.cpp)
+
+The Initial Q84 plan reads both names from a single customer row. Following
+these columns back through the filter and five joins allows the verifier
+to check all customers once, independently of join fanout or sales data.
+The complete original output proves through 10¹⁸ rows per table using the
+following customer exports and arbitrary data in the other five tables.
+
+| Generator scale | Customer rows checked | Maximum formatted-name byte bound |
+|---|---:|---:|
+| SF1 | 100,000 | 24 |
+| SF10 | 500,000 | 25 |
+| SF100 | 2,000,000 | 26 |
+| SF1000 | 12,000,000 | 26 |
+
+These widths include both separator bytes. The earlier 18- and 21-byte
+measurements used only customers surviving the joins. Each export yielded
+an 11-byte first-name limit and a 13-byte last-name limit. The regular
+endpoint verifier rechecked Q84 using only the 11-byte fact in under one
+second on the measured host. A separate proof used only the SF1000
+shard's header and its 1,623,844,269-byte length. Any complete record
+conforming to that header has at most 1,623,844,271 bytes of formatted
+name, even if its contents change. This endpoint check took 0.90 seconds.
+The record-by-record check with SHA-256 and reusable column maxima took
+74 seconds. A generated variant taking the second name
+from the address table declined the customer-only check. A variant
+using first name twice counted its bytes twice.
+[Run the source-data proof](native_adapter/README.md#checking-concatenated-lengths-on-eligible-rows)
+
 ## DISTINCT on stored Double zeros changes cardinality
 
 On the December 3 worktree at `5ef592bb4ca`, a four-shard column table
