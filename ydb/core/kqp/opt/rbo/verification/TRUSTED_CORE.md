@@ -631,9 +631,24 @@ all leaves are finite converted integers and exact cancellation produces
 positive zero. They still count toward the denominator. At most two nonzero
 leaves need at most one addition.
 
-For up to eight nonzero leaves the checker can alternatively prove each
-subbag has one possible rounded sum. It visits all unordered bipartitions of
-every subbag, using integer round-to-nearest, ties-to-even after each addition.
+For a small histogram the checker computes the smallest and largest
+attainable rounded sum of every nonempty subbag. Equal converted inputs
+share a multiplicity. For each bipartition, monotonicity of rounded
+addition makes the two child minima sufficient for the minimum and the
+two maxima sufficient for the maximum. Both child reductions can be
+realized independently in the corresponding parent. The product of
+$(m+1)(m+2)/2$ over nonzero-value multiplicities bounds the work at 8,192
+ordered splits. The one-pass subtotal check applies independently of this budget.
+
+For an actual group, only its final mean is observed. Divide both extreme
+sums by the same rounded non-NULL count and round to nearest, ties to even.
+Equal endpoints establish one binary64 result for every schedule. The
+checker uses integer arithmetic in units of $2^{-116}$. Every nonzero
+quotient has magnitude at least $2^{-64}$, including when the count rounds
+up to $2^{64}$. A SQL predicate and key may bound the available copies
+without requiring their presence. That proof checks each feasible subbag
+and each feasible number of additional zeros within the group row cap.
+If distinct sums can divide by a power-of-two count, the means are distinct.
 In both cases the non-NULL count must be below $2^{64}$. A physical group
 can borrow the condition only for the same normalized source bag, key set,
 integer argument expression and source type as a reported Initial AVG.

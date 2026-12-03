@@ -145,6 +145,13 @@ class AdapterTest(unittest.TestCase):
             result = json.loads(out.getvalue())
             self.assertEqual((status, result["admitted"], result["reductions"]["different_means"]),
                              (0 if admitted else 2, admitted, varies))
+        data = "[-8,1]\n[5,1]\n[9007199254740992,1]\n[0,999997]\n"
+        with mock.patch("sys.stdin", io.StringIO(data)), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(["check-avg-group", "--type", "Int64", "--compare-reductions"]), 2)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["input_condition"], "integral_avg_final_mean_v2")
+        self.assertFalse(result["reductions"]["different_means"])
+        self.assertNotEqual(result["attainable_extrema"]["min_mean_hex"], result["attainable_extrema"]["max_mean_hex"])
         with mock.patch("sys.stdin", io.StringIO('{"value":1,"count":3}\n')), redirect_stderr(io.StringIO()):
             self.assertEqual(main(["check-avg-group", "--type", "Int64"]), 2)
 

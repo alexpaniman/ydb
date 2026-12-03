@@ -93,6 +93,32 @@ class IntegralAverageTest(unittest.TestCase):
                                                 schemas=(left.schemas, right.schemas), row_bound=10**18,
                                                 preserve_scan_order=False, exact_avg_inputs=condition), expected)
 
+    def test_final_division_can_mask_different_partial_sums(self):
+        bag = [(-8, 1), (5, 1), (2**53, 1)]
+        for zeros, fixed, subsets in ((0, True, True), (1, False, False), (3, True, False),
+                                      (999998, True, False), (10**18 - 3, False, False)):
+            rows = bag + [(0, zeros), (None, 42)]
+            with self.subTest(zeros=zeros):
+                self.assertEqual(group_profile("Int64", rows)["admitted"], fixed)
+                self.assertEqual(group_profile("Int64", rows, subbag_row_limit=10**18)["admitted"], subsets)
+        self.assertTrue(group_profile("Int64", bag + [(0, 1)], subbag_row_limit=3)["admitted"])
+        for signs in (1, -1):
+            rows = [(signs * val, n) for val, n in bag] + [(0, 999998)]
+            fixed = group_profile("Int64", rows, compare_reductions=True)
+            extrema = fixed["attainable_extrema"]
+            low, high = sorted(signs * (2**53 - offset) for offset in (3, 4))
+            self.assertEqual((extrema["min_sum"], extrema["max_sum"]), (low, high))
+            self.assertEqual(extrema["min_mean_hex"], extrema["max_mean_hex"])
+            self.assertEqual(extrema["max_mean_hex"], (float(high) / 1000001).hex())
+        # A later large addend can erase an earlier difference, even when
+        # cancelling the two other large values makes it observable in a subset.
+        hides_subgroup = [(v, 1) for v in (1, 2**54, -2**54, 2**62)]
+        self.assertTrue(group_profile("Int64", hides_subgroup)["admitted"])
+        self.assertFalse(group_profile("Int64", hides_subgroup, subbag_row_limit=4)["admitted"])
+        # Eleven copies fit the split budget when equal leaves share a state.
+        self.assertTrue(group_profile("Int64", [(2**52 + 1, 11)])["admitted"])
+        self.assertFalse(group_profile("Int64", [(2**52 + 1, 11)], subbag_row_limit=11)["admitted"])
+
     def test_sparse_average_needs_all_values_and_their_group_multiplicities(self):
         source = parse_snapshot(snapshot("Int64", False, binary64=True))
         scan, avg = source.plan.nodes
