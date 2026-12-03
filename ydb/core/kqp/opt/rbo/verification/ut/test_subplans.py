@@ -3300,6 +3300,20 @@ class ExistsSubplanSolverTest(unittest.TestCase):
                 self.assertEqual(witness.status, "COUNTEREXAMPLE")
                 self.assertIsNotNone(witness.witness)
 
+    def test_computed_probe_over_a_join_uses_its_qualifying_inner_rows(self):
+        before = _exists_snapshot()
+        scan = copy.deepcopy(before["plan"]["nodes"][1])
+        scan.update(id="other", columns=[{"source": "x", "output": "other.x"}])
+        before["plan"]["nodes"].extend([scan, {"id": "joined", "op": "join", "left": "inner_scan",
+            "right": "other", "kind": "inner", "predicate": _equality("inner.x", "other.x")}])
+        descriptor = before["plan"]["subplans"][0]
+        descriptor["root"] = "joined"
+        descriptor["predicate"] = {"kind": "or", "args": [_equality("outer.x", "inner.x"), _literal("Bool", False)]}
+        after = _lower_exists_snapshot(before, "left_semi")
+        self.assertEqual(self._solve(before, after).status, "VERIFIED_BOUNDED")
+        next(n for n in after["plan"]["nodes"] if n["id"] == "joined")["predicate"] = _literal("Bool", False)
+        self.assertEqual(self._solve(before, after, row_bound=1).status, "COUNTEREXAMPLE")
+
 
 class InSubplanEvaluationTest(unittest.TestCase):
     @staticmethod
@@ -4738,12 +4752,17 @@ class ExistsSubplanValidationTest(unittest.TestCase):
             with self.subTest(message=message):
                 raw = mutation(mutate)
                 parse_snapshot(raw)
-                # The wider predicate contract shares only an immutable scan.
-                # More general input trees retain their direct-correlation checks.
                 descriptor = raw["plan"]["subplans"][0]
                 raw["plan"]["nodes"].append({"id": "inner_filter", "op": "filter", "input": descriptor["root"],
                                              "predicate": _literal("Bool", True)})
                 descriptor["root"] = "inner_filter"
+                parse_snapshot(raw)
+                # Inputs outside the deterministic probe operators still require
+                # the original direct-correlation conditions.
+                raw["plan"]["nodes"].append({"id": "inner_groups", "op": "aggregate", "phase": "undefined",
+                                             "input": "inner_filter", "keys": ["inner.x", "inner.ne_key"],
+                                             "aggregates": [], "distinct_all": False})
+                descriptor["root"] = "inner_groups"
                 with self.assertRaisesRegex(SnapshotError, message):
                     parse_snapshot(raw)
 

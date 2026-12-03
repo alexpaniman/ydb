@@ -946,11 +946,15 @@ the predicate and the returned value. The bounded evaluator shares the closed
 inner scan and charges the existing outer-by-inner pair budget. A structural
 proof over the two input bags avoids allocating those pairs when it applies.
 
-For EXISTS and NOT EXISTS over a closed scan, the verifier evaluates a typed
+For EXISTS and NOT EXISTS over a closed input, the verifier evaluates a typed
 Boolean predicate on each outer and inner row pair. It admits multiple outer
 columns, inequalities, disjunctions, null-safe comparisons and total integral
 expressions. Only TRUE makes an inner row a match. FALSE and NULL both leave
 the probe looking for another row. The same semantics apply when the query
-returns the Boolean as a result column. Inner limits, throwing projections
-and nested bindings require separate treatment because the outcome may depend
-on the particular outer row.
+returns the Boolean as a result column. EXISTS and IN can share an immutable
+inner bag built from scans, total filters and projections, inner joins and
+UNION ALL. For correlated EXISTS, a positive literal LIMIT with zero offset,
+an ORDER BY, and grouping by keys alone all preserve whether a qualifying
+row exists. The adapter can remove these operations above the correlation
+filter. LIMIT 0, a positive offset, and a global aggregate can change that
+answer. A correlated IN can also observe which values a limit selects.

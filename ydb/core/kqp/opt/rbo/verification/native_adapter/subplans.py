@@ -80,11 +80,15 @@ class Subplans:
             require(consumer["op"] in {"filter", "project"}, f"unexpected {label} consumer")
             outer_schema = schemas[consumer["input"]]
             cursor = nodes[descriptor["root"]]
-            while cursor["op"] == "project":
+            while cursor["op"] == "project" or (kind == "exists" and _preserves_existence(cursor, schemas)):
+                require(cursor["id"] not in consumers, f"{label} cannot drop a subplan consumer")
+                if cursor["op"] != "project":
+                    retired.add(cursor["id"])
+                    cursor = nodes[cursor["input"]]
+                    continue
                 output = descriptor["output"]["column"] if kind == "in" else None
                 aliases = {}
                 selected = None
-                require(cursor["id"] not in consumers, f"{label} cannot drop a subplan consumer")
                 for c in cursor["columns"]:
                     expr = c["expression"]
                     require(c.keys() == {"output", "expression"}, f"{label} cannot discard a checked projection")
@@ -136,6 +140,32 @@ class Subplans:
             descriptor["predicate"] = _rename_columns(predicate, renames)
             descriptor["root"] = cursor["id"]
         return retired
+
+
+def _preserves_existence(node, schemas):
+    """True if this logical operator emits some row exactly when its input does."""
+    if node.get("phase") != "undefined":
+        return False
+    op = node["op"]
+    if op == "aggregate":
+        keys = node["keys"]
+        source = schemas[node["input"]]
+        return (bool(keys) and len(set(keys)) == len(keys) and not node["aggregates"] and not node["distinct_all"]
+                and all(key in source and source[key][0] != "Double" for key in keys)
+                and schemas[node["id"]] == {key: source[key] for key in keys})
+    if op == "limit":
+        if node["offset"] is not None and node["offset"]["value"] != 0:
+            return False
+        count = node["count"]
+    elif op == "sort":
+        order = [key["column"] for key in node["order"]]
+        if not order or len(order) != len(set(order)):
+            return False
+        count = node["limit"]
+    else:
+        return False
+    # Native count/offset lowering accepts only closed Uint64 literals.
+    return count is None or count["value"] > 0
 
 
 def _rename_columns(value, renames):

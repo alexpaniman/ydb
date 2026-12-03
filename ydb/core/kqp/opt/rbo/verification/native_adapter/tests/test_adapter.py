@@ -156,6 +156,14 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "whole-row"):
             lower(f.raw)
 
+    def test_untyped_union_requires_matching_nullability(self):
+        f = Fixture(nullable=True)
+        node = f.wrap("UnionAll", f.scope, {"columns": [{"output": "0", "inputs": ["0", "1"]}],
+                                           "ordered": False}, extra_inputs=["o1"])
+        node["type"] = None
+        with self.assertRaisesRegex(AdapterError, "nullability"):
+            lower(f.raw)
+
     def test_terminal_observation_preserves_parameters_and_result_types(self):
         f = Fixture(nullable=True)
         param = f.call("Parameter", [f.expr("Atom", "$p"), f.descriptor("Bool")], data_type("Bool"))
@@ -882,6 +890,33 @@ class AdapterTest(unittest.TestCase):
                  "columns": [{"expression": {"kind": "column", "column": "x"}, "output": "v", "error_on_null": True}]}}
         with self.assertRaisesRegex(AdapterError, "cannot discard"):
             plans.close_boolean(nodes, {"outer": {}})
+
+    def test_correlated_exists_can_drop_only_existence_preserving_wrappers(self):
+        from native_adapter.subplans import Subplans
+        literal = lambda n: {"kind": "literal", "type": "Uint64", "value": n}
+        base = {"c": {"op": "filter", "input": "outer"}, "filter": {"op": "filter", "id": "filter",
+                "input": "bind", "predicate": {"kind": "column", "column": "local"}},
+                "bind": {"op": "outer_bind", "id": "bind", "input": "s", "dependency": "x",
+                         "output": "local", "type": "Bool", "nullable": False}, "s": {"op": "scan", "id": "s"}}
+        schemas = {"outer": {"x": ("Bool", False)}, "s": {"k": ("Int32", True)}}
+        schemas["filter"] = schemas["s"] | {"local": ("Bool", False)}
+        group = {"op": "aggregate", "keys": ["k"], "aggregates": [], "distinct_all": False}
+        sort = {"op": "sort", "order": [{"column": "k"}], "limit": None}
+        limit = {"op": "limit", "count": literal(1), "offset": None}
+        for wrapper, admitted in ((group, True), (sort, True), (limit, True), (dict(sort, limit=literal(1)), True),
+                                  (dict(group, keys=[]), False), (dict(group, aggregates=[{}]), False),
+                                  (dict(sort, limit=literal(0)), False), (dict(limit, count=literal(0)), False),
+                                  (dict(limit, offset=literal(1)), False)):
+            with self.subTest(wrapper=wrapper):
+                plans = Subplans(NativeArchive(Fixture().raw), None)
+                plans.descriptors["z"] = {"kind": "exists", "dependencies": ["x"], "root": "w", "consumers": ["c"]}
+                nodes = {**base, "w": dict(wrapper, id="w", input="filter", phase="undefined")}
+                if admitted:
+                    self.assertEqual(plans.close_boolean(nodes, schemas | {"w": schemas["s"]}), {"w", "filter", "bind"})
+                    self.assertEqual(plans.descriptors["z"]["root"], "s")
+                else:
+                    with self.assertRaises(AdapterError):
+                        plans.close_boolean(nodes, schemas | {"w": schemas["s"]})
 
     def test_scalar_metadata_is_not_erased(self):
         for field, value in (("position_aware", True), ("has_side_effects", True),
@@ -1705,10 +1740,12 @@ class SolverTest(unittest.TestCase):
     def test_union_multiplicity_and_grouping(self):
         fixture = Fixture()
         before = copy.deepcopy(fixture.raw)
-        fixture.wrap("UnionAll", fixture.scope, {"columns": [
+        union = fixture.wrap("UnionAll", fixture.scope, {"columns": [
             {"output": name, "inputs": [name, name]} for name in fixture.scope], "ordered": False},
             extra_inputs=["o1"])
         duplicated = copy.deepcopy(fixture.raw)
+        union["type"] = None
+        self.assertEqual(lower(duplicated), lower(fixture.raw))
         self.assertEqual(self.verdict(before, duplicated), "COUNTEREXAMPLE")
         fixture.wrap("Aggregate", fixture.scope, {"phase": "Undefined", "distinct_all": False,
                      "pushed_to_olap": False, "keys": list(fixture.scope), "traits": []})
