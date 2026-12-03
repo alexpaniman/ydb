@@ -81,7 +81,7 @@ def _json_object(pairs):
     return result
 
 
-def load_archive(path, *, with_digest=False):
+def load_json_artifact(path):
     path = Path(path)
     require(path.is_file() and not path.is_symlink(), "archive must be a regular file")
     require(path.stat().st_size <= MAX_BYTES, "archive byte budget exceeded")
@@ -93,8 +93,13 @@ def load_archive(path, *, with_digest=False):
                          parse_constant=lambda value: (_ for _ in ()).throw(AdapterError(f"invalid JSON constant: {value}")))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise AdapterError(f"invalid archive JSON: {error}") from error
+    return raw, hashlib.sha256(data).hexdigest()
+
+
+def load_archive(path, *, with_digest=False):
+    raw, digest = load_json_artifact(path)
     archive = NativeArchive(raw)
-    return (archive, hashlib.sha256(data).hexdigest()) if with_digest else archive
+    return (archive, digest) if with_digest else archive
 
 
 class NativeArchive:
@@ -102,7 +107,7 @@ class NativeArchive:
         keys(raw, {"format", "version", "observation", "root", "catalog", "catalog_complete",
                    "logical_complete", "operators", "expressions", "registry", "subplans",
                    "stage_graph_present", "stage_graph", "pg_syntax", "with_effects", "with_returning"},
-             {"catalog_error", "unordered_result"})
+             {"catalog_error", "unordered_result", "execution", "execution_error"})
         require(raw["format"] == "ydb-rbo-native-structure" and type(raw["version"]) is int and raw["version"] == 1,
                 "unsupported native archive format/version")
         require(raw["observation"] == "diagnostic_only", "native structures are diagnostic-only")
@@ -110,6 +115,10 @@ class NativeArchive:
             boolean(raw[name])
         if "unordered_result" in raw:
             boolean(raw["unordered_result"])
+        if "execution" in raw:
+            require(raw["stage_graph_present"] and not raw["logical_complete"] and "execution_error" not in raw,
+                    "execution metadata requires a staged archive")
+            keys(raw["execution"], {"graph", "reads"})
         self.raw = raw
         self.operators = unique_map(raw["operators"])
         self.expressions = unique_map(raw["expressions"])

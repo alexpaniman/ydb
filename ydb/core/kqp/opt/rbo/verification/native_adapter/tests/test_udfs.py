@@ -141,7 +141,7 @@ class UdfTest(unittest.TestCase):
         self.assertEqual(fixtures.SolverTest.verdict(self, before, f.raw), "VERIFIED_BOUNDED")
         self.assertEqual(fixtures.SolverTest.verdict(self, before, f.drop_filter()), "UNKNOWN")
 
-    def test_reachable_concat_ui32_overflow_prevents_a_proof(self):
+    def test_storage_cell_limit_controls_reachability_of_concat_overflow(self):
         f = fixtures.Fixture()
         u = Calls(f)
         f.scope["1"] = "String", False
@@ -154,7 +154,11 @@ class UdfTest(unittest.TestCase):
             result = concat(concat(value, u.literal("String", ", ")), value)
             return f.call("==", [result, u.literal("String", "x")], u.annotation("Bool"))
         f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(predicate, u.annotation("Bool"))
-        self.assertEqual(fixtures.SolverTest.verdict(self, f.raw, f.raw), "UNKNOWN")
+        read = f.raw["operators"][2]["fields"]
+        for storage, verdict in ((1, "VERIFIED_BOUNDED"), (2, "UNKNOWN")):
+            with self.subTest(storage=storage):
+                read["storage_type"] = storage
+                self.assertEqual(fixtures.SolverTest.verdict(self, f.raw, f.raw), verdict)
 
     def test_math_nan(self):
         f = fixtures.Fixture()

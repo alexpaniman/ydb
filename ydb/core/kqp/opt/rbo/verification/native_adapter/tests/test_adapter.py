@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from native_adapter import AdapterError, NativeArchive, load_archive, lower
 from native_adapter.cli import main
@@ -136,6 +137,371 @@ class Fixture:
 
 
 class AdapterTest(unittest.TestCase):
+    def test_native_endpoint_requires_complete_routing_and_storage_evidence(self):
+        f = Fixture()
+        f.raw["operators"][2]["fields"]["storage_type"] = 2
+        scan = lower(f.raw)["plan"]["nodes"][0]
+        f.raw["stage_graph_present"] = True
+        f.raw["logical_complete"] = False
+        f.raw["stage_graph"]["stage_ids"] = [5]
+        for op in f.raw["operators"]:
+            op["complete"] = False
+            if op["kind"] != "Root":
+                op["stage_id"] = 5
+        with self.assertRaisesRegex(AdapterError, "incomplete native"):
+            lower(f.raw)
+        stage = {"id": "s0", "inputs": [], "nodes": ["o2", "o1", "o0"],
+                 "outputs": [{"index": 0, "node": "o0"}], "source_storage": "column"}
+        f.raw["execution"] = {"reads": {"o2": scan}, "graph": {
+            "assumptions": [], "root_stage": "s0", "stages": [stage], "edges": []}}
+        self.assertEqual(parse_snapshot(lower(f.raw)).stage_graph.root_stage, "s0")
+        scan["storage"] = "wrong"
+        with self.assertRaisesRegex(AdapterError, "captured storage"):
+            lower(f.raw)
+        scan["storage"] = "column"
+        stage["nodes"].remove("o1")
+        with self.assertRaisesRegex(AdapterError, "incomplete routed stage"):
+            lower(f.raw)
+
+    def test_storage_and_yql_string_predicates_have_the_same_interpretation(self):
+        from native_adapter.lower import storage_predicate
+        args = [{"kind": "column", "column": "a"}, {"kind": "literal", "type": "String", "value": "xy"}]
+        for name, native in (("string_contains", "StringContains"), ("ends_with", "EndsWith")):
+            for nullable in (False, True):
+                pushed = {"kind": "opaque", "fingerprint": "yql-string-predicate-v1:" + name,
+                          "type": "Bool", "nullable": nullable, "args": args}
+                logical = {"kind": "text_call", "name": native, "type": "Bool", "nullable": nullable, "args": args}
+                self.assertEqual(storage_predicate({"kind": "not", "arg": pushed}), {"kind": "not", "arg": logical})
+                other = {**pushed, "fingerprint": "other:" + name}
+                self.assertEqual(storage_predicate(other), other)
+
+    def test_pushed_kernel_uses_positional_arguments_and_keeps_residual_predicate(self):
+        f = Fixture()
+        read = f.raw["operators"][2]
+        read["fields"]["storage_type"] = 2
+        scan = lower(f.raw)["plan"]["nodes"][0]
+
+        def args(*params):
+            return f.expr("Arguments", children=params)
+
+        flow = f.expr("Argument", "flow")
+        left, right = (f.expr("Argument", name) for name in ("left", "right"))
+        f.expressions[-1]["argument_index"] = 1
+        members = [f.expr("List", children=[f.expr("Atom", name), f.descriptor("Int32")]) for name in f.scope]
+        struct = f.call("StructType", members, {"kind": 9, "text": "Type<Struct>", "flags": 0})
+        sources = [f.call("KqpOlapApplyColumnArg", [struct, f.expr("Atom", name)], None) for name in ("1", "0")]
+        formals = args(left, right)
+        body = f.call("<", [left, right], None)
+        function = f.expr("Lambda", children=[formals, body])
+        kernel_name = f.expr("Atom", "")
+        call = f.call("KqpOlapApply", [function, f.expr("List", children=sources), kernel_name], None)
+        both = f.call("KqpOlapAnd", [call, call], None)
+        process = f.expr("Lambda", children=[args(flow), f.call("KqpOlapFilter", [flow, both], None)])
+        next(r for r in read["expressions"] if r["role"] == "olap_filter")["root"] = process
+        residual = {"kind": "literal", "type": "Bool", "value": False}
+        scan.update(native_olap_filter=True, predicate=residual)
+        f.raw.update(stage_graph_present=True, logical_complete=False)
+        f.raw["stage_graph"]["stage_ids"] = [5]
+        for op in f.raw["operators"]:
+            op["complete"] = False
+            if op["kind"] != "Root":
+                op["stage_id"] = 5
+        stage = {"id": "s0", "inputs": [], "nodes": ["o2", "o1", "o0"],
+                 "outputs": [{"index": 0, "node": "o0"}], "source_storage": "column"}
+        f.raw["execution"] = {"reads": {"o2": scan}, "graph": {
+            "assumptions": [], "root_stage": "s0", "stages": [stage], "edges": []}}
+        comparison = {"kind": "lt", "left": {"kind": "column", "column": "1"}, "right": {"kind": "column", "column": "0"}}
+        expected = {"kind": "and", "args": [residual, {"kind": "and", "args": [comparison, comparison]}]}
+        self.assertEqual(lower(f.raw)["plan"]["nodes"][0]["predicate"], expected)
+        for node, change, error in (
+                (kernel_name, {"content_hex": hx("custom")}, "named OLAP"),
+                (body, {"children": [flow, right]}, "free argument"),
+                (formals, {"children": [left, left]}, "invalid OLAP kernel parameters"),
+                (right, {"argument_index": 0}, "argument index"),
+                (struct, {"children": members[1:]}, "differs from the read schema"),
+                (both, {"has_side_effects": True}, "unsafe scalar")):
+            with self.subTest(change=change):
+                raw = copy.deepcopy(f.raw)
+                next(n for n in raw["expressions"] if n["id"] == node).update(change)
+                with self.assertRaisesRegex(AdapterError, error):
+                    lower(raw)
+
+    def test_native_column_range_interpreter_uses_the_captured_key_and_every_arm(self):
+        from native_adapter.lower import Lowerer
+        from native_adapter.storage import column_range
+        f = Fixture()
+        read = f.raw["operators"][2]
+        read["fields"].update(storage_type=2, has_range_info=True, range_used_prefix_len=1,
+                              range_key_columns_hex=[hx("k")], range_point_prefix_len=0, range_expected_max_ranges=2,
+                              range_main_table_hex=hx("T"), range_point_prefixes=[])
+        table = f.raw["catalog"]["tables"][0]
+        table["primary_key"] = ["k"]
+        scan = {"columns": [{"source": "x", "output": "1"}], "predicate_columns": [{"source": "k", "output": "private"}]}
+
+        def leaf(op, value):
+            return f.call("RangeFor", [f.expr("Atom", op), f.literal(value), f.descriptor("Int32")], None)
+
+        low, high, point = leaf(">=", 1), leaf("<", 3), leaf("===", 10)
+        interval = f.call("RangeIntersect", [low, high], None)
+        union = f.call("RangeUnion", [interval, point], None)
+        cap = f.call("Uint64", [f.expr("Atom", "10000")], None)
+        nested = f.call("RangeIntersect", [union], None)
+        root = f.call("RangeFinalize", [f.call("RangeMultiply", [cap, nested], None)], None)
+        next(role for role in read["expressions"] if role["role"] == "ranges")["root"] = root
+        reader = Lowerer(NativeArchive(f.raw))
+        value = column_range(reader, read, scan, table)
+        self.assertEqual(value["kind"], "or")
+        both, last = value["args"]
+        self.assertEqual(both["kind"], "and")
+        terms = [*both["args"], last]
+        self.assertEqual([(t["kind"], t["right"]["value"]) for t in terms], [("gte", 1), ("lt", 3), ("eq", 10)])
+        self.assertEqual([t["left"]["column"] for t in terms], ["private"] * 3)
+        table["primary_key"] = ["x"]
+        with self.assertRaisesRegex(AdapterError, "physical range key"):
+            column_range(reader, read, scan, table)
+        table["primary_key"] = ["k"]
+        reader.archive.expressions[point]["has_side_effects"] = True
+        with self.assertRaisesRegex(AdapterError, "unsafe scalar"):
+            column_range(reader, read, scan, table)
+
+    def test_range_point_collection_validates_lambda_bindings_and_cap(self):
+        from native_adapter.lower import Lowerer
+        from native_adapter.storage import column_range
+
+        f = Fixture()
+        def call(name, *args):
+            return f.call(name, list(args), None)
+        def number(name, n):
+            return call(name, f.expr("Atom", str(n)))
+        def sequence(*parts):
+            return f.expr("List", children=list(parts))
+        def handler(body, label):
+            arg = f.expr("Argument", label)
+            return f.expr("Lambda", children=[f.expr("Arguments", children=[arg]), body(arg)])
+
+        read = f.raw["operators"][2]
+        read["fields"].update(storage_type=2, has_range_info=True, range_used_prefix_len=1,
+                              range_key_columns_hex=[hx("k")], range_point_prefix_len=1, range_expected_max_ranges=3,
+                              range_main_table_hex=hx("T"), range_point_prefixes=[])
+        table = f.raw["catalog"]["tables"][0]
+        table["primary_key"] = ["k"]
+        desc = f.descriptor("Int32")
+        cap = number("Uint64", 10000)
+        nth = f.expr("Atom", "0")
+        def select(item):
+            return call("AsList", call("Nth", item, nth), call("Nth", item, f.expr("Atom", "1")))
+        pair = f.expr("List", children=[f.literal(6), f.literal(9)],
+                      annotation={"kind": 2, "text": "Tuple<Int32,Int32>", "flags": 0})
+        data = call("Map", call("Just", pair), handler(select, "tuple"))
+        bound = handler(lambda item: call("RangeMultiply", cap, call("RangeFor", f.expr("Atom", "==="), item, desc)), "key")
+        endpoint = sequence(call("Nothing", f.descriptor("Int32", optional=True)), number("Int32", 0))
+        def present(items):
+            points = call("Collect", call("Take", call("FlatMap", items, bound), number("Uint64", 10001)))
+            return call("IfStrict", call(">", call("Length", points), cap),
+                        call("AsRange", sequence(endpoint, endpoint)), call("RangeUnion", points))
+        points = call("IfPresent", data, handler(present, "collection"), call("RangeEmpty", desc))
+        root = call("RangeFinalize", call("RangeMultiply", cap, call("RangeUnion", points)))
+        next(role for role in read["expressions"] if role["role"] == "ranges")["root"] = root
+        reader = Lowerer(NativeArchive(f.raw))
+        scan = {"columns": [{"source": "k", "output": "key"}]}
+        result = column_range(reader, read, scan, table)
+        self.assertEqual(result["lookup"], {"kind": "column", "column": "key"})
+        self.assertEqual([entry["value"] for entry in result["items"]], [6, 9])
+        optional = next(e for e in f.expressions if e["content_hex"] == hx("OptionalType"))
+        optional["type"] = None
+        self.assertEqual(column_range(reader, read, scan, table), result)
+        element = reader.archive.expressions[optional["children"][0]]
+        element_type = element["type"]
+        element["type"] = None
+        with self.assertRaisesRegex(AdapterError, "descriptor"):
+            column_range(reader, read, scan, table)
+        element["type"] = element_type
+        reader.archive.expressions[nth]["content_hex"] = hx("1")
+        with self.assertRaisesRegex(AdapterError, "tuple projection"):
+            column_range(reader, read, scan, table)
+        reader.archive.expressions[nth]["content_hex"] = hx("0")
+        guard = next(e for e in f.expressions if e["content_hex"] == hx("Take"))
+        guard["children"][1] = cap
+        with self.assertRaisesRegex(AdapterError, "range limit"):
+            column_range(reader, read, scan, table)
+
+    def test_nullable_text_unwrap_checks_its_message_and_retains_totality(self):
+        f = Fixture(nullable=True)
+        f.scope["1"] = "Utf8", True
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Utf8"
+        f.raw = f.drop_filter()
+        f.expressions = f.raw["expressions"]
+        f.raw["operators"][1]["type"] = row_type(f.scope)
+        result = {**f.scope, "2": ("Utf8", False)}
+        msg = f.call("String", [f.expr("Atom", "missing name")], data_type("String"))
+        def unwrap(row):
+            return f.call("Unwrap", [f.member(row, "1"), msg], data_type("Utf8"))
+        definition = f.lambda_(unwrap, data_type("Utf8"))
+        f.wrap("Map", result, {"definitions": [{"output": "2", "expression": definition}], "need_to_push": False})
+        col = next(n for n in lower(f.raw)["plan"]["nodes"] if n["op"] == "project" and
+                   any(c.get("require_total") for c in n["columns"]))["columns"][-1]
+        self.assertEqual(col, {"output": "2", "expression": {"kind": "column", "column": "1"},
+                               "error_on_null": True, "require_total": True})
+        next(n for n in f.expressions if n["id"] == msg)["type"] = data_type("Utf8")
+        with self.assertRaises(AdapterError):
+            lower(f.raw)
+
+    def test_closed_scalar_arithmetic_keeps_date_domain_and_binary64_rounding(self):
+        from native_adapter.scalars import Scalar, DEFAULT_SCALAR_HANDLERS, _normal_double_quotient
+        from rbo_verifier.types import MAX_DATE, MICROS_PER_UNIT
+        def literal(name, value):
+            return Scalar({"kind": "literal", "type": name, "value": value}, name, False)
+        day = literal("Date", MAX_DATE - 1)
+        interval = literal("Interval", MICROS_PER_UNIT["Date"])
+        self.assertEqual(DEFAULT_SCALAR_HANDLERS["+"]("+", [day, interval]).expression, {"kind": "null", "type": "Date"})
+        self.assertEqual(DEFAULT_SCALAR_HANDLERS["-"]("-", [day, interval]).guaranteed_value["value"], MAX_DATE - 2)
+        self.assertEqual(DEFAULT_SCALAR_HANDLERS["+"]("+", [day, literal("Interval", 1)]).expression["kind"], "add")
+        for a, b, expected in (("4000000000000000", "4008000000000000", "3fe5555555555555"),
+                               ("c008000000000000", "4000000000000000", "bff8000000000000"),
+                               ("0000000000000001", "4000000000000000", None),
+                               ("3ff0000000000000", "0000000000000000", None),
+                               ("7fefffffffffffff", "0010000000000000", None)):
+            output = _normal_double_quotient({"bits": a}, {"bits": b})
+            self.assertEqual(output, {"bits": expected} if expected else None)
+
+    def test_storage_date_preserves_nullable_parse_and_scope(self):
+        from native_adapter.storage import storage_predicate
+        col = {"kind": "column", "column": "day"}
+        body = {"kind": "opaque", "fingerprint": "yql-string-date-safe-cast-v1", "type": "Date",
+                "nullable": True, "args": [{"kind": "bound", "depth": 0}]}
+        guarded = {"kind": "if_present", "optional": col, "present": body, "missing": {"kind": "null", "type": "Date"},
+                   "type": "Date", "nullable": True}
+        expected = {"kind": "text_call", "name": "ParseDate", "args": [col], "type": "Date", "nullable": True}
+        self.assertEqual(storage_predicate(guarded, {"day": ("Utf8", True)}), expected)
+        self.assertEqual(storage_predicate({**body, "args": [col]}, {"day": ("String", False)}), expected)
+        changed = {**guarded, "missing": {"kind": "literal", "type": "Date", "value": 0}}
+        self.assertEqual(storage_predicate(changed, {"day": ("Utf8", True)}), changed)
+
+    def test_native_final_capture_requires_complete_result_mapping(self):
+        from native_adapter.endpoints import load_capture
+        from rbo_verifier.ir import SnapshotError
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "attempt.json"
+            boundaries = []
+            for side, role in enumerate(("Initial", "Final")):
+                for root in range(2):
+                    boundaries.append({"boundary": role, "root_ordinal": root, "result_ordinal": 1 - root,
+                                       "root_count": 2, "result_count": 2, "native_structure_error": "",
+                                       "native_structure": f"native-structure-{side * 2 + root}.json"})
+            record = {"requested_boundary": "Final", "preparation_succeeded": True, "boundaries": boundaries}
+            def read(rows):
+                report.write_text(json.dumps({**record, "boundaries": rows}))
+                return load_capture(report, lambda path: (path.name, path.stem))
+            pairs, hashes = read(list(reversed(boundaries)))
+            self.assertEqual(pairs, (("native-structure-1.json", "native-structure-3.json"),
+                                     ("native-structure-0.json", "native-structure-2.json")))
+            self.assertEqual(hashes["native_capture_sha256"], hashlib.sha256(report.read_bytes()).hexdigest())
+            self.assertEqual(len(hashes["native_structure_sha256"]), 2)
+            for change in ({"root_ordinal": True}, {"result_ordinal": 0}, {"root_count": 3},
+                           {"native_structure": "../native-structure-0.json"}, {"native_structure_error": "missing"}):
+                with self.subTest(change=change), self.assertRaises(SnapshotError):
+                    read([{**boundaries[0], **change}, *boundaries[1:]])
+            with self.assertRaisesRegex(SnapshotError, "root/result mapping"):
+                read([*boundaries[:2], {**boundaries[2], "root_ordinal": 1}, {**boundaries[3], "root_ordinal": 0}])
+            with self.assertRaises(SnapshotError):
+                read(boundaries[:-1])
+
+    def test_storage_like_checks_pattern_identity_and_null_handling(self):
+        from native_adapter.lower import storage_predicate
+        col = {"kind": "column", "column": "x"}
+        identity = "format:34:yql-re2-pattern-from-like-match-v1;pattern:4:a%b_;escape:4:none;case_sensitive:4:true;"
+        body = {"kind": "opaque", "fingerprint": identity, "type": "Bool", "nullable": False,
+                "args": [{"kind": "bound", "depth": 0}]}
+        guarded = {"kind": "if_present", "optional": col, "present": body, "type": "Bool", "nullable": False,
+                   "missing": {"kind": "literal", "type": "Bool", "value": False}}
+        columns = {"x": ("Utf8", True)}
+        result = storage_predicate(guarded, columns)
+        self.assertEqual(result["name"], "Like")
+        self.assertEqual(result["args"][0], {"kind": "utf8_bytes", "arg": col, "nullable": True, "type": "String"})
+        self.assertEqual(result["args"][1]["value"], "a%b_")
+        for changed in (identity.replace("pattern:4:", "pattern:3:"), identity.replace("4:true", "5:false")):
+            other = {**guarded, "present": {**body, "fingerprint": changed}}
+            self.assertEqual(storage_predicate(other, columns), other)
+        other = {**guarded, "missing": {"kind": "literal", "type": "Bool", "value": True}}
+        self.assertEqual(storage_predicate(other, columns), other)
+
+    def test_static_dictionary_membership_validates_selectors_and_settings(self):
+        f = Fixture()
+        annotation = data_type()
+        desc = f.call("DataType", [f.expr("Atom", "Int32")], {"kind": 9, "text": "Type<Int32>", "flags": 0})
+        list_desc = f.call("ListType", [desc], {"kind": 9, "text": "Type<List<Int32>>", "flags": 0})
+        literals = f.call("List", [list_desc, f.literal(1), f.literal(1)],
+                          {"kind": 5, "text": "List<Int32>", "flags": 0, "item": annotation})
+        def selector(void):
+            arg = f.expr("Argument", "item", annotation=annotation)
+            body = f.call("Void", [], data_type("Void")) if void else arg
+            return f.expr("Lambda", children=[f.expr("Arguments", children=[arg]), body],
+                          annotation=data_type("Void") if void else annotation)
+        key = selector(False)
+        settings = f.expr("List", children=[f.expr("Atom", "One"), f.expr("Atom", "Auto")])
+        dictionary = f.call("ToDict", [literals, key, selector(True), settings], {"kind": 10, "text": "Set<Int32>", "flags": 0})
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(
+            lambda row: f.call("Contains", [dictionary, f.member(row, "0")], data_type("Bool")), data_type("Bool"))
+        self.assertEqual(next(n for n in lower(f.raw)["plan"]["nodes"] if n["op"] == "filter")["predicate"]["kind"], "in")
+        by_id = {n["id"]: n for n in f.expressions}
+        by_id[settings]["children"].reverse()
+        with self.assertRaisesRegex(AdapterError, "dictionary settings"):
+            lower(f.raw)
+        by_id[settings]["children"].reverse()
+        by_id[key]["children"][1] = f.literal(2)
+        with self.assertRaisesRegex(AdapterError, "key selector"):
+            lower(f.raw)
+
+    def test_endpoint_command_requires_native_snapshot_pair(self):
+        with redirect_stderr(io.StringIO()) as output:
+            self.assertEqual(main(["verify-endpoint", "--bundle", "manifest.json"]), 2)
+        self.assertEqual(json.loads(output.getvalue())["status"], "INVALID_ARGUMENT")
+
+    def test_capture_bound_sweep_reuses_only_universal_proofs(self):
+        from rbo_verifier import cli
+        loader = mock.Mock(return_value=(((object(), object()),), {"native_capture_sha256": "capture"}))
+        problem = mock.Mock(observation_kind=None, proof_method=None)
+        def build(before, after, bound, timeout, **kwargs):
+            if bound == 5:
+                raise VerificationError("model too large")
+            return problem
+        def check(problem, solver, bound, timeout):
+            status = {4: "COUNTEREXAMPLE", 3: "UNKNOWN", 2: "VERIFIED_BOUNDED"}[bound]
+            result = mock.Mock(status=status)
+            result.to_json.return_value = {"status": status, "row_bound": bound, "task_bound": 2}
+            return result
+        with (mock.patch.object(cli, "build_problem", side_effect=build) as builder,
+              mock.patch.object(cli, "solve", side_effect=check),
+              redirect_stdout(io.StringIO()) as output):
+            rc = cli.main(["--capture", "attempt.json", "--solver", "z3", "--row-bounds", "0", "4", "3", "2", "5", "2"],
+                          native_loader=object(), native_capture_loader=loader)
+        self.assertEqual(rc, 2)
+        loader.assert_called_once_with(Path("attempt.json"))
+        self.assertEqual([call.args[2] for call in builder.call_args_list], [5, 4, 3, 2])
+        rows = json.loads(output.getvalue())["results"]
+        self.assertEqual([v["row_bound"] for v in rows], [0, 4, 3, 2, 5])
+        self.assertEqual([v["status"] for v in rows], ["VERIFIED_BOUNDED", "COUNTEREXAMPLE", "UNKNOWN", "VERIFIED_BOUNDED", "UNSUPPORTED"])
+        self.assertEqual(rows[0]["implied_by_row_bound"], 2)
+        self.assertEqual(rows[0]["native_capture_sha256"], "capture")
+        self.assertTrue(all("implied_by_row_bound" not in v for v in rows[1:]))
+
+    def test_in_result_type_agrees_with_the_registry_and_legacy_consumer(self):
+        f = Fixture(nullable=True)
+        scan = copy.deepcopy(f.raw["operators"][2])
+        scan["id"] = "sub"
+        f.raw["operators"].append(scan)
+        entry = {"binding": "2", "root": "sub", "kind": 1, "tuple": ["1"], "dependencies": [], "result": "1"}
+        f.raw["subplans"] = [entry]
+        f.scope["2"] = ("Bool", True)
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(lambda row: f.member(row, "2"), data_type("Bool", True))
+        for declared in (False, True):
+            if declared:
+                entry["optional_result"] = True
+            self.assertTrue(parse_snapshot(lower(f.raw)).plan.subplans[0].nullable)
+        entry["optional_result"] = False
+        with self.assertRaisesRegex(AdapterError, "binding annotation differs"):
+            lower(f.raw)
+
     def test_nested_xor_keeps_linear_operand_count(self):
         fixture = Fixture()
         def chain(arg):
@@ -328,6 +694,117 @@ class SolverTest(unittest.TestCase):
         initial, final = parse_snapshot(lower(before)), parse_snapshot(lower(after))
         problem = build_transformation_pair_problem(initial, final, 2, 2000, observation_snapshot=initial)
         return solve(problem, SOLVER, 2, 2000).status
+
+    def test_scalar_replay_search_checks_the_full_domain_before_reporting_absence(self):
+        from native_adapter import scalar_diagnostic
+        from rbo_verifier.ir import Stage, StageEdge, StageGraph, StageOutput
+        from dataclasses import replace
+
+        fixture = Fixture()
+        left = parse_snapshot(lower(fixture.drop_filter()))
+        scan, project = left.plan.nodes
+        table = left.tables[0]
+        table = replace(table, columns=(replace(table.columns[0], type="Uint64"), *table.columns[1:]))
+        left = replace(left, tables=(table,))
+        guard = replace(project, columns=(project.columns[0], replace(project.columns[1],
+                        require_at_most_one=scan.columns[0].output)))
+        source = Stage("source", (scan.id,), (), (StageOutput(0, scan.id),), "column")
+        root = Stage("root", (project.id,), (scan.id,), (StageOutput(0, project.id),), None)
+        edge = StageEdge("gather", source.id, root.id, 0, 0, 0, "union_all", parallel=False)
+        right = replace(left, plan=replace(left.plan, nodes=(scan, guard)), stage_graph=StageGraph(root.id, (source, root), (edge,)))
+
+        def run(restrictions=()):
+            with mock.patch.object(scalar_diagnostic, "load_capture", return_value=(((left, right),), {"digest": "fixture"})), \
+                    redirect_stdout(io.StringIO()) as output:
+                rc = main(["find-scalar-input", "--capture", "capture.json", "--solver", SOLVER, "--rows", "4", *restrictions])
+            return rc, json.loads(output.getvalue())
+
+        rc, result = run(["--integer-range", "T.k=3..4"])
+        self.assertEqual((rc, result["status"], result["digest"]), (0, "CANDIDATE", "fixture"))
+        self.assertTrue(any(row["k"] in (3, 4) for row in result["candidate"]["witness"]["T"]))
+        self.assertEqual(result["attempts"][0]["table_row_bounds"], {"T": 2})
+        limited = ["--integer-range", "T.k=0..1"]
+        rc, result = run(limited)
+        self.assertEqual((rc, result["status"]), (0, "NO_CANDIDATE"))
+        self.assertEqual([a["status"] for a in result["attempts"]], ["UNSAT", "UNSAT"])
+        build = scalar_diagnostic.build_scalar_guard_search
+        def budget(pairs, bound, timeout):
+            if bound.caps.get("T", bound.default) > 2:
+                raise VerificationError("full search exceeds the budget")
+            return build(pairs, bound, timeout)
+        with mock.patch.object(scalar_diagnostic, "build_scalar_guard_search", side_effect=budget):
+            rc, result = run(limited)
+        self.assertEqual((rc, result["status"]), (2, "UNKNOWN"))
+        self.assertEqual([a["status"] for a in result["attempts"]], ["UNSAT", "UNKNOWN"])
+
+    def test_integer_range_applies_to_present_values_and_preserves_nulls(self):
+        from rbo_verifier.bounds import resolve_table_bounds
+
+        for nullable, low, status in (
+                (False, 11, "VERIFIED_BOUNDED"),
+                (False, 10, "COUNTEREXAMPLE"),
+                (True, 11, "COUNTEREXAMPLE")):
+            with self.subTest(nullable=nullable, low=low):
+                f = Fixture(nullable=nullable)
+                before, after = [parse_snapshot(lower(raw)) for raw in (f.raw, f.drop_filter())]
+                bound = resolve_table_bounds(1, [], before.tables, [f"T.x={low}..13"])
+                problem = build_transformation_pair_problem(before, after, bound, 2000, observation_snapshot=before)
+                result = solve(problem, SOLVER, bound, 2000).to_json()
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["integer_ranges"], [
+                    {"table": "T", "column": "x", "min": low, "max": 13}])
+                if status == "COUNTEREXAMPLE":
+                    self.assertEqual(result["witness"]["T"][0]["x"], None if nullable else 10)
+
+    def test_capped_witness_and_implied_sweep_report_their_domain(self):
+        from rbo_verifier import cli
+        from rbo_verifier.bounds import resolve_table_bounds
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        f = Fixture()
+        before, after = [parse_snapshot(lower(raw)) for raw in (f.raw, f.drop_filter())]
+        for cap, status in ((0, "VERIFIED_BOUNDED"), (1, "COUNTEREXAMPLE")):
+            bound = resolve_table_bounds(10, [f"T={cap}"], before.tables)
+            problem = build_transformation_pair_problem(before, after, bound, 2000, observation_snapshot=before)
+            result = solve(problem, SOLVER, bound, 2000).to_json()
+            self.assertEqual((result["status"], result["table_row_bounds"]), (status, {"T": cap}))
+            if cap:
+                self.assertEqual(len(result["witness"]["T"]), 1)
+        loader = mock.Mock(return_value=(((before, before),), {}))
+        def build(left, right, bound, timeout, **kwargs):
+            return build_transformation_pair_problem(left, right, bound, timeout, observation_snapshot=left)
+        with mock.patch.object(cli, "build_problem", side_effect=build), redirect_stdout(io.StringIO()) as output:
+            rc = cli.main(["--capture", "report", "--solver", SOLVER, "--row-bounds", "0", "9", "2",
+                           "--table-rows", "T=4"], native_capture_loader=loader)
+        self.assertEqual(rc, 0)
+        rows = json.loads(output.getvalue())["results"]
+        self.assertEqual([(r["row_bound"], r["table_row_bounds"]["T"], r.get("implied_by_row_bound")) for r in rows],
+                         [(0, 0, 9), (9, 4, None), (2, 2, 9)])
+
+    def test_small_witness_refutes_a_larger_table_cap(self):
+        from rbo_verifier import cli
+        f = Fixture()
+        before, after = [parse_snapshot(lower(raw)) for raw in (f.raw, f.drop_filter())]
+        loader = mock.Mock(return_value=(((before, after),), {}))
+
+        def build(left, right, bound, timeout, **kwargs):
+            if bound.default > 100:
+                raise VerificationError("model too large")
+            return build_transformation_pair_problem(left, right, bound, timeout, observation_snapshot=left)
+
+        with mock.patch.object(cli, "build_problem", side_effect=build), redirect_stdout(io.StringIO()) as output:
+            rc = cli.main(["--capture", "report", "--solver", SOLVER, "--row-bounds", "0", "1000", "1",
+                           "--table-rows", "T=4", "--integer-range", "T.x=-2..3",
+                           "--determines", "T:k=x"], native_capture_loader=loader)
+        zero, large, one = json.loads(output.getvalue())["results"]
+        self.assertEqual(rc, 1)
+        self.assertEqual(zero["status"], "VERIFIED_BOUNDED")
+        self.assertEqual((large["status"], large["row_bound"], large["witness_row_bound"], large["table_row_bounds"]),
+                         ("COUNTEREXAMPLE", 1000, 1, {"T": 4}))
+        self.assertEqual(large["witness"], one["witness"])
+        for r in (zero, large, one):
+            self.assertEqual(r["integer_ranges"], [{"table": "T", "column": "x", "min": -2, "max": 3}])
+            self.assertEqual(r["functional_dependencies"], [{"table": "T", "columns": ["k"], "determines": "x"}])
 
     def test_text_prefix_order_and_symbolic_substring(self):
         f = Fixture(nullable=True)

@@ -1,6 +1,6 @@
 """Reconstruct typed scalar, IN and EXISTS bindings from the native registry."""
 
-from .archive import array, keys, require, string, uint
+from .archive import array, boolean, keys, require, string, uint
 
 
 class Subplans:
@@ -8,9 +8,10 @@ class Subplans:
         self.descriptors = {}
         self.types = {}
         self.lookup = {}
+        self.undeclared_in_types = set()
         self.roots = []
         for entry in array(archive.raw["subplans"]):
-            keys(entry, {"binding", "root", "kind", "tuple", "dependencies", "result"})
+            keys(entry, {"binding", "root", "kind", "tuple", "dependencies", "result"}, {"optional_result"})
             binding, root = string(entry["binding"]), string(entry["root"])
             require(binding in archive.registry and binding not in self.types and root in archive.operators,
                     "invalid subplan binding or root")
@@ -21,6 +22,7 @@ class Subplans:
             require(len(set(dependencies)) == len(dependencies) and set(dependencies) <= archive.registry.keys(),
                     "invalid subplan dependencies")
             kind = ("scalar", "in", "exists")[native_kind]
+            require(kind == "in" or "optional_result" not in entry, "optional_result requires an IN subplan")
             descriptor = {"binding": binding, "root": root, "kind": kind, "dependencies": dependencies, "consumers": []}
             inputs = array(entry["tuple"])
             require(len(inputs) == (1 if kind == "in" else 0), "invalid subplan lookup tuple")
@@ -33,10 +35,12 @@ class Subplans:
                 require(string(result) in scope, "subplan result is absent from its producer")
                 name, nullable = scope[result]
                 descriptor["output"] = {"column": result, "type": name, "nullable": nullable}
-            self.types[binding] = (name, True) if kind == "scalar" else ("Bool", False)
+            self.types[binding] = (name, True) if kind == "scalar" else ("Bool", boolean(entry.get("optional_result", False)))
             descriptor["type"], descriptor["nullable"] = self.types[binding]
             if kind == "in":
                 self.lookup[binding] = string(inputs[0])
+                if "optional_result" not in entry:
+                    self.undeclared_in_types.add(binding)
             self.roots.append(root)
             self.descriptors[binding] = descriptor
 
@@ -47,7 +51,9 @@ class Subplans:
                 "row argument contains an unknown or shadowed binding")
         for binding in sorted(extras):
             descriptor = self.descriptors[binding]
-            if descriptor["kind"] == "in" and not descriptor["consumers"]:
+            if binding in self.undeclared_in_types:
+                # Older archives recorded only the consumer's type annotation.
+                self.undeclared_in_types.remove(binding)
                 require(argument[binding][0] == "Bool", "IN binding must be Boolean")
                 self.types[binding] = argument[binding]
                 descriptor["nullable"] = argument[binding][1]

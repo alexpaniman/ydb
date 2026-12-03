@@ -505,7 +505,8 @@ class SequentialLocalizationTest(unittest.TestCase):
                                                            "region": "GLOBAL_SUFFIX_AFTER_TRANSFORMATIONS"}])
 
     def test_rejects_mismatched_or_invalid_verifier_bounds(self):
-        for field, value in (("row_bound", 0), ("task_bound", 3), ("row_bound", None), ("task_bound", True)):
+        for field, value in (("row_bound", 0), ("task_bound", 3), ("row_bound", None), ("task_bound", True),
+                             ("table_row_bounds", {"T": 1}), ("integer_ranges", []), ("max_text_bytes", []), ("key_row_bounds", []), ("functional_dependencies", [])):
             with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as temporary:
                 harness = Harness(self.events(), [], "VERIFIED_BOUNDED", verdict_overrides={field: value})
                 with self.assertRaisesRegex(LocalizationError, field):

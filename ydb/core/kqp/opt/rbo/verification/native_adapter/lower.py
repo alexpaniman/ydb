@@ -1,11 +1,7 @@
-"""Logical native structures -> strict semantic IR, entirely in source Python.
-
-The handlers are trusted semantic code, just like the existing C++ exporter.
-Unknown callables are never made opaque automatically. This initial adapter is
-for diagnostic transformation pairs, not physical endpoint equivalence.
-"""
+"""Interpret typed native operators and optional audited execution routes in Python."""
 
 import re
+from collections import Counter
 
 from rbo_verifier import decimal
 from rbo_verifier.ir import BINARY64_SEMANTIC_MODE, parse_snapshot_with_schemas
@@ -13,9 +9,10 @@ from rbo_verifier.types import (
     DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type,
 )
 
-from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, unhex
+from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
 from . import decimal_states, relational
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
+from .storage import column_range, olap_filter, storage_predicate
 from .subplans import Subplans
 from .udfs import UdfCalls
 
@@ -77,9 +74,12 @@ def struct_type(raw, carriers=None):
 
 
 class Lowerer:
-    def __init__(self, archive, scalar_handlers=None):
+    def __init__(self, archive, scalar_handlers=None, *, endpoint=False):
         self.archive = archive if isinstance(archive, NativeArchive) else NativeArchive(archive)
         self.raw = self.archive.raw
+        self.endpoint = endpoint
+        self.execution = self.raw.get("execution") if endpoint else None
+        self.stage_expansions = {}
         self.handlers = DEFAULT_SCALAR_HANDLERS if scalar_handlers is None else scalar_handlers
         self.nodes = {}
         self.schemas = {}
@@ -131,6 +131,55 @@ class Lowerer:
             require(annotation is not None and annotation["kind"] == 9 and annotation["text"] == printed,
                     "type descriptor disagrees with its annotation")
         return type_name, nullable
+
+    def set_contains(self, children, operand):
+        require(len(children) == 2, "static-set Contains needs a dictionary and a key")
+        nodes = self.archive.expressions
+
+        def callable_args(node_id, name):
+            node = nodes[node_id]
+            self.safe(node)
+            require(node["kind"] == "Callable" and unhex(node["content_hex"]) == name,
+                    f"static-set Contains requires {name}")
+            return node["children"]
+
+        parts = callable_args(children[0], "ToDict")
+        require(len(parts) == 4, "static-set ToDict requires four arguments")
+        values, key, payload, settings = parts
+        entries = callable_args(values, "List")
+        require(2 <= len(entries) <= 513, "static-set List needs 1 to 512 items")
+        descriptor = entries[0]
+        descriptor_args = callable_args(descriptor, "ListType")
+        require(len(descriptor_args) == 1, "invalid static-set ListType")
+        item = self.descriptor(descriptor_args[0], allow_optional=False, require_annotation=True)
+        require(item[0] in INTEGER_TYPES | STRING_TYPES | {"Date", "Bool"}, "unsupported static-set item type")
+        list_name = f"List<{item[0]}>"
+        for node_id, kind, printed in ((values, 5, list_name), (descriptor, 9, f"Type<{list_name}>"),
+                                       (children[0], 10, f"Set<{item[0]}>")):
+            annotation = nodes[node_id]["type"]
+            require(annotation and annotation["kind"] == kind and annotation["text"] == printed,
+                    "static-set dictionary or list annotation differs")
+        require(scalar_type(nodes[values]["type"]["item"]) == item, "static-set list item differs")
+        _, key_argument, key_body = self.lambda_body(key)
+        _, payload_argument, payload_body = self.lambda_body(payload)
+        require(scalar_type(key_argument["type"]) == scalar_type(payload_argument["type"]) == item
+                and key_body == key_argument["id"], "static-set key selector must be identity on the item type")
+        require(not callable_args(payload_body, "Void") and nodes[payload_body]["type"]["kind"] == 11,
+                "static-set payload must be Void")
+        self.safe(nodes[settings])
+        require(nodes[settings]["kind"] == "List" and len(nodes[settings]["children"]) == 2
+                and [self.atom(c) for c in nodes[settings]["children"]] == ["One", "Auto"],
+                "unexpected static-set dictionary settings")
+        lookup = operand(children[1])
+        values = [operand(c) for c in entries[1:]]
+        require(lookup.signature == item and all(v.signature == item and v.expression["kind"] == "literal" for v in values),
+                "static-set lookup and literals must have the dictionary key type")
+        # String and Utf8 membership compare the same bytes. Drop a complete
+        # Utf8-to-String conversion so an optimized lookup retains the SQL IN operand.
+        key = lookup.expression
+        if key["kind"] == "utf8_bytes":
+            key = key["arg"]
+        return Scalar({"kind": "in", "lookup": key, "items": [v.expression for v in values]}, "Bool", False)
 
     def sql_in(self, children, operand, annotated):
         require(len(children) == 3, "SqlIn needs a collection, lookup and options")
@@ -189,12 +238,16 @@ class Lowerer:
             return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [result])
         return result
 
-    def scalar(self, node_id, row_argument, scope, depth=0, bindings=()):
+    def scalar(self, node_id, row_argument, scope, depth=0, bindings=(), column_arguments=None):
         self.scalar_budget += 1
         require(depth <= 64 and self.scalar_budget <= 4096, "scalar lowering budget exceeded")
         node = self.archive.expressions[node_id]
         if node["kind"] == "Argument":
             self.safe(node)
+            if column_arguments and node_id in column_arguments:
+                value = column_arguments[node_id]
+                require(node["type"] is None or scalar_type(node["type"]) == value.signature, "kernel argument type differs")
+                return value
             require(node_id in bindings, "scalar references a free argument")
             return Scalar({"kind": "bound", "depth": bindings.index(node_id)}, *scalar_type(node["type"]))
         require(node["kind"] == "Callable", "free argument or non-callable scalar")
@@ -213,9 +266,9 @@ class Lowerer:
             elif name == "Decimal" and len(children) == 3:
                 annotated = (f"Decimal({self.atom(children[1])},{self.atom(children[2])})", False)
             else:
-                require(name in {"Member", "SqlIn"} or name in self.handlers, f"untyped {name} has no independent inference rule")
+                require(name in {"Member", "SqlIn", "IfPresent"} or name in self.handlers, f"untyped {name} has no independent inference rule")
         def operand(child):
-            return self.scalar(child, row_argument, scope, depth + 1, bindings)
+            return self.scalar(child, row_argument, scope, depth + 1, bindings, column_arguments)
 
         if name == "Member":
             require(len(children) == 2 and children[0] == row_argument,
@@ -246,6 +299,8 @@ class Lowerer:
                 require(self.descriptor(children[1], require_annotation=True) == annotated,
                         f"{name} target differs from its result")
             result = numeric_cast(name, operand(children[0]), annotated)
+        elif name == "Contains":
+            result = self.set_contains(children, operand)
         elif name == "SqlIn":
             result = self.sql_in(children, operand, annotated)
         elif name == "Apply":
@@ -265,20 +320,28 @@ class Lowerer:
             handler, argument, body = self.lambda_body(children[1])
             require(optional.nullable and scalar_type(argument["type"]) == (optional.type, False),
                     f"{name} handler argument differs from its unwrapped input")
-            require(argument["id"] != row_argument and argument["id"] not in bindings, "reused lambda binding")
-            present = self.scalar(body, row_argument, scope, depth + 1, (argument["id"], *bindings))
+            require(argument["id"] != row_argument and argument["id"] not in bindings
+                    and not (column_arguments and argument["id"] in column_arguments), "reused lambda binding")
+            present = self.scalar(body, row_argument, scope, depth + 1, (argument["id"], *bindings), column_arguments)
             require(handler["type"] is None or scalar_type(handler["type"]) == present.signature,
                     f"{name} handler annotation differs from its body")
             if name == "IfPresent":
                 missing = operand(children[2])
+                if annotated is None:
+                    annotated = missing.signature
             else:
                 require(annotated[1] and present.nullable == (name == "FlatMap"), f"invalid optional {name} result")
                 missing = Scalar({"kind": "null", "type": annotated[0]}, *annotated)
                 if name == "Map":
                     present = DEFAULT_SCALAR_HANDLERS["Just"]("Just", [present])
             require(present.signature == missing.signature == annotated, f"{name} branches differ from its result")
-            result = Scalar({"kind": "if_present", "optional": optional.expression, "present": present.expression,
-                             "missing": missing.expression, "type": annotated[0], "nullable": annotated[1]}, *annotated)
+            if (optional.type == "Utf8" and missing.expression == {"kind": "null", "type": "String"}
+                    and present.guaranteed_value == {"kind": "utf8_bytes", "arg": {"kind": "bound", "depth": 0},
+                                                     "type": "String", "nullable": False}):
+                result = numeric_cast("Convert", optional, annotated)
+            else:
+                result = Scalar({"kind": "if_present", "optional": optional.expression, "present": present.expression,
+                                 "missing": missing.expression, "type": annotated[0], "nullable": annotated[1]}, *annotated)
         elif name == "Decimal":
             require(len(children) == 3 and not annotated[1], "invalid Decimal literal")
             text, precision, scale = (self.atom(child) for child in children)
@@ -384,6 +447,21 @@ class Lowerer:
                     and [self.descriptor(c, require_annotation=True) for c in pair["children"]]
                     == [(decimal_states.sum_type(logical), False), ("Uint64", False)], "invalid AVG tuple descriptor")
             result = Scalar({"kind": "null", "type": logical}, logical, True)
+        elif (projection is not None and expression["kind"] == "Callable" and unhex(expression["content_hex"]) == "Unwrap"
+              and expression["children"] and unhex(self.archive.expressions[expression["children"][0]]["content_hex"]) == "Member"):
+            self.safe(expression)
+            require(len(expression["children"]) in (1, 2), "Unwrap requires a value and optional literal message")
+            value = self.scalar(expression["children"][0], argument["id"], scope)
+            require(value.expression["kind"] == "column" and value.type in STRING_TYPES and value.nullable,
+                    "expected direct nullable text for checked Unwrap")
+            if len(expression["children"]) == 2:
+                message = self.scalar(expression["children"][1], argument["id"], scope)
+                require(message.expression["kind"] == "literal" and message.signature == ("String", False),
+                        "Unwrap message must be a String literal")
+            require(expression["type"] is None or scalar_type(expression["type"]) == (value.type, False),
+                    "Unwrap result annotation differs from the stored value")
+            projection.update(error_on_null=True, require_total=True)
+            result = Scalar(value.expression, value.type, False)
         elif (projection is not None and expression["kind"] == "Callable"
                 and unhex(expression["content_hex"]) == "Ensure"):
             self.safe(expression)
@@ -430,7 +508,10 @@ class Lowerer:
 
     def join(self, node, left, right):
         fields = node["fields"]
-        keys(fields, {"keys", "predicates", "join_kind", "preserve_input_order"})
+        keys(fields, {"keys", "predicates", "join_kind", "preserve_input_order"}, {"use_block_hash_join"})
+        if "use_block_hash_join" in fields:
+            require(self.execution is not None, "physical join selection on a logical operator")
+            boolean(fields["use_block_hash_join"])
         require(fields["preserve_input_order"] is False, "join evaluation dependency is unsupported")
         native_kind = string(fields["join_kind"])
         require(native_kind in JOIN_KINDS, f"unsupported join kind {native_kind}")
@@ -450,6 +531,10 @@ class Lowerer:
         key_pairs = array(fields["keys"])
         for key in key_pairs:
             keys(key, {"left", "right", "equal_nulls"})
+        if self.execution is not None and (predicates or any(key["equal_nulls"] for key in key_pairs)):
+            # Only BlockHashJoin implements residual lambdas and null-equal keys.
+            # In particular the narrow Cross FlatMap builds an unfiltered product.
+            require(fields.get("use_block_hash_join") is True, "join predicate requires captured BlockHashJoin selection")
         require(native_kind != "Cross" or not key_pairs, "Cross join with equality keys")
         # RBO retains residual filters on a keyless product until filter inlining.
         kind = "inner" if native_kind == "Cross" and predicates else JOIN_KINDS[native_kind]
@@ -528,7 +613,7 @@ class Lowerer:
         if kind in {"Window", "Replicate"}:
             self.roles(node, set())
             if kind == "Window":
-                return relational.window(node, sources[0])
+                return relational.window(node, sources[0], staged=self.execution is not None)
             return relational.replicate(node, sources[0], self.archive.registry)
         if kind == "UnionAll":
             keys(fields, {"columns", "ordered"})
@@ -568,9 +653,18 @@ class Lowerer:
                 if trait["function"] in {"avg", "variance_1_1"}:
                     source = sources[0].get(trait["input"])
                     final_source = self.integral_avg_sources.get((node["id"], output))
-                    require(source and (phase in {"Undefined", "Intermediate"} or
-                            (phase == "Final" and trait["function"] == "avg" and (is_decimal_type(source[0]) or final_source))),
-                            "expected a reviewed aggregate input")
+                    require(source and phase in {"Undefined", "Intermediate", "Final"}, "expected a reviewed aggregate input")
+                    if phase == "Final":
+                        if trait["function"] == "variance_1_1":
+                            producer = self.nodes[children[0]]
+                            matches = [t for t in producer.get("aggregates", ()) if t["output"] == trait["input"]]
+                            require(producer["op"] == "aggregate" and producer["phase"] == "intermediate"
+                                    and len(matches) == 1 and matches[0]["function"] == "stddev_samp",
+                                    "Final variance needs the matching Intermediate Welford state")
+                            state = matches[0]["state"]
+                            source = (state["source_type"], state["nullable"])
+                        else:
+                            require(is_decimal_type(source[0]) or final_source, "expected a reviewed Final AVG state")
                     if trait["function"] == "variance_1_1":
                         require(not trait["distinct"] and not trait["unwrap"] and not fields["distinct_all"],
                                 "unsupported variance modifiers")
@@ -606,6 +700,7 @@ class Lowerer:
                 # The physical builder unwraps each grouped result. Require proof
                 # that every emitted group has a value before using non-null types.
                 grouped = self.internal_node(aggregate, schema)
+                self.stage_expansions[node["id"]] = [grouped]
                 columns = [{"output": name, "expression": {"kind": "column", "column": name},
                             **({"error_on_null": True, "require_total": True} if name in checked else {})}
                            for name in schema]
@@ -638,9 +733,13 @@ class Lowerer:
             return self.schemas[node_id]
         node = self.archive.operators[node_id]
         self.reachable.add(node_id)
-        require(node["complete"] and node["stage_id"] is None and not node["physical_properties_present"],
-                "incomplete or physically assigned operator")
         kind = node["kind"]
+        if self.execution is None:
+            require(node["complete"] and node["stage_id"] is None and not node["physical_properties_present"],
+                    "incomplete or physically assigned operator")
+        else:
+            require(kind in {"Root", "Read", "EmptySource", "Map", "Filter", "Join", "Aggregate", "Window", "Replicate", "Sort", "TopSort", "Limit", "UnionAll"},
+                    f"unsupported physical operator {kind}")
         require(kind in NATIVE_KINDS, f"unsupported native operator {kind}")
         require(node["native_kind"] == NATIVE_KINDS[kind], "native operator kind/name disagree")
         children = node["children"]
@@ -654,7 +753,34 @@ class Lowerer:
         fields = node["fields"]
         self.carriers = {name: logical for child in children for name, logical in self.tuple_outputs[child].items()}
         self.carriers.update(self.carrier_definitions.get(node_id, {}))
-        if kind == "Read":
+        if kind == "Read" and self.execution is not None:
+            semantic = self.execution["reads"][node_id]
+            require(semantic.get("id") == node_id and semantic.get("op") == "scan"
+                    and semantic.get("table") == fields["table_identity"]
+                    and fields["storage_type"] in (1, 2)
+                    and semantic.get("storage") == ("row" if fields["storage_type"] == 1 else "column"),
+                    "physical read disagrees with captured storage")
+            require(semantic["columns"] == [{"source": unhex(c["column_hex"]), "output": c["id"]}
+                                            for c in fields["columns"]], "physical read columns disagree")
+            schema = row_type(node["type"])
+            if semantic.get("predicate") is not None:
+                semantic = {**semantic, "predicate": storage_predicate(semantic["predicate"], schema)}
+            if "native_olap_filter" in semantic:
+                semantic = dict(semantic)
+                require(semantic.pop("native_olap_filter") is True and semantic["storage"] == "column",
+                        "invalid native OLAP filter reference")
+                predicate = olap_filter(self, node, schema)
+                residual = semantic.get("predicate")
+                semantic["predicate"] = predicate if residual is None else {"kind": "and", "args": [residual, predicate]}
+            if "native_range" in semantic:
+                require(semantic["native_range"] is True and semantic["table"] in self.tables,
+                        "invalid native range reference")
+                semantic = dict(semantic)
+                del semantic["native_range"]
+                ranges = column_range(self, node, semantic, self.tables[semantic["table"]])
+                residual = semantic.get("predicate")
+                semantic["predicate"] = ranges if residual is None else {"kind": "and", "args": [ranges, residual]}
+        elif kind == "Read":
             keys(fields, {"storage_type", "sort_direction", "table_identity", "columns", "has_range_info"})
             require(type(fields["storage_type"]) is int and fields["storage_type"] in {1, 2}, "unreviewed storage type")
             require(type(fields["sort_direction"]) is int and fields["sort_direction"] == 0,
@@ -689,7 +815,8 @@ class Lowerer:
                             "columns": [relational.column(item["output"], first[item["source"]]) for item in columns]}
         elif kind == "Filter":
             keys(fields, {"partially_pushed_down"})
-            require(fields["partially_pushed_down"] is False, "partially pushed filters require a separate audit")
+            if boolean(fields["partially_pushed_down"]):
+                require(self.execution is not None, "partially pushed filters require the captured storage predicate")
             roles = self.roles(node, {"predicate"})
             predicate = self.expression(roles["predicate"], source, node_id)
             require(predicate.type == "Bool", "filter predicate must be Bool")
@@ -712,7 +839,7 @@ class Lowerer:
                 columns.append(projection)
                 schema[output] = value.signature
             require(columns, "empty Map projection is outside this adapter")
-            semantic = {"id": node_id, "op": "project", "input": children[0], "columns": columns, "ordered": False}
+            semantic = {"id": node_id, "op": "project", "input": children[0], "columns": columns, "ordered": self.endpoint}
         elif kind == "Root":
             require(node_id == self.raw["root"], "nested Root is unsupported")
             keys(fields, {"columns", "query_columns_hex"})
@@ -757,15 +884,70 @@ class Lowerer:
         self.schemas[node_id] = schema
         return schema
 
+    def routed_graph(self, graph):
+        routed = self.execution["graph"]
+        ids = graph["stage_ids"]
+        require(len(ids) == len(set(ids)) == len(routed["stages"]), "inconsistent native stage membership")
+        stage_ids = {f"s{i}": value for i, value in enumerate(ids)}
+        kinds = {"map": "Map", "broadcast": "Broadcast", "merge": "Merge",
+                 "union_all": "UnionAll", "hash_shuffle": "HashShuffle"}
+        hashes = {"HashV1": 0, "HashV2": 2, "ColumnShardHashV1": 1}
+
+        def captured(edge):
+            return (edge["from"], edge["to"], edge["output_index"], edge["kind"],
+                    tuple(edge.get("keys", ())), edge.get("hash_function"), edge.get("use_spilling"))
+
+        def routed_edge(edge):
+            return (stage_ids[edge["producer"]], stage_ids[edge["consumer"]], edge["producer_output"],
+                    kinds[edge["kind"]], tuple(edge.get("keys", ())), hashes.get(edge.get("hash_function")),
+                    edge.get("use_spilling"))
+
+        require(Counter(map(captured, graph["connections"])) == Counter(map(routed_edge, routed["edges"])),
+                "native stage connections disagree with execution routes")
+        stages = []
+        members = []
+        for index, stage in enumerate(routed["stages"]):
+            require(stage["id"] == f"s{index}", "unexpected routed stage ID")
+            expanded = []
+            for name in stage["nodes"]:
+                op = self.archive.operators[name]
+                owner = self.archive.operators[op["children"][0]] if op["kind"] == "Root" else op
+                require(owner["stage_id"] == ids[index], "native stage differs from routed membership")
+                members.append(name)
+                expanded.extend(self.stage_expansions.get(name, ()))
+                expanded.append(name)
+            ports = {name for name in stage["nodes"] if self.archive.operators[name]["kind"] == "Replicate"}
+            if ports:
+                for output in stage["outputs"]:
+                    sink = self.archive.operators[output["node"]]
+                    if sink["kind"] == "Aggregate" and sink["fields"]["phase"] == "Intermediate":
+                        sink = self.archive.operators[sink["children"][0]]
+                    require(sink["id"] in ports and sink["fields"]["index"] == uint(output["index"]),
+                            "stage output differs from native Replicate port")
+                    ports.remove(sink["id"])
+                require(not ports, "missing native Replicate port")
+            stages.append({**stage, "nodes": expanded})
+        require(len(members) == len(set(members)) and set(members) == self.reachable,
+                "incomplete routed stage membership")
+        return {**routed, "stages": stages}
+
     def run(self, *, parsed=False):
-        require(self.raw["logical_complete"] and self.raw["catalog_complete"] and "catalog_error" not in self.raw,
+        if "execution_error" in self.raw:
+            raise AdapterError(f"native stage capture failed: {self.raw['execution_error']}")
+        require((self.raw["logical_complete"] or self.execution is not None)
+                and self.raw["catalog_complete"] and "catalog_error" not in self.raw,
                 "incomplete native capture/catalog")
-        require(not any(self.raw[key] for key in ("pg_syntax", "with_effects", "with_returning", "stage_graph_present")),
-                "physical, effectful or Pg capture is not a logical diagnostic")
+        require(not any(self.raw[key] for key in ("pg_syntax", "with_effects", "with_returning")),
+                "effectful or Pg capture is unsupported")
         graph = self.raw["stage_graph"]
         keys(graph, {"complete", "stage_ids", "connections"})
-        require(graph["complete"] is False and graph["stage_ids"] == [] and graph["connections"] == [],
-                "stage descriptors cannot be erased")
+        if self.execution is None:
+            require(not self.raw["stage_graph_present"] and graph["complete"] is False and
+                    graph["stage_ids"] == [] and graph["connections"] == [], "stage descriptors cannot be erased")
+        else:
+            require(not self.raw["subplans"] and set(self.execution["reads"]) ==
+                    {n["id"] for n in self.archive.operators.values() if n["kind"] == "Read"},
+                    "staged input requires a closed plan and all storage reads")
         require(isinstance(self.raw["catalog"], dict), "missing catalog")
         keys(self.raw["catalog"], {"tables"})
         self.tables = {}
@@ -800,8 +982,10 @@ class Lowerer:
                     "stage_graph": None}
         if self.raw.get("unordered_result"):
             snapshot["unordered_result"] = True
-        if self.uses_binary64:
+        if self.uses_binary64 or any(column["type"] == "Double" for table in self.tables.values() for column in table["columns"]):
             snapshot["semantic_mode"] = BINARY64_SEMANTIC_MODE
+        if self.execution is not None:
+            snapshot["stage_graph"] = self.routed_graph(graph)
         # The existing strict IR validator is a second check on every resulting
         # type, symbol, catalog fact, and operator combination.
         validated, inferred = parse_snapshot_with_schemas(snapshot)
@@ -832,9 +1016,10 @@ class Lowerer:
 
 
 def lower(archive, *, scalar_handlers=None):
-    """Return logical semantic JSON; verify only with a diagnostic pair anchor.
+    """Return semantic JSON for a routed endpoint or a logical transformation.
 
     Explicit custom handlers are trusted caller code. The CLI uses only the
     source-pinned built-in registry; it never loads code from archive content.
     """
-    return Lowerer(archive, scalar_handlers).run()
+    raw = archive.raw if isinstance(archive, NativeArchive) else archive
+    return Lowerer(archive, scalar_handlers, endpoint="execution" in raw).run()

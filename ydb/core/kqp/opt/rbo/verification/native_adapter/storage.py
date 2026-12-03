@@ -1,0 +1,314 @@
+"""Interpret pushed-down scalar predicates using their audited capture identities."""
+
+import re
+
+from rbo_verifier.types import INTEGER_TYPES, STRING_TYPES
+from .archive import keys, require, uint, unhex
+from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
+
+
+def column_range(reader, node, scan, table):
+    """Interpret the ComputeNode passed to the ColumnShard source builder."""
+    fields = node["fields"]
+    keys(fields, {"storage_type", "sort_direction", "table_identity", "columns", "has_range_info",
+                  "range_key_columns_hex", "range_used_prefix_len", "range_point_prefix_len", "range_expected_max_ranges",
+                  "range_main_table_hex", "range_point_prefixes"})
+    require(fields["storage_type"] == 2 and fields["has_range_info"] is True, "expected a ranged column read")
+    key = table.get("primary_key")
+    require(isinstance(key, list) and len(key) == 1 and uint(fields["range_used_prefix_len"]) == 1
+            and [unhex(k) for k in fields["range_key_columns_hex"]] == key, "expected one complete physical range key")
+    physical = [c for c in table["columns"] if c["name"] == key[0]]
+    require(len(physical) == 1, "range key is missing or ambiguous in catalog")
+    column = physical[0]
+    require(column["type"] in INTEGER_TYPES and column["nullable"] is False, "range key must be a required integer")
+    bindings = [c["output"] for c in scan["columns"] + scan.get("predicate_columns", []) if c["source"] == key[0]]
+    require(len(bindings) == 1, "range key has no unique storage binding")
+    nodes = reader.archive.expressions
+    roles = reader.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
+    require(roles["ranges"] is not None, "missing column range computation")
+
+    def wrapper(root, name, minimum, maximum):
+        term = nodes[root]
+        reader.safe(term)
+        require(term["kind"] == "Callable" and unhex(term["content_hex"]) == name
+                and term["type"] is None and minimum <= len(term["children"]) <= maximum,
+                f"expected unannotated {name} in column range")
+        return term["children"]
+
+    product, = wrapper(roles["ranges"], "RangeFinalize", 1, 1)
+    cap, union = wrapper(product, "RangeMultiply", 2, 2)
+    count, = wrapper(cap, "Uint64", 1, 1)
+    require(reader.atom(count) == "10000", "unexpected RangeMultiply cap")
+    operators = {"===": "eq", "==": "eq", "<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
+
+    def comparison(root):
+        op, operand, descriptor = wrapper(root, "RangeFor", 3, 3)
+        op = reader.atom(op)
+        require(op in operators and reader.descriptor(descriptor, require_annotation=True) == (column["type"], False),
+                "unsupported column range comparison or key descriptor")
+        literal = nodes[operand]
+        require(literal["kind"] == "Callable" and unhex(literal["content_hex"]) == column["type"],
+                "column range operand must be a matching typed integer literal")
+        value = reader.scalar(operand, None, {}).expression
+        require(value["kind"] == "literal" and value["type"] == column["type"], "invalid column range literal")
+        return {"kind": operators[op], "left": {"kind": "column", "column": bindings[0]}, "right": value}
+
+    def literal_points(root):
+        # The predicate extractor maps a present tuple of constants to point
+        # ranges and widens to a full scan if their count exceeds its cap.
+        # Check the dataflow through both lambdas, including which collection
+        # the count and union consume.
+        def args(term, name, arity):
+            return wrapper(term, name, arity, arity)
+
+        def literal_number(term, name, value):
+            atom, = args(term, name, 1)
+            require(reader.atom(atom) == str(value), "unexpected range limit")
+
+        def expr_list(term, low, high):
+            item = nodes[term]
+            reader.safe(item)
+            require(item["kind"] == "List" and low <= len(item["children"]) <= high, "invalid range tuple")
+            return item["children"]
+
+        def untyped_handler(term):
+            fn, param, body = reader.lambda_body(term)
+            require(fn["type"] is None and param["type"] is None and nodes[fn["children"][0]]["type"] is None,
+                    "unexpected range lambda annotation")
+            return param["id"], body
+
+        mapped, present, missing = args(root, "IfPresent", 3)
+        just, select = args(mapped, "Map", 2)
+        data, = args(just, "Just", 1)
+        literals = expr_list(data, 1, 64)
+        annotation = nodes[data]["type"]
+        expected = "Tuple<" + ",".join([column["type"]] * len(literals)) + ">"
+        require(annotation and annotation["kind"] == 2 and annotation["text"] == expected, "range tuple annotation differs")
+        row, items = untyped_handler(select)
+        selected = wrapper(items, "AsList", len(literals), len(literals))
+        values = []
+        for i, (nth, literal) in enumerate(zip(selected, literals)):
+            target, index = args(nth, "Nth", 2)
+            require(target == row and reader.atom(index) == str(i), "unexpected range tuple projection")
+            value = reader.scalar(literal, None, {})
+            require(value.signature == (column["type"], False) and value.expression["kind"] == "literal",
+                    "range tuple must contain matching integer literals")
+            values.append(value.expression)
+        collection, body = untyped_handler(present)
+        guard, full, union = args(body, "IfStrict", 3)
+        length, threshold = args(guard, ">", 2)
+        literal_number(threshold, "Uint64", 10000)
+        collected, = args(length, "Length", 1)
+        require(args(union, "RangeUnion", 1) == [collected], "range union differs from counted collection")
+        taken, = args(collected, "Collect", 1)
+        flat, limit = args(taken, "Take", 2)
+        literal_number(limit, "Uint64", 10001)
+        source, handler = args(flat, "FlatMap", 2)
+        require(source == collection, "range points must use the present collection")
+        item, ranges = untyped_handler(handler)
+        bound, point = args(ranges, "RangeMultiply", 2)
+        literal_number(bound, "Uint64", 10000)
+        op, operand, descriptor = args(point, "RangeFor", 3)
+        require(reader.atom(op) in {"==", "==="} and operand == item
+                and reader.descriptor(descriptor, require_annotation=True) == (column["type"], False),
+                "expected equality on the range element")
+        require(args(missing, "RangeEmpty", 1) == [descriptor], "invalid absent range collection")
+        endpoints, = args(full, "AsRange", 1)
+        for endpoint in expr_list(endpoints, 2, 2):
+            empty, flag = expr_list(endpoint, 2, 2)
+            optional, = args(empty, "Nothing", 1)
+            # OptionalType can be newly introduced and still unannotated.
+            # Its own constructor and typed item fully specify the type.
+            require(reader.descriptor(optional) == (column["type"], True) and
+                    reader.descriptor(nodes[optional]["children"][0], require_annotation=True) == (column["type"], False),
+                    "invalid full range endpoint")
+            literal_number(flag, "Int32", 0)
+        return {"kind": "in", "lookup": {"kind": "column", "column": bindings[0]}, "items": values}
+
+    # On a single key, set union/intersection can only reuse the endpoints of
+    # its leaf intervals. At most 128 leaves of at most 64 points stay below
+    # the 10000-range widening threshold, including repeated DAG occurrences.
+    remaining = 128
+
+    def predicate(root, depth):
+        nonlocal remaining
+        remaining -= 1
+        require(remaining >= 0 and depth <= 16, "column range exceeds expression budget")
+        name = unhex(nodes[root]["content_hex"])
+        if name == "RangeFor":
+            return comparison(root)
+        if name == "IfPresent":
+            return literal_points(root)
+        require(name in {"RangeUnion", "RangeIntersect"}, "unsupported column range set operation")
+        terms = [predicate(k, depth + 1) for k in wrapper(root, name, 1, 64)]
+        if len(terms) == 1:
+            return terms[0]
+        return {"kind": "or" if name == "RangeUnion" else "and", "args": terms}
+
+    return predicate(union, 0)
+
+
+def olap_filter(reader, node, schema):
+    """Interpret a ColumnShard filter whose condition is a scalar YQL kernel."""
+    roles = reader.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
+    nodes = reader.archive.expressions
+
+    def children(root, kind, name=None, arity=None, untyped=True):
+        term = nodes[root]
+        reader.safe(term)
+        require(term["kind"] == kind and (name is None or unhex(term["content_hex"]) == name)
+                and (not untyped or term["type"] is None) and (arity is None or len(term["children"]) == arity),
+                f"unexpected OLAP kernel {name or kind}")
+        return term["children"]
+
+    structs = set()
+
+    def column_argument(arg):
+        struct, column_name = children(arg, "Callable", "KqpOlapApplyColumnArg", 2)
+        if struct not in structs:
+            members = children(struct, "Callable", "StructType", untyped=False)
+            annotation = nodes[struct]["type"]
+            require(annotation and annotation["kind"] == 9 and annotation["text"] == f"Type<{node['type']['item']['text']}>",
+                    "OLAP kernel struct differs from the read type")
+            declared = {}
+            for member in members:
+                field, descriptor = children(member, "List", arity=2, untyped=False)
+                field = reader.atom(field)
+                require(field not in declared, "duplicate OLAP kernel field")
+                declared[field] = reader.descriptor(descriptor, require_annotation=True)
+            require(declared == schema, "OLAP kernel struct differs from the read schema")
+            structs.add(struct)
+        column = reader.atom(column_name)
+        require(column in schema and schema[column][0] in STRING_TYPES | INTEGER_TYPES | {"Bool"},
+                "unsupported OLAP kernel column")
+        return Scalar({"kind": "column", "column": column}, *schema[column])
+
+    remaining = 128
+
+    def kernel(root, depth=0):
+        nonlocal remaining
+        remaining -= 1
+        require(remaining >= 0 and depth <= 16, "OLAP kernel exceeds the condition budget")
+        name = unhex(nodes[root]["content_hex"])
+        if name in {"KqpOlapAnd", "KqpOlapOr"}:
+            args = children(root, "Callable", name)
+            require(2 <= len(args) <= 64, "invalid OLAP connective arity")
+            return {"kind": "and" if name == "KqpOlapAnd" else "or", "args": [kernel(a, depth + 1) for a in args]}
+        body, args, kernel_name = children(root, "Callable", "KqpOlapApply", 3)
+        require(reader.atom(kernel_name) == "", "named OLAP kernels require their own contract")
+        formals, result = children(body, "Lambda", arity=2)
+        params, operands = children(formals, "Arguments"), children(args, "List")
+        require(0 < len(params) == len(operands) <= 64 and len(set(params)) == len(params)
+                and row["id"] not in params, "invalid OLAP kernel parameters")
+        bindings = {}
+        for index, (parameter, operand) in enumerate(zip(params, operands)):
+            children(parameter, "Argument", arity=0)
+            require(nodes[parameter]["argument_index"] in (index, 65535), "invalid OLAP kernel argument index")
+            bindings[parameter] = column_argument(operand)
+        predicate = reader.scalar(result, None, {}, column_arguments=bindings)
+        require(predicate.signature == ("Bool", False), "OLAP kernel must return a required Boolean")
+
+        # Combining filters is safe only when each kernel is total. Audit the
+        # lowered operations so an error on a rejected row cannot disappear.
+        def total(expr):
+            if expr["kind"] == "literal":
+                return expr["type"] in STRING_TYPES | INTEGER_TYPES | {"Bool"}
+            if expr["kind"] == "text_call":
+                return expr["name"] == "Size" and all(total(a) for a in expr["args"])
+            if expr["kind"] not in {"null", "column", "bound", "utf8_bytes", "if_present", "if",
+                                    "eq", "lt", "gt", "lte", "gte", "and", "or", "not", "exists"}:
+                return False
+            return all(total(value) for value in expr.values() if isinstance(value, dict)) and all(
+                total(arg) for arg in expr.get("args", []))
+
+        require(total(predicate.expression), "unsupported scalar in OLAP filter kernel")
+        return predicate.expression
+
+    process, row, body = reader.lambda_body(roles["olap_filter"])
+    require(process["type"] is None and row["type"] is None, "unexpected OLAP flow signature")
+    predicates = []
+    while body != row["id"]:
+        require(len(predicates) < 64, "OLAP filter exceeds the kernel budget")
+        body, condition = children(body, "Callable", "KqpOlapFilter", 2)
+        predicates.append(kernel(condition))
+    require(predicates, "empty OLAP filter")
+    return predicates[0] if len(predicates) == 1 else {"kind": "and", "args": predicates[::-1]}
+
+
+def _like(value, columns):
+    """Recognize the OLAP export of the same case-sensitive Re2.Match as YQL."""
+    if set(value) != {"kind", "optional", "present", "missing", "type", "nullable"} or value["kind"] != "if_present":
+        return None
+    body, optional = value["present"], value["optional"]
+    if (value["type"] != "Bool" or value["nullable"] is not False
+            or value["missing"] != {"kind": "literal", "type": "Bool", "value": False}
+            or not isinstance(body, dict) or set(body) != {"kind", "fingerprint", "args", "type", "nullable"}
+            or body["kind"] != "opaque" or body["type"] != "Bool" or body["nullable"] is not False
+            or body["args"] != [{"kind": "bound", "depth": 0}] or not isinstance(optional, dict)):
+        return None
+    match = re.fullmatch(r"format:34:yql-re2-pattern-from-like-match-v1;pattern:([0-9]{1,4}):"
+                         r"([a-zA-Z0-9%_ ():-]{1,4096});escape:4:none;case_sensitive:4:true;", body["fingerprint"])
+    if match is None or match[1] != str(len(match[2])):
+        return None
+    source = optional.get("then", optional)
+    if not isinstance(source, dict) or set(source) != {"kind", "column"} or source["kind"] != "column":
+        return None
+    signature = columns.get(source["column"])
+    if signature is None or signature[0] not in STRING_TYPES:
+        return None
+    name, nullable = signature
+    just = DEFAULT_SCALAR_HANDLERS["Just"]
+    data = Scalar(source, name, nullable)
+    if optional != (data.expression if nullable else just("Just", [data]).expression):
+        return None
+    if name == "String":
+        argument = optional
+    else:
+        argument = numeric_cast("ToString", data, ("String", True)).expression
+    return {"kind": "text_call", "name": "Like", "args": [argument, {"kind": "literal", "type": "String", "value": match[2]}],
+            "type": "Bool", "nullable": False}
+
+
+def _parse_date(value, columns):
+    guarded = value.get("kind") == "if_present"
+    body = value.get("present") if guarded else value
+    if not isinstance(body, dict) or body.get("fingerprint") != "yql-string-date-safe-cast-v1":
+        return None
+    args = body.get("args")
+    if (not isinstance(args, list) or len(args) != 1
+            or body != {"kind": "opaque", "fingerprint": "yql-string-date-safe-cast-v1", "args": args,
+                        "type": "Date", "nullable": True}):
+        return None
+    source = value.get("optional") if guarded else args[0]
+    if not isinstance(source, dict) or set(source) != {"kind", "column"} or source["kind"] != "column":
+        return None
+    if columns.get(source["column"]) not in {("Utf8", guarded), ("String", guarded)}:
+        return None
+    if guarded and (args != [{"kind": "bound", "depth": 0}] or value != {
+            "kind": "if_present", "optional": source, "present": body, "missing": {"kind": "null", "type": "Date"},
+            "type": "Date", "nullable": True}):
+        return None
+    return {"kind": "text_call", "name": "ParseDate", "args": [source], "type": "Date", "nullable": True}
+
+
+def storage_predicate(value, columns=None):
+    """Use the same strict text operation for its reviewed OLAP and YQL spellings."""
+    if isinstance(value, list):
+        return [storage_predicate(item, columns) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if columns and (like := _like(value, columns)) is not None:
+        return like
+    if columns and (cast := _parse_date(value, columns)) is not None:
+        return cast
+    fingerprints = {"yql-string-predicate-v1:string_contains": "StringContains",
+                    "yql-string-predicate-v1:ends_with": "EndsWith"}
+    args = value.get("args")
+    if (value.get("kind") == "opaque" and isinstance(value.get("fingerprint"), str) and value["fingerprint"] in fingerprints
+            and set(value) == {"kind", "fingerprint", "args", "type", "nullable"} and value["type"] == "Bool"
+            and isinstance(args, list) and len(args) == 2 and all(isinstance(a, dict) for a in args)
+            and args[0].get("kind") == "column" and args[1].get("kind") == "literal"
+            and args[1].get("type") in ("String", "Utf8")):
+        return {"kind": "text_call", "name": fingerprints[value["fingerprint"]], "args": value["args"],
+                "type": "Bool", "nullable": value["nullable"]}
+    return {key: storage_predicate(item, columns) for key, item in value.items()}

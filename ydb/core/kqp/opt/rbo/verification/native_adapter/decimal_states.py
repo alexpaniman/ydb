@@ -42,7 +42,8 @@ def resolve_carriers(archive, scalar_type):
             if trait.get("function") != "avg":
                 continue
             output = trait["output"]
-            if not tuple_item(field(final, output)):
+            annotation = field(final, output)
+            if not tuple_item(annotation) and scalar_type(annotation)[0] != "Double":
                 continue
             require(len(final["children"]) == 1, "Final AVG needs one input")
             pending = [(final["children"][0], trait["input"])]

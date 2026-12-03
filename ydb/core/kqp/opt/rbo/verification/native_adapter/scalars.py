@@ -8,7 +8,7 @@ import struct
 
 from rbo_verifier import decimal
 from rbo_verifier.types import (
-    DATE_TIME_BOUNDS, INTEGER_TYPES, STABLE_PICKLE_TYPES, equality_comparison_compatible, integer_bounds,
+    DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, STABLE_PICKLE_TYPES, equality_comparison_compatible, integer_bounds,
     is_decimal_type, ordering_comparison_compatible, temporal_arithmetic,
 )
 
@@ -132,14 +132,55 @@ def _text_call(name, args):
                    "type": result, "nullable": nullable}, result, nullable)
 
 
+def _normal_double_quotient(left, right):
+    """IEEE round-to-nearest, ties-to-even for two finite normal literals."""
+    a, b = (int(value["bits"], 16) for value in (left, right))
+    exponent_a, exponent_b = ((bits >> 52) & 0x7ff for bits in (a, b))
+    if not (0 < exponent_a < 0x7ff and 0 < exponent_b < 0x7ff):
+        return None
+    unit = 1 << 52
+    numerator, denominator = (unit | (bits & (unit - 1)) for bits in (a, b))
+    exponent = exponent_a - exponent_b + 1023
+    if numerator < denominator:
+        numerator <<= 1
+        exponent -= 1
+    # Subnormal results need a different rounding position.
+    if exponent <= 0:
+        return None
+    significand, remainder = divmod(numerator << 52, denominator)
+    if 2 * remainder > denominator or (2 * remainder == denominator and significand % 2):
+        significand += 1
+    if significand == 2 * unit:
+        significand = unit
+        exponent += 1
+    if exponent >= 0x7ff:
+        return None
+    sign = (a ^ b) & (1 << 63)
+    return {"bits": f"{sign | (exponent << 52) | (significand - unit):016x}"}
+
+
 def _arithmetic(name, args):
     require(len(args) == 2, "arithmetic needs two operands")
     operation = {"+": "add", "-": "sub", "*": "mul", "/": "div",
                  "DecimalMul": "mul", "DecimalDiv": "div"}[name]
+    if name == "/" and all(arg.signature == ("Double", False) and arg.expression["kind"] == "literal" for arg in args):
+        value = _normal_double_quotient(*(arg.expression["value"] for arg in args))
+        if value is not None:
+            return Scalar({"kind": "literal", "type": "Double", "value": value}, "Double", False)
     temporal = temporal_arithmetic(operation, args[0].type, args[1].type)
     if temporal is not None:
         result_type, can_overflow = temporal
         nullable = can_overflow or any(arg.nullable for arg in args)
+        if (args[0].type, args[1].type) == ("Date", "Interval"):
+            day, interval = (arg.guaranteed_value or arg.expression for arg in args)
+            if day["kind"] == interval["kind"] == "literal" and interval["value"] % MICROS_PER_UNIT["Date"] == 0:
+                offset = interval["value"] // MICROS_PER_UNIT["Date"]
+                value = day["value"] + (offset if operation == "add" else -offset)
+                low, high = DATE_TIME_BOUNDS["Date"]
+                if low <= value < high:
+                    result = Scalar({"kind": "literal", "type": "Date", "value": value}, "Date", False)
+                    return _just("Just", [result])
+                return Scalar({"kind": "null", "type": "Date"}, "Date", True)
         return Scalar({"kind": operation, "type": result_type, "nullable": nullable,
                        "left": args[0].expression, "right": args[1].expression}, result_type, nullable)
     if name in {"DecimalMul", "DecimalDiv"}:
