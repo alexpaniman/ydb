@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import ChainMap
 from dataclasses import dataclass, replace
 from itertools import combinations, permutations
 from math import factorial
@@ -2313,10 +2314,11 @@ class Evaluator:
         assert isinstance(subplan, (ExistsSubplan, InSubplan))
         matches = []
         unknowns = []
+        captures = {name: outer_row.values[name] for name in subplan.dependencies}
         for inner_row in relation.rows:
             match = inner_row.present
             if subplan.predicate is not None:
-                scope = {k: outer_row.values[k] for k in subplan.dependencies} | dict(inner_row.values)
+                scope = ChainMap(inner_row.values, captures)
                 match = smt.and_(
                     match,
                     self.scalar.is_true(

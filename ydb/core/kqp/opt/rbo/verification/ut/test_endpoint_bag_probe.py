@@ -317,7 +317,8 @@ class EndpointProbeHookTests(unittest.TestCase):
             with (
                 patch.multiple(
                     verify,
-                    _problem_snapshots=lambda x: x, _validate_pair=Mock(return_value=(object(), object())),
+                    _problem_snapshots=lambda snapshots, *, required_mode=None: snapshots,
+                    _validate_pair=Mock(return_value=(object(), object())),
                     Database=Mock(), ScalarEncoder=Mock(return_value=enc), Router=Mock(),
                     query_parameters=Mock(return_value={}), _evaluate_boundary=boundary,
                     smt=SimpleNamespace(Script=Mock(), SmtError=ValueError),

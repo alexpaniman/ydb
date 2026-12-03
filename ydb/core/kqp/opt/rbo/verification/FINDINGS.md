@@ -1778,3 +1778,38 @@ dependent join. Structural proofs covered 245 of these 345 pairs and 794 of
 all 1,727 through 10^18 rows per table. Replaying all 386 benchmark endpoints
 preserved their earlier results at both one million and 10^18 rows per table.
 [Observation semantics](native_adapter/README.md)
+
+Generalizing the correlated EXISTS predicate over an immutable scan and
+allowing IN to select an outer column raised the two-row total to 985 of
+1,727 rule comparisons. At 10^18 rows per table, 805 rule comparisons had
+structural proofs. Seven more of the 88 complete regression queries admitted
+both plans. At the three-second solver timeout the verifier proved 45 at two
+rows per table. All 59 admitted endpoints had a one-row proof and 25 had a
+structural proof through 10^18 rows per table. Decorrelation-36 compares
+an outer key against another outer column contributed by qualifying inner
+rows. Decorrelation-33 combines an equality across tables with a predicate
+on a second outer column, and has a structural proof through 10^18 rows.
+
+## Changed logical stage boundaries in TPC-DS, TPC-H and ClickBench
+
+The archived data-query captures contain 19 consecutive logical stages. Each
+comparison matched the original native bytes, preparation settings and root
+slot across the two stage captures. Of 3,097 matched root transitions, 2,211
+had byte-identical plans and 886 changed. The four ClickBench inputs that stop
+in translation produced no roots. At two rows per table and a one-second solver
+timeout, every changed pair translated.
+
+| Suite | Changed pairs | Proved | UNKNOWN | Counterexample |
+|---|---:|---:|---:|---:|
+| TPC-DS | 649 | 563 | 85 | 1 |
+| TPC-H | 120 | 115 | 5 | 0 |
+| ClickBench | 117 | 116 | 1 | 0 |
+
+Fresh captures spanning `Rewrite right joins` to `Push filters before inlining`
+gave concrete two-row SMT witnesses for Q6 and the second result of Q14 with
+a 45-second solver budget. For Q14 the witness had nonempty sales tables. With
+all tables except `date_dim` capped at zero, that same stage pair proved
+equivalent at two rows. These intermediate-plan outcomes localize a difference
+within filter pushdown. The separate end-to-end native execution with empty
+sales tables is documented above.
+[Native scalar-error reproductions](#tpc-ds-q6-q14-and-q54-can-raise-a-scalar-error-with-empty-sales-tables)
