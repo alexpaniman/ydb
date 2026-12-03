@@ -222,6 +222,29 @@ row bound. Raising the cutoff by one leaves an open case. The two longest
 column-store names and the two-byte separator exceed the native unsigned
 32-bit string limit by one byte.
 
+### Checking concatenated lengths on eligible rows
+
+`verify-concat-inputs` checks the complete buffered result under a byte-length
+condition on each row reaching the reported Initial projection. The verifier
+matches its joined and filtered input and its typed expression to the Final
+producer. Each JSON entry names the Initial node, input and output.
+Add `literal_bytes` to the byte lengths of the listed columns on that row,
+using the corresponding `if_null_bytes` for NULL. Repeated column entries
+each contribute to the sum. Use arithmetic wide enough to compare the sum to
+`max_bytes` without wrapping. An empty list means the result proved
+unconditionally.
+
+```sh
+python3 -m native_adapter verify-concat-inputs --capture "$q84" --rows 1000000000000000000
+```
+
+For Q84 this proves both returned columns through 10¹⁸ rows per table if
+every customer surviving the joins has at most 4,294,967,293 bytes of first
+and last name combined, counting NULL as zero. Check all qualifying customers,
+including those beyond the first 100 results. Each field can reach its
+ColumnShard maximum on a different row. Customers eliminated by a join or
+filter contribute no length condition.
+
 For grouped aggregates split across a padded UNION ALL, the verifier compares
 each contributing branch with the corresponding logical aggregates, including
 their group keys. This establishes that each group has a value in every

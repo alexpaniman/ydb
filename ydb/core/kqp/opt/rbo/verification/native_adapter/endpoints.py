@@ -52,26 +52,28 @@ def load_capture(path, load_endpoint):
         raise SnapshotError(f"{path}: {error}") from error
 
 
-def check_input_condition(arguments, load_endpoint, *, scalar_lookups, exact_avg_inputs=False):
+def check_input_condition(arguments, load_endpoint, command):
     from rbo_verifier.bounds import bound_json, resolve_table_bounds
     from rbo_verifier.integral_average import AVG_INPUT_CONDITION
-    from rbo_verifier.bundle import _union_catalog, verify_average_inputs, verify_group_bound, verify_scalar_lookup_bound
+    from rbo_verifier.bundle import _union_catalog, verify_average_inputs, verify_concat_inputs, verify_group_bound, verify_scalar_lookup_bound
     from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions
     from rbo_verifier.stages import TASKS
 
     parser = argparse.ArgumentParser(description="Check all result slots subject to the reported Initial input condition")
     parser.add_argument("--capture", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=2)
-    group_rows = not scalar_lookups and not exact_avg_inputs
+    group_rows = command == "verify-group-bound"
     if group_rows:
         parser.add_argument("--max-group-rows", type=int, required=True)
     parser.add_argument("--construction-timeout-ms", type=int, default=10000)
     add_input_restrictions(parser)
     options = parser.parse_args(arguments)
-    if scalar_lookups:
+    if command == "verify-scalar-lookups":
         report = {"scope": "buffered_results_with_initial_scalar_lookup_limit", "max_initial_scalar_rows": 1}
-    elif exact_avg_inputs:
+    elif command == "verify-avg-inputs":
         report = {"scope": "buffered_results_with_initial_avg_inputs", "input_condition": AVG_INPUT_CONDITION}
+    elif command == "verify-concat-inputs":
+        report = {"scope": "buffered_results_with_initial_concat_inputs", "input_condition": "concat_row_bytes_v1"}
     else:
         report = {"scope": "buffered_results_with_initial_group_limit", "max_initial_group_rows": options.max_group_rows}
     report.update(row_bound=options.rows, task_bound=TASKS)
@@ -84,17 +86,21 @@ def check_input_condition(arguments, load_endpoint, *, scalar_lookups, exact_avg
             bound = resolve_table_bounds(options.rows, options.table_rows, _union_catalog(pairs), options.integer_range,
                                          options.determines, options.max_text_bytes, options.max_key_rows, options.max_decimal_abs_sum)
             report.update(bound_json(bound))
-            if exact_avg_inputs:
+            if command == "verify-avg-inputs":
                 slots = verify_average_inputs(pairs, bound)
-            elif scalar_lookups:
+                premise = "initial_average_inputs"
+            elif command == "verify-scalar-lookups":
                 slots = verify_scalar_lookup_bound(pairs, bound)
+                premise = "initial_scalar_lookups"
+            elif command == "verify-concat-inputs":
+                slots = verify_concat_inputs(pairs, bound)
+                premise = "initial_concat_inputs"
             else:
                 slots = verify_group_bound(pairs, bound, options.max_group_rows)
+                premise = None
             report["results"] = slots
             report["status"] = "VERIFIED_BOUNDED_CONDITIONAL" if all(s["proved"] for s in slots) else "UNKNOWN"
-            if scalar_lookups and all(s["initial_scalar_lookups"] == [] for s in slots):
-                report["status"] = "VERIFIED_BOUNDED"
-            if exact_avg_inputs and all(s["proved"] and not s["initial_average_inputs"] for s in slots):
+            if premise is not None and all(s["proved"] and s[premise] == [] for s in slots):
                 report["status"] = "VERIFIED_BOUNDED"
     except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
         report.update(status="UNKNOWN", reason=str(error))
