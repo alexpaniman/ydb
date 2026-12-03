@@ -473,3 +473,8 @@ row, even before filtering on dates. The date joins use unique dimension
 keys. The original 1998 quarter retained one group. Removing rows from
 any of these inputs can only remove matches, so the measured limit also
 covers every row subset of this SF1 database. [Native replay](../FINDINGS.md#q17-on-tpc-ds-sf1-sales-and-returns)
+
+At SF10, the original 1998 query had three groups, each with a single
+contributor. Both physical configurations returned identical rows. The
+same proof covers every row subset of this generator instance.
+[SF10 results and reduced seed](../FINDINGS.md#q17-on-tpc-ds-sf10-sales-and-returns)

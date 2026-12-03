@@ -203,3 +203,12 @@ Warehouse 1 and item 3032 have five April rows and four May rows. In a
 replay containing all SF1 inventory for those two months, the April
 coefficient for this group differed between executions. The seed retains
 the original keys, weekly dates, warehouse name and quantities.
+
+To reproduce the three Q17 groups from the 1998 SF10 generator input, run
+the following from the repository root. The seed retains all 23 base rows
+that contribute to the output, including a NULL store-sale quantity.
+
+```bash
+python3 ydb/core/kqp/opt/rbo/verification/runtime_ut/replay_tpcds_shuffle.py q17 \
+  /tmp/tpcds-q17-sf10-replay --seed ydb/core/kqp/opt/rbo/verification/runtime_ut/tpcds_q17_sf10_seed.yql
+```

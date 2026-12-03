@@ -1222,3 +1222,28 @@ At a global bound of `10^18`, the native endpoint has a conditional proof
 when at most two joined rows reach each Initial group. The measured SF1
 maximum is one, including for any subset of its rows with the same values.
 A three-row cap leaves the endpoint open. [Proof command](native_adapter/README.md#checking-a-limit-on-the-rows-reaching-a-group)
+
+## Q17 on TPC-DS SF10 sales and returns
+
+The generator produced 28,800,991 store sales, 2,875,432 store returns
+and 14,401,261 catalog sales. Q17's date filters retained 772,070 sales,
+167,552 returns and 1,592,878 catalog sales. Both shuffle configurations
+read those inputs, all 102,000 items, all 102 stores and the 274 qualifying
+dates on 16 column shards. The original 1998 query returned the same three
+rows byte-for-byte. An independent join found one contributing tuple per
+group and reproduced all quantities. The 2001 quarter used by the separate
+YDB workload gave its expected empty result.
+
+| Item ID | State | Store quantity | Return quantity | Catalog quantity |
+|---|---|---:|---:|---:|
+| AAAAAAAAHFHGAAAA | AL | 24 | 6 | 92 |
+| AAAAAAAAKBGFAAAA | TN | NULL | 67 | 16 |
+| AAAAAAAANHOMAAAA | AL | 52 | 8 | 5 |
+
+The NULL store quantity gave a count of zero and a NULL mean. The other
+counts were one. All sample deviations and coefficients were NULL. Since the
+input to the aggregate uses inner joins and filters, deleting base rows
+preserves the measured group-size limit. The bounded endpoint proof thus
+covers every subset of this SF10 input. The reduced replay uses 23 base
+rows and reproduces all 15 columns in both configurations.
+[SF10 replay seed](runtime_ut/tpcds_q17_sf10_seed.yql)
