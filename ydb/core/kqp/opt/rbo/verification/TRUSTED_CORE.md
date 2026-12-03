@@ -601,6 +601,30 @@ fixed-width wrapping. A sum or difference retains their common factor.
 Every proper subtree of an AVG reduction has at most N−1 inputs.
 If those sums are exact, the last addition rounds the same total once
 in every tree. The final division uses the same non-wrapping Uint64 count.
+The conditional AVG check uses the exact integers represented by the converted
+binary64 leaves. Divide by the common power of two shared by all nonzero
+values. The positive and absolute negative subtotals bound the magnitude of
+any partial sum. If only one sign occurs, a proper nonzero subtree omits at
+least the smallest magnitude. A maximum proper coefficient through $2^{53}$
+therefore suffices. Zero leaves can be erased from the addition tree because
+all leaves are finite converted integers and exact cancellation produces
+positive zero. They still count toward the denominator. At most two nonzero
+leaves need at most one addition.
+
+For up to eight nonzero leaves the checker can alternatively prove each
+subbag has one possible rounded sum. It visits all unordered bipartitions of
+every subbag, using integer round-to-nearest, ties-to-even after each addition.
+In both cases the non-NULL count must be below $2^{64}$. A physical group
+can borrow the condition only for the same normalized source bag, key set,
+integer argument expression and source type as a reported Initial AVG.
+Each padded physical aggregate branch must pass that comparison.
+
+The ordinary verifier can apply the same check without an input premise
+when SQL supplies a finite set of admissible values and the relational
+keys bound the number of copies of each. The bounds on proper sums hold
+for every subbag of that envelope, as does the exhaustive subbag check.
+Only predicates retained in a grouped key's normalized input give that key
+a reusable restriction on its values.
 Constant-input sample variance additionally needs exact counts and weighted
 means when a partial state can feed another merge.
 These restrictions come from the query itself and apply only to the rows it

@@ -3,6 +3,7 @@
 import copy
 import os
 import unittest
+from dataclasses import replace
 from itertools import product
 
 try:
@@ -11,9 +12,10 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, floating, smt
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import AggregateTrait, AverageStateType, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Aggregate, AggregateTrait, AverageStateType, Expr, Filter, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.integral_average import group_profile
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import INTEGER_TYPES, integer_bounds
@@ -53,6 +55,62 @@ def snapshot(source_type, nullable, grouped=False, split=False, binary64=False):
 
 
 class IntegralAverageTest(unittest.TestCase):
+    def test_group_profile_uses_converted_values_zeros_and_nonnull_counts(self):
+        scale = 2**54
+        for rows, expected in (
+                ([(None, 2**70), (0, 2**64 - 1)], True),
+                ([(None, 2**70), (0, 2**64)], False),
+                ([(0, 10**18), (1, 1), (scale, 1)], True),
+                ([(0, 10**18), (1, 1), (3, 1), (scale, 1)], True),
+                ([(0, 10**18), (1, 1), (2, 1), (scale, 1)], False),
+                ([(scale + 1, 10**8), (scale - 1, 10**8)], True),
+                ([(1, 1), (scale, 1), (-scale, 1)], False)):
+            with self.subTest(rows=rows):
+                self.assertEqual(group_profile("Int64", rows)["admitted"], expected)
+        self.assertEqual(group_profile("Int64", [(1, 1), (3, 1), (scale, 1)])["method"], "stable_subbag_sums")
+        edge = group_profile("Int16", [(-32768, 2**38), (-32767, 2)], compare_reductions=True)
+        self.assertFalse(edge["admitted"])
+        self.assertEqual({e["mean_hex"] for e in edge["reductions"]["examples"]},
+                         {"-0x1.ffffffffffffep+14", "-0x1.0000000000000p+15"})
+        for rows in (([2**63, 1],), ([-2**63 - 1, 0],), ([None, -1],), ([True, 1],), ([1, 1.5],)):
+            with self.assertRaises(ValueError):
+                group_profile("Int64", rows)
+
+    def test_average_input_premise_requires_matching_group_argument_and_bag(self):
+        base = snapshot("Int64", True, grouped=True, binary64=True)
+        base["schema"]["tables"][0]["columns"].append({"name": "other", "type": "Int64", "nullable": True})
+        base["plan"]["nodes"][0]["columns"].append({"source": "other", "output": "other"})
+        changed_arg, changed_bag = (copy.deepcopy(base) for _ in range(2))
+        changed_arg["plan"]["nodes"][-1]["aggregates"][0]["input"] = "other"
+        changed_bag["plan"]["nodes"].insert(1, {"id": "keep", "op": "filter", "input": "scan",
+                                                "predicate": {"kind": "literal", "type": "Bool", "value": False}})
+        changed_bag["plan"]["nodes"][-1]["input"] = "keep"
+        left = ValidatedPlan(parse_snapshot(base))
+        for raw, condition, expected in ((base, False, None), (base, True, "bag"),
+                                         (changed_arg, True, None), (changed_bag, True, None)):
+            right = ValidatedPlan(parse_snapshot(raw))
+            self.assertEqual(proven_observation(left.snapshot, right.snapshot, before_evaluation=True,
+                                                schemas=(left.schemas, right.schemas), row_bound=10**18,
+                                                preserve_scan_order=False, exact_avg_inputs=condition), expected)
+
+    def test_sparse_average_needs_all_values_and_their_group_multiplicities(self):
+        source = parse_snapshot(snapshot("Int64", False, binary64=True))
+        scan, avg = source.plan.nodes
+        val = Expr("column", column="v")
+        for choices, keys, expected in (((0, 1, 2**54), ("v",), "bag"),
+                                        ((0, 1, 3, 2**54), ("v",), "bag"),
+                                        ((0, 1, 2, 2**54), ("v",), None),
+                                        ((0, 1, 2**54), ("v", "k"), None)):
+            predicate = Expr("or", tuple(Expr("eq", (val, Expr("literal", result_type="Int64", nullable=False, value=n)))
+                                         for n in choices))
+            keep = Filter("selected", scan.id, predicate)
+            distinct = Aggregate("distinct_rows", keep.id, keys, (), "undefined", False)
+            plan = replace(source, plan=replace(source.plan, nodes=(scan, keep, distinct, replace(avg, input=distinct.id))))
+            schema = ValidatedPlan(plan).schemas
+            with self.subTest(choices=choices, keys=keys):
+                self.assertEqual(proven_observation(plan, plan, before_evaluation=True, schemas=(schema, schema),
+                                                    row_bound=10**18, preserve_scan_order=False), expected)
+
     def test_scaled_integer_arithmetic_preserves_avg_through_the_last_rounding(self):
         scale = 1 << 40
         last = (1 << 30) + 1

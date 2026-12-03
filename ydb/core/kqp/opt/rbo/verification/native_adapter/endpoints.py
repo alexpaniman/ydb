@@ -52,27 +52,30 @@ def load_capture(path, load_endpoint):
         raise SnapshotError(f"{path}: {error}") from error
 
 
-def check_input_condition(arguments, load_endpoint, *, scalar_lookups):
+def check_input_condition(arguments, load_endpoint, *, scalar_lookups, exact_avg_inputs=False):
     from rbo_verifier.bounds import bound_json, resolve_table_bounds
-    from rbo_verifier.bundle import _union_catalog, verify_group_bound, verify_scalar_lookup_bound
+    from rbo_verifier.bundle import _union_catalog, verify_average_inputs, verify_group_bound, verify_scalar_lookup_bound
     from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions
     from rbo_verifier.stages import TASKS
 
-    parser = argparse.ArgumentParser(description="Check all result slots subject to the reported Initial row limits")
+    parser = argparse.ArgumentParser(description="Check all result slots subject to the reported Initial input condition")
     parser.add_argument("--capture", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=2)
-    if not scalar_lookups:
+    group_rows = not scalar_lookups and not exact_avg_inputs
+    if group_rows:
         parser.add_argument("--max-group-rows", type=int, required=True)
     parser.add_argument("--construction-timeout-ms", type=int, default=10000)
     add_input_restrictions(parser)
     options = parser.parse_args(arguments)
     if scalar_lookups:
         report = {"scope": "buffered_results_with_initial_scalar_lookup_limit", "max_initial_scalar_rows": 1}
+    elif exact_avg_inputs:
+        report = {"scope": "buffered_results_with_initial_avg_inputs", "input_condition": "integral_avg_group_v1"}
     else:
         report = {"scope": "buffered_results_with_initial_group_limit", "max_initial_group_rows": options.max_group_rows}
     report.update(row_bound=options.rows, task_bound=TASKS)
     try:
-        if options.rows < 0 or (not scalar_lookups and options.max_group_rows < 0) or options.construction_timeout_ms <= 0:
+        if options.rows < 0 or (group_rows and options.max_group_rows < 0) or options.construction_timeout_ms <= 0:
             raise ValueError("row bounds must be nonnegative and construction timeout positive")
         with _construction_deadline(options.construction_timeout_ms):
             pairs, metadata = load_capture(options.capture, load_endpoint)
@@ -80,11 +83,17 @@ def check_input_condition(arguments, load_endpoint, *, scalar_lookups):
             bound = resolve_table_bounds(options.rows, options.table_rows, _union_catalog(pairs), options.integer_range,
                                          options.determines, options.max_text_bytes, options.max_key_rows)
             report.update(bound_json(bound))
-            slots = (verify_scalar_lookup_bound(pairs, bound) if scalar_lookups
-                     else verify_group_bound(pairs, bound, options.max_group_rows))
+            if exact_avg_inputs:
+                slots = verify_average_inputs(pairs, bound)
+            elif scalar_lookups:
+                slots = verify_scalar_lookup_bound(pairs, bound)
+            else:
+                slots = verify_group_bound(pairs, bound, options.max_group_rows)
             report["results"] = slots
             report["status"] = "VERIFIED_BOUNDED_CONDITIONAL" if all(s["proved"] for s in slots) else "UNKNOWN"
             if scalar_lookups and all(s["initial_scalar_lookups"] == [] for s in slots):
+                report["status"] = "VERIFIED_BOUNDED"
+            if exact_avg_inputs and all(s["proved"] and not s["initial_average_inputs"] for s in slots):
                 report["status"] = "VERIFIED_BOUNDED"
     except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
         report.update(status="UNKNOWN", reason=str(error))

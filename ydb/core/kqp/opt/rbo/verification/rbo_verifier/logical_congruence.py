@@ -16,6 +16,7 @@ from math import prod
 from . import decimal, smt
 from .bounds import column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
 from .group_cardinality import coefficient_filter_rejects, companion_group_rows
+from .integral_average import group_profile, integral_average_input, rounded_integer
 from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral_arithmetic_finite_abs_bound
 from .types import (
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_ordered_type,
@@ -171,22 +172,11 @@ def _integer_divisor(value):
     return (value & -value) or (1 << 64)
 
 
-def _rounded_integer(value):
-    """Round an integral input to binary64, keeping its exact integer value."""
-    unit = 1 << max(0, abs(value).bit_length() - 53)
-    if unit == 1:
-        return value
-    lower, remainder = divmod(value, unit)
-    if 2 * remainder > unit or (2 * remainder == unit and lower % 2):
-        lower += 1
-    return lower * unit
-
-
 def _common_rounded_integer(low, high):
     # Conversion is monotone. All present values in the inclusive interval
     # convert alike if the endpoints round to the same binary64 number.
-    first = _rounded_integer(low)
-    if low <= high and first == _rounded_integer(high):
+    first = rounded_integer(low)
+    if low <= high and first == rounded_integer(high):
         return first
     return None
 
@@ -471,7 +461,7 @@ def _match_scan_occurrences(signature):
 
 def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
                schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(),
-               group_limits=None, initial_group_limit=None):
+               group_limits=None, initial_group_limit=None, avg_inputs=None, record_avg_inputs=False):
     if snapshot.stage_graph is not None:
         raise _OutsideAlgebra
     instances = Counter()
@@ -532,6 +522,25 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     null_conditions = {}
     integer_ranges = {}
     predicate_divisors = {}
+    group_key_choices = {}
+
+    def integer_choices(field, predicates):
+        choices = group_key_choices.get(field)
+        for predicate in disjunctions.keys() & predicates:
+            arms = disjunctions[predicate]
+            if len(arms) > 128:
+                continue
+            values = set()
+            for arm in arms:
+                if len(arm) != 1:
+                    break
+                interval = integer_ranges.get(next(iter(arm)))
+                if interval is None or interval[0] != field or interval[2] != interval[1] + 1:
+                    break
+                values.add(interval[1])
+            else:
+                choices = values if choices is None else choices & values
+        return choices
 
     def filtered_intervals(predicates):
         intervals = {}
@@ -925,7 +934,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             if expr.result_type in INTEGER_TYPES:
                 integral_magnitudes[key] = abs(expr.value)
                 integral_divisors[key] = _integer_divisor(expr.value)
-                converted_constants[key] = _rounded_integer(expr.value)
+                converted_constants[key] = rounded_integer(expr.value)
         elif expr.kind == "eq" and not expr.null_safe:
             equalities[key] = args
             if before_evaluation:
@@ -1591,9 +1600,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             rejected = None
             if before_evaluation:
                 assumed_maximum = None
-                if group_limits is not None:
+                if group_limits is not None or avg_inputs is not None:
                     shape = source.bag(), keys
-                    if initial_group_limit is not None and node is nodes[node_id]:
+                    if (initial_group_limit is not None or record_avg_inputs) and node is nodes[node_id]:
                         # Anchor the premise on an actual Initial group over a
                         # positive relational input. A folded deduplication
                         # can consume more rows than the original aggregate.
@@ -1609,10 +1618,14 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                                         or isinstance(n, Project) and not n.logical_window
                                         or isinstance(n, Join) and n.kind in {"cross", "inner"}
                                         for n in (nodes[k] for k in inputs))):
-                            group_limits[shape] = initial_group_limit
+                            if initial_group_limit is not None:
+                                group_limits[shape] = initial_group_limit
+                            if record_avg_inputs and snapshot.semantic_mode is not None:
+                                avg_inputs.update((shape, source.columns[t.input], t.state.source_type)
+                                                  for t in node.aggregates if integral_average_input(t))
                     # The other endpoint needs the identical bag *and* keys,
                     # including predicates, aliases and repeated occurrences.
-                    assumed_maximum = group_limits.get(shape)
+                    assumed_maximum = group_limits.get(shape) if group_limits is not None else None
                 intervals = {}
                 divisors = {}
                 if any(t.function in {"avg", "stddev_samp"} for t in node.aggregates):
@@ -1624,6 +1637,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 group_constants = set(keys)
                 for t in node.aggregates:
                     value = source.columns[t.input]
+                    if (avg_inputs is not None and integral_average_input(t)
+                            and (shape, value, t.state.source_type) in avg_inputs):
+                        continue
                     magnitude = integral_magnitudes.get(value)
                     divisor = max(integral_divisors.get(value, 1), divisors.get(value, 1))
                     converted = converted_constants.get(value)
@@ -1670,6 +1686,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         per_value = joined_row_bound(source, keys | {value}, nonnull=(value,))
                         maximum = source.max_rows if group_maximum is None else group_maximum
                         if per_value < maximum:
+                            choices = integer_choices(value, source.predicates)
+                            if choices is not None and snapshot.semantic_mode is not None:
+                                lo, end = integer_bounds(t.state.source_type)
+                                allowed = ((x, per_value) for x in choices if lo <= x < end)
+                                if group_profile(t.state.source_type, allowed)["admitted"]:
+                                    continue
                             lo, hi = stored_integer_intervals.get(value, (-units * divisor, units * divisor))
                             start, stop = intervals.get(value, (lo, hi + 1))
                             low = max(-units, (max(lo, start) + divisor - 1) // divisor)
@@ -1716,6 +1738,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     integral_magnitudes[key] = integral_magnitudes[value]
                 if value in field_domain_sizes:
                     field_domain_sizes[key] = field_domain_sizes[value]
+                if before_evaluation and equality_types.get(value) in INTEGER_TYPES:
+                    # Only predicates retained in this group's interned input
+                    # apply to every occurrence of its key. Moved filters
+                    # constrain their individual consumer bags instead.
+                    choices = integer_choices(value, domain[1])
+                    if choices is not None:
+                        group_key_choices[key] = choices
                 return key
             columns = {} if node.distinct_all else {name: group_key(name) for name in node.keys}
             if node.keys and not node.aggregates and not node.distinct_all:
@@ -1825,7 +1854,7 @@ def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_colum
 
 
 def proven_observation(before, after, *, before_evaluation=False, row_bound=decimal.INF,
-                       schemas=(None, None), preserve_scan_order=True, initial_group_limit=None):
+                       schemas=(None, None), preserve_scan_order=True, initial_group_limit=None, exact_avg_inputs=False):
     """Return the common observation kind for a sufficient logical proof."""
     if before.semantic_mode != after.semantic_mode:
         return None
@@ -1840,11 +1869,13 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
         for fold_counts in ((True,) if before_evaluation else (False, True)):
             for label_pair in strategies:
                 group_limits = {} if initial_group_limit is not None else None
+                avg_inputs = set() if exact_avg_inputs else None
                 left, right = (
                     _signature(snapshot, intern, before_evaluation=before_evaluation, fold_counts=fold_counts,
                                row_bound=row_bound, schemas=schema, preserve_scan_order=preserve_scan_order,
                                scan_labels=scan_labels, group_limits=group_limits,
-                               initial_group_limit=initial_group_limit if side == 0 else None)
+                               initial_group_limit=initial_group_limit if side == 0 else None,
+                               avg_inputs=avg_inputs, record_avg_inputs=exact_avg_inputs and side == 0)
                     for side, (snapshot, schema, scan_labels) in enumerate(zip((before, after), schemas, label_pair))
                 )
                 if left == right:

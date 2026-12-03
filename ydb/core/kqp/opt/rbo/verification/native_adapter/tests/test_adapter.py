@@ -137,6 +137,17 @@ class Fixture:
 
 
 class AdapterTest(unittest.TestCase):
+    def test_check_avg_group_reads_compact_runs_and_reports_numeric_variation(self):
+        for data, admitted, varies in (("[0,999999999999999998]\n[1,1]\n[9007199254740992,1]\n", True, False),
+                                      ("[1,2]\n[9007199254740992,1]\n", False, True)):
+            with mock.patch("sys.stdin", io.StringIO(data)), redirect_stdout(io.StringIO()) as out:
+                status = main(["check-avg-group", "--type", "Int64", "--compare-reductions"])
+            result = json.loads(out.getvalue())
+            self.assertEqual((status, result["admitted"], result["reductions"]["different_means"]),
+                             (0 if admitted else 2, admitted, varies))
+        with mock.patch("sys.stdin", io.StringIO('{"value":1,"count":3}\n')), redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["check-avg-group", "--type", "Int64"]), 2)
+
     def test_group_proof_requires_an_explicit_valid_premise(self):
         with redirect_stdout(io.StringIO()) as output:
             rc = main(["verify-group-bound", "--capture", "missing.json", "--max-group-rows", "-1"])

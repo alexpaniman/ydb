@@ -187,6 +187,26 @@ def verify_scalar_lookup_bound(pairs, row_bound):
     return slots
 
 
+def verify_average_inputs(pairs, row_bound):
+    """Prove endpoints on the reported Initial integral AVG input groups."""
+    from .integral_average import integral_average_input
+    from .physical_congruence import proves_endpoint
+    _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    slots = []
+    for index, (left, right) in enumerate(validated):
+        proved = proves_endpoint(left, right, row_bound)
+        inputs = []
+        if not proved and left.snapshot.semantic_mode is not None:
+            for n in left.snapshot.plan.nodes:
+                if isinstance(n, Aggregate) and n.phase == "undefined":
+                    columns = {(t.input, t.state.source_type) for t in n.aggregates if integral_average_input(t)}
+                    inputs.extend({"node": n.id, "input": n.input, "keys": list(n.keys), "argument": arg, "type": kind}
+                                  for arg, kind in sorted(columns))
+            proved = bool(inputs) and proves_endpoint(left, right, row_bound, exact_avg_inputs=True)
+        slots.append({"result_ordinal": index, "proved": proved, "initial_average_inputs": inputs})
+    return slots
+
+
 def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_congruence, *, guard_search):
     try:
         script = smt.Script(timeout_ms)

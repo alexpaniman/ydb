@@ -711,11 +711,15 @@ class EndpointCongruenceTest(unittest.TestCase):
             with self.subTest(cap=cap):
                 self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after),
                                                                      10**18, initial_group_limit=cap), proved)
+        self.assertTrue(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after),
+                                                            10**18, exact_avg_inputs=True))
         false = Expr("literal", result_type="Bool", nullable=False, value=False)
         nodes = tuple(replace(n, predicate=false) if n.id == "copy" else n for n in after.plan.nodes)
         missing_groups = replace(after, plan=replace(after.plan, nodes=nodes))
         self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(missing_groups),
                                                              10**18, initial_group_limit=2))
+        self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(missing_groups),
+                                                             10**18, exact_avg_inputs=True))
 
     def test_grouped_padded_lanes_prove_group_presence_before_unwrapping(self):
         before, after = self.padded_lanes(AggregateTrait("v", "min", "m", "Int64", False, False, False))
