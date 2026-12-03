@@ -1987,6 +1987,12 @@ reannotated archives caused rejection. On 20 generated filters with refreshed
 annotations the verifier accepted all 20 correct integer folds and found a
 singleton counterexample for each off-by-one replacement.
 
+On those eleven plan pairs, checking bounds 2, one million and 10^18 in
+three separate CLI invocations took 50.1 seconds in total on average. A
+single bound sweep per pair took 16.4 seconds. Two passes alternated the
+order of the two approaches on the same CPU, inputs and Z3 executable.
+All verdicts and native input digests agreed.
+
 Across all 886 changed stages, native pair sweeps and retries gave the following
 results. All three mismatches were in TPC-DS at `Push filters before inlining`,
 on Q6, the second result of Q14, and Q54. The 53 inconclusive results at two
@@ -1999,6 +2005,11 @@ matched across repeated checks.
 | 2 | 830 | 3 | 53 |
 | 1,000,000 | 604 | 3 | 279 |
 | 10^18 | 574 | 3 | 309 |
+
+Of the 309 pairs that reached the ceiling at 10^18, 256 proved at two rows.
+The 53 still inconclusive there comprised 27 with a reachable scalar
+cardinality guard, six with integral AVG regrouping, four with a possible
+text-size error and 16 that reached construction or solver deadlines.
 
 On the separate 1,727 regression rule events, 1,192 proved at two rows and
 1,034 proved at 10^18. All eleven additional large-bound rule proofs compared
