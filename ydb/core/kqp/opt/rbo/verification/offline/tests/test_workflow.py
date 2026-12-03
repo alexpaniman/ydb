@@ -311,6 +311,19 @@ class OfflineWorkflowTest(unittest.TestCase):
         with self.assertRaisesRegex(OfflineError, "scope"):
             _decode_verdict(self.root, {"exit_code": 0, "stop_reason": None}, case, self.limits())
 
+    def test_uniform_run_rejects_a_proof_for_restricted_inputs(self):
+        case = self.add()
+        (self.root / "stderr.txt").write_text("")
+        for key, restriction in (("table_row_bounds", {"T": 1}),
+                                 ("integer_ranges", [{"table": "T", "column": "x", "min": 0, "max": 1}]),
+                                 ("key_row_bounds", [{"table": "T", "columns": ["x"], "max": 2}]),
+                                 ("max_text_bytes", [{"table": "T", "column": "x", "max": 8}]),
+                                 ("functional_dependencies", [{"table": "T", "columns": ["x"], "determines": "y"}])):
+            atomic_json(self.root / "stdout.txt", {"status": "VERIFIED_BOUNDED", "row_bound": 2, "task_bound": 2,
+                                                   key: restriction})
+            with self.subTest(key=key), self.assertRaisesRegex(OfflineError, key):
+                _decode_verdict(self.root, {"exit_code": 0, "stop_reason": None}, case, self.limits())
+
     def test_compare_rejects_different_budgets_and_tampering(self):
         self.add()
         self.fake_verifier()

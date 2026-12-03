@@ -202,6 +202,16 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits) 
     if status not in EXITS or process["exit_code"] != EXITS[status]:
         raise OfflineError("verifier status and exit code disagree")
     bounded = status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE", "SCHEMA_MISMATCH", "UNKNOWN"}
+    if "table_row_bounds" in verdict:
+        raise OfflineError("unexpected table_row_bounds in a uniform-bound run")
+    if "integer_ranges" in verdict:
+        raise OfflineError("unexpected integer_ranges in an unrestricted column domain")
+    if "key_row_bounds" in verdict:
+        raise OfflineError("unexpected key_row_bounds in an unrestricted column domain")
+    if "max_text_bytes" in verdict:
+        raise OfflineError("unexpected max_text_bytes in an unrestricted column domain")
+    if "functional_dependencies" in verdict:
+        raise OfflineError("unexpected functional_dependencies in an unrestricted column domain")
     for name, expected in (("row_bound", limits.rows), ("task_bound", 2)):
         if (bounded or name in verdict) and (type(verdict.get(name)) is not int or verdict[name] != expected):
             raise OfflineError(f"verifier {name} does not match this run")

@@ -51,8 +51,19 @@ trees. A dependent join binds each outer row in its right subtree. Deterministic
 closed inputs can be shared across invocations, including a keyless aggregate
 that produces a row for an empty match. Scalar, IN and EXISTS subplans retain
 their consumer scope. Nullable IN bindings preserve SQL TRUE, FALSE and UNKNOWN,
-including the empty-set case. Keyless joins retain their residual predicates. Rank, partitioned Decimal SUM/AVG and ordered running
+including the empty-set case. The adapter checks each IN consumer against the
+registry's optional-result flag. For archives predating that field it reads
+the binding type from the consumer. Keyless joins retain their residual predicates. Rank, partitioned Decimal SUM/AVG and ordered running
 Decimal SUM/MAX preserve the shared peer order of each logical window.
+
+When a column read has a range outside the C++ predicate exporter's vocabulary,
+the native archive retains its execution route and marks the read with
+`native_range`. The interpreter follows the serialized `RangeFinalize`,
+`RangeMultiply`, `RangeUnion`, `RangeIntersect` and `RangeFor` nodes for
+bounded unions and intersections of literal intervals on one required integer
+primary key. For a literal IN tuple it checks the collection, the equality
+producing each point, and the length test controlling range widening. It combines the resulting predicate with any pushed OLAP filter.
+Other marked range shapes require an offline handler before verification.
 
 The type of a new optimizer expression can be absent until the next type pass.
 The interpreter derives member types from the bound row, constant types from
@@ -73,14 +84,30 @@ returns `UNKNOWN`.
 
 At the logical pair boundary, catalog keys and grouping keys can establish that
 a join has at most one matching row on one side. The verifier then allocates
-one candidate per row of the other side. For matching terminal sorts whose
-keys are visible, it can compare output bags directly after proving that every
-LIMIT is nonbinding at the requested bound. Binding limits and different sort
-keys retain the sequence comparison. For pure products, filters, projections
-and standard aggregates, a structural comparison can discharge the bag
-obligation by matching table occurrences, SQL predicates, grouping keys and
-scalar arguments. A successful match is recorded as `logical_bag_congruence`.
-The regular evaluator checks model-domain obligations for both plans first.
+one candidate per row of the other side. The verifier can also prove equivalence
+before allocating intermediate rows. Its `logical_bag_congruence` method tracks
+row multiplicities through products, filters, projections and unordered UNION ALL.
+It recognizes eligible IN and EXISTS rewrites to semi-joins, keeps outer-join
+predicates attached to the correct side, and checks the cardinality of scalar
+subplans. A lookup returning zero or one ordered value can use keyless MIN.
+Its one output, including NULL on empty input, preserves the outer row count. Matching sort expressions and limits then
+give the same possible top-K results, including the choices among ties.
+
+Original TPC-DS Q58 also proves with multiple qualifying dates. For each of
+its three IN sets the logical week filter scans the date table that supplies
+the scalar. A multi-row scalar therefore has a consumer. The physical stage
+counts every matching date before emitting its checked join key. The verifier
+compares these error conditions and then proves equality of successful
+results using the zero-or-one scalar value.
+
+The same method recognizes COUNT DISTINCT expanded into grouping and counting,
+modular integer sums, ANSI Rank and whole-partition Decimal SUM and AVG.
+Bounds on group size and input magnitude establish when accumulation stays
+exact across different visitation orders. A matching integral AVG over a single
+scan can also preserve the original visitation order. A completed structural
+proof allocates symbolic table slots only if a diagnostic requests their values.
+When a rule cannot establish its premises, the verifier evaluates rows and
+checks errors and model exclusions.
 
 The column-store benchmark has 22 TPC-H queries and 99 TPC-DS queries, with
 124 result roots. On main at `0f7c97f0800`, capturing all 19 logical stage
@@ -108,6 +135,91 @@ The ordinary endpoint verifier rejects these logical-only final snapshots. An
 adjacent transformation proof is not a proof of the full optimizer pipeline.
 Existing fully exported semantic endpoints continue to use the offline corpus
 runner directly, including physical StageGraph semantics.
+
+For an end-to-end run, pass `--rbo-final` to the capture tool. It records
+the initial and physical final boundaries for every optimizer root during
+ordinary preparation. Each boundary in `attempt.json` identifies its native
+archive, root ordinal, result slot and, when supported, semantic snapshot.
+A rejected boundary leaves the other roots available for inspection.
+For a single result use `python3 -m rbo_verifier INITIAL.json FINAL.json`
+with the two semantic snapshots, `--rows` and `--solver`. For multiple
+results the bundle checker also verifies the shared input and result-slot order.
+
+A single-result capture can also be checked directly from the two native
+archives. A staged archive needs the audited `execution` payload, including
+the scan predicates and limits, stage membership, ports, routing and merge
+ordering. When a pushed range or OLAP filter exceeds the semantic exporter's
+grammar, the native capture retains the route and marks the original
+expression for offline interpretation. For a scalar OLAP filter kernel the
+reader binds its positional arguments to the captured read columns and checks
+the YQL expression, including NULL handling. Earlier staged archives with
+an execution error need a fresh capture for this path.
+
+```bash
+python3 -m native_adapter verify-endpoint native-structure-0.json native-structure-1.json \
+  --rows 1000 --solver /existing/z3 --construction-timeout-ms 12000 --timeout-ms 6000
+```
+
+To check every client result slot from one saved Final capture, run
+
+```bash
+python3 -m native_adapter verify-endpoint --capture /path/to/attempt.json \
+  --rows 1000 --solver /path/to/z3
+```
+
+The report pairs the Initial and Final native files by result ordinal. All slots
+share the same database, parameters and routing. The verdict records the report
+digest and both archive digests per slot. Missing result slots and captures with
+auxiliary roots are rejected. Keyed joins use the captured routes. Residual
+join predicates require the selected BlockHashJoin implementation. The reader
+also checks each Replicate stage output against the producer port index.
+
+Use `--row-bounds 1 2 4 10 1000000` in place of `--rows 1000` to check a
+series of bounds on the same capture. The command loads the native plans once
+and checks the largest bound first. A proof covers every database within its
+bound, so smaller requested bounds can cite that result with
+`implied_by_row_bound`. A decoded counterexample also refutes larger
+requested bounds on the same capture. A larger unresolved check can cite it
+with `witness_row_bound`, preserving the larger check's table caps. Each
+direct check has its own construction and solver deadlines. The JSON array
+follows the requested order.
+
+Add a repeatable table cap when one input needs a smaller bound. For example,
+`--rows 1000000 --table-rows /Root/test/ds/date_dim=1` checks up to a million
+rows in every other table. The `table_row_bounds` verdict field identifies
+the capped base tables by their complete catalog identities. A synchronous
+index inherits its base table's cap. With `--row-bounds` each table takes the
+smaller of its cap and the current bound.
+
+For a returned name built from two stored columns, the proof compares both
+the concatenated value and its possible length error. It checks which rows
+can reach the projection on each side. TPC-DS Q84 passes through a bound of
+10 rows per table, where its joining input fits the terminal limit of 100.
+Generated Q84 variants with an empty or one-byte separator, or with one name
+replaced by a literal, prove at one million rows per table. In these cases
+the concatenation fits the native byte limit even on the longest stored
+names. Keeping the original two-byte separator and removing the SQL LIMIT
+also proves at one million because the final Merge returns every sorted row.
+
+With only `customer` on DataShard, the original Q84 proves at 10¹⁸ rows per
+table. Each stored name fits in 16 MiB. On ColumnShard, a pushed byte-length
+filter that restricts either name to 2,147,483,646 bytes also suffices at that
+row bound. Raising the cutoff by one leaves an open case. The two longest
+column-store names and the two-byte separator exceed the native unsigned
+32-bit string limit by one byte.
+
+For grouped aggregates split across a padded UNION ALL, the verifier compares
+each contributing branch with the corresponding logical aggregates, including
+their group keys. This establishes that each group has a value in every
+required lane before the final aggregate unwraps it. The comparison also
+checks the shuffle that brings equal keys together and the arithmetic bound
+for an integral AVG with a Double accumulator.
+
+The endpoint verifier can prove that a partitioned join and two-phase aggregate
+implement the logical plan before it allocates table slots. It checks which
+side of a join is broadcast, the hash routing of both inputs, the keys and
+traits that combine partial groups, and the ordering at a merge. Unsupported
+routes and arithmetic outside the proved aggregate bounds use the task evaluator.
 
 ## Adding an API in Python
 
@@ -137,3 +249,144 @@ aggregate/sort/limit plans. Compare each pair with its logical root as the
 observation. Removing the filter or changing the analytical limit from 1 to 0
 produces a counterexample at two rows per table. Benchmark coverage is measured
 separately by importing captures from the query directories.
+
+## Native type annotations
+
+When the semantic exporter rejects a catalog column such as Double, native
+capture can still record the Initial operator and expression types. The
+capture obtains the native catalog and runs the same RBO type computation
+used on a typed logical tree. The offline adapter checks the recorded types
+at both endpoints. A Double storage column selects explicit binary64 mode
+even if the optimizer prunes it before producing the result.
+
+### Checking a generator's integer ranges
+
+`--integer-range TABLE.COLUMN=MIN..MAX` restricts the present, non-NULL
+integers in one base column. Both endpoints read the same restricted database.
+Repeat the option for multiple columns. Each proof and counterexample records
+the resolved catalog identities and inclusive bounds in `integer_ranges`.
+Omitting the flag checks the full declared type. This command checks a
+captured TPC-DS Q7 run.
+
+```sh
+python3 -m native_adapter verify-endpoint --capture "$capture" --solver "$z3" \
+  --integer-range /Root/test/ds/store_sales.ss_quantity=1..100 \
+  --row-bounds 1000000 1000000000000
+```
+
+In the original TPC-DS native captures, the following input ranges suffice
+for physical endpoint proofs at one trillion rows per table.
+
+| Queries | Restricted non-NULL inputs |
+|---|---|
+| Q7, Q13, Q27 | `store_sales.ss_quantity` from 1 through 100 |
+| Q26 | `catalog_sales.cs_quantity` from 1 through 100 |
+| Q85 | `web_sales.ws_quantity` from 1 through 100 |
+| Q22 | `inventory.inv_quantity_on_hand` from 0 through 1,000 |
+| Q35 | `cd_dep_count`, `cd_dep_employed_count` and `cd_dep_college_count` in `customer_demographics` from 0 through 6 |
+
+These intervals come from the benchmark generator. The standard YDB table
+schemas also allow the larger integer fixtures in the findings ledger.
+[Sale quantities](../../../../../../library/benchmarks/gen/tpcds-dbgen/pricing.c),
+[inventory quantities](../../../../../../library/benchmarks/gen/tpcds-dbgen/w_inventory.c),
+[demographics](../../../../../../library/benchmarks/gen/tpcds-dbgen/w_customer_demographics.c).
+
+### Finding inputs for a scalar cardinality error
+
+```sh
+python3 -m native_adapter find-scalar-input --capture "$capture" --solver "$z3" --rows 2
+```
+
+This command searches for one database and parameter assignment on which every
+Initial result slot can succeed and a Final scalar producer can count more
+than one row. It tries up to two rows in each scalar lookup's source tables
+with other tables empty, then tries the full requested domain if necessary.
+Table caps, integer ranges, byte limits and functional dependencies apply to
+every attempt. The output records the capture hashes, both bounds and attempts.
+
+* `CANDIDATE` includes the database under `candidate.witness` and any parameter values.
+  Execute both optimizer modes on this input to establish the client-visible outcome.
+  A producer can be lazy, and a query may fail first for a different reason.
+* `NO_CANDIDATE` means the diagnostic condition is unsatisfiable at the full
+  requested bounds. A validated COUNT/MIN lookup can establish this directly
+  if its input holds at most one row.
+* `NO_FINAL_GUARD` means the lowered Final endpoints have no such check.
+* `UNKNOWN` records the failure or budget that prevented a determination.
+
+### Checking calendar lookups
+
+`--determines TABLE:KEY[,KEY...]=COLUMN` declares a functional dependency on
+integer columns in one base table. Present rows that agree on all key values
+must agree on the result, including whether it is NULL. A NULL in any key
+component exempts that row. The option permits duplicate rows with the same
+result. Each verdict records the resolved table and columns in
+`functional_dependencies`.
+
+TPC-DS Q6 and Q54 use a scalar `SELECT DISTINCT` for one calendar month.
+The generator assigns one month sequence to the entire month. Q14 uses a
+scalar lookup without DISTINCT. Each civil day determines its primary key,
+so at most one row can match. [Date generator](../../../../../../library/benchmarks/gen/tpcds-dbgen/w_datetbl.c)
+
+```sh
+python3 -m native_adapter verify-endpoint --capture "$q54" --solver "$z3" \
+  --determines /Root/test/ds/date_dim:d_year,d_moy=d_month_seq \
+  --row-bounds 1000000 1000000000000
+
+python3 -m native_adapter verify-endpoint --capture "$q14" --solver "$z3" \
+  --determines /Root/test/ds/date_dim:d_year,d_moy,d_dom=d_date_sk \
+  --row-bounds 1000000 1000000000000
+```
+
+The original Q6 and two-result Q14 captures verify through `10^18` rows per
+table with their respective calendar dependencies. Q54 verifies through
+100,000,005,000,000 rows per table. At the next row bound, the current
+absolute-sum estimate exceeds the Decimal accumulator's finite range.
+With the integer ranges above and these two calendar dependencies, 96 of the
+99 original TPC-DS captures verify at a trillion rows per table. The three
+open captures are Q17, Q39 and Q84.
+
+
+### Checking stored text lengths
+
+`--max-text-bytes TABLE.COLUMN=BYTES` bounds each present non-NULL String or
+Utf8 value in a base column. Utf8 uses its encoded byte length. Each verdict
+records the resolved column and limit in `max_text_bytes`.
+
+```sh
+python3 -m native_adapter verify-endpoint --capture "$q84" --solver "$z3" \
+  --max-text-bytes /Root/test/ds/customer.c_first_name=11 \
+  --row-bounds 1000000 1000000000000 1000000000000000000
+```
+
+The TPC-DS dictionary's 5,163 first names fit in 11 bytes and its 5,000
+last names fit in 13. Bounding either field proves the original Q84 capture
+through `10^18` rows per table. Q84 concatenates the two fields with a
+two-byte separator. With the dictionary bounds, integer ranges and calendar
+dependencies above, 97 of 99 original captures verify at a trillion rows per
+table. Q17 and Q39 remain open. [TPC-DS name dictionary](../../../../../../library/benchmarks/gen/tpcds-dbgen/names.dst)
+
+### Bounding rows per key
+
+`--max-key-rows TABLE:COLUMN[,COLUMN...]=N` limits the number of present
+rows sharing each key tuple. NULLs at corresponding positions count as
+equal. Each verdict lists the resolved table, columns and cap in
+`key_row_bounds`. Multiple options apply together.
+
+```sh
+python3 -m native_adapter verify-endpoint --capture "$q39" --solver "$z3" \
+  --max-key-rows /Root/test/ds/inventory:inv_item_sk,inv_warehouse_sk=4 \
+  --row-bounds 2 1000000 1000000000000 1000000000000000000
+
+python3 -m native_adapter verify-endpoint --capture "$q17" --solver "$z3" \
+  --max-key-rows /Root/test/ds/item:i_item_id=1 \
+  --max-key-rows /Root/test/ds/store_sales:ss_item_sk=2 \
+  --max-key-rows /Root/test/ds/catalog_sales:cs_item_sk,cs_bill_customer_sk=1 \
+  --row-bounds 2 1000000 1000000000000 1000000000000000000
+```
+
+These extra assumptions describe sparse inputs. The TPC-DS schema and
+generator permit denser inputs, including replayed counterexamples for both
+queries. With these caps added to the generator-derived domains above, all
+99 original TPC-DS captures verify at a trillion rows per table and 89 verify
+at `10^18`. Widening Q39's cap to five or allowing two matching catalog sales
+in Q17 leaves the large-bound checks inconclusive.

@@ -10,11 +10,11 @@ from .archive import AdapterError, MAX_BYTES, load_archive, require
 from .lower import Lowerer, SCOPE, lower
 
 
-def load_for_verification(path):
+def load_for_verification(path, *, endpoint=False):
     from rbo_verifier.ir import SnapshotError
     try:
         archive, digest = load_archive(path, with_digest=True)
-        return Lowerer(archive).run(parsed=True), digest
+        return Lowerer(archive, endpoint=endpoint).run(parsed=True), digest
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         raise SnapshotError(f"{path}: {error}") from error
 
@@ -41,15 +41,27 @@ def archive_digest(path):
 
 def main(arguments=None):
     arguments = list(sys.argv[1:] if arguments is None else arguments)
+    if arguments[:1] == ["find-scalar-input"]:
+        from functools import partial
+        from .scalar_diagnostic import main as find
+        return find(arguments[1:], partial(load_for_verification, endpoint=True))
     if arguments[:1] == ["verify"]:
         from rbo_verifier.cli import main as verify
         return verify([*arguments[1:], "--diagnostic-transformation-pair"], native_loader=load_for_verification)
+    if arguments[:1] == ["verify-endpoint"]:
+        from functools import partial
+        from rbo_verifier.cli import main as verify
+        from .endpoints import load_capture
+        endpoint = partial(load_for_verification, endpoint=True)
+        return verify(arguments[1:], native_loader=endpoint, native_capture_loader=partial(load_capture, load_endpoint=endpoint))
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect", help="inventory captured structures, without claiming a proof")
     inspect.add_argument("input", type=Path)
     commands.add_parser("verify", help="compare two native archives under the original logical observation")
-    convert = commands.add_parser("lower", help="lower reviewed logical forms for diagnostic pair checks")
+    commands.add_parser("verify-endpoint", help="compare a logical initial archive with a routed final archive")
+    commands.add_parser("find-scalar-input", help="find a concrete replay candidate for a final scalar cardinality guard")
+    convert = commands.add_parser("lower", help="lower reviewed operators and captured execution routes")
     convert.add_argument("input", type=Path)
     convert.add_argument("--output", type=Path, required=True)
     options = parser.parse_args(arguments)
@@ -65,12 +77,15 @@ def main(arguments=None):
                     "output and provenance must be new paths")
             snapshot = lower(archive)
             data = (json.dumps(snapshot, indent=2, sort_keys=True) + "\n").encode()
+            staged = snapshot["stage_graph"] is not None
             result = {"format": "ydb-rbo-native-adaptation", "version": 1,
-                      "status": "LOWERED_DIAGNOSTIC", "comparison_scope": SCOPE,
+                      "status": "LOWERED_PHYSICAL_ENDPOINT" if staged else "LOWERED_DIAGNOSTIC",
+                      "comparison_scope": "PHYSICAL_ENDPOINT" if staged else SCOPE,
                       "source_archive_sha256": initial_hash, "semantic_snapshot_sha256": hashlib.sha256(data).hexdigest(),
                       "adapter_source": identity,
                       "capture_origin": "not established by adaptation; retain the native capture receipt",
-                      "note": "Requires the original observation anchor for diagnostic pair verification; this receipt is not a proof."}
+                      "note": ("Compare with the logical initial snapshot for endpoint verification." if staged else
+                               "Requires the original observation anchor for diagnostic pair verification; this receipt is not a proof.")}
             require(archive_digest(options.input) == initial_hash,
                     "native archive changed during lowering")
             require(source_identity() == identity, "adapter source changed during lowering")

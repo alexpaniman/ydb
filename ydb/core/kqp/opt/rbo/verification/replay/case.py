@@ -24,6 +24,7 @@ from ..rbo_verifier.ir import (
     Sort,
     Table,
     UnionAll,
+    decode_table_identity,
     parse_snapshot,
     query_parameters,
 )
@@ -44,7 +45,6 @@ from .model import (
 TRACE_FORMAT = "ydb-rbo-concrete-trace"
 TRACE_VERSION = 1
 INTEGER_TYPE = re.compile(r"(Uint|Int)(8|16|32|64)\Z")
-IDENTITY_FIELDS = ("cluster", "path", "path_id", "sys_view", "version")
 
 
 def load_json(path: str | Path) -> Any:
@@ -153,36 +153,9 @@ def prepare_case(
 
 def table_path(identity: str) -> str:
     try:
-        data = identity.encode("utf-8", errors="strict")
-    except UnicodeError as error:
-        raise ReplayError("table identity is not valid UTF-8") from error
-    offset = 0
-    values: dict[str, str] = {}
-    for field in IDENTITY_FIELDS:
-        prefix = field.encode("ascii") + b":"
-        if not data.startswith(prefix, offset):
-            raise ReplayError(f"malformed table identity: expected field {field!r}")
-        offset += len(prefix)
-        delimiter = data.find(b":", offset)
-        if delimiter < 0:
-            raise ReplayError("malformed table identity length")
-        raw_length = data[offset:delimiter]
-        if not raw_length.isdigit() or (
-            len(raw_length) > 1 and raw_length.startswith(b"0")
-        ):
-            raise ReplayError("table identity has a non-canonical byte length")
-        length = int(raw_length)
-        offset = delimiter + 1
-        end = offset + length
-        if end > len(data) or data[end : end + 1] != b";":
-            raise ReplayError(f"malformed table identity value for {field!r}")
-        try:
-            values[field] = data[offset:end].decode("utf-8", errors="strict")
-        except UnicodeError as error:
-            raise ReplayError(f"table identity field {field!r} is not UTF-8") from error
-        offset = end + 1
-    if offset != len(data):
-        raise ReplayError("table identity has trailing bytes")
+        values = decode_table_identity(identity)
+    except ValueError as error:
+        raise ReplayError(str(error)) from error
     if values["sys_view"]:
         raise ReplayError("system-view tables cannot be replayed as ordinary YDB tables")
     path = values["path"]

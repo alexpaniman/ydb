@@ -261,7 +261,7 @@ def grouping_sets(node, template, input_schema, template_schema, output_schema, 
     return {"op": "union_all", "ordered": False, "inputs": branches, "output": outputs}
 
 
-def window(node, source):
+def window(node, source, *, staged=False):
     fields = node["fields"]
     keys(fields, {"frame", "order", "partition", "functions"})
     frame = fields["frame"]
@@ -304,4 +304,9 @@ def window(node, source):
                                   partition_by=partition, order_by=order, frame="rows_unbounded_preceding_current_row")
         columns.append({"output": string(item["output"]), "expression": expression})
     operation = "logical_window" if order or any(item["kind"] == "Aggregate" for item in functions) else "project"
+    if staged:
+        # Rank and whole-partition aggregates emit no order. A running window
+        # consumes an ordered partition and retains its internal peer choices.
+        running = any(c["expression"]["kind"].startswith("window_rows_") for c in columns)
+        operation = "logical_window" if running else "project"
     return {"op": operation, "input": node["children"][0], "columns": columns, "ordered": False}
