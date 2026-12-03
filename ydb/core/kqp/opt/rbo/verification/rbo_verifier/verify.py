@@ -986,48 +986,6 @@ def query_solver(
         else timeout_ms
     )
     budget = _SolverBudget.start(effective_timeout)
-    if problem.soundness_exclusion is not None and problem.soundness_exclusion.predicate != smt.FALSE:
-        exactness = _query_obligation(
-            problem,
-            solver,
-            (),
-            budget,
-            problem.soundness_exclusion,
-        )
-        if exactness.status == "sat":
-            # The solver checked the disjunction. Attribute its result only
-            # when all surviving disjuncts have the same explanation.
-            reasons = {b.domain_reason for b in problem.soundness_exclusions if b.predicate != smt.FALSE}
-            reason = "a model-domain exclusion is reachable within the bound"
-            if len(reasons) == 1 and None not in reasons:
-                reason += " (" + reasons.pop() + ")"
-            return SolverQuery(
-                "unknown",
-                {},
-                reason,
-                "soundness",
-            )
-        if exactness.status == "unknown":
-            return SolverQuery(
-                "unknown",
-                {},
-                "could not rule out a model-domain exclusion: "
-                f"{exactness.reason or 'solver returned unknown'}",
-                "soundness",
-            )
-        if exactness.status != "unsat":
-            raise SolverError(
-                "unexpected model-domain status "
-                f"{exactness.status!r}"
-            )
-
-    if ((problem.proof_method == "logical_bag_congruence" or isinstance(problem.witness, _ProvenInputs))
-            and problem.semantic_mismatch is not None
-            and problem.semantic_mismatch.predicate == smt.FALSE):
-        # The certificate has discharged the mismatch. Any independent domain
-        # obligations have already been checked above.
-        return SolverQuery("unsat", {})
-
     def values_with_text_inputs(timeout):
         values = requested(timeout) if callable(requested) else requested
         bounded = (term for present, missing, value, _ in problem.script.bounded_text_inputs
@@ -1065,6 +1023,60 @@ def query_solver(
             "exact binary64 replay is required",
             "abstract",
         )
+
+    if problem.soundness_exclusion is not None and problem.soundness_exclusion.predicate != smt.FALSE:
+        exactness = _query_obligation(
+            problem,
+            solver,
+            (),
+            budget,
+            problem.soundness_exclusion,
+        )
+        if exactness.status == "sat":
+            # A failing guard on one database rules out a universal proof.
+            # Another database can still witness a mismatch if every guard
+            # is total there for every legal execution on both sides.
+            if (problem.semantic_mismatch is not None and not problem.abstract_integral_average
+                    and not problem.abstract_text and problem.semantic_mode is None):
+                in_domain = smt.and_(problem.semantic_mismatch.predicate, smt.not_(problem.soundness_exclusion.predicate))
+                if in_domain != smt.FALSE:
+                    branch = MismatchBranch("in_domain_mismatch", in_domain)
+                    witness = _query_obligation(replace(problem, semantic_mismatch=branch), solver,
+                                                exact_requested, budget, branch)
+                    if witness.status == "sat" or witness.phase == "model":
+                        return classify_exact(witness)
+            # The solver checked the disjunction. Attribute its result only
+            # when all surviving disjuncts have the same explanation.
+            reasons = {b.domain_reason for b in problem.soundness_exclusions if b.predicate != smt.FALSE}
+            reason = "a model-domain exclusion is reachable within the bound"
+            if len(reasons) == 1 and None not in reasons:
+                reason += " (" + reasons.pop() + ")"
+            return SolverQuery(
+                "unknown",
+                {},
+                reason,
+                "soundness",
+            )
+        if exactness.status == "unknown":
+            return SolverQuery(
+                "unknown",
+                {},
+                "could not rule out a model-domain exclusion: "
+                f"{exactness.reason or 'solver returned unknown'}",
+                "soundness",
+            )
+        if exactness.status != "unsat":
+            raise SolverError(
+                "unexpected model-domain status "
+                f"{exactness.status!r}"
+            )
+
+    if ((problem.proof_method == "logical_bag_congruence" or isinstance(problem.witness, _ProvenInputs))
+            and problem.semantic_mismatch is not None
+            and problem.semantic_mismatch.predicate == smt.FALSE):
+        # The certificate has discharged the mismatch. Any independent domain
+        # obligations have already been checked above.
+        return SolverQuery("unsat", {})
 
     portfolio = problem.preferred_branches
     if portfolio is None:
