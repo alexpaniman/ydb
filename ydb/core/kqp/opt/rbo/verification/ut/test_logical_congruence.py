@@ -307,6 +307,18 @@ class LogicalCongruenceTest(unittest.TestCase):
             with self.subTest(conditions=conditions):
                 self.assertEqual(input_cardinality_bound(snap, selected.id, 100, ValidatedPlan(snap).schemas), expected)
 
+    def test_group_count_includes_optional_values_in_declared_integer_ranges(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        table = Table("items", (Column("a", "Int16", True), Column("b", "Int16", False)), ())
+        scan = Scan("read", table.name, (ScanColumn("a", "a"), ScanColumn("b", "b")), None, None)
+        bound = resolve_table_bounds(10**12, [], (table,), integer_ranges=["items.a=3..4", "items.b=11..13"])
+        for keys, expected in ((("a",), 3), (("b",), 3), (("a", "b"), 9)):
+            group = Aggregate("groups", scan.id, keys, (), "undefined", False)
+            snap = Snapshot((table,), Plan((scan, group), group.id, keys, ()))
+            with self.subTest(keys=keys):
+                self.assertEqual(input_cardinality_bound(snap, group.id, bound, ValidatedPlan(snap).schemas), expected)
+
     def test_group_cardinality_from_required_finite_membership(self):
         table = Table("items", tuple(Column(k, "String", True) for k in ("x", "y")), ())
         scan = Scan("items", table.name, tuple(ScanColumn(k, k) for k in ("x", "y")), None, None)
@@ -792,6 +804,33 @@ class LogicalCongruenceTest(unittest.TestCase):
             with self.subTest(unique=unique):
                 self.assertEqual(proven_observation(snapshot, snapshot, before_evaluation=True,
                                                     row_bound=10_000_000, schemas=(schemas, schemas)), expected)
+
+    def test_subtotal_across_outer_lookup_requires_uniqueness_in_both_directions(self):
+        key = Column("k", "Int64", True)
+        details = Table("details", (key, Column("amount", "Decimal(16,0)", True)), ())
+        read = Scan("details", details.name, (ScanColumn("k", "dk"), ScanColumn("amount", "a")), None, None)
+        scan = Scan("keys", "keys", (ScanColumn("k", "k"),), None, None)
+        dtype = "Decimal(35,0)"
+        subtotal = Aggregate("subtotals", read.id, ("dk",),
+                             (AggregateTrait("a", "sum", "s", dtype, True, False, False),), "undefined", False)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        zero = Expr("literal", result_type=dtype, nullable=False, value=decimal.Literal("finite", 0))
+        value = Expr("if_present", (Expr("column", column="s"), Expr("bound", depth=0), zero), result_type=dtype, nullable=False)
+        amount = Expr("sub", (value, zero), result_type=dtype, nullable=False)
+        project = Project("amounts", "joined", (Projection("v", amount),), False)
+        total = Aggregate("total", project.id, (), (AggregateTrait("v", "sum", "t", dtype, True, False, False),),
+                          "undefined", False)
+        for side in ("left", "right"):
+            for unique, distinct_nulls, raw, expected in ((True, True, False, "bag"), (True, False, True, "bag"),
+                                                         (True, True, True, None), (False, False, False, None)):
+                kept = Table("keys", (key,), (UniqueKey(("k",), distinct_nulls),) if unique else ())
+                join = (Join("joined", scan.id, subtotal.id, side, (JoinKey("k", "dk", raw),), truth) if side == "left"
+                        else Join("joined", subtotal.id, scan.id, side, (JoinKey("dk", "k", raw),), truth))
+                snap = Snapshot((kept, details), Plan((scan, read, subtotal, join, project, total), total.id, ("t",), ()))
+                schemas = ValidatedPlan(snap).schemas
+                with self.subTest(side=side, unique=unique, distinct_nulls=distinct_nulls, raw=raw):
+                    self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=10**14,
+                                                        schemas=(schemas, schemas)), expected)
 
     def test_outer_lookup_bounds_require_unique_matches_under_the_join_null_policy(self):
         bound = 10**10

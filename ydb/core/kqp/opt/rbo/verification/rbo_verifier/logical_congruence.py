@@ -10,6 +10,7 @@ equality, including the complete scalar operation and its argument bindings.
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from functools import cache
 from math import prod
 
 from . import decimal, smt
@@ -504,6 +505,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
 
         def cardinality(field):
             size = nonnull.get(field, maximum)
+            if field in field_domain_sizes:
+                # GROUP BY gives all NULLs a single additional group. A
+                # SQL-TRUE finite filter already excludes that group.
+                size = min(size, field_domain_sizes[field] + (field not in required_values and field not in nonnull))
             if field in null_only or field in literals:
                 size = min(size, 1)
             for columns in determining_fields.get(field, ()):
@@ -668,6 +673,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         if bound is None:
             return None
 
+        @cache
         def total(value, magnitude):
             upper = source.max_rows * magnitude
             for factor in source.factors:
@@ -677,13 +683,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     # per tuple of rows from the other factors.
                     copies = prod(factor_bounds.get(f, decimal.INF) for f in source.factors if f != factor)
                     upper = min(upper, amount * copies)
+            if value in sum_bound_terms:
+                upper = min(upper, sum(total(v, finite_bounds[v]) for v in sum_bound_terms[value]))
             return upper
 
-        value = source.columns[name]
-        upper = total(value, bound)
-        if value in sum_bound_terms:
-            upper = min(upper, sum(total(v, finite_bounds[v]) for v in sum_bound_terms[value]))
-        return upper
+        return total(source.columns[name], bound)
 
     def call(expr, args, input_schema=None):
         if expr.kind == "eq":
@@ -743,6 +747,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 present = args[0] if expr.kind == "if_present" and expr.args[1] == Expr("bound", depth=0) else args[1]
                 if present in finite_bounds and args[2] in finite_bounds:
                     finite_bounds[key] = max(finite_bounds[present], finite_bounds[args[2]])
+                    # Selecting a finite value or zero cannot increase the
+                    # sum of absolute contributions from that value.
+                    if finite_bounds[args[2]] == 0:
+                        sum_bound_terms[key] = (present,)
+                    elif finite_bounds[present] == 0:
+                        sum_bound_terms[key] = (args[2],)
         if expr.kind == "literal":
             literals[key] = expr
             if expr.result_type in INTEGER_TYPES:
@@ -1312,9 +1322,16 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         # relation and ON condition; a miss supplies NULLs.
                         match = intern(("unique lookup", probe.factors, matches))
                         values = {k: intern(("lookup column", match, v)) for k, v in probe.columns.items()}
+                        reverse_unique = unique_join_side(node, kept, not lookup_left)
                         for k, v in probe.columns.items():
                             if v in finite_bounds:
                                 finite_bounds[values[k]] = finite_bounds[v]
+                                if reverse_unique:
+                                    # Each probe row supplies at most one kept
+                                    # row; unmatched rows contribute NULL.
+                                    factor, = kept.factors
+                                    probe_id = node.left if lookup_left else node.right
+                                    finite_totals[factor, values[k]] = finite_sum_bound(probe, probe_id, k)
                             if v in equality_types:
                                 equality_types[values[k]] = equality_types[v]
                                 if len(kept.factors) == 1:

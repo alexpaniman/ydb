@@ -393,3 +393,47 @@ queries. With these caps added to the generator-derived domains above, all
 99 original TPC-DS captures verify at a trillion rows per table and 89 verify
 at `10^18`. Widening Q39's cap to five or allowing two matching catalog sales
 in Q17 leaves the large-bound checks inconclusive.
+
+### Applying TPC-DS scale limits
+
+The YDB generator's 100 TB base load has at most 24 billion store tickets,
+16 billion catalog orders and six billion web orders. A ticket or order
+contributes at most 16, 14 and 16 lines respectively. For example, these
+options suffice for the original Q7 at a global bound of `10^18` rows
+per table. They imply at most 384 billion store sales. The verifier derives
+that fact even if the physical read only projects other columns.
+[Generator scaling](../../../../../../library/benchmarks/gen/tpcds-dbgen/scaling.dst)
+and [store line generation](../../../../../../library/workload/tpcds/dg_store_sales.cpp)
+
+```sh
+python3 -m native_adapter verify-endpoint --capture "$q7" --solver "$z3" \
+  --integer-range /Root/test/ds/store_sales.ss_quantity=1..100 \
+  --integer-range /Root/test/ds/store_sales.ss_ticket_number=1..24000000000 \
+  --max-key-rows /Root/test/ds/store_sales:ss_ticket_number=16 \
+  --row-bounds 2 1000000 1000000000000 1000000000000000000
+```
+
+Q77 joins grouped sales and returns one-to-one in the store and web channels.
+Its catalog branch pairs every sales call-center group with every returns
+call-center group. The following limits allow all 60 generated call-center
+surrogate keys, plus NULL. With these two restrictions alone the original
+query verifies through `10^18` rows per table. Without them the current
+certificate reaches 70,710,681,654,187 rows per table.
+[Type 2 dimension scaling](../../../../../../library/benchmarks/gen/tpcds-dbgen/scaling.c)
+
+```sh
+python3 -m native_adapter verify-endpoint --capture "$q77" --solver "$z3" \
+  --integer-range /Root/test/ds/catalog_sales.cs_call_center_sk=1..60 \
+  --integer-range /Root/test/ds/catalog_returns.cr_call_center_sk=1..60 \
+  --row-bounds 2 1000000 1000000000000 1000000000000000000
+```
+
+Across the 99 original captures, the 100 TB profile proves 97 at `10^18`
+rows per table with two modeled tasks. It combines the earlier quantity,
+calendar and name constraints with the ticket and order bounds above.
+It limits customer, item, store and inventory warehouse surrogate keys
+to 1 through 100,000,000, 502,000, 1,902 and 30 respectively, and uses
+2,400,000 through 2,500,000 for the Julian inventory date keys. Inventory
+item keys use the same domain as item keys. Q17 and Q39 remain open.
+Applying their additional sparse-input limits proves all 99 at this bound.
+[Inventory generation](../../../../../../library/benchmarks/gen/tpcds-dbgen/w_inventory.c)
