@@ -291,6 +291,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             observation_metadata["observation_kind"] = problem.observation_kind
         if problem.proof_method is not None:
             observation_metadata["proof_method"] = problem.proof_method
+        if problem.proof_method == "single_row_bag_smt":
+            observation_metadata["solver_row_bound"] = 1
         if options.emit_smt is not None:
             options.emit_smt.write_text(formula, encoding="utf-8")
         if options.solver is None:

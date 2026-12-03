@@ -78,6 +78,17 @@ needs it. A storage filter can contain a scalar kernel or typed comparisons
 with a Boolean coalesce. An archived original SQL predicate is provenance.
 The verifier evaluates the program the column source consumes.
 
+For a bag comparison of two filters and projections over the same base table,
+the verifier can discharge a large bound using one arbitrary input row. Each
+admitted operator acts independently on each row and each scalar is total.
+The output on a bag is the bag union of its outputs on the individual rows.
+The SMT check preserves NULLs and the declared input restrictions. A differing
+singleton is already a valid counterexample. Receipts for this method record
+`proof_method: single_row_bag_smt`, the requested bound, and
+`solver_row_bound: 1`. Operators such as LIMIT, windows, joins and aggregates
+require other proof methods. A row-local original query also establishes a bag
+observation directly, which allows existing structural proofs to run at large bounds.
+
 An ordered ColumnShard read records its direction and item limit in the
 execution archive. If its only consumer sorts the complete required integer
 primary key in the same direction, each shard can discard everything after
