@@ -52,6 +52,34 @@ def snapshot(source_type, nullable, grouped=False, split=False, binary64=False):
 
 
 class IntegralAverageTest(unittest.TestCase):
+    def test_scaled_integer_arithmetic_preserves_avg_through_the_last_rounding(self):
+        scale = 1 << 40
+        last = (1 << 30) + 1
+        for offset, expected in ((scale, "bag"), (-scale, "bag"), (1, None)):
+            raw = snapshot("Int64", False)
+            scan, group = raw["plan"]["nodes"]
+            val = {"kind": "column", "column": "v"}
+
+            def literal(n):
+                return {"kind": "literal", "type": "Int64", "value": n}
+
+            mul = {"kind": "mul", "left": val, "right": literal(scale), "type": "Int64", "nullable": False}
+            expr = {"kind": "add", "left": mul, "right": literal(offset), "type": "Int64", "nullable": False}
+            raw["plan"]["nodes"].insert(1, {"id": "scaled", "op": "project", "ordered": True, "input": scan["id"],
+                                            "columns": [{"output": "x", "expression": expr}]})
+            group["input"] = "scaled"
+            group["aggregates"][0]["input"] = "x"
+            plan = ValidatedPlan(parse_snapshot(raw))
+            for n, result in ((last, expected), (last + 1, None)):
+                self.assertEqual(proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True, row_bound=n,
+                                                    schemas=(plan.schemas, plan.schemas), preserve_scan_order=False), result)
+
+        # k copies of Int16 minimum have an exact sum. At k+2 rows,
+        # two final -1 values can be added together or separately.
+        k = 1 << 38
+        prefix = float(k * -(1 << 15))
+        self.assertNotEqual(((prefix - 1) - 1) / (k + 2), (prefix - 2) / (k + 2))
+
     def test_average_of_stored_byte_size_respects_the_exact_binary64_boundary(self):
         for storage, limit in ((None, 2**21), ("row", 2**29), ("column", 2**22)):
             raw = snapshot("Uint32", False)
@@ -66,7 +94,7 @@ class IntegralAverageTest(unittest.TestCase):
             group["input"] = "size"
             group["aggregates"][0]["input"] = "length"
             plan = ValidatedPlan(parse_snapshot(raw))
-            for bound, expected in ((limit, "bag"), (limit + 1, None)):
+            for bound, expected in ((limit + 1, "bag"), (limit + 2, None)):
                 proof = proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True, row_bound=bound,
                                            schemas=(plan.schemas, plan.schemas), preserve_scan_order=False)
                 self.assertEqual(proof, expected)
@@ -76,7 +104,7 @@ class IntegralAverageTest(unittest.TestCase):
 
         plan = ValidatedPlan(parse_snapshot(snapshot("Int64", True)))
         for low, high in ((1, 100), (-100, 1), (-100, -1)):
-            for n, expected in (((1 << 53) // 100, "bag"), ((1 << 53) // 100 + 1, None)):
+            for n, expected in (((1 << 53) // 100 + 1, "bag"), ((1 << 53) // 100 + 2, None)):
                 bound = resolve_table_bounds(n, [], plan.snapshot.tables, [f"T.v={low}..{high}"])
                 proof = proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True, row_bound=bound,
                                            schemas=(plan.schemas, plan.schemas), preserve_scan_order=False)

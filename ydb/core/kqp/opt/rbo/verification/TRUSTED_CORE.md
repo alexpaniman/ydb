@@ -579,10 +579,20 @@ same expression it takes the interval containing every alternative. A group
 of at most N rows with magnitude at most M has every partial sum within
 N × M of zero. If both that product and the count fit in the exact integer
 range through 2⁵³, all addition orders and the final rounded division agree.
+More generally, if every input is a multiple of the same power of two,
+the verifier bounds the integer coefficients after removing that factor.
+An integer product retains the factors from both operands, including after
+fixed-width wrapping. A sum or difference retains their common factor.
+Every proper subtree of an AVG reduction has at most N−1 inputs.
+If those sums are exact, the last addition rounds the same total once
+in every tree. The final division uses the same non-wrapping Uint64 count.
+Constant-input sample variance additionally needs exact counts and weighted
+means when a partial state can feed another merge.
 These restrictions come from the query itself and apply only to the rows it
 passes to that aggregate.
 For AVG of the byte size of a stored string, a signed 32-bit upper bound on
 the cell length gives an exact binary64 sum through 4,194,304 input rows.
+One more row still gives the same final rounded average in every grouping.
 That storage bound also allows direct `Unicode.ToUpper` on required or
 optional Utf8. Each output code point uses at most twice its input byte
 length, and a NULL input returns NULL.
