@@ -171,7 +171,41 @@ def _integer_divisor(value):
     return (value & -value) or (1 << 64)
 
 
-def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, integral_magnitude, constant_input, divisor):
+def _rounded_integer(value):
+    """Round an integral input to binary64, keeping its exact integer value."""
+    unit = 1 << max(0, abs(value).bit_length() - 53)
+    if unit == 1:
+        return value
+    lower, remainder = divmod(value, unit)
+    if 2 * remainder > unit or (2 * remainder == unit and lower % 2):
+        lower += 1
+    return lower * unit
+
+
+def _common_rounded_integer(low, high):
+    # Conversion is monotone. All present values in the inclusive interval
+    # convert alike if the endpoints round to the same binary64 number.
+    first = _rounded_integer(low)
+    if low <= high and first == _rounded_integer(high):
+        return first
+    return None
+
+
+def _aggregate_units(trait, magnitude, divisor, converted):
+    if trait.state is None or trait.state.kind not in {"binary64_variance_v1", "integral_double_v1"}:
+        return None
+    limits = integer_bounds(trait.state.source_type)
+    if limits is None:
+        return None
+    if converted is not None:
+        return abs(converted) // _integer_divisor(converted)
+    maximum = max(-limits[0], limits[1] - 1)
+    if magnitude is not None:
+        maximum = min(maximum, magnitude)
+    return maximum // divisor
+
+
+def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, constant_input):
     if trait.unwrap:
         return False
     if trait.function in {"min", "max", "distinct"} and trait.state is None:
@@ -183,20 +217,15 @@ def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, integral_ma
     if trait.function == "sum" and trait.state is None and trait.output_type in INTEGER_TYPES:
         return True  # Fixed-width addition is associative modulo 2**64.
     if trait.state is not None and trait.state.kind in {"binary64_variance_v1", "integral_double_v1"}:
-        limits = integer_bounds(trait.state.source_type)
-        if limits is None:
+        if units is None:
             return False
-        magnitude = max(-limits[0], limits[1] - 1)
-        if integral_magnitude is not None:
-            magnitude = min(magnitude, integral_magnitude)
         # A binary64 sum of integers divisible by 2**k is exact while its
         # coefficient fits in 53 bits. Integer inputs and their sums here
         # stay far below the binary64 exponent limit.
-        units = magnitude // divisor
         exact_products = max_rows * max(1, units) <= 1 << 53
         # With zero as the sole present value even a rounded positive count
         # yields +0 on division. Keep integral AVG's Uint64 count in range.
-        zero_only = magnitude == 0 and max_rows < 1 << 64
+        zero_only = units == 0 and max_rows < 1 << 64
     if trait.function == "stddev_samp" and trait.state is not None and trait.state.kind == "binary64_variance_v1":
         # With two present integers both sequential Welford and merging two
         # singletons compute M2 = RN(RN(delta * delta) / 2), count = 2.
@@ -452,7 +481,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     text_scan_factors = {}
     integral_magnitudes = {}
     integral_divisors = {}
-    constant_integer_fields = set()
+    converted_constants = {}
     disjunctions = {}
     # A true predicate restricts this value to at most this many distinct
     # non-NULL keys. Keep the restriction on the predicate, not the column:
@@ -780,6 +809,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             if expr.result_type in INTEGER_TYPES:
                 integral_magnitudes[key] = abs(expr.value)
                 integral_divisors[key] = _integer_divisor(expr.value)
+                converted_constants[key] = _rounded_integer(expr.value)
         elif expr.kind == "eq" and not expr.null_safe:
             equalities[key] = args
             if before_evaluation:
@@ -1166,8 +1196,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 if interval is not None:
                     field_domain_sizes[value] = interval[1] - interval[0] + 1
                     integral_magnitudes[value] = max(abs(interval[0]), abs(interval[1]))
+                    converted = _common_rounded_integer(*interval)
+                    if converted is not None:
+                        converted_constants[value] = converted
                     if interval[0] == interval[1]:
-                        constant_integer_fields.add(value)
                         integral_divisors[value] = _integer_divisor(interval[0])
             equality_types.update({field: declared[name].type for name, field in fields.items()})
             factor_fields[factor] = tuple(fields.values())
@@ -1418,15 +1450,18 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     value = source.columns[t.input]
                     magnitude = integral_magnitudes.get(value)
                     divisor = max(integral_divisors.get(value, 1), divisors.get(value, 1))
-                    constant = value in keys or value in literals or value in constant_integer_fields
+                    converted = converted_constants.get(value)
                     if value in intervals:
                         low, high = intervals[value]
                         selected = max(abs(low), abs(high - 1)) if low < high else 0
                         magnitude = min(magnitude, selected) if magnitude is not None else selected
-                        constant = constant or high <= low + 1
                         if high == low + 1:
                             divisor = max(divisor, _integer_divisor(low))
-                    facts = (finite_sum_bound(source, node.input, t.input), magnitude, constant, divisor)
+                        if converted is None:
+                            converted = _common_rounded_integer(low, high - 1)
+                    units = _aggregate_units(t, magnitude, divisor, converted)
+                    constant = value in keys or value in literals or converted is not None
+                    facts = (finite_sum_bound(source, node.input, t.input), units, constant)
                     if _total_aggregate(t, single_scan, source.max_rows, *facts):
                         continue
                     if keys:
@@ -1434,7 +1469,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                             group_maximum = contributors_per_group(source, keys)
                         amount = finite_bound(source, node.input, t.input)
                         if amount is not None:
-                            facts = (min(facts[0], group_maximum * amount), magnitude, constant, divisor)
+                            facts = (min(facts[0], group_maximum * amount), *facts[1:])
                         if _total_aggregate(t, single_scan, group_maximum, *facts):
                             continue
                     if (bound_root is not None or t.state is None or t.state.kind not in
