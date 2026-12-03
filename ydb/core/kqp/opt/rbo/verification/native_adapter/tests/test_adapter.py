@@ -191,6 +191,61 @@ class AdapterTest(unittest.TestCase):
         project["fields"]["definitions"][0]["output"] = "1"
         self.assertFalse(proves_constant_context(NativeArchive(before.raw), NativeArchive(after.raw)))
 
+    def test_native_congruence_rechecks_row_and_lambda_types(self):
+        before = Fixture()
+        after = copy.deepcopy(before.raw)
+        # A filter transports both input fields, even if a type pass has
+        # only recorded the one used by the predicate.
+        before.raw["operators"][1]["type"] = row_type({"1": ("Int32", False)})
+        nodes = {n["id"]: n for n in before.expressions}
+        predicate = nodes[before.raw["operators"][1]["expressions"][0]["root"]]
+        args, comparison = (nodes[k] for k in predicate["children"])
+        arg = nodes[args["children"][0]]
+        for node in (predicate, comparison, nodes[comparison["children"][0]], arg):
+            node["type"] = None
+        arg["argument_index"] = 65535
+        for node in after["expressions"]:
+            node["state"] = 3 if node["type"] else node["state"]
+        def proof(candidate):
+            return proves_constant_context(NativeArchive(before.raw), NativeArchive(candidate))
+        self.assertTrue(proof(after))
+        self.assertTrue(proves_constant_context(NativeArchive(after), NativeArchive(before.raw)))
+        for key in (predicate["id"], comparison["id"], comparison["children"][0]):
+            changed = copy.deepcopy(after)
+            next(n for n in changed["expressions"] if n["id"] == key)["type"] = data_type("Utf8")
+            self.assertFalse(proof(changed), key)
+        changed = copy.deepcopy(after)
+        changed["operators"][1]["type"] = row_type(before.scope | {"1": ("Int32", True)})
+        self.assertFalse(proof(changed))
+        changed = copy.deepcopy(after)
+        next(n for n in changed["expressions"] if n["id"] == arg["id"])["argument_index"] = 1
+        self.assertFalse(proof(changed))
+        changed = copy.deepcopy(after)
+        next(n for n in changed["expressions"] if n["id"] == comparison["id"])["state"] = 11
+        self.assertFalse(proof(changed))
+        # The same expression is also referenced as storage configuration.
+        for raw in (before.raw, after):
+            raw["operators"][2]["expressions"][0]["root"] = predicate["id"]
+        self.assertFalse(proof(after))
+
+    def test_closed_binary64_fold_requires_exact_result_bits(self):
+        def plan(a, b=None):
+            f = Fixture()
+            def double(value):
+                return f.call("Double", [f.expr("Atom", value)], data_type("Double"))
+            def body(arg):
+                return double(a) if b is None else f.call("/", [double(a), double(b)], data_type("Double"))
+            definition = f.lambda_(body, data_type("Double"))
+            f.wrap("Map", f.scope | {"2": ("Double", False)},
+                   {"definitions": [{"expression": definition, "output": "2"}], "need_to_push": False})
+            return NativeArchive(f.raw)
+        quotient = plan("2", "3")
+        self.assertTrue(proves_constant_context(quotient, plan("0.6666666666666666")))
+        self.assertFalse(proves_constant_context(quotient, plan("0.6666666666666667")))
+        self.assertFalse(proves_constant_context(plan("-0.0"), plan("0.0")))
+        self.assertFalse(proves_constant_context(plan("1e-310", "2"), plan("5e-311")))
+        self.assertFalse(proves_constant_context(plan("1", "0"), plan("0")))
+
     def test_constant_fold_in_sql_in_keeps_lookup_and_options(self):
         def fixture(folded):
             f = Fixture()

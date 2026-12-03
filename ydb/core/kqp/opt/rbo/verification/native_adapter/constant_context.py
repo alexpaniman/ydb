@@ -6,6 +6,7 @@ from rbo_verifier.scalar import Encoder
 
 from .archive import load_archive, unhex
 from .lower import Lowerer
+from . import reannotation
 
 
 # Every child of these callables is a value operand. In particular a type
@@ -17,7 +18,7 @@ _VALUE_CALLS = {
 }
 _CONSTANT_CALLS = _VALUE_CALLS | {
     "Bool", "Int8", "Int16", "Int32", "Int64", "Uint8", "Uint16", "Uint32", "Uint64",
-    "Date", "Datetime", "Timestamp", "Interval", "Decimal", "String", "Utf8", "SafeCast", "Nothing", "OptionalType", "DataType",
+    "Date", "Datetime", "Timestamp", "Interval", "Decimal", "Double", "String", "Utf8", "SafeCast", "Nothing", "OptionalType", "DataType",
 }
 _LINKS = {"id", "children", "dependency_scope", "result"}
 
@@ -53,9 +54,18 @@ def _closed_value(lowerer, root, encoder):
     lowerer.scalar_budget = 0
     scalar = lowerer.scalar(root, None, {})
     expr = _parse_expr(scalar.expression, "closed native constant")
-    inferred = _infer_expr(expr, {}, "closed native constant")
+    double_literal = expr.kind == "literal" and scalar.signature == ("Double", False)
+    inferred = _infer_expr(expr, {}, "closed native constant", binary64_mode=double_literal)
     if (inferred.name, inferred.nullable) != scalar.signature:
         return None
+    # Literal lowering includes the correctly rounded quotient of two normal
+    # binary64 constants. Keep all 64 bits, including the sign of zero.
+    if double_literal:
+        node = nodes[root]
+        name = unhex(node["content_hex"])
+        if name != "Double" and not (name == "/" and all(unhex(nodes[k]["content_hex"]) == "Double" for k in node["children"])):
+            return None
+        return scalar.signature, smt.FALSE, scalar.expression["value"]["bits"]
     # Admit only exact scalar kernels, with neither error nor abstract values.
     pending = [expr]
     while pending:
@@ -130,23 +140,30 @@ def proves_constant_context(left, right):
         return False
 
     work = []
+    changed_rows = False
+    retyped = set()
     for key, node in left.operators.items():
         other = right.operators[key]
         if (not node["complete"] or node["physical_properties_present"] or node["stage_id"] is not None
-                or {k: v for k, v in node.items() if k not in {"expressions", "fields"}}
-                != {k: v for k, v in other.items() if k not in {"expressions", "fields"}}):
+                or {k: v for k, v in node.items() if k not in {"expressions", "fields", "type"}}
+                != {k: v for k, v in other.items() if k not in {"expressions", "fields", "type"}}):
             return False
+        if node["type"] != other["type"]:
+            if not reannotation.can_retype_operator(node, other):
+                return False
+            changed_rows = True
         fields, roots = _operator_roots(node)
         other_fields, targets = _operator_roots(other)
         if fields != other_fields or roots.keys() != targets.keys():
             return False
         for role, (root, value_site) in roots.items():
-            work.append((root, targets[role][0], value_site))
+            typed = value_site or node["kind"] in {"Limit", "TopSort"} and role in {("count",), ("offset",), ("limit",)}
+            work.append((root, targets[role][0], value_site, typed))
         # A field outside these executable lambdas can also reference an
         # expression (e.g. range points). Preserve its exact syntax.
         for ref in _strings(fields):
             if ref in left.expressions or ref in right.expressions:
-                work.append((ref, ref, False))
+                work.append((ref, ref, False, False))
 
     before, after = Lowerer(left), Lowerer(right)
     encoder = Encoder(smt.Script())
@@ -154,20 +171,24 @@ def proves_constant_context(left, right):
     forward, reverse = {}, {}
     scopes = []
     while work:
-        a, b, value_site = work.pop()
+        a, b, value_site, typed = work.pop()
         if a is None or b is None:
             if a != b:
                 return False
             continue
-        if (a, b, value_site) in seen:
+        if (a, b, value_site, typed) in seen:
             continue
-        seen.add((a, b, value_site))
+        seen.add((a, b, value_site, typed))
         x, y = left.expressions.get(a), right.expressions.get(b)
         if x is None or y is None:
             return False
         same = (len(x["children"]) == len(y["children"])
                 and {k: v for k, v in x.items() if k not in _LINKS} == {k: v for k, v in y.items() if k not in _LINKS})
         shared = forward.get(a, b) == b and reverse.get(b, a) == a
+        if (typed and not same and shared and len(x["children"]) == len(y["children"])
+                and reannotation.can_retype_expression(x, y, x.keys() - _LINKS, _VALUE_CALLS)):
+            retyped.add((a, b))
+            same = True
         if not same or not shared:
             if not value_site:
                 return False
@@ -185,8 +206,9 @@ def proves_constant_context(left, right):
             return False
         if sx is not None:
             scopes.extend((sx[k], sy[k]) for k in ("outer", "inner"))
-        work.append((x["result"], y["result"], False))
-        call = unhex(x["content_hex"]) if value_site and x["kind"] == "Callable" else None
+        work.append((x["result"], y["result"], False, False))
+        name = unhex(x["content_hex"]) if (value_site or typed) and x["kind"] == "Callable" else None
+        call = name if value_site else None
         for i, (cx, cy) in enumerate(zip(x["children"], y["children"])):
             if call == "SqlIn" and i == 0:
                 try:
@@ -196,8 +218,12 @@ def proves_constant_context(left, right):
                     pass
             operand = (call in _VALUE_CALLS or call == "SqlIn" and i == 1 or call == "Unwrap" and i == 0
                        or call == "Ensure" and i < 2 or value_site and x["kind"] == "Lambda" and i == 1)
-            work.append((cx, cy, operand))
-    return all((a is None and b is None) or (a in forward and forward[a] == b) for a, b in scopes)
+            typed_child = typed and (x["kind"] in {"Lambda", "Arguments"} or name in _CONSTANT_CALLS
+                                     or name == "Member" or operand)
+            work.append((cx, cy, operand, typed_child))
+    if not all((a is None and b is None) or (a in forward and forward[a] == b) for a, b in scopes):
+        return False
+    return not (changed_rows or retyped) or reannotation.checked_pair(left, right, retyped)
 
 
 def check_files(left, right, digests):
