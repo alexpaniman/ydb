@@ -149,6 +149,16 @@ class LogicalCongruenceTest(unittest.TestCase):
                       (scan, group, replace(keep, predicate=Expr("gte", (ratio, one))))):
             self.assertIsNone(proof(nodes, "900..1000", 10**6))
 
+        # A repeated Int64 can yield a nonzero rounded deviation. Only the
+        # coefficient filter hides it, and both aggregates must use that value.
+        fixed = replace(group, keys=("v",))
+        full = f"{-2**63}..{2**63-1}"
+        self.assertEqual(proof((scan, fixed, keep), full, 2**50), "bag")
+        for nodes, n in (((scan, fixed, keep), 2**50 + 1), ((scan, fixed), 2**50),
+                         ((scan, replace(wrong, keys=("v",)), keep), 2**50),
+                         ((scan, replace(group, keys=("other",)), keep), 2**50)):
+            self.assertIsNone(proof(nodes, full, n))
+
     def test_checked_text_width_uses_only_guards_below_the_payload(self):
         table = Table("names", tuple(Column(k, "Utf8", True) for k in ("first", "last")), ())
         scan = Scan("read", table.name, tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None, storage="column")

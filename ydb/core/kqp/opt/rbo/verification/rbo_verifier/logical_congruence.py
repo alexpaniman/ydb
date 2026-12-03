@@ -794,7 +794,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             return None
         return finite_bounds.get(source.columns[name], 10**kind.precision - 1)
 
-    def rejected_variance_group(group, source, intervals, count):
+    def rejected_variance_group(group, source, intervals, count, group_constants):
         ranges = {}
         for trait in group.aggregates:
             if (not trait.state or trait.state.kind != "binary64_variance_v1"
@@ -805,7 +805,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             lo, hi = stored_integer_intervals.get(field, (low, end - 1))
             start, stop = intervals.get(field, (low, end))
             ranges[trait.input] = max(lo, start), min(hi, stop - 1)
-        return bool(ranges) and coefficient_filter_rejects(snapshot.plan, nodes, group, ranges, count)
+        constants = {name for name in ranges if source.columns[name] in group_constants}
+        return bool(ranges) and coefficient_filter_rejects(snapshot.plan, nodes, group, ranges, count, constants)
 
     def finite_sum_bound(source, node_id, name):
         bound = finite_bound(source, node_id, name)
@@ -1678,7 +1679,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     if not t.unwrap and not t.distinct:
                         if rejected is None:
                             limit = source.max_rows if group_maximum is None else group_maximum
-                            rejected = rejected_variance_group(node, source, intervals, limit)
+                            rejected = rejected_variance_group(node, source, intervals, limit, group_constants)
                         if rejected:
                             continue
                     if node.id not in companion_bounds:

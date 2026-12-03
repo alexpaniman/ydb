@@ -29,7 +29,7 @@ def _float_constant(expr):
     return None
 
 
-def _coefficient_upper(low, high, rows):
+def _coefficient_upper(low, high, rows, constant_input=False):
     """Upper bound for a non-NaN sample deviation divided by the integral AVG of the same bag."""
     if low > high or rows >= 1 << 64:
         return None
@@ -40,6 +40,30 @@ def _coefficient_upper(low, high, rows):
         return 0
     if rows <= 1:
         return -math.inf
+    if (constant_input or low == high) and rows <= 1 << 50:
+        # Fix the common converted value x within this group. Negative, zero
+        # and all-NULL groups give a nonpositive, NaN or NULL coefficient.
+        # For x > 0, write u=2^-53. A computed Welford mean of k leaves
+        # differs from x by at most 8*(k-1)*u*x. Inductively each child is
+        # positive and below 2x. Its existing error enters the parent as a
+        # convex combination. Rounding the two weighted products, addition
+        # and division adds at most ((1+u)^3-1)*2x < 8u*x. A sequential
+        # update also adds < 8u*x by rounding the delta, division and sum.
+        # Counts are exact and integer inputs keep all nonzero terms normal.
+        #
+        # For children of sizes a,b the unrounded difference of their
+        # computed means is bounded by 8*(a+b)*u*x. Its squared contribution
+        # has weight a*b/(a+b), including the singleton update. Summing
+        # a*b*(a+b) over ANY reduction tree gives (n^3-n)/3 by telescoping
+        # (a+b)^3-a^3-b^3. After dividing by n-1 and x^2 the squared ratio
+        # is at most 64*u^2*n*(n+1)/3 before the remaining roundings.
+        #
+        # Each nonnegative cross term rounds at most 2n+16 times through
+        # the squared result (two M2 additions per ancestor). The integral
+        # AVG can deflate the squared denominator by at most 2n roundings.
+        # Together the inflation is <= (1-u)^-(4n+16) < 2 through 2^50.
+        # Even at that endpoint 128*u^2*n*(n+1)/3 is strictly below one.
+        return 1
     if low > 0 and high <= 4 * low and rows <= 1 << 32:
         # Let L and H be the rounded endpoint values. Rounding is monotone
         # and commutes with scaling by four, so H <= 4L also holds for the
@@ -99,7 +123,7 @@ def _coefficient_upper(low, high, rows):
     return None
 
 
-def coefficient_filter_rejects(plan, nodes, group, intervals, rows):
+def coefficient_filter_rejects(plan, nodes, group, intervals, rows, constant_inputs=()):
     """Every use of this group's output goes through a rejecting filter."""
     if plan.subplans or group.id == plan.root:
         return False
@@ -112,7 +136,7 @@ def coefficient_filter_rejects(plan, nodes, group, intervals, rows):
                 and t.state.source_type in INTEGER_TYPES):
             roles[t.output] = (t.function, t.input)
             if t.input not in bounds:
-                bounds[t.input] = _coefficient_upper(*intervals[t.input], rows)
+                bounds[t.input] = _coefficient_upper(*intervals[t.input], rows, t.input in constant_inputs)
     if not any(cap is not None for cap in bounds.values()):
         return False
 
