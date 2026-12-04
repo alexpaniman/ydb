@@ -9,7 +9,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
     _expand_lateral_joins, _grouped_lateral_lookups, _inline_sibling_probes, membership_values, correlated_bag_observation,
-    domain_exists_probes, grouped_scalar_filters, restricted_membership,
+    domain_exists_probes, grouped_boolean_observation, grouped_scalar_filters, restricted_membership,
     scalar_domain_lookups, singleton_scalar_lookups,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -1558,6 +1558,50 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertIsNone(proven_observation(*sizes, before_evaluation=True, row_bound=10**18, schemas=schemas))
         problem = build_logical_kernel_problem_for_tests(*sizes, 2, 5000)
         self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_equivalent_membership_bags_at_all_consumers_of_a_shared_filter(self):
+        raw = _in_snapshot()
+        call = parse_snapshot(raw)
+        joined = parse_snapshot(_lower_in_snapshot(raw, "left_semi"))
+        count = AggregateTrait("outer.k", "count", "n", "Uint64", False, False, False)
+        total = AggregateTrait("outer.k", "sum", "s", "Int64", True, False, False)
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+
+        def finish(snapshot, *, cap=False, predicate=None):
+            root = snapshot.plan.root
+            prefix = (Limit("first", root, one, None, "undefined"),) if cap else ()
+            rows = Aggregate("counts", root, (), (count,), "intermediate", False)
+            summed = Aggregate("sums", prefix[0].id if cap else root, (), (total,), "undefined", False)
+            join = Join("both", rows.id, summed.id, "inner", (), Expr("literal", result_type="Bool", nullable=False, value=True))
+            nodes = (*snapshot.plan.nodes, *prefix, rows, summed, join)
+            if predicate:
+                nodes = (*nodes, Filter("observed", join.id, predicate))
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes, root=nodes[-1].id, output=("n", "s")))
+
+        left, right = finish(call), finish(joined)
+
+        def certificate(a, b):
+            return grouped_boolean_observation(ValidatedPlan(a), ValidatedPlan(b), 10**18)
+
+        def reference(a, b):
+            p = build_logical_kernel_problem_for_tests(a, b, 2, 5000)
+            self.assertIsNone(p.proof_method)
+            return solve(p, SOLVER, 2, 5000).status
+
+        self.assertEqual(certificate(left, right), "bag")
+        self.assertEqual(reference(left, right), "VERIFIED_BOUNDED")
+        # A filter above the aggregate changes the context even with the correct input.
+        bigger = Expr("gt", (Expr("column", column="n"), one))
+        after = finish(joined, predicate=bigger)
+        self.assertIsNone(certificate(left, after))
+        self.assertEqual(reference(left, after), "COUNTEREXAMPLE")
+        # A matching context cannot excuse an incorrect subquery rewrite.
+        after = finish(parse_snapshot(_lower_in_snapshot(raw, "left_anti")))
+        self.assertIsNone(certificate(left, after))
+        self.assertEqual(reference(left, after), "COUNTEREXAMPLE")
+        # The second branch can observe whichever value arrives first.
+        self.assertIsNone(certificate(finish(call, cap=True), finish(joined, cap=True)))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_parameter_domains_match_row_invocations_and_retain_nulls(self):

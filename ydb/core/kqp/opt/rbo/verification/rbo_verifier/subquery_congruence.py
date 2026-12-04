@@ -763,6 +763,88 @@ def _closed_boolean_input(validated, root, nodes, consumers):
     return True
 
 
+def _scalar_groups_hide_order(context, site, stable_group):
+    """Every use must consume the same bag before reaching a single-row reduction."""
+    pending, seen = [site], set()
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        if key == context.snapshot.plan.root:
+            return False
+        for parent in context.parents[key]:
+            node = context.nodes[parent]
+            if isinstance(node, Aggregate):
+                if (any(t.state is not None or (parent, t.output) in context.decimal_sum_state_producers for t in node.aggregates)
+                        or not stable_group(parent)):
+                    return False
+                # With no grouping keys, zero or one output rows are possible.
+                # Both the values and the absence of an empty partial are fixed.
+                if not node.keys:
+                    continue
+            elif not isinstance(node, (Project, Filter)) or not _bag_consumer(node):
+                return False
+            pending.append(parent)
+    return True
+
+
+def _boolean_input_plan(context, site, columns):
+    plan = context.snapshot.plan
+    inputs = _plan_descendants(context.nodes, site)
+    for sub in plan.subplans:
+        inputs |= _plan_descendants(context.nodes, sub.root)
+    selected = replace(plan, nodes=tuple(n for n in plan.nodes if n.id in inputs), root=site, output=columns)
+    return replace(context.snapshot, plan=selected, unordered_result=True)
+
+
+def grouped_boolean_observation(before, after, row_bound):
+    """Prove the filtered rows and then compare every use of their common bag."""
+    left, right = before.snapshot, after.snapshot
+    calls = left.plan.subplans
+    if (not calls or right.plan.subplans or left.stage_graph or right.stage_graph or left.semantic_mode or right.semantic_mode
+            or left.tables != right.tables or left.unordered_result != right.unordered_result
+            or before.output_schema != after.output_schema or left.plan.output != right.plan.output):
+        return None
+    sites = {c for s in calls for c in s.consumers}
+    if len(sites) != 1 or not any(isinstance(n, Aggregate) and not n.keys for n in left.plan.nodes):
+        return None
+    site, = sites
+    nodes = left.plan.node_map()
+    use = nodes[site]
+    if (not isinstance(use, Filter) or not _bag_consumer(use) or not _closed_boolean_input(before, use.input, nodes, sites)
+            or any(not isinstance(s, (InSubplan, ExistsSubplan)) or s.bound_body
+                   or s.predicate and not _total_probe_expression(s.predicate)
+                   or isinstance(s, InSubplan) and s.element and not _total_probe_expression(s.element)
+                   or not _closed_boolean_input(before, s.root, nodes, sites) for s in calls)):
+        return None
+    candidates = [n for n in right.plan.nodes if isinstance(n, Join) and n.kind in {"left_semi", "left_anti", "right_semi", "right_anti"}
+                  and after.schemas[n.id] == before.schemas[site]]
+    if not candidates:
+        return None
+    from .projection_congruence import same_enclosure
+    try:
+        a, b = analyze_validated(before), analyze_validated(after)
+        work = 4 * (len(a.nodes) + len(b.nodes))
+        if not _scalar_groups_hide_order(a, site, order_independent_groups(a, row_bound, work)):
+            return None
+        stable = order_independent_groups(b, row_bound, work)
+        columns = tuple(before.schemas[site])
+        first = ValidatedPlan(_boolean_input_plan(a, site, columns))
+        for candidate in candidates:
+            target = candidate.id
+            if (not _closed_boolean_input(after, target, b.nodes, ()) or not _scalar_groups_hide_order(b, target, stable)
+                    or not same_enclosure(a, b, inputs=(site, target))):
+                continue
+            second = ValidatedPlan(_boolean_input_plan(b, target, columns))
+            if proven_observation(first.snapshot, second.snapshot, before_evaluation=True, row_bound=row_bound,
+                                  schemas=(first.schemas, second.schemas), preserve_scan_order=False) == "bag":
+                return "sequence" if a.logical_result_ordered() else "bag"
+    except (AnalysisError, SnapshotError):
+        pass
+    return None
+
+
 def _inlined_probe(validated, sub, nodes, fresh, *, drop_binding=False):
     snapshot = validated.snapshot
     remaining = tuple(s for s in snapshot.plan.subplans if s != sub)
