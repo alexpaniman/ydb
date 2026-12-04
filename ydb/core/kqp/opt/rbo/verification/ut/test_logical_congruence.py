@@ -8,14 +8,14 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
-    _expand_lateral_joins, _grouped_lateral_lookups, membership_values, correlated_bag_observation,
+    _expand_lateral_joins, _grouped_lateral_lookups, _inline_sibling_probes, membership_values, correlated_bag_observation,
     domain_exists_probes, grouped_scalar_filters, restricted_membership,
     scalar_domain_lookups, singleton_scalar_lookups,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
     Scan, ScanColumn, Snapshot, SnapshotError, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
-    BINARY64_SEMANTIC_MODE, ScalarSubplan, SubplanOutput, parse_snapshot,
+    BINARY64_SEMANTIC_MODE, ExistsSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, input_cardinality_bound, proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -1458,6 +1458,106 @@ class LogicalCongruenceTest(unittest.TestCase):
         hits = nodes[marked.input]
         expanded = tuple(replace(n, input=hits.input) if n == marked else n for n in nodes.values() if n != hits)
         check(replace(after, plan=replace(after.plan, nodes=expanded)), "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_sibling_memberships_retain_independent_nulls_and_sources(self):
+        before = parse_snapshot(_in_snapshot(lookup_nullable=True, output_nullable=True))
+        first = replace(before.plan.subplans[0], nullable=True)
+        scan = before.plan.node_map()[first.root]
+        second_scan = replace(scan, id="second", table="Second")
+        second = replace(first, binding="another", root=second_scan.id)
+        old = before.plan.node_map()[first.consumers[0]]
+        project = Project(old.id, old.input, (Projection("x", Expr("column", column=first.binding)),
+                                              Projection("y", Expr("column", column=second.binding))), False)
+        nodes = (*[n for n in before.plan.nodes if n != old], second_scan, project)
+        before = replace(before, tables=(*before.tables, replace(before.table_map()[scan.table], name="Second")),
+                         plan=replace(before.plan, nodes=nodes, subplans=(first, second), output=("x", "y")))
+        validated = ValidatedPlan(before)
+
+        def inline(left, survivors):
+            target = replace(left.snapshot, plan=replace(left.snapshot.plan, subplans=survivors))
+            return _inline_sibling_probes(left, target, 10**18)
+
+        def verdict(candidate):
+            problem = build_logical_kernel_problem_for_tests(before, candidate, 1, 5000)
+            self.assertIsNone(problem.proof_method)
+            return solve(problem, SOLVER, 1, 5000).status
+
+        partial, = inline(validated, (second,))
+        self.assertEqual(partial.plan.subplans, (second,))
+        self.assertEqual(verdict(partial), "VERIFIED_BOUNDED")
+        after, = inline(validated, ())
+        self.assertEqual(verdict(after), "VERIFIED_BOUNDED")
+        output = after.plan.node_map()[project.id]
+        first_value, second_value = output.columns
+        wrong = replace(output, columns=(first_value, replace(second_value, expression=first_value.expression)))
+        self.assertEqual(verdict(replace(after, plan=replace(after.plan, nodes=tuple(
+            wrong if n == output else n for n in after.plan.nodes)))), "COUNTEREXAMPLE")
+        # A sibling taking an arbitrary first value cannot be evaluated once
+        # for all equal outer parameters.
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        prefix = Limit("first_item", second_scan.id, one, None, "undefined")
+        limited = replace(before, plan=replace(before.plan, nodes=(*nodes, prefix), subplans=(first, replace(second, root=prefix.id))))
+        self.assertFalse(list(inline(ValidatedPlan(limited), ())))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_positive_membership_filter_never_matches_two_null_members(self):
+        raw = _in_snapshot(lookup_nullable=True, output_nullable=True)
+        sub, = raw["plan"]["subplans"]
+        present = {"kind": "exists", "arg": {"kind": "column", "column": "outer.k"}}
+        sub.update(nullable=True, dependencies=["outer.k"], predicate={"kind": "or", "args": [present, {"kind": "not", "arg": present}]})
+        before = parse_snapshot(raw)
+        after, = membership_values(ValidatedPlan(before), 2**64)
+        probe = next(n for n in after.plan.nodes if isinstance(n, Join) and n.kind == "left_semi")
+        # The parameter tuple is null-safe. SQL equality on the selected
+        # member remains ordinary even when both operands are NULL.
+        changed = replace(probe, keys=(*probe.keys[:-1], replace(probe.keys[-1], equal_nulls=True)))
+        wrong = replace(after, plan=replace(after.plan, nodes=tuple(changed if n == probe else n for n in after.plan.nodes)))
+        for candidate, status in ((after, "VERIFIED_BOUNDED"), (wrong, "COUNTEREXAMPLE")):
+            problem = build_logical_kernel_problem_for_tests(before, candidate, 2, 5000)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status, status)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_capped_row_count_observes_existence_only_for_a_nonnull_input_and_positive_prefix(self):
+        before = parse_snapshot(_in_snapshot(output_nullable=True))
+        member, = before.plan.subplans
+        call = ExistsSubplan(member.binding, member.root, None, (), member.consumers)
+        site = before.plan.node_map()[member.consumers[0]]
+        hit = Projection("hit", Expr("column", column=member.binding))
+        result = Project(site.id, site.input, (hit,), False)
+        scans = tuple(n for n in before.plan.nodes if n != site)
+        before = replace(before, plan=replace(before.plan, nodes=(*scans, result), subplans=(call,), output=("hit",)))
+        zero = Expr("literal", result_type="Uint64", nullable=False, value=0)
+        one = replace(zero, value=1)
+        prefix = Limit("prefix", member.root, one, None, "undefined")
+        cols = Project("unit", prefix.id, (Projection("value", Expr("column", column=member.output.column)), Projection("unit", zero)), False)
+        size = Aggregate("counts", cols.id, (), (AggregateTrait("unit", "count", "n", "Uint64", False, False, False),), "final", False)
+        nonempty = Expr("not", (Expr("eq", (Expr("column", column="n"), zero)),))
+        join = Join("attach", site.input, size.id, "cross", (), Expr("literal", result_type="Bool", nullable=False, value=True))
+        out = replace(result, input=join.id, columns=(Projection("hit", nonempty),))
+        true_schema = ValidatedPlan(before).schemas
+        for limit, group, expected in (
+                (prefix, size, True), (replace(prefix, count=replace(one, value=2)), size, True),
+                (replace(prefix, offset=one), size, False), (replace(prefix, count=zero), size, False),
+                (prefix, replace(size, aggregates=(replace(size.aggregates[0], input="value"),)), False)):
+            after = replace(before, plan=replace(before.plan, nodes=(*scans, limit, cols, group, join, out), subplans=()))
+            proof = proven_observation(before, after, before_evaluation=True, row_bound=10**18,
+                                       schemas=(true_schema, ValidatedPlan(after).schemas), preserve_scan_order=False)
+            self.assertEqual(proof is not None, expected)
+            problem = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
+
+        # Observing the actual count distinguishes LIMIT 1 from LIMIT 2.
+        observe_size = replace(out, columns=(Projection("n", Expr("column", column="n")),))
+        sizes = []
+        for limit in (prefix, replace(prefix, count=replace(one, value=2))):
+            sizes.append(replace(before, plan=replace(before.plan, output=("n",), subplans=(),
+                                                      nodes=(*scans, limit, cols, size, join, observe_size))))
+        schemas = tuple(ValidatedPlan(s).schemas for s in sizes)
+        self.assertIsNone(proven_observation(*sizes, before_evaluation=True, row_bound=10**18, schemas=schemas))
+        problem = build_logical_kernel_problem_for_tests(*sizes, 2, 5000)
+        self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_parameter_domains_match_row_invocations_and_retain_nulls(self):
