@@ -3106,3 +3106,32 @@ correlations. On a separate set of twenty fresh SQL queries, ten
 fired the filter-pushdown rule. Nine changed stages proved at 10¹⁸ and
 one yielded the four-row counterexample above. Seven of the twenty
 complete physical endpoints proved at 10¹⁸.
+
+### End-to-end correlated aggregate lookups
+
+Returning the result of a correlated COUNT, SUM or AVG now proves when
+the physical plan groups by the captured keys and attaches one summary
+to each original row. A filter may also compute summaries for extra
+keys when that computation is total and independent of visitation
+order. The proof checks the aggregate over an empty lookup, the full
+key including NULLs, duplicates, the returned fields and the final sort.
+
+In the 20-query correlated-scalar SQL corpus, nine additional whole
+plans prove at 10¹⁸ rows per table. Six return the aggregate value,
+over one base table or an inner join, and three filter a single outer
+table. The corpus now has 16 complete proofs at both two
+and 10¹⁸ rows. The four remaining queries use multirow scalar bodies.
+The filter-pushdown stage still yields a counterexample on the query
+with the four-row error divergence documented above. Across the maintained benchmarks, the 364 of 386
+whole-plan proofs and the 814 of 886 stage proofs at 10¹⁸ are unchanged.
+
+With the structural shortcut disabled, the full endpoint SMT encoding
+proved all nine new cases at one row per table. At two rows it proved
+one and returned UNKNOWN for eight within a 12-second solver budget.
+The logical row encoding separately proved projected composite-key COUNT,
+SUM and AVG at two rows and found a counterexample for each deleted
+lookup key. On one CPU, the complete projected COUNT over one outer
+table proved in 0.95 s at 10¹⁸ and the projected SUM over a join in
+0.93 s. At two rows the previous verifier returned UNKNOWN in 6.67 s
+and 10.72 s respectively. These are medians of two fresh CLI processes
+per query, bound and revision.
