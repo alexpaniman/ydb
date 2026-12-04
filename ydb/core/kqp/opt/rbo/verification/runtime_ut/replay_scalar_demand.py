@@ -80,6 +80,16 @@ def clickbench_q4_inputs(count):
 
 
 def inputs(case, count):
+    if case == "filtered_correlated_lookup":
+        schema = "\n".join(f"CREATE TABLE {name} (id Int64 NOT NULL, k Int64, v Int64, "
+                           "amount Decimal(9,3), PRIMARY KEY (id)) WITH (STORE=COLUMN);"
+                           for name in ("detail", "lookup", "gate"))
+        query = Path(__file__).with_name("generated_correlated_scalar_filter.yql").read_text()
+        lookup = ("(-1l,0l,0l)", "(0l,0l,0l)")[:count]
+        seed = ("UPSERT INTO detail (id,k,v) VALUES (0l,0l,8l);\n"
+                "UPSERT INTO gate (id,k,v) VALUES (0l,0l,3l);\n"
+                "UPSERT INTO lookup (id,k,v) VALUES " + ",".join(lookup) + ";")
+        return schema, query, seed
     if case == "clickbench_q4":
         return clickbench_q4_inputs(count)
     if case in VARIANCE_CASES:
@@ -232,7 +242,7 @@ def replay(work, case, count, new_rbo):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=(*DATES, *GENERATED, *SIGNED_ZERO, *COLUMN_LIMITS, "top_payload", "q58_filtered",
-                                         "membership_limit_zero", "clickbench_q4", *VARIANCE_CASES))
+                                         "membership_limit_zero", "filtered_correlated_lookup", "clickbench_q4", *VARIANCE_CASES))
     parser.add_argument("--work", type=Path, required=True, help="directory for fresh run subdirectories")
     args = parser.parse_args()
     counts = (3, 4) if args.case in VARIANCE_CASES else (1, 2)

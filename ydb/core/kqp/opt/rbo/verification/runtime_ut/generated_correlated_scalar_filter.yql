@@ -1,0 +1,7 @@
+PRAGMA YqlSelect = 'force';
+
+SELECT a.id
+FROM `/Root/detail` AS a CROSS JOIN `/Root/gate` AS g
+WHERE a.v = 7 AND a.id = g.id AND g.v = 3
+  AND (SELECT i.v FROM `/Root/lookup` AS i WHERE i.k = a.k) IS NOT NULL
+ORDER BY a.id;
