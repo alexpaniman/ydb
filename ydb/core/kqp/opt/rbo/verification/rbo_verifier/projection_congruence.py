@@ -92,7 +92,7 @@ def _order_hidden_by_sort(context):
     return hidden
 
 
-def _signature(context, intern):
+def _signature(context, intern, *, abstract_body=None):
     """Match operator occurrences by input port, resolving column names at each use.
 
     A shared producer has one site. Two equal-looking producers have two distinct
@@ -150,9 +150,17 @@ def _signature(context, intern):
                      value in partial or any(v in partial for v in partition) or any(v in partial for v, _ in keys))
 
     def subplan_call(subplan, body, inputs, site):
-        stream, inner = body
         binding = binding_ids.setdefault(subplan.binding, len(binding_ids))
         captures = {name: inputs[name] for name in subplan.dependencies}
+        if subplan is abstract_body:
+            # One hole at this consumer. Its row-dependent bag is compared
+            # separately for every jointly bound tuple of parameter values.
+            spec = ("Boolean body", type(subplan), binding, tuple(captures.items()))
+            if isinstance(subplan, InSubplan):
+                lookup, result = subplan.lookup, subplan.output
+                return (*spec, inputs[lookup.column], lookup.type, lookup.nullable, result.type, result.nullable, subplan.nullable)
+            return spec
+        stream, inner = body
         spec = (type(subplan), binding, stream, tuple(captures.items()))
         if isinstance(subplan, ScalarSubplan):
             result = subplan.output
@@ -184,7 +192,7 @@ def _signature(context, intern):
         children = [visit(k) for k in plan_node_inputs(node)]
         ports = tuple(stream for stream, _ in children)
         subplans = context.subplans_by_consumer.get(key, ())
-        bodies = [visit(sub.root) for sub in subplans]
+        bodies = [None if sub is abstract_body else visit(sub.root) for sub in subplans]
         site = len(records)
         inputs = children[0][1] if children else {}
         # A scalar body can fail on its second row. Attach each invocation to
@@ -314,7 +322,8 @@ def _signature(context, intern):
         return seen[key]
 
     stream, columns = visit(context.snapshot.plan.root)
-    if len(binding_ids) != len(context.snapshot.plan.subplans):
+    expected = {abstract_body.binding} if abstract_body is not None else {s.binding for s in context.snapshot.plan.subplans}
+    if binding_ids.keys() != expected:
         raise _OutsideProjectionProof
     outputs = tuple(columns[n] for n in context.snapshot.plan.output)
     if composite_joins and not partial and not context.snapshot.plan.subplans:
@@ -326,6 +335,25 @@ def _signature(context, intern):
                 # the visitation. Only forget it behind the checked full sort.
                 records[site] = (op, ports, (kind, "unordered conjunction", tuple(sorted(keys)), predicate))
     return (records, stream, outputs), layouts
+
+
+def same_boolean_enclosure(left, right, left_body, right_body):
+    """Match consumer sites, virtual values and all outer operators around one body."""
+    if (left.snapshot.tables != right.snapshot.tables or left.snapshot.semantic_mode != right.snapshot.semantic_mode
+            or left.snapshot.unordered_result != right.snapshot.unordered_result
+            or left.snapshot.plan.output != right.snapshot.plan.output):
+        return False
+    identifiers = {}
+
+    def intern(key):
+        return identifiers.setdefault(key, len(identifiers))
+
+    try:
+        first, _ = _signature(left, intern, abstract_body=left_body)
+        second, _ = _signature(right, intern, abstract_body=right_body)
+        return first == second
+    except (_OutsideProjectionProof, KeyError, RecursionError):
+        return False
 
 
 def projected_observation(before, after, *, require_layout_change=True):
