@@ -125,6 +125,14 @@ def sum_type(input_type: str) -> str | None:
     return f"Decimal({MAX_PRECISION},{decimal_type.scale})"
 
 
+def window_type(function: str, input_type: str) -> str | None:
+    if function == "sum":
+        return sum_type(input_type)
+    if function == "avg" and is_type(input_type):
+        return input_type
+    return None
+
+
 def parse_scaled_integer(value: str) -> int:
     if not _SCALED_INTEGER.fullmatch(value):
         raise ValueError("scaled Decimal value is not a canonical signed integer")

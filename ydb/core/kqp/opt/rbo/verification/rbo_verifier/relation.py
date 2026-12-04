@@ -867,10 +867,23 @@ class Evaluator:
                     )
                 )
                 for window in windows:
-                    _require_relation_row_pairs(
-                        len(relation.rows) * len(relation.rows),
-                        window.kind.replace("_", " "),
-                    )
+                    if not window.partition_by:
+                        # Every row sees the same global aggregate, including
+                        # its NULL result when every input value is absent.
+                        if relation.rows:
+                            value = self._whole_partition_decimal_window_value(window, relation, relation.rows[0])
+                            for values in relational_values:
+                                values[window] = value
+                        continue
+                    pairs = len(relation.rows) ** 2
+                    operation = window.kind.replace("_", " ")
+                    _require_relation_row_pairs(pairs, operation)
+                    comparisons = pairs * len(window.partition_by)
+                    # Preserve the construction budget of the original
+                    # five-key AVG for arbitrarily wide partition tuples.
+                    if comparisons > 5 * MAX_RELATION_ROW_PAIRS:
+                        raise RelationError(f"{operation} requires {comparisons} partition-key comparisons, "
+                                            f"exceeding the {5 * MAX_RELATION_ROW_PAIRS} comparison construction bound")
                     # Whole-partition AVG/SUM and ANSI Rank are deterministic
                     # over the same source outcome; neither can overwrite the
                     # other's relational values or skip its bound checks.
@@ -1296,9 +1309,11 @@ class Evaluator:
         assert expression.window_input is not None
         assert expression.partition_by is not None
         assert expression.result_type is not None
+        assert expression.nullable is not None
         return window_kernel.whole_partition_decimal(
             expression.kind,
             expression.result_type,
+            expression.nullable,
             tuple(row.values[expression.window_input] for row in source.rows),
             tuple(row.present for row in source.rows),
             tuple(

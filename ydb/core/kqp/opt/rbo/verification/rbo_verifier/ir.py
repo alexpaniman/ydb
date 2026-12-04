@@ -179,9 +179,7 @@ class Expr:
     null_safe: bool = False
     source_type: str | None = None
     window_input: str | None = None
-    # Relation-dependent window leaves normalize their partition columns to an
-    # ordered tuple.  window_sum deliberately retains its one-string wire
-    # spelling; window_avg uses an explicit 1..5 element JSON array.
+    # An empty tuple denotes a whole-relation partition.
     partition_by: tuple[str, ...] | None = None
     # Ordered Rank is deliberately separate from the aggregate-window subset.
     # The source name and local definition order prevent two transported calls
@@ -856,49 +854,19 @@ def _parse_expr(
             nullable=True,
         )
 
-    if kind == "window_sum":
+    if kind in {"window_sum", "window_avg"}:
         _keys(obj, {"kind", "input", "partition_by", "type", "nullable"}, path)
         result_type = _scalar_type(obj["type"], f"{path}.type")
         nullable = _bool(obj["nullable"], f"{path}.nullable")
-        if result_type != WHOLE_PARTITION_DECIMAL_SUM_TYPE or not nullable:
-            _fail(
-                path,
-                "window_sum result must be Optional<Decimal(35,2)>",
-            )
-        return Expr(
-            kind=kind,
-            result_type=result_type,
-            nullable=nullable,
-            window_input=_string(obj["input"], f"{path}.input"),
-            partition_by=(
-                _string(obj["partition_by"], f"{path}.partition_by"),
-            ),
-        )
-
-    if kind == "window_avg":
-        _keys(obj, {"kind", "input", "partition_by", "type", "nullable"}, path)
-        result_type = _scalar_type(obj["type"], f"{path}.type")
-        nullable = _bool(obj["nullable"], f"{path}.nullable")
-        if result_type != WHOLE_PARTITION_DECIMAL_SUM_TYPE or not nullable:
-            _fail(
-                path,
-                "window_avg result must be Optional<Decimal(35,2)>",
-            )
-        raw_partition = _array(obj["partition_by"], f"{path}.partition_by")
-        if not 1 <= len(raw_partition) <= 5:
-            _fail(f"{path}.partition_by", "must contain between 1 and 5 columns")
-        partition_by = tuple(
-            _string(column, f"{path}.partition_by[{index}]")
-            for index, column in enumerate(raw_partition)
-        )
-        _unique(partition_by, f"{path}.partition_by")
-        return Expr(
-            kind=kind,
-            result_type=result_type,
-            nullable=nullable,
-            window_input=_string(obj["input"], f"{path}.input"),
-            partition_by=partition_by,
-        )
+        raw_partition = obj["partition_by"]
+        # Earlier SUM captures spell a single partition field as a string.
+        if kind == "window_sum" and isinstance(raw_partition, str):
+            raw_partition = [raw_partition]
+        partition = tuple(_string(column, f"{path}.partition_by[{index}]")
+                          for index, column in enumerate(_array(raw_partition, f"{path}.partition_by")))
+        _unique(partition, f"{path}.partition_by")
+        return Expr(kind=kind, result_type=result_type, nullable=nullable,
+                    window_input=_string(obj["input"], f"{path}.input"), partition_by=partition)
 
     if kind in WINDOW_ROWS_KINDS:
         _keys(
@@ -2138,44 +2106,27 @@ def _infer_expr(
         return ValueType(expr.result_type, expr.nullable)
 
     if expr.kind in {"window_sum", "window_avg"}:
-        if (
-            expr.result_type != WHOLE_PARTITION_DECIMAL_SUM_TYPE
-            or expr.nullable is not True
-            or expr.window_input is None
-            or expr.partition_by is None
-        ):
-            _fail(
-                path,
-                f"{expr.kind} must carry the audited whole-partition shape",
-            )
+        if expr.window_input is None or expr.partition_by is None:
+            _fail(path, f"{expr.kind} must name its argument and partition")
         window_input = columns.get(expr.window_input)
         if window_input is None:
             _fail(path, f"window input column {expr.window_input!r} is not available")
-        if window_input.value_type != ValueType(WHOLE_PARTITION_DECIMAL_SUM_TYPE, True):
-            _fail(
-                path,
-                f"{expr.kind} input must be Optional<Decimal(35,2)>",
-            )
-        expected_partition_types = (
-            {ValueType("String", True), ValueType("Utf8", True)}
-            if expr.kind == "window_sum"
-            else {ValueType("Int64", True), ValueType("String", True), ValueType("Utf8", True)}
-        )
-        for partition_name in expr.partition_by:
-            partition = columns.get(partition_name)
+        result_type = decimal.window_type(expr.kind.removeprefix("window_"), window_input.type)
+        if result_type is None:
+            _fail(path, f"{expr.kind} needs a Decimal argument")
+        # The whole frame includes the current row. A required argument
+        # therefore supplies a value for every observable output row.
+        expected = ValueType(result_type, window_input.nullable)
+        if ValueType(expr.result_type, expr.nullable) != expected:
+            description = f"Optional<{result_type}>" if expected.nullable else result_type
+            _fail(path, f"{expr.kind} result must be {description}")
+        for name in expr.partition_by:
+            partition = columns.get(name)
             if partition is None:
-                _fail(
-                    path,
-                    f"window partition column {partition_name!r} is not available",
-                )
-            if partition.value_type not in expected_partition_types:
-                expected = (
-                    "Optional<String> or Optional<Utf8>"
-                    if expr.kind == "window_sum"
-                    else "Optional<Int64>, Optional<String> or Optional<Utf8>"
-                )
-                _fail(path, f"{expr.kind} partition key must be {expected}")
-        return ValueType(WHOLE_PARTITION_DECIMAL_SUM_TYPE, True)
+                _fail(path, f"window partition column {name!r} is not available")
+            if not is_scalar_type(partition.type) or partition.type == DOUBLE:
+                _fail(path, f"{expr.kind} partition key type {partition.type!r} is unsupported")
+        return expected
 
     if expr.kind in WINDOW_ROWS_KINDS:
         if (

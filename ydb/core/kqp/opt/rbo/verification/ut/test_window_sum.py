@@ -417,6 +417,36 @@ class WindowSumTest(unittest.TestCase):
         with self.assertRaisesRegex(SnapshotError, "unknown fields"):
             parse_snapshot(raw)
 
+    def test_global_window_reduces_once_and_wide_partitions_charge_their_keys(self):
+        raw = _snapshot()
+        scan, _, window = raw["plan"]["nodes"]
+        keys = ["class", "item"]
+        for i in range(4):
+            name = f"extra{i}"
+            raw["schema"]["tables"][0]["columns"].append({"name": name, "type": "Uint16", "nullable": False})
+            scan["columns"].append({"source": name, "output": name})
+            keys.append(name)
+        expr = {"kind": "window_avg", "input": "amount", "partition_by": [], "type": "Decimal(15,2)", "nullable": True}
+        window.update(op="logical_window", input=scan["id"], columns=[
+            *({"output": c["output"], "expression": _column(c["output"])} for c in scan["columns"]),
+            {"output": "mean", "expression": expr}])
+        raw["plan"].update(nodes=[scan, window], output=["mean"])
+
+        def evaluate():
+            snapshot = parse_snapshot(raw)
+            script = smt.Script()
+            return Evaluator(snapshot, Database(snapshot, 2, script), Encoder(script)).root()
+
+        kernel = relation_model.window_kernel
+        with (mock.patch.object(kernel, "whole_partition_decimal", wraps=kernel.whole_partition_decimal) as reduction,
+              mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 1)):
+            evaluate()
+            self.assertEqual(reduction.call_count, 1)
+        expr["partition_by"] = keys
+        with (mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 4),
+              self.assertRaisesRegex(RelationError, "24 partition-key comparisons")):
+            evaluate()
+
     def test_window_sum_rejects_stale_shape_and_fanout(self):
         stale = _snapshot()
         stale["plan"]["nodes"].insert(
