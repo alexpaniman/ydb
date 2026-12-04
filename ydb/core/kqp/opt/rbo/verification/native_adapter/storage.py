@@ -3,7 +3,7 @@
 import re
 
 from rbo_verifier.ir import Sort, plan_node_inputs
-from rbo_verifier.types import INTEGER_TYPES, STRING_TYPES, integer_bounds
+from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds
 from .archive import keys, require, uint, unhex
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
 
@@ -302,6 +302,7 @@ def olap_filter(reader, node, schema):
         return term["children"]
 
     structs = set()
+    kernel_types = STRING_TYPES | INTEGER_TYPES | {"Bool", *DATE_TIME_BOUNDS}
 
     def column_argument(arg):
         struct, column_name = children(arg, "Callable", "KqpOlapApplyColumnArg", 2)
@@ -325,8 +326,7 @@ def olap_filter(reader, node, schema):
                     "OLAP kernel struct differs from the read type")
             structs.add(struct)
         column = reader.atom(column_name)
-        require(column in schema and schema[column][0] in STRING_TYPES | INTEGER_TYPES | {"Bool"},
-                "unsupported OLAP kernel column")
+        require(column in schema and schema[column][0] in kernel_types, "unsupported OLAP kernel column")
         return Scalar({"kind": "column", "column": column}, *schema[column])
 
     operators = {"eq": "==", "neq": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
@@ -393,7 +393,7 @@ def olap_filter(reader, node, schema):
         # lowered operations so an error on a rejected row cannot disappear.
         def total(expr):
             if expr["kind"] == "literal":
-                return expr["type"] in STRING_TYPES | INTEGER_TYPES | {"Bool"}
+                return expr["type"] in kernel_types
             if expr["kind"] == "text_call":
                 return expr["name"] == "Size" and all(total(a) for a in expr["args"])
             if expr["kind"] not in {"null", "column", "bound", "utf8_bytes", "if_present", "if",

@@ -323,9 +323,10 @@ class Lowerer:
             require(value.type in STRING_TYPES and annotated == ("String", value.nullable),
                     "ToString requires a String or Utf8 argument")
             result = numeric_cast(name, value, annotated)
-        elif name == "Map" and len(children) == 2 and (source_type := self.archive.expressions[children[0]]["type"]) and (
-                source_type["kind"] == 8 and source_type["item"]["kind"] == 14):
-            result = self.udfs.shifted_date(*children, operand)
+        elif (name in {"Map", "IfPresent"} and len(children) == (3 if name == "IfPresent" else 2)
+              and (source_type := self.archive.expressions[children[0]]["type"])
+              and source_type["kind"] == 8 and source_type["item"]["kind"] == 14):
+            result = self.udfs.calendar_date(*children, operand=operand)
         elif name in {"IfPresent", "Map", "FlatMap"}:
             require(len(children) == (3 if name == "IfPresent" else 2), f"invalid optional {name} arity")
             optional = operand(children[0])

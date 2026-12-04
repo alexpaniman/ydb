@@ -42,11 +42,10 @@ def _closed_value(lowerer, root, encoder):
         name = unhex(node["content_hex"])
         if name == "Apply":
             pending.extend(lowerer.udfs.application(key, "DateTime2.IntervalFromDays", ("Int32",), "Interval?", blocks=True))
-        elif name == "Map" and len(node["children"]) == 2:
-            # The validated calendar lambda can only read its own TM argument.
-            # The date and offset are the only remaining runtime inputs.
-            _, day, offset = lowerer.udfs.calendar_shift_operands(*node["children"])
-            pending.extend((day, offset))
+        elif name in {"Map", "IfPresent"} and len(node["children"]) == (3 if name == "IfPresent" else 2):
+            # The MakeDate lambda can only read its own TM argument.
+            _, first, second = lowerer.udfs.calendar_operands(*node["children"])
+            pending.extend((first, second))
         elif name in _CONSTANT_CALLS:
             pending.extend(node["children"])
         else:
