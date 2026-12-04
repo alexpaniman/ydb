@@ -6,7 +6,7 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection, Scan,
-    ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput,
+    ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, VarianceStateType, BINARY64_SEMANTIC_MODE,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.shared_subtrees import shared_subtree_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -138,6 +138,17 @@ class SharedSubtreeTests(unittest.TestCase):
         original = replace(union(s.id, s.id, "v", "v"), ordered=True)
         expanded = replace(union(s.id, copy.id, "v", "v"), ordered=True)
         self.assertProof(snapshot((t,), s, original), snapshot((t,), s, copy, expanded), False)
+
+    def test_double_variance_has_no_integral_magnitude_certificate(self):
+        t = table("t", ("x", "Double", True))
+        s = scan(t, "s", "")
+        variance = AggregateTrait("x", "stddev_samp", "y", "Double", True, False, False, VarianceStateType("Double", True))
+        group = Aggregate("g", s.id, (), (variance,), "undefined", False)
+        other = replace(group, id="independent")
+        before = snapshot((t,), s, group, union(group.id, group.id, "y", "y"))
+        after = snapshot((t,), s, group, other, union(group.id, other.id, "y", "y"))
+        self.assertProof(replace(before, semantic_mode=BINARY64_SEMANTIC_MODE),
+                         replace(after, semantic_mode=BINARY64_SEMANTIC_MODE), False, 10**18)
 
     def test_deeply_shared_union_uses_the_captured_ports(self):
         t = table("t", ("v", "Uint64", False))

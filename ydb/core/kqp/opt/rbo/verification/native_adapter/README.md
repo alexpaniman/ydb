@@ -148,6 +148,14 @@ All nested invocations share the row kernel's construction budget. The
 scalar result still follows the empty, singleton and excess-row cases
 independently for each demanded outer row.
 
+For scalar inlining, the verifier can construct the domain of distinct
+outer parameter tuples, run the original scalar body once per tuple, and
+compare the resulting left join with the captured rewrite. Every nullable
+parameter must match its own NULL group. The body must produce at most one
+row per invocation and the same value for repeated parameters. An empty
+body yields NULL, and repeated outer rows keep their multiplicity. For a
+Decimal sum, the per-group bounds must also cover every partial sum.
+
 The `native_expression_congruence` proof compares the executable logical
 programs and permits closed scalar substitutions. It matches the operator graph, output fields, subplan
 consumers, expression sharing and lambda bindings. A changed value operand

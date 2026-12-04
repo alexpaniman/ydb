@@ -8,7 +8,8 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
-    _expand_lateral_joins, correlated_bag_observation, domain_exists_filters, grouped_scalar_filters, restricted_membership, singleton_scalar_lookups,
+    _expand_lateral_joins, correlated_bag_observation, domain_exists_filters, grouped_scalar_filters, restricted_membership,
+    scalar_domain_lookups, singleton_scalar_lookups,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, Plan, Project, Projection,
@@ -26,6 +27,27 @@ from .test_union_all_variadic import _snapshot as union_spec
 from .test_verify import scalar_subplan_inline_snapshot
 from .test_window_rank import _snapshot as rank_spec
 from .test_window_sum import _snapshot as window_sum_spec
+
+
+def scalar_apply_pair(raw):
+    """The native layout computes a scalar per distinct outer key and attaches it to all matching rows."""
+    before = parse_snapshot(raw)
+    sub, = (s for s in before.plan.subplans if isinstance(s, ScalarSubplan))
+    nodes = before.plan.node_map()
+    consumer = nodes[sub.consumers[0]]
+    project = Project("domain_names", consumer.input, (
+        Projection("domain.k", Expr("column", column="outer.k")),), True)
+    group = Aggregate("domain", project.id, ("domain.k",), (), "undefined", False)
+    bind = nodes["outer_bind"]
+    nodes[bind.id] = replace(bind, dependency="domain.k", output=bind.local_column)
+    apply = LateralApply("per_key", group.id, sub.root, ((bind.id, "domain.k"),))
+    join = Join("attach", consumer.input, apply.id, "left", (JoinKey("outer.k", "domain.k", True),),
+                Expr("literal", result_type="Bool", nullable=False, value=True))
+    value = Projection("result", Expr("column", column=sub.output.column))
+    nodes[consumer.id] = replace(consumer, input=join.id, columns=(consumer.columns[0], value))
+    plan = replace(before.plan, nodes=(*nodes.values(), project, group, apply, join),
+                   subplans=tuple(s for s in before.plan.subplans if s is not sub))
+    return before, replace(before, plan=plan)
 
 
 def sum_requiring_headroom(nodes):
@@ -1480,6 +1502,88 @@ class LogicalCongruenceTest(unittest.TestCase):
         shared = replace(before, plan=replace(before.plan, root=both.id, nodes=(*before.plan.nodes, limited, both)))
         shared = ValidatedPlan(shared)
         self.assertIs(_expand_lateral_joins(shared), shared)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_distinct_scalar_domain_preserves_duplicate_and_nullable_consumers(self):
+        before, after = scalar_apply_pair(_correlated_scalar_snapshot())
+        first = ValidatedPlan(before)
+        distinct = after.plan.node_map()["domain"]
+        attach = after.plan.node_map()["attach"]
+        apply = after.plan.node_map()["per_key"]
+        for changed, expected in (
+            (attach, "VERIFIED_BOUNDED"),
+            (replace(attach, keys=(JoinKey("outer.k", "domain.k", False),)), "COUNTEREXAMPLE"),
+            (replace(attach, predicate=replace(attach.predicate, value=False)), "COUNTEREXAMPLE"),
+            (replace(apply, left=distinct.input), "COUNTEREXAMPLE"),
+        ):
+            nodes = tuple(changed if n.id == changed.id else n for n in after.plan.nodes)
+            # A missing DISTINCT also removes its unreachable producer.
+            if changed.id == apply.id:
+                nodes = tuple(n for n in nodes if n.id != distinct.id)
+            target = replace(after, plan=replace(after.plan, nodes=nodes))
+            right = ValidatedPlan(target)
+            with self.subTest(changed=changed):
+                result = correlated_bag_observation(first, right, 10**18)
+                self.assertEqual(result, "bag" if expected == "VERIFIED_BOUNDED" else None)
+                kernel = build_logical_kernel_problem_for_tests(before, target, 2, 6000)
+                self.assertIsNone(kernel.proof_method)
+                self.assertEqual(solve(kernel, SOLVER, 2, 6000).status, expected)
+
+    def test_scalar_domain_requires_a_singleton_body_and_an_order_insensitive_consumer(self):
+        raw = _correlated_scalar_snapshot()
+        group = next(n for n in raw["plan"]["nodes"] if n["op"] == "aggregate")
+        # A grouped scalar can now have an independent cardinality error.
+        group["keys"] = ["inner.v"]
+        before, after = scalar_apply_pair(raw)
+        self.assertFalse(list(scalar_domain_lookups(ValidatedPlan(before), ValidatedPlan(after), 2)))
+        before, after = scalar_apply_pair(_correlated_scalar_snapshot())
+        one = Expr("literal", value=1, result_type="Uint64", nullable=False)
+
+        def prefix(s):
+            limit = Limit("first", s.plan.root, one, None, "undefined")
+            return ValidatedPlan(replace(s, plan=replace(s.plan, root=limit.id, nodes=(*s.plan.nodes, limit))))
+
+        self.assertFalse(list(scalar_domain_lookups(prefix(before), prefix(after), 2)))
+
+    def test_scalar_domain_decimal_sum_requires_headroom_for_every_invocation(self):
+        raw = _correlated_scalar_snapshot("sum")
+        raw["schema"]["tables"][1]["columns"][1]["type"] = "Decimal(34,2)"
+        sub, = raw["plan"]["subplans"]
+        sub["type"] = sub["output"]["type"] = "Decimal(35,2)"
+        group = next(n for n in raw["plan"]["nodes"] if n["op"] == "aggregate")
+        group["aggregates"][0]["type"] = sub["type"]
+        before, after = map(ValidatedPlan, scalar_apply_pair(raw))
+        self.assertEqual(correlated_bag_observation(before, after, 10), "bag")
+        self.assertFalse(list(scalar_domain_lookups(before, after, 11)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_scalar_domain_left_join_returns_null_when_the_body_has_no_row(self):
+        raw = _correlated_scalar_snapshot()
+        raw["plan"]["nodes"].append({
+            "id": "nonempty", "op": "filter", "input": "scalar_result",
+            "predicate": {"kind": "gt", "left": {"kind": "column", "column": "sub.value"},
+                          "right": {"kind": "literal", "type": "Uint64", "value": 0}},
+        })
+        raw["plan"]["subplans"][0]["root"] = "nonempty"
+        before, after = scalar_apply_pair(raw)
+        first = ValidatedPlan(before)
+        self.assertEqual(correlated_bag_observation(first, ValidatedPlan(after), 10**18), "bag")
+        good = build_logical_kernel_problem_for_tests(before, after, 1, 3000)
+        self.assertIsNone(good.proof_method)
+        self.assertEqual(solve(good, SOLVER, 1, 3000).status, "VERIFIED_BOUNDED")
+        # Use a nullable result in the inner join so both public types still
+        # match and SMT can distinguish a NULL value from a missing row.
+        use = after.plan.node_map()["main_project"]
+        value = use.columns[-1].expression
+        lifted = Expr("if", (Expr("literal", result_type="Bool", nullable=False, value=True), value,
+                             Expr("null", result_type="Uint64", nullable=True)), result_type="Uint64", nullable=True)
+        nodes = after.plan.node_map()
+        nodes["attach"] = replace(nodes["attach"], kind="inner")
+        nodes[use.id] = replace(use, columns=(*use.columns[:-1], replace(use.columns[-1], expression=lifted)))
+        wrong = replace(after, plan=replace(after.plan, nodes=tuple(nodes.values())))
+        self.assertIsNone(correlated_bag_observation(first, ValidatedPlan(wrong), 10**18))
+        kernel = build_logical_kernel_problem_for_tests(before, wrong, 1, 3000)
+        self.assertEqual(solve(kernel, SOLVER, 1, 3000).status, "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_scalar_lookup_matches_each_correlated_invocation(self):

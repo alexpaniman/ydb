@@ -8,7 +8,7 @@ from . import decimal
 from .analysis import AnalysisError, ValidatedPlan, _order_insensitive_limits, analyze_validated
 from .bounds import table_rows
 from .ir import (
-    Aggregate, EmptySource, Filter, Join, LateralApply, Limit, Project, Scan, SnapshotError, Sort, UnionAll, plan_node_inputs,
+    Aggregate, EmptySource, Filter, Join, LateralApply, Limit, OuterBind, Project, Scan, SnapshotError, Sort, UnionAll, plan_node_inputs,
 )
 from .logical_congruence import _total_aggregate, input_cardinality_bound
 from .projection_congruence import projected_observation
@@ -29,11 +29,10 @@ def _template_size(validated):
     return sum(not _aliases(n) for n in validated.snapshot.plan.nodes)
 
 
-def _copyable_nodes(context, bound, duplicates, work_limit):
-    """Check both the produced values and every path that could observe a different visitation."""
+def order_independent_groups(context, bound, work_limit):
+    """Cache per-group certificates for reductions that can visit the same bag in a different order."""
     snapshot, nodes = context.snapshot, context.nodes
     tables = snapshot.table_map()
-    inert = _order_insensitive_limits(snapshot, nodes)
     # The bag algebra visits input occurrences. Bound its optional use on a
     # compact diamond before asking for a more precise per-group certificate.
     visits = {}
@@ -48,7 +47,7 @@ def _copyable_nodes(context, bound, duplicates, work_limit):
         if isinstance(n, EmptySource) or (isinstance(n, Aggregate) and not n.keys
                 and not (n.phase == "intermediate" and any(t.function == "stddev_samp" for t in n.aggregates))):
             return 1
-        if isinstance(n, (Project, Filter, Sort, Aggregate)):
+        if isinstance(n, (Project, Filter, Sort, Aggregate, OuterBind)):
             return max_rows(n.input)
         if isinstance(n, Limit):
             return min(n.count.value, max_rows(n.input))
@@ -87,8 +86,9 @@ def _copyable_nodes(context, bound, duplicates, work_limit):
                 magnitude = rows * (10**dtype.precision - 1) if dtype is not None else None
                 units = None
                 if trait.state is not None and trait.state.kind in {"binary64_variance_v1", "integral_double_v1"}:
-                    lo, end = integer_bounds(trait.state.source_type)
-                    units = max(-lo, end - 1)
+                    limits = integer_bounds(trait.state.source_type)
+                    if limits is not None:
+                        units = max(-limits[0], limits[1] - 1)
                 if not _total_aggregate(trait, False, rows, magnitude, units, False, False):
                     return False
             return True
@@ -104,6 +104,15 @@ def _copyable_nodes(context, bound, duplicates, work_limit):
             return True
         rows = input_cardinality_bound(snapshot, n.input, bound, context.schemas, group_columns=n.keys)
         return rows is not None and stable(rows)
+
+    return stable_group
+
+
+def _copyable_nodes(context, bound, duplicates, work_limit):
+    """Check both the produced values and every path that could observe a different visitation."""
+    snapshot, nodes = context.snapshot, context.nodes
+    inert = _order_insensitive_limits(snapshot, nodes)
+    stable_group = order_independent_groups(context, bound, work_limit)
 
     def rowwise(n):
         # The separate congruence check must still match each typed expression,

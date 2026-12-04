@@ -11,6 +11,7 @@ from .ir import (
 )
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 from .logical_congruence import input_cardinality_bound, proven_observation
+from .shared_subtrees import order_independent_groups
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
@@ -39,11 +40,14 @@ def correlated_bag_observation(before, after, row_bound):
     """Compare logical boundaries under an independently established bag observation."""
     if _same_parameterized_body(before, after, row_bound):
         return "bag"
+    from .projection_congruence import projected_observation
     for form in folded_boolean_probes(before, after, row_bound):
         # The fold proves bag equality at the semijoin. Check the original
         # invocation, its consumer and every subsequent computation as well.
-        from .projection_congruence import projected_observation
         if projected_observation(before, form, require_layout_change=False) is not None:
+            return "bag"
+    for form in scalar_domain_lookups(before, after, row_bound):
+        if projected_observation(form, after, require_layout_change=False) is not None:
             return "bag"
     left = _expand_lateral_joins(before)
     right = _expand_lateral_joins(after)
@@ -194,7 +198,7 @@ def _bag_consumer(node, *, checked_counts=False):
     return isinstance(node, UnionAll)
 
 
-def _bag_observed_nodes(validated, nodes, *, checked_counts=False):
+def _bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=None):
     # Every consumer of a replaced relation must tolerate a change in row
     # visitation. A single LIMIT, window or checked projection on any path
     # can expose it, including on a second use of a shared relation.
@@ -202,8 +206,14 @@ def _bag_observed_nodes(validated, nodes, *, checked_counts=False):
     for ident in reversed(validated.schemas):
         # A count guard above the rewrite stays on its actual rows. The
         # independent signature comparison must also prove this guard total.
-        carries_bag = safe.get(ident, False) and _bag_consumer(nodes[ident], checked_counts=checked_counts)
-        for child in plan_node_inputs(nodes[ident]):
+        node = nodes[ident]
+        carries_bag = safe.get(ident, False)
+        if carries_bag:
+            if isinstance(node, Aggregate) and stable_group is not None:
+                carries_bag = node.phase == "undefined" and stable_group(ident)
+            else:
+                carries_bag = _bag_consumer(node, checked_counts=checked_counts)
+        for child in plan_node_inputs(node):
             safe[child] = safe.get(child, True) and carries_bag
     return safe
 
@@ -311,6 +321,108 @@ def _repeatable_body_node(node):
             and not c.require_total and c.require_at_most_one is None for c in node.columns
         )
     return _bag_consumer(node)
+
+
+def _singleton_scalar_body(context, sub, stable_group):
+    """Prove at most one row and a repeatable result for each parameter tuple."""
+    nodes = context.nodes
+    body = _plan_descendants(nodes, sub.root)
+    root = nodes[sub.root]
+    while isinstance(root, (Filter, Project, Sort)):
+        root = nodes[root.input]
+    if not (isinstance(root, Aggregate) and not root.keys and not root.distinct_all):
+        return False
+    for ident in body:
+        n = nodes[ident]
+        if isinstance(n, Aggregate):
+            if n.phase != "undefined" or not stable_group(ident):
+                return False
+        elif not _repeatable_body_node(n):
+            return False
+    for nested in context.snapshot.plan.subplans:
+        if nested is sub:
+            continue
+        if (not isinstance(nested, (InSubplan, ExistsSubplan)) or nested.bound_body
+                or not set(nested.consumers) <= body
+                or not _closed_probe_input(nested.root, nodes, context.subplans_by_consumer)
+                or nested.predicate and not _total_probe_expression(nested.predicate)
+                or isinstance(nested, InSubplan) and nested.element and not _total_probe_expression(nested.element)):
+            return False
+    return True
+
+
+def scalar_domain_lookups(before, after, row_bound):
+    """Attach the scalar result for each distinct tuple reaching its consumer."""
+    left, right = before.snapshot, after.snapshot
+    if (left.stage_graph or right.stage_graph or left.semantic_mode or right.semantic_mode
+            or not any(isinstance(n, LateralApply) for n in right.plan.nodes)):
+        return
+    scalars = [s for s in left.plan.subplans if isinstance(s, ScalarSubplan)]
+    if len(scalars) != 1 or not scalars[0].dependencies or len(scalars[0].consumers) != 1:
+        return
+    sub, = scalars
+    try:
+        context = analyze_validated(before)
+    except AnalysisError:
+        return
+    nodes = context.nodes
+    consumer = nodes[sub.consumers[0]]
+    stable_group = order_independent_groups(context, row_bound, 4 * (len(nodes) + len(right.plan.nodes)))
+    if (not isinstance(consumer, (Filter, Project)) or not _bag_consumer(consumer)
+            or not _bag_observed_nodes(before, nodes, stable_group=stable_group).get(consumer.id)
+            or not _closed_probe_input(consumer.input, nodes, context.subplans_by_consumer)
+            or not _singleton_scalar_body(context, sub, stable_group)):
+        return
+    outer = context.schemas[consumer.input]
+    param_types = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL}
+    if any(outer[k].type not in param_types or outer[k].integral_avg_rank for k in sub.dependencies):
+        return
+    inner = right.plan.node_map()
+    tried = set()
+    for join in right.plan.nodes:
+        if not isinstance(join, Join) or join.kind != "left" or not isinstance(inner[join.right], LateralApply):
+            continue
+        model = inner[join.right]
+        domain = inner[model.left]
+        # Borrow the target's parameter spelling and key order only. All
+        # data, scalar computations and consumers come from the original.
+        keys = {k.left: k.right for k in join.keys}
+        if (not isinstance(domain, Aggregate) or set(keys) != set(sub.dependencies)
+                or len(join.keys) != len(keys) or len(domain.keys) != len(keys)
+                or set(keys.values()) != set(domain.keys) or not set(keys.values()).isdisjoint(before.schemas[sub.root])
+                or any(outer[k.left].nullable and not k.equal_nulls for k in join.keys)
+                or (join.keys, domain.keys) in tried):
+            continue
+        tried.add((join.keys, domain.keys))
+        fresh = _fresh_names(before)
+        params = Project(fresh("parameters"), consumer.input,
+                         tuple(_projection(keys[k], k) for k in sub.dependencies), True)
+        distinct = Aggregate(fresh("domain"), params.id, domain.keys, (), "undefined", False)
+        binds = context.subplan_outer_binds[sub.binding]
+        lateral = LateralApply(fresh("apply"), distinct.id, sub.root, tuple((b.id, keys[b.dependency]) for b in binds))
+        value = _projection(sub.binding, sub.output.column)
+        # Keep domain keys disjoint from the outer columns, including a
+        # target that happens to use an outer name for a parameter.
+        names = {k: fresh("key") for k in domain.keys}
+        right_fields = Project(fresh("result"), lateral.id, (value, *(_projection(v, k) for k, v in names.items())), False)
+        match = tuple(JoinKey(k.left, names[k.right], k.equal_nulls) for k in join.keys)
+        attach = Join(fresh("attach"), consumer.input, right_fields.id, "left", match, _TRUE)
+        use = replace(consumer, input=attach.id)
+        steps = [params, distinct, lateral, right_fields, attach]
+        if isinstance(use, Filter):
+            # A scalar call's virtual lane expires at the filter. Drop it
+            # and the domain keys before any subsequent operator sees them.
+            filtered = replace(use, id=fresh("filter"))
+            steps.append(filtered)
+            use = Project(consumer.id, filtered.id, tuple(_projection(k, k) for k in outer), False)
+        rebuilt = dict(nodes)
+        for b in binds:
+            rebuilt[b.id] = replace(b, dependency=keys[b.dependency], output=b.local_column)
+        rebuilt.update((n.id, n) for n in (*steps, use))
+        try:
+            yield ValidatedPlan(_form(left, rebuilt, rebuilt.keys(), tuple(s for s in left.plan.subplans if s is not sub)))
+        except SnapshotError:
+            continue
 
 
 def folded_boolean_probes(before, after, row_bound):
