@@ -5,13 +5,13 @@ from dataclasses import replace
 from .analysis import AnalysisError, analyze_validated
 from .ir import (
     Aggregate, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
-    ScalarSubplan, Scan, Sort, UnionAll, WINDOW_ROWS_KINDS, _total_probe_expression, expression_columns, plan_node_inputs,
+    ScalarSubplan, Scan, Sort, UnionAll, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS, _total_probe_expression, expression_columns, plan_node_inputs,
 )
 from .logical_congruence import _PURE
 from .types import STRING_TYPES, is_decimal_type
 
 
-_WINDOWS = {"window_rank", "window_sum", "window_avg"} | WINDOW_ROWS_KINDS
+_WINDOWS = {"window_sum", "window_avg"} | WINDOW_RANKING_KINDS | WINDOW_ROWS_KINDS
 
 
 class _OutsideProjectionProof(Exception):
@@ -85,7 +85,7 @@ def _order_hidden_by_sort(context):
                 effects = context.project_effects[parent]
                 # Rank counts preceding keys, giving every peer the same rank.
                 # A running or accumulating window can observe the visitation.
-                if effects.row_windows or effects.partition_windows:
+                if effects.row_windows or effects.partition_windows or any(r.kind == "window_row_number" for r in effects.ranks):
                     break
         else:
             hidden.add(key)

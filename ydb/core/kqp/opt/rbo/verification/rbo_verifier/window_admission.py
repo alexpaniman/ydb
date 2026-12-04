@@ -15,7 +15,7 @@ from .ir import (
     MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT,
     MAX_WINDOW_ROWS_PER_PROJECT, MAX_WINDOW_ROWS_PER_SNAPSHOT,
     MAX_WINDOW_ROWS_PROJECTS_PER_SNAPSHOT, Q51_PRICE_TYPE, Q51_WINDOW_NAMES,
-    WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_ROWS_KINDS,
+    WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
     _expression_kind_count, _fail, _node_expressions, _plan_descendants,
     plan_node_inputs,
 )
@@ -37,7 +37,6 @@ def _validate_logical_window(snapshot, node, input_columns):
     path = f"node {node.id!r}"
     if node.ordered:
         _fail(path, "logical_window must publish a bag")
-    _validate_window_subplan_separation(snapshot, node, allow_closed_in_rank=any(c.expression.kind == "window_rank" for c in node.columns))
     carried = set()
     functions = []
     for c in node.columns:
@@ -45,12 +44,13 @@ def _validate_logical_window(snapshot, node, input_columns):
             _fail(path, "logical_window cannot contain a scalar guard")
         if c.output in input_columns and c.expression.kind == "column" and c.expression.column == c.output:
             carried.add(c.output)
-        elif c.output not in input_columns and c.expression.kind in {"window_sum", "window_avg", "window_rank"} | WINDOW_ROWS_KINDS:
+        elif c.output not in input_columns and c.expression.kind in {"window_sum", "window_avg"} | WINDOW_RANKING_KINDS | WINDOW_ROWS_KINDS:
             functions.append(c.expression)
         else:
             _fail(path, "logical_window requires input columns and fresh aggregate window outputs")
     if carried != input_columns.keys() or not functions:
         _fail(path, "logical_window must carry every input and attach a window result")
+    _validate_window_subplan_separation(snapshot, node, allow_closed_in_rank=all(f.kind == "window_rank" for f in functions))
     first = functions[0]
     if snapshot.stage_graph is not None:
         if first.kind not in WINDOW_ROWS_KINDS:
@@ -80,8 +80,8 @@ def _validate_logical_window(snapshot, node, input_columns):
                 if not isinstance(parent, (Project, Filter, Join)):
                     _fail(path, "staged running Window order can be observed before a fresh sort")
                 pending.append(parent.id)
-    if any(f.kind == "window_rank" for f in functions):
-        if any(f.kind != "window_rank" or (f.partition_by, f.order_by) != (first.partition_by, first.order_by) for f in functions):
+    if any(f.kind in WINDOW_RANKING_KINDS for f in functions):
+        if any(f.kind not in WINDOW_RANKING_KINDS or (f.partition_by, f.order_by) != (first.partition_by, first.order_by) for f in functions):
             _fail(path, "logical ranks must share a partition and order")
     elif first.kind in WINDOW_ROWS_KINDS:
         if any(f.kind not in WINDOW_ROWS_KINDS or f.partition_by != first.partition_by or f.order_by != first.order_by
@@ -345,48 +345,31 @@ def _validate_window_rank_dataflow(
     key semantics are ordinary preceding Projects, not query-specific lineage.
     """
 
+    def ranking_count(expr):
+        return int(expr.kind in WINDOW_RANKING_KINDS) + sum(ranking_count(arg) for arg in expr.args)
+
     ranks_by_project: dict[str, list[Expr]] = {}
     rank_count = 0
     for node in snapshot.plan.nodes:
-        if isinstance(node, Project):
-            for index, projection in enumerate(node.columns):
-                count = _expression_kind_count(
-                    projection.expression,
-                    "window_rank",
-                )
-                rank_count += count
-                if not count:
-                    continue
-                if count != 1 or projection.expression.kind != "window_rank":
-                    _fail(
-                        f"node {node.id!r}.columns[{index}].expression",
-                        "window_rank must be one complete top-level Project expression",
-                    )
-                ranks_by_project.setdefault(node.id, []).append(
-                    projection.expression
-                )
-            continue
-        if any(
-            _expression_kind_count(expression, "window_rank")
-            for expression in _node_expressions(node)
-        ):
-            _fail(
-                f"node {node.id!r}",
-                "window_rank may appear only as a top-level Project expression",
-            )
+        for index, expr in enumerate(_node_expressions(node)):
+            count = ranking_count(expr)
+            if not count:
+                continue
+            if not isinstance(node, Project) or count != 1 or expr.kind not in WINDOW_RANKING_KINDS:
+                _fail(f"node {node.id!r}.expression[{index}]", "ranking windows require one complete top-level Project expression")
+            if expr.kind == "window_row_number" and (not node.logical_window or snapshot.stage_graph is not None):
+                _fail(f"node {node.id!r}", "ROW_NUMBER requires a logical Window without a stage graph")
+            if expr.kind == "window_rank" and not expr.order_by and not node.logical_window:
+                _fail(f"node {node.id!r}", "transported Rank requires direct order keys")
+            rank_count += count
+            ranks_by_project.setdefault(node.id, []).append(expr)
 
     for index, subplan in enumerate(snapshot.plan.subplans):
-        if isinstance(subplan, ExistsSubplan) and subplan.predicate is not None:
-            predicate_ranks = _expression_kind_count(
-                subplan.predicate,
-                "window_rank",
-            )
-            rank_count += predicate_ranks
-            if predicate_ranks:
-                _fail(
-                    f"snapshot.plan.subplans[{index}].predicate",
-                    "window_rank may appear only as a top-level Project expression",
-                )
+        fields = (subplan.predicate,) if isinstance(subplan, (ExistsSubplan, InSubplan)) else ()
+        if isinstance(subplan, InSubplan):
+            fields += (subplan.element,)
+        if any(expr is not None and ranking_count(expr) for expr in fields):
+            _fail(f"snapshot.plan.subplans[{index}]", "ranking windows require a top-level Project expression")
 
     if not rank_count:
         return
@@ -407,7 +390,7 @@ def _validate_window_rank_dataflow(
     for project_id, ranks in ranks_by_project.items():
         project = nodes[project_id]
         assert isinstance(project, Project)
-        _validate_window_subplan_separation(snapshot, project, allow_closed_in_rank=True)
+        _validate_window_subplan_separation(snapshot, project, allow_closed_in_rank=all(r.kind == "window_rank" for r in ranks))
         if not project.logical_window and len(consumers[project_id]) > 1:
             # Stage validation checks that multiple sinks form a complete set
             # of passive column-bijection ports from one shared producer.
@@ -433,7 +416,7 @@ def _validate_window_rank_dataflow(
         definitions: dict[str, tuple[object, ...]] = {}
         for rank in ranks:
             assert rank.window_name is not None
-            assert rank.order_by is not None and 1 <= len(rank.order_by) <= 2
+            assert rank.order_by is not None
             definition = (rank.partition_by, rank.order_by, rank.window_frame)
             previous = definitions.setdefault(rank.window_name, definition)
             if previous != definition:

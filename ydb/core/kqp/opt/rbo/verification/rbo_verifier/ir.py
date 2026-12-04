@@ -72,7 +72,9 @@ WINDOW_RANK_FRAME = "rows_unbounded_preceding_current_row"
 MAX_WINDOW_RANKS_PER_PROJECT = 2
 MAX_WINDOW_RANKS_PER_SNAPSHOT = 6
 MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT = 3
+WINDOW_RANKING_KINDS = frozenset({"window_rank", "window_row_number"})
 WINDOW_ROWS_KINDS = frozenset({"window_rows_sum", "window_rows_max"})
+WINDOW_PEER_ORDER_KINDS = WINDOW_ROWS_KINDS | {"window_row_number"}
 WINDOW_ROWS_PARTITION_TYPE = "Int64"
 WINDOW_ROWS_ORDER_TYPE = DATE
 Q51_PRICE_TYPE = "Decimal(7,2)"
@@ -947,7 +949,7 @@ def _parse_expr(
             window_frame=frame,
         )
 
-    if kind == "window_rank":
+    if kind in WINDOW_RANKING_KINDS:
         _keys(
             obj,
             {
@@ -967,31 +969,31 @@ def _parse_expr(
             _fail(f"{path}.window_name", "must not be empty")
         raw_partition = _array(obj["partition_by"], f"{path}.partition_by")
         if len(raw_partition) > 4:
-            _fail(f"{path}.partition_by", "window_rank admits at most four partition columns")
+            _fail(f"{path}.partition_by", f"{kind} admits at most four partition columns")
         partition_by = tuple(
             _string(column, f"{path}.partition_by[{index}]")
             for index, column in enumerate(raw_partition)
         )
         _unique(partition_by, f"{path}.partition_by")
-        order_by = _parse_sort_order(obj["order_by"], f"{path}.order_by")
+        order_by = () if obj["order_by"] == [] else _parse_sort_order(obj["order_by"], f"{path}.order_by")
         if (
-            not 1 <= len(order_by) <= 2
+            len(order_by) > 2
             or any(item.comparison is not None for item in order_by)
         ):
             _fail(
                 f"{path}.order_by",
-                "window_rank requires one or two untagged direct order keys",
+                f"{kind} requires at most two untagged direct order keys",
             )
         frame = _string(obj["frame"], f"{path}.frame")
         if frame != WINDOW_RANK_FRAME:
             _fail(
                 f"{path}.frame",
-                f"window_rank frame must be {WINDOW_RANK_FRAME!r}",
+                f"{kind} frame must be {WINDOW_RANK_FRAME!r}",
             )
         result_type = _scalar_type(obj["type"], f"{path}.type")
         nullable = _bool(obj["nullable"], f"{path}.nullable")
         if result_type != WINDOW_RANK_RESULT_TYPE or nullable:
-            _fail(path, "window_rank result must be non-null Uint64")
+            _fail(path, f"{kind} result must be non-null Uint64")
         return Expr(
             kind=kind,
             result_type=result_type,
@@ -2201,7 +2203,7 @@ def _infer_expr(
             _fail(path, f"{expr.kind} order key must be Optional<Date>, Optional<String> or Optional<Utf8>")
         return ValueType(WHOLE_PARTITION_DECIMAL_SUM_TYPE, True)
 
-    if expr.kind == "window_rank":
+    if expr.kind in WINDOW_RANKING_KINDS:
         if (
             expr.result_type != WINDOW_RANK_RESULT_TYPE
             or expr.nullable is not False
@@ -2211,13 +2213,13 @@ def _infer_expr(
             or not expr.window_name
             or expr.execution_order is None
             or expr.order_by is None
-            or not 1 <= len(expr.order_by) <= 2
+            or len(expr.order_by) > 2
             or expr.window_frame != WINDOW_RANK_FRAME
         ):
-            _fail(path, "window_rank must carry the audited ANSI Rank shape")
+            _fail(path, f"{expr.kind} must carry a valid ranking window definition")
         for order in expr.order_by:
             if order.comparison is not None:
-                _fail(path, "window_rank requires untagged direct order keys")
+                _fail(path, f"{expr.kind} requires untagged direct order keys")
             key = columns.get(order.column)
             if key is None:
                 _fail(path, f"window rank order column {order.column!r} is not available")
@@ -4004,7 +4006,7 @@ def expression_columns(expression: Expr) -> frozenset[str]:
     )
     if expression.kind in {"window_sum", "window_avg"}:
         columns |= frozenset(expression.partition_by or ())
-    if expression.kind == "window_rank" or expression.kind in WINDOW_ROWS_KINDS:
+    if expression.kind in WINDOW_RANKING_KINDS or expression.kind in WINDOW_ROWS_KINDS:
         columns |= frozenset(expression.partition_by or ())
         columns |= frozenset(
             item.column for item in expression.order_by or ()

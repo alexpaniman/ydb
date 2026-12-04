@@ -717,8 +717,20 @@ increments the row position, and changes rank only when `AggrNotEquals` detects
 a different complete sort key. Partitions use the same aggregate equality.
 `BuildSortKeys` passes direction only, so `SnapshotSortElements` records NULL
 first for ascending and last for descending. With no order every row is a peer
-and the exported result is literal Uint64 one. This admission does not cover
-dense rank, row number, mixed native/aggregate functions, or Double keys.
+and a rank-only native Window exports literal Uint64 one.
+
+The offline native adapter also lowers the zero-argument `rownumber` produced
+by correlated LIMIT decorrelation. A logical Window attaches a non-null
+Uint64 position to each row. The positions restart at one in each null-safe
+partition. Each function in that Window sees the same ordering of tied rows.
+Separate Windows can choose independently. The row encoder counts present
+predecessors using bounded ordinal choices. A unique key covered by the
+partition and sort fields eliminates the choices. Without any keys the
+native chain consumes its incoming order, so the row encoder requires a
+known sequence or a singleton. The algebraic proof checks the input bag,
+partition fields, order keys, choice site and Uint64 headroom. It requires a
+partition or sort key. A physical-stage ROW_NUMBER needs a separate routing
+and visitation proof.
 
 ### Private scan predicate inputs and logical pushdown
 

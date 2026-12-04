@@ -310,6 +310,7 @@ class Encoder:
             "window_sum",
             "window_avg",
             "window_rank",
+            "window_row_number",
             "window_rows_sum",
             "window_rows_max",
         }:
