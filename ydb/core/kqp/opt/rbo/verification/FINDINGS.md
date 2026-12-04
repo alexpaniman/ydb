@@ -3007,3 +3007,43 @@ proof in all 24. In a separate intentional change to the native Q16
 stage, replacing the terminal LIMIT 100 with LIMIT 0 was observable even
 with every source table empty. The original aggregation returned one row
 with COUNT 0 and two NULL sums. The altered plan returned zero rows.
+
+### Whole-partition Decimal windows in TPC-DS and generated SQL
+
+The aggregation expansion in Q12, Q20 and Q98 replaces a partition SUM
+with a grouped lookup. Q47, Q53, Q57, Q63 and Q89 do the same for AVG.
+All eight native stage pairs now prove through 10¹⁸ rows per table. In
+these plans the three SUM proofs reach 10,000,001,000,000,100,000,010,000,001
+rows per table. Each AVG proof reaches 2⁶⁴ − 1. The next row exceeds the
+finite-sum or count bound used by that proof. At two rows the median
+fresh-process time on one CPU fell from 1.80 to 1.08 seconds for Q12,
+and from 6.41 to 2.25 seconds for Q47. Each median uses two runs.
+
+Across 886 benchmark stages, 816 prove at one million rows per table
+and 805 at 10¹⁸, eight more than the previous sweep at each bound.
+TPC-DS has 581 proved stages, 65 open stages and three witnessed
+success-versus-error differences at 10¹⁸. The largest open family has
+24 filter-pushdown stages before subquery inlining. The complete
+benchmark comparison still proves 364 of 386 initial-to-final captures
+at 10¹⁸.
+
+Independent two-row SMT proved 42 generated window expansions across
+different key counts, Decimal scales and nullability. It found witnesses
+for all 42 changes of aggregate argument and all 42 changes to the grouping
+or join keys. In a separate intentional mutation of the native Q53 stage,
+ordinary equality replaced the null-safe comparison on a nullable key.
+One item with a NULL manufacturer, one store, two dates and two sales
+suffice. Both shipped plans return two rows with quarterly mean 0.21 and
+quarterly totals −0.01 and 0.43. The mutated plan returns zero rows.
+
+Twelve fresh SQL queries crossed SUM and AVG, required and nullable
+Decimal(9,3) arguments, and global, composite or primary-key partitions.
+At 10¹⁸ all twelve expansion stages, all twelve initial-to-expansion
+comparisons and all twelve initial-to-final physical plans prove offline.
+At 10³⁰, all six SUMs and the two primary-key AVG queries prove. The
+other four AVG queries can exceed the Uint64 count bound. These twelve
+queries are separate from the 386 benchmark captures.
+With the structural proofs disabled, explicit two-row SMT also verified
+all twelve physical endpoints and ten expansion stages. The two
+composite-key AVG stages verified at one row and timed out at two
+under the 12-second solver deadline.
