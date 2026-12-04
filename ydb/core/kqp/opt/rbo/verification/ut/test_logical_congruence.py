@@ -1172,6 +1172,44 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(proof, expected)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_required_global_window_over_separately_pruned_scans(self):
+        amount = Column("amount", "Decimal(9,3)", False)
+        table = Table("sales", (Column("id", "Int64", False), amount), ())
+        scan = Scan("scan", table.name, (ScanColumn("id", "id"), ScanColumn("amount", "amount")), None, None)
+        detail = replace(scan, columns=scan.columns[:1])
+        values = replace(scan, id="values", columns=scan.columns[1:])
+        carry = Projection("id", Expr("column", column="id"))
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        for fn in ("sum", "avg"):
+            result = decimal.window_type(fn, amount.type)
+            expression = Expr("window_" + fn, result_type=result, nullable=False, window_input="amount", partition_by=())
+            window = Project("window", scan.id, (carry, Projection("amount", Expr("column", column="amount")),
+                                                 Projection("v", expression)), False, True)
+            before = Snapshot((table,), Plan((scan, window), window.id, ("id", "v"), ()))
+            state = AverageStateType(decimal.sum_type(amount.type), "Uint64", False) if fn == "avg" else None
+            trait = AggregateTrait("amount", fn, "summary", result, True, False, False, state)
+            group = Aggregate("group", values.id, (), (trait,), "undefined", False)
+            join = Join("attach", group.id, detail.id, "cross", (), true)
+            unwrap = Projection("v", Expr("column", column="summary"), error_on_null=True, require_total=True)
+            checked = Project("checked", join.id, (carry, unwrap), False)
+            for summary, status in ((values, "VERIFIED_BOUNDED"),
+                                    (replace(values, predicate=replace(true, value=False)), "UNKNOWN"),
+                                    (replace(values, table="other"), "COUNTEREXAMPLE")):
+                with self.subTest(fn=fn, summary=summary):
+                    tables = (table, replace(table, name="other"))
+                    left = replace(before, tables=tables)
+                    right = Snapshot(tables, Plan((detail, summary, group, join, checked), checked.id, ("id", "v"), ()))
+                    proof = proven_observation(left, right, before_evaluation=True, row_bound=10**18,
+                                               schemas=(ValidatedPlan(left).schemas, ValidatedPlan(right).schemas))
+                    self.assertEqual(proof, "bag" if status == "VERIFIED_BOUNDED" else None)
+                    raw = build_logical_kernel_problem_for_tests(left, right, 2, 5000)
+                    self.assertIsNone(raw.proof_method)
+                    verdict = solve(raw, SOLVER, 2, 5000)
+                    self.assertEqual(verdict.status, status)
+                    if status == "UNKNOWN":
+                        self.assertIn("unwrap may receive NULL", verdict.reason)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_partition_aggregate_join_preserves_duplicates_and_null_groups(self):
         raw = window_sum_spec()
         raw["schema"]["tables"][0]["columns"][1].update(type="String", nullable=True)

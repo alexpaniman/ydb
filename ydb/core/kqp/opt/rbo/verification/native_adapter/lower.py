@@ -481,8 +481,9 @@ class Lowerer:
             self.safe(expression)
             require(len(expression["children"]) in (1, 2), "Unwrap requires a value and optional literal message")
             value = self.scalar(expression["children"][0], argument["id"], scope)
-            require(value.expression["kind"] == "column" and value.type in STRING_TYPES and value.nullable,
-                    "expected direct nullable text for checked Unwrap")
+            require(value.expression["kind"] == "column" and value.nullable
+                    and (value.type in STRING_TYPES or decimal.is_type(value.type)),
+                    "expected direct nullable text or Decimal for checked Unwrap")
             if len(expression["children"]) == 2:
                 message = self.scalar(expression["children"][1], argument["id"], scope)
                 require(message.expression["kind"] == "literal" and message.signature == ("String", False),
