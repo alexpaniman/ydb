@@ -2966,7 +2966,44 @@ nullable and required integer and string keys, with one row per table in
 of SubqueryInProjection-10, adding OFFSET 1 to the first EXISTS prefix
 changed (0, TRUE, FALSE) to (0, FALSE, FALSE) with t1.a = 0 and t3.a = 6.
 
-The three new direct logical proofs took 0.74–0.86 seconds at two rows
+The three new direct logical proofs took 0.73–0.86 seconds at two rows
 and 0.76–0.89 seconds at 10¹⁸, including startup. At two rows the
 previous row-SMT proofs took 0.81–0.88 seconds. Timings are medians of
 two fresh CLI processes per revision and case, pinned to the same CPU.
+
+### TPC-DS subquery inlining beneath split aggregation
+
+Q16 and Q94 replace EXISTS and NOT EXISTS filters with joins. Q95 has two
+IN filters. At this stage the verifier proves that the filters and joins
+produce the same typed rows with the same multiplicities. Every use of
+these rows feeds a scalar aggregate, including a branch that first groups
+the order numbers for COUNT DISTINCT. Once each branch produces its
+order-independent result, the verifier compares the shared inputs, union,
+final sums, sort and limit around those results.
+
+All three native stage pairs prove through 10²⁸ rows per table. Their
+Decimal(7,2) inputs are summed in Decimal(35,2). With the uniform bound
+set to floor((10³⁵−1) / (10⁷−1)), all three still prove. Adding one to
+that bound makes each check inconclusive. At a default of 10²⁹ rows,
+capping just catalog_sales in Q16 or web_sales in Q94 and Q95 at 10²⁸
+restores the proof. These checks reason about the maximum finite sum
+in each group without allocating symbolic rows up to that maximum.
+
+Across 886 changed benchmark stages, 808 now prove at one million rows
+per table and 797 at 10¹⁸. TPC-DS accounts for all three gains, reaching
+573 proofs of 649 stages at 10¹⁸, plus the original three counterexamples.
+The complete benchmark endpoints retained 364 of 386 proofs at 10¹⁸.
+For these three stages the new two-row proofs took 1.06–1.11 seconds,
+compared with 1.24–1.26 seconds for explicit row SMT. The 10¹⁸-row
+proofs took 1.10–1.22 seconds. Each time is the median of two fresh CLI
+processes per revision and case on one CPU.
+
+With the structural proofs disabled, Z3 verified 24 generated inputs at
+two rows per table. They varied the key type, nullability, DISTINCT and
+the number of aggregate branches sharing the filter. Switching the
+semijoin to an antijoin produced a witness in all 24. Adding a LIMIT
+before the last branch's aggregate prevented use of the compositional
+proof in all 24. In a separate intentional change to the native Q16
+stage, replacing the terminal LIMIT 100 with LIMIT 0 was observable even
+with every source table empty. The original aggregation returned one row
+with COUNT 0 and two NULL sums. The altered plan returned zero rows.
