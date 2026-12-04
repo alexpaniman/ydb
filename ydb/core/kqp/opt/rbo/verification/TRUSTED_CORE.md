@@ -764,6 +764,12 @@ produce a required aggregate field, which becomes optional at the left
 join. A nullable parameter matches its own domain tuple even when the
 correlation predicate inside the group uses ordinary SQL comparison.
 
+Bound parameters can also occur in typed expressions feeding aggregate
+arguments, such as `MAX(inner.c - outer.b)`. The grouped proof restores
+the bound fields immediately after filtering. Each projection then
+evaluates in its original field scope. Separate copies of the grouping
+keys survive later projections that rename or redefine a bound field.
+
 A direct EXISTS or NOT EXISTS filter can use the same domain and a semi
 or anti join to retain the multiplicity of the outer input. The prover
 checks that repeated reads of the domain source give the same bag.

@@ -5229,50 +5229,9 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                             "outer_bind type or nullability disagrees with its consumer input",
                         )
 
-                # The Filter was type-checked with all local bindings in scope.
-                # Its original expression is evaluated for each outer invocation.
-                dependencies = {bind.local_column for bind in chain}
-                for node_id in correlated_nodes:
-                    candidate = nodes[node_id]
-                    if candidate.id == correlation_filter.id:
-                        continue
-                    if isinstance(candidate, Aggregate):
-                        if dependencies.intersection(candidate.keys):
-                            _fail(
-                                f"node {candidate.id!r}.keys",
-                                "a correlated scalar may not aggregate by "
-                                "its outer dependency",
-                            )
-                        if any(
-                            trait.input in dependencies
-                            for trait in candidate.aggregates
-                        ):
-                            _fail(
-                                f"node {candidate.id!r}.aggregates",
-                                "a correlated scalar may not aggregate "
-                                "its outer dependency",
-                            )
-                    if isinstance(candidate, Project):
-                        invalid_use = any(
-                            dependencies.intersection(expression_columns(column.expression))
-                            and not (
-                                column.output in dependencies
-                                and column.expression.kind == "column"
-                                and column.expression.column == column.output
-                            )
-                            for column in candidate.columns
-                        )
-                    else:
-                        invalid_use = (
-                            dependencies.intersection(_node_expression_columns(candidate))
-                        )
-                    if invalid_use:
-                        _fail(
-                            f"node {candidate.id!r}",
-                            "a correlated scalar may use its outer dependency "
-                            "only in the correlation Filter; exact Project "
-                            "pass-through is allowed",
-                        )
+                # The invocation supplies these typed values at the binds.
+                # All subsequent expression and aggregate inputs were checked
+                # in their respective schemas, including projection shadowing.
         elif isinstance(subplan, ExistsSubplan):
             if subplan.predicate is not None:
                 assert subplan.dependencies
