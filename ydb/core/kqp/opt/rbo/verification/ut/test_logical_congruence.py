@@ -1361,10 +1361,12 @@ class LogicalCongruenceTest(unittest.TestCase):
             validated = ValidatedPlan(before)
             after, = membership_values(validated, 2**64 - 1)
             self.assertFalse(list(membership_values(validated, 2**64)))
+
             def check(nodes, status):
                 candidate = replace(after, plan=replace(after.plan, nodes=tuple(nodes)))
                 problem = build_logical_kernel_problem_for_tests(before, candidate, 2, 5000)
                 self.assertEqual(solve(problem, SOLVER, 2, 5000).status, status)
+
             check(after.plan.nodes, "VERIFIED_BOUNDED")
             group = next(n for n in after.plan.nodes if isinstance(n, Aggregate) and not n.keys)
             present, total = group.aggregates
@@ -1395,8 +1397,10 @@ class LogicalCongruenceTest(unittest.TestCase):
         sub.update(nullable=True, dependencies=["outer.p"])
         outer = {"kind": "column", "column": "outer.p"}
         inner = {"kind": "column", "column": "inner.p"}
-        sub["predicate"] = {"kind": "or", "args": [{"kind": "not", "arg": {"kind": "exists", "arg": outer}},
-                                                  {"kind": "lt", "left": outer, "right": inner}]}
+        sub["predicate"] = {"kind": "or", "args": [
+            {"kind": "not", "arg": {"kind": "exists", "arg": outer}},
+            {"kind": "lt", "left": outer, "right": inner},
+        ]}
         sub["element"] = {"kind": "add", "left": {"kind": "column", "column": "inner.k"}, "right": outer,
                           "type": "Int32", "nullable": True}
         raw["plan"]["nodes"][-1] = {
@@ -1405,9 +1409,11 @@ class LogicalCongruenceTest(unittest.TestCase):
         raw["plan"]["output"] = ["result"]
         before = parse_snapshot(raw)
         after, = membership_values(ValidatedPlan(before), 2)
+
         def verify_rows(candidate):
             problem = build_logical_kernel_problem_for_tests(before, candidate, 2, 5000)
             return solve(problem, SOLVER, 2, 5000).status
+
         self.assertEqual(verify_rows(after), "VERIFIED_BOUNDED")
         # A NULL parameter may still select a nonempty RHS containing NULL.
         stats = next(n for n in after.plan.nodes if isinstance(n, Join) and n.kind == "left" and all(k.equal_nulls for k in n.keys))
@@ -1437,9 +1443,11 @@ class LogicalCongruenceTest(unittest.TestCase):
         before = replace(before, plan=replace(before.plan, subplans=(sub,), output=("x", "hit", "miss"),
                                               nodes=tuple(consumer if n == old else n for n in before.plan.nodes)))
         after, = domain_exists_probes(ValidatedPlan(before))
+
         def check(candidate, status):
             problem = build_logical_kernel_problem_for_tests(before, candidate, 2, 5000)
             self.assertEqual(solve(problem, SOLVER, 2, 5000).status, status)
+
         check(after, "VERIFIED_BOUNDED")
         nodes = after.plan.node_map()
         attach = next(n for n in nodes.values() if isinstance(n, Join) and n.kind == "left")

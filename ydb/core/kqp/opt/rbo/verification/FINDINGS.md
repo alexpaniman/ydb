@@ -2880,3 +2880,56 @@ All 22 open benchmark endpoints and 36 of the 50 open supplementary logical
 endpoints reach the 4,096-candidate construction limit. Ten more of the
 latter stop at a cardinality guard or a window whose evaluation across an
 unstaged join needs a proof. The two endpoint sets cover different queries.
+
+### Whole-plan proofs for projected IN, EXISTS and keyed scalar lookups
+
+A correlated IN can see a different set of values for each outer row.
+The membership proof evaluates the original predicate and element on the
+distinct parameter tuples that actually occur. It reattaches the result to
+every original occurrence, including duplicates. A match takes precedence
+over a NULL on the right. A NULL lookup in an empty set yields FALSE.
+For nullable membership the proof bounds the size of the inner input so
+the Uint64 counts used to distinguish NULLs and empty sets remain exact.
+
+On the saved native pairs for SubqueryInProjection-03 and Decorrelation-18
+the proof succeeds through 2⁶⁴−1 rows per table. At 2⁶⁴ it succeeds if
+only the inner table is capped at 2⁶⁴−1. Without that cap the verdict is
+inconclusive. Projected EXISTS in SubqueryInProjection-08 needs no count
+and proves at 2⁶⁴ without a separate inner cap. For Decorrelation-23 and
+Decorrelation-60, catalog keys establish that each group feeding the
+scalar check contains at most one row, even across a change in join order.
+
+| Supplementary comparisons | Through two rows per table | Through 10¹⁸ rows per table |
+|---|---:|---:|
+| Individual rule pairs | 1,660 / 1,727 | 1,597 / 1,727 |
+| Initial to last logical, direct | 76 / 86 | 57 / 86 |
+| Initial to final, direct | 73 / 88 | 57 / 88 |
+
+Against revision `f5184b9476c`, this adds 21 direct initial-to-last-logical
+proofs and 20 initial-to-final proofs at 10¹⁸. With saved intermediates,
+Decorrelation-58 brings the logical total to 58 of 86. Of the 29 direct
+misses, 20 hit the candidate construction limit, five need an evaluation
+proof across a change of join order, three stop at a type or row annotation,
+and one lacks a sort determining the visible result. Inlining IN/EXISTS
+remains the first open link in nine of the 28 unfinished chains.
+
+All 886 changed benchmark stages retained their previous verdicts. At
+10¹⁸, 794 prove, three give success-versus-error witnesses and 89 remain
+open. Of the 76 open TPC-DS stages, 24 push filters before inlining and
+12 expand aggregation. The separate 386 benchmark initial-to-final
+captures retained 364 proofs. All 184 generated rule pairs and nine
+generated endpoints retained their proofs at both bounds.
+
+With structural proofs disabled, Z3 proved 36 generated membership
+comparisons through two rows per table. These varied integer and string
+keys, correlations, optionality and whether the result was filtered or
+returned. Changing the hit marker from TRUE to FALSE produced a witness
+in every case. In a separate mutation of the actual SubqueryInProjection-03
+capture, ordinary equality in place of null-safe equality on the lookup
+key changed a returned NULL to FALSE with one row in each table. This was
+an intentional change to the captured plan.
+
+For SubqueryInProjection-03 at two rows per table, the median fresh CLI
+time fell from 1.37 s to 0.81 s. At 10¹⁸, the previously inconclusive pair
+proved in 0.85 s. Measurements include process startup with one CPU and
+two runs per revision and case in alternating revision order.
