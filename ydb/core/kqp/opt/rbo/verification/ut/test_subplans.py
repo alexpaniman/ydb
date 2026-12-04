@@ -1552,6 +1552,84 @@ def _enabled_outcomes(family, constants):
     return tuple(enabled)
 
 
+class LateralChoiceTest(unittest.TestCase):
+    def test_domain_rows_choose_independently_and_mask_body_errors(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+            Column, Expr, Filter, Join, LateralApply, Limit, OuterBind, Plan, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table,
+        )
+
+        key = Column("k", "Uint64", False)
+        left = Table("domain", (key,), ())
+        right = Table("probe", (key, Column("v", "Uint64", False)), ())
+        domain = Scan("domain", left.name, (ScanColumn("k", "outer"),), None, None)
+        probe = Scan("probe", right.name, (ScanColumn("k", "key"), ScanColumn("v", "value")), None, None)
+        bind = OuterBind("bind", probe.id, "param", "Uint64", False, "arg")
+        matching = Filter("match", bind.id, Expr("eq", (Expr("column", column="arg"), Expr("column", column="key"))))
+        order = Sort("sorted", matching.id, (SortOrder("arg", True, True),), None, "undefined")
+        take = Limit("take", matching.id, Expr("literal", result_type="Uint64", nullable=False, value=1), None, "undefined")
+        apply = LateralApply("apply", domain.id, take.id, ((bind.id, "outer"),))
+
+        def evaluate(nodes):
+            snap = Snapshot((left, right), Plan(tuple(nodes), apply.id, ("value",), ()))
+            script = smt.Script()
+            database = Database(snap, 2, script)
+            family = Evaluator(snap, database, ScalarEncoder(script)).root()
+            self.assertEqual(len(family.outcomes), 1)
+            return database, family.outcomes[0]
+
+        def observations(database, outcome, outer_count, inner_count):
+            base = {}
+            for table, count in (("domain", outer_count), ("probe", inner_count)):
+                for index, row in enumerate(database.witness[table]):
+                    base[row.present.atom] = index < count
+                    for name, cell in row.cells.items():
+                        base[cell.value.atom] = index + 1 if name == "v" else 0
+            actual = set()
+            for values in product(*(range(c.bound) for c in outcome.choices)):
+                env = base | {c.term.atom: v for c, v in zip(outcome.choices, values)}
+                if _ground(outcome.enabled, env):
+                    if _ground(outcome.error, env):
+                        actual.add("error")
+                    else:
+                        actual.add(tuple(sorted(_ground(row.values["value"].value, env)
+                                                for row in outcome.relation.rows if _ground(row.present, env))))
+            return actual
+
+        for sort_input in (False, True):
+            nodes = [domain, probe, bind, matching]
+            if sort_input:
+                nodes.append(order)
+            for checked in (False, True):
+                size = replace(take.count, value=2 if checked else 1)
+                database, outcome = evaluate([*nodes, replace(take, input=nodes[-1].id, count=size,
+                                                              ensure_at_most_one=checked), apply])
+                for outer_count, inner_count in ((0, 2), (1, 2), (2, 2), (2, 0), (2, 1)):
+                    if checked and outer_count and inner_count > 1:
+                        expected = {"error"}
+                    elif not inner_count:
+                        expected = {()}
+                    else:
+                        expected = {tuple(sorted(v)) for v in product(range(1, inner_count + 1), repeat=outer_count)}
+                    with self.subTest(sorted=sort_input, checked=checked, domain=outer_count, probe=inner_count):
+                        self.assertEqual(observations(database, outcome, outer_count, inner_count), expected)
+
+        # Only one of the tied rows demands a two-row scalar and fails.
+        target = Filter("selected_first", take.id, Expr("eq", (Expr("column", column="value"), take.count)))
+        extra = replace(probe, id="extra", columns=(ScanColumn("k", "extra.key"),))
+        copies = Join("copies", target.id, extra.id, "cross", (), Expr("literal", result_type="Bool", nullable=False, value=True))
+        guard = replace(take, id="guard", input=copies.id, count=replace(take.count, value=2), ensure_at_most_one=True)
+        database, outcome = evaluate([domain, probe, bind, matching, order, replace(take, input=order.id),
+                                      target, extra, copies, guard, replace(apply, right=guard.id)])
+        self.assertEqual(observations(database, outcome, 1, 2), {"error", ()})
+        self.assertEqual(observations(database, outcome, 0, 2), {()})
+
+        # A nondeterministic selection on the closed side must stay shared.
+        # Treating it as a new choice for each outer row would change the bag.
+        closed = replace(take, id="closed", input=probe.id)
+        with self.assertRaisesRegex(RelationError, "closed input has shared relational choices"):
+            evaluate([domain, probe, closed, replace(bind, input=closed.id), matching, take, apply])
+
+
 class ScalarSubplanEvaluationTest(unittest.TestCase):
     def test_present_scalar_value_is_injected_only_into_expression_scope(self):
         evaluator, relation = _evaluate(_base_snapshot())

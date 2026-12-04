@@ -732,6 +732,17 @@ partition fields, order keys, choice site and Uint64 headroom. It requires a
 partition or sort key. A physical-stage ROW_NUMBER needs a separate routing
 and visitation proof.
 
+For a logical dependent join, each present outer row invokes the body once.
+A sort with ties or an unordered LIMIT inside the body can choose
+independently for each invocation, even when two outer rows bind equal
+values. Each invocation selects one enabled body outcome, including all
+choices shared by consumers within that outcome. Only the selected outcome
+can contribute rows or raise an error. An absent outer row demands neither.
+The row encoder uses a local selector when the body has multiple explicit
+alternatives, so the number of selectors grows linearly with outer rows.
+A closed input shared across invocations must have one unconditional,
+choice-free outcome for this encoding to apply.
+
 ### Private scan predicate inputs and logical pushdown
 
 A scan may bind catalog columns privately for its reviewed row-local predicate
