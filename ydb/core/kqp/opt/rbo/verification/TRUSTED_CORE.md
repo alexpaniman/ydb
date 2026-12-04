@@ -837,6 +837,15 @@ produce a required aggregate field, which becomes optional at the left
 join. A nullable parameter matches its own domain tuple even when the
 correlation predicate inside the group uses ordinary SQL comparison.
 
+A projection that returns a correlated aggregate can attach that summary
+once per distinct lookup key. The outer input must yield the same bag on
+each use, the aggregate must be total and independent of visitation order
+at the requested bound, and every consumer must tolerate the lookup's
+row order. Each original row keeps its own projected values. A filtered
+lookup may also compute summaries for extra outer keys under these
+conditions. The comparison checks the full returned columns, final sort
+and multiplicities against the physical plan.
+
 Bound parameters can also occur in typed expressions feeding aggregate
 arguments, such as `MAX(inner.c - outer.b)`. The grouped proof restores
 the bound fields immediately after filtering. Each projection then

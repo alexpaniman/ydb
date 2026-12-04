@@ -9,7 +9,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
     _expand_lateral_joins, _grouped_lateral_lookups, _inline_sibling_probes, membership_values, correlated_bag_observation,
-    domain_exists_probes, grouped_boolean_observation, grouped_scalar_filters, restricted_membership,
+    domain_exists_probes, grouped_boolean_observation, grouped_scalar_lookups, restricted_membership,
     scalar_domain_lookups, singleton_scalar_lookups,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -1827,7 +1827,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         root = Filter(before.plan.root, "outer_scan", Expr("not", (Expr("exists", (value,)),)))
         nodes[root.id] = root
         before = replace(before, plan=replace(before.plan, nodes=tuple(nodes.values()), output=("outer.k",)))
-        candidates = list(grouped_scalar_filters(ValidatedPlan(before)))
+        candidates = list(grouped_scalar_lookups(ValidatedPlan(before), 2))
         self.assertTrue(candidates)
         for after in candidates:
             check(before, after, "VERIFIED_BOUNDED")
@@ -1894,7 +1894,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         for comparison in ("eq", "lt"):
             nodes[where.id] = replace(where, predicate=replace(where.predicate, kind=comparison))
             query = replace(before, plan=replace(before.plan, nodes=tuple(nodes.values()), output=("outer.k",)))
-            forms = list(grouped_scalar_filters(ValidatedPlan(query)))
+            forms = list(grouped_scalar_lookups(ValidatedPlan(query), 2))
             self.assertTrue(forms)
             for form in forms:
                 problem = build_logical_kernel_problem_for_tests(query, form, 2, 10000)
@@ -2162,6 +2162,41 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertEqual(solve(kernel, SOLVER, 1, 3000).status, "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_projected_scalar_aggregate_compares_returned_values_and_all_lookup_keys(self):
+        for function in ("count", "sum", "avg"):
+            before = parse_snapshot(_correlated_scalar_snapshot(function, composite=True))
+            after, = grouped_scalar_lookups(ValidatedPlan(before), 2)
+            problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+            attach = after.plan.node_map()[after.plan.node_map()[after.plan.root].input]
+            wrong = replace(attach, keys=attach.keys[:1])
+            nodes = tuple(wrong if n == attach else n for n in after.plan.nodes)
+            changed = replace(after, plan=replace(after.plan, nodes=nodes))
+            problem = build_logical_kernel_problem_for_tests(before, changed, 2, 10000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "COUNTEREXAMPLE")
+
+    def test_grouped_lookup_projection_requires_a_repeatable_outer_input_and_scalar(self):
+        raw = _correlated_scalar_snapshot("sum")
+        raw["schema"]["tables"][1]["columns"][1]["type"] = "Decimal(34,2)"
+        sub, = raw["plan"]["subplans"]
+        sub["type"] = sub["output"]["type"] = "Decimal(35,2)"
+        group = next(n for n in raw["plan"]["nodes"] if n["op"] == "aggregate")
+        group["aggregates"][0]["type"] = sub["type"]
+        before = parse_snapshot(raw)
+        self.assertTrue(list(grouped_scalar_lookups(ValidatedPlan(before), 10)))
+        self.assertFalse(list(grouped_scalar_lookups(ValidatedPlan(before), 11)))
+        nodes = before.plan.node_map()
+        consumer = nodes[before.plan.root]
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        picked = Limit("picked", consumer.input, one, None, "undefined")
+        nodes[picked.id] = picked
+        nodes[consumer.id] = replace(consumer, input=picked.id)
+        limited = replace(before, plan=replace(before.plan, nodes=tuple(nodes.values())))
+        self.assertFalse(list(grouped_scalar_lookups(ValidatedPlan(limited), 2)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_scalar_lookup_matches_each_correlated_invocation(self):
         def verdict(before, after):
             problem = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
@@ -2172,13 +2207,15 @@ class LogicalCongruenceTest(unittest.TestCase):
             sub, = before.plan.subplans
             value = Expr("column", column=sub.binding)
             if function == "count":
-                pred = Expr("eq", (value, Expr("literal", result_type="Uint64", nullable=False, value=0)))
+                absent = Expr("eq", (value, Expr("literal", result_type="Uint64", nullable=False, value=0)))
+                eligible = Expr("exists", (Expr("column", column="outer.k"),))
+                pred = Expr("and", (eligible, absent))
             else:
                 pred = Expr("not", (Expr("exists", (value,)),))
             root = Filter(before.plan.root, "outer_scan", pred)
             plan = replace(before.plan, nodes=tuple(root if n.id == root.id else n for n in before.plan.nodes), output=("outer.k",))
             before = replace(before, plan=plan)
-            candidates = list(grouped_scalar_filters(ValidatedPlan(before)))
+            candidates = list(grouped_scalar_lookups(ValidatedPlan(before), 2))
             self.assertTrue(candidates)
             for after in candidates:
                 self.assertEqual(verdict(before, after), "VERIFIED_BOUNDED")
