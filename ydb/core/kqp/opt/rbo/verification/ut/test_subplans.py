@@ -2870,18 +2870,14 @@ class CorrelatedScalarSubplanValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(SnapshotError, "exactly one consumer"):
             parse_snapshot(raw)
 
-    def test_dependency_may_only_feed_the_correlation_filter(self):
+    def test_bound_values_can_feed_aggregate_arguments_and_typed_projections(self):
         raw = _correlated_scalar_snapshot()
         aggregate = next(
             node for node in raw["plan"]["nodes"]
             if node["id"] == "scalar_aggregate"
         )
         aggregate["aggregates"][0]["input"] = "outer.k"
-        with self.assertRaisesRegex(
-            SnapshotError,
-            "may not aggregate its outer dependency",
-        ):
-            parse_snapshot(raw)
+        parse_snapshot(raw)
 
         for output, expression in (
             (
@@ -2911,11 +2907,9 @@ class CorrelatedScalarSubplanValidationTest(unittest.TestCase):
                         "expression": expression,
                     }
                 )
-                with self.assertRaisesRegex(
-                    SnapshotError,
-                    "only in the correlation Filter",
-                ):
-                    parse_snapshot(raw)
+                aggregate = next(node for node in raw["plan"]["nodes"] if node["id"] == "scalar_aggregate")
+                aggregate["aggregates"][0]["input"] = output
+                parse_snapshot(raw)
 
     def test_outer_bind_may_not_fan_out_into_the_main_plan(self):
         raw = _correlated_scalar_snapshot()

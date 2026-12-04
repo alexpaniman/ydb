@@ -391,15 +391,23 @@ def grouped_scalar_filters(validated):
         source, carried = product.id, inner_keys
     selected = replace(where, input=source, predicate=_bind_inner(where.predicate, dict(zip(local_columns, carried))))
     common.append(selected)
-    source = selected.id
+    # Restore the filter's original field names once. Each subsequent map
+    # reads its own input, even when it redefines a field named by a bind.
+    # Keep an independent grouping key across every such name change.
+    fields = tuple(_projection(k, k) for k in schemas[inner.id])
+    bound = tuple(map(_projection, local_columns, carried))
+    keys = tuple(map(_projection, inner_keys, carried))
+    restored = Project(fresh("bindings"), selected.id, fields + bound + keys, False)
+    common.append(restored)
+    source = restored.id
+    carry = tuple(_projection(k, k) for k in inner_keys)
     for project in input_projects:
-        columns = tuple(c for c in project.columns if c.output not in local_columns)
-        common.append(replace(project, input=source, columns=columns + tuple(map(_projection, inner_keys, carried))))
-        source, carried = project.id, inner_keys
-    grouped = _grouped_aggregate(group, source, carried, schemas[group.input])
+        common.append(replace(project, input=source, columns=project.columns + carry))
+        source = project.id
+    grouped = _grouped_aggregate(group, source, inner_keys, schemas[group.input])
     # Missing groups supply NULL for SUM, MIN, MAX and AVG, and zero for
     # COUNT. Restore these values before evaluating the scalar expression.
-    lookup = Join(fresh("lookup"), domain.id, grouped.id, "left", tuple(JoinKey(d, k, True) for d, k in zip(domain_keys, carried)), _TRUE)
+    lookup = Join(fresh("lookup"), domain.id, grouped.id, "left", tuple(JoinKey(d, k, True) for d, k in zip(domain_keys, inner_keys)), _TRUE)
     common.extend((grouped, lookup))
     source = lookup.id
     if any(t.function == "count" for t in group.aggregates):

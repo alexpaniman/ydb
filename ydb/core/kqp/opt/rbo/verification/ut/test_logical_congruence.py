@@ -1236,6 +1236,41 @@ class LogicalCongruenceTest(unittest.TestCase):
         check(before, replace(after, plan=replace(after.plan, nodes=changed)), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_correlated_aggregate_arguments_respect_project_scope(self):
+        before = parse_snapshot(_correlated_scalar_snapshot("sum"))
+        sub, = before.plan.subplans
+        nodes = before.plan.node_map()
+        local = Expr("column", column="outer.k")
+        amount = Expr("column", column="inner.v")
+        project = nodes["inner_project"]
+        added = Expr("add", (local, amount), result_type="Int64", nullable=True)
+        nodes[project.id] = replace(project, columns=tuple(
+            replace(c, expression=added) if c.output == "outer.k" else c for c in project.columns
+        ))
+        rename = Project("renamed", project.id, (Projection("argument", local),), False)
+        nodes[rename.id] = rename
+        group = nodes["scalar_aggregate"]
+        nodes[group.id] = replace(group, input=rename.id, aggregates=(replace(group.aggregates[0], input="argument"),))
+        zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+        nodes[before.plan.root] = Filter(before.plan.root, "outer_scan", Expr("gt", (Expr("column", column=sub.binding), zero)))
+        where = nodes["correlation_filter"]
+        for comparison in ("eq", "lt"):
+            nodes[where.id] = replace(where, predicate=replace(where.predicate, kind=comparison))
+            query = replace(before, plan=replace(before.plan, nodes=tuple(nodes.values()), output=("outer.k",)))
+            forms = list(grouped_scalar_filters(ValidatedPlan(query)))
+            self.assertTrue(forms)
+            for form in forms:
+                problem = build_logical_kernel_problem_for_tests(query, form, 2, 10000)
+                self.assertIsNone(problem.proof_method)
+                self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+            # Reading an inner key here would lose the preceding map's addition.
+            bad = replace(rename.columns[0], expression=Expr("column", column="inner.k"))
+            mutated = tuple(replace(n, columns=(bad, *n.columns[1:])) if n.id == rename.id else n for n in form.plan.nodes)
+            changed = replace(form, plan=replace(form.plan, nodes=mutated))
+            problem = build_logical_kernel_problem_for_tests(query, changed, 1, 10000)
+            self.assertEqual(solve(problem, SOLVER, 1, 10000).status, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_lateral_aggregate_preserves_duplicates_empty_groups_and_shadowed_fields(self):
         def check(before, after, status):
             problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
