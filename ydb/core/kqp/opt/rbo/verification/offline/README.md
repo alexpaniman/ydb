@@ -52,8 +52,11 @@ that original snapshot anchors bag/sequence observability. A diagnostic pair is
 not relabeled as a whole-query optimizer proof.
 
 Use `--scope native-pair` for two typed native archives and pass the initial
-archive as `--observation`. The runner invokes the Python native adapter and
-verifies the archive digests in each bounded verdict. For a benchmark directory
+archive as `--observation`. Add repeatable `--via PLAN` arguments at import
+to save intermediate logical archives in order. The runner invokes the Python
+native adapter and verifies the archive digests in each bounded verdict,
+including the full sequence of links in a composed proof. With `--emit-smt`
+it requests the direct obligation for the pair. For a benchmark directory
 captured with `--rbo-stop-after-stage`, import all its roots together:
 
 ```bash

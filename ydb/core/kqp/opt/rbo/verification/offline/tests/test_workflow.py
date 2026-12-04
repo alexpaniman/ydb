@@ -327,6 +327,36 @@ class OfflineWorkflowTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(OfflineError, key):
                 _decode_verdict(self.root, {"exit_code": 0, "stop_reason": None}, case, self.limits())
 
+    def test_native_proof_chain_commits_intermediates_in_order(self):
+        middle = self.root / "middle.json"
+        atomic_json(middle, {"future_operator": {"id": 3}})
+        with self.assertRaisesRegex(OfflineError, "native-pair"):
+            self.add(via=(middle,))
+        case = self.add(scope="native-pair", observation=self.before, via=(middle,))
+        moved = self.root / "relocated"
+        shutil.move(self.corpus, moved)
+        self.assertEqual(load_corpus(moved)["cases"], [case])
+        hashes = {role: case["inputs"][role]["sha256"] for role in ("before", "after", "observation")}
+        a = {"before": hashes["before"], "after": digest(middle), "observation_kind": "sequence", "proof_method": "smt"}
+        b = {**a, "before": digest(middle), "after": hashes["after"]}
+        verdict = {"comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR", "native_structure_sha256": hashes,
+                   "row_bound": 2, "task_bound": 2, "observation_kind": "sequence", "status": "VERIFIED_BOUNDED",
+                   "proof_method": "native_pair_chain", "proof_chain": [a, b]}
+        (self.root / "stderr.txt").write_text("")
+
+        def decode(**changes):
+            atomic_json(self.root / "stdout.txt", verdict | changes)
+            return _decode_verdict(self.root, {"exit_code": 0, "stop_reason": None}, case, self.limits())
+
+        self.assertEqual(decode(), verdict)
+        for chain in ([b, a], [a], [a, b | {"before": "other"}], [a, b | {"observation_kind": "bag"}],
+                      [a | {"proof_method": "native_archive_identity"}, b], [a, b | {"proof_method": "native_pair_chain"}]):
+            with self.subTest(chain=chain), self.assertRaisesRegex(OfflineError, "chain"):
+                decode(proof_chain=chain)
+        atomic_json(moved / case["inputs"]["via_0000"]["path"], {"changed": True})
+        with self.assertRaises(OfflineError):
+            load_corpus(moved)
+
     def test_native_witness_search_receipt_keeps_the_requested_domain(self):
         hashes = {role: digest(self.before) for role in ("before", "after", "observation")}
         case = {"scope": "native-pair", "inputs": {role: {"sha256": value} for role, value in hashes.items()}}

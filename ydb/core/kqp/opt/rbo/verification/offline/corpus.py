@@ -147,12 +147,13 @@ def import_case(
     root: Path, case_id: str, provenance: dict, *, scope: str = "endpoint",
     before: Path | None = None, after: Path | None = None,
     observation: Path | None = None, bundle: Path | None = None,
+    via: tuple[Path, ...] = (),
     attachments: dict[str, Path] | None = None,
 ) -> dict:
     """Copy bytes, not parsed semantic objects; unsupported exports stay useful."""
     with writable_manifest(root, provenance) as manifest:
         return insert_case(root, manifest, case_id, provenance, scope=scope, before=before, after=after,
-                           observation=observation, bundle=bundle, attachments=attachments)
+                           observation=observation, bundle=bundle, via=via, attachments=attachments)
 
 
 @contextlib.contextmanager
@@ -169,12 +170,19 @@ def writable_manifest(root, provenance):
         yield manifest
 
 
+def via_roles(inputs):
+    """Canonical positions in the committed order, including for long chains."""
+    return tuple(f"via_{i:04d}" for i in range(sum(k.startswith("via_") for k in inputs)))
+
+
 def insert_case(root, manifest, case_id, provenance, *, scope, before=None, after=None,
-                observation=None, bundle=None, attachments=None, attachment_hashes=None):
+                observation=None, bundle=None, via=(), attachments=None, attachment_hashes=None):
     """Import one case under the caller’s manifest lock."""
     _identifier(case_id, "case id")
     if scope not in SCOPES:
         raise OfflineError(f"unsupported comparison scope: {scope}")
+    if via and scope != "native-pair":
+        raise OfflineError("intermediate native plans require native-pair scope")
     if scope == "bundle":
         if bundle is None or any(path is not None for path in (before, after, observation)):
             raise OfflineError("bundle scope requires only --bundle")
@@ -231,6 +239,8 @@ def insert_case(root, manifest, case_id, provenance, *, scope, before=None, afte
                 inputs["observation"] = inputs["before"]
             elif observation is not None:
                 add("observation", observation, "observation.json")
+            for index, path in enumerate(via):
+                add(f"via_{index:04d}", path, f"via-{index:04d}.json")
         saved_attachments = {}
         for name, source in sorted((attachments or {}).items()):
             _identifier(name, "attachment name")
@@ -281,6 +291,8 @@ def load_corpus(root: Path) -> dict:
             raise OfflineError(f"invalid artifact maps in {case_id}")
         required = ({"bundle", "original_bundle"} if case["scope"] == "bundle"
                     else {"before", "after", *(["observation"] if case["scope"] in PAIR_SCOPES else [])})
+        if case["scope"] == "native-pair":
+            required.update(via_roles(case["inputs"]))
         if not required.issubset(case["inputs"]):
             raise OfflineError(f"missing inputs in {case_id}")
         if case["scope"] != "bundle" and set(case["inputs"]) != required:
