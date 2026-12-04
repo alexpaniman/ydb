@@ -846,13 +846,15 @@ class LogicalCongruenceTest(unittest.TestCase):
             previous = name
         arm = UnionInput(nodes[-1].id, (previous,))
         union = UnionAll("result", (arm,) * 12, ("v",), False)
-        after = replace(base, plan=Plan((*nodes, union), union.id, ("v",), ()))
         direct = replace(union, inputs=(UnionInput(scan.id, (source,)),) * 12)
         before = replace(base, plan=Plan((scan, direct), direct.id, ("v",), ()))
-        self.assertEqual(proven_observation(before, after, before_evaluation=True), "bag")
         missing_arm = replace(union, inputs=union.inputs[:-1])
-        changed = replace(after, plan=replace(after.plan, nodes=(*nodes, missing_arm)))
-        self.assertIsNone(proven_observation(before, changed, before_evaluation=True))
+        for ordered in (True, False):
+            copies = tuple(replace(n, ordered=ordered) if isinstance(n, Project) else n for n in nodes)
+            after = replace(base, plan=Plan((*copies, union), union.id, ("v",), ()))
+            self.assertEqual(proven_observation(before, after, before_evaluation=True), "bag")
+            changed = replace(after, plan=replace(after.plan, nodes=(*copies, missing_arm)))
+            self.assertIsNone(proven_observation(before, changed, before_evaluation=True))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_distinct_grouping_and_binding_limit(self):
