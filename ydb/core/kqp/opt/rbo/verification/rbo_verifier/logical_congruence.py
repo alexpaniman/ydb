@@ -23,9 +23,9 @@ from .types import (
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_ordered_type,
 )
 from .ir import (
-    Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
+    Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, OuterBind, Project, Projection,
     ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _closed_probe_input, _conjuncts, _disjuncts,
-    _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns, has_bound_body,
+    _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns, has_bound_body, snapshot_expressions,
 )
 
 
@@ -537,10 +537,34 @@ def _scalar_use(expr, columns, intern):
     return intern(("scalar use", replace(expr, args=()), tuple(_scalar_use(a, columns, intern) for a in expr.args)))
 
 
+def _correlated_scalar_body(snapshot, nodes, subplan, sites, intern, bound, schemas):
+    """Describe the nullable scalar as a total function of a fixed database and its argument tuple."""
+    inside = _plan_descendants(nodes, subplan.root)
+    if inside & sites:
+        raise _OutsideAlgebra
+    body_nodes = tuple(n for n in snapshot.plan.nodes if n.id in inside)
+    if any(not isinstance(n, (OuterBind, Scan, EmptySource, Project, Filter, Join, Aggregate, UnionAll))
+           or isinstance(n, Project) and n.logical_window
+           or isinstance(n, Aggregate) and n.phase != "undefined" for n in body_nodes):
+        raise _OutsideAlgebra
+    plan = replace(snapshot.plan, nodes=body_nodes, subplans=(), root=subplan.root, output=(subplan.output.column,))
+    body = replace(snapshot, plan=plan)
+    if any(e.kind == "checked_concat" or e.kind.startswith("window_") for e in snapshot_expressions(body)):
+        # Matching observable failures or choices on one call cannot justify
+        # moving that call to a different set of outer rows.
+        raise _OutsideAlgebra
+    formal = {field: i for i, field in enumerate(subplan.dependencies)}
+    # Isolate all row, equality and numeric facts from the calling relation.
+    # In particular, a filter in the body places no condition on an outer row.
+    result = _signature(body, intern, before_evaluation=True, fold_counts=True, row_bound=bound, schemas=schemas,
+                        preserve_scan_order=False, formal_bindings=formal)
+    return intern(("total singleton body", result, subplan.output.type))
+
+
 def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
                schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
                group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
-               concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False):
+               concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False, formal_bindings=None):
     if snapshot.stage_graph is not None:
         raise _OutsideAlgebra
     if fold_partition_joins:
@@ -554,9 +578,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     scalar_errors = set()
     bindings = defaultdict(list)
     virtual_sites = {c for s in snapshot.plan.subplans for c in s.consumers}
+    scalar_bodies = {}
+    formal_values = set()
     for subplan in snapshot.plan.subplans:
         if has_bound_body(subplan):
-            raise _OutsideAlgebra
+            if not before_evaluation or schemas is None or not isinstance(subplan, ScalarSubplan):
+                raise _OutsideAlgebra
+            scalar_bodies[subplan.binding] = _correlated_scalar_body(snapshot, nodes, subplan, virtual_sites, intern, row_bound, schemas)
         # A projected scalar can be shared across many outer rows. Its value
         # must be deterministic before replacing the binding with a product.
         consumers = (Filter,)
@@ -592,6 +620,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     field_domain_sizes = {}
     unique_keys = {}
     equalities = {}
+    null_safe_equalities = {}
     comparisons = {}
     equality_types = {}
     deduplications = {}
@@ -806,14 +835,18 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         present = required_values.union(domains, nonnull)
         seeds = set(keys) | {k for k, count in domains.items() if count <= 1}
         for predicate in source.predicates:
-            if predicate in equalities:
-                a, b = equalities[predicate]
-                if a in equality_types and equality_types[a] == equality_types.get(b):
-                    links[a].add(b)
-                    links[b].add(a)
+            ordinary = predicate in equalities
+            pair = equalities.get(predicate) if ordinary else null_safe_equalities.get(predicate)
+            if pair is None:
+                continue
+            a, b = pair
+            if a in equality_types and equality_types[a] == equality_types.get(b):
+                links[a].add(b)
+                links[b].add(a)
+                if ordinary:
                     present.update((a, b))
-                    if a in literals or b in literals:
-                        seeds.update((a, b))
+                if a in literals or b in literals:
+                    seeds.update((a, b))
 
         fixed = set()
         # A dependency applies only when all determinant columns are present.
@@ -1050,7 +1083,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 integral_magnitudes[key] = abs(expr.value)
                 integral_divisors[key] = _integer_divisor(expr.value)
                 converted_constants[key] = rounded_integer(expr.value)
-        elif expr.kind == "eq" and not expr.null_safe:
+        elif expr.kind == "eq" and expr.null_safe:
+            null_safe_equalities[key] = args
+        elif expr.kind == "eq":
             equalities[key] = args
             if before_evaluation:
                 for field, literal in (args, args[::-1]):
@@ -1361,6 +1396,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             return source, source.columns
         columns = dict(source.columns)
         for sub in bindings.get(node.id, ()):
+            if sub.binding in scalar_bodies:
+                args = tuple(source.columns[k] for k in sub.dependencies)
+                columns[sub.binding] = intern(("correlated scalar", scalar_bodies[sub.binding], args))
+                continue
             inner = visit(sub.root)
             factors, predicates = inner.bag()
             if source.factors & factors:
@@ -1552,6 +1591,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             if node.predicate is not None:
                 private = {c.output: intern(("field", factor, c.source)) for c in node.predicate_columns}
                 rows = replace(rows, predicates=conjuncts(node.predicate, rows.columns | private))
+        elif isinstance(node, OuterBind) and formal_bindings is not None:
+            rows = visit(node.input)
+            if node.dependency not in formal_bindings:
+                raise _OutsideAlgebra
+            value = intern(("formal scalar argument", formal_bindings[node.dependency], node.type, node.nullable))
+            formal_values.add(value)
+            if node.type in _TRANSITIVE_TYPES:
+                equality_types[value] = node.type
+            if not node.nullable:
+                required_values.add(value)
+            rows = replace(rows, columns=rows.columns | {node.local_column: value})
         elif isinstance(node, EmptySource):
             rows = _Rows(frozenset(), frozenset(), {}, 1, exactly_one=True)
         elif isinstance(node, Project):
@@ -2100,6 +2150,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             return joined_row_bound(rows, {rows.columns[k] for k in group_columns})
         return checked_demand(rows, checked_columns) if checked_columns else product_bound(rows)
     root = visit(snapshot.plan.root)
+    if formal_bindings is not None and joined_row_bound(root, formal_values) > 1:
+        # Even with a tuple fixed, two rows would raise the scalar cardinality error.
+        raise _OutsideAlgebra
     return root.factors, root.predicates, tuple(root.columns[c] for c in snapshot.plan.output), frozenset(scalar_errors), root.order, root.limit
 
 

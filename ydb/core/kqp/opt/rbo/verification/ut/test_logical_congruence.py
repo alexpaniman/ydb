@@ -95,6 +95,59 @@ def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=Fa
 
 
 class LogicalCongruenceTest(unittest.TestCase):
+    def test_correlated_decimal_avg_needs_headroom_on_each_invocation(self):
+        raw = _correlated_scalar_snapshot("avg")
+        raw["schema"]["tables"][1]["columns"][1]["type"] = "Decimal(34,2)"
+        group = next(n for n in raw["plan"]["nodes"] if n["op"] == "aggregate")
+        group["aggregates"][0]["type"] = "Decimal(34,2)"
+        sub, = raw["plan"]["subplans"]
+        sub["output"]["type"] = sub["type"] = "Decimal(34,2)"
+        plan = ValidatedPlan(parse_snapshot(raw))
+        for bound, expected in ((10, "bag"), (11, None)):
+            proof = proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True,
+                                       row_bound=bound, schemas=(plan.schemas, plan.schemas))
+            self.assertEqual(proof, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_moving_a_correlated_scalar_across_a_filter_requires_per_key_totality(self):
+        base = parse_snapshot(_correlated_scalar_snapshot("sum"))
+        nodes = base.plan.node_map()
+        project = nodes["main_project"]
+        keep = Filter("selected", project.id, Expr("eq", (Expr("column", column="outer.k"),
+                                                           Expr("literal", result_type="Int64", nullable=False, value=0))))
+        sub, = base.plan.subplans
+
+        def compare(snapshot, body, descriptor, status, mutation=None):
+            left = replace(snapshot, plan=replace(snapshot.plan, nodes=(*body.values(), keep), root=keep.id, subplans=(descriptor,)))
+            pushed = {**body, project.id: replace(project, input=keep.id), keep.id: replace(keep, input=project.input)}
+            if mutation is not None:
+                pushed[mutation.id] = mutation
+            right = replace(left, plan=replace(left.plan, nodes=tuple(pushed.values()), root=project.id))
+            proof = proven_observation(left, right, before_evaluation=True, row_bound=10**18,
+                                       schemas=(ValidatedPlan(left).schemas, ValidatedPlan(right).schemas))
+            self.assertEqual(proof, "bag" if status == "VERIFIED_BOUNDED" else None)
+            problem = build_logical_kernel_problem_for_tests(left, right, 2, 5000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status, status)
+
+        compare(base, nodes, sub, "VERIFIED_BOUNDED")
+        group = nodes["scalar_aggregate"]
+        trait, = group.aggregates
+        compare(base, nodes, sub, "COUNTEREXAMPLE", replace(group, aggregates=(replace(trait, input="inner.k"),)))
+        # A scalar that returns table rows directly can fail on the second
+        # row even if both values are identical. A pushed filter can hide it.
+        del nodes["scalar_aggregate"], nodes["scalar_result"]
+        lookup = replace(sub, root="inner_project", output=SubplanOutput("inner.v", "Int64", True))
+        outer, inner = base.tables
+        where = nodes["correlation_filter"]
+        for null_safe, nulls_distinct, expected in ((False, None, "COUNTEREXAMPLE"), (False, True, "VERIFIED_BOUNDED"),
+                                                   (True, True, "COUNTEREXAMPLE"), (True, False, "VERIFIED_BOUNDED")):
+            with self.subTest(null_safe=null_safe, nulls_distinct=nulls_distinct):
+                keys = () if nulls_distinct is None else (UniqueKey(("k",), nulls_distinct),)
+                tables = outer, replace(inner, unique_keys=keys)
+                nodes[where.id] = replace(where, predicate=replace(where.predicate, null_safe=null_safe))
+                compare(replace(base, tables=tables), nodes, lookup, expected)
+
     def test_closed_scalar_errors_follow_their_own_consumer_inside_membership(self):
         source = parse_snapshot(_nested_scalar_in_snapshot())
         nodes = source.plan.node_map()
