@@ -3,10 +3,10 @@
 from dataclasses import replace
 from itertools import chain, count
 
-from .analysis import ValidatedPlan, _project_effects
+from .analysis import AnalysisError, ValidatedPlan, _project_effects, analyze_validated
 from .ir import (
     Aggregate, AggregateTrait, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection,
-    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
+    ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
     _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs,
 )
 from .types import INTEGER_TYPES, STRING_TYPES
@@ -37,6 +37,12 @@ def subquery_observation(before, after, after_schemas, row_bound):
 
 def correlated_bag_observation(before, after, row_bound):
     """Compare logical boundaries under an independently established bag observation."""
+    for form in folded_boolean_probes(before, after, row_bound):
+        # The fold proves bag equality at the semijoin. Check the original
+        # invocation, its consumer and every subsequent computation as well.
+        from .projection_congruence import projected_observation
+        if projected_observation(before, form, require_layout_change=False) is not None:
+            return "bag"
     left = _expand_lateral_joins(before)
     right = _expand_lateral_joins(after)
     if left is not before or right is not after:
@@ -186,7 +192,7 @@ def _bag_consumer(node, *, checked_counts=False):
     return isinstance(node, UnionAll)
 
 
-def _bag_observed_nodes(validated, nodes):
+def _bag_observed_nodes(validated, nodes, *, checked_counts=False):
     # Every consumer of a replaced relation must tolerate a change in row
     # visitation. A single LIMIT, window or checked projection on any path
     # can expose it, including on a second use of a shared relation.
@@ -194,10 +200,109 @@ def _bag_observed_nodes(validated, nodes):
     for ident in reversed(validated.schemas):
         # A count guard above the rewrite stays on its actual rows. The
         # independent signature comparison must also prove this guard total.
-        carries_bag = safe.get(ident, False) and _bag_consumer(nodes[ident], checked_counts=True)
+        carries_bag = safe.get(ident, False) and _bag_consumer(nodes[ident], checked_counts=checked_counts)
         for child in plan_node_inputs(nodes[ident]):
             safe[child] = safe.get(child, True) and carries_bag
     return safe
+
+
+def _copy_origins(node, nodes, schemas):
+    """Follow row-preserving column copies to a common producer."""
+    fields = {k: k for k in schemas[node.id]}
+    while isinstance(node, Project) and not node.logical_window:
+        if any(c.expression.kind != "column" or c.error_on_null or c.require_total
+               or c.require_at_most_one is not None for c in node.columns):
+            break
+        aliases = {c.output: c.expression.column for c in node.columns}
+        fields = {k: aliases[v] for k, v in fields.items()}
+        node = nodes[node.input]
+    return node.id, fields
+
+
+def _repeatable_body_node(node):
+    if isinstance(node, (OuterBind, Scan)):
+        return isinstance(node, OuterBind) or (node.pushed_limit is None and (
+            node.predicate is None or _total_probe_expression(node.predicate)))
+    if isinstance(node, Project):
+        return not node.logical_window and all(
+            (c.expression.kind == "void" or _total_probe_expression(c.expression)) and not c.error_on_null
+            and not c.require_total and c.require_at_most_one is None for c in node.columns
+        )
+    return _bag_consumer(node)
+
+
+def folded_boolean_probes(before, after, row_bound):
+    """Recognize a semijoin against a Boolean body evaluated per distinct parameter tuple."""
+    left, right = before.snapshot, after.snapshot
+    if (left.stage_graph or right.stage_graph or left.semantic_mode or right.semantic_mode
+            or len(left.plan.subplans) != 1 or right.plan.subplans):
+        return
+    sub, = left.plan.subplans
+    if not isinstance(sub, (InSubplan, ExistsSubplan)) or not sub.bound_body:
+        return
+    nodes = right.plan.node_map()
+    safe = _bag_observed_nodes(after, nodes)
+    for probe in right.plan.nodes:
+        if not (isinstance(probe, Join) and probe.kind == "left_semi" and safe[probe.id] and probe.predicate == _TRUE):
+            continue
+        apply = nodes[probe.right]
+        if not isinstance(apply, LateralApply):
+            continue
+        domain = nodes[apply.left]
+        if not (isinstance(domain, Aggregate) and domain.phase == "undefined" and domain.keys
+                and not domain.aggregates and not domain.distinct_all):
+            continue
+        source, outer = _copy_origins(nodes[probe.left], nodes, after.schemas)
+        base, inner = _copy_origins(nodes[domain.input], nodes, after.schemas)
+        if source != base or not _closed_probe_input(source, nodes, {}):
+            continue
+        captures = {k.right: k.left for k in probe.keys if k.right in domain.keys
+                    and outer[k.left] == inner[k.right] and (k.equal_nulls or not after.schemas[probe.left][k.left].nullable)}
+        if (captures.keys() != set(domain.keys) or set(captures.values()) != set(sub.dependencies)
+                or len(captures) != len(sub.dependencies) or set(dict(apply.bindings).values()) != captures.keys()):
+            continue
+
+        # Every actual parameter tuple is represented once, including NULL.
+        # Extra join conditions must implement exactly the membership test.
+        other = [k for k in probe.keys if k.right not in captures]
+        if len(probe.keys) != len(domain.keys) + len(other):
+            continue
+        descriptor = replace(sub, root=apply.right, consumers=(probe.id,))
+        if isinstance(sub, InSubplan):
+            if len(other) != 1 or other[0].equal_nulls:
+                continue
+            key, = other
+            field = after.schemas[apply.right][key.right]
+            lookup = after.schemas[probe.left][key.left]
+            descriptor = replace(descriptor, output=SubplanOutput(key.right, field.type, field.nullable),
+                                 lookup=SubplanOutput(key.left, lookup.type, lookup.nullable))
+        elif other:
+            continue
+
+        body = _plan_descendants(nodes, apply.right)
+        if not all(_repeatable_body_node(nodes[i]) for i in body):
+            # Two equal outer rows may choose different tied inner rows.
+            # Deduplicating such invocations requires uniqueness of the tuple.
+            if input_cardinality_bound(right, probe.left, row_bound, after.schemas,
+                                       group_columns=sub.dependencies) != 1:
+                continue
+            # Both invocation conventions share only deterministic closed inputs.
+            try:
+                closed = analyze_validated(after).lateral_closed_inputs[apply.id]
+            except AnalysisError:
+                continue
+            if not all(_closed_probe_input(i, nodes, {}) for i in closed):
+                continue
+        rewritten = dict(nodes)
+        for site, parameter in apply.bindings:
+            bind = nodes[site]
+            rewritten[site] = replace(bind, dependency=captures[parameter], output=bind.local_column)
+        rewritten[probe.id] = Filter(probe.id, probe.left, Expr("column", column=sub.binding))
+        keep = _plan_descendants(rewritten, right.plan.root) | body
+        try:
+            yield ValidatedPlan(_form(right, rewritten, keep, (descriptor,)))
+        except SnapshotError:
+            continue
 
 
 def _expand_lateral_joins(validated):
@@ -206,7 +311,7 @@ def _expand_lateral_joins(validated):
     if snapshot.stage_graph or snapshot.semantic_mode or plan.subplans or not any(isinstance(n, LateralApply) for n in plan.nodes):
         return validated
     nodes = plan.node_map()
-    safe = _bag_observed_nodes(validated, nodes)
+    safe = _bag_observed_nodes(validated, nodes, checked_counts=True)
     fresh = _fresh_names(validated)
     rewritten = {}
     for node in plan.nodes:
@@ -358,7 +463,7 @@ def domain_exists_filters(validated):
     if snapshot.stage_graph or snapshot.semantic_mode or len(plan.subplans) != 1:
         return
     sub, = plan.subplans
-    if not isinstance(sub, ExistsSubplan) or not sub.dependencies or not _total_probe_expression(sub.predicate):
+    if not isinstance(sub, ExistsSubplan) or sub.predicate is None or not _total_probe_expression(sub.predicate):
         return
     nodes = plan.node_map()
     consumer = nodes[sub.consumers[0]]

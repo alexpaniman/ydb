@@ -193,7 +193,7 @@ class AnalyzedPlanTest(unittest.TestCase):
         self.assertEqual(validated.output_schema, (Column("a.k", "Int64", False),))
         self.assertEqual(facts.parents["scan"], frozenset(("filter",)))
         for mapping in (facts.nodes, facts.schemas, facts.schemas["scan"], facts.parents,
-                        facts.subplans_by_consumer, facts.scalar_outer_binds, facts.project_effects):
+                        facts.subplans_by_consumer, facts.subplan_outer_binds, facts.project_effects):
             with self.subTest(mapping=mapping), self.assertRaises(TypeError):
                 mapping["injected"] = None
 

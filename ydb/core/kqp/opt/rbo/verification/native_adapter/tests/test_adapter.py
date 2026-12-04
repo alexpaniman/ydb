@@ -1143,8 +1143,9 @@ class AdapterTest(unittest.TestCase):
                     self.assertEqual(plans.close_boolean(nodes, schemas | {"w": schemas["s"]}), {"w", "filter", "bind"})
                     self.assertEqual(plans.descriptors["z"]["root"], "s")
                 else:
-                    with self.assertRaises(AdapterError):
-                        plans.close_boolean(nodes, schemas | {"w": schemas["s"]})
+                    self.assertEqual(plans.close_boolean(nodes, schemas | {"w": schemas["s"]}), set())
+                    self.assertEqual(plans.descriptors["z"]["root"], "w")
+                    self.assertTrue(plans.descriptors["z"]["bound_body"])
 
     def test_scalar_metadata_is_not_erased(self):
         for field, value in (("position_aware", True), ("has_side_effects", True),

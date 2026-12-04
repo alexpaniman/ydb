@@ -365,6 +365,13 @@ class ObserverTest(unittest.TestCase):
             },
         )
 
+    def test_nested_boolean_and_scalar_invocations_keep_both_rows(self):
+        outer = "before:logical:correlated_boolean:member:outcome:2:row:0"
+        scope = _scope_json(outer + ":correlated_scalar:value:outcome:0:row:3")
+        self.assertEqual(scope["parent"], _scope_json(outer))
+        self.assertEqual((scope["kind"], scope["binding"], scope["row"]), ("correlated_scalar_invocation", "value", 3))
+        self.assertEqual((scope["parent"]["kind"], scope["parent"]["row"]), ("correlated_boolean_invocation", 0))
+
     def test_correlated_scalar_scopes_distinguish_outer_outcomes(self):
         first = _scope_json(
             "before:logical:correlated_scalar:"

@@ -760,6 +760,26 @@ invocation. Only a present outer row demands an enabled body and can
 observe its error. A capture-free input shared by invocations must have
 one unconditional outcome without relational choices.
 
+A correlated IN or EXISTS can retain its complete logical body when a
+predicate cannot be lifted above a shared inner bag. The same per-row
+invocation model then evaluates the body, including grouping, HAVING,
+UNION ALL, sorting and limits. EXISTS tests for a present result row.
+For IN a match wins over any NULL comparison. Without a match, a NULL
+comparison among present rows produces UNKNOWN. An empty bag produces
+FALSE even for a NULL lookup. A Boolean binding can collapse UNKNOWN to
+FALSE only at its validated positive filter use.
+
+For a positive filter the prover can recognize the corresponding left
+semijoin over a dependent join. It checks that the domain groups exact
+column copies from the same outer input, that every parameter is attached
+with the correct NULL semantics, and that IN has exactly one additional
+ordinary equality to the body result. The body must return the same bag
+on repeated invocations, or the outer input must have at most one row per
+parameter tuple with deterministic shared inputs. This condition matters
+when LIMIT can choose independently for duplicate outer rows. The
+verifier reconstructs the filter, validates it and compares the entire
+plan including its body and consumers under the required bag observation.
+
 For a row-valued scalar lookup the bag prover can bound the number of
 matches for each specific tuple of parameters using keys, predicates,
 join multiplicities and table bounds. When the upper bound is one,
