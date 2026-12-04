@@ -740,26 +740,27 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "range limit"):
             column_range(reader, read, scan, table)
 
-    def test_nullable_text_unwrap_checks_its_message_and_retains_totality(self):
-        f = Fixture(nullable=True)
-        f.scope["1"] = "Utf8", True
-        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Utf8"
-        f.raw = f.drop_filter()
-        f.expressions = f.raw["expressions"]
-        f.raw["operators"][1]["type"] = row_type(f.scope)
-        result = {**f.scope, "2": ("Utf8", False)}
-        msg = f.call("String", [f.expr("Atom", "missing name")], data_type("String"))
-        def unwrap(row):
-            return f.call("Unwrap", [f.member(row, "1"), msg], data_type("Utf8"))
-        definition = f.lambda_(unwrap, data_type("Utf8"))
-        f.wrap("Map", result, {"definitions": [{"output": "2", "expression": definition}], "need_to_push": False})
-        col = next(n for n in lower(f.raw)["plan"]["nodes"] if n["op"] == "project" and
-                   any(c.get("require_total") for c in n["columns"]))["columns"][-1]
-        self.assertEqual(col, {"output": "2", "expression": {"kind": "column", "column": "1"},
-                               "error_on_null": True, "require_total": True})
-        next(n for n in f.expressions if n["id"] == msg)["type"] = data_type("Utf8")
-        with self.assertRaises(AdapterError):
-            lower(f.raw)
+    def test_nullable_unwrap_checks_its_message_and_retains_totality(self):
+        for kind in ("Utf8", "Decimal(9,3)"):
+            f = Fixture(nullable=True)
+            f.scope["1"] = kind, True
+            f.raw["catalog"]["tables"][0]["columns"][1]["type"] = kind
+            f.raw = f.drop_filter()
+            f.expressions = f.raw["expressions"]
+            f.raw["operators"][1]["type"] = row_type(f.scope)
+            result = {**f.scope, "2": (kind, False)}
+            msg = f.call("String", [f.expr("Atom", "missing name")], data_type("String"))
+            def unwrap(row):
+                return f.call("Unwrap", [f.member(row, "1"), msg], data_type(kind))
+            definition = f.lambda_(unwrap, data_type(kind))
+            f.wrap("Map", result, {"definitions": [{"output": "2", "expression": definition}], "need_to_push": False})
+            col = next(n for n in lower(f.raw)["plan"]["nodes"] if n["op"] == "project" and
+                       any(c.get("require_total") for c in n["columns"]))["columns"][-1]
+            self.assertEqual(col, {"output": "2", "expression": {"kind": "column", "column": "1"},
+                                   "error_on_null": True, "require_total": True})
+            next(n for n in f.expressions if n["id"] == msg)["type"] = data_type("Utf8")
+            with self.assertRaises(AdapterError):
+                lower(f.raw)
 
     def test_closed_scalar_arithmetic_keeps_date_domain_and_binary64_rounding(self):
         from native_adapter.scalars import Scalar, DEFAULT_SCALAR_HANDLERS, _normal_double_quotient

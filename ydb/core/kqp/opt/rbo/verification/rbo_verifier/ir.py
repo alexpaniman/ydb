@@ -4461,13 +4461,14 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     if (
                         source is None
                         or (source.type != "String" and not (column.require_total and
-                            (source.type == "Utf8" or source.type in INTEGER_TYPES or source.integral_avg_rank)))
+                            (source.type == "Utf8" or source.type in INTEGER_TYPES
+                             or decimal.is_type(source.type) or source.integral_avg_rank)))
                         or not source.nullable
                     ):
                         _fail(
                             expression_path,
                             "error_on_null requires one direct nullable "
-                            "String input column or a total Utf8 or integer unwrap",
+                            "String input column or a total Utf8, integer or Decimal unwrap",
                         )
                 if column.expression.kind == "void":
                     value_type = ValueType(VOID, False)

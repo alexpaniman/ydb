@@ -24,7 +24,7 @@ from .types import (
 )
 from .ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
-    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _closed_probe_input, _conjuncts, _disjuncts,
+    ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _closed_probe_input, _conjuncts, _disjuncts,
     _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns, has_bound_body,
 )
 
@@ -151,6 +151,36 @@ def _count_before_deduplication(node, nodes):
     return node
 
 
+def _share_full_scans(snapshot, schemas):
+    """Expose the underlying row of independently pruned reads to the partition lookup."""
+    reads = defaultdict(list)
+    consumers = {c for sub in snapshot.plan.subplans for c in sub.consumers}
+    for node in snapshot.plan.nodes:
+        if isinstance(node, Scan) and node.predicate is None and node.pushed_limit is None and node.id not in consumers:
+            reads[node.table, node.storage].append(node)
+    replacements = {}
+    common = []
+    if all(len(scans) == 1 for scans in reads.values()):
+        return snapshot, schemas
+    schemas = dict(schemas)
+    for scans in reads.values():
+        if len(scans) < 2:
+            continue
+        scan = scans[0]
+        source = scan.id + ".full"
+        while source in schemas:
+            source += ".full"
+        fields = {c.source: replace(schemas[n.id][c.output], name=c.source) for n in scans for c in n.columns}
+        common.append(replace(scan, id=source, columns=tuple(ScanColumn(k, k) for k in fields), predicate_columns=()))
+        schemas[source] = fields
+        for n in scans:
+            columns = tuple(Projection(c.output, Expr("column", column=c.source)) for c in n.columns)
+            replacements[n.id] = Project(n.id, source, columns, False)
+    # Each ordinary join port still visits the scan with a fresh row occurrence.
+    nodes = (*common, *(replacements.get(n.id, n) for n in snapshot.plan.nodes))
+    return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes)), schemas
+
+
 def _partition_window_join(join, group, row_input, aliases, schemas):
     """A complete lookup of the row's own partition supplies one aggregate value per row."""
     if (not isinstance(group, Aggregate) or group.phase != "undefined" or group.distinct_all
@@ -180,7 +210,7 @@ def _partition_window_join(join, group, row_input, aliases, schemas):
     for trait in group.aggregates:
         column = schemas[group.input][trait.input]
         dtype = decimal.window_type(trait.function, column.type)
-        if (dtype is None or trait.output_type != dtype or trait.output_nullable != column.nullable
+        if (dtype is None or trait.output_type != dtype or trait.output_nullable != (column.nullable or not group.keys)
                 or trait.distinct or trait.unwrap):
             return None
         state = AverageStateType(decimal.sum_type(dtype), "Uint64", column.nullable) if trait.function == "avg" else None
@@ -513,6 +543,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False):
     if snapshot.stage_graph is not None:
         raise _OutsideAlgebra
+    if fold_partition_joins:
+        snapshot, schemas = _share_full_scans(snapshot, schemas)
     instances = Counter()
     running_windows = set()
     nodes = snapshot.plan.node_map()
@@ -1633,7 +1665,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     # The definition name is local to this Project. ANSI ranks
                     # use the partition and peer order and emit no ordering.
                     spec = replace(spec, window_name=None)
-                return intern(("window", domain, spec, partition, order, argument))
+                value = intern(("window", domain, spec, partition, order, argument))
+                if whole_partition and expr.nullable is False:
+                    # Each reached row contributes its own required argument. On
+                    # empty input there is no detail row to evaluate the Unwrap.
+                    required_values.add(value)
+                return value
 
             if node.logical_window:
                 source.bag()
