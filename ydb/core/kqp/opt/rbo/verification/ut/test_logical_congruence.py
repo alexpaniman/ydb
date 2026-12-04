@@ -1152,6 +1152,47 @@ class LogicalCongruenceTest(unittest.TestCase):
             self.assertEqual(proof, expected)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_partition_aggregate_join_preserves_duplicates_and_null_groups(self):
+        raw = window_sum_spec()
+        raw["schema"]["tables"][0]["columns"][1].update(type="String", nullable=True)
+        project = raw["plan"]["nodes"][-1]
+        project["op"] = "logical_window"
+        project["columns"][-1]["expression"] = project["columns"][-1]["expression"]["left"]
+        base = parse_snapshot(raw)
+        scan, grouped, window = base.plan.nodes
+        aliases = Project("aliases", grouped.id, tuple(
+            Projection("r." + name, Expr("column", column=name)) for name in ("item", "class", "group_total")), False)
+        key = JoinKey("class", "r.class", equal_nulls=True)
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        join = Join("attach", grouped.id, "partition", "inner", (key,), true)
+
+        for fn in ("sum", "avg"):
+            expr = replace(window.columns[-1].expression, kind="window_" + fn)
+            win = replace(window, columns=(*window.columns[:-1], Projection("window_total", expr)))
+            before = replace(base, plan=replace(base.plan, nodes=(scan, grouped, win)))
+            state = AverageStateType(expr.result_type, "Uint64", True) if fn == "avg" else None
+            trait = AggregateTrait("r.group_total", fn, "window_total", expr.result_type, True, False, False, state)
+            partition = Aggregate("partition", aliases.id, ("r.class",), (trait,), "undefined", False)
+            for label, group, attachment, status in (
+                ("same", partition, join, "VERIFIED_BOUNDED"),
+                ("opposite port", partition, replace(join, left=join.right, right=join.left,
+                    keys=(JoinKey("r.class", "class", equal_nulls=True),)), "VERIFIED_BOUNDED"),
+                ("lose NULL class", partition, replace(join, keys=(replace(key, equal_nulls=False),)), "COUNTEREXAMPLE"),
+                ("other partition", partition, replace(join, keys=(replace(key, left="item"),)), "COUNTEREXAMPLE"),
+                ("incomplete key", replace(partition, keys=("r.class", "r.item")), join, "COUNTEREXAMPLE"),
+            ):
+                with self.subTest(fn=fn, case=label):
+                    after = replace(base, plan=replace(base.plan, root=join.id, nodes=(scan, grouped, aliases, group, attachment)))
+                    schemas = ValidatedPlan(before).schemas, ValidatedPlan(after).schemas
+                    for bound in (2, 10**18, 2**64):
+                        expected = "bag" if status == "VERIFIED_BOUNDED" and (fn == "sum" or bound < 2**64) else None
+                        proof = proven_observation(before, after, before_evaluation=True, row_bound=bound, schemas=schemas)
+                        self.assertEqual(proof, expected)
+                    raw_problem = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+                    self.assertIsNone(raw_problem.proof_method)
+                    self.assertEqual(solve(raw_problem, SOLVER, 2, 5000).status, status)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_outer_join_keeps_on_and_where_separate(self):
         base = _snapshot(kind="left")
         left, right, join = base.plan.nodes
