@@ -2208,3 +2208,34 @@ those 18 expansions the producer graph actually changes sharing. Duplicating
 a producer that chooses among tied rows can make the choices of its two
 consumers independent. A proof for such an expansion must account for the
 joint outcomes of all consumers.
+
+### Repeated definitions in the same Map
+
+TPC-DS Q6 and both Q14 results also prove at `Pruning I`. The two sides
+either evaluate the same total decimal expression twice on the same row, or
+evaluate it once and forward the result. The proof checks the input fields,
+result type and nullability and keeps the evaluation of neighboring guarded
+values. All nine captured changes at this stage now prove.
+
+| Maximum rows per table | Bounded proofs | Counterexamples | Inconclusive or above construction limit |
+|---:|---:|---:|---:|
+| 2 | 847 | 3 | 36 |
+| 1,000,000 | 760 | 3 | 123 |
+| 10¹⁸ | 744 | 3 | 139 |
+
+The run at `661fb89824e` covered the same 886 archive triples. All 76
+large-bound gains since `fb5dd8692d2` reproduced in the portable runner.
+Median elapsed time including startup was 1.98 seconds. Mutating a filter,
+sort, limit or join in those pairs gave 244 valid controls, all declined by
+the projection proof. The 1,727 individual-rule verdicts at 10¹⁸ and the
+386 endpoint comparisons matched the previous run. The three stage
+counterexamples still arise during filter pushdown.
+
+For all 18 remaining shared-subtree expansions, matching corresponding
+operator occurrences after diagnostic expansion gave identical field uses
+and operators. Nine clone only reads, filters, projections or joins. Four
+also clone distinct, count or min aggregations, and five clone decimal SUM.
+That comparison discards producer sharing and supplies no verdict. In
+ClickBench Q10 one copy supplies deduplication and another feeds an
+order-sensitive AVG. In TPC-DS Q47 and Q57 a decimal SUM is duplicated
+while the rank sites stay shared.
