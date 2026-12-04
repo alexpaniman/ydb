@@ -13,6 +13,7 @@ TEST_SRCS(
     test_join.py
     test_logical_congruence.py
     test_physical_congruence.py
+    test_projection_congruence.py
     test_key_only_aggregate.py
     test_decimal.py
     test_distinct_aliases.py
