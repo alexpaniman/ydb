@@ -23,6 +23,8 @@ def parser():
     add.add_argument("--scope", choices=sorted(SCOPES), default="endpoint")
     for name in ("before", "after", "observation", "bundle"):
         add.add_argument(f"--{name}", type=Path)
+    add.add_argument("--via", action="append", type=Path, default=[], metavar="PLAN",
+                     help="ordered intermediate archive for a native-pair proof (repeatable)")
     add.add_argument("--attachment", action="append", default=[], metavar="NAME=PATH")
     stage = commands.add_parser("import-stage", help="import named-stage native captures and report missing benchmark queries")
     stage.add_argument("--corpus", type=Path, required=True)
@@ -63,7 +65,7 @@ def main(arguments=None):
                 attachments[name] = Path(path)
             result = import_case(options.corpus, options.id, read_json(options.provenance), scope=options.scope,
                                  before=options.before, after=options.after, observation=options.observation,
-                                 bundle=options.bundle, attachments=attachments)
+                                 bundle=options.bundle, via=tuple(options.via), attachments=attachments)
         elif options.command == "import-stage":
             result = import_stage(options.corpus, options.captures, options.queries, options.suite, options.stage,
                                   read_json(options.provenance))

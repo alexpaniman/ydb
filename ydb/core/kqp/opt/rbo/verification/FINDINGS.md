@@ -2696,3 +2696,39 @@ All earlier proofs and all three TPC-DS witnesses reproduced. The sparse
 two-row checks of scalar inlining for Q6, Q14's second result, Q54 and Q58
 still reach a cardinality guard where the verifier cannot establish totality.
 The mutation witnesses above are separate from those original captures.
+
+### Composing checks of archived logical intermediates
+
+The initial-to-last-logical pair for `Decorrelation-58.sql` reaches the
+4,096-candidate construction ceiling at 10¹⁸ rows per table. Eleven saved
+intermediates connect the same native endpoints. All twelve adjacent
+comparisons prove sequence equivalence at 10¹⁸ under the original Initial
+observation. Replaying all twelve through the native CLI took 0.24 s in
+one invocation. A separately launched portable runner reproduced the chain.
+
+The native pair CLI accepts repeatable `--via PLAN` arguments. It attempts
+the direct proof first. When that is inconclusive, a universal proof on
+every link establishes equality of the endpoint observations. The checks
+pin the actual before, after and observation bytes, a common row and value
+domain, and consistent query-parameter declarations across the entire path.
+A failure on one link cannot supply an endpoint counterexample. In a native
+negative control, changing a filter in the first intermediate produced
+a concrete one-row-per-table mismatch on that edge. The 10¹⁸ endpoint
+comparison through the altered plan remained inconclusive.
+
+Of the 86 supplementary initial-to-last-logical comparisons, 35 prove
+directly at 10¹⁸ and 36 prove with saved intermediates. Of the 51 direct
+misses, 47 returned digests for all three native inputs. In this archive,
+searching those 47 cases and testing 744 additional pairs between already
+proved portions of a path found only the Decorrelation-58 composition.
+The 386 complete benchmark endpoints were a separate replay, with 364
+direct proofs at 10¹⁸.
+
+For the eight scalar-inlining gains above, an alternating single-CPU run
+at two rows compared revision `4411736848b` with the new prover. All 32
+fresh processes proved, with two repetitions per revision and case.
+Median wall time including startup was 0.81 s before and 0.76 s after.
+TPC-DS Q41 went from 1.31 s to 0.81 s. In the deliberate Q41 mutation,
+the changed join uses the product name to look up a count grouped by
+manufacturer. The one-item witness matches the original manufacturer key
+and loses its match on the altered key.

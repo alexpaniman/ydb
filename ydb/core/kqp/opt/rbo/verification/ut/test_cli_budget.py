@@ -14,6 +14,71 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
 
 @unittest.skipUnless(hasattr(signal, "setitimer"), "requires POSIX timers")
 class ConstructionDeadlineTest(unittest.TestCase):
+    def test_native_chain_composes_only_the_same_domain_observation_and_plan_bytes(self):
+        from .test_subplans import _scan_scalar_snapshot
+
+        snapshot = cli.parse_snapshot(_scan_scalar_snapshot())
+        args = ["a", "c", "--via", "b", "--observation", "anchor", "--diagnostic-transformation-pair",
+                "--rows", "17", "--solver", "z3", "--table-rows", "Scalar=3"]
+        common = {"row_bound": 17, "task_bound": 2, "table_row_bounds": {"Scalar": 3},
+                  "comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR"}
+        expected = {"before": "a", "after": "c", "observation": "anchor"}
+        for mutation in ("none", "counterexample", "observation", "domain", "middle bytes", "anchor bytes", "mode"):
+            def direct(settings, *unused):
+                a, b = str(settings.before), str(settings.after)
+                digests = {**expected, "before": a, "after": b}
+                if (a, b) == ("a", "c"):
+                    return 2, {**common, "native_structure_sha256": digests, "status": "UNSUPPORTED", "reason": "too large"}
+                link = {**common, "native_structure_sha256": digests, "status": "VERIFIED_BOUNDED", "observation_kind": "sequence"}
+                if a == "b":
+                    if mutation == "counterexample":
+                        return 1, {**link, "status": "COUNTEREXAMPLE", "witness": {"Scalar": []}}
+                    if mutation == "observation":
+                        link["observation_kind"] = "bag"
+                    if mutation == "domain":
+                        link["table_row_bounds"] = {"Scalar": 1}
+                    if mutation == "mode":
+                        link["semantic_mode"] = "binary64"
+                    if mutation in ("middle bytes", "anchor bytes"):
+                        digests["before" if mutation == "middle bytes" else "observation"] = "changed"
+                return 0, link
+
+            stream = io.StringIO()
+            with self.subTest(mutation=mutation), mock.patch.object(cli, "_check", side_effect=direct), redirect_stdout(stream), redirect_stderr(stream):
+                code = cli.main(args, native_loader=lambda path: (snapshot, str(path)))
+                verdict = json.loads(stream.getvalue())
+                self.assertEqual(verdict["native_structure_sha256"], expected)
+                if mutation == "none":
+                    self.assertEqual((code, verdict["status"], verdict["proof_method"]), (0, "VERIFIED_BOUNDED", "native_pair_chain"))
+                    self.assertEqual(verdict["table_row_bounds"], {"Scalar": 3})
+                    self.assertEqual([(s["before"], s["after"]) for s in verdict["proof_chain"]], [("a", "b"), ("b", "c")])
+                else:
+                    self.assertEqual((code, verdict["status"], verdict["chain_stopped"]["link"]), (2, "UNSUPPORTED", 2))
+                    self.assertNotIn("witness", verdict)
+
+    def test_native_chain_rejects_nonadjacent_conflicting_parameter_types(self):
+        from .test_parameters import literal, parameter, snapshot
+
+        args = ["a", "c", "--via", "b", "--observation", "b", "--diagnostic-transformation-pair", "--solver", "z3"]
+
+        def loaded(path):
+            extra = None if str(path) == "b" else parameter(scalar_type="Int64" if str(path) == "a" else "Bool")
+            return cli.parse_snapshot(snapshot(literal(1), extra)), str(path)
+
+        def direct(settings, *unused):
+            a, b = str(settings.before), str(settings.after)
+            mismatch = a == "a" and b == "c"
+            verdict = {"status": "UNSUPPORTED" if mismatch else "VERIFIED_BOUNDED", "row_bound": 2,
+                       "task_bound": 2, "native_structure_sha256": {"before": a, "after": b, "observation": "b"},
+                       "observation_kind": "bag", "comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR"}
+            return (2 if mismatch else 0), verdict
+
+        stream = io.StringIO()
+        with mock.patch.object(cli, "_check", side_effect=direct), redirect_stdout(stream), redirect_stderr(stream):
+            self.assertEqual(cli.main(args, native_loader=loaded), 2)
+        verdict = json.loads(stream.getvalue())
+        self.assertIn("inconsistent declaration", verdict["chain_stopped"]["reason"])
+
     def test_sparse_scalar_probe_only_transfers_a_decoded_counterexample(self):
         from .test_subplans import _scan_scalar_snapshot
 

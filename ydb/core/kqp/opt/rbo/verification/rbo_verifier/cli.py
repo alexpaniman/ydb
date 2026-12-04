@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Sequence
 
 from .analysis import source_table_sets
-from .ir import NativeContextBoundary, ResultObservation, ScalarSubplan, SnapshotError, load_snapshot, parse_snapshot
+from .ir import NativeContextBoundary, ResultObservation, ScalarSubplan, SnapshotError, load_snapshot, parse_snapshot, query_parameters
 from .bounds import bound_json, resolve_table_bounds
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
@@ -97,8 +97,10 @@ def parser(*, native=False, native_endpoints=False) -> argparse.ArgumentParser:
     if native and not native_endpoints:
         result.add_argument("--search-scalar-witness", action="store_true",
                             help="on an inconclusive pair, try one smaller database with room for a scalar subquery error")
+        result.add_argument("--via", action="append", type=Path, default=[], metavar="PLAN",
+                            help="on an inconclusive native pair, prove through these logical plans in order (repeatable)")
     else:
-        result.set_defaults(search_scalar_witness=False)
+        result.set_defaults(search_scalar_witness=False, via=[])
     result.add_argument("--timeout-ms", type=int, default=10_000)
     result.add_argument(
         "--construction-timeout-ms", type=int,
@@ -180,17 +182,20 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
 
     if options.search_scalar_witness and not options.diagnostic_transformation_pair:
         return _error("INVALID_ARGUMENT", "--search-scalar-witness requires a native transformation pair", comparison_scope)
-    if options.row_bounds is not None or options.search_scalar_witness:
+    if options.row_bounds is not None or options.search_scalar_witness or options.via:
         requested = options.row_bounds or [options.rows]
         if ((options.capture is None and not options.diagnostic_transformation_pair)
                 or min(requested) < 0 or options.solver is None
                 or options.emit_smt is not None or options.diagnose_nonempty_output):
-            return _error("INVALID_ARGUMENT", "a bound sweep or witness search requires a native pair or capture, a solver, nonnegative bounds and verdict-only output", comparison_scope)
+            return _error("INVALID_ARGUMENT", "a bound sweep, witness search or proof chain requires a native pair or capture, a solver, nonnegative bounds and verdict-only output", comparison_scope)
         # Pin the admitted snapshots for the whole sweep. A construction
         # timeout may interrupt a load; functools.cache only retains returns.
-        from functools import cache
+        from functools import cache, lru_cache
         capture_once = cache(native_capture_loader) if options.capture is not None else None
-        pair_once = cache(native_loader) if options.diagnostic_transformation_pair else None
+        # A long chain needs only the two neighboring plans in memory. Its
+        # byte digests establish continuity even if an older entry is evicted.
+        pair_cache = lru_cache(maxsize=3) if options.via else cache
+        pair_once = pair_cache(native_loader) if options.diagnostic_transformation_pair else None
         observation_once = cache(native_observation_loader) if native_observation_loader is not None else None
 
         @cache
@@ -200,9 +205,16 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         def context_once(before, after, digests):
             return context_proof(before, after, tuple(sorted(digests.items())))
 
-        def check(settings):
+        def direct(settings):
             return _check(settings, pair_once, capture_once, bundled, comparison_scope, observation_once,
                           context_once if native_context_prover is not None else None)
+
+        def check(settings):
+            code, result = direct(settings)
+            if (settings.via and result["status"] in {"UNKNOWN", "UNSUPPORTED"}
+                    and "native_structure_sha256" in result):
+                return _chain_proof(settings, result, pair_once, direct)
+            return code, result
 
         results = {}
         proof = None
@@ -251,6 +263,70 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
     stream = sys.stderr if verdict["status"] in {"INVALID_ARGUMENT", "UNSUPPORTED", "SOLVER_ERROR"} else sys.stdout
     print(json.dumps(verdict, sort_keys=True), file=stream)
     return code
+
+
+def _chain_proof(options, original, load, direct):
+    """Compose independent native pair proofs with the same input domain and observation."""
+    hashes = original["native_structure_sha256"]
+    paths = (options.before, *options.via, options.after)
+    pinned = {options.before: hashes["before"], options.after: hashes["after"]}
+    parameters, steps = {}, []
+    domain = None
+    observation = "bag_and_sequence"
+    local_fields = {"status", "proof_method", "observation_kind", "observation_source",
+                    "native_structure_sha256", "solver_row_bound"}
+    restrictions = {"table_row_bounds", "integer_ranges", "max_text_bytes", "key_row_bounds",
+                    "max_decimal_abs_sum", "functional_dependencies"}
+
+    def stopped(index, status, reason):
+        return 2, {**original, "chain_stopped": {"link": index, "status": status, "reason": reason}}
+
+    for index, (first, last) in enumerate(zip(paths, paths[1:]), 1):
+        try:
+            with _construction_deadline(options.construction_timeout_ms):
+                # A parameter may disappear from an intermediate plan and
+                # reappear with a conflicting declaration several links later.
+                for path in ((first, last) if index == 1 else (last,)):
+                    snapshot, digest = load(path)
+                    if pinned.setdefault(path, digest) != digest:
+                        return stopped(index, "UNKNOWN", "native plan bytes changed along the chain")
+                    if isinstance(snapshot, NativeContextBoundary) or snapshot.stage_graph is not None:
+                        return stopped(index, "UNSUPPORTED", "proof chains require decoded logical boundaries")
+                    for name, declaration in query_parameters(snapshot).items():
+                        if parameters.setdefault(name, declaration) != declaration:
+                            return stopped(index, "UNSUPPORTED", f"inconsistent declaration for parameter {name!r}")
+        except SnapshotError as error:
+            return stopped(index, "UNSUPPORTED", str(error))
+        except (_ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
+            return stopped(index, "UNKNOWN", str(error))
+        settings = argparse.Namespace(**{**vars(options), "before": first, "after": last})
+        _, link = direct(settings)
+        if link["status"] != "VERIFIED_BOUNDED":
+            # A counterexample on one edge can be cancelled by a later
+            # rewrite. Only the direct comparison supplies endpoint witnesses.
+            return stopped(index, link["status"], link.get("reason", "intermediate comparison did not prove"))
+        digest = link["native_structure_sha256"]
+        if digest != {"before": pinned[first], "after": pinned[last], "observation": hashes["observation"]}:
+            return stopped(index, "UNKNOWN", "native plan bytes changed along the chain")
+        common = {k: v for k, v in link.items() if k not in local_fields}
+        if domain is None:
+            domain = common
+        if (common != domain or any(k in original and v != original[k] for k, v in common.items())
+                or any(original.get(k) != common.get(k) for k in restrictions)):
+            return stopped(index, "UNKNOWN", "links use different proof domains")
+        kind = link.get("observation_kind")
+        if kind not in {"bag", "sequence", "bag_and_sequence"} or (
+                kind != "bag_and_sequence" and observation not in {kind, "bag_and_sequence"}):
+            return stopped(index, "UNKNOWN", "links use different result observations")
+        if kind != "bag_and_sequence":
+            observation = kind
+        steps.append({"before": digest["before"], "after": digest["after"], "observation_kind": kind,
+                      "proof_method": link.get("proof_method", "smt")})
+    expected = original.get("observation_kind")
+    if expected is not None and observation not in {expected, "bag_and_sequence"}:
+        return stopped(len(steps), "UNKNOWN", "chain does not cover the original observation")
+    return 0, {**domain, "status": "VERIFIED_BOUNDED", "proof_method": "native_pair_chain",
+               "observation_kind": observation, "native_structure_sha256": hashes, "proof_chain": steps}
 
 
 def _scalar_witness(options, results, load, check):

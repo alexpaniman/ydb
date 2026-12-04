@@ -332,6 +332,15 @@ python3 -m native_adapter verify before.json after.json --observation initial.js
   --row-bounds 2 1000000 1000000000000000000 --solver /path/to/z3
 ```
 
+To prove through saved logical intermediates, add one `--via PLAN` per
+intermediate in order. The command tries the direct pair first. If it is
+inconclusive, each link gets the same row bound, input restrictions,
+original observation and per-comparison timeouts. A composed result has
+`proof_method: native_pair_chain`. Its `proof_chain` lists the actual plan
+digests and the method and observation proved for each link. A failed
+link is recorded in `chain_stopped` alongside the direct verdict. Only
+the direct comparison can establish that the two endpoints differ.
+
 The command pins the admitted inputs and checks the largest bound first.
 Each transformation-pair result identifies the before, after and observation
 archives by digest once all three have loaded. A proof covers every database within its

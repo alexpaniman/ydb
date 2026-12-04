@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from .corpus import OfflineError, atomic_json, digest, fingerprint, load_corpus, read_json, relative_file, validate_case_artifacts
+from .corpus import OfflineError, atomic_json, digest, fingerprint, load_corpus, read_json, relative_file, validate_case_artifacts, via_roles
 
 
 MIB = 1 << 20
@@ -235,10 +235,28 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
             raise OfflineError("native pair verdict does not identify its input archives")
         if verdict.get("proof_method") == "native_archive_identity" and expected["before"] != expected["after"]:
             raise OfflineError("native archive identity requires identical input digests")
+    if verdict.get("proof_method") == "native_pair_chain" or "proof_chain" in verdict:
+        steps = verdict.get("proof_chain")
+        inputs = case["inputs"]
+        roles = via_roles(inputs)
+        if (case["scope"] != "native-pair" or not roles or status != "VERIFIED_BOUNDED"
+                or verdict.get("proof_method") != "native_pair_chain" or not isinstance(steps, list)
+                or len(steps) != len(roles) + 1):
+            raise OfflineError("invalid native proof chain for this case")
+        ordered = [inputs[k]["sha256"] for k in ("before", *roles, "after")]
+        for step, a, b in zip(steps, ordered, ordered[1:]):
+            if (not isinstance(step, dict) or step.get("before") != a or step.get("after") != b
+                    or step.get("observation_kind") not in {verdict.get("observation_kind"), "bag_and_sequence"}
+                    or not isinstance(step.get("proof_method"), str) or not step["proof_method"]
+                    or step["proof_method"] == "native_pair_chain"
+                    or (step.get("observation_kind") == "bag_and_sequence"
+                        and step["proof_method"] not in {"native_archive_identity", "native_expression_congruence"})
+                    or step["proof_method"] == "native_archive_identity" and a != b):
+                raise OfflineError("native proof chain does not match the saved archives and observation")
     if case["scope"] in {"pair", "native-pair"} and status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE"}:
         kinds = {"bag", "sequence"}
         if (case["scope"] == "native-pair" and status == "VERIFIED_BOUNDED"
-                and verdict.get("proof_method") in {"native_expression_congruence", "native_archive_identity"}):
+                and verdict.get("proof_method") in {"native_expression_congruence", "native_archive_identity", "native_pair_chain"}):
             kinds.add("bag_and_sequence")
         if verdict.get("observation_kind") not in kinds:
             raise OfflineError("pair proof does not establish its observation kind")
@@ -303,6 +321,9 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
                 arguments.append(f"--diagnostic-transformation-{case['scope']}")
             if case["scope"] in {"pair", "native-pair"}:
                 arguments.extend(("--diagnostic-observation-snapshot", str(relative_file(root, inputs["observation"]["path"]))))
+            if case["scope"] == "native-pair" and not emit_smt:
+                for role in via_roles(inputs):
+                    arguments.extend(("--via", str(relative_file(root, inputs[role]["path"]))))
         arguments.extend(("--solver", str(solver), "--rows", str(limits.rows),
                           "--timeout-ms", str(limits.solver_ms), "--construction-timeout-ms", str(limits.construction_ms)))
         if emit_smt:
