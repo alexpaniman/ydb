@@ -3135,3 +3135,51 @@ table proved in 0.95 s at 10¹⁸ and the projected SUM over a join in
 0.93 s. At two rows the previous verifier returned UNKNOWN in 6.67 s
 and 10.72 s respectively. These are medians of two fresh CLI processes
 per query, bound and revision.
+
+### Fixed benchmark boundary before physical rewrites
+
+The last logical stage is `Inline duplicated definitions` when channel
+spilling is disabled and `Pruning I` when it is enabled. Both precede
+`Physical rewrites I`. On verifier revision `d7f198586ee`, the offline
+checker compared each Initial snapshot directly with that last logical
+snapshot from the same prefix capture. The query set is the same 386
+queries used for the physical endpoint report. A query counts when
+every result slot proved under the Initial observation. The 386 queries
+have 389 slots.
+
+| Suite | Queries | All logical slots proved at 2 rows | All logical slots proved at 10¹⁸ rows |
+| --- | ---: | ---: | ---: |
+| JOB | 113 | 113 | 113 |
+| IMDB | 113 | 113 | 113 |
+| TPC-H | 22 | 22 | 22 |
+| ClickBench | 39 | 39 | 37 |
+| TPC-DS | 92 | 74 | 64 |
+| TPC-DS with spilling | 7 | 6 | 5 |
+| Total | 386 | 367 | 354 |
+
+At 10¹⁸ rows, 355 individual result slots proved. Of the 34 remaining
+slots, 14 proved at two rows and 20 returned UNKNOWN with a 4.5-second
+solver budget and a 12-second construction budget. Some physical
+comparisons can use specialized proofs unavailable for a pair of logical
+plans. The separate physical endpoint check proves 364 queries at 10¹⁸.
+For local regression checking, 872 of the 886 selected benchmark stage
+comparisons proved at two rows, three produced counterexamples, and
+eleven were inconclusive.
+
+### Duplicate lookup keys outside a correlated scalar's demand
+
+On four generated queries with a correlated scalar over a separate lookup
+table, two rows with the same non-NULL lookup key sufficed for a physical
+replay difference. With the outer tables empty, legacy returned an empty
+result for all four and new RBO raised PRECONDITION_FAILED for all four.
+With a qualifying outer row requesting a different key, legacy returned
+one row for the projections and zero for the filters. New RBO again
+raised the scalar-cardinality error. With just one lookup row both
+optimizers succeeded. When an outer row requested the duplicated key,
+both raised the error.
+
+With `--max-key-rows /Root/lookup:k=1`, all four complete physical
+endpoints prove at 10¹⁸ rows per table and the scalar diagnostic proves
+the Final count guard total. The bound applies per key. The comparison
+also checks the returned value and NULL matching on the actual inputs
+to the join. The unrestricted guard diagnostic finds replay candidates.
