@@ -19,7 +19,8 @@ _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
 def subquery_observation(before, after, after_schemas, row_bound):
     """Compare an equivalent relational form under the total bag algebra."""
-    for form in chain(grouped_scalar_filters(before), restricted_membership(before), domain_exists_filters(before)):
+    for form in chain(grouped_scalar_filters(before), restricted_membership(before), domain_exists_probes(before),
+                      membership_values(before, row_bound)):
         try:
             schemas = ValidatedPlan(form).schemas
         except SnapshotError:
@@ -743,32 +744,140 @@ def restricted_membership(validated):
     yield replace(snapshot, plan=replace(plan, nodes=(*plan.nodes, eligible, project, domain, members), subplans=(descriptor,)))
 
 
-def domain_exists_filters(validated):
+def membership_values(validated, row_bound):
+    """Compute SQL membership as a marker per match and NULL evidence per parameter tuple."""
+    snapshot = validated.snapshot
+    plan = snapshot.plan
+    if snapshot.stage_graph or snapshot.semantic_mode or len(plan.subplans) != 1:
+        return
+    sub, = plan.subplans
+    if (not isinstance(sub, InSubplan) or sub.bound_body or len(sub.consumers) != 1
+            or sub.lookup.type != sub.output.type or sub.lookup.type not in INTEGER_TYPES | STRING_TYPES
+            or not sub.nullable and (sub.output.nullable or sub.lookup.nullable)
+            or any(expr is not None and not _total_probe_expression(expr) for expr in (sub.predicate, sub.element))
+            or not sub.dependencies and (sub.predicate or sub.element)):
+        return
+    nodes = plan.node_map()
+    consumer = nodes[sub.consumers[0]]
+    if (not isinstance(consumer, (Filter, Project)) or not _bag_consumer(consumer)
+            or not _bag_observed_nodes(validated, nodes)[consumer.id]
+            or not _closed_probe_input(consumer.input, nodes, {}) or not _closed_probe_input(sub.root, nodes, {})):
+        return
+    outer = validated.schemas[consumer.input]
+    needle = sub.lookup.column
+    parameters = tuple(dict.fromkeys((*sub.dependencies, needle)))
+    if (not set(sub.dependencies).isdisjoint(validated.schemas[sub.root])
+            or any(outer[k].type not in INTEGER_TYPES | STRING_TYPES for k in parameters)):
+        return
+    if sub.nullable:
+        # Even with correlations, a parameter tuple sees at most the original
+        # inner rows. The NULL test below compares two exact Uint64 counts.
+        body_nodes = _plan_descendants(nodes, sub.root)
+        body = replace(snapshot, plan=replace(plan, root=sub.root, output=tuple(validated.schemas[sub.root]), subplans=(),
+                                              nodes=tuple(n for n in plan.nodes if n.id in body_nodes)))
+        maximum = input_cardinality_bound(body, sub.root, row_bound, validated.schemas)
+        if maximum is None or maximum >= 1 << 64:
+            return
+
+    def col(name):
+        return Expr("column", column=name)
+
+    def false_on_missing(optional):
+        branches = (optional, Expr("bound", depth=0), replace(_TRUE, value=False))
+        return Expr("if_present", branches, result_type=BOOL, nullable=False)
+
+    fresh = _fresh_names(validated)
+    names = {k: fresh("parameter") for k in parameters}
+    keys = tuple(names.values())
+    params = Project(fresh("parameters"), consumer.input, tuple(_projection(v, k) for k, v in names.items()), False)
+    domain = Aggregate(fresh("domain"), params.id, keys, (), "undefined", False)
+    steps = [params, domain]
+    if sub.dependencies:
+        # Evaluate the body once for each tuple that actually reaches the consumer.
+        # All copies of an equal tuple see the same total predicate and element.
+        eligible = Join(fresh("eligible"), domain.id, sub.root, "inner", (), _bind_inner(sub.predicate or _TRUE, names))
+        member = fresh("element")
+        element = _bind_inner(sub.element, names) if sub.element is not None else col(sub.output.column)
+        items = Project(fresh("elements"), eligible.id, (*(_projection(k, k) for k in keys), Projection(member, element)), False)
+        hits = Aggregate(fresh("hits"), items.id, (*keys, member), (), "undefined", False)
+        match_keys = tuple(JoinKey(k, v, outer[k].nullable) for k, v in names.items()) + (JoinKey(needle, member),)
+        steps.extend((eligible, items, hits))
+        counted, groups = hits.id, keys
+    else:
+        member = sub.output.column
+        key = names[needle]
+        matches = Join(fresh("matches"), domain.id, sub.root, "inner", (JoinKey(key, member),), _TRUE)
+        hits = Aggregate(fresh("hits"), matches.id, (key,), (), "undefined", False)
+        match_keys = (JoinKey(needle, key),)
+        steps.extend((matches, hits))
+        counted, groups = sub.root, ()
+
+    marker = fresh("matched")
+    marked = Project(fresh("mark"), hits.id, (*(_projection(k, k) for k in hits.keys), Projection(marker, _TRUE)), False)
+    attach = Join(fresh("attach"), consumer.input, marked.id, "left", match_keys, _TRUE)
+    steps.extend((marked, attach))
+    source = attach.id
+    result = false_on_missing(col(marker))
+    if sub.nullable:
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        unit, total, present = fresh("unit"), fresh("total"), fresh("nonnull")
+        count_columns = tuple(_projection(k, k) for k in (*groups, member)) + (Projection(unit, one),)
+        counts_input = Project(fresh("items"), counted, count_columns, False)
+        sizes = Aggregate(fresh("sizes"), counts_input.id, groups, (
+            AggregateTrait(member, "count", present, "Uint64", False, False, False),
+            AggregateTrait(unit, "count", total, "Uint64", False, False, False)), "undefined", False)
+        steps.extend((counts_input, sizes))
+        unknown = Expr("gt", (col(total), col(present)))
+        if groups:
+            # Missing groups have neither a NULL member nor any rows. Reattach
+            # with null-safe parameter equality even when the needle is NULL.
+            aliases = {k: fresh("group") for k in parameters}
+            has_null, has_rows = fresh("has_null"), fresh("has_rows")
+            flag_columns = tuple(_projection(aliases[k], names[k]) for k in parameters)
+            flags = Project(fresh("flags"), sizes.id, (*flag_columns, Projection(has_null, unknown), Projection(has_rows, _TRUE)), False)
+            lookup = tuple(JoinKey(k, v, True) for k, v in aliases.items())
+            stats = Join(fresh("with_sizes"), source, flags.id, "left", lookup, _TRUE)
+            unknown, nonempty = false_on_missing(col(has_null)), false_on_missing(col(has_rows))
+            steps.append(flags)
+        else:
+            # A keyless aggregate supplies one row even on empty input.
+            stats = Join(fresh("with_sizes"), source, sizes.id, "cross", (), _TRUE)
+            nonempty = Expr("gt", (col(total), replace(one, value=0)))
+        steps.append(stats)
+        source = stats.id
+        if sub.lookup.nullable:
+            # For these reflexive types x = x is TRUE for every present x.
+            missing = Expr("not", (false_on_missing(Expr("eq", (col(needle), col(needle)))),))
+            unknown = Expr("or", (unknown, Expr("and", (missing, nonempty))))
+        result = Expr("or", (result, Expr("and", (unknown, Expr("null", result_type=BOOL, nullable=True)))))
+    bound = Project(fresh("membership"), source, (*(_projection(k, k) for k in outer), Projection(sub.binding, result)), False)
+    steps.extend((bound, replace(consumer, input=bound.id)))
+    candidate = nodes | {n.id: n for n in steps}
+    yield _form(snapshot, candidate, _plan_descendants(candidate, plan.root), ())
+
+
+def domain_exists_probes(validated):
     """Reattach existence from one copy of each actual tuple of outer parameters."""
     snapshot = validated.snapshot
     plan = snapshot.plan
     if snapshot.stage_graph or snapshot.semantic_mode or len(plan.subplans) != 1:
         return
     sub, = plan.subplans
-    if not isinstance(sub, ExistsSubplan) or sub.predicate is None or not _total_probe_expression(sub.predicate):
+    if (not isinstance(sub, ExistsSubplan) or sub.predicate is None or not sub.dependencies or len(sub.consumers) != 1
+            or not _total_probe_expression(sub.predicate)):
         return
     nodes = plan.node_map()
     consumer = nodes[sub.consumers[0]]
-    if not isinstance(consumer, Filter):
+    if not isinstance(consumer, (Filter, Project)) or not _bag_consumer(consumer):
         return
     if not (_closed_probe_input(consumer.input, nodes, {}) and _closed_probe_input(sub.root, nodes, {})):
         return
     columns = validated.schemas[consumer.input]
     if any(columns[d].type not in INTEGER_TYPES | STRING_TYPES for d in sub.dependencies):
         return
-    terms = _conjuncts(consumer.predicate)
+    terms = _conjuncts(consumer.predicate) if isinstance(consumer, Filter) else ()
     uses = [term for term in terms if sub.binding in expression_columns(term)]
     binding = Expr("column", column=sub.binding)
-    if len(uses) != 1 or uses[0] not in (binding, Expr("not", (binding,))):
-        return
-    remaining = [term for term in terms if term != uses[0]]
-    if not all(map(_total_probe_expression, remaining)):
-        return
     fresh = _fresh_names(validated)
     names = {d: fresh("parameter") for d in sub.dependencies}
     keys = tuple(names.values())
@@ -778,10 +887,24 @@ def domain_exists_filters(validated):
     # Each outer tuple occurs in the domain, including tuples with NULLs.
     # A semijoin keeps every matching outer occurrence exactly once.
     attach_keys = tuple(JoinKey(d, k, columns[d].nullable) for d, k in names.items())
-    attach = Join(fresh("attach"), consumer.input, matched.id, "left_semi" if uses[0] == binding else "left_anti",
-                  attach_keys, _TRUE)
-    selected = replace(consumer, input=attach.id, predicate=_and(remaining))
-    candidate = nodes | {n.id: n for n in (domain_columns, domain, matched, attach, selected)}
+    steps = [domain_columns, domain, matched]
+    if len(uses) == 1 and uses[0] in (binding, Expr("not", (binding,))):
+        attach = Join(fresh("attach"), consumer.input, matched.id, "left_semi" if uses[0] == binding else "left_anti",
+                      attach_keys, _TRUE)
+        steps.extend((attach, replace(consumer, input=attach.id, predicate=_and([t for t in terms if t != uses[0]]))))
+    else:
+        if not _bag_observed_nodes(validated, nodes)[consumer.id]:
+            return
+        # A distinct set of matches lets each original occurrence reattach
+        # exactly once. Only the required TRUE marker becomes NULL on misses.
+        grouped = Aggregate(fresh("hits"), matched.id, keys, (), "undefined", False)
+        marker = fresh("present")
+        marked = Project(fresh("mark"), grouped.id, (*(_projection(k, k) for k in keys), Projection(marker, _TRUE)), False)
+        attach = Join(fresh("attach"), consumer.input, marked.id, "left", attach_keys, _TRUE)
+        hit = Expr("exists", (Expr("column", column=marker),))
+        probe = Project(fresh("probe"), attach.id, (*(_projection(k, k) for k in columns), Projection(sub.binding, hit)), False)
+        steps.extend((grouped, marked, attach, probe, replace(consumer, input=probe.id)))
+    candidate = nodes | {n.id: n for n in steps}
     yield _form(snapshot, candidate, _plan_descendants(candidate, plan.root), ())
 
 
