@@ -1,0 +1,263 @@
+"""Equality of logical operator DAGs modulo direct row-field projections."""
+
+from dataclasses import replace
+
+from .analysis import AnalysisError, analyze_validated
+from .ir import (
+    Aggregate, EmptySource, Expr, Filter, Join, Limit, Project, Scan, Sort, UnionAll, WINDOW_ROWS_KINDS,
+    expression_columns, plan_node_inputs,
+)
+from .logical_congruence import _PURE
+
+
+class _OutsideProjectionProof(Exception):
+    pass
+
+
+def _live_fields(context):
+    """Bound demand at forwarding maps, including every consumer of a shared stream."""
+    plan = context.snapshot.plan
+    needed = {key: set() for key in context.nodes}
+    needed[plan.root].update(plan.output)
+    # Validation builds a child's schema before the parent's. Count every
+    # computed definition as a potential consumer, even when its result is dead.
+    for key in reversed(context.schemas):
+        node = context.nodes[key]
+        live = needed[key]
+        if isinstance(node, Project):
+            source = needed[node.input]
+            for p in node.columns:
+                if p.expression.kind != "column" or p.output in live or p.error_on_null or p.require_at_most_one is not None:
+                    source.update(expression_columns(p.expression))
+                    if p.require_at_most_one is not None:
+                        source.add(p.require_at_most_one)
+        elif isinstance(node, (Filter, Sort, Limit)):
+            source = needed[node.input]
+            source.update(live)
+            if isinstance(node, Filter):
+                source.update(expression_columns(node.predicate))
+            elif isinstance(node, Sort):
+                source.update(k.column for k in node.order)
+        elif isinstance(node, Aggregate):
+            needed[node.input].update(node.keys)
+            needed[node.input].update(t.input for t in node.aggregates)
+        elif isinstance(node, Join):
+            uses = live | expression_columns(node.predicate)
+            needed[node.left].update(uses.intersection(context.schemas[node.left]))
+            needed[node.right].update(uses.intersection(context.schemas[node.right]))
+            needed[node.left].update(k.left for k in node.keys)
+            needed[node.right].update(k.right for k in node.keys)
+        elif isinstance(node, UnionAll):
+            for arm in node.inputs:
+                needed[arm.node].update(src for name, src in zip(node.output, arm.columns) if name in live)
+        elif not isinstance(node, (EmptySource, Scan)):
+            raise _OutsideProjectionProof
+    return needed
+
+
+def _order_hidden_by_sort(context):
+    """Find streams whose every use observes only the bag until a fresh full sort."""
+    hidden = set()
+    for key in reversed(context.schemas):
+        parents = context.parents[key]
+        if not parents or key == context.snapshot.plan.root:
+            continue
+        for parent in parents:
+            node = context.nodes[parent]
+            if isinstance(node, Sort) and node.phase == "undefined" and node.limit is None and node.order:
+                continue
+            if parent not in hidden or not isinstance(node, (Project, Filter, Join)):
+                break
+            if isinstance(node, Project):
+                effects = context.project_effects[parent]
+                # Rank counts preceding keys, giving every peer the same rank.
+                # A running or accumulating window can observe the visitation.
+                if effects.row_windows or effects.partition_windows:
+                    break
+        else:
+            hidden.add(key)
+    return hidden
+
+
+def _signature(context, intern):
+    """Match operator occurrences by input port, resolving column names at each use.
+
+    A shared producer has one site. Two equal-looking producers have two distinct
+    sites, with independent choices of order, peers and aggregate visitation.
+    """
+    records = []
+    layouts = []
+    seen = {}
+    window_names = {}
+    composite_joins = {}
+    # A direct one-to-one copy of a live field forwards the original input
+    # demand. Keep a map that can fan one partial input out to several lanes.
+    partial = set()
+    needed = None
+
+    def field(key, can_fail=False):
+        ident = intern(key)
+        if can_fail:
+            partial.add(ident)
+        return ident
+
+    def order(keys, columns):
+        return tuple((columns[k.column], replace(k, column="")) for k in keys)
+
+    def scalar(expr, columns):
+        if expr.kind == "column":
+            if expr != Expr("column", column=expr.column):
+                raise _OutsideProjectionProof
+            return columns[expr.column]
+        if (expr.column is not None or expr.window_input is not None or expr.partition_by is not None
+                or expr.order_by is not None or expr.window_name is not None
+                or expr.execution_order is not None or expr.window_frame is not None):
+            raise _OutsideProjectionProof
+        if expr.kind not in _PURE and expr.kind not in {"opaque", "text_call", "checked_concat"}:
+            raise _OutsideProjectionProof
+        args = tuple(scalar(arg, columns) for arg in expr.args)
+        checked = expr.kind == "checked_concat" or (
+            expr.kind == "text_call" and expr.fingerprint in {"Concat", "Unicode.ToUpper"})
+        return field(("expression", replace(expr, args=()), args), checked or any(v in partial for v in args))
+
+    def window(expr, columns):
+        # The input stream, its partition and the peer-order choices belong
+        # to this operator. Preserve name sharing and execution order.
+        if expr.args or expr.column is not None:
+            raise _OutsideProjectionProof
+        value = columns[expr.window_input] if expr.window_input is not None else None
+        partition = tuple(columns[n] for n in expr.partition_by)
+        keys = order(expr.order_by or (), columns)
+        name = None if expr.window_name is None else window_names.setdefault(expr.window_name, len(window_names))
+        constructor = replace(expr, window_input=None, partition_by=None, order_by=None, window_name=None)
+        return field(("window", constructor, value, partition, keys, name),
+                     value in partial or any(v in partial for v in partition) or any(v in partial for v, _ in keys))
+
+    def visit(key):
+        nonlocal needed
+        if key in seen:
+            return seen[key]
+        node = context.nodes[key]
+        children = [visit(k) for k in plan_node_inputs(node)]
+        ports = tuple(stream for stream, _ in children)
+        site = len(records)
+        inputs = children[0][1] if children else {}
+
+        if isinstance(node, EmptySource):
+            spec, columns = (), {}
+        elif isinstance(node, Scan):
+            if node.pushed_limit is not None:
+                raise _OutsideProjectionProof
+            columns = {c.output: field(("field", site, c.source)) for c in node.columns}
+            private = {c.output: field(("field", site, c.source)) for c in node.predicate_columns}
+            predicate = scalar(node.predicate, columns | private) if node.predicate is not None else None
+            spec = (node.table, node.storage, predicate, tuple(c.source for c in node.columns))
+        elif isinstance(node, Project):
+            columns, definitions, aliases, evaluation = {}, [], [], []
+            if needed is None and not partial.isdisjoint(inputs.values()):
+                needed = _live_fields(context)
+            for p in node.columns:
+                expr = p.expression
+                if node.logical_window and expr.kind in {"window_rank", "window_sum", "window_avg", *WINDOW_ROWS_KINDS}:
+                    value = window(expr, inputs)
+                else:
+                    value = scalar(expr, inputs)
+                count = inputs[p.require_at_most_one] if p.require_at_most_one is not None else None
+                checked = p.error_on_null or p.require_total or count is not None
+                if expr.kind == "column" and not checked:
+                    columns[p.output] = value
+                    aliases.append((p.output, expr.column))
+                    if value in partial and p.output in needed[key]:
+                        evaluation.append(("forward", value))
+                else:
+                    i = len(definitions)
+                    columns[p.output] = field(("definition", site, i), checked or value in partial)
+                    definitions.append((value, replace(context.schemas[key][p.output], name=""),
+                                        p.error_on_null, p.require_total, count))
+                    evaluation.append(("define", i))
+            layouts.append(tuple(aliases))
+            if not definitions and not node.logical_window and len(evaluation) == len(set(evaluation)):
+                seen[key] = ports[0], columns
+                return seen[key]
+            spec = (node.ordered, node.logical_window, tuple(definitions), tuple(evaluation))
+        elif isinstance(node, Filter):
+            spec, columns = (scalar(node.predicate, inputs),), inputs
+        elif isinstance(node, Limit):
+            spec, columns = (node.phase, node.count, node.offset, node.ensure_at_most_one), inputs
+        elif isinstance(node, Sort):
+            spec, columns = (node.phase, node.limit, order(node.order, inputs)), inputs
+        elif isinstance(node, Join):
+            left, right = (c for _, c in children)
+            # Even a shared scan supplies independent left and right row
+            # occurrences. Outer joins can NULL-extend one of these copies.
+            sides = [{name: field(("join field", site, side, v), v in partial) for name, v in source.items()}
+                     for side, source in enumerate((left, right))]
+            keys = tuple((left[k.left], right[k.right], k.equal_nulls) for k in node.keys)
+            combined = sides[0] | sides[1]
+            spec = (node.kind, keys, scalar(node.predicate, combined))
+            if node.kind == "inner" and len(keys) > 1:
+                composite_joins[site] = key
+            if node.kind in {"left_semi", "left_anti"}:
+                columns = sides[0]
+            elif node.kind in {"right_semi", "right_anti"}:
+                columns = sides[1]
+            else:
+                columns = combined
+        elif isinstance(node, Aggregate):
+            keys = tuple(inputs[name] for name in node.keys)
+            traits = tuple((inputs[t.input], replace(t, input="", output="")) for t in node.aggregates)
+            spec = (node.phase, node.distinct_all, keys, traits)
+            columns = {} if node.distinct_all else {
+                name: field(("group key", site, i), keys[i] in partial) for i, name in enumerate(node.keys)}
+            for i, trait in enumerate(node.aggregates):
+                # The only validated AggregateTrait.unwrap is the keyless
+                # Uint64 count-to-sum coalesce. Checked grouped results are
+                # represented by a separate Project.
+                columns[trait.output] = field(("aggregate", site, i), inputs[trait.input] in partial)
+        elif isinstance(node, UnionAll):
+            spec, columns = (node.ordered,), {}
+            for i, name in enumerate(node.output):
+                values = tuple(c[arm.columns[i]] for arm, (_, c) in zip(node.inputs, children))
+                columns[name] = field(("union field", site, values), not partial.isdisjoint(values))
+        else:
+            raise _OutsideProjectionProof
+
+        records.append((type(node), ports, spec))
+        seen[key] = site, columns
+        return seen[key]
+
+    stream, columns = visit(context.snapshot.plan.root)
+    outputs = tuple(columns[n] for n in context.snapshot.plan.output)
+    if composite_joins and not partial:
+        hidden = _order_hidden_by_sort(context)
+        for site, key in composite_joins.items():
+            if key in hidden:
+                op, ports, (kind, keys, predicate) = records[site]
+                # Hashing the same conjunction in another key order can change
+                # the visitation. Only forget it behind the checked full sort.
+                records[site] = (op, ports, (kind, "unordered conjunction", tuple(sorted(keys)), predicate))
+    return (records, stream, outputs), layouts
+
+
+def projected_observation(before, after):
+    """Return the common root observation when only row-field forwarding differs."""
+    left, right = before.snapshot, after.snapshot
+    if (left.stage_graph is not None or right.stage_graph is not None or left.plan.subplans or right.plan.subplans
+            or left.tables != right.tables or left.semantic_mode != right.semantic_mode
+            or left.unordered_result != right.unordered_result or before.output_schema != after.output_schema
+            or left.plan == right.plan):
+        return None
+    identifiers = {}
+
+    def intern(key):
+        return identifiers.setdefault(key, len(identifiers))
+
+    try:
+        context = analyze_validated(before)
+        first, left_layout = _signature(context, intern)
+        second, right_layout = _signature(analyze_validated(after), intern)
+        if left_layout != right_layout and first == second:
+            return "sequence" if context.logical_result_ordered() else "bag"
+    except (_OutsideProjectionProof, AnalysisError, KeyError, RecursionError):
+        pass
+    return None

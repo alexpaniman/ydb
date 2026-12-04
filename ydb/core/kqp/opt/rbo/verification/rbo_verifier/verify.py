@@ -822,6 +822,7 @@ def _build_problem(
     logical = None
     proof_method = None
     originals = before, after
+    original_validated = before_validated, after_validated
     if not separate_stage_choices and before.unordered_result:
         observed_order = False
     original_observed_order = observed_order
@@ -881,6 +882,18 @@ def _build_problem(
             problem = _native_context_problem(*originals, row_bound, timeout_ms, native_context_prover, observation)
             if problem is not None:
                 return problem
+        if (allow_logical_terminal and separate_stage_choices and boundary_observer is None
+                and comparison_observer is None and before_node_observer is None
+                and after_node_observer is None and after_edge_observer is None):
+            from .projection_congruence import projected_observation
+            observation = projected_observation(*original_validated)
+            if observation is not None:
+                # The certificate compares the original roots, including their
+                # ordering and LIMIT choices, even if a terminal was peeled above.
+                if original_observed_order is not None:
+                    observation = "sequence" if original_observed_order else "bag"
+                problem = _certified_problem(originals[0], row_bound, script, scalar, "logical_projection_congruence")
+                return replace(problem, observation_kind=observation)
         database_bound = row_bound
         if (allow_logical_terminal and separate_stage_choices and logical is None and observed_order is not True
                 and boundary_observer is None and (row_bound if isinstance(row_bound, int) else row_bound.default) > 1):
