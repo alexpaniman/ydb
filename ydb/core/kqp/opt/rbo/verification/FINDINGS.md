@@ -2323,3 +2323,42 @@ three have unresolved sort ties, and one reaches the construction limit.
 All 886 benchmark stage verdicts and all 386 whole-query endpoint verdicts
 matched the previous run. The three stage counterexamples remain TPC-DS Q6,
 Q14's second result and Q54 at filter pushdown.
+
+### Null-equal keys in CBO join plans
+
+The effective block-hash setting was enabled in all 359 archives that
+contained an unstaged join algorithm. Removing that one setting reproduced
+all 842 previous archive objects from 421 boundary positions across 64
+queries. All transformation histories matched.
+
+The offline verifier proved all 43 previously unresolved null-equal join
+comparisons at both bounds. Each compared different native plans. Of the
+43 changes, 25 were CBO optimizations and 18 were pruning events. All used
+logical bag congruence. A separate portable run reproduced all 43 at
+10¹⁸ rows per table with matching input, verifier and solver digests.
+Median time per proof, including process startup, was 1.23 seconds.
+
+| Maximum rows per table | Bounded proofs out of 1,727 | Unsupported | Inconclusive |
+|---:|---:|---:|---:|
+| 2 | 1,600 | 111 | 16 |
+| 10¹⁸ | 1,491 | 236 | 0 |
+
+The two-task SMT model proved the 12 nullable-key routing controls with
+per-key NULL matching. All three broken routing controls produced
+counterexamples. Disabling NULL matching on one selected join key in each
+of 22 distinct native queries produced four counterexamples at two rows per
+table and 18 bounded proofs. The four witnesses were in mutations of
+`Decorrelation-25`, `-43`, `-44` and `-54`. Both execution tests for
+`DecorrelationEqualNullsJoinKeys` passed. The 886 benchmark stage results
+and 386 whole-query endpoint results matched the preceding run.
+
+Nine additional SQL queries crossed EXISTS, NOT EXISTS and correlated MAX
+with three predicates. The predicates used a coalesced nullable key and a
+second equality, a nullable string under OR, and a nullable integer under
+OR with an outer-dependent range. The verifier proved 178 of 184 logical
+rule comparisons at two rows and 171 at 10¹⁸, including all six CBO events
+at both bounds. It proved six of the nine whole queries at two rows and
+two at 10¹⁸. The three MAX endpoints exposed a limitation in the verifier's
+correlated scalar predicate model. Four other endpoints reached the row
+construction limit at the larger bound. These generated inputs yielded no
+optimizer counterexamples.
