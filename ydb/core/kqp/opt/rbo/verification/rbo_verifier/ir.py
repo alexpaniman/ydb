@@ -4201,19 +4201,6 @@ def _node_expression_columns(node: PlanNode) -> frozenset[str]:
     return result
 
 
-def _is_exact_nested_subplan(owner: Subplan, nested: Subplan) -> bool:
-    """One closed IN root may consume a leaf scalar or a closed leaf IN.
-
-    A scalar's dependencies, if any, bind its immediate consumer row inside
-    that IN root, never the row testing membership in the enclosing query.
-    """
-
-    return (
-        isinstance(owner, InSubplan)
-        and isinstance(nested, (InSubplan, ScalarSubplan))
-    )
-
-
 def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
     """Validate references and types, returning every node's output schema."""
 
@@ -5004,6 +4991,21 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
         )
         for owner_binding, owner_nodes in subplan_nodes.items()
     }
+
+    def exact_nested_binding(owner, nested):
+        if isinstance(owner, InSubplan):
+            return isinstance(nested, (InSubplan, ScalarSubplan))
+        # A scalar invoked by the main plan may test a fixed inner bag.
+        # The lookup and predicate bind the immediate consumer's columns.
+        # No choice, error, capture or third invocation may enter via that bag.
+        return (isinstance(owner, ScalarSubplan) and all(c in main_nodes for c in owner.consumers)
+                and isinstance(nested, (InSubplan, ExistsSubplan)) and not nested.bound_body
+                and not nested_bindings_by_owner[nested.binding]
+                and (nested.predicate is None or _total_probe_expression(nested.predicate))
+                and _closed_probe_input(nested.root, nodes, virtual_columns))
+
+    nested_error = ("unsupported nested binding: IN accepts a leaf scalar or one-level IN, "
+                    "and a top-level scalar accepts a deterministic leaf IN or EXISTS")
     lateral_owned = set()
     free = {}
     if any(isinstance(node, (OuterBind, LateralApply)) for node in snapshot.plan.nodes):
@@ -5291,12 +5293,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             nested_bindings_by_owner[subplan.binding]
         ):
             nested = subplans_by_binding[nested_binding]
-            if not _is_exact_nested_subplan(subplan, nested):
-                _fail(
-                    f"{path}.root",
-                    "only a leaf scalar or a one-level closed IN "
-                    "binding may be consumed inside an IN subplan",
-                )
+            if not exact_nested_binding(subplan, nested):
+                _fail(f"{path}.root", nested_error)
             if (
                 isinstance(nested, InSubplan)
                 and nested_bindings_by_owner[nested.binding]
@@ -5331,12 +5329,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 )
             if owner_bindings:
                 owner = subplans_by_binding[owner_bindings[0]]
-                if not _is_exact_nested_subplan(owner, subplan):
-                    _fail(
-                        f"{path}.consumers",
-                        "only a leaf scalar or a one-level closed "
-                        "IN binding may be consumed inside an IN subplan",
-                    )
+                if not exact_nested_binding(owner, subplan):
+                    _fail(f"{path}.consumers", nested_error)
     for node_id, owners in outer_bind_owners.items():
         if len(owners) != 1:
             _fail(

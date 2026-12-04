@@ -141,6 +141,13 @@ and shared closed inputs. These checks can establish equality even when both
 sides can fail for the same input. A successful receipt records the requested
 bound and bag or sequence observation without constructing symbolic input rows.
 
+A scalar subquery invoked by the main plan may itself consume an IN or
+EXISTS probe over a closed, deterministic input bag. The probe reads its
+lookup and predicate fields from the current row inside the scalar body.
+All nested invocations share the row kernel's construction budget. The
+scalar result still follows the empty, singleton and excess-row cases
+independently for each demanded outer row.
+
 The `native_expression_congruence` proof compares the executable logical
 programs and permits closed scalar substitutions. It matches the operator graph, output fields, subplan
 consumers, expression sharing and lambda bindings. A changed value operand
