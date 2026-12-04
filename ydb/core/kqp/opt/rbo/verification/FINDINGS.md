@@ -2140,3 +2140,71 @@ correlated choices. Before the fix it returned a counterexample with keys
 the admission check for that correlation. The verifier now reports the
 unsupported fan-out. A fresh sort after rank passes admission. The regression
 exercises the ordinary transformation-pair entry point.
+
+## Projected expressions and subquery demand across logical rewrites
+
+The offline verifier now proves every captured change at three logical
+stages through 10¹⁸ rows per table. These comprise 162 `Early pruning`,
+163 `Inline definitions`, and 22 `Inline duplicated definitions` pairs.
+The same proof compares which value each operator actually consumes, including
+the outer parameters of scalar, EXISTS and IN subqueries and dependent joins.
+A shared aggregate, window or LIMIT retains its choice of rows and order.
+[Projection and subquery proof](native_adapter/README.md#logical-projection-congruence)
+
+| Maximum rows per table | Bounded proofs | Counterexamples | Inconclusive or above construction limit |
+|---:|---:|---:|---:|
+| 2 | 844 | 3 | 39 |
+| 1,000,000 | 757 | 3 | 126 |
+| 10¹⁸ | 741 | 3 | 142 |
+
+All 886 comparisons used the original before, after and observation archive
+digests. Compared with `fb5dd8692d2`, the gains are 14, 59 and 73 proofs
+at the respective bounds. At the largest bound, 64 additional pairs are
+TPC-DS, six are ClickBench and three are TPC-H. The three
+`Push filters before inlining` witnesses still distinguish success from error
+for TPC-DS Q6, the second result of Q14, and Q54. They apply at all three
+bounds. At two rows, every remaining inconclusive pair is TPC-DS.
+Importing all 73 new large-bound proofs into a fresh portable corpus and
+running them offline reproduced every verdict with matching archive digests.
+Median elapsed time per case was 1.74 seconds, including process startup and
+archive decoding.
+
+TPC-DS Q47 and Q57 also permute composite equijoin keys. The proof checks
+the paired columns and NULL-equality flags and follows every consumer up to a
+fresh full sort. RANK assigns the same rank to all peers. A LIMIT before the
+sort, an order-sensitive aggregate, or a second observable branch bypassing
+the sort prevents the key-permutation proof.
+
+On the separate set of 1,727 individual rule events, 1,215 proved at two
+rows and 1,118 proved at 10¹⁸. The latter covers all 1,035 earlier proofs
+and 83 additional events in the decorrelation and projected-subquery
+regressions. Of the 609 remaining events at that bound, 353 stopped at a Join
+with physical properties recorded as present and no stage ID. Those 295
+distinct archives carry a presence flag for the physical properties. The
+verifier would need the property values or a proof that they cannot affect
+this comparison. All 386 whole-query endpoint comparisons retained the same
+outcomes, including 372 proofs at one million rows and 364 at 10¹⁸.
+
+Changing a filter predicate, sort direction, LIMIT count or join-key NULL
+comparison in the 73 newly proved pairs produced 235 schema-valid
+mutations. The projection certificate refused all 235. On six TPC-DS pairs
+already provable at two rows, the end-to-end CLI time for the six checks
+averaged 9.67 seconds at `fb5dd8692d2` and 8.92 seconds with the new proof.
+The measurement used two alternating passes on one CPU, including archive
+decoding and process startup.
+
+A separate set of 120 generated comparisons covered ten join kinds with
+bag, filter, grouped, union, sorted and limited outputs. The certificate
+accepted all 60 field-forwarding controls and refused all 60 that selected
+the wrong payload field. With the certificate disabled, SMT produced 50
+proofs and 58 counterexamples at two rows per table. Ten positive controls
+and two mutants exceeded the solver deadline. Rechecking those 12 at one
+row gave ten proofs and two concrete counterexamples.
+
+The 142 remaining large-bound stage comparisons all reached the row
+construction ceiling. They include 29 filter pushdowns before inlining,
+27 `Logical rewrites II` pairs and 18 expansions of shared subtrees. In
+those 18 expansions the producer graph actually changes sharing. Duplicating
+a producer that chooses among tied rows can make the choices of its two
+consumers independent. A proof for such an expansion must account for the
+joint outcomes of all consumers.
