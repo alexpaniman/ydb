@@ -2848,3 +2848,35 @@ bound, all three Q14 and three Q58 stages proved, as did Q6's first
 logical rewrite. Q6's scalar inlining and Q54's scalar inlining and
 first logical rewrite still exceeded the explicit construction budget.
 The unrestricted benchmark totals exclude all ten conditional checks.
+
+### Moving expressions across a self-join and parsing dates in a pushed filter
+
+TPC-DS Q47 and Q57 both move rank arithmetic onto one input of a self-join
+in the **Push map elements** stage. The verifier tracks which join input
+supplies each operand. A total expression can move through a join on a side
+whose values the join preserves. Two ports of the same producer still denote
+independently selected rows. In a two-row SMT check, moving an expression
+to the wrong port changed the result. Computing a constant or a COALESCE
+default on the null-extended side of an outer join also changed the result.
+The original Q47 and Q57 stages now prove at 10¹⁸ rows per table, taking
+1.23 and 1.19 seconds respectively in fresh single-CPU CLI processes
+(median of two runs per case). Both already proved at one million rows.
+
+The supplementary query `UdfConstantFold-03.sql` compares a Date column
+with a parsed calendar date. The adapter checks the typed Parse factory
+and MakeDate call in both the YQL predicate and the pushed column-store
+kernel. It evaluates constant numeric year/month/day formats and represents
+a symbolic input string with a shared nullable function of the format and
+text. All twelve captured rule pairs, the initial-to-last-logical pair
+and the initial-to-final pair now prove at 10¹⁸. Changing the original
+predicate's date from 2023-10-20 to 2023-10-21 produced a concrete witness
+with one input row dated 2023-10-20.
+
+Of the 886 benchmark stages, 872 prove at two rows per table, 805 at one
+million and 794 at 10¹⁸. The three unrestricted TPC-DS filter-pushdown
+witnesses still reproduce. At 10¹⁸, 364 of 386 benchmark initial-to-final
+captures and 36 of 86 supplementary initial-to-last-logical captures prove.
+All 22 open benchmark endpoints and 36 of the 50 open supplementary logical
+endpoints reach the 4,096-candidate construction limit. Ten more of the
+latter stop at a cardinality guard or a window whose evaluation across an
+unstaged join needs a proof. The two endpoint sets cover different queries.
