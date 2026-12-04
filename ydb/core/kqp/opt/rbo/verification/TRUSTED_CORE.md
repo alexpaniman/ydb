@@ -347,11 +347,19 @@ choices. Reordered self-joins over these ports bind independent row
 occurrences even when both branches refer to one scan node.
 An observer requesting task
 values uses the explicit row evaluator, as does canonical SMT export.
-For a whole-partition Decimal SUM or AVG lowered to a grouped inner join,
-the verifier compares the two input bags projected onto every partition key
-and the aggregate argument. It requires a NULL-safe equality for each key,
-one matching summary per partition, the same aggregate state and finite
-sum and count bounds. These checks cover nullable partitions and repeated rows.
+For a whole-partition Decimal SUM or AVG lowered to a grouped lookup, the
+logical proof checks that both ports see the same rows, that the join tests
+every partition key, and that the grouped argument and accumulator match the
+window. Full reads of the same table and storage can supply different columns
+of those rows. Filtered or limited reads need independent justification. A
+nullable partition key requires NULL-safe equality. A global group attaches
+through a cross join. With a required argument, each detail row contributes
+to its own summary, so the checked Unwrap on that row succeeds. On empty
+input no such row exists. A separate physical proof can also compare the
+projected input bags of a NULL-safe keyed lookup. Bounds on the sum of
+absolute values rule out finite accumulator overflow. For AVG, the number
+of contributing rows in any partition must also fit Uint64. A unique key
+can bound each partition even when the table as a whole is much larger.
 
 At 16 or more table slots, each unique key uses one SMT DISTINCT over tuples.
 Present rows subject to the constraint have tag zero. Each absent or NULL-exempt
