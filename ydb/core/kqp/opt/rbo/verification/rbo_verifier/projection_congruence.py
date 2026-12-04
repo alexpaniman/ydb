@@ -147,6 +147,8 @@ def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
     # demand. Keep a map that can fan one partial input out to several lanes.
     partial = set()
     needed = None
+    constants = set()
+    join_sources = {}
 
     def field(key, can_fail=False):
         ident = intern(key)
@@ -156,6 +158,35 @@ def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
 
     def order(keys, columns):
         return tuple((columns[k.column], replace(k, column="")) for k in keys)
+
+    def join_field(port, value, present):
+        if present and value in constants:
+            return value
+        result = field(("join field", *port, value), value in partial)
+        if present and value not in partial:
+            join_sources[result] = port, value
+        return result
+
+    def total_expression(head, args):
+        # A total function of a single input row can run before or after a
+        # join which preserves that row's values. Keep the port even for a
+        # self-join. Peeling the ports at the use avoids expanding the input DAG.
+        ports = []
+        while args and join_sources:
+            sources = [join_sources.get(v) for v in args if v not in constants]
+            if not sources or sources[0] is None:
+                break
+            port = sources[0][0]
+            if any(s is None or s[0] != port for s in sources[1:]):
+                break
+            ports.append(port)
+            args = tuple(v if v in constants else join_sources[v][1] for v in args)
+        result = field(("expression", head, args))
+        if head.kind in {"literal", "null", "void", "parameter"} or args and all(v in constants for v in args):
+            constants.add(result)
+        for port in reversed(ports):
+            result = join_field(port, result, True)
+        return result
 
     def scalar(expr, columns):
         if expr.kind == "column":
@@ -173,7 +204,11 @@ def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
         # Changing the demand on its result would also need a totality contract.
         checked = (expr.kind in {"checked_concat", "opaque", "opaque_double", "text_call"}
                    or (expr.kind == "stable_pickle" and expr.source_type in STRING_TYPES))
-        return field(("expression", replace(expr, args=()), args), checked or any(v in partial for v in args))
+        head = replace(expr, args=())
+        can_fail = checked or not partial.isdisjoint(args)
+        if not can_fail and _total_at_site(head):
+            return total_expression(head, args)
+        return field(("expression", head, args), can_fail)
 
     def window(expr, columns):
         # The input stream, its partition and the peer-order choices belong
@@ -277,7 +312,7 @@ def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
                     aliases.append((p.output, expr.column))
                     if value in partial and p.output in needed[key]:
                         evaluation.append(("forward", value))
-                elif not checked and not input_can_fail and (expr.kind == "void" or _total_probe_expression(expr)):
+                elif not checked and not input_can_fail and _total_at_site(expr):
                     # The same expression on the same row has the same value.
                     # Dropping or duplicating it cannot raise an error. Field
                     # identities still distinguish both sides of an outer join.
@@ -335,7 +370,9 @@ def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
             left, right = (c for _, c in children)
             # Even a shared scan supplies independent left and right row
             # occurrences. Outer joins can NULL-extend one of these copies.
-            sides = [{name: field(("join field", site, side, v), v in partial) for name, v in source.items()}
+            present = (node.kind in {"inner", "cross", "left", "left_semi", "left_anti"},
+                       node.kind in {"inner", "cross", "right", "right_semi", "right_anti"})
+            sides = [{name: join_field((site, side), v, present[side]) for name, v in source.items()}
                      for side, source in enumerate((left, right))]
             keys = tuple((left[k.left], right[k.right], k.equal_nulls) for k in node.keys)
             combined = sides[0] | sides[1]

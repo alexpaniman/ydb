@@ -236,6 +236,52 @@ class ProjectionCongruenceTest(unittest.TestCase):
                                     changed if side == "right" else rhs, join), ("v",))
                 self.assertIsNone(proof(before, mutant))
 
+    def test_total_expression_follows_its_join_input(self):
+        table = replace(self.table, columns=(Column("v", "Uint64", True), *self.table.columns[1:]))
+        s = self.scan
+        left = project("left", s.id, ("lk", "n"), ("lv", "v"))
+        right = project("right", s.id, ("rk", "n"), ("rv", "v"))
+        join = Join("pairs", left.id, right.id, "inner", (JoinKey("lk", "rk"),), literal("Bool", True))
+
+        def form(*tail):
+            return Snapshot((table,), Plan((s, left, right, *tail), tail[-1].id, ("lv", "rv", "z"), ()))
+
+        def arithmetic(name):
+            plus = Expr("add", (col(name), literal("Uint64", 1)), result_type="Uint64", nullable=True)
+            return Projection("z", Expr("mul", (plus, literal("Uint64", 2)), result_type="Uint64", nullable=True))
+
+        def compute(source, fields, value):
+            return Project("compute", source.id, (*[Projection(f, col(f)) for f in fields], value), False)
+
+        def check(before, after, equal):
+            self.assertEqual(proof(before, after) is not None, equal)
+            if SOLVER:
+                raw = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
+                self.assertIsNone(raw.proof_method)
+                self.assertEqual(solve(raw, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED" if equal else "COUNTEREXAMPLE")
+
+        for kind in ("inner", "right"):
+            pairs = replace(join, kind=kind)
+            late = compute(pairs, ("lv", "rv"), arithmetic("rv"))
+            early = compute(right, ("rk", "rv"), arithmetic("rv"))
+            check(form(pairs, late), form(early, replace(pairs, right=early.id)), True)
+            wrong = compute(pairs, ("lv", "rv"), arithmetic("lv"))
+            check(form(pairs, wrong), form(early, replace(pairs, right=early.id)), False)
+
+        # A nonmatching left row sees NULL for every field computed on the
+        # right before the join, even a constant or a present default.
+        empty = Filter("empty", right.id, literal("Bool", False))
+        pairs = replace(join, kind="left", right=empty.id)
+        default = Expr("if_present", (col("rv"), Expr("bound", depth=0), literal("Uint64", 7)),
+                       result_type="Uint64", nullable=False)
+        for expr in (literal("Uint64", 7), default):
+            optional = Expr("if", (literal("Bool", True), expr, Expr("null", result_type="Uint64", nullable=True)),
+                            result_type="Uint64", nullable=True)
+            value = Projection("z", optional)
+            late = compute(pairs, ("lv", "rv"), value)
+            early = compute(empty, ("rk", "rv"), value)
+            check(form(empty, pairs, late), form(empty, early, replace(pairs, right=early.id)), False)
+
     def test_composite_join_key_permutation_must_reach_a_full_sort_on_every_path(self):
         s = self.scan
         left = project("left", s.id, ("a", "n"), ("b", "m"), ("x", "v"))
