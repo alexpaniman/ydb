@@ -447,18 +447,19 @@ class ScalarSubplan:
 
 @dataclass(frozen=True, slots=True)
 class ExistsSubplan:
-    """EXISTS over a closed input, with an optional predicate bound per outer row."""
+    """Existence in a closed input, lifted predicate, or parameterized body."""
 
     binding: str
     root: str
     predicate: Expr | None
     dependencies: tuple[str, ...]
     consumers: tuple[str, ...]
+    bound_body: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class InSubplan:
-    """Membership in a closed inner bag, optionally filtered per outer row."""
+    """SQL membership over the inner rows selected for each consumer row."""
 
     binding: str
     root: str
@@ -469,9 +470,15 @@ class InSubplan:
     dependencies: tuple[str, ...] = ()
     predicate: Expr | None = None
     element: Expr | None = None
+    bound_body: bool = False
 
 
 Subplan: TypeAlias = ScalarSubplan | ExistsSubplan | InSubplan
+
+
+def has_bound_body(subplan: Subplan) -> bool:
+    """Whether the relational root itself needs the current outer row."""
+    return bool(subplan.dependencies) if isinstance(subplan, ScalarSubplan) else subplan.bound_body
 
 
 @dataclass(frozen=True, slots=True)
@@ -1819,7 +1826,10 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
     }[kind]
     if kind == "in":
         variant_keys.update(obj.keys() & {"predicate", "element"})
+    if kind != "scalar":
+        variant_keys.update(obj.keys() & {"bound_body"})
     _keys(obj, common_keys | variant_keys, path)
+    bound_body = _bool(obj.get("bound_body", False), f"{path}.bound_body")
     binding = _string(obj["binding"], f"{path}.binding")
     root = _string(obj["root"], f"{path}.root")
     scalar_type = _scalar_type(obj["type"], f"{path}.type")
@@ -1863,7 +1873,7 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
         predicate = obj.get("predicate")
         if "element" in obj and predicate is None:
             _fail(f"{path}.element", "an explicit IN element requires a correlated predicate")
-        if dependencies and predicate is None:
+        if dependencies and predicate is None and not bound_body:
             _fail(f"{path}.dependencies", "IN binding must be uncorrelated without a correlation predicate")
         if predicate is not None and not dependencies:
             _fail(f"{path}.dependencies", "correlated IN predicate requires outer dependencies")
@@ -1890,6 +1900,7 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
             binding=binding,
             root=root,
             lookup=lookup,
+            bound_body=bound_body,
             dependencies=dependencies,
             predicate=_parse_expr(predicate, f"{path}.predicate") if predicate is not None else None,
             element=_parse_expr(obj["element"], f"{path}.element") if "element" in obj else None,
@@ -1906,12 +1917,13 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
         if obj["predicate"] is None
         else _parse_expr(obj["predicate"], f"{path}.predicate")
     )
-    if bool(dependencies) != (predicate is not None):
+    if bool(dependencies) != (bound_body or predicate is not None):
         _fail(
             f"{path}.predicate",
             "must be present exactly when EXISTS is correlated",
         )
     return ExistsSubplan(
+        bound_body=bound_body,
         binding=binding,
         root=root,
         predicate=predicate,
@@ -4298,9 +4310,16 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             _fail(f"{path}.consumers", "subplan binding is unused")
         _unique(subplan.consumers, f"{path}.consumers")
 
+        if isinstance(subplan, (ExistsSubplan, InSubplan)) and type(subplan.bound_body) is not bool:
+            _fail(f"{path}.bound_body", "expected a Boolean")
+        if isinstance(subplan, (ExistsSubplan, InSubplan)) and subplan.bound_body:
+            if not subplan.dependencies or subplan.predicate is not None or (
+                isinstance(subplan, InSubplan) and subplan.element is not None
+            ):
+                _fail(path, "a bound Boolean body requires dependencies and owns its predicate and output")
         if isinstance(subplan, ExistsSubplan):
             _unique(subplan.dependencies, f"{path}.dependencies")
-            if bool(subplan.dependencies) != (subplan.predicate is not None):
+            if bool(subplan.dependencies) != (subplan.bound_body or subplan.predicate is not None):
                 _fail(
                     f"{path}.predicate",
                     "must be present exactly when EXISTS is correlated",
@@ -4318,7 +4337,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     "a correlated scalar binding must have exactly one consumer",
                 )
         elif isinstance(subplan, InSubplan):
-            if bool(subplan.dependencies) != (subplan.predicate is not None) or (
+            _unique(subplan.dependencies, f"{path}.dependencies")
+            if bool(subplan.dependencies) != (subplan.bound_body or subplan.predicate is not None) or (
                 subplan.element is not None and subplan.predicate is None
             ):
                 _fail(f"{path}.predicate", "correlated IN requires its outer dependencies and predicate together")
@@ -5038,7 +5058,28 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
     for index, subplan in enumerate(snapshot.plan.subplans):
         path = f"snapshot.plan.subplans[{index}]"
         schema = subplan_schemas[subplan.binding]
-        if isinstance(subplan, ExistsSubplan) and free.get(subplan.root):
+        if has_bound_body(subplan):
+            binds = [nodes[i] for i in free.get(subplan.root, ())]
+            label = "scalar" if isinstance(subplan, ScalarSubplan) else "Boolean"
+            if {b.dependency for b in binds} != set(subplan.dependencies):
+                _fail(f"{path}.dependencies", f"correlated {label} dependency disagrees with outer_bind")
+            consumer = nodes[subplan.consumers[0]]
+            outer_schema = schemas[consumer.input]
+            for bind in binds:
+                assert isinstance(bind, OuterBind)
+                outer_bind_owners[bind.id].append(subplan.binding)
+                if bind.id in main_nodes:
+                    _fail(f"node {bind.id!r}", "outer_bind may not be reachable from the main plan")
+                if bind.dependency not in outer_schema:
+                    _fail(f"{path}.dependencies", f"outer column {bind.dependency!r} is not available to the consumer")
+                if outer_schema[bind.dependency] != Column(bind.dependency, bind.type, bind.nullable):
+                    _fail(f"{path}.dependencies", "outer_bind type or nullability disagrees with its consumer input")
+            if any(free[i] and isinstance(nodes[i], (Aggregate, Limit, Sort)) and nodes[i].phase != "undefined"
+                   for i in subplan_nodes[subplan.binding]):
+                _fail(f"{path}.root", f"correlated {label} operators require undefined logical phases")
+        elif isinstance(subplan, ScalarSubplan) and free.get(subplan.root):
+            _fail(f"{path}.root", "an uncorrelated scalar root may not contain outer_bind")
+        elif isinstance(subplan, ExistsSubplan) and free.get(subplan.root):
             _fail(f"{path}.root", "scalar outer_bind escapes into an EXISTS subplan")
         if (
             isinstance(subplan, ExistsSubplan)
@@ -5093,57 +5134,6 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     f"{path}.output",
                     "declared scalar output schema does not match its root",
                 )
-            outer_binds = tuple(nodes[node_id] for node_id in free.get(subplan.root, ()))
-            if not subplan.dependencies:
-                if outer_binds:
-                    _fail(
-                        f"{path}.root",
-                        "an uncorrelated scalar root may not contain outer_bind",
-                    )
-            else:
-                for outer_bind in outer_binds:
-                    assert isinstance(outer_bind, OuterBind)
-                    outer_bind_owners[outer_bind.id].append(subplan.binding)
-                    if outer_bind.id in main_nodes:
-                        _fail(
-                            f"node {outer_bind.id!r}",
-                            "outer_bind may not be reachable from the main plan",
-                        )
-                if {bind.dependency for bind in outer_binds} != set(subplan.dependencies):
-                    _fail(
-                        f"{path}.dependencies",
-                        "correlated scalar dependency disagrees with outer_bind",
-                    )
-
-                # Evaluate the captured logical body under each outer binding.
-                # Scalarization counts its result rows after all its operators.
-                if any(free[i] and isinstance(nodes[i], (Aggregate, Limit, Sort)) and nodes[i].phase != "undefined"
-                       for i in subplan_nodes[subplan.binding]):
-                    _fail(f"{path}.root", "correlated scalar operators require undefined logical phases")
-
-                consumer = nodes[subplan.consumers[0]]
-                assert isinstance(consumer, (Project, Filter))
-                outer_schema = schemas[consumer.input]
-                for outer_bind in outer_binds:
-                    dependency = outer_bind.dependency
-                    outer_column = outer_schema.get(dependency)
-                    if outer_column is None:
-                        _fail(
-                            f"{path}.dependencies",
-                            f"outer column {dependency!r} is not available to the consumer",
-                        )
-                    declared_dependency = Column(
-                        dependency, outer_bind.type, outer_bind.nullable,
-                    )
-                    if outer_column != declared_dependency:
-                        _fail(
-                            f"{path}.dependencies",
-                            "outer_bind type or nullability disagrees with its consumer input",
-                        )
-
-                # The invocation supplies these typed values at the binds.
-                # All subsequent expression and aggregate inputs were checked
-                # in their respective schemas, including projection shadowing.
         elif isinstance(subplan, ExistsSubplan):
             if subplan.predicate is not None:
                 assert subplan.dependencies
@@ -5239,7 +5229,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     f"{path}.output",
                     "declared IN output schema does not match its root",
                 )
-            if free.get(subplan.root):
+            if not subplan.bound_body and free.get(subplan.root):
                 _fail(
                     f"{path}.root",
                     "an uncorrelated IN root may not contain outer_bind",
@@ -5249,7 +5239,6 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             assert isinstance(consumer, (Project, Filter))
             outer_schema = schemas[consumer.input]
             if subplan.predicate is not None:
-                _unique(subplan.dependencies, f"{path}.dependencies")
                 # A closed deterministic bag is the same input for each probe.
                 # A limit, a throwing projection or a nested binding could require a
                 # fresh outcome for each consumer row and may not be shared this way.
@@ -5352,7 +5341,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
         if len(owners) != 1:
             _fail(
                 f"node {node_id!r}",
-                "outer_bind must belong to exactly one correlated scalar root",
+                "outer_bind must belong to exactly one correlated subplan root",
             )
     average_state_carriers = _validate_average_state_dataflow(
         snapshot,

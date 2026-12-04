@@ -157,6 +157,7 @@ def _signature(context, intern):
         if isinstance(subplan, ScalarSubplan):
             result = subplan.output
             return (*spec, inner[result.column], result.type, result.nullable)
+        spec += (subplan.bound_body,)
         predicate, element = None, None
         if subplan.predicate is not None:
             # One scan may supply both rows of a correlated membership test.
@@ -327,13 +328,13 @@ def _signature(context, intern):
     return (records, stream, outputs), layouts
 
 
-def projected_observation(before, after):
+def projected_observation(before, after, *, require_layout_change=True):
     """Return the common observation when projected field computations match at their uses."""
     left, right = before.snapshot, after.snapshot
     if (left.stage_graph is not None or right.stage_graph is not None
             or left.tables != right.tables or left.semantic_mode != right.semantic_mode
             or left.unordered_result != right.unordered_result or before.output_schema != after.output_schema
-            or left.plan == right.plan):
+            or (require_layout_change and left.plan == right.plan)):
         return None
     identifiers = {}
 
@@ -344,7 +345,7 @@ def projected_observation(before, after):
         context = analyze_validated(before)
         first, left_layout = _signature(context, intern)
         second, right_layout = _signature(analyze_validated(after), intern)
-        if left_layout != right_layout and first == second:
+        if first == second and (not require_layout_change or left_layout != right_layout):
             return "sequence" if context.logical_result_ordered() else "bag"
     except (_OutsideProjectionProof, AnalysisError, KeyError, RecursionError):
         pass

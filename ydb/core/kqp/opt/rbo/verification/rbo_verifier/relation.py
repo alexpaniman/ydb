@@ -43,6 +43,7 @@ from .ir import (
     UnionAll,
     UniqueKey,
     expression_columns,
+    has_bound_body,
 )
 from .scalar import (
     DecimalAverageState,
@@ -275,7 +276,7 @@ class _CorrelatedPairBudget:
         self.count += count
         _require_relation_row_pairs(
             self.count,
-            "correlated scalar evaluation",
+            "correlated subplan evaluation",
         )
 
 
@@ -653,7 +654,7 @@ class Evaluator:
         self.observed_nodes: set[str] = set()
         self.subplans_by_consumer = _context.subplans_by_consumer
         self.subplan_families: dict[str, SubplanFamily] = {}
-        self.scalar_outer_binds = _context.scalar_outer_binds
+        self.subplan_outer_binds = _context.subplan_outer_binds
         self._correlated_pair_budget = (
             _correlated_pair_budget
             if _correlated_pair_budget is not None
@@ -2139,20 +2140,13 @@ class Evaluator:
                 ),
             )
 
-        correlated_scalars = tuple(
-            subplan
-            for subplan in subplans
-            if (
-                isinstance(subplan, ScalarSubplan)
-                and subplan.dependencies
-            )
-        )
+        bound_subplans = tuple(subplan for subplan in subplans if has_bound_body(subplan))
         # These roots are closed and may be shared across outer rows.  An
         # EXISTS predicate can still correlate the shared root with each row.
         closed_subplans = tuple(
             subplan
             for subplan in subplans
-            if subplan not in correlated_scalars
+            if subplan not in bound_subplans
         )
         binding_families: list[SubplanFamily] = []
         for subplan in closed_subplans:
@@ -2170,8 +2164,8 @@ class Evaluator:
             correlated_errors: list[smt.Term] = []
             enabled = [outcome.enabled]
             choices = []
-            for subplan in correlated_scalars:
-                invocations = self._evaluate_correlated_scalar_rows(
+            for subplan in bound_subplans:
+                invocations = self._evaluate_bound_subplan_rows(
                     subplan,
                     outcome.relation,
                     outer_outcome_index,
@@ -2423,17 +2417,20 @@ class Evaluator:
         choices = (BoundedChoice(selector, len(alternatives)), *(c for o in alternatives for c in o.choices))
         return selections, possible, choices
 
-    def _evaluate_correlated_scalar_rows(
+    def _evaluate_bound_subplan_rows(
         self,
-        subplan: ScalarSubplan,
+        subplan: Subplan,
         outer: Relation,
         outer_outcome_index: int,
         outer_outcome_enabled: smt.Term,
     ) -> Iterator[tuple[Value, smt.Term, smt.Term, tuple[BoundedChoice, ...]]]:
-        outer_binds = self.scalar_outer_binds[subplan.binding]
+        scalar_body = isinstance(subplan, ScalarSubplan)
+        result_type = subplan.output.type if scalar_body else BOOL
+        scope_kind = "correlated_scalar" if scalar_body else "correlated_boolean"
+        outer_binds = self.subplan_outer_binds[subplan.binding]
         shared = {}
         closed_rows = 0
-        for node_id in self._context.scalar_closed_inputs[subplan.binding]:
+        for node_id in self._context.subplan_closed_inputs[subplan.binding]:
             family = self.node(node_id)
             outcome = self._deterministic_correlated_outcome(subplan, family.outcomes, "closed input")
             shared[node_id] = family
@@ -2441,7 +2438,7 @@ class Evaluator:
         self._correlated_pair_budget.charge(len(outer.rows) * max(1, closed_rows))
         for row_index, outer_row in enumerate(outer.rows):
             if outer_row.present == smt.FALSE:
-                yield self.scalar.null(subplan.output.type), smt.TRUE, smt.FALSE, ()
+                yield self.scalar.null(result_type), smt.TRUE, smt.FALSE, ()
                 continue
             assert subplan.dependencies
             child = Evaluator(
@@ -2450,7 +2447,7 @@ class Evaluator:
                 self.scalar,
                 node_overrides=shared,
                 choice_scope=(
-                    f"{self.choice_scope}:correlated_scalar:"
+                    f"{self.choice_scope}:{scope_kind}:"
                     f"{subplan.binding}:outcome:{outer_outcome_index}:"
                     f"row:{row_index}"
                 ),
@@ -2470,17 +2467,18 @@ class Evaluator:
                 _correlated_pair_budget=self._correlated_pair_budget,
                 _boolean_subplan_pair_budget=self._boolean_subplan_pair_budget,
             )
-            scalar_family = self._scalarize_subplan(
-                subplan,
-                child.node(subplan.root),
-            )
-            alternatives = scalar_family.outcomes
+            body = child.node(subplan.root)
+            if scalar_body:
+                alternatives = self._scalarize_subplan(subplan, body).outcomes
+            else:
+                self._boolean_subplan_pair_budget.charge(sum(len(o.relation.rows) for o in body.outcomes))
+                alternatives = tuple(SubplanOutcome(o, smt.FALSE) for o in body.outcomes)
             selections, possible, choices = child._invocation_choices(tuple(a.outcome for a in alternatives))
-            value = self.scalar.null(subplan.output.type)
+            value = self.scalar.null(result_type)
             errors = []
             for selected, alternative in zip(selections, alternatives):
                 outcome = alternative.outcome
-                candidate = outcome.relation.rows[0].values[subplan.binding]
+                candidate = self._subplan_value(subplan, outer_row, outcome.relation)
                 value = candidate if selected == smt.TRUE else self._select_value(selected, candidate, value)
                 errors.append(smt.and_(selected, smt.or_(outcome.error, alternative.cardinality_error)))
             yield (value, smt.or_(smt.not_(outer_row.present), possible),
@@ -2522,7 +2520,7 @@ class Evaluator:
 
     @staticmethod
     def _deterministic_correlated_outcome(
-        subplan: ScalarSubplan,
+        subplan: Subplan,
         outcomes: tuple[Outcome, ...],
         description: str,
     ) -> Outcome:
@@ -2532,8 +2530,9 @@ class Evaluator:
             or outcomes[0].decisions
             or outcomes[0].choices
         ):
+            kind = "scalar" if isinstance(subplan, ScalarSubplan) else "Boolean"
             raise RelationError(
-                f"correlated scalar subplan {subplan.binding!r} "
+                f"correlated {kind} subplan {subplan.binding!r} "
                 f"{description} has per-invocation relational choices"
             )
         return outcomes[0]

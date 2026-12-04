@@ -653,26 +653,21 @@ def _scope_json(scope: str) -> dict[str, Any]:
         return {"kind": "logical"}
     invocation, separator, row = scope.rpartition(":row:")
     if separator and row.isdigit():
-        parent, marker, invocation_id = invocation.partition(
-            ":correlated_scalar:"
-        )
-        binding, outcome_separator, outer_outcome = invocation_id.rpartition(
-            ":outcome:"
-        )
-        if (
-            marker
-            and parent
-            and binding
-            and outcome_separator
-            and outer_outcome.isdigit()
-        ):
-            return {
-                "kind": "correlated_scalar_invocation",
-                "parent": _scope_json(parent),
-                "binding": binding,
-                "outer_outcome": int(outer_outcome),
-                "row": int(row),
-            }
+        # Parse the innermost invocation first when a Boolean body itself
+        # consumes a scalar subplan.
+        for kind in ("correlated_scalar", "correlated_boolean"):
+            parent, marker, invocation_id = invocation.rpartition(f":{kind}:")
+            if not marker or not parent or ":row:" in invocation_id:
+                continue
+            binding, outcome_separator, outer_outcome = invocation_id.rpartition(":outcome:")
+            if binding and outcome_separator and outer_outcome.isdigit():
+                return {
+                    "kind": f"{kind}_invocation",
+                    "parent": _scope_json(parent),
+                    "binding": binding,
+                    "outer_outcome": int(outer_outcome),
+                    "row": int(row),
+                }
     if scope.startswith("stage:"):
         stage, separator, task = scope[len("stage:") :].rpartition(":task:")
         if separator and stage and task.isdigit():

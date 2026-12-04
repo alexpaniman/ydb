@@ -112,7 +112,7 @@ def _validate_window_subplan_separation(
     if allow_closed_in_rank and len(owners) == 1 and project.id not in main:
         owner, region = owners[0]
         if (
-            isinstance(owner, InSubplan)
+            isinstance(owner, InSubplan) and not owner.bound_body
             and all(consumer in main for consumer in owner.consumers)
             and not any(
                 consumer in region

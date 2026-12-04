@@ -8,7 +8,7 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
-    _expand_lateral_joins, domain_exists_filters, grouped_scalar_filters, restricted_membership, singleton_scalar_lookups,
+    _expand_lateral_joins, correlated_bag_observation, domain_exists_filters, grouped_scalar_filters, restricted_membership, singleton_scalar_lookups,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, Plan, Project, Projection,
@@ -21,7 +21,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, verify
 from .test_join import SOLVER, _snapshot
-from .test_subplans import _correlated_scalar_snapshot, _exists_snapshot, _in_snapshot, _lower_in_snapshot
+from .test_subplans import _bound_boolean_snapshot, _correlated_scalar_snapshot, _exists_snapshot, _in_snapshot, _lower_in_snapshot
 from .test_union_all_variadic import _snapshot as union_spec
 from .test_verify import scalar_subplan_inline_snapshot
 from .test_window_rank import _snapshot as rank_spec
@@ -69,6 +69,65 @@ def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=Fa
 
 
 class LogicalCongruenceTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_boolean_probe_domain_requires_complete_keys_and_compatible_choices(self):
+        def plans(kind, *, limited=False, unique=False, strict=False, null_match=False):
+            raw = _bound_boolean_snapshot(kind, limited=limited)
+            if unique:
+                raw["schema"]["tables"][0]["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
+            plan = raw["plan"]
+            plan["output"] = ["outer.k"]
+            plan["nodes"][1] = {"id": "main_project", "op": "filter", "input": "outer_scan",
+                                "predicate": {"kind": "column", "column": plan["subplans"][0]["binding"]}}
+            left = parse_snapshot(raw)
+            nodes = left.plan.node_map()
+            sub, = left.plan.subplans
+            parameter = Project("p", "outer_scan", (Projection("param", Expr("column", column="outer.k")),), True)
+            domain = Aggregate("d", parameter.id, ("param",), (), "undefined", False)
+            bind = replace(nodes["outer_bind"], dependency="param", output="outer.k")
+            apply = LateralApply("body", domain.id, sub.root, ((bind.id, "param"),))
+            keys = (JoinKey("outer.k", "param", not strict),)
+            if kind == "in":
+                keys += (JoinKey("outer.k", "inner.v", null_match),)
+            probe = Join("probe", "outer_scan", apply.id, "left_semi", keys,
+                         Expr("literal", result_type="Bool", nullable=False, value=True))
+            right = replace(left, plan=Plan(tuple(n for n in left.plan.nodes if n.id not in {"main_project", bind.id})
+                                            + (bind, parameter, domain, apply, probe), probe.id, left.plan.output, ()))
+            return left, right
+
+        for kind, options, equivalent in (
+            ("exists", {}, True), ("in", {}, True), ("exists", {"strict": True}, False),
+            ("in", {"null_match": True}, False), ("in", {"limited": True, "unique": True}, True),
+            ("in", {"limited": True}, False),
+        ):
+            with self.subTest(kind=kind, options=options):
+                left, right = plans(kind, **options)
+                proof = correlated_bag_observation(ValidatedPlan(left), ValidatedPlan(right), 10**18)
+                self.assertEqual(proof, "bag" if equivalent else None)
+                if options.get("limited"):
+                    # Enumerate both result families on the same small database.
+                    # Equal outer keys can independently keep zero, one or two
+                    # rows before the fold. A shared lookup keeps zero or two.
+                    from .test_subplans import _correlated_constants, _enabled_outcomes, _ground
+                    from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation, scalar, smt
+                    def counts(snapshot, outer):
+                        script = smt.Script()
+                        db = relation.Database(snapshot, 2, script)
+                        family = relation.Evaluator(snapshot, db, scalar.Encoder(script)).root()
+                        values = _correlated_constants(db, outer, ((2, 2), (2, None)))
+                        outcomes = _enabled_outcomes(family, values)
+                        self.assertTrue(all(not _ground(o.error, env) for o, env in outcomes))
+                        return {sum(_ground(row.present, env) for row in o.relation.rows) for o, env in outcomes}
+
+                    unique = options.get("unique", False)
+                    outer = (1, 2) if unique else (2, 2)
+                    self.assertEqual(counts(left, outer), {0, 1} if unique else {0, 1, 2})
+                    self.assertEqual(counts(right, outer), {0, 1} if unique else {0, 2})
+                    continue
+                raw = build_logical_kernel_problem_for_tests(left, right, 2, 10000)
+                self.assertIsNone(raw.proof_method)
+                self.assertEqual(solve(raw, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED" if equivalent else "COUNTEREXAMPLE")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_row_local_filter_equivalence_lifts_from_one_row(self):
         table = Table("items", (Column("x", "Int32", True),), ())

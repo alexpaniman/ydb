@@ -24,7 +24,7 @@ from .types import (
 )
 from .ir import (
     Aggregate, AggregateTrait, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project,
-    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _conjuncts, _disjuncts, _plan_descendants, checked_concat_corridor, expression_columns,
+    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _conjuncts, _disjuncts, _plan_descendants, checked_concat_corridor, expression_columns, has_bound_body,
 )
 
 
@@ -472,7 +472,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     singleton_counts = set()
     bindings = defaultdict(list)
     for subplan in snapshot.plan.subplans:
-        if isinstance(subplan, ScalarSubplan) and subplan.dependencies:
+        if has_bound_body(subplan):
             raise _OutsideAlgebra
         # A projected scalar can be shared across many outer rows. Its value
         # must be deterministic before replacing the binding with a product.

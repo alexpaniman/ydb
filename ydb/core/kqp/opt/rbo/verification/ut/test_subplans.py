@@ -1552,6 +1552,74 @@ def _enabled_outcomes(family, constants):
     return tuple(enabled)
 
 
+def _bound_boolean_snapshot(kind, *, limited=False):
+    raw = _correlated_scalar_snapshot()
+    plan = raw["plan"]
+    plan["nodes"] = [n for n in plan["nodes"] if n["id"] not in {"inner_project", "scalar_aggregate", "scalar_result"}]
+    where = next(n for n in plan["nodes"] if n["id"] == "correlation_filter")
+    where["predicate"] = _equality("outer.k", "inner.k", null_safe=True)
+    root = where["id"]
+    if limited:
+        root = "first"
+        plan["nodes"].append({"id": root, "op": "limit", "phase": "undefined", "input": where["id"],
+                              "count": _literal("Uint64", 1), "offset": None})
+    sub = {"binding": BINDING, "root": root, "kind": kind, "dependencies": ["outer.k"],
+           "consumers": ["main_project"], "bound_body": True, "type": "Bool", "nullable": kind == "in"}
+    if kind == "in":
+        sub["output"] = {"column": "inner.v", "type": "Int64", "nullable": True}
+        sub["lookup"] = {"column": "outer.k", "type": "Int64", "nullable": True}
+    else:
+        sub["predicate"] = None
+    plan["subplans"] = [sub]
+    return raw
+
+
+class BoundBooleanSubplanTest(unittest.TestCase):
+    def test_exact_membership_and_existence_for_each_outer_row(self):
+        for kind in ("exists", "in"):
+            _, database, family = CorrelatedScalarSubplanEvaluationTest._evaluate(_bound_boolean_snapshot(kind))
+            for outer, inner, present in (
+                ((None, 2), ((None, 3), (2, None)), (False, False)),
+                ((None, 2), ((None, 3), (2, None)), (True, True)),
+                ((2, 2), ((2, None), (2, 2)), (True, True)),
+                ((2, 3), ((2, 4), (2, 4)), (True, True)),
+            ):
+                constants = _correlated_constants(database, outer, inner, inner_present=present)
+                expected = []
+                for key in outer:
+                    values = [v for (k, v), p in zip(inner, present) if p and k == key]
+                    if kind == "exists":
+                        expected.append(bool(values))
+                    elif key is not None and key in values:
+                        expected.append(True)
+                    elif values and (key is None or None in values):
+                        expected.append(None)
+                    else:
+                        expected.append(False)
+                for outcome, env in _enabled_outcomes(family, constants):
+                    self.assertFalse(_ground(outcome.error, env))
+                    cells = [r.values["result"] for r in outcome.relation.rows if _ground(r.present, env)]
+                    self.assertEqual([None if _ground(c.is_null, env) else _ground(c.value, env) for c in cells], expected)
+
+    def test_duplicate_outer_rows_have_independent_membership_choices(self):
+        _, database, family = CorrelatedScalarSubplanEvaluationTest._evaluate(_bound_boolean_snapshot("in", limited=True))
+        constants = _correlated_constants(database, (2, 2), ((2, 2), (2, None)))
+        outcomes = set()
+        for outcome, env in _enabled_outcomes(family, constants):
+            self.assertFalse(_ground(outcome.error, env))
+            cells = [row.values["result"] for row in outcome.relation.rows]
+            outcomes.add(tuple(None if _ground(c.is_null, env) else _ground(c.value, env) for c in cells))
+        self.assertEqual(outcomes, set(product((True, None), repeat=2)))
+
+    def test_body_bindings_must_match_the_local_consumer(self):
+        for kind in ("in", "exists"):
+            for edit in ({"dependencies": ["inner.k"]}, {"predicate": _literal("Bool", True)}, {"dependencies": []}):
+                raw = _bound_boolean_snapshot(kind)
+                raw["plan"]["subplans"][0].update(edit)
+                with self.subTest(kind=kind, edit=edit), self.assertRaises(SnapshotError):
+                    parse_snapshot(raw)
+
+
 class LateralChoiceTest(unittest.TestCase):
     def test_domain_rows_choose_independently_and_mask_body_errors(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -2335,7 +2403,7 @@ class CorrelatedScalarSubplanEvaluationTest(unittest.TestCase):
             _correlated_scalar_snapshot()
         )
         self.assertEqual(len(family.outcomes), 1)
-        self.assertEqual(set(evaluator.scalar_outer_binds), {BINDING})
+        self.assertEqual(set(evaluator.subplan_outer_binds), {BINDING})
 
         cases = (
             (
@@ -2782,7 +2850,7 @@ class CorrelatedScalarSubplanEvaluationTest(unittest.TestCase):
     def test_correlated_pair_construction_is_bounded(self):
         with self.assertRaisesRegex(
             RelationError,
-            "correlated scalar evaluation requires 16641 candidate-row pairs",
+            "correlated subplan evaluation requires 16641 candidate-row pairs",
         ):
             self._evaluate(_correlated_scalar_snapshot(), row_bound=129)
 
@@ -2807,7 +2875,7 @@ class CorrelatedScalarSubplanEvaluationTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             RelationError,
-            "correlated scalar evaluation requires 16562 candidate-row pairs",
+            "correlated subplan evaluation requires 16562 candidate-row pairs",
         ):
             evaluator.root()
 
@@ -3491,7 +3559,7 @@ class InSubplanEvaluationTest(unittest.TestCase):
                 self.assertFalse(_ground(outcome.error, constants))
                 self.assertEqual(self._present_values(outcome.relation, constants), expected)
         self.assertEqual(set(evaluator.subplan_families), {IN_BINDING})
-        with self.assertRaisesRegex(RelationError, "correlated scalar evaluation requires"):
+        with self.assertRaisesRegex(RelationError, "correlated subplan evaluation requires"):
             self._evaluate(_nested_scalar_in_snapshot(correlated=True), row_bound=129)
 
     def test_nested_scalar_cardinality_error_is_gated_by_consumer_rows(self):

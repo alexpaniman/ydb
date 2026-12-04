@@ -15,8 +15,8 @@ from typing import Mapping
 from . import decimal
 from .ir import (
     Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, OuterBind, PlanNode, Project,
-    PointLookup, ScalarSubplan, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
-    _plan_descendants, plan_node_inputs, stage_input_slots, stage_task_counts, validate_snapshot,
+    PointLookup, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
+    _plan_descendants, has_bound_body, plan_node_inputs, stage_input_slots, stage_task_counts, validate_snapshot,
 )
 
 
@@ -84,8 +84,8 @@ class AnalyzedPlan:
     decimal_sum_state_producers: frozenset[tuple[str, str]]
     decimal_sum_state_consumers: frozenset[tuple[str, str]]
     subplans_by_consumer: Mapping[str, tuple[Subplan, ...]]
-    scalar_outer_binds: Mapping[str, tuple[OuterBind, ...]]
-    scalar_closed_inputs: Mapping[str, tuple[str, ...]]
+    subplan_outer_binds: Mapping[str, tuple[OuterBind, ...]]
+    subplan_closed_inputs: Mapping[str, tuple[str, ...]]
     project_effects: Mapping[str, ProjectEffects]
     lateral_closed_inputs: Mapping[str, tuple[str, ...]]
 
@@ -130,15 +130,15 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
     producers, consumers = _decimal_sum_state_lineages(snapshot, nodes, frozen_parents)
 
     by_consumer: dict[str, list[Subplan]] = {}
-    scalar_roots = {}
+    bound_roots = {}
     for subplan in snapshot.plan.subplans:
         for consumer in subplan.consumers:
             by_consumer.setdefault(consumer, []).append(subplan)
-        if isinstance(subplan, ScalarSubplan) and subplan.dependencies:
-            scalar_roots[subplan.binding] = subplan.root
+        if has_bound_body(subplan):
+            bound_roots[subplan.binding] = subplan.root
     lateral_roots = {node.id: node.right for node in nodes.values() if isinstance(node, LateralApply)}
-    outer_binds, scalar_inputs, lateral_inputs = {}, {}, {}
-    if scalar_roots or lateral_roots:
+    outer_binds, subplan_inputs, lateral_inputs = {}, {}, {}
+    if bound_roots or lateral_roots:
         # A nested apply binds its right body locally. Its left input can
         # still carry a parameter supplied by an enclosing invocation.
         def children(node):
@@ -165,8 +165,8 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
                 pending.extend(children(node))
             return tuple(closed), tuple(captures)
 
-        for binding, root in scalar_roots.items():
-            scalar_inputs[binding], outer_binds[binding] = inputs(root)
+        for binding, root in bound_roots.items():
+            subplan_inputs[binding], outer_binds[binding] = inputs(root)
         for owner, root in lateral_roots.items():
             lateral_inputs[owner], _ = inputs(root)
     return AnalyzedPlan(
@@ -178,7 +178,7 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
         consumers,
         MappingProxyType({key: tuple(value) for key, value in by_consumer.items()}),
         MappingProxyType(outer_binds),
-        MappingProxyType(scalar_inputs),
+        MappingProxyType(subplan_inputs),
         MappingProxyType(effects),
         MappingProxyType(lateral_inputs),
     )

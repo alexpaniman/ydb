@@ -67,78 +67,97 @@ class Subplans:
         return source | {binding: self.types[binding] for binding in extras}
 
     def close_boolean(self, nodes, schemas):
-        """Lift the row predicate of a captured EXISTS or IN over a closed inner input."""
+        """Lift a row-local predicate when possible, or retain the parameterized body."""
         retired = set()
         consumers = {node for descriptor in self.descriptors.values() for node in descriptor["consumers"]}
-        for descriptor in self.descriptors.values():
-            kind = descriptor["kind"]
-            if kind not in {"exists", "in"} or not descriptor["dependencies"]:
+        for binding, original in self.descriptors.items():
+            if original["kind"] not in {"exists", "in"} or not original["dependencies"]:
                 continue
-            label = "correlated " + kind.upper()
-            require(len(descriptor["consumers"]) == 1, f"{label} needs one consumer")
-            consumer = nodes[descriptor["consumers"][0]]
-            require(consumer["op"] in {"filter", "project"}, f"unexpected {label} consumer")
-            outer_schema = schemas[consumer["input"]]
-            cursor = nodes[descriptor["root"]]
-            while cursor["op"] == "project" or (kind == "exists" and _preserves_existence(cursor, schemas)):
-                require(cursor["id"] not in consumers, f"{label} cannot drop a subplan consumer")
-                if cursor["op"] != "project":
-                    retired.add(cursor["id"])
-                    cursor = nodes[cursor["input"]]
-                    continue
-                output = descriptor["output"]["column"] if kind == "in" else None
-                aliases = {}
-                selected = None
-                for c in cursor["columns"]:
-                    expr = c["expression"]
-                    require(c.keys() == {"output", "expression"}, f"{label} cannot discard a checked projection")
-                    if c["output"] == output and "element" not in descriptor:
-                        selected = expr
-                    else:
-                        require(expr["kind"] in {"column", "literal", "null"}, f"{label} cannot discard a computed projection")
-                    if expr["kind"] == "column":
-                        aliases[c["output"]] = expr["column"]
-                if "element" in descriptor:
-                    require(len(aliases) == len(cursor["columns"]), "correlated IN element requires column aliases below it")
-                    descriptor["element"] = _rename_columns(descriptor["element"], aliases)
-                elif kind == "in":
-                    require(selected is not None, "correlated IN output absent from projection")
-                    if selected["kind"] == "column":
-                        descriptor["output"]["column"] = selected["column"]
-                    else:
-                        descriptor["element"] = selected
+            # Try lifting a row-local predicate without changing the registered
+            # body until all its operators and aliases have been accounted for.
+            lifted = dict(original)
+            if "output" in lifted:
+                lifted["output"] = dict(original["output"])
+            removed = self._lift_predicate(lifted, nodes, schemas, consumers)
+            if removed is None:
+                original["bound_body"] = True
+            else:
+                self.descriptors[binding] = lifted
+                retired.update(removed)
+        return retired
+
+    @staticmethod
+    def _lift_predicate(descriptor, nodes, schemas, consumers):
+        retired = set()
+        kind = descriptor["kind"]
+        label = "correlated " + kind.upper()
+        require(len(descriptor["consumers"]) == 1, f"{label} needs one consumer")
+        consumer = nodes[descriptor["consumers"][0]]
+        require(consumer["op"] in {"filter", "project"}, f"unexpected {label} consumer")
+        outer_schema = schemas[consumer["input"]]
+        cursor = nodes[descriptor["root"]]
+        while cursor["op"] == "project" or (kind == "exists" and _preserves_existence(cursor, schemas)):
+            if cursor["id"] in consumers:
+                return None
+            if cursor["op"] != "project":
                 retired.add(cursor["id"])
                 cursor = nodes[cursor["input"]]
-            require(cursor["op"] == "filter" and cursor["id"] not in consumers,
-                    f"{label} requires a Filter over captured dependencies")
-            predicate = cursor["predicate"]
+                continue
+            output = descriptor["output"]["column"] if kind == "in" else None
+            aliases = {}
+            selected = None
+            for c in cursor["columns"]:
+                expr = c["expression"]
+                require(c.keys() == {"output", "expression"}, f"{label} cannot discard a checked projection")
+                if c["output"] == output and "element" not in descriptor:
+                    selected = expr
+                else:
+                    if expr["kind"] not in {"column", "literal", "null"}:
+                        return None
+                if expr["kind"] == "column":
+                    aliases[c["output"]] = expr["column"]
+            if "element" in descriptor:
+                if len(aliases) != len(cursor["columns"]):
+                    return None
+                descriptor["element"] = _rename_columns(descriptor["element"], aliases)
+            elif kind == "in":
+                require(selected is not None, "correlated IN output absent from projection")
+                if selected["kind"] == "column":
+                    descriptor["output"]["column"] = selected["column"]
+                else:
+                    descriptor["element"] = selected
             retired.add(cursor["id"])
             cursor = nodes[cursor["input"]]
-            renames = {}
-            while cursor["op"] == "outer_bind":
-                local, outer = cursor["output"], cursor["dependency"]
-                require(local not in renames and outer_schema.get(outer) == (cursor["type"], cursor["nullable"]),
-                        f"{label} capture type differs from its consumer")
-                renames[local] = outer
-                retired.add(cursor["id"])
-                cursor = nodes[cursor["input"]]
-            require(sorted(renames.values()) == sorted(descriptor["dependencies"])
-                    and schemas[cursor["id"]].keys().isdisjoint(renames.values()),
-                    f"{label} captures disagree with registry or collide with inner columns")
-            if "element" in descriptor:
-                descriptor["element"] = _rename_columns(descriptor["element"], renames)
-            elif kind == "in":
-                output = descriptor["output"]
-                column = output["column"]
-                if column in renames:
-                    # SELECT outer.x contributes one copy of this invocation's
-                    # value per qualifying inner row, including zero copies.
-                    descriptor["element"] = {"kind": "column", "column": renames[column]}
-                else:
-                    require(schemas[cursor["id"]].get(column) == (output["type"], output["nullable"]),
-                            "correlated IN output must be an inner column or an outer binding")
-            descriptor["predicate"] = _rename_columns(predicate, renames)
-            descriptor["root"] = cursor["id"]
+        if cursor["op"] != "filter" or cursor["id"] in consumers:
+            return None
+        predicate = cursor["predicate"]
+        retired.add(cursor["id"])
+        cursor = nodes[cursor["input"]]
+        renames = {}
+        while cursor["op"] == "outer_bind":
+            local, outer = cursor["output"], cursor["dependency"]
+            require(local not in renames and outer_schema.get(outer) == (cursor["type"], cursor["nullable"]),
+                    f"{label} capture type differs from its consumer")
+            renames[local] = outer
+            retired.add(cursor["id"])
+            cursor = nodes[cursor["input"]]
+        if (sorted(renames.values()) != sorted(descriptor["dependencies"])
+                or not schemas[cursor["id"]].keys().isdisjoint(renames.values())):
+            return None
+        if "element" in descriptor:
+            descriptor["element"] = _rename_columns(descriptor["element"], renames)
+        elif kind == "in":
+            output = descriptor["output"]
+            column = output["column"]
+            if column in renames:
+                # SELECT outer.x contributes one copy of this invocation's
+                # value per qualifying inner row, including zero copies.
+                descriptor["element"] = {"kind": "column", "column": renames[column]}
+            else:
+                require(schemas[cursor["id"]].get(column) == (output["type"], output["nullable"]),
+                        "correlated IN output must be an inner column or an outer binding")
+        descriptor["predicate"] = _rename_columns(predicate, renames)
+        descriptor["root"] = cursor["id"]
         return retired
 
 
