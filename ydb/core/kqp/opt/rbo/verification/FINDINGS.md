@@ -2573,3 +2573,49 @@ rows per table. Of the 24 TPC-DS stage comparisons still inconclusive at
 two rows, eight expand shared subtrees, six inline scalar or Boolean
 subplans, five are in Logical rewrites I, four push filters before inlining
 and one decorrelates a subquery.
+
+### Expansion of shared logical subtrees
+
+All eight remaining two-row TPC-DS checks at Expand shared subtrees now
+prove. They are Q5, Q6, both Q14 results, Q18, Q22, Q77 and Q80.
+The verifier aligns consumer ports across the two captured graphs and makes
+copies from the original typed plan. It checks which computations those
+copies can repeat, which callers can observe their encounter order, and
+whether they match the rewritten program. A checked expression can appear
+twice when each copy still sees the same rows and errors. A shared tied
+LIMIT must keep its single choice across uses. A Decimal SUM needs enough
+headroom for every partial sum, including in groups formed after joins.
+
+| Saved stage comparisons | Total | Proofs at two rows per table | Proofs at one million | Proofs at 10¹⁸ |
+|---|---:|---:|---:|---:|
+| TPC-DS | 649 | 630 (+8) | 574 (+12) | 561 (+10) |
+| TPC-DS, TPC-H and ClickBench combined | 886 | 867 (+8) | 797 (+13) | 783 (+11) |
+
+ClickBench Q23 accounts for the additional large-bound gain. The three
+original TPC-DS success-versus-error witnesses reproduced. All previously
+proved stages, benchmark endpoints, individual rules and generated cases
+retained their verdicts with the same native inputs. Of the 16 remaining
+two-row stage checks, six inline scalar or Boolean subplans, five are in
+Logical rewrites I, four push filters before inlining and one decorrelates.
+
+At its highest successful tested bound, each of the 15 stages using the new
+proof reproduced in a fresh offline runner process. Eleven proved at 10¹⁸,
+two at one million and two at two rows per table. Median wall time including
+startup was 3.84 seconds. For the eight formerly inconclusive stages, a
+separate alternating run on one CPU compared revision `7ee90e5d1ce` with
+`496a4a7323f`. With a 2.5-second solver budget and a 10-second construction
+budget, the median fell from 11.45 seconds (eight UNKNOWN) to 3.08 seconds
+(eight proofs). An independent one-row SMT comparison with structural
+proofs disabled proved Q6, Q14's second result and Q22. The remaining five
+hit solver, construction or outcome-count limits.
+
+Changing one comparison in one executable Filter in each of the 15
+expanded plans withdrew all 15 structural proofs. The row solver found
+single-row-per-table witnesses for the modified Q18 and Q28, and a
+two-row-per-table witness for the modified second result of Q14. These
+are deliberate mutations. Changing corresponding filter comparisons on
+both sides gave 15 positive controls, all of which proved at the same
+bound as the original pair. The regression tests also check NULL join keys,
+a throwing semi-join key, Decimal headroom, and independent choices of tied
+rows against the row solver. A 40-level shared UNION ALL regression exercises
+the public proof entry point on a graph with trillions of input paths.
