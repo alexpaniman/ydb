@@ -1317,11 +1317,18 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 columns[sub.binding] = exists(inner, matches | {key})
         return source, columns
 
-    # Compile ordered column copies once. Only the names are reusable: a
-    # repeated visit of the underlying relation must still bind fresh rows.
+    # Compile column copies once. An unordered Map on a known bag also
+    # forwards its fields. Only the names are reusable: a repeated visit of
+    # the underlying relation must still bind fresh row occurrences.
     alias_chains = {}
+    bag_sources = set()
     for node in snapshot.plan.nodes:
-        if (not isinstance(node, Project) or not node.ordered or node.logical_window or node.id in bindings
+        if (isinstance(node, (EmptySource, Scan, Join, Aggregate))
+                or isinstance(node, UnionAll) and not node.ordered
+                or isinstance(node, (Project, Filter)) and node.input in bag_sources):
+            bag_sources.add(node.id)
+        if (not isinstance(node, Project) or (not node.ordered and node.input not in bag_sources)
+                or node.logical_window or node.id in bindings
                 or any(c.expression.kind != "column" or c.error_on_null or c.require_total
                        or c.require_at_most_one is not None for c in node.columns)):
             continue

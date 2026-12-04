@@ -2768,3 +2768,23 @@ The two-row replay retained the success-versus-error witnesses in Q6, Q14's
 second result and Q54. They all occur during filter pushdown. The 184 saved
 generated rule pairs and nine generated endpoints also retained their proofs
 at two and 10¹⁸ rows.
+
+For the first SQL result of Q14, revisiting shared subqueries exceeded the
+bag proof's work limit. Direct column renames on an unordered input can
+reuse their name mappings. Every visit to the base relation still binds
+fresh row occurrences, including repeated ports of the same UNION ALL.
+This proves Q14's filter pushdown, scalar inlining and IN/EXISTS inlining
+stages at 10¹⁸. Q14's second SQL result retains its filter-pushdown witness.
+
+| Saved stage comparisons | Total | Proofs at two rows per table | At one million | At 10¹⁸ |
+|---|---:|---:|---:|---:|
+| TPC-DS | 649 | 634 | 580 | 567 |
+| TPC-DS, TPC-H and ClickBench | 886 | 871 | 803 | 790 |
+
+The 386 whole-query comparisons retained 364 proofs at 10¹⁸. Across
+1,727 supplementary individual rule applications, 1,643 proved at two
+rows and 1,558 at 10¹⁸. In 20 alternating single-CPU CLI runs at two rows,
+Q14's first-result filter pushdown went from UNKNOWN in 5.02 seconds to a
+proof in 2.10 seconds. Q58's filter pushdown went from UNKNOWN in 3.97
+seconds to a proof in 1.15 seconds. These are medians of two fresh processes
+per case and revision with a 2.5-second solver budget.
