@@ -2473,3 +2473,47 @@ one million and 10¹⁸ rows. The large-bound individual rule count rose by
 18, all through structural proofs. The portable runner reproduced those
 18 proofs with matching input, verifier and solver digests. Median runtime
 was 1.69 seconds per pair including process startup.
+
+### Correlated IN and EXISTS over a complete logical body
+
+The 22 individual comparisons previously blocked on correlated IN or EXISTS
+now prove at both two and 10¹⁸ rows per table. They come from
+Decorrelation-07, 08, 11, 22, 58, 62 and 65. Seven comparisons inline the
+Boolean subquery into a semijoin over distinct outer parameter tuples.
+An eighth inlines a scalar subquery inside Decorrelation-65's IN body.
+That proof checks the IN consumer and compares the nested relations for
+arbitrary typed outer parameters. The portable runner reproduced all 22
+large-bound proofs with matching input, verifier and solver digests. The
+median runtime per comparison including process startup was 1.74 seconds.
+
+For those eight inlining rewrites, row-level SMT with structural proofs
+disabled independently proved all eight at one row per table and six at
+two. Decorrelation-58 and 62 returned UNKNOWN with a 25-second budget
+at two rows. Changing a comparison inside the before-plan produced a
+counterexample for each rewrite with at most one row per table. Eight
+additional positive controls changed the same predicate on both sides.
+Each proved at 10¹⁸ and independently by row-level SMT at one row.
+The regression tests also compare outcome sets on duplicate outer rows
+when LIMIT can choose a different inner row on each invocation.
+
+| Saved native comparisons | Total | Proofs at two rows per table | Proofs at 10¹⁸ rows per table |
+|---|---:|---:|---:|
+| Individual rule comparisons | 1,727 | 1,641 | 1,550 |
+| Additional whole-query Initial-to-Final comparisons | 88 | 62 | 36 |
+| Initial to last logical rule, single result roots in those 88 queries | 86 | 69 | 35 |
+| Generated rule comparisons | 184 | 184 | 184 |
+| Generated whole queries | 9 | 9 | 9 |
+
+At two rows, 67 individual rule comparisons remained unsupported and 19
+were inconclusive. The 88 additional whole queries yielded 77 proofs at
+one row. Six gained a full two-row proof. At two rows, 11 were unsupported
+and 15 remained inconclusive. Decorrelation-62 still requires task-local
+ordering for a staged ROW_NUMBER in its Final plan. Its individual
+Boolean inlining rule proved at 10¹⁸.
+
+The 886 benchmark stages retained 847 proofs at two rows, 761 at one
+million and 745 at 10¹⁸. The three known TPC-DS filter-pushdown
+counterexamples in Q6, Q14's second result and Q54 reproduced. The 386
+benchmark whole queries retained their native input digests and verdicts,
+including 372 proofs at one million and 364 at 10¹⁸. All checks used saved
+native plans.
