@@ -24,7 +24,7 @@ from .types import (
 )
 from .ir import (
     Aggregate, AggregateTrait, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project,
-    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_ROWS_KINDS, _conjuncts, _disjuncts, _plan_descendants, checked_concat_corridor, expression_columns,
+    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _conjuncts, _disjuncts, _plan_descendants, checked_concat_corridor, expression_columns,
 )
 
 
@@ -1437,7 +1437,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     for sub in bindings[node.id]}}
 
             choice = None
-            if node.logical_window and any(c.expression.kind in WINDOW_ROWS_KINDS for c in node.columns):
+            if node.logical_window and any(c.expression.kind in WINDOW_PEER_ORDER_KINDS for c in node.columns):
                 # All functions of one native Window see the same tie order.
                 # Separate invocations can choose independently. A producer
                 # shared by two consumers would have to preserve their joint
@@ -1479,7 +1479,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     # Every eligible argument tuple reaches the result at least
                     # once. Its value and failure share the same typed inputs.
                     return value
-                if expr.kind not in {"window_rank", "window_sum", "window_avg"} and expr.kind not in WINDOW_ROWS_KINDS:
+                if expr.kind not in {"window_rank", "window_sum", "window_avg"} and expr.kind not in WINDOW_PEER_ORDER_KINDS:
                     return scalar(expr, inputs, project, schema, contexts)
                 if node.id in bindings:
                     raise _OutsideAlgebra
@@ -1498,8 +1498,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 # ANSI Rank gives ties one rank. Whole-partition SUM and AVG
                 # depend only on this input bag and the current row's keys.
                 spec = replace(expr, partition_by=None, order_by=None, window_input=None)
-                if expr.kind in WINDOW_ROWS_KINDS:
-                    if choice is None:
+                if expr.kind in WINDOW_PEER_ORDER_KINDS:
+                    if choice is None or (expr.kind == "window_row_number" and not partition and not order):
                         raise _OutsideAlgebra
                     # Couple a permutation of this exact bag within each peer
                     # group. The selected prefix includes this row occurrence.

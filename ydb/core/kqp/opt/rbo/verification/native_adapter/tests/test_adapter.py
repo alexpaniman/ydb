@@ -1449,6 +1449,42 @@ class SolverTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "Unwrap"):
             lower(f.raw)
 
+    def test_native_row_numbers_share_one_peer_order(self):
+        def fixture(split=False, descending=False, annotation=True):
+            f = Fixture(nullable=True)
+            f.raw = f.drop_filter()
+            f.raw["registry"].append({"id": "3", "alias_hex": "", "column_hex": hx("other_number")})
+            root = f.raw["operators"][0]
+            root["fields"]["columns"].extend({"id": n, "label_hex": hx(n)} for n in ("2", "3"))
+            for group in (("2",), ("3",)) if split else (("2", "3"),):
+                f.scope.update((n, ("Uint64", False)) for n in group)
+                node = f.wrap("Window", f.scope, {"frame": {"type": "Rows", "begin": "UnboundedPreceding",
+                              "begin_value": 0, "end": "CurrentRow", "end_value": 0}, "partition": ["1"],
+                              "order": [{"column": "0", "ascending": not descending, "nulls_first": True}],
+                              "functions": [{"kind": "Native", "function": "rownumber", "output": n,
+                                             "arguments": []} for n in group]})
+                if not annotation:
+                    node["type"] = None
+            return f.raw
+
+        before = fixture()
+        self.assertEqual(self.verdict(before, fixture(annotation=False)), "VERIFIED_BOUNDED")
+        # A second native Window can number equal-key peers differently. A
+        # direction change also matters with distinct keys in one partition.
+        self.assertEqual(self.verdict(before, fixture(split=True)), "COUNTEREXAMPLE")
+        self.assertEqual(self.verdict(before, fixture(descending=True)), "COUNTEREXAMPLE")
+        mixed = fixture()
+        fields = mixed["operators"][-1]["fields"]
+        fields["order"] = []
+        fields["functions"][1]["function"] = "rank"
+        both_numbers = copy.deepcopy(mixed)
+        both_numbers["operators"][-1]["fields"]["functions"][1]["function"] = "rownumber"
+        self.assertEqual(self.verdict(mixed, both_numbers), "COUNTEREXAMPLE")
+        untyped = fixture(annotation=False)
+        untyped["operators"][-1]["fields"]["functions"][0]["arguments"] = ["0"]
+        with self.assertRaisesRegex(AdapterError, "zero-argument"):
+            lower(untyped)
+
     def test_running_max_functions_share_peer_order_in_one_native_window(self):
         f = Fixture()
         f.raw = f.drop_filter()

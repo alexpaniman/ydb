@@ -2239,3 +2239,26 @@ That comparison discards producer sharing and supplies no verdict. In
 ClickBench Q10 one copy supplies deduplication and another feeds an
 order-sensitive AVG. In TPC-DS Q47 and Q57 a decimal SUM is duplicated
 while the rank sites stay shared.
+
+### ROW_NUMBER in correlated LIMIT rewrites
+
+The individual-rule corpus contained 54 checks in four decorrelation queries
+that stopped at a logical Window. The optimizer builds a `ROW_NUMBER()`
+partitioned by the outer domain to implement a LIMIT per domain value.
+The same native archives now supply the ranking function, partition fields
+and sort keys, including between optimizer type-annotation passes.
+
+At 10¹⁸ rows per table, 35 of those 54 checks proved. Of these, 11 compared
+identical archives, 18 used projection congruence and six used bag
+congruence. Independent portable runs reproduced all 35 with matching input
+digests in a median of 1.49 seconds per case. At two rows the initial sweep
+proved 38 and a 25-second solver retry proved one more. Across all 1,727
+rule events this gives 1,153 proofs at 10¹⁸ and 1,254 at two rows.
+All 886 benchmark stage verdicts at the three recorded bounds and all 386
+whole-query endpoint verdicts at one million and 10¹⁸ rows were retained.
+
+Enumerating permutations of inputs with tied values, NULLs, multiple
+partition keys and an absent row reproduced the SMT window positions.
+Splitting two ROW_NUMBER definitions into independently executed Windows,
+changing the sort direction, substituting RANK, or pushing a filter below
+the Window each produced a two-row counterexample in generated controls.

@@ -763,6 +763,30 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertEqual(solve(reference, SOLVER, bound, 5000).status, status)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_row_number_certificate_preserves_input_bag_and_peer_keys(self):
+        raw = rank_spec(rank_count=1)
+        raw["plan"]["nodes"][1]["op"] = "logical_window"
+        raw["plan"]["nodes"][1]["columns"][-1]["expression"].update(kind="window_row_number", partition_by=["key_b"])
+        before = parse_snapshot(raw)
+        scan, window = before.plan.nodes
+
+        def filtered(predicate):
+            selected = Filter("selected", scan.id, predicate)
+            return replace(before, plan=replace(before.plan, nodes=(scan, selected, replace(window, input=selected.id))))
+
+        same = filtered(Expr("literal", result_type="Bool", value=True, nullable=False))
+        self.assertEqual(proven_observation(before, same, before_evaluation=True, row_bound=10**18), "bag")
+        comparison = Expr("gt", (Expr("column", column="id"), Expr("literal", result_type="Int64", value=0, nullable=False)))
+        selected = Filter("selected", window.id, comparison)
+        late = replace(before, plan=replace(before.plan, nodes=(scan, window, selected), root=selected.id))
+        early = filtered(comparison)
+        self.assertIsNone(proven_observation(late, early, before_evaluation=True, row_bound=2))
+        for left, right, expected in ((before, same, "VERIFIED_BOUNDED"), (late, early, "COUNTEREXAMPLE")):
+            problem = build_transformation_pair_problem(left, right, 2, 5000, observation_snapshot=left,
+                                                        boundary_observer=lambda *_: None)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_nested_union_keeps_duplicate_arms_and_positional_fields(self):
         left = union_spec(nested=True)
         right = union_spec()

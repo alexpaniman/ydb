@@ -161,6 +161,15 @@ def infer_row(node, sources, registry):
         if join in {"Right", "Full", "Exclusion"}:
             left = {name: (t, True) for name, (t, _) in left.items()}
         return left | right
+    if kind == "Window":
+        result = dict(sources[0])
+        for item in array(fields["functions"]):
+            require(item["kind"] == "Native" and item["function"] in {"rank", "rownumber"} and not item["arguments"],
+                    "untyped Window requires a zero-argument ranking function")
+            output = string(item["output"])
+            require(output not in result, "duplicate Window output IU")
+            result[output] = ("Uint64", False)
+        return result
     if kind == "Aggregate" and not fields["distinct_all"]:
         result = {name: sources[0][name] for name in fields["keys"]}
         for trait in fields["traits"]:
@@ -284,18 +293,20 @@ def window(node, source, *, staged=False):
     require(len(set(partition)) == len(partition) and set(partition) <= source.keys(), "invalid partition keys")
     functions = array(fields["functions"])
     require(functions, "empty Window")
+    has_number = any(f["kind"] == "Native" and f["function"] == "rownumber" for f in functions)
     columns = [column(name, name) for name in source]
     for index, item in enumerate(functions):
         keys(item, {"output", "kind", "function", "arguments"})
         args = array(item["arguments"])
         function = item["function"]
-        if item["kind"] == "Native" and function == "rank":
-            require(not args, "rank cannot have arguments")
+        if item["kind"] == "Native" and function in {"rank", "rownumber"}:
+            require(not args, f"{function} cannot have arguments")
+            require(function != "rownumber" or not staged, "staged ROW_NUMBER requires a task-local order contract")
             # YDB rank compares all ordering keys for peer equality regardless of its frame.
-            expression = ({"kind": "window_rank", "window_name": f"native_rank_{node['id']}",
+            expression = ({"kind": "window_rank" if function == "rank" else "window_row_number", "window_name": f"native_rank_{node['id']}",
                            "execution_order": index, "partition_by": partition, "order_by": order,
                            "frame": "rows_unbounded_preceding_current_row", "type": "Uint64", "nullable": False}
-                          if order else {"kind": "literal", "type": "Uint64", "value": 1})
+                          if order or has_number else {"kind": "literal", "type": "Uint64", "value": 1})
         else:
             require(item["kind"] == "Aggregate" and len(args) == 1 and frame["begin"] == "UnboundedPreceding",
                     "unsupported aggregate window")
@@ -312,7 +323,7 @@ def window(node, source, *, staged=False):
                 expression.update(kind=f"window_rows_{function}", window_name=node["id"], execution_order=index,
                                   partition_by=partition, order_by=order, frame="rows_unbounded_preceding_current_row")
         columns.append({"output": string(item["output"]), "expression": expression})
-    operation = "logical_window" if order or any(item["kind"] == "Aggregate" for item in functions) else "project"
+    operation = "logical_window" if order or has_number or any(item["kind"] == "Aggregate" for item in functions) else "project"
     if staged:
         # Rank and whole-partition aggregates emit no order. A running window
         # consumes an ordered partition and retains its internal peer choices.

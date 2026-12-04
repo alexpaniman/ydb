@@ -9,21 +9,21 @@ they neither choose task routing nor publish an observable output sequence.
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, TypeVar
 
 from . import aggregate, decimal, smt
 from .scalar import Value
 
 
 ValueComparison = Callable[[Value, Value], smt.Term]
-ValueKey = tuple[Value, ...]
+RankKey = TypeVar("RankKey")
 
 
 def rank_values(
     present: tuple[smt.Term, ...],
-    keys: tuple[ValueKey, ...],
+    keys: tuple[RankKey, ...],
     partitions: tuple[tuple[Value, ...], ...],
-    less: Callable[[ValueKey, ValueKey], smt.Term],
+    less: Callable[[RankKey, RankKey], smt.Term],
     not_distinct: ValueComparison,
 ) -> tuple[Value, ...]:
     """ANSI Rank is one plus strictly preceding rows in the same partition.

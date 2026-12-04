@@ -2,6 +2,7 @@ import copy
 import os
 import itertools
 import unittest
+from dataclasses import replace
 
 try:
     import yatest.common as yatest_common
@@ -326,6 +327,73 @@ def _concrete_rank_values(keys):
 
 
 class WindowRankTest(unittest.TestCase):
+    def test_row_number_matches_partition_permutations(self):
+        raw = _snapshot(2)
+        node = raw["plan"]["nodes"][1]
+        node["op"] = "logical_window"
+        for c in node["columns"][-2:]:
+            c["expression"].update(kind="window_row_number", partition_by=["id", "key_b"], order_by=[
+                {"column": "key_a", "ascending": False, "nulls_first": False}])
+        for column in raw["schema"]["tables"][0]["columns"]:
+            column["nullable"] = True
+        project = parse_snapshot(raw).plan.nodes[1]
+        expressions = tuple(c.expression for c in project.columns[-2:])
+        data = [(None, 2, 4), (None, 2, 4), (None, None, 4), (1, 2, 4), (None, 2, 7)]
+        schema = tuple(relation_model.Column(name, t, True) for name, t in (
+            ("id", "Int64"), ("key_a", "Decimal(15,4)"), ("key_b", "Decimal(15,4)")))
+        rows = tuple(relation_model.Row(smt.TRUE, {
+            c.name: Value(c.type, smt.bool_value(v is None), smt.int_value(v or 0)) for c, v in zip(schema, row)
+        }) for row in data)
+        # One absent higher-valued input cannot occupy a position.
+        source = relation_model.Relation(schema, rows + (replace(rows[0], present=smt.FALSE),))
+        evaluator = object.__new__(Evaluator)
+        evaluator.scalar = Encoder(smt.Script())
+        evaluator.choice_scope = "number"
+        for order in (expressions[0].order_by, ()):
+            definitions = tuple(replace(e, order_by=order) for e in expressions)
+            ranked, values, enabled, choices = evaluator._window_rank_values(project, source, definitions, 0)
+            self.assertFalse(ranked.sequence)
+            self.assertEqual(len(choices), len(data))
+            self.assertTrue(all(v[definitions[0]] == v[definitions[1]] for v in values))
+            actual, expected = set(), set()
+            for visit in itertools.permutations(range(len(data))):
+                positions = [visit.index(i) for i in range(len(data))]
+                assignment = {c.term.atom: v for c, v in zip(choices, positions)}
+                if _ground(enabled, assignment):
+                    actual.add(tuple(_ground(v[definitions[0]].value, assignment) for v in values[:len(data)]))
+                groups = {}
+                reference = [0] * len(data)
+                for i in visit:
+                    part, key, other = data[i]
+                    groups.setdefault((part, other), []).append(i)
+                for members in groups.values():
+                    if order:
+                        members.sort(key=lambda i: (data[i][1] is None, -(data[i][1] or 0)))
+                    for number, member in enumerate(members, 1):
+                        reference[member] = number
+                expected.add(tuple(reference))
+            self.assertEqual(actual, expected)
+            self.assertFalse(_ground(enabled, {c.term.atom: 0 for c in choices}))
+
+        # With no partition or order there is no native WideSort. An explicitly
+        # sorted input can carry symbolic positions different from tuple indices.
+        unkeyed = tuple(replace(e, partition_by=(), order_by=()) for e in expressions)
+        positions = tuple(smt.int_value(i) for i in (4, 2, 3, 0, 1, 5))
+        ordered = replace(source, sequence=True, ordinals=positions)
+        _, values, enabled, choices = evaluator._window_rank_values(project, ordered, unkeyed, 0)
+        self.assertEqual((enabled, choices), (smt.TRUE, ()))
+        self.assertEqual([_ground(v[unkeyed[0]].value) for v in values[:5]], [5, 3, 4, 1, 2])
+        with self.assertRaisesRegex(relation_model.RelationError, "input visitation order"):
+            evaluator._window_rank_values(project, source, unkeyed, 0)
+
+        # Catalog uniqueness across the combined ordering and partition fields
+        # removes tie choices even though different partitions can share a key.
+        distinct = replace(source, rows=(rows[0], rows[2], rows[3], rows[4]),
+                           null_safe_unique_key=frozenset({"id", "key_a", "key_b"}))
+        _, values, enabled, choices = evaluator._window_rank_values(project, distinct, expressions, 0)
+        self.assertEqual((enabled, choices), (smt.TRUE, ()))
+        self.assertEqual([_ground(v[expressions[0]].value) for v in values], [1, 2, 1, 1])
+
     def test_closed_leaf_in_rank_preserves_peers_and_rejects_other_owners(self):
         snapshot = parse_snapshot(_rank_in_snapshot())
         script = smt.Script()

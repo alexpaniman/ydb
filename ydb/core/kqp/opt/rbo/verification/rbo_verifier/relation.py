@@ -1144,36 +1144,45 @@ class Evaluator:
         smt.Term,
         tuple[BoundedChoice, ...],
     ]:
-        """Evaluate ANSI Rank on this task's rows, without publishing order.
-
-        Runtime NULL/NaN peers have one rank regardless of unstable tie order.
-        Repeated uses of a definition therefore need no shared choice state.
-        """
-
-        ordered_ranks = tuple(
-            sorted(ranks, key=lambda rank: rank.execution_order)
-        )
+        """Rank counts preceding keys. ROW_NUMBER also orders the peers of one Window."""
         _require_relation_row_pairs(
-            len(source.rows) * len(source.rows) * sum(len(rank.order_by or ()) for rank in ordered_ranks),
+            len(source.rows) ** 2 * sum(max(1, len(r.order_by or ())) + len(r.partition_by or ()) for r in ranks),
             "window rank",
         )
-        relation = source
-        relational_values: list[dict[Expr, Value]] = [
-            {} for _row in source.rows
-        ]
-        for rank in ordered_ranks:
-            assert rank.execution_order is not None
-            assert rank.order_by is not None and 1 <= len(rank.order_by) <= 2
+        present = tuple(row.present for row in source.rows)
+        relational_values: list[dict[Expr, Value]] = [{} for _ in source.rows]
+        enabled, choices = smt.TRUE, ()
+        numbers = None
+        for rank in ranks:
             order = rank.order_by
-            _require_order_columns(relation.columns, order, "window rank")
-            assert rank.partition_by is not None
-            values = window_kernel.rank_values(
-                tuple(row.present for row in relation.rows),
-                tuple(tuple(row.values[item.column] for item in order) for row in relation.rows),
-                tuple(tuple(row.values[column] for column in rank.partition_by) for row in relation.rows),
-                lambda left, right: _key_less(left, right, order),
-                self.scalar.not_distinct,
-            )
+            assert order is not None and rank.partition_by is not None
+            _require_order_columns(source.columns, order, "window rank")
+            partitions = tuple(tuple(row.values[k] for k in rank.partition_by) for row in source.rows)
+            # A null-safe unique key across partition and ordering columns rules
+            # out peers. ROW_NUMBER then counts exactly the same predecessors as RANK.
+            unique = source.null_safe_unique_key
+            no_peers = (len(source.rows) <= 1 or unique is not None
+                        and unique <= set(rank.partition_by).union(k.column for k in order))
+            if rank.kind == "window_row_number" and not no_peers:
+                if numbers is None:
+                    if not order and not rank.partition_by and source.sequence:
+                        # With no sort keys the native ChainMap sees its input sequence directly.
+                        positions = (source.ordinals if source.ordinals is not None else
+                                     tuple(smt.int_value(i) for i in range(len(source.rows))))
+                    else:
+                        if not order and not rank.partition_by:
+                            raise RelationError("ROW_NUMBER without keys needs the input visitation order")
+                        positions, choices = _fresh_ordinals(
+                            self.scalar.script, f"{self.choice_scope}:row_number:{node.id}:{outcome_index}", source.rows)
+                        # Any legal order in each partition extends to a global order on the
+                        # sort keys. Only positions relative to this row's partition are counted.
+                        enabled = _ordinal_constraints(source.rows, positions, order or None)
+                    numbers = window_kernel.rank_values(present, positions, partitions, smt.lt, self.scalar.not_distinct)
+                values = numbers
+            else:
+                keys = tuple(tuple(row.values[item.column] for item in order) for row in source.rows)
+                values = window_kernel.rank_values(
+                    present, keys, partitions, lambda left, right: _key_less(left, right, order), self.scalar.not_distinct)
             for row_values, value in zip(relational_values, values):
                 row_values[rank] = value
         return (
@@ -1187,8 +1196,8 @@ class Evaluator:
                 task_partition_key=source.task_partition_key,
             ),
             tuple(relational_values),
-            smt.TRUE,
-            (),
+            enabled,
+            choices,
         )
 
     def _window_rows_values(
