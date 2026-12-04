@@ -676,7 +676,7 @@ class WindowAverageTest(unittest.TestCase):
         mutations = (
             ("partition_by", "part_i", "expected an array"),
             ("partition_by", [], "between 1 and 5"),
-            ("partition_by", ["part_i"] * 6, "between 1 and 5"),
+            ("partition_by", ["part_i"] * 6, "duplicate name"),
             ("partition_by", ["part_i", "part_i"], "duplicate name"),
             ("partition_by", ["missing"], "not available"),
             ("partition_by", ["item"], "Optional<Int64>, Optional<String> or Optional<Utf8>"),

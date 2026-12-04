@@ -171,21 +171,22 @@ def _partition_window_join(join, group, row_input, aliases, schemas):
         return None
     for (field, key), link in zip(links, join.keys):
         column = schemas[group.input][key]
-        if (rows[field] != grouped[key] or column.type not in _TRANSITIVE_TYPES | {"Bool"}
-                or column.nullable and not link.equal_nulls):
+        if (rows[field] != grouped[key] or not (column.type in _TRANSITIVE_TYPES | {"Bool"} or decimal.is_type(column.type))
+                or not link.equal_nulls and (column.nullable or decimal.is_type(column.type))):
             return None
     partition = tuple(grouped[key] for key in group.keys)
     columns = {name: Expr("column", column=value) for name, value in rows.items()}
     columns.update((key, Expr("column", column=grouped[key])) for key in group.keys)
     for trait in group.aggregates:
-        dtype = schemas[group.input][trait.input].type
-        if (not decimal.is_type(dtype) or trait.output_type != dtype or not trait.output_nullable
-                or trait.distinct or trait.unwrap or trait.function not in {"sum", "avg"}):
+        column = schemas[group.input][trait.input]
+        dtype = decimal.window_type(trait.function, column.type)
+        if (dtype is None or trait.output_type != dtype or trait.output_nullable != column.nullable
+                or trait.distinct or trait.unwrap):
             return None
-        state = AverageStateType(dtype, "Uint64", True) if trait.function == "avg" else None
+        state = AverageStateType(decimal.sum_type(dtype), "Uint64", column.nullable) if trait.function == "avg" else None
         if trait.state != state:
             return None
-        columns[trait.output] = Expr("window_" + trait.function, result_type=dtype, nullable=True,
+        columns[trait.output] = Expr("window_" + trait.function, result_type=dtype, nullable=column.nullable,
                                      window_input=grouped[trait.input], partition_by=partition)
     return Project(join.id, source, tuple(Projection(name, expr) for name, expr in columns.items()), False, True)
 
@@ -1608,7 +1609,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     # A partition consumes a subset of the input bag. Group
                     # totals can share one absolute-sum bound over all groups.
                     bound = finite_sum_bound(source, node.input, expr.window_input)
-                    if bound is None or bound >= 10**decimal.parse_type(expr.result_type).precision:
+                    if bound is None or bound >= decimal.INF:
                         raise _OutsideAlgebra
                 # ANSI Rank gives ties one rank. Whole-partition SUM and AVG
                 # depend only on this input bag and the current row's keys.

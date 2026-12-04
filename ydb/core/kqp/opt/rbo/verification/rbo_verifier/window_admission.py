@@ -319,16 +319,21 @@ def _validate_whole_partition_decimal_window_corridor(
             f"a {kind} Project must not fan out",
         )
 
-    # The ordinary type checker already established both direct operands.
+    # A staged Project has a separately checked partition-routing contract.
+    # Keep the admitted legacy corridors here. A logical Window reads its
+    # complete input directly and compares the full tuple of scalar keys.
+    if kind == "window_sum" and len(partitions) != 1:
+        _fail(f"node {project.id!r}", "window_sum Project requires one partition key")
+    if kind == "window_avg" and not 1 <= len(partitions) <= 5:
+        _fail(f"node {project.id!r}", "window_avg Project requires between 1 and 5 partition columns")
     expected_partition_types = (
         {ValueType("String", True), ValueType("Utf8", True)}
         if kind == "window_sum"
         else {ValueType("Int64", True), ValueType("String", True), ValueType("Utf8", True)}
     )
-    assert all(
-        schemas[aggregate.id][partition].value_type in expected_partition_types
-        for partition in partitions
-    )
+    if any(schemas[aggregate.id][key].value_type not in expected_partition_types for key in partitions):
+        types = "Optional<String> or Optional<Utf8>" if kind == "window_sum" else "Optional<Int64>, Optional<String> or Optional<Utf8>"
+        _fail(f"node {project.id!r}", f"{kind} Project partition key must be {types}")
     assert schemas[aggregate.id][argument].value_type == ValueType(
         WHOLE_PARTITION_DECIMAL_SUM_TYPE,
         True,

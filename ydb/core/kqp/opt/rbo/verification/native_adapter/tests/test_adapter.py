@@ -1515,6 +1515,38 @@ class SolverTest(unittest.TestCase):
         win["fields"]["functions"][1]["arguments"] = ["3"]
         self.assertEqual(self.verdict(baseline, f.raw), "COUNTEREXAMPLE")
 
+    def test_global_and_composite_decimal_windows_between_type_passes(self):
+        for fn in ("sum", "avg"):
+            for nullable in (False, True):
+                with self.subTest(fn=fn, nullable=nullable):
+                    f = Fixture()
+                    f.raw = f.drop_filter()
+                    arg = ("Decimal(9,3)", nullable)
+                    result = ("Decimal(35,3)", nullable) if fn == "sum" else arg
+                    scope = {"0": ("Uint32", False), "1": arg, "3": ("Date", True)}
+                    names = ("k", "x", "day")
+                    root, scan = f.raw["operators"]
+                    f.raw["catalog"]["tables"][0]["columns"] = [
+                        {"name": name, "type": t, "nullable": n} for name, (t, n) in zip(names, scope.values())]
+                    f.raw["registry"].append({"id": "3", "alias_hex": "", "column_hex": hx("day")})
+                    scan["fields"]["columns"] = [{"id": k, "column_hex": hx(name)} for k, name in zip(scope, names)]
+                    scan["type"] = row_type(scope)
+                    root["fields"]["columns"][1]["id"] = "2"
+                    window = f.wrap("Window", scope | {"2": result}, {
+                        "frame": {"type": "Rows", "begin": "UnboundedPreceding", "begin_value": 0,
+                                  "end": "UnboundedFollowing", "end_value": 0}, "partition": ["0", "3"], "order": [],
+                        "functions": [{"output": "2", "kind": "Aggregate", "function": fn, "arguments": ["1"]}]})
+                    composite = copy.deepcopy(f.raw)
+                    window["type"] = None
+                    self.assertEqual(self.verdict(composite, f.raw), "VERIFIED_BOUNDED")
+                    window["fields"]["partition"].reverse()
+                    self.assertEqual(self.verdict(composite, f.raw), "VERIFIED_BOUNDED")
+                    window["fields"]["partition"] = []
+                    self.assertEqual(self.verdict(composite, f.raw), "COUNTEREXAMPLE")
+                    window["type"] = row_type(scope | {"2": (result[0], not nullable)})
+                    with self.assertRaises(ValueError):
+                        lower(f.raw)
+
     def test_identity_proves_and_dropped_filter_has_counterexample(self):
         fixture = Fixture(nullable=True)
         self.assertEqual(self.verdict(fixture.raw, fixture.raw), "VERIFIED_BOUNDED")

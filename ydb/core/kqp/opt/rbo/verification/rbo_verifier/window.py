@@ -53,6 +53,7 @@ def rank_values(
 def whole_partition_decimal(
     kind: str,
     output_type: str,
+    output_nullable: bool,
     values: tuple[Value, ...],
     present: tuple[smt.Term, ...],
     partitions: tuple[tuple[Value, ...], ...],
@@ -78,15 +79,17 @@ def whole_partition_decimal(
     )
     if kind == "window_sum":
         return aggregate.decimal_sum(
-            guarded_values, output_type, True, "Decimal window sum",
+            guarded_values, output_type, output_nullable, "Decimal window sum",
         )
+    accumulator = decimal.sum_type(output_type)
+    assert accumulator is not None
     return aggregate.finish_decimal_average(
         tuple((guard, value.value) for guard, value in guarded_values),
         tuple(smt.ite(guard, smt.ONE, smt.ZERO) for guard, _value in guarded_values),
-        sum_type=output_type,
+        sum_type=accumulator,
         count_type="Uint64",
         output_type=output_type,
-        output_nullable=True,
+        output_nullable=output_nullable,
         finite_abs_bound=sum(
             aggregate.decimal_finite_abs_bound(value) for _guard, value in guarded_values
         ),

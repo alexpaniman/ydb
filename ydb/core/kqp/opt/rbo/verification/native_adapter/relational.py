@@ -1,5 +1,6 @@
 """Logical operators whose implementations reuse semantic projections."""
 
+from rbo_verifier import decimal
 from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
@@ -163,12 +164,14 @@ def infer_row(node, sources, registry):
         return left | right
     if kind == "Window":
         result = dict(sources[0])
-        for item in array(fields["functions"]):
-            require(item["kind"] == "Native" and item["function"] in {"rank", "rownumber"} and not item["arguments"],
-                    "untyped Window requires a zero-argument ranking function")
-            output = string(item["output"])
+        for projection in window(node, sources[0])["columns"]:
+            expr, output = projection["expression"], projection["output"]
+            if expr["kind"] == "column":
+                continue
+            require(expr["kind"] in {"literal", "window_rank", "window_row_number", "window_sum", "window_avg"},
+                    "untyped Window lacks an independent result rule for this frame")
             require(output not in result, "duplicate Window output IU")
-            result[output] = ("Uint64", False)
+            result[output] = expr["type"], expr.get("nullable", False)
         return result
     if kind == "Aggregate" and not fields["distinct_all"]:
         result = {name: sources[0][name] for name in fields["keys"]}
@@ -300,7 +303,7 @@ def window(node, source, *, staged=False):
         args = array(item["arguments"])
         function = item["function"]
         if item["kind"] == "Native" and function in {"rank", "rownumber"}:
-            require(not args, f"{function} cannot have arguments")
+            require(not args, f"{function} requires a zero-argument ranking function")
             require(function != "rownumber" or not staged, "staged ROW_NUMBER requires a task-local order contract")
             # YDB rank compares all ordering keys for peer equality regardless of its frame.
             expression = ({"kind": "window_rank" if function == "rank" else "window_row_number", "window_name": f"native_rank_{node['id']}",
@@ -312,9 +315,12 @@ def window(node, source, *, staged=False):
                     "unsupported aggregate window")
             expression = {"input": string(args[0]), "type": "Decimal(35,2)", "nullable": True}
             if frame["end"] == "UnboundedFollowing" and not order:
-                require(function in {"avg", "sum"} and partition and (function == "avg" or len(partition) == 1),
-                        "unsupported whole-partition window")
-                expression.update(kind=f"window_{function}", partition_by=partition[0] if function == "sum" else partition)
+                require(expression["input"] in source, "unknown window aggregate argument")
+                dtype, nullable = source[expression["input"]]
+                result_type = decimal.window_type(function, dtype)
+                require(result_type is not None, "unsupported whole-partition window aggregate or argument type")
+                keys_value = partition[0] if function == "sum" and len(partition) == 1 else partition
+                expression.update(kind=f"window_{function}", type=result_type, nullable=nullable, partition_by=keys_value)
             else:
                 require(frame["type"] == "Rows" and (frame["end"] == "CurrentRow" or
                         frame["end"] == "Following" and not frame["end_value"]) and function in {"sum", "max"}
