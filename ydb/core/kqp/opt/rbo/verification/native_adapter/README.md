@@ -98,6 +98,9 @@ can rename a field, or drop, copy or inline a total expression over total
 inputs. The verifier retains operations that can fail at their evaluation
 sites. For a direct copy of a partial value it follows demand through all
 consumers and keeps the map if several live output lanes require that value.
+Two identical total definitions in the same map can share their result even
+when another field can fail. The proof checks the operands, result type and
+nullability and keeps the original evaluation site.
 
 The comparison preserves the input ports and sharing of joins, aggregates,
 windows, unions, sorts and limits. It checks grouping and accumulator types,
