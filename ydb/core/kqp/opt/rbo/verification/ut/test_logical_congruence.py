@@ -109,12 +109,39 @@ class LogicalCongruenceTest(unittest.TestCase):
             self.assertEqual(proof, expected)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_partial_correlated_projection_keeps_the_rows_demanding_the_value(self):
+        base = parse_snapshot(_correlated_scalar_snapshot("sum"))
+        nodes = base.plan.node_map()
+        del nodes["scalar_aggregate"], nodes["scalar_result"]
+        sub, = base.plan.subplans
+        sub = replace(sub, root="inner_project", output=SubplanOutput("inner.v", "Int64", True))
+        outer = nodes["outer_scan"]
+        project = nodes["main_project"]
+        zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+        predicate = Expr("eq", (Expr("column", column="outer.k"), zero))
+        selected = Filter("selected", outer.id, predicate)
+        lhs = {**nodes, selected.id: selected, project.id: replace(project, input=selected.id)}
+        left = replace(base, plan=replace(base.plan, nodes=tuple(lhs.values()), subplans=(sub,)))
+        for guard, expected in ((predicate, "VERIFIED_BOUNDED"), (None, "COUNTEREXAMPLE")):
+            rhs = {**nodes, outer.id: replace(outer, predicate=guard)}
+            right = replace(left, plan=replace(left.plan, nodes=tuple(rhs.values())))
+            schemas = ValidatedPlan(left).schemas, ValidatedPlan(right).schemas
+            plain = proven_observation(left, right, before_evaluation=True, row_bound=10**18, schemas=schemas)
+            self.assertIsNone(plain)
+            proof = proven_observation(left, right, before_evaluation=True, row_bound=10**18, schemas=schemas,
+                                       match_scalar_errors=True)
+            self.assertEqual(proof, "bag" if expected == "VERIFIED_BOUNDED" else None)
+            problem = build_logical_kernel_problem_for_tests(left, right, 2, 5000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_moving_a_correlated_scalar_across_a_filter_requires_per_key_totality(self):
         base = parse_snapshot(_correlated_scalar_snapshot("sum"))
         nodes = base.plan.node_map()
         project = nodes["main_project"]
-        keep = Filter("selected", project.id, Expr("eq", (Expr("column", column="outer.k"),
-                                                           Expr("literal", result_type="Int64", nullable=False, value=0))))
+        zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+        keep = Filter("selected", project.id, Expr("eq", (Expr("column", column="outer.k"), zero)))
         sub, = base.plan.subplans
 
         def compare(snapshot, body, descriptor, status, mutation=None):
@@ -140,8 +167,10 @@ class LogicalCongruenceTest(unittest.TestCase):
         lookup = replace(sub, root="inner_project", output=SubplanOutput("inner.v", "Int64", True))
         outer, inner = base.tables
         where = nodes["correlation_filter"]
-        for null_safe, nulls_distinct, expected in ((False, None, "COUNTEREXAMPLE"), (False, True, "VERIFIED_BOUNDED"),
-                                                   (True, True, "COUNTEREXAMPLE"), (True, False, "VERIFIED_BOUNDED")):
+        for null_safe, nulls_distinct, expected in (
+            (False, None, "COUNTEREXAMPLE"), (False, True, "VERIFIED_BOUNDED"),
+            (True, True, "COUNTEREXAMPLE"), (True, False, "VERIFIED_BOUNDED"),
+        ):
             with self.subTest(null_safe=null_safe, nulls_distinct=nulls_distinct):
                 keys = () if nulls_distinct is None else (UniqueKey(("k",), nulls_distinct),)
                 tables = outer, replace(inner, unique_keys=keys)

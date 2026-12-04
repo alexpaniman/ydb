@@ -537,8 +537,26 @@ def _scalar_use(expr, columns, intern):
     return intern(("scalar use", replace(expr, args=()), tuple(_scalar_use(a, columns, intern) for a in expr.args)))
 
 
+def _observes_scalar_site(plan, nodes, node, binding):
+    """Every candidate row reaches this invocation when producing the complete result."""
+    live = set(plan.output)
+    parent = nodes[plan.root]
+    while parent.id != node.id:
+        if isinstance(parent, Sort) and parent.limit is None and parent.phase == "undefined":
+            live.update(k.column for k in parent.order)
+        elif isinstance(parent, Project) and not parent.logical_window and all(
+                c.expression.kind == "column" and not c.error_on_null and not c.require_total
+                and c.require_at_most_one is None for c in parent.columns):
+            live = {c.expression.column for c in parent.columns if c.output in live}
+        else:
+            return False
+        parent = nodes[parent.input]
+    return (isinstance(node, Filter) or isinstance(node, Project) and not node.logical_window
+            and any(c.output in live and c.expression == Expr("column", column=binding) for c in node.columns))
+
+
 def _correlated_scalar_body(snapshot, nodes, subplan, sites, intern, bound, schemas):
-    """Describe the nullable scalar as a total function of a fixed database and its argument tuple."""
+    """Describe the complete deterministic result bag and bound its size for one argument tuple."""
     inside = _plan_descendants(nodes, subplan.root)
     if inside & sites:
         raise _OutsideAlgebra
@@ -556,9 +574,9 @@ def _correlated_scalar_body(snapshot, nodes, subplan, sites, intern, bound, sche
     formal = {field: i for i, field in enumerate(subplan.dependencies)}
     # Isolate all row, equality and numeric facts from the calling relation.
     # In particular, a filter in the body places no condition on an outer row.
-    result = _signature(body, intern, before_evaluation=True, fold_counts=True, row_bound=bound, schemas=schemas,
+    result, singleton = _signature(body, intern, before_evaluation=True, fold_counts=True, row_bound=bound, schemas=schemas,
                         preserve_scan_order=False, formal_bindings=formal)
-    return intern(("total singleton body", result, subplan.output.type))
+    return intern(("scalar body", result, subplan.output.type)), singleton
 
 
 def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
@@ -1398,7 +1416,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         for sub in bindings.get(node.id, ()):
             if sub.binding in scalar_bodies:
                 args = tuple(source.columns[k] for k in sub.dependencies)
-                columns[sub.binding] = intern(("correlated scalar", scalar_bodies[sub.binding], args))
+                body, singleton = scalar_bodies[sub.binding]
+                if not singleton:
+                    if (not match_scalar_errors or len(snapshot.plan.subplans) != 1
+                            or not _closed_probe_input(node.input, nodes, bindings)
+                            or not _observes_scalar_site(snapshot.plan, nodes, node, sub.binding)):
+                        raise _OutsideAlgebra
+                    # A second matching row fails iff an actual consumer asks
+                    # for this tuple. Preserve that input bag as well as the
+                    # formal body and captures before comparing successful values.
+                    scalar_errors.add(intern(("correlated scalar error", source.bag(), body, args)))
+                columns[sub.binding] = intern(("correlated scalar", body, args))
                 continue
             inner = visit(sub.root)
             factors, predicates = inner.bag()
@@ -2150,10 +2178,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             return joined_row_bound(rows, {rows.columns[k] for k in group_columns})
         return checked_demand(rows, checked_columns) if checked_columns else product_bound(rows)
     root = visit(snapshot.plan.root)
-    if formal_bindings is not None and joined_row_bound(root, formal_values) > 1:
-        # Even with a tuple fixed, two rows would raise the scalar cardinality error.
-        raise _OutsideAlgebra
-    return root.factors, root.predicates, tuple(root.columns[c] for c in snapshot.plan.output), frozenset(scalar_errors), root.order, root.limit
+    result = root.factors, root.predicates, tuple(root.columns[c] for c in snapshot.plan.output), frozenset(scalar_errors), root.order, root.limit
+    if formal_bindings is not None:
+        return result, joined_row_bound(root, formal_values) <= 1
+    return result
 
 
 def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_columns=(), group_columns=()):
