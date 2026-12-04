@@ -2400,6 +2400,114 @@ class CorrelatedScalarSubplanEvaluationTest(unittest.TestCase):
             if _ground(row.present, constants)
         ]
 
+    @staticmethod
+    def _scalar_with_leaf_probe(kind, *, negate=False):
+        raw = _correlated_scalar_snapshot()
+        raw["schema"]["tables"].append({"name": "Probe", "unique_keys": [],
+                                        "columns": [{"name": "k", "type": "Int64", "nullable": True}]})
+        nodes = raw["plan"]["nodes"]
+        nested = {"binding": "probe", "kind": kind, "root": "probe_scan", "consumers": ["tested"],
+                  "type": "Bool", "nullable": kind == "in", "dependencies": ["inner.k"],
+                  "predicate": {"kind": "gte", "left": {"kind": "column", "column": "probe.k"},
+                                "right": {"kind": "column", "column": "inner.k"}}}
+        if kind == "in":
+            nested["lookup"] = {"column": "inner.v", "type": "Int64", "nullable": True}
+            nested["output"] = {"column": "probe.k", "type": "Int64", "nullable": True}
+        condition = {"kind": "column", "column": "probe"}
+        nodes.extend(({"id": "probe_scan", "op": "scan", "table": "Probe", "predicate": None, "pushed_limit": None,
+                       "columns": [{"source": "k", "output": "probe.k"}]},
+                      {"id": "tested", "op": "filter", "input": "correlation_filter",
+                       "predicate": {"kind": "not", "arg": condition} if negate else condition}))
+        next(n for n in nodes if n["id"] == "inner_project")["input"] = "tested"
+        next(n for n in nodes if n["id"] == "scalar_aggregate")["aggregates"][0]["input"] = "inner.k"
+        raw["plan"]["subplans"].append(nested)
+        return raw
+
+    @staticmethod
+    def _probe_rows(database, values, presence=(True, True)):
+        result = {}
+        for row, key, present in zip(database.witness["Probe"], values, presence):
+            result[row.present.atom] = present
+            result[row.cells["k"].is_null.atom] = key is None
+            result[row.cells["k"].value.atom] = key or 0
+        return result
+
+    def test_leaf_boolean_probes_inside_a_scalar_bind_the_immediate_consumer(self):
+        for kind, negate in (("in", False), ("in", True), ("exists", False)):
+            raw = self._scalar_with_leaf_probe(kind, negate=negate)
+            raw["plan"]["subplans"].reverse()
+            evaluator, database, family = self._evaluate(raw)
+            self.assertEqual(len(family.outcomes), 1)
+            for outer, inner, probe, present in (
+                ((1, 2), ((1, 4), (2, 1)), (4, 1), (True, True)),
+                ((1, 1), ((1, 4), (1, 4)), (4, 4), (True, True)),
+                ((1, 2), ((1, None), (2, 4)), (2, None), (True, True)),
+                ((1, 2), ((1, None), (2, 4)), (2, 4), (False, False)),
+                ((None, 2), ((None, 4), (2, 4)), (1, None), (True, True)),
+            ):
+                expected = []
+                for key in outer:
+                    count = 0
+                    for group, value in inner:
+                        if key is None or group != key:
+                            continue
+                        candidates = [k for k, live in zip(probe, present) if live and k is not None and k >= group]
+                        if kind == "exists":
+                            keep = bool(candidates)
+                        else:
+                            member = False if not candidates else None if value is None else value in candidates
+                            keep = member is False if negate else member is True
+                        count += int(keep)
+                    expected.append((False, count))
+                env = _correlated_constants(database, outer, inner) | self._probe_rows(database, probe, present)
+                with self.subTest(kind=kind, negate=negate, outer=outer, inner=inner, probe=probe):
+                    self.assertFalse(_ground(family.outcomes[0].error, env))
+                    self.assertEqual(self._results(family, env), expected)
+            self.assertEqual(evaluator._boolean_subplan_pair_budget.count, 8)
+
+    def test_leaf_probe_in_scalar_keeps_cardinality_error_local_to_present_rows(self):
+        raw = self._scalar_with_leaf_probe("in")
+        plan = raw["plan"]
+        plan["nodes"] = [n for n in plan["nodes"] if n["op"] != "aggregate"]
+        result = next(n for n in plan["nodes"] if n["id"] == "scalar_result")
+        result["input"] = "inner_project"
+        result["columns"][0]["expression"]["column"] = "inner.v"
+        descriptor = plan["subplans"][0]
+        descriptor["type"] = descriptor["output"]["type"] = "Int64"
+        descriptor["output"]["nullable"] = True
+        _, db, family = self._evaluate(raw)
+        for outer, present, keys, error in (
+            ((1, 2), (True, True), (7, 8), True),
+            ((1, 2), (False, True), (7, 8), False),
+            ((1, 2), (True, True), (7, 7), False),
+        ):
+            env = _correlated_constants(db, outer, ((1, 7), (1, 8)), outer_present=present) | self._probe_rows(db, keys)
+            self.assertEqual(_ground(family.outcomes[0].error, env), error)
+
+    def test_scalar_rejects_a_leaf_probe_that_selects_among_inner_rows(self):
+        for kind in ("in", "exists"):
+            raw = self._scalar_with_leaf_probe(kind)
+            sub = raw["plan"]["subplans"][1]
+            sub["dependencies"] = []
+            sub["predicate"] = None
+            raw["plan"]["nodes"].append({"id": "pick", "op": "limit", "phase": "undefined", "input": sub["root"],
+                                         "count": _literal("Uint64", 1), "offset": None})
+            sub["root"] = "pick"
+            with self.assertRaisesRegex(SnapshotError, "unsupported nested binding"):
+                parse_snapshot(raw)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_nested_lookup_is_the_scalar_consumers_field(self):
+        raw = self._scalar_with_leaf_probe("in")
+        before = parse_snapshot(raw)
+        raw["plan"]["subplans"][1]["lookup"]["column"] = "inner.k"
+        changed = parse_snapshot(raw)
+        problem = build_logical_kernel_problem_for_tests(before, changed, 1, 3000)
+        self.assertIsNone(problem.proof_method)
+        result = solve(problem, SOLVER, 1, 3000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual({name: len(rows) for name, rows in result.witness.items()}, {"Inner": 1, "Outer": 1, "Probe": 1})
+
     def test_count_is_evaluated_per_outer_row_with_strict_null_equality(self):
         evaluator, database, family = self._evaluate(
             _correlated_scalar_snapshot()
@@ -4469,7 +4577,7 @@ class ScalarSubplanValidationTest(unittest.TestCase):
         raw["plan"]["subplans"][0]["consumers"].append("sub_value")
         with self.assertRaisesRegex(
             SnapshotError,
-            "only a leaf scalar or a one-level closed IN binding",
+            "unsupported nested binding",
         ):
             parse_snapshot(raw)
 
@@ -5176,7 +5284,7 @@ class InSubplanValidationTest(unittest.TestCase):
         owner["predicate"] = None
         with self.assertRaisesRegex(
             SnapshotError,
-            "only a leaf scalar or a one-level closed IN binding",
+            "unsupported nested binding",
         ):
             parse_snapshot(raw)
 

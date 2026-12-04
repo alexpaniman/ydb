@@ -2619,3 +2619,43 @@ bound as the original pair. The regression tests also check NULL join keys,
 a throwing semi-join key, Decimal headroom, and independent choices of tied
 rows against the row solver. A 40-level shared UNION ALL regression exercises
 the public proof entry point on a graph with trillions of input paths.
+
+### A membership probe inside a correlated scalar subquery
+
+In `Decorrelation-13.sql`, each outer row asks a scalar subquery for a MAX.
+An IN predicate inside that subquery looks up a column of the current
+inner row. The verifier now admits a leaf IN or EXISTS in this position
+when its input bag is deterministic and independent of both enclosing
+rows. The lookup and the correlation predicate still use the immediate
+consumer's fields. Regression tests exercise duplicate keys, NULLs,
+empty inputs, per-row scalar cardinality errors and the cumulative
+bound on probe work across scalar invocations.
+
+The two previously unsupported rule comparisons now prove. Prune unused
+definitions proves at 10¹⁸ rows per table. Inline scalar subplan, the
+initial-to-last-logical pair and the complete buffered endpoint all prove
+at two rows per table. The latter three checks still exceed construction
+limits at 10¹⁸. Fresh offline receipts reproduced both rule proofs and the
+last-logical proof at their respective bounds.
+
+| Saved comparisons | Total | Proofs at two rows per table | Proofs at 10¹⁸ |
+|---|---:|---:|---:|
+| Individual rules | 1,727 | 1,643 (+2) | 1,551 (+1) |
+| Supplementary complete endpoints | 88 | 63 (+1) | 36 |
+| Supplementary initial-to-last-logical pairs | 86 | 70 (+1) | 35 |
+
+The benchmark stage and endpoint counts and the generated-query verdicts
+were unchanged. All three original TPC-DS witnesses reproduced. Changing
+the nested probe's `<=` to `>` on one side of either rule comparison gave
+a new **synthetic** counterexample with one row in each of the three tables.
+The mutation was checked after lowering to affect exactly the probe
+predicate. Both witnesses reproduced in fresh runner processes. The row
+values agree in both witnesses. On the referenced fields, `t1(a,c)=(0,0)`,
+`t2(a,b,c)=(0,0,-1)` and `t3(a,b)=(1,0)`. The original nested predicate
+rejects the t3 row, so MAX returns NULL and the query returns no rows.
+The altered comparison admits the t3 row, so MAX returns −1 and the
+query returns a single 0. Applying
+the same mutation on both sides proved at the original bounds through the
+native CLI. With structural proofs disabled, the one-row solver proved
+both original pairs. At two rows the isolated row encoding timed out for
+scalar inlining on both original and matched-mutant inputs.
