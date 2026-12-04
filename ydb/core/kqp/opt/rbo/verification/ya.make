@@ -24,6 +24,7 @@ PY_SRCS(
     rbo_verifier/list_parameters.py
     rbo_verifier/relation.py
     rbo_verifier/scalar.py
+    rbo_verifier/shared_subtrees.py
     rbo_verifier/smt.py
     rbo_verifier/stable_pickle.py
     rbo_verifier/sort_network.py

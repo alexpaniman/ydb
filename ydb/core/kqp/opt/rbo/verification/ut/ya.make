@@ -26,6 +26,7 @@ TEST_SRCS(
     test_project_error.py
     test_sort.py
     test_scalar.py
+    test_shared_subtrees.py
     test_parameters.py
     test_list_parameters.py
     test_point_lookup.py

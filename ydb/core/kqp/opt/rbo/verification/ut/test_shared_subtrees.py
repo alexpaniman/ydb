@@ -1,0 +1,157 @@
+"""Cross-check copying of a repeatable producer and its joint observations."""
+
+from dataclasses import replace
+import unittest
+
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection, Scan,
+    ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.shared_subtrees import shared_subtree_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
+    build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
+)
+from .test_join import SOLVER
+
+
+def column(name):
+    return Expr("column", column=name)
+
+
+def literal(value):
+    return Expr("literal", result_type="Uint64", nullable=False, value=value)
+
+
+def table(name, *schema):
+    return Table(name, tuple(Column(*c) for c in schema), ())
+
+
+def scan(t, node, prefix):
+    return Scan(node, t.name, tuple(ScanColumn(c.name, prefix + c.name) for c in t.columns), None, None)
+
+
+def union(first, second, left, right):
+    return UnionAll("both", (UnionInput(first, (left,)), UnionInput(second, (right,))), ("out",), False)
+
+
+def snapshot(tables, *nodes):
+    return Snapshot(tables, Plan(nodes, nodes[-1].id, ("out",), ()))
+
+
+class SharedSubtreeTests(unittest.TestCase):
+    def assertProof(self, a, b, expected, bound=2):
+        for left, right in ((a, b), (b, a)):
+            result = shared_subtree_observation(ValidatedPlan(left), ValidatedPlan(right), bound)
+            self.assertEqual(result is not None, expected)
+
+    def assertKernel(self, a, b, expected):
+        if SOLVER:
+            p = build_logical_kernel_problem_for_tests(a, b, 2, 10000)
+            self.assertIsNone(p.proof_method)
+            self.assertEqual(solve(p, SOLVER, 2, 10000).status, expected)
+
+    def test_self_join_copy_resolves_input_ports_and_null_equality(self):
+        t = table("t", ("k", "Uint64", True), ("v", "Uint64", False))
+        left, right = scan(t, "a", "a."), scan(t, "b", "b.")
+        predicate = Expr("literal", result_type="Bool", nullable=False, value=True)
+        pair = Join("pairs", "a", "b", "inner", (JoinKey("a.k", "b.k"),), predicate)
+        both = union("pairs", "pairs", "a.v", "b.v")
+        before = snapshot((t,), left, right, pair, both)
+        x, y = scan(t, "x", "x."), scan(t, "y", "y.")
+        copy = replace(pair, id="copy", left="x", right="y", keys=(JoinKey("x.k", "y.k"),))
+        alias = Project("alias", copy.id, (Projection("payload", column("y.v")),), False)
+        roots = union("pairs", alias.id, "a.v", "payload")
+
+        def after(join, project):
+            return snapshot((t,), left, right, pair, x, y, join, project, roots)
+
+        good = after(copy, alias)
+        self.assertProof(before, good, True, 10**18)
+        self.assertKernel(before, good, "VERIFIED_BOUNDED")
+        # A self join is symmetric in this result. A constant payload and a
+        # NULL-equal key each produce a genuinely different bag.
+        for bad in (after(copy, replace(alias, columns=(Projection("payload", literal(0)),))),
+                    after(replace(copy, keys=(JoinKey("x.k", "y.k", True),)), alias)):
+            self.assertProof(before, bad, False)
+            self.assertKernel(before, bad, "COUNTEREXAMPLE")
+
+    def test_shared_choice_must_still_reach_both_uses(self):
+        t = table("t", ("v", "Uint64", False), ("k", "Uint64", True))
+        s = scan(t, "s", "")
+        order = Sort("sorted", s.id, (SortOrder("k", True, False),), None, "undefined")
+        take = Limit("take", order.id, literal(1), None, "undefined")
+        f = Filter("selected", take.id, Expr("lte", (column("v"), literal(20))))
+        before = snapshot((t,), s, order, take, f, union(f.id, f.id, "v", "v"))
+        f2 = replace(f, id="second")
+        both = union(f.id, f2.id, "v", "v")
+        same = snapshot((t,), s, order, take, f, f2, both)
+        self.assertProof(before, same, True, 10**18)
+        self.assertKernel(before, same, "VERIFIED_BOUNDED")
+        again = scan(t, "again", "")
+        order2 = replace(order, id="ordered twice", input=again.id)
+        take2 = replace(take, id="take twice", input=order2.id)
+        independent = snapshot((t,), s, order, take, f, again, order2, take2, replace(f2, input=take2.id), both)
+        self.assertProof(before, independent, False)
+        self.assertKernel(before, independent, "COUNTEREXAMPLE")
+
+    def test_same_checked_expression_and_changed_error_condition(self):
+        t = table("t", ("v", "String", True))
+        s = scan(t, "s", "")
+        probe = scan(t, "probe", "left.")
+        checked = Project("checked", s.id, (Projection("x", column("v"), error_on_null=True),), False)
+        match = Join("match", probe.id, checked.id, "left_semi", (JoinKey("left.v", "x"),),
+                     Expr("literal", result_type="Bool", nullable=False, value=True))
+        original = snapshot((t,), probe, s, checked, match, union(match.id, match.id, "left.v", "left.v"))
+        s2 = scan(t, "other", "")
+        other = replace(checked, id="again", input=s2.id)
+        match2 = replace(match, id="match2", right=other.id)
+        both = union(match.id, match2.id, "left.v", "left.v")
+        good = snapshot((t,), probe, s, checked, match, s2, other, match2, both)
+        self.assertProof(original, good, True, 10**18)
+        self.assertKernel(original, good, "VERIFIED_BOUNDED")
+        # Make both branches total by eliminating their NULL rows. The
+        # original can still fail before either branch forwards a value.
+        f = Filter("filter", s.id, Expr("exists", (column("v"),)))
+        f2 = replace(f, id="filter2", input=s2.id)
+        changed = snapshot((t,), probe, s, f, replace(checked, input=f.id), match,
+                           s2, f2, replace(other, input=f2.id), match2, both)
+        self.assertProof(original, changed, False)
+        self.assertKernel(original, changed, "COUNTEREXAMPLE")
+
+    def test_duplicate_decimal_sum_requires_headroom_for_every_partial_sum(self):
+        t = table("t", ("x", "Decimal(34,2)", True))
+        s = scan(t, "s", "")
+        group = Aggregate("g", s.id, (), (AggregateTrait("x", "sum", "y", "Decimal(35,2)", True, False, False),), "undefined", False)
+        before = snapshot((t,), s, group, union(group.id, group.id, "y", "y"))
+        s2 = scan(t, "other", "")
+        g2 = replace(group, id="g2", input=s2.id)
+        after = snapshot((t,), s, group, s2, g2, union(group.id, g2.id, "y", "y"))
+        self.assertProof(before, after, True, 10)
+        self.assertProof(before, after, False, 11)
+        self.assertKernel(before, after, "VERIFIED_BOUNDED")
+
+    def test_observer_can_see_a_copied_bags_encounter_order(self):
+        t = table("t", ("v", "Uint64", False))
+        s = scan(t, "s", "")
+        copy = scan(t, "other", "")
+        original = replace(union(s.id, s.id, "v", "v"), ordered=True)
+        expanded = replace(union(s.id, copy.id, "v", "v"), ordered=True)
+        self.assertProof(snapshot((t,), s, original), snapshot((t,), s, copy, expanded), False)
+
+    def test_deeply_shared_union_uses_the_captured_ports(self):
+        t = table("t", ("v", "Uint64", False))
+        s = scan(t, "s", "")
+        copy = scan(t, "other", "")
+
+        def nest(scans, first):
+            nodes = [*scans, first]
+            for i in range(40):
+                last = nodes[-1].id
+                nodes.append(replace(union(last, last, "out", "out"), id=str(i)))
+            return snapshot((t,), *nodes)
+
+        before = nest((s,), union(s.id, s.id, "v", "v"))
+        after = nest((s, copy), union(s.id, copy.id, "v", "v"))
+        p = build_transformation_pair_problem(before, after, 10**18, 2000, observation_snapshot=before)
+        self.assertEqual(p.proof_method, "logical_shared_subtree_congruence")

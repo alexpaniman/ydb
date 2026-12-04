@@ -908,6 +908,10 @@ def _build_problem(
             if observation is None:
                 method = "logical_sort_limit_congruence"
                 observation = projected_observation(*original_validated, require_layout_change=False, expand_top_sort=True)
+            if observation is None:
+                from .shared_subtrees import shared_subtree_observation
+                method = "logical_shared_subtree_congruence"
+                observation = shared_subtree_observation(*original_validated, row_bound)
             if observation is not None:
                 # The certificate compares the original roots, including their
                 # ordering and LIMIT choices, even if a terminal was peeled above.

@@ -122,6 +122,18 @@ to each arm gives local choices that retain the entire global prefix. This
 deduction requires a single use of the union and each truncated arm and
 currently applies to plans without subquery or lateral invocations.
 
+The `logical_shared_subtree_congruence` proof checks expansions of a shared
+producer. It follows corresponding input ports in the two logical graphs,
+rebuilds the proposed copies from the original operators and compares their
+typed computations with the expanded plan. Each copied producer must return
+the same rows for the same input choices. All its consumers must tolerate a
+change in the visitation order of those rows. This permits copying a checked
+row expression when each copy still checks the same inputs. A tied LIMIT,
+window, or order-sensitive accumulation can prevent the proof. A Decimal
+sum can qualify when the row and value bounds keep every finite partial sum
+within the accumulator precision. Shared subqueries and stage routes need
+separate proofs.
+
 For scalar, EXISTS and IN subqueries, the proof compares the body, each
 captured field and the consumer that demands the result. A dependent join
 must invoke the same body for each domain row with corresponding parameters
