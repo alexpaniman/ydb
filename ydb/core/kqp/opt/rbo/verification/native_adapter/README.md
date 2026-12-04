@@ -122,6 +122,13 @@ to each arm gives local choices that retain the entire global prefix. This
 deduction requires a single use of the union and each truncated arm and
 currently applies to plans without subquery or lateral invocations.
 
+The `logical_subquery_group_congruence` proof compares the full typed bag
+returned by an IN/EXISTS filter with a semijoin or antijoin. It follows
+every use of that bag through rowwise operations and grouping. Each path
+must reach an order-independent scalar aggregate, whose presence and value
+are fixed by the input bag. The verifier then compares the enclosing
+operators, including all aggregate phases, shared uses, sorts and limits.
+
 The `logical_shared_subtree_congruence` proof checks expansions of a shared
 producer. It follows corresponding input ports in the two logical graphs,
 rebuilds the proposed copies from the original operators and compares their

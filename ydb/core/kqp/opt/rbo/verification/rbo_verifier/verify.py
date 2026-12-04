@@ -916,6 +916,10 @@ def _build_problem(
                 from .shared_subtrees import shared_subtree_observation
                 method = "logical_shared_subtree_congruence"
                 observation = shared_subtree_observation(*original_validated, row_bound)
+            if observation is None:
+                from .subquery_congruence import grouped_boolean_observation
+                method = "logical_subquery_group_congruence"
+                observation = grouped_boolean_observation(*original_validated, row_bound)
             if observation is not None:
                 # The certificate compares the original roots, including their
                 # ordering and LIMIT choices, even if a terminal was peeled above.

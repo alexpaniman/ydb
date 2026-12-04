@@ -130,7 +130,7 @@ def _private_union_prefixes(context):
     return redundant
 
 
-def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
+def _signature(context, intern, *, abstract_body=None, abstract_input=None, expand_top_sort=False):
     """Match operator occurrences by input port, resolving column names at each use.
 
     A shared producer has one site. Two equal-looking producers have two distinct
@@ -261,6 +261,14 @@ def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
     def visit(key):
         nonlocal needed
         if key in seen:
+            return seen[key]
+        if abstract_input == key:
+            # The caller proves this entire typed bag equal and checks every
+            # path on which a change of its visitation order could be seen.
+            site = len(records)
+            schema = context.schemas[key]
+            records.append(("equivalent input", (), frozenset(schema.values())))
+            seen[key] = site, {k: field(("input field", site, c)) for k, c in schema.items()}
             return seen[key]
         node = context.nodes[key]
         if key in private_prefixes:
@@ -423,6 +431,10 @@ def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
 
     stream, columns = visit(context.snapshot.plan.root)
     expected = {abstract_body.binding} if abstract_body is not None else {s.binding for s in context.snapshot.plan.subplans}
+    if abstract_input is not None:
+        if abstract_input not in seen:
+            raise _OutsideProjectionProof
+        expected = set()  # All subquery invocations must be inside the proved input.
     if binding_ids.keys() != expected:
         raise _OutsideProjectionProof
     outputs = tuple(columns[n] for n in context.snapshot.plan.output)
@@ -439,6 +451,11 @@ def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
 
 def same_boolean_enclosure(left, right, left_body, right_body):
     """Match consumer sites, virtual values and all outer operators around one body."""
+    return same_enclosure(left, right, bodies=(left_body, right_body))
+
+
+def same_enclosure(left, right, *, bodies=(None, None), inputs=(None, None)):
+    """Compare the enclosing streams under the premise of equivalent bodies or typed inputs."""
     if (left.snapshot.tables != right.snapshot.tables or left.snapshot.semantic_mode != right.snapshot.semantic_mode
             or left.snapshot.unordered_result != right.snapshot.unordered_result
             or left.snapshot.plan.output != right.snapshot.plan.output):
@@ -449,8 +466,8 @@ def same_boolean_enclosure(left, right, left_body, right_body):
         return identifiers.setdefault(key, len(identifiers))
 
     try:
-        first, _ = _signature(left, intern, abstract_body=left_body)
-        second, _ = _signature(right, intern, abstract_body=right_body)
+        first, _ = _signature(left, intern, abstract_body=bodies[0], abstract_input=inputs[0])
+        second, _ = _signature(right, intern, abstract_body=bodies[1], abstract_input=inputs[1])
         return first == second
     except (_OutsideProjectionProof, KeyError, RecursionError):
         return False
