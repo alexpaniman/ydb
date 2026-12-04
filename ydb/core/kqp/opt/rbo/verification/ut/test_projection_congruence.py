@@ -4,12 +4,13 @@ import unittest
 from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds, resolve_table_bounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
-    ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table, UnionAll, UnionInput, parse_snapshot,
+    Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit,
+    OuterBind, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table,
+    UnionAll, UnionInput, VarianceStateType, parse_snapshot,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import common_result_maps, projected_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
@@ -43,6 +44,53 @@ class ProjectionCongruenceTest(unittest.TestCase):
 
     def plan(self, nodes, output):
         return Snapshot((self.table,), Plan(tuple(nodes), nodes[-1].id, tuple(output), ()))
+
+    def test_duplicate_reductions_share_one_group_visitation(self):
+        table = Table("t", tuple(Column(k, "Int64", True) for k in ("v", "m")), ())
+        read = Scan("s", table.name, tuple(ScanColumn(k, k) for k in ("v", "m")), None, None)
+        mean = AggregateTrait("v", "avg", "a", "Double", True, False, False,
+                              AverageStateType("Double", "Uint64", True, "integral_double_v1", "Int64", 2))
+        variance = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int64", True))
+        traits = (mean, variance, replace(variance, output="copy_s"), replace(mean, output="copy_a"))
+        group = Aggregate("group", read.id, (), traits, "undefined", False)
+        outputs = tuple(t.output for t in traits)
+        before = Snapshot((table,), Plan((read, group), group.id, outputs, ()), semantic_mode=BINARY64_SEMANTIC_MODE)
+        reduced = replace(group, aggregates=traits[:2])
+        copied = project("copied", reduced.id, ("a", "a"), ("s", "s"), ("copy_s", "s"), ("copy_a", "a"))
+        after = replace(before, plan=Plan((read, reduced, copied), copied.id, outputs, ()))
+        self.assertEqual(proof(before, after), "bag")
+        for changed in (replace(group, aggregates=(*traits[:3], replace(traits[3], input="m"))),
+                        replace(group, aggregates=(*traits[:3], replace(variance, output="copy_a")))):
+            self.assertIsNone(proof(replace(before, plan=replace(before.plan, nodes=(read, changed))), after))
+        if SOLVER:
+            # The raw binary64 check compares all pairs of visitation orders.
+            # Hold the non-NULL input constant in the two-row cross-check.
+            for rows, bound in ((1, 1), (2, resolve_table_bounds(2, [], before.tables, ["t.v=1..1"]))):
+                raw = build_logical_kernel_problem_for_tests(before, after, bound, 5000)
+                self.assertIsNone(raw.proof_method)
+                self.assertEqual(solve(raw, SOLVER, rows, 5000).status, "VERIFIED_BOUNDED")
+
+    def test_common_partial_result_expression_needs_the_entire_eligible_bag(self):
+        table = Table("t", (Column("k", "Uint64", False), Column("v", "String", True)), ())
+        read = Scan("s", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        low = Expr("gt", (col("k"), literal("Uint64", 1)))
+        high = Expr("lt", (col("k"), literal("Uint64", 9)))
+        where = Filter("selected", read.id, Expr("and", (low, high)))
+        concat = Expr("text_call", (col("v"), col("v")), result_type="String", nullable=True, fingerprint="Concat")
+        name = Project("p", where.id, (Projection("name", concat),), False)
+        first = Filter("first", read.id, low)
+        last = replace(where, input=first.id, predicate=high)
+
+        def form(*nodes):
+            return ValidatedPlan(Snapshot((table,), Plan((read, *nodes), nodes[-1].id, ("name",), ())))
+
+        left, right = form(where, name), form(first, last, name)
+        self.assertTrue(common_result_maps(left, right, 2, 2))
+        self.assertTrue(common_result_maps(left, right, 10**18, None))
+        self.assertFalse(common_result_maps(left, right, 2, 1))
+        self.assertFalse(common_result_maps(left, form(first, replace(last, predicate=low), name), 2, 2))
+        other = replace(name, columns=(Projection("name", replace(concat, args=(col("v"), literal("String", "")))),))
+        self.assertFalse(common_result_maps(left, form(first, last, other), 2, 2))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_logical_top_sort_is_one_private_sort_and_one_ordered_limit(self):

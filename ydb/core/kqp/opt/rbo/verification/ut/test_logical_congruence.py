@@ -22,7 +22,10 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, verify
 from .test_join import SOLVER, _snapshot
-from .test_subplans import _bound_boolean_snapshot, _correlated_scalar_snapshot, _exists_snapshot, _in_snapshot, _lower_in_snapshot
+from .test_subplans import (
+    _bound_boolean_snapshot, _correlated_scalar_snapshot, _exists_snapshot, _in_snapshot, _lower_in_snapshot,
+    _nested_scalar_in_snapshot,
+)
 from .test_union_all_variadic import _snapshot as union_spec
 from .test_verify import scalar_subplan_inline_snapshot
 from .test_window_rank import _snapshot as rank_spec
@@ -91,6 +94,40 @@ def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=Fa
 
 
 class LogicalCongruenceTest(unittest.TestCase):
+    def test_closed_scalar_errors_follow_their_own_consumer_inside_membership(self):
+        source = parse_snapshot(_nested_scalar_in_snapshot())
+        nodes = source.plan.node_map()
+        main, inner = nodes["main_filter"], nodes["inner_filter"]
+        key = Expr("column", column="outer.k")
+        selected = Expr("eq", (key, Expr("literal", result_type="Int32", nullable=False, value=0)))
+
+        def form(*changes):
+            rebuilt = nodes | {n.id: n for n in changes}
+            return replace(source, plan=replace(source.plan, nodes=tuple(rebuilt.values())))
+
+        def check(left, right, matches):
+            schemas = ValidatedPlan(left).schemas, ValidatedPlan(right).schemas
+            observed = proven_observation(left, right, before_evaluation=True, row_bound=10**18,
+                                          schemas=schemas, match_scalar_errors=True)
+            self.assertEqual(observed, "bag" if matches else None)
+            if SOLVER:
+                raw = build_logical_kernel_problem_for_tests(left, right, 2, 5000)
+                self.assertIsNone(raw.proof_method)
+                self.assertEqual(solve(raw, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED" if matches else "COUNTEREXAMPLE")
+
+        before = form(replace(main, predicate=Expr("and", (main.predicate, selected))))
+        narrowed = Filter("selected", main.input, selected)
+        check(before, form(narrowed, replace(main, input=narrowed.id)), True)
+
+        # Both membership sets are empty. Only the early scalar invocation
+        # can fail when its body has two rows and the membership input a row.
+        never = Expr("literal", result_type="Bool", nullable=False, value=False)
+        early = form(replace(inner, predicate=Expr("and", (never, inner.predicate))))
+        empty = Filter("empty", inner.input, never)
+        check(early, form(empty, replace(inner, input=empty.id)), False)
+        check(before, form(narrowed, replace(main, input=narrowed.id),
+                           replace(inner, predicate=Expr("not", (inner.predicate,)))), False)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_boolean_body_proof_checks_parameters_result_and_consumer(self):
         def raw_solve(a, b, status):

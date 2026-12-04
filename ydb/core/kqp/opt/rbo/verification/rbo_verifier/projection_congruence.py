@@ -6,9 +6,10 @@ from dataclasses import replace
 from .analysis import AnalysisError, analyze_validated
 from .ir import (
     Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
-    ScalarSubplan, Scan, Sort, UnionAll, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS, _total_probe_expression, expression_columns, plan_node_inputs,
+    ScalarSubplan, Scan, Sort, UnionAll, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS, _closed_probe_input, _plan_descendants,
+    _total_probe_expression, expression_columns, plan_node_inputs,
 )
-from .logical_congruence import _PURE
+from .logical_congruence import _PURE, input_cardinality_bound, proven_observation
 from .types import STRING_TYPES, is_decimal_type
 
 
@@ -352,15 +353,28 @@ def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
                 columns = combined
         elif isinstance(node, Aggregate):
             keys = tuple(inputs[name] for name in node.keys)
-            traits = tuple((inputs[t.input], replace(t, input="", output="")) for t in node.aggregates)
-            spec = (node.phase, node.distinct_all, keys, traits)
             columns = {} if node.distinct_all else {
                 name: field(("group key", site, i), keys[i] in partial) for i, name in enumerate(node.keys)}
-            for i, trait in enumerate(node.aggregates):
-                # The only validated AggregateTrait.unwrap is the keyless
-                # Uint64 count-to-sum coalesce. Checked grouped results are
-                # represented by a separate Project.
-                columns[trait.output] = field(("aggregate", site, i), inputs[trait.input] in partial)
+            traits, reductions = [], {}
+            for trait in node.aggregates:
+                argument = inputs[trait.input]
+                descriptor = (argument, replace(trait, input="", output=""))
+                # Ordinary logical accumulators in this group receive the same
+                # rows in the same order. Even a rounded AVG or Welford update
+                # therefore produces the same bits at both output aliases.
+                reusable = (node.phase == "undefined" and not node.distinct_all and not trait.distinct
+                            and not trait.unwrap and argument not in partial
+                            and trait.function in {"count", "min", "max", "sum", "avg", "stddev_samp"})
+                index = reductions.get(descriptor) if reusable else None
+                if index is None:
+                    index = len(traits)
+                    traits.append(descriptor)
+                    if reusable:
+                        reductions[descriptor] = index
+                columns[trait.output] = field(("aggregate", site, index), argument in partial)
+            if len(traits) != len(node.aggregates):
+                layouts.append(tuple(columns.values()))
+            spec = (node.phase, node.distinct_all, keys, tuple(traits))
         elif isinstance(node, UnionAll):
             spec, columns = (node.ordered,), {}
             for i, name in enumerate(node.output):
@@ -436,3 +450,46 @@ def projected_observation(before, after, *, require_layout_change=True, expand_t
     except (_OutsideProjectionProof, AnalysisError, KeyError, RecursionError):
         pass
     return None
+
+
+def common_result_maps(before, after, row_bound, limit):
+    """Prove the full bag supplied to identical rowwise result expressions."""
+    left, right = before.snapshot, after.snapshot
+    if (left.stage_graph or right.stage_graph or left.plan.subplans or right.plan.subplans
+            or left.semantic_mode != right.semantic_mode or left.tables != right.tables
+            or left.plan.output != right.plan.output or before.output_schema != after.output_schema):
+        return False
+    nodes = left.plan.node_map(), right.plan.node_map()
+    a, b = nodes[0][left.plan.root], nodes[1][right.plan.root]
+    has_call = False
+    while isinstance(a, Project) and isinstance(b, Project) and replace(a, id=b.id, input=b.input) == b:
+        if a.logical_window or any(c.require_total or c.require_at_most_one is not None or c.error_on_null for c in a.columns):
+            return False
+        pending = [c.expression for c in a.columns]
+        while pending:
+            expr = pending.pop()
+            if expr.kind in {"opaque", "text_call"}:
+                # The two occurrences have the same typed arguments on the
+                # same row, including when a native string would overflow.
+                has_call = True
+            elif expr.kind != "column" and expr.kind not in _PURE:
+                return False
+            pending.extend(expr.args)
+        a, b = nodes[0][a.input], nodes[1][b.input]
+    if (not has_call or before.schemas[a.id] != after.schemas[b.id]
+            or not all(_closed_probe_input(k.id, ns, {}) for ns, k in zip(nodes, (a, b)))):
+        return False
+    # A selector can leave a payload unevaluated. Only use this certificate
+    # when all eligible rows fit, regardless of ties or input visitation.
+    if limit is not None:
+        maximum = input_cardinality_bound(left, a.id, row_bound, before.schemas)
+        if maximum is None or maximum > limit:
+            return False
+    output = tuple(sorted(before.schemas[a.id]))
+    cuts = []
+    for snap, ns, k in zip((left, right), nodes, (a, b)):
+        keep = _plan_descendants(ns, k.id)
+        cuts.append(replace(snap, plan=replace(snap.plan, root=k.id, output=output,
+                                               nodes=tuple(n for n in snap.plan.nodes if n.id in keep))))
+    return proven_observation(*cuts, before_evaluation=True, row_bound=row_bound,
+                              schemas=(before.schemas, after.schemas), preserve_scan_order=False) == "bag"

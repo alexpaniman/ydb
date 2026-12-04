@@ -24,7 +24,7 @@ from .types import (
 )
 from .ir import (
     Aggregate, AggregateTrait, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project,
-    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _conjuncts, _disjuncts, _plan_descendants, checked_concat_corridor, expression_columns, has_bound_body,
+    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _closed_probe_input, _conjuncts, _disjuncts, _plan_descendants, checked_concat_corridor, expression_columns, has_bound_body,
 )
 
 
@@ -371,8 +371,9 @@ def _match_scan_occurrences(signature):
 
     observations = []
     for side in (0, 1):
-        factors, predicates, columns, order, _ = signature(side, lambda key: record(side, key))
+        factors, predicates, columns, errors, order, _ = signature(side, lambda key: record(side, key))
         observations.append([("factor", f) for f in factors] + [("predicate", p) for p in predicates]
+                            + [("scalar error", e) for e in errors]
                             + [(("column", i), c) for i, c in enumerate(columns)]
                             + [(("order", i), k[0]) for i, k in enumerate(order or ())])
     if scans[0] != scans[1]:
@@ -461,7 +462,7 @@ def _match_scan_occurrences(signature):
 def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
                schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
                group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
-               concat_inputs=None, record_concat_inputs=False):
+               concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False):
     if snapshot.stage_graph is not None:
         raise _OutsideAlgebra
     instances = Counter()
@@ -470,6 +471,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     checked_counts = {(n.input, c.require_at_most_one) for n in nodes.values() if isinstance(n, Project)
                       for c in n.columns if c.require_at_most_one is not None}
     singleton_counts = set()
+    scalar_errors = set()
     bindings = defaultdict(list)
     for subplan in snapshot.plan.subplans:
         if has_bound_body(subplan):
@@ -1256,6 +1258,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         if node.id not in bindings:
             return source, source.columns
         columns = dict(source.columns)
+        caller = source
         for sub in bindings.get(node.id, ()):
             inner = visit(sub.root)
             factors, predicates = inner.bag()
@@ -1264,9 +1267,20 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             if isinstance(sub, ScalarSubplan):
                 value = inner.columns[sub.output.column]
                 if not inner.exactly_one:
-                    if (not before_evaluation or product_bound(inner) > 1
-                            or not (sub.output.type == "Bool" or is_ordered_type(sub.output.type))):
+                    if not before_evaluation or not (sub.output.type == "Bool" or is_ordered_type(sub.output.type)):
                         raise _OutsideAlgebra
+                    if product_bound(inner) > 1:
+                        if (not match_scalar_errors or not _closed_probe_input(sub.root, nodes, bindings)
+                                or not _closed_probe_input(node.input, nodes, bindings)):
+                            raise _OutsideAlgebra
+                        # The local error is visible iff the closed body has
+                        # multiple rows and the consumer input has any row.
+                        # Errors inherited by an enclosing uncorrelated IN or
+                        # EXISTS propagate even when its own input is empty.
+                        # On success, the value is NULL or the sole row's field.
+                        scalar_errors.add(intern(("scalar error", inner.bag(), caller.bag())))
+                        columns[sub.binding] = intern(("closed scalar", sub.output.type, inner.bag(), value))
+                        continue
                     # A zero-or-one scalar returns NULL on empty input, just
                     # like a keyless MIN on the sole value, including NULL.
                     group = intern(("group", inner.bag(), frozenset()))
@@ -1919,7 +1933,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             return joined_row_bound(rows, {rows.columns[k] for k in group_columns})
         return checked_demand(rows, checked_columns) if checked_columns else product_bound(rows)
     root = visit(snapshot.plan.root)
-    return root.factors, root.predicates, tuple(root.columns[c] for c in snapshot.plan.output), root.order, root.limit
+    return root.factors, root.predicates, tuple(root.columns[c] for c in snapshot.plan.output), frozenset(scalar_errors), root.order, root.limit
 
 
 def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_columns=(), group_columns=()):
@@ -1935,7 +1949,7 @@ def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_colum
 
 def proven_observation(before, after, *, before_evaluation=False, row_bound=decimal.INF,
                        schemas=(None, None), preserve_scan_order=True, initial_group_limit=None, exact_avg_inputs=False,
-                       bounded_concat_inputs=False, exact_moment_inputs=False):
+                       bounded_concat_inputs=False, exact_moment_inputs=False, match_scalar_errors=False):
     """Return the common observation kind for a sufficient logical proof."""
     if before.semantic_mode != after.semantic_mode:
         return None
@@ -1959,7 +1973,8 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                                initial_group_limit=initial_group_limit if side == 0 else None,
                                moment_inputs=moment_inputs, record_moment_inputs=moment_inputs is not None and side == 0,
                                include_deviation=exact_moment_inputs,
-                               concat_inputs=concat_inputs, record_concat_inputs=bounded_concat_inputs and side == 0)
+                               concat_inputs=concat_inputs, record_concat_inputs=bounded_concat_inputs and side == 0,
+                               match_scalar_errors=match_scalar_errors)
                     for side, (snapshot, schema, scan_labels) in enumerate(zip((before, after), schemas, label_pair))
                 )
                 if left == right:
@@ -1970,7 +1985,8 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                 k[0] == "scan" and k[2][1] > 0 for k in identifiers):
             def signature(side, symbols):
                 return _signature((before, after)[side], symbols, before_evaluation=True, fold_counts=True,
-                                  row_bound=row_bound, schemas=schemas[side], preserve_scan_order=False)
+                                  row_bound=row_bound, schemas=schemas[side], preserve_scan_order=False,
+                                  match_scalar_errors=match_scalar_errors)
 
             if _match_scan_occurrences(signature):
                 return "sequence" if left[-2] is not None else "bag"
