@@ -1,13 +1,17 @@
-"""Equality of logical operator DAGs modulo direct row-field projections."""
+"""Equality of logical operator DAGs modulo projections of total row expressions."""
 
 from dataclasses import replace
 
 from .analysis import AnalysisError, analyze_validated
 from .ir import (
     Aggregate, EmptySource, Expr, Filter, Join, Limit, Project, Scan, Sort, UnionAll, WINDOW_ROWS_KINDS,
-    expression_columns, plan_node_inputs,
+    _total_probe_expression, expression_columns, plan_node_inputs,
 )
 from .logical_congruence import _PURE
+from .types import STRING_TYPES
+
+
+_WINDOWS = {"window_rank", "window_sum", "window_avg"} | WINDOW_ROWS_KINDS
 
 
 class _OutsideProjectionProof(Exception):
@@ -116,8 +120,10 @@ def _signature(context, intern):
         if expr.kind not in _PURE and expr.kind not in {"opaque", "text_call", "checked_concat"}:
             raise _OutsideProjectionProof
         args = tuple(scalar(arg, columns) for arg in expr.args)
-        checked = expr.kind == "checked_concat" or (
-            expr.kind == "text_call" and expr.fingerprint in {"Concat", "Unicode.ToUpper"})
+        # Comparing an opaque call in place needs its identity and arguments.
+        # Changing the demand on its result would also need a totality contract.
+        checked = (expr.kind in {"checked_concat", "opaque", "opaque_double", "text_call"}
+                   or (expr.kind == "stable_pickle" and expr.source_type in STRING_TYPES))
         return field(("expression", replace(expr, args=()), args), checked or any(v in partial for v in args))
 
     def window(expr, columns):
@@ -151,14 +157,18 @@ def _signature(context, intern):
             columns = {c.output: field(("field", site, c.source)) for c in node.columns}
             private = {c.output: field(("field", site, c.source)) for c in node.predicate_columns}
             predicate = scalar(node.predicate, columns | private) if node.predicate is not None else None
-            spec = (node.table, node.storage, predicate, tuple(c.source for c in node.columns))
+            # An unlimited logical read visits the same storage rows. Bind
+            # every actual use (including the private predicate) by source.
+            layouts.append((Scan, node.columns))
+            spec = (node.table, node.storage, predicate)
         elif isinstance(node, Project):
             columns, definitions, aliases, evaluation = {}, [], [], []
-            if needed is None and not partial.isdisjoint(inputs.values()):
+            input_can_fail = not partial.isdisjoint(inputs.values())
+            if needed is None and input_can_fail:
                 needed = _live_fields(context)
             for p in node.columns:
                 expr = p.expression
-                if node.logical_window and expr.kind in {"window_rank", "window_sum", "window_avg", *WINDOW_ROWS_KINDS}:
+                if node.logical_window and expr.kind in _WINDOWS:
                     value = window(expr, inputs)
                 else:
                     value = scalar(expr, inputs)
@@ -169,6 +179,12 @@ def _signature(context, intern):
                     aliases.append((p.output, expr.column))
                     if value in partial and p.output in needed[key]:
                         evaluation.append(("forward", value))
+                elif not checked and not input_can_fail and (expr.kind == "void" or _total_probe_expression(expr)):
+                    # The same expression on the same row has the same value.
+                    # Dropping or duplicating it cannot raise an error. Field
+                    # identities still distinguish both sides of an outer join.
+                    columns[p.output] = value
+                    aliases.append((p.output, value))
                 else:
                     i = len(definitions)
                     columns[p.output] = field(("definition", site, i), checked or value in partial)
@@ -240,7 +256,7 @@ def _signature(context, intern):
 
 
 def projected_observation(before, after):
-    """Return the common root observation when only row-field forwarding differs."""
+    """Return the common observation when projected field computations match at their uses."""
     left, right = before.snapshot, after.snapshot
     if (left.stage_graph is not None or right.stage_graph is not None or left.plan.subplans or right.plan.subplans
             or left.tables != right.tables or left.semantic_mode != right.semantic_mode
