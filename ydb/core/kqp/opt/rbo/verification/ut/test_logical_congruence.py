@@ -8,7 +8,8 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
-    _expand_lateral_joins, _grouped_lateral_lookups, correlated_bag_observation, domain_exists_filters, grouped_scalar_filters, restricted_membership,
+    _expand_lateral_joins, _grouped_lateral_lookups, membership_values, correlated_bag_observation,
+    domain_exists_probes, grouped_scalar_filters, restricted_membership,
     scalar_domain_lookups, singleton_scalar_lookups,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -1347,6 +1348,110 @@ class LogicalCongruenceTest(unittest.TestCase):
                                              schemas=(schemas[0], ValidatedPlan(after).schemas)))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_closed_membership_preserves_all_three_projected_values(self):
+        for nullable_needle, nullable_item in ((False, True), (True, False), (True, True)):
+            raw = _in_snapshot(lookup_nullable=nullable_needle, output_nullable=nullable_item)
+            descriptor, = raw["plan"]["subplans"]
+            descriptor["nullable"] = True
+            raw["plan"]["nodes"][-1] = {
+                "id": "main_filter", "op": "project", "input": "outer_scan", "ordered": False,
+                "columns": [{"output": "result", "expression": {"kind": "column", "column": descriptor["binding"]}}]}
+            raw["plan"]["output"] = ["result"]
+            before = parse_snapshot(raw)
+            validated = ValidatedPlan(before)
+            after, = membership_values(validated, 2**64 - 1)
+            self.assertFalse(list(membership_values(validated, 2**64)))
+            def check(nodes, status):
+                candidate = replace(after, plan=replace(after.plan, nodes=tuple(nodes)))
+                problem = build_logical_kernel_problem_for_tests(before, candidate, 2, 5000)
+                self.assertEqual(solve(problem, SOLVER, 2, 5000).status, status)
+            check(after.plan.nodes, "VERIFIED_BOUNDED")
+            group = next(n for n in after.plan.nodes if isinstance(n, Aggregate) and not n.keys)
+            present, total = group.aggregates
+            if nullable_item:
+                # Counting a constant for both makes a NULL in the RHS invisible.
+                changed = replace(group, aggregates=(replace(present, input=total.input), total))
+                check([changed if n == group else n for n in after.plan.nodes], "COUNTEREXAMPLE")
+            if nullable_needle:
+                # Treating the RHS as nonempty changes NULL IN an empty relation.
+                value = next(n for n in after.plan.nodes if isinstance(n, Project)
+                             and any(p.output == descriptor["binding"] for p in n.columns))
+                binding = value.columns[-1]
+                hit, nullable = binding.expression.args
+                unknown, null = nullable.args
+                rhs_null, conditional = unknown.args
+                unsafe_unknown = Expr("or", (rhs_null, conditional.args[0]))
+                changed = replace(binding, expression=Expr("or", (hit, Expr("and", (unsafe_unknown, null)))))
+                project = replace(value, columns=(*value.columns[:-1], changed))
+                check([project if n == value else n for n in after.plan.nodes], "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_correlated_membership_checks_presence_per_parameter_tuple(self):
+        raw = _in_snapshot(lookup_nullable=True, output_nullable=True)
+        for table, scan, field in zip(raw["schema"]["tables"], raw["plan"]["nodes"], ("outer.p", "inner.p")):
+            table["columns"].append({"name": "p", "type": "Int32", "nullable": True})
+            scan["columns"].append({"source": "p", "output": field})
+        sub, = raw["plan"]["subplans"]
+        sub.update(nullable=True, dependencies=["outer.p"])
+        outer = {"kind": "column", "column": "outer.p"}
+        inner = {"kind": "column", "column": "inner.p"}
+        sub["predicate"] = {"kind": "or", "args": [{"kind": "not", "arg": {"kind": "exists", "arg": outer}},
+                                                  {"kind": "lt", "left": outer, "right": inner}]}
+        sub["element"] = {"kind": "add", "left": {"kind": "column", "column": "inner.k"}, "right": outer,
+                          "type": "Int32", "nullable": True}
+        raw["plan"]["nodes"][-1] = {
+            "id": "main_filter", "op": "project", "input": "outer_scan", "ordered": False,
+            "columns": [{"output": "result", "expression": {"kind": "column", "column": sub["binding"]}}]}
+        raw["plan"]["output"] = ["result"]
+        before = parse_snapshot(raw)
+        after, = membership_values(ValidatedPlan(before), 2)
+        def verify_rows(candidate):
+            problem = build_logical_kernel_problem_for_tests(before, candidate, 2, 5000)
+            return solve(problem, SOLVER, 2, 5000).status
+        self.assertEqual(verify_rows(after), "VERIFIED_BOUNDED")
+        # A NULL parameter may still select a nonempty RHS containing NULL.
+        stats = next(n for n in after.plan.nodes if isinstance(n, Join) and n.kind == "left" and all(k.equal_nulls for k in n.keys))
+        wrong = replace(stats, keys=tuple(replace(k, equal_nulls=False) for k in stats.keys))
+        changed = tuple(wrong if n == stats else n for n in after.plan.nodes)
+        self.assertEqual(verify_rows(replace(after, plan=replace(after.plan, nodes=changed))), "COUNTEREXAMPLE")
+        # Using the stored member in place of its per-row expression can change a match.
+        elements = next(n for n in after.plan.nodes if isinstance(n, Project) and any(c.expression.kind == "add" for c in n.columns))
+        stored = tuple(replace(c, expression=Expr("column", column="inner.k")) if c.expression.kind == "add" else c for c in elements.columns)
+        changed = tuple(replace(n, columns=stored) if n == elements else n for n in after.plan.nodes)
+        self.assertEqual(verify_rows(replace(after, plan=replace(after.plan, nodes=changed))), "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_projected_exists_keeps_unmatched_and_duplicate_outer_rows(self):
+        before = parse_snapshot(_exists_snapshot())
+        sub, = before.plan.subplans
+        x = Expr("column", column="outer.x")
+        # A NULL parameter can match a row. Reattaching that parameter requires
+        # null-safe equality even though the body uses ordinary SQL comparison.
+        predicate = Expr("or", (Expr("not", (Expr("exists", (x,)),)),
+                                Expr("lt", (x, Expr("column", column="inner.x")))))
+        sub = replace(sub, predicate=predicate)
+        old = before.plan.node_map()[sub.consumers[0]]
+        hit = Expr("column", column=sub.binding)
+        consumer = Project(old.id, old.input, (Projection("x", x), Projection("hit", hit),
+                                               Projection("miss", Expr("not", (hit,)))), False)
+        before = replace(before, plan=replace(before.plan, subplans=(sub,), output=("x", "hit", "miss"),
+                                              nodes=tuple(consumer if n == old else n for n in before.plan.nodes)))
+        after, = domain_exists_probes(ValidatedPlan(before))
+        def check(candidate, status):
+            problem = build_logical_kernel_problem_for_tests(before, candidate, 2, 5000)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status, status)
+        check(after, "VERIFIED_BOUNDED")
+        nodes = after.plan.node_map()
+        attach = next(n for n in nodes.values() if isinstance(n, Join) and n.kind == "left")
+        for changed in (replace(attach, kind="inner"), replace(attach, keys=(replace(attach.keys[0], equal_nulls=False),))):
+            check(replace(after, plan=replace(after.plan, nodes=tuple(changed if n == attach else n for n in nodes.values()))),
+                  "COUNTEREXAMPLE")
+        marked = nodes[attach.right]
+        hits = nodes[marked.input]
+        expanded = tuple(replace(n, input=hits.input) if n == marked else n for n in nodes.values() if n != hits)
+        check(replace(after, plan=replace(after.plan, nodes=expanded)), "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_parameter_domains_match_row_invocations_and_retain_nulls(self):
         def admits_null_or_less(outer, inner):
             parameter = Expr("column", column=outer)
@@ -1362,7 +1467,7 @@ class LogicalCongruenceTest(unittest.TestCase):
             sub, = before.plan.subplans
             sub = replace(sub, predicate=admits_null_or_less("outer.x", "inner.x"))
             before = replace(before, plan=replace(before.plan, subplans=(sub,)))
-            after, = domain_exists_filters(ValidatedPlan(before))
+            after, = domain_exists_probes(ValidatedPlan(before))
             check(before, after, "VERIFIED_BOUNDED")
             attach = next(n for n in after.plan.nodes if isinstance(n, Join) and n.kind.startswith("left_"))
             wrong = replace(attach, keys=(replace(attach.keys[0], equal_nulls=False),))
@@ -1374,7 +1479,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         original = before.plan.node_map()[before.plan.root]
         nodes = tuple(replace(n, input=limit.id) if n == original else n for n in before.plan.nodes)
         limited = replace(before, plan=replace(before.plan, nodes=(*nodes, limit)))
-        self.assertFalse(list(domain_exists_filters(ValidatedPlan(limited))))
+        self.assertFalse(list(domain_exists_probes(ValidatedPlan(limited))))
 
         raw = _correlated_scalar_snapshot("sum")
         raw["schema"]["tables"][1]["columns"][1]["nullable"] = False
