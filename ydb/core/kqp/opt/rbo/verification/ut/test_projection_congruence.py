@@ -345,3 +345,29 @@ class ProjectionCongruenceTest(unittest.TestCase):
                 p = build_transformation_pair_problem(
                     before, other, 2, 3000, observation_snapshot=before, boundary_observer=lambda *_: None)
                 self.assertEqual(solve(p, SOLVER, 2, 3000).status, expected)
+
+    def test_duplicate_decimal_definitions_beside_a_partial_value(self):
+        table = Table("t", (Column("d", "Decimal(7,2)", True), Column("n", "Uint64", False)), ())
+        s = Scan("s", table.name, (ScanColumn("d", "d"), ScanColumn("n", "n")), None, None)
+        safe = Filter("safe", s.id, Expr("lte", (col("n"), literal("Uint64", 1))))
+        guard = Project("g", safe.id, (Projection("raw", col("d")), Projection("g", col("d"), require_at_most_one="n")), False)
+        two = literal("Uint64", 2)
+
+        def versions(operand):
+            expr = Expr("mul", (col(operand), two), result_type="Decimal(7,2)", nullable=True)
+            fields = (Projection("g", col("g")), Projection("a", expr), Projection("b", expr))
+            both = Project("p", guard.id, fields, False)
+            output = ("g", "a", "b")
+            before = Snapshot((table,), Plan((s, safe, guard, both), both.id, output, ()))
+            one = replace(both, columns=fields[:2])
+            names = project("names", one.id, ("g", "g"), ("a", "a"), ("b", "a"))
+            after = replace(before, plan=Plan((s, safe, guard, one, names), names.id, output, ()))
+            return before, after
+
+        before, after = versions("raw")
+        self.assertEqual(proof(before, after), "bag")
+        self.assertIsNone(proof(*versions("g")))
+        if SOLVER:
+            p = build_transformation_pair_problem(before, after, 1, 2000, observation_snapshot=before,
+                                                  boundary_observer=lambda *_: None)
+            self.assertEqual(solve(p, SOLVER, 1, 2000).status, "VERIFIED_BOUNDED")

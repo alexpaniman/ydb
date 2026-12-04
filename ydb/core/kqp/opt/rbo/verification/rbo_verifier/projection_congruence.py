@@ -8,7 +8,7 @@ from .ir import (
     ScalarSubplan, Scan, Sort, UnionAll, WINDOW_ROWS_KINDS, _total_probe_expression, expression_columns, plan_node_inputs,
 )
 from .logical_congruence import _PURE
-from .types import STRING_TYPES
+from .types import STRING_TYPES, is_decimal_type
 
 
 _WINDOWS = {"window_rank", "window_sum", "window_avg"} | WINDOW_ROWS_KINDS
@@ -16,6 +16,15 @@ _WINDOWS = {"window_rank", "window_sum", "window_avg"} | WINDOW_ROWS_KINDS
 
 class _OutsideProjectionProof(Exception):
     pass
+
+
+def _total_at_site(expr):
+    if expr.kind == "void" or _total_probe_expression(expr):
+        return True
+    # Native Decimal arithmetic returns NULL or an in-band result, including
+    # infinity and NaN. Only reuse it when evaluating its operands is total.
+    return (expr.kind in {"add", "sub", "mul", "div"} and expr.result_type is not None
+            and is_decimal_type(expr.result_type) and all(_total_probe_expression(arg) for arg in expr.args))
 
 
 def _live_fields(context):
@@ -197,6 +206,7 @@ def _signature(context, intern):
             spec = (node.table, node.storage, predicate)
         elif isinstance(node, Project):
             columns, definitions, aliases, evaluation = {}, [], [], []
+            computed = {}
             input_can_fail = not partial.isdisjoint(scope.values())
             if needed is None and input_can_fail:
                 # Descriptor roots and correlated inputs are additional demand
@@ -223,10 +233,20 @@ def _signature(context, intern):
                     columns[p.output] = value
                     aliases.append((p.output, value))
                 else:
+                    result_type = replace(context.schemas[key][p.output], name="")
+                    previous = computed.get((value, result_type))
+                    if not checked and value not in partial and previous is not None and _total_at_site(expr):
+                        # Both definitions evaluate on this very row at this
+                        # Map. Reusing the first leaves all partial lanes and
+                        # the Map's evaluation boundary in place.
+                        columns[p.output] = previous
+                        aliases.append((p.output, value))
+                        continue
                     i = len(definitions)
                     columns[p.output] = field(("definition", site, i), checked or value in partial)
-                    definitions.append((value, replace(context.schemas[key][p.output], name=""),
-                                        p.error_on_null, p.require_total, count))
+                    if not checked and value not in partial:
+                        computed[value, result_type] = columns[p.output]
+                    definitions.append((value, result_type, p.error_on_null, p.require_total, count))
                     evaluation.append(("define", i))
             layouts.append(tuple(aliases))
             if not definitions and not calls and not node.logical_window and len(evaluation) == len(set(evaluation)):
