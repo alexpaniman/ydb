@@ -19,7 +19,7 @@ _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
 def subquery_observation(before, after, after_schemas, row_bound):
     """Compare an equivalent relational form under the total bag algebra."""
-    for form in chain(grouped_scalar_filters(before), restricted_membership(before), domain_exists_probes(before),
+    for form in chain(grouped_scalar_lookups(before, row_bound), restricted_membership(before), domain_exists_probes(before),
                       membership_values(before, row_bound), _inline_sibling_probes(before, after, row_bound)):
         try:
             schemas = ValidatedPlan(form).schemas
@@ -1146,7 +1146,23 @@ def singleton_scalar_lookups(validated, row_bound):
             yield form
 
 
-def grouped_scalar_filters(validated):
+def _repeatable_scalar_lookup(validated, sub, consumer, row_bound):
+    nodes = validated.snapshot.plan.node_map()
+    if (len(validated.snapshot.plan.subplans) != 1 or not _bag_consumer(consumer)
+            or not _bag_observed_nodes(validated, nodes).get(consumer.id)
+            or not _closed_probe_input(consumer.input, nodes, {})
+            or any(isinstance(nodes[i], UnionAll) and nodes[i].ordered
+                   for i in _plan_descendants(nodes, consumer.input))):
+        return False
+    try:
+        context = analyze_validated(validated)
+    except AnalysisError:
+        return False
+    stable_group = order_independent_groups(context, row_bound, 4 * len(nodes))
+    return _singleton_scalar_body(context, sub, stable_group)
+
+
+def grouped_scalar_lookups(validated, row_bound):
     """Yield candidates for the ordinary total, order-independent bag proof.
 
     Construct the distinct lookup keys from the original outer relation and
@@ -1164,8 +1180,8 @@ def grouped_scalar_filters(validated):
         return
     nodes, schemas = plan.node_map(), validated.schemas
     consumer = nodes[sub.consumers[0]]
-    if not isinstance(consumer, Filter) or any(schemas[consumer.input][d].type not in INTEGER_TYPES | STRING_TYPES
-                                               for d in sub.dependencies):
+    if not isinstance(consumer, (Filter, Project)) or any(
+            schemas[consumer.input][d].type not in INTEGER_TYPES | STRING_TYPES for d in sub.dependencies):
         return
     if other_subplans:
         copied = _plan_descendants(nodes, consumer.input) | _plan_descendants(nodes, sub.root)
@@ -1173,6 +1189,8 @@ def grouped_scalar_filters(validated):
             return
     output_projects, group = _projects(nodes, nodes[sub.root])
     if not _scalar_group(group):
+        return
+    if isinstance(consumer, Project) and not _repeatable_scalar_lookup(validated, sub, consumer, row_bound):
         return
     input_projects, where = _projects(nodes, nodes[group.input])
     if not isinstance(where, Filter):
@@ -1196,8 +1214,9 @@ def grouped_scalar_filters(validated):
 
     outer = nodes[consumer.input]
     outer_terms, dependent = [], []
-    for expr in _conjuncts(consumer.predicate):
-        (dependent if bindings.intersection(expression_columns(expr)) else outer_terms).append(expr)
+    if isinstance(consumer, Filter):
+        for expr in _conjuncts(consumer.predicate):
+            (dependent if bindings.intersection(expression_columns(expr)) else outer_terms).append(expr)
     use_parameters = None in inner_columns or len(set(inner_columns)) != len(inner_columns)
     if use_parameters and not (_total_probe_expression(where.predicate)
                                and _closed_probe_input(outer.id, nodes, {}) and _closed_probe_input(inner.id, nodes, {})):
@@ -1255,13 +1274,18 @@ def grouped_scalar_filters(validated):
             rebuilt = replace(parent, id=fresh("join"), **{side: source})
             branch.append(rebuilt)
             source = rebuilt.id
-        selected = replace(consumer, input=source, predicate=_and(remaining + dependent))
+        selected = (replace(consumer, input=source, predicate=_and(remaining + dependent))
+                    if isinstance(consumer, Filter) else replace(consumer, input=source))
         candidate = nodes | {n.id: n for n in (*common, *branch, selected)}
         keep = set(_plan_descendants(candidate, plan.root))
         for descriptor in other_subplans:
             keep.update(_plan_descendants(candidate, descriptor.root))
 
         yield _form(snapshot, candidate, keep, other_subplans)
+        if isinstance(consumer, Project):
+            # Return the scalar on every original row, preserving duplicates.
+            # The full target comparison retains every visible field and sort key.
+            return
         if not path:
             # At the consuming filter every eligible row has a summary. An
             # inner join may attach it, including with a superset of the keys.
@@ -1270,6 +1294,11 @@ def grouped_scalar_filters(validated):
             if outer_terms and not use_parameters:
                 candidate[eligible.id] = replace(eligible, predicate=_TRUE)
                 yield _form(snapshot, candidate, keep, other_subplans)
+                # Extra keys may be summarized even if no surviving outer row
+                # requests them. Their aggregate must be total and repeatable.
+                if _repeatable_scalar_lookup(validated, sub, consumer, row_bound):
+                    candidate[attach.id] = attach
+                    yield _form(snapshot, candidate, keep, other_subplans)
         if not isinstance(target, Join) or target.kind not in {"cross", "inner"}:
             break
         if all(d in schemas[target.left] for d in sub.dependencies):
