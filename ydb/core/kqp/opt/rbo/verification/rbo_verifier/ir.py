@@ -4119,6 +4119,8 @@ def _total_probe_expression(expression):
         if term.kind not in {"column", "literal", "null", "parameter", "eq", "lt", "lte", "gt", "gte", "in",
                              "and", "or", "not", "exists", "if", "if_present", "bound"} and not (
             term.kind in {"add", "sub", "mul", "cast_integral", "widen_integral"} and term.result_type in INTEGER_TYPES
+        ) and not (
+            term.kind == "text_call" and term.fingerprint in {"ParseDate", "ParseTimestamp"}
         ):
             return False
         pending.extend(term.args)

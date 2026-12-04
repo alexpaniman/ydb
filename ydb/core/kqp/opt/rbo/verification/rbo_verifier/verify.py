@@ -873,11 +873,15 @@ def _build_problem(
             from .logical_congruence import proven_observation
             proof_order = proven_observation(
                 before, after, before_evaluation=True, row_bound=row_bound,
-                schemas=(before_validated.schemas, after_validated.schemas),
+                schemas=(before_validated.schemas, after_validated.schemas), match_scalar_errors=True,
             )
             if proof_order is None and observed_order is False and before.stage_graph is None and after.stage_graph is None:
                 from .subquery_congruence import correlated_bag_observation
                 proof_order = correlated_bag_observation(before_validated, after_validated, row_bound)
+                if proof_order is None:
+                    from .projection_congruence import common_result_maps
+                    if common_result_maps(before_validated, after_validated, row_bound, logical[0].limit if logical else None):
+                        proof_order = "bag"
             # A separate Initial can expose sequence differences between middle
             # plans. Bag congruence alone cannot establish that observation.
             if observed_order is True and proof_order == "bag":

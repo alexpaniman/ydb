@@ -2732,3 +2732,39 @@ TPC-DS Q41 went from 1.31 s to 0.81 s. In the deliberate Q41 mutation,
 the changed join uses the product name to look up a count grouped by
 manufacturer. The one-item witness matches the original manufacturer key
 and loses its match on the altered key.
+
+### Closed scalar demand, duplicate reductions and common output expressions
+
+TPC-DS Q58's filter pushdown proves at 10¹⁸ rows per table even when the date
+lookup can return multiple rows. For each of its three scalar calls the
+verifier matches both the closed lookup bag and the input bag of the filter
+that invokes the scalar. A multirow lookup raises a local error when that
+filter receives a row. Its enclosing uncorrelated IN inherits the error even
+when the main sales input is empty. The successful cases retain the exact
+selected field, including NULL on an empty lookup. This comparison checks
+the whole result and its errors. Proving an independent cardinality bound
+still requires the ordinary total algebra.
+
+TPC-DS Q17's first logical rewrite replaces duplicate AVG and STDDEV_SAMP
+outputs with references to one result of each reduction. Within one logical
+group the accumulators consume the same rows in the same order, including
+when binary64 arithmetic rounds. Matching their inputs, types, states and
+functions proves the rewrite at 10¹⁸. ClickBench Q28 also proves at that
+bound after eliminating a duplicate COUNT. The test for Q17's rule pairs
+the reductions structurally and separately checks their outputs with row
+SMT at one row and at two rows with a constant non-NULL input domain.
+
+TPC-DS Q84's filter pushdown computes the same formatted name after different
+joins. The verifier compares the complete typed bag entering the common
+rowwise Maps. At ten rows per base table, catalog keys bound the join result
+at 100 rows, all of which fit the terminal LIMIT. The unrestricted string
+columns are allowed to overflow on the same eligible inputs on both sides.
+At eleven rows the bound can exceed 100. The native pair returns UNKNOWN
+because a text result may exceed the size limit. These counts apply to the
+saved logical stage pair. The separately traced endpoint has different
+evaluation sites for the name.
+
+The two-row replay retained the success-versus-error witnesses in Q6, Q14's
+second result and Q54. They all occur during filter pushdown. The 184 saved
+generated rule pairs and nine generated endpoints also retained their proofs
+at two and 10¹⁸ rows.
