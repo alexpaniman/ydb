@@ -8,11 +8,11 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
-    _expand_lateral_joins, correlated_bag_observation, domain_exists_filters, grouped_scalar_filters, restricted_membership,
+    _expand_lateral_joins, _grouped_lateral_lookups, correlated_bag_observation, domain_exists_filters, grouped_scalar_filters, restricted_membership,
     scalar_domain_lookups, singleton_scalar_lookups,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, Plan, Project, Projection,
+    Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
     Scan, ScanColumn, Snapshot, SnapshotError, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
     BINARY64_SEMANTIC_MODE, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
@@ -1546,6 +1546,100 @@ class LogicalCongruenceTest(unittest.TestCase):
         shared = replace(before, plan=replace(before.plan, root=both.id, nodes=(*before.plan.nodes, limited, both)))
         shared = ValidatedPlan(shared)
         self.assertIs(_expand_lateral_joins(shared), shared)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_grouped_inner_lookup_matches_lateral_aggregate_on_each_parameter_tuple(self):
+        def cross_check(before, after, expected):
+            problem = build_logical_kernel_problem_for_tests(before, after, 2, 20000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 20000).status, expected)
+
+        for function in ("count", "avg"):
+            query = parse_snapshot(_correlated_scalar_snapshot(function, composite=True))
+            nodes = query.plan.node_map()
+            del nodes["main_project"]
+            binds = []
+            for name in ("outer_bind", "outer_bind_second"):
+                b = nodes[name]
+                binds.append((name, b.dependency))
+                # The apply port supplies the actual value, independently of
+                # the spelling of the formal parameter inside the body.
+                nodes[name] = replace(b, dependency="formal." + name, output=b.local_column)
+            apply = LateralApply("lookup", "outer_scan", "scalar_result", tuple(binds))
+            before = replace(query, plan=Plan((*nodes.values(), apply), apply.id, ("outer.k", "outer.second", "sub.value"), ()))
+            valid = ValidatedPlan(before)
+            after = _grouped_lateral_lookups(valid, 10**18)
+            self.assertIsNotNone(after)
+            self.assertEqual(correlated_bag_observation(valid, after, 10**18), "bag")
+            cross_check(before, after.snapshot, "VERIFIED_BOUNDED")
+
+            def mutate(snapshot, old, new):
+                ns = tuple(new if n.id == old.id else n for n in snapshot.plan.nodes)
+                return replace(snapshot, plan=replace(snapshot.plan, nodes=ns))
+
+            join = next(n for n in after.snapshot.plan.nodes if isinstance(n, Join))
+            changed = mutate(after.snapshot, join, replace(join, keys=join.keys[:1]))
+            self.assertIsNone(correlated_bag_observation(valid, ValidatedPlan(changed), 10**18))
+            cross_check(before, changed, "COUNTEREXAMPLE")
+            if function == "count":
+                defaults = next(n for n in after.snapshot.plan.nodes if isinstance(n, Project) and n.input == join.id)
+                value = defaults.columns[-1].expression
+                wrong = replace(value, args=(*value.args[:2], replace(value.args[2], value=1)))
+                changed = mutate(after.snapshot, defaults, replace(defaults, columns=(
+                    *defaults.columns[:-1], replace(defaults.columns[-1], expression=wrong))))
+                cross_check(before, changed, "COUNTEREXAMPLE")
+            else:
+                # The Decimal AVG counts in Uint64. An unrestricted inner
+                # group can overflow at this bound even if no outer row asks for it.
+                self.assertIsNone(_grouped_lateral_lookups(valid, 1 << 64))
+
+            where = nodes["correlation_filter"]
+            a, b = where.predicate.args
+            mixed = replace(where.predicate, args=(a, replace(b, null_safe=True)))
+            nulls_match = mutate(before, where, replace(where, predicate=mixed))
+            with_nulls = _grouped_lateral_lookups(ValidatedPlan(nulls_match), 10**18)
+            self.assertIsNotNone(with_nulls)
+            cross_check(nulls_match, with_nulls.snapshot, "VERIFIED_BOUNDED")
+            cross_check(nulls_match, after.snapshot, "COUNTEREXAMPLE")
+            either = replace(where, predicate=replace(where.predicate, kind="or"))
+            self.assertIsNone(_grouped_lateral_lookups(ValidatedPlan(mutate(before, where, either)), 2))
+            limit = Limit("first", apply.id, Expr("literal", result_type="Uint64", nullable=False, value=1), None, "undefined")
+            limited = replace(before, plan=replace(before.plan, root=limit.id, nodes=(*before.plan.nodes, limit)))
+            self.assertIsNone(_grouped_lateral_lookups(ValidatedPlan(limited), 2))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_grouped_inner_lookup_preserves_a_failing_domain(self):
+        source = Table("outer", (Column("key", "String", True),), ())
+        target, checks = replace(source, name="inner"), replace(source, name="checks")
+        outer = Scan("outer", source.name, (ScanColumn("key", "k"),), None, None)
+        inner = Scan("inner", target.name, (ScanColumn("key", "v"),), None, None)
+        read = Scan("checks", checks.name, (ScanColumn("key", "raw"),), None, None)
+        guard = Project("checked", read.id, (Projection("checked.k", Expr("column", column="raw"), error_on_null=True),), False)
+        semi = Join("eligible", outer.id, guard.id, "left_semi", (JoinKey("k", "checked.k"),),
+                    Expr("literal", result_type="Bool", nullable=False, value=True))
+        domain = Aggregate("domain", semi.id, ("k",), (), "undefined", False)
+        bind = OuterBind("bind", inner.id, "p", "String", True)
+        pred = Expr("eq", (Expr("column", column="p"), Expr("column", column="v")))
+        filtered = Filter("selected", bind.id, pred)
+        count = AggregateTrait("v", "count", "n", "Uint64", False, False, False)
+        group = Aggregate("count", filtered.id, (), (count,), "undefined", False)
+        apply = LateralApply("lookup", domain.id, group.id, ((bind.id, "k"),))
+        before = Snapshot((source, target, checks), Plan((outer, read, guard, semi, domain, inner, bind, filtered, group, apply),
+                                                          apply.id, ("k", "n"), ()))
+        valid = ValidatedPlan(before)
+        after = _grouped_lateral_lookups(valid, 10**18)
+        self.assertIsNotNone(after)
+        self.assertEqual(correlated_bag_observation(valid, after, 10**18), "bag")
+        raw = build_logical_kernel_problem_for_tests(before, after.snapshot, 2, 10000)
+        self.assertEqual(solve(raw, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+
+        # Skipping the original failing row changes success versus error.
+        present = Filter("present", read.id, Expr("exists", (Expr("column", column="raw"),)))
+        changed = tuple(replace(n, input=present.id) if n.id == guard.id else n for n in after.snapshot.plan.nodes)
+        mutant = replace(after.snapshot, plan=replace(after.snapshot.plan, nodes=(*changed, present)))
+        self.assertIsNone(correlated_bag_observation(valid, ValidatedPlan(mutant), 10**18))
+        raw = build_logical_kernel_problem_for_tests(before, mutant, 1, 10000)
+        self.assertEqual(solve(raw, SOLVER, 1, 10000).status, "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_distinct_scalar_domain_preserves_duplicate_and_nullable_consumers(self):
