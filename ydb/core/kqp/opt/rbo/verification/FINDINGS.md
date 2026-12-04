@@ -2933,3 +2933,40 @@ For SubqueryInProjection-03 at two rows per table, the median fresh CLI
 time fell from 1.37 s to 0.81 s. At 10¹⁸, the previously inconclusive pair
 proved in 0.85 s. Measurements include process startup with one CPU and
 two runs per revision and case in alternating revision order.
+
+### Independent Boolean subqueries and EXISTS implemented with a prefix count
+
+Each SQL Boolean subquery at a common consumer can be inlined separately
+when the sibling calls are total and their inputs repeatable. A projected
+nullable IN retains its own NULL evidence. A positive IN filter can use a
+semijoin even on nullable inputs. A correlated lookup matches its parameter
+tuple null-safely where necessary and uses ordinary SQL equality on the
+selected value. For a closed EXISTS, counting a required field in a
+positive prefix tests whether the input has any row. The count itself
+still depends on the prefix size. An offset or a nullable counted field
+can change the result of the existence test.
+
+At 10¹⁸ rows per table, the supplementary archive now has 1,609 of 1,727
+individual rule proofs, 60 of 86 direct initial-to-last-logical proofs
+and 59 of 88 initial-to-final proofs. Decorrelation-36 and
+SubqueryInProjection-07 gained both whole-plan proofs.
+SubqueryInProjection-10 gained a direct logical proof. With saved
+intermediates the logical total is 62, including Decorrelation-50.
+The 886 benchmark stages retained 794 proofs at 10¹⁸ and 872 at two
+rows. TPC-DS Q6, Q14's second result and Q54 retained their three
+success-versus-error witnesses. All 386 benchmark initial-to-final
+captures retained their previous verdicts.
+
+In 36 generated comparisons with two or three simultaneous IN calls,
+raw row SMT proved every original. Replacing the last subquery's table
+with its neighbor's yielded a counterexample in every case. The checks
+covered projected and filtered results, correlated and closed calls,
+nullable and required integer and string keys, with one row per table in
+32 cases and two rows in four cases. In a separate intentional mutation
+of SubqueryInProjection-10, adding OFFSET 1 to the first EXISTS prefix
+changed (0, TRUE, FALSE) to (0, FALSE, FALSE) with t1.a = 0 and t3.a = 6.
+
+The three new direct logical proofs took 0.74–0.86 seconds at two rows
+and 0.76–0.89 seconds at 10¹⁸, including startup. At two rows the
+previous row-SMT proofs took 0.81–0.88 seconds. Timings are medians of
+two fresh CLI processes per revision and case, pinned to the same CPU.
