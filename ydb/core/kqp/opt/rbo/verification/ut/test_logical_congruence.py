@@ -105,7 +105,7 @@ class LogicalCongruenceTest(unittest.TestCase):
             rebuilt = nodes | {n.id: n for n in changes}
             return replace(source, plan=replace(source.plan, nodes=tuple(rebuilt.values())))
 
-        def check(left, right, matches):
+        def check(left, right, matches, *, kernel_equivalent=None):
             schemas = ValidatedPlan(left).schemas, ValidatedPlan(right).schemas
             observed = proven_observation(left, right, before_evaluation=True, row_bound=10**18,
                                           schemas=schemas, match_scalar_errors=True)
@@ -113,7 +113,8 @@ class LogicalCongruenceTest(unittest.TestCase):
             if SOLVER:
                 raw = build_logical_kernel_problem_for_tests(left, right, 2, 5000)
                 self.assertIsNone(raw.proof_method)
-                self.assertEqual(solve(raw, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED" if matches else "COUNTEREXAMPLE")
+                equivalent = matches if kernel_equivalent is None else kernel_equivalent
+                self.assertEqual(solve(raw, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED" if equivalent else "COUNTEREXAMPLE")
 
         before = form(replace(main, predicate=Expr("and", (main.predicate, selected))))
         narrowed = Filter("selected", main.input, selected)
@@ -125,6 +126,10 @@ class LogicalCongruenceTest(unittest.TestCase):
         early = form(replace(inner, predicate=Expr("and", (never, inner.predicate))))
         empty = Filter("empty", inner.input, never)
         check(early, form(empty, replace(inner, input=empty.id)), False)
+        # The eager row kernel agrees on these. A shared-demand certificate
+        # must also preserve the native filter's opportunity to short circuit.
+        reversed_terms = form(replace(inner, predicate=Expr("and", (inner.predicate, never))))
+        check(early, reversed_terms, False, kernel_equivalent=True)
         check(before, form(narrowed, replace(main, input=narrowed.id),
                            replace(inner, predicate=Expr("not", (inner.predicate,)))), False)
 
