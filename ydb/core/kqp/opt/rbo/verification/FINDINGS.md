@@ -2394,3 +2394,39 @@ previously reproduced TPC-DS filter-pushdown counterexamples persisted.
 The 386 original whole-query endpoint results matched the previous run,
 including 372 proofs at one million rows and 364 at 10¹⁸. All checks
 in this comparison used saved native plans.
+
+### Dependent joins and computed aggregate arguments
+
+The verifier proved all 184 rule comparisons from the nine generated queries
+at both two and 10¹⁸ rows per table. The six additional large-bound proofs
+cover scalar inlining and pushing a dependent join through an aggregate for
+each of the three MAX queries. With structural shortcuts disabled, row-level
+SMT independently proved all six at one row. At two rows it proved one and
+returned UNKNOWN on five with a 45-second solver budget. Changing a comparison or
+Boolean operator in each of the six captured after-plans produced six
+counterexamples with one row in each input table.
+
+| Comparison set | Total | Proofs at two rows | Proofs at 10¹⁸ rows |
+|---|---:|---:|---:|
+| Generated logical rule boundaries | 184 | 184 | 184 |
+| Individual rule corpus | 1,727 | 1,608 | 1,510 |
+| Additional whole queries from the rule corpus | 88 | 54 | 34 |
+
+Twelve individual rule comparisons gained a large-bound proof by grouping
+the body of a dependent join. Two more gained proofs at both bounds by
+preserving bound values in aggregate arguments. These were the first two
+comparisons of `Decorrelation-04`, which computes `MAX(t2.c - t1.b)`.
+Its full Initial-to-Final plan proved at 10¹⁸. Row-level SMT independently
+proved the whole query at one and two rows. Replacing subtraction with
+addition in the Initial produced a one-row witness. The portable runner
+reproduced all 20 new large-bound rule proofs, including the generated
+cases, with matching input, verifier and solver digests. Median runtime
+was 0.92 seconds per pair including process startup.
+
+Of the 88 additional whole queries, 66 proved at one row. At two rows,
+22 were unsupported and 12 remained inconclusive after retries with a
+45-second solver budget. No original query in that set produced a
+counterexample. The 886 benchmark stages retained 847 proofs at two rows
+and 745 at 10¹⁸, with the three previously recorded TPC-DS counterexamples.
+The 386 original whole-query endpoints retained 372 proofs at one million
+rows and 364 at 10¹⁸. All runs used the saved captures.
