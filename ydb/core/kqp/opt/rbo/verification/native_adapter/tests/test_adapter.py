@@ -2047,6 +2047,74 @@ class SolverTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "incomplete native Join"):
             Lowerer(f.raw, endpoint=True).run()
 
+    def test_unstaged_join_checks_the_count_named_by_a_scalar_guard(self):
+        f = Fixture(nullable=True)
+        f.raw = f.drop_filter()
+        f.expressions = f.raw["expressions"]
+        table = f.raw["catalog"]["tables"][0]
+        f.scope["0"] = ("Uint64", False)
+        table["columns"][0]["type"] = "Uint64"
+        f.raw["operators"][1]["type"] = row_type(f.scope)
+        table["unique_keys"] = [{"columns": ["x"], "nulls_distinct": False}]
+        join = f.wrap("Join", f.scope, {"join_kind": "LeftSemi", "preserve_input_order": False, "predicates": [],
+                      "keys": [{"left": "0", "right": "0", "equal_nulls": False}]}, extra_inputs=["o2"])
+        f.scope = {"1": f.scope["1"], "2": ("Uint64", False)}
+        group = f.wrap("Aggregate", f.scope, {"phase": "Undefined", "keys": ["1"], "pushed_to_olap": False,
+                       "distinct_all": False, "traits": [{"input": "0", "output": "2", "function": "count",
+                                                          "distinct": False, "unwrap": False}]})
+        f.raw["registry"].append({"id": "3", "alias_hex": "", "column_hex": hx("checked")})
+        def guarded(row):
+            one = f.call("Uint64", [f.expr("Atom", "1")], data_type("Uint64"))
+            valid = f.call("<=", [f.member(row, "2"), one], data_type("Bool"))
+            message = f.call("String", [f.expr("Atom", "Scalar subquery returned more than one row")], data_type("String"))
+            return f.call("Ensure", [f.member(row, "1"), valid, message], data_type(*f.scope["1"]))
+        ensure = f.lambda_(guarded, data_type(*f.scope["1"]))
+        f.scope["3"] = f.scope["1"]
+        f.wrap("Map", f.scope, {"need_to_push": False, "definitions": [{"output": "3", "expression": ensure}]})
+        f.wrap("Sort", f.scope, {"phase": "Undefined", "order": [{"column": "3", "ascending": True, "nulls_first": True}]},
+               [{"role": "limit", "root": None}])
+        f.raw["operators"][0]["fields"]["columns"] = [{"id": "3", "label_hex": hx("checked")}]
+        before = copy.deepcopy(f.raw)
+        join.update(complete=False, physical_properties_present=True, unstaged_properties={"join_algo": 3})
+        f.raw["logical_complete"] = False
+        self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+        # A nullable SQL-unique key can admit two NULLs in the same group.
+        table["unique_keys"][0]["nulls_distinct"] = True
+        with self.assertRaisesRegex(AdapterError, "unreviewed evaluation"):
+            lower(f.raw)
+        table["unique_keys"][0]["nulls_distinct"] = False
+        # A single input row can still have an arbitrary Uint64 value.
+        group["fields"]["traits"][0]["function"] = "min"
+        with self.assertRaisesRegex(AdapterError, "unreviewed evaluation"):
+            lower(f.raw)
+
+    def test_unstaged_join_checks_which_rows_can_exchange_numbers(self):
+        f = Fixture(nullable=True)
+        f.raw = f.drop_filter()
+        join = f.wrap("Join", f.scope, {"join_kind": "LeftSemi", "preserve_input_order": False, "predicates": [],
+                      "keys": [{"left": "0", "right": "0", "equal_nulls": False}]}, extra_inputs=["o2"])
+        f.scope["2"] = ("Uint64", False)
+        window = f.wrap("Window", f.scope, {"frame": {"type": "Rows", "begin": "UnboundedPreceding",
+                        "begin_value": 0, "end": "CurrentRow", "end_value": 0}, "partition": ["1"],
+                        "order": [{"column": "0", "ascending": True, "nulls_first": True}],
+                        "functions": [{"kind": "Native", "function": "rownumber", "output": "2", "arguments": []}]})
+        f.wrap("Sort", f.scope, {"phase": "Undefined", "order": [
+            {"column": k, "ascending": True, "nulls_first": True} for k in f.scope]}, [{"role": "limit", "root": None}])
+        f.raw["operators"][0]["fields"]["columns"].append({"id": "2", "label_hex": hx("number")})
+        before = copy.deepcopy(f.raw)
+        join.update(complete=False, physical_properties_present=True, unstaged_properties={"join_algo": 3})
+        f.raw["logical_complete"] = False
+        self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+        window["fields"]["partition"] = []
+        with self.assertRaisesRegex(AdapterError, "unreviewed evaluation"):
+            lower(f.raw)
+        table = f.raw["catalog"]["tables"][0]
+        table["unique_keys"] = [{"columns": ["k"], "nulls_distinct": True}]
+        lower(f.raw)
+        table["unique_keys"] = []
+        window["fields"]["functions"][0]["function"] = "rank"
+        lower(f.raw)
+
     def test_unstaged_null_equal_keys_need_the_captured_setting(self):
         f = Fixture(nullable=True)
         # Keep rows with NULL x available to both sides of the self semijoin.
@@ -2139,6 +2207,16 @@ class SolverTest(unittest.TestCase):
         # Two equal right.x values can join to one left row and expose two
         # different right.k values within a terminal sort tie.
         fields["keys"][0]["right"] = "3"
+        with self.assertRaisesRegex(AdapterError, "visible result"):
+            lower(f.raw)
+        # A many-to-many self-join can repeat each input key, but not a pair
+        # of input keys. Keep different payloads visible inside potential ties.
+        fields["keys"][0]["left"] = "1"
+        f.raw["operators"][0]["fields"]["columns"] = [{"id": k, "label_hex": hx(k)} for k in scope]
+        order = f.raw["operators"][-1]["fields"]["order"]
+        order.append({"column": "2", "ascending": True, "nulls_first": True})
+        lower(f.raw)
+        order.pop(0)
         with self.assertRaisesRegex(AdapterError, "visible result"):
             lower(f.raw)
 
