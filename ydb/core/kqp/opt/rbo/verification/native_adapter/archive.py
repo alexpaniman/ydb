@@ -111,7 +111,7 @@ class NativeArchive:
         keys(raw, {"format", "version", "observation", "root", "catalog", "catalog_complete",
                    "logical_complete", "operators", "expressions", "registry", "subplans",
                    "stage_graph_present", "stage_graph", "pg_syntax", "with_effects", "with_returning"},
-             {"catalog_error", "unordered_result", "execution", "execution_error"})
+             {"catalog_error", "unordered_result", "execution", "execution_error", "join_settings"})
         require(raw["format"] == "ydb-rbo-native-structure" and type(raw["version"]) is int and raw["version"] == 1,
                 "unsupported native archive format/version")
         require(raw["observation"] == "diagnostic_only", "native structures are diagnostic-only")
@@ -158,6 +158,11 @@ class NativeArchive:
                 require(role not in roles, "duplicate expression role")
                 roles.add(role)
                 self._ref(expression["root"])
+        if "join_settings" in raw:
+            keys(raw["join_settings"], {"use_block_hash_join"})
+            boolean(raw["join_settings"]["use_block_hash_join"])
+            require(any(n["kind"] == "Join" and "join_algo" in n.get("unstaged_properties", {})
+                        for n in self.operators.values()), "join settings require an unstaged join algorithm")
         for node in self.expressions.values():
             common = {"id", "kind", "content_hex", "flags", "state", "type", "children", "has_result",
                       "result", "position_aware", "has_side_effects", "cse_safe", "unordered_children",

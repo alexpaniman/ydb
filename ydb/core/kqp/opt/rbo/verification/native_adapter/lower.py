@@ -560,7 +560,7 @@ class Lowerer:
         for key in key_pairs:
             keys(key, {"left", "right", "equal_nulls"})
         if node["id"] in self.unstaged_joins:
-            obligation = cbo.check_join(node, left, right)
+            obligation = cbo.check_join(node, left, right, self.archive.raw.get("join_settings", {}))
             if obligation:
                 self.unstaged_obligation = obligation
         if self.execution is not None and (predicates or any(key["equal_nulls"] for key in key_pairs)):

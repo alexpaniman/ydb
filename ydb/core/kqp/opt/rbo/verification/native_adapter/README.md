@@ -137,9 +137,11 @@ digests of already admitted before and after archives. A rule event can leave
 the entire program byte-identical.
 
 After cost-based optimization, an unstaged Join can already carry its
-algorithm and shuffle keys. New captures retain the values of those
-properties. The offline adapter checks the routes and whether the result
-can observe join visitation. If a checked join still depends on an
+algorithm and shuffle keys. New captures retain those properties and the
+query's effective block-hash setting. The offline adapter checks the
+routes, the implementation for any null-equal keys, and whether the result
+can observe join visitation. Earlier captures can still prove ordinary
+equijoins from their algorithm and routes. If a checked join still depends on an
 unresolved implementation choice, `verify` can compare identical native
 programs or prove a closed constant fold in the same native context.
 Standalone lowering requires enough evidence to evaluate the plan. Older

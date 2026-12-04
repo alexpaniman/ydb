@@ -5,10 +5,10 @@
 
 class TNativeStructureExporter {
 public:
-    TNativeStructureExporter(TOpRoot& root, TStringBuf cluster,
+    TNativeStructureExporter(TOpRoot& root, const NOpt::TKqpOptimizeContext& context,
         const TSemanticSnapshotCatalogV1* catalog)
         : Root(root)
-        , Cluster(cluster)
+        , Context(context)
         , Catalog(catalog)
     {
     }
@@ -79,6 +79,13 @@ public:
         auto operators = JsonArray();
         for (size_t i = 0; i < Operators.size(); ++i) {
             auto item = Operator(*Operators[i]);
+            if (Operators[i]->Kind == EOperator::Join && Operators[i]->Props.JoinAlgo &&
+                !Operators[i]->Props.StageId && Context.Config && !result.Has("join_settings"))
+            {
+                auto settings = JsonMap();
+                settings["use_block_hash_join"] = Context.Config->GetUseBlockHashJoin();
+                result["join_settings"] = std::move(settings);
+            }
             stageGraphPresent = stageGraphPresent || Operators[i]->Props.StageId.has_value();
             complete = complete && item["complete"].GetBoolean();
             operators.AppendValue(std::move(item));
@@ -116,7 +123,7 @@ private:
         // handlers against the captured typed operators.
         TSnapshotOperatorViewScope viewScope;
         ValidateSnapshotTopology(Root);
-        TPlanExporter reads(Root, *Catalog, Cluster, true);
+        TPlanExporter reads(Root, *Catalog, Context.Cluster, true);
         TVector<IOperator*> order;
         THashMap<const IOperator*, TIntegralAverageOrderingColumns> averages;
         const THashMap<const IOperator*, TDecimalAverageCarrierTypes> carriers;
@@ -137,7 +144,7 @@ private:
         averages.emplace(&Root, TIntegralAverageOrderingColumns{});
         // Native Double order uses the runtime binary64 comparator, including
         // completed integral AVG. The offline reader checks its scalar producer.
-        TStageGraphExporter stages(Root, *Catalog, Cluster, OperatorIds, order, averages,
+        TStageGraphExporter stages(Root, *Catalog, Context.Cluster, OperatorIds, order, averages,
             carriers, OperatorIds.at(&Root), true);
         auto execution = JsonMap();
         execution["graph"] = stages.Export();
@@ -510,7 +517,7 @@ private:
                     fields["require_sorted_read"] = true;
                 }
                 fields["table_identity"] = NJson::TJsonValue(NJson::JSON_NULL);
-                try { fields["table_identity"] = TableReference(read, Cluster).Identity; }
+                try { fields["table_identity"] = TableReference(read, Context.Cluster).Identity; }
                 catch (const std::exception& error) { fields["table_error"] = error.what(); complete = false; }
                 auto columns = JsonArray();
                 for (const auto id : read.GetColumns()) {
@@ -669,7 +676,7 @@ private:
             case EOperator::TableLookup: {
                 const auto& lookup = static_cast<const TOpTableLookup&>(source);
                 AddExpression(expressions, "table", lookup.Table.Get());
-                fields["table_identity"] = TableReference(lookup.Table, Cluster).Identity;
+                fields["table_identity"] = TableReference(lookup.Table, Context.Cluster).Identity;
                 fields["sys_view_hex"] = Hex(TKqpTable(lookup.Table).SysView().StringValue());
                 fields["strategy"] = static_cast<ui32>(lookup.Strategy);
                 fields["allow_null_keys"] = lookup.AllowNullKeys;
@@ -802,7 +809,7 @@ private:
     }
 
     TOpRoot& Root;
-    TString Cluster;
+    const NOpt::TKqpOptimizeContext& Context;
     const TSemanticSnapshotCatalogV1* Catalog;
     size_t Bytes = 0;
     size_t References = 0;

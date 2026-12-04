@@ -8,6 +8,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 #include <ydb/core/kqp/provider/yql_kikimr_column_table_metadata.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/scheme_types/scheme_decimal_type.h>
 
 #include <library/cpp/json/writer/json.h>
@@ -15201,7 +15202,7 @@ TSemanticSnapshotExportResult ExportNativeStructureSnapshotV1(
     TOpRoot& root, const TRBOContext& ctx, const TSemanticSnapshotCatalogV1* catalog)
 {
     return CatchUnsupported<TSemanticSnapshotExportResult>([&](auto& result) {
-        result.Json = TNativeStructureExporter(root, ctx.KqpCtx.Cluster, catalog).Export();
+        result.Json = TNativeStructureExporter(root, ctx.KqpCtx, catalog).Export();
     });
 }
 

@@ -757,8 +757,19 @@ would additionally require the partitioning of its producer.
 [Stage assignment](../rules/assign_stages.cpp) and
 [hash propagation](../rules/propagate_hash_func_stage.cpp)
 
-The independent row interpretation requires ordinary equality keys, total
-row expressions and bag-determined operators throughout. The final sort
+An unstaged join with a selected algorithm can also carry the query's
+effective `join_settings.use_block_hash_join`. For the admitted kinds,
+MapJoin and GraceJoin select the block implementation when this setting
+is true. The physical builder accepts the reviewed integer and string key
+types, keeps optional keys for null-safe comparison, and passes `EqualNulls`
+at the individual marked key positions. Changing the local MapJoin kernel
+to a block hash join keeps the assigned right broadcast. A missing or
+disabled setting leaves the null-safe comparison unresolved. Unstaged
+residual filters still require a model of their evaluation.
+[Physical join builder](../physical_conversion/kqp_rbo_physical_join_builder.cpp)
+
+The independent row interpretation requires total row expressions and
+bag-determined operators throughout. The final sort
 must determine every visible value in a tie or cover a null-safe unique
 key. A projection can forward such a key, a grouped aggregate supplies its
 grouping key, and a join can preserve a key when every preserved occurrence
