@@ -2737,8 +2737,9 @@ and loses its match on the altered key.
 
 TPC-DS Q58's filter pushdown proves at 10¹⁸ rows per table even when the date
 lookup can return multiple rows. For each of its three scalar calls the
-verifier matches both the closed lookup bag and the input bag of the filter
-that invokes the scalar. A multirow lookup raises a local error when that
+verifier matches the closed lookup bag, the input bag of the filter
+that invokes the scalar, and its typed predicate with conditional arms and
+operand order intact. A multirow lookup raises a local error when that
 filter receives a row. Its enclosing uncorrelated IN inherits the error even
 when the main sales input is empty. The successful cases retain the exact
 selected field, including NULL on an empty lookup. This comparison checks
@@ -2788,3 +2789,19 @@ Q14's first-result filter pushdown went from UNKNOWN in 5.02 seconds to a
 proof in 2.10 seconds. Q58's filter pushdown went from UNKNOWN in 3.97
 seconds to a proof in 1.15 seconds. These are medians of two fresh processes
 per case and revision with a 2.5-second solver budget.
+
+Thirty generated pairs varied an outer membership filter and its nested
+closed scalar call. Twelve equivalent pairs proved at 10¹⁸ and also proved
+with structural certificates disabled at two rows. Twelve deliberate changes
+produced a two-row-bound SMT witness. In the remaining six, reversing
+conjunct order at the scalar call preserved results in the eager row model.
+The shared-error certificate declined each one because native evaluation can
+short circuit a predicate.
+
+Eleven of the twelve remaining two-row benchmark stage gaps report a
+reachable scalar cardinality guard. The twelfth concerns the visitation
+order of integral AVG in Q17's filter pushdown. As a diagnostic, replacing
+potentially multirow closed scalars with keyless MIN and removing the native
+count guards made seven of the eleven pairs admit a structural proof at
+10¹⁸. Those seven comparisons cover modified plans. Their original
+success-versus-error obligations remain open.

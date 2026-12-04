@@ -459,6 +459,13 @@ def _match_scan_occurrences(signature):
     return signature(0, intern) == signature(1, renamed)
 
 
+def _scalar_use(expr, columns, intern):
+    """Keep operand order and conditional arms at a potentially failing call."""
+    if expr.kind == "column":
+        return columns[expr.column]
+    return intern(("scalar use", replace(expr, args=()), tuple(_scalar_use(a, columns, intern) for a in expr.args)))
+
+
 def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
                schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
                group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
@@ -1258,7 +1265,6 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         if node.id not in bindings:
             return source, source.columns
         columns = dict(source.columns)
-        caller = source
         for sub in bindings.get(node.id, ()):
             inner = visit(sub.root)
             factors, predicates = inner.bag()
@@ -1270,7 +1276,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     if not before_evaluation or not (sub.output.type == "Bool" or is_ordered_type(sub.output.type)):
                         raise _OutsideAlgebra
                     if product_bound(inner) > 1:
-                        if (not match_scalar_errors or not _closed_probe_input(sub.root, nodes, bindings)
+                        if (not match_scalar_errors or not isinstance(node, Filter) or len(bindings[node.id]) != 1
+                                or not _closed_probe_input(sub.root, nodes, bindings)
                                 or not _closed_probe_input(node.input, nodes, bindings)):
                             raise _OutsideAlgebra
                         # The local error is visible iff the closed body has
@@ -1278,8 +1285,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         # Errors inherited by an enclosing uncorrelated IN or
                         # EXISTS propagate even when its own input is empty.
                         # On success, the value is NULL or the sole row's field.
-                        scalar_errors.add(intern(("scalar error", inner.bag(), caller.bag())))
                         columns[sub.binding] = intern(("closed scalar", sub.output.type, inner.bag(), value))
+                        # Keep the actual conditional arms and conjunct order
+                        # at this call. Successful bag normalization can move
+                        # predicates without preserving lazy field demand.
+                        use = _scalar_use(node.predicate, columns, intern)
+                        scalar_errors.add(intern(("scalar error", inner.bag(), source.bag(), use)))
                         continue
                     # A zero-or-one scalar returns NULL on empty input, just
                     # like a keyless MIN on the sole value, including NULL.
