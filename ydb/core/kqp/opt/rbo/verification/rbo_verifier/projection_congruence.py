@@ -92,7 +92,7 @@ def _order_hidden_by_sort(context):
     return hidden
 
 
-def _signature(context, intern, *, abstract_body=None):
+def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
     """Match operator occurrences by input port, resolving column names at each use.
 
     A shared producer has one site. Two equal-looking producers have two distinct
@@ -280,7 +280,15 @@ def _signature(context, intern, *, abstract_body=None):
         elif isinstance(node, Limit):
             spec, columns = (node.phase, node.count, node.offset, node.ensure_at_most_one), inputs
         elif isinstance(node, Sort):
-            spec, columns = (node.phase, node.limit, order(node.order, inputs)), inputs
+            keys = order(node.order, inputs)
+            if expand_top_sort and node.phase == "undefined" and node.limit is not None:
+                # The logical row kernel sorts the input, then takes an
+                # ordered prefix. Only the complete prefix can be shared.
+                records.append((Sort, ports, (node.phase, None, keys)))
+                records.append((Limit, (site,), (node.phase, node.limit, None, False)))
+                seen[key] = site + 1, inputs
+                return seen[key]
+            spec, columns = (node.phase, node.limit, keys), inputs
         elif isinstance(node, Join):
             left, right = (c for _, c in children)
             # Even a shared scan supplies independent left and right row
@@ -326,7 +334,7 @@ def _signature(context, intern, *, abstract_body=None):
     if binding_ids.keys() != expected:
         raise _OutsideProjectionProof
     outputs = tuple(columns[n] for n in context.snapshot.plan.output)
-    if composite_joins and not partial and not context.snapshot.plan.subplans:
+    if composite_joins and not partial and not context.snapshot.plan.subplans and not expand_top_sort:
         hidden = _order_hidden_by_sort(context)
         for site, key in composite_joins.items():
             if key in hidden:
@@ -356,7 +364,7 @@ def same_boolean_enclosure(left, right, left_body, right_body):
         return False
 
 
-def projected_observation(before, after, *, require_layout_change=True):
+def projected_observation(before, after, *, require_layout_change=True, expand_top_sort=False):
     """Return the common observation when projected field computations match at their uses."""
     left, right = before.snapshot, after.snapshot
     if (left.stage_graph is not None or right.stage_graph is not None
@@ -364,6 +372,12 @@ def projected_observation(before, after, *, require_layout_change=True):
             or left.unordered_result != right.unordered_result or before.output_schema != after.output_schema
             or (require_layout_change and left.plan == right.plan)):
         return None
+    if expand_top_sort:
+        def top_count(plan):
+            return sum(isinstance(n, Sort) and n.phase == "undefined" and n.limit is not None for n in plan.nodes)
+
+        if top_count(left.plan) == top_count(right.plan):
+            return None
     identifiers = {}
 
     def intern(key):
@@ -371,8 +385,8 @@ def projected_observation(before, after, *, require_layout_change=True):
 
     try:
         context = analyze_validated(before)
-        first, left_layout = _signature(context, intern)
-        second, right_layout = _signature(analyze_validated(after), intern)
+        first, left_layout = _signature(context, intern, expand_top_sort=expand_top_sort)
+        second, right_layout = _signature(analyze_validated(after), intern, expand_top_sort=expand_top_sort)
         if first == second and (not require_layout_change or left_layout != right_layout):
             return "sequence" if context.logical_result_ordered() else "bag"
     except (_OutsideProjectionProof, AnalysisError, KeyError, RecursionError):
