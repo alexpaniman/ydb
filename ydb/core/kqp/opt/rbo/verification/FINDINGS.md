@@ -2517,3 +2517,59 @@ counterexamples in Q6, Q14's second result and Q54 reproduced. The 386
 benchmark whole queries retained their native input digests and verdicts,
 including 372 proofs at one million and 364 at 10¹⁸. All checks used saved
 native plans.
+
+### Logical TopSort and local limits on UNION ALL
+
+The native stage replay compared the same 886 pairs with the same observation
+plans as the preceding run. All 12 previously inconclusive TPC-DS comparisons
+in Logical rewrites II now prove at both two and 10¹⁸ rows per table. Q6,
+Q14's second result, Q17, Q54, Q58 and Q84 replace a full sort followed by
+LIMIT with a single TopSort. Q5, Q14's first result, Q18, Q22, Q77 and Q80
+also add TopSort to three or five arms of an unordered UNION ALL.
+
+A global top K can keep any legal order among tied rows. Restrict such an
+order to each arm and every occurrence in the global prefix is among that
+arm's first K. Conversely, each discarded row can follow K retained local
+predecessors under the same ordering. The verifier checks this property
+using the arm's positional mapping for every key, direction, NULL placement
+and comparison mode. The results include Q22's binary64 comparison. Separate
+consumers of an arm or its union can observe the truncation, so only private
+uses qualify. The counted uses include repeated input ports of one union.
+
+| Saved stage comparisons | Total | Proofs at two rows per table | Proofs at one million | Proofs at 10¹⁸ |
+|---|---:|---:|---:|---:|
+| TPC-DS | 649 | 622 (+12) | 562 (+21) | 551 (+24) |
+| TPC-DS, TPC-H and ClickBench combined | 886 | 859 (+12) | 784 (+23) | 772 (+27) |
+
+The other three new proofs at 10¹⁸ are ClickBench Q10, Q23 and Q28. All 27
+reproduced in independent offline runner processes with matching native input,
+verifier and solver digests. Median wall time including startup was 2.24
+seconds. Direct one-row SMT comparisons with structural proofs disabled
+proved six of the 12 TPC-DS comparisons. Four timed out with a 16-second
+solver budget, Q84 reached a text
+domain exclusion and Q14's first result exceeded the kernel's 256-outcome
+construction budget.
+
+Flipping the first key's direction in the rewritten plan made all 12
+structural proofs decline. At two rows per table, the modified Q54 yielded
+a counterexample. The other 11 changes were inconclusive. In six additional
+positive controls the direction changed consistently in the original global
+sort, the rewritten global top and every truncated arm. All six proved at
+10¹⁸. Small regression plans also compare the structural result with row SMT
+on nullable and tied keys, altered local limits, wrong keys and shared consumers.
+An independent finite enumeration matched all 174,240 global and locally
+truncated prefix languages on two bags of up to three rows each. Its
+seven distinguishable payloads included tied NULLs, signed zeroes and NaNs.
+It covered K of zero, one and two, ascending and descending order, both NULL
+placements and local caps of K or K+1.
+
+The three original TPC-DS success-versus-error witnesses in Push filters
+before inlining reproduced. Stage proofs and witnesses describe their
+specific boundaries. The 386 whole-query comparisons retained all their
+verdicts, including 364 proofs at 10¹⁸. The additional 88 whole queries,
+1,727 individual rule comparisons, 184 generated rule comparisons and nine
+generated whole queries also retained their prior verdicts at two and 10¹⁸
+rows per table. Of the 24 TPC-DS stage comparisons still inconclusive at
+two rows, eight expand shared subtrees, six inline scalar or Boolean
+subplans, five are in Logical rewrites I, four push filters before inlining
+and one decorrelates a subquery.
