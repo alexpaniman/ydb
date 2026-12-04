@@ -875,6 +875,9 @@ def _build_problem(
                 before, after, before_evaluation=True, row_bound=row_bound,
                 schemas=(before_validated.schemas, after_validated.schemas),
             )
+            if proof_order is None and observed_order is False and before.plan.subplans and after.stage_graph is None:
+                from .subquery_congruence import subquery_observation
+                proof_order = subquery_observation(before_validated, after, after_validated.schemas, row_bound)
             # A separate Initial can expose sequence differences between middle
             # plans. Bag congruence alone cannot establish that observation.
             if observed_order is True and proof_order == "bag":

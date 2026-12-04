@@ -2362,6 +2362,27 @@ class CorrelatedScalarSubplanEvaluationTest(unittest.TestCase):
                 )
                 self.assertEqual(self._results(family, constants), expected)
 
+    def test_scalar_filter_evaluates_the_original_predicate_per_outer_row(self):
+        match = _equality("outer.k", "inner.k")
+        inner_only = _equality("inner.k", "inner.v")
+        smaller = dict(match, kind="lt")
+        cases = (
+            (_equality("outer.k", "inner.k", null_safe=True), (1, 0)),
+            ({"kind": "and", "args": [smaller, smaller]}, (0, 1)),
+            ({"kind": "or", "args": [smaller, _equality("outer.k", "inner.v")]}, (0, 2)),
+            ({"kind": "or", "args": [match, inner_only]}, (1, 1)),
+            ({"kind": "or", "args": [inner_only]}, (1, 1)),
+        )
+        for predicate, counts in cases:
+            with self.subTest(predicate=predicate):
+                raw = _correlated_scalar_snapshot()
+                node = next(n for n in raw["plan"]["nodes"] if n["id"] == "correlation_filter")
+                node["predicate"] = predicate
+                _, database, family = self._evaluate(raw)
+                constants = _correlated_constants(database, (None, 1), ((None, 1), (2, 2)))
+                self.assertFalse(_ground(family.outcomes[0].error, constants))
+                self.assertEqual(self._results(family, constants), [(False, n) for n in counts])
+
     def test_composite_correlation_keeps_all_keys_nulls_and_empty_aggregate(self):
         cases = (
             ((1, 1), (10, 20), ((1, 7), (1, 8)), (10, 20), (True, True)),
@@ -2419,19 +2440,6 @@ class CorrelatedScalarSubplanEvaluationTest(unittest.TestCase):
         wrong_type = copy.deepcopy(raw)
         wrong_type["plan"]["nodes"][-1]["nullable"] = False
         mutations.append((wrong_type, "consumer input"))
-        for repeated in (False, True):
-            predicate = copy.deepcopy(raw)
-            node = next(
-                node for node in predicate["plan"]["nodes"]
-                if node["id"] == "correlation_filter"
-            )
-            if repeated:
-                node["predicate"]["args"].append(
-                    copy.deepcopy(node["predicate"]["args"][1])
-                )
-            else:
-                node["predicate"]["args"].pop()
-            mutations.append((predicate, "exactly one dependency-bearing conjunct"))
         for mutation, message in mutations:
             with self.subTest(message=message):
                 with self.assertRaisesRegex(SnapshotError, message):
@@ -2985,125 +2993,16 @@ class CorrelatedScalarSubplanValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(SnapshotError, "row selection"):
             parse_snapshot(raw)
 
-    def test_correlation_requires_one_plain_outer_inner_equality(self):
+    def test_correlation_predicate_is_checked_in_the_bound_input_schema(self):
         for predicate, message in (
-            (
-                _equality("outer.k", "inner.k", null_safe=True),
-                "non-null-safe column equality",
-            ),
-            (
-                {
-                    "kind": "and",
-                    "args": [
-                        _equality("outer.k", "inner.k"),
-                        _equality("outer.k", "inner.k"),
-                    ],
-                },
-                "exactly one dependency-bearing conjunct",
-            ),
-            (
-                {
-                    "kind": "eq",
-                    "left": {
-                        "kind": "add",
-                        "left": {
-                            "kind": "column",
-                            "column": "outer.k",
-                        },
-                        "right": _literal("Int64", 0),
-                        "type": "Int64",
-                        "nullable": True,
-                    },
-                    "right": {
-                        "kind": "column",
-                        "column": "inner.k",
-                    },
-                },
-                "non-null-safe column equality",
-            ),
+            (_equality("outer.k", "absent"), "column 'absent' is not available"),
+            ({"kind": "column", "column": "outer.k"}, "must be Boolean"),
+            ({"kind": "or", "args": []}, "must not be empty"),
         ):
             with self.subTest(message=message):
                 raw = _correlated_scalar_snapshot()
-                correlation_filter = next(
-                    node for node in raw["plan"]["nodes"]
-                    if node["id"] == "correlation_filter"
-                )
-                correlation_filter["predicate"] = predicate
-                with self.assertRaisesRegex(SnapshotError, message):
-                    parse_snapshot(raw)
-
-    def test_disjunctive_correlation_requires_one_identical_equality_per_branch(self):
-        common = _equality("outer.k", "inner.k")
-        residual = _equality("inner.v", "inner.k")
-        cases = (
-            (
-                {
-                    "kind": "or",
-                    "args": [
-                        {
-                            "kind": "and",
-                            "args": [copy.deepcopy(common), residual],
-                        }
-                    ],
-                },
-                "requires at least two branches",
-            ),
-            (
-                {
-                    "kind": "or",
-                    "args": [
-                        copy.deepcopy(common),
-                        copy.deepcopy(residual),
-                    ],
-                },
-                "branch 1 requires exactly one dependency-bearing conjunct",
-            ),
-            (
-                {
-                    "kind": "or",
-                    "args": [
-                        copy.deepcopy(common),
-                        _equality("outer.k", "inner.v"),
-                    ],
-                },
-                "must share the same dependency-bearing conjunct",
-            ),
-            (
-                {
-                    "kind": "or",
-                    "args": [
-                        {
-                            "kind": "and",
-                            "args": [
-                                copy.deepcopy(common),
-                                _equality("outer.k", "inner.v"),
-                            ],
-                        },
-                        copy.deepcopy(common),
-                    ],
-                },
-                "branch 0 requires exactly one dependency-bearing conjunct",
-            ),
-            (
-                {
-                    "kind": "or",
-                    "args": [
-                        _equality("outer.k", "inner.k", null_safe=True),
-                        _equality("outer.k", "inner.k", null_safe=True),
-                    ],
-                },
-                "non-null-safe column equality",
-            ),
-        )
-        for predicate, message in cases:
-            with self.subTest(message=message):
-                raw = _correlated_scalar_snapshot()
-                correlation_filter = next(
-                    node
-                    for node in raw["plan"]["nodes"]
-                    if node["id"] == "correlation_filter"
-                )
-                correlation_filter["predicate"] = predicate
+                node = next(n for n in raw["plan"]["nodes"] if n["id"] == "correlation_filter")
+                node["predicate"] = predicate
                 with self.assertRaisesRegex(SnapshotError, message):
                     parse_snapshot(raw)
 

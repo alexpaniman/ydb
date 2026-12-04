@@ -743,6 +743,35 @@ alternatives, so the number of selectors grows linearly with outer rows.
 A closed input shared across invocations must have one unconditional,
 choice-free outcome for this encoding to apply.
 
+### Correlated aggregate and existence predicates
+
+The scalar row evaluator binds the current outer row to the captured
+local columns and evaluates the typed filter on the inner rows. The
+global aggregate still produces one scalar result when that filter
+matches zero rows. The validator checks binding ownership, exact types,
+scope and the scalar aggregate shape. Equality is a sufficient condition
+for one faster proof.
+
+When every disjunct requires the same ordinary equality for a parameter,
+the prover can group by the corresponding inner column. For a general
+total predicate it can form the distinct tuples of outer parameters,
+evaluate the full predicate on each tuple and inner row, and group by the
+parameter tuple. The domain includes outer rows that could demand the
+scalar before the enclosing filter. A null-safe lookup restores missing
+groups, yielding zero for COUNT and NULL for MIN, MAX, SUM and AVG before
+evaluating the scalar result projections. Grouping a required input can
+produce a required aggregate field, which becomes optional at the left
+join. A nullable parameter matches its own domain tuple even when the
+correlation predicate inside the group uses ordinary SQL comparison.
+
+A direct EXISTS or NOT EXISTS filter can use the same domain and a semi
+or anti join to retain the multiplicity of the outer input. The prover
+checks that repeated reads of the domain source give the same bag.
+Each candidate must pass IR validation and a separate comparison against
+the other plan. Logical rule comparisons use this step with a bag
+observation, including underneath an independently checked terminal sort.
+[Subquery proof rules](rbo_verifier/subquery_congruence.py)
+
 ### Unstaged CBO joins
 
 The native archive records the assigned properties and preserves the

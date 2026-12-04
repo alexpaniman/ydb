@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import grouped_scalar_filters, restricted_membership
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import domain_exists_filters, grouped_scalar_filters, restricted_membership
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection,
     Scan, ScanColumn, Snapshot, SnapshotError, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
@@ -1179,6 +1179,59 @@ class LogicalCongruenceTest(unittest.TestCase):
         after = replace(after, plan=replace(after.plan, nodes=(*after.plan.nodes[:-1], changed)))
         self.assertIsNone(proven_observation(before, after, before_evaluation=True, row_bound=2**40,
                                              schemas=(schemas[0], ValidatedPlan(after).schemas)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_parameter_domains_match_row_invocations_and_retain_nulls(self):
+        def admits_null_or_less(outer, inner):
+            parameter = Expr("column", column=outer)
+            return Expr("or", (Expr("not", (Expr("exists", (parameter,)),)),
+                               Expr("lt", (parameter, Expr("column", column=inner)))))
+
+        def check(before, after, status):
+            problem = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status, status)
+
+        for negated in (False, True):
+            before = parse_snapshot(_exists_snapshot(negate=negated))
+            sub, = before.plan.subplans
+            sub = replace(sub, predicate=admits_null_or_less("outer.x", "inner.x"))
+            before = replace(before, plan=replace(before.plan, subplans=(sub,)))
+            after, = domain_exists_filters(ValidatedPlan(before))
+            check(before, after, "VERIFIED_BOUNDED")
+            attach = next(n for n in after.plan.nodes if isinstance(n, Join) and n.kind.startswith("left_"))
+            wrong = replace(attach, keys=(replace(attach.keys[0], equal_nulls=False),))
+            nodes = tuple(wrong if n == attach else n for n in after.plan.nodes)
+            check(before, replace(after, plan=replace(after.plan, nodes=nodes)), "COUNTEREXAMPLE")
+        # A second evaluation of an unordered LIMIT can pick another domain.
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        limit = Limit("picked", "outer_scan", one, None, "undefined")
+        original = before.plan.node_map()[before.plan.root]
+        nodes = tuple(replace(n, input=limit.id) if n == original else n for n in before.plan.nodes)
+        limited = replace(before, plan=replace(before.plan, nodes=(*nodes, limit)))
+        self.assertFalse(list(domain_exists_filters(ValidatedPlan(limited))))
+
+        raw = _correlated_scalar_snapshot("sum")
+        raw["schema"]["tables"][1]["columns"][1]["nullable"] = False
+        before = parse_snapshot(raw)
+        sub, = before.plan.subplans
+        nodes = before.plan.node_map()
+        where = nodes["correlation_filter"]
+        nodes[where.id] = replace(where, predicate=admits_null_or_less("outer.k", "inner.k"))
+        group = nodes["scalar_aggregate"]
+        nodes[group.id] = replace(group, aggregates=(replace(group.aggregates[0], function="max"),))
+        value = Expr("column", column=sub.binding)
+        root = Filter(before.plan.root, "outer_scan", Expr("not", (Expr("exists", (value,)),)))
+        nodes[root.id] = root
+        before = replace(before, plan=replace(before.plan, nodes=tuple(nodes.values()), output=("outer.k",)))
+        candidates = list(grouped_scalar_filters(ValidatedPlan(before)))
+        self.assertTrue(candidates)
+        for after in candidates:
+            check(before, after, "VERIFIED_BOUNDED")
+        grouped = after.plan.node_map()[group.id]
+        self.assertFalse(grouped.aggregates[0].output_nullable)
+        wrong = replace(after.plan.node_map()[where.id], predicate=Expr("literal", result_type="Bool", nullable=False, value=True))
+        changed = tuple(wrong if n.id == where.id else n for n in after.plan.nodes)
+        check(before, replace(after, plan=replace(after.plan, nodes=changed)), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_scalar_lookup_matches_each_correlated_invocation(self):
