@@ -2430,3 +2430,46 @@ counterexample. The 886 benchmark stages retained 847 proofs at two rows
 and 745 at 10¹⁸, with the three previously recorded TPC-DS counterexamples.
 The 386 original whole-query endpoints retained 372 proofs at one million
 rows and 364 at 10¹⁸. All runs used the saved captures.
+
+### Row-valued correlated scalar subqueries
+
+Seven captured scalar subqueries (Decorrelation-23, 60, 63, 64, 67, 68
+and 69) passed the first logical rule comparison at 10¹⁸ rows per table.
+The row interpreter evaluates the body for each occurrence of an outer
+row. An empty body produces NULL, one row supplies its value, and two
+rows cause a cardinality error even when their values agree. Tests cover
+independent choices between tied inner rows on duplicate outer rows and
+a choice shared by two references inside a single invocation.
+
+For Decorrelation-23 and 60, the captured key establishes at most one
+match per parameter tuple. Both full Initial-to-Final comparisons proved
+at 10¹⁸ in fresh verifier processes. Independent row-level tests cover
+composite keys, a missing key component, and nullable keys compared with
+NULL-safe equality. Seven mutations of captured inputs changed equality,
+removed an offset, or changed LIMIT 1 to LIMIT 0. Each yielded a
+counterexample with one row per input table.
+
+| Saved native comparisons | Total | Proofs at two rows per table | Proofs at 10¹⁸ rows per table |
+|---|---:|---:|---:|
+| Individual rule comparisons | 1,727 | 1,619 | 1,528 |
+| Additional whole-query Initial-to-Final comparisons | 88 | 56 | 36 |
+| Initial to last logical rule, single result roots in those 88 queries | 86 | 64 | 35 |
+| Generated rule comparisons | 184 | 184 | 184 |
+| Generated whole queries | 9 | 9 | 9 |
+
+At two rows, 89 individual rules remained unsupported and 19 returned
+UNKNOWN. Of the 88 additional whole queries, 71 proved at one row. At two
+rows, 17 were unsupported and 15 remained inconclusive after retries.
+Decorrelation-63 and 64 still lack the task-local ordering contract for a
+staged ROW_NUMBER in their Final plans. Among the 86 comparisons ending
+at the last logical rule, 21 were unsupported at two rows and one
+(Decorrelation-66) remained inconclusive with a 90-second solver budget.
+
+The 886 benchmark stages retained 847 proofs at two rows and 745 at
+10¹⁸. The same three TPC-DS filter-pushdown stages (Q6, Q14's second
+result and Q54) produced counterexamples. All 386 benchmark whole-query
+comparisons retained their previous verdicts and native input digests at
+one million and 10¹⁸ rows. The large-bound individual rule count rose by
+18, all through structural proofs. The portable runner reproduced those
+18 proofs with matching input, verifier and solver digests. Median runtime
+was 1.69 seconds per pair including process startup.
