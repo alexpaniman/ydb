@@ -7,9 +7,11 @@ from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import domain_exists_filters, grouped_scalar_filters, restricted_membership
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
+    _expand_lateral_aggregates, domain_exists_filters, grouped_scalar_filters, restricted_membership,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection,
+    Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, Plan, Project, Projection,
     Scan, ScanColumn, Snapshot, SnapshotError, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
     BINARY64_SEMANTIC_MODE, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
@@ -1232,6 +1234,58 @@ class LogicalCongruenceTest(unittest.TestCase):
         wrong = replace(after.plan.node_map()[where.id], predicate=Expr("literal", result_type="Bool", nullable=False, value=True))
         changed = tuple(wrong if n.id == where.id else n for n in after.plan.nodes)
         check(before, replace(after, plan=replace(after.plan, nodes=changed)), "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_lateral_aggregate_preserves_duplicates_empty_groups_and_shadowed_fields(self):
+        def check(before, after, status):
+            problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 10000).status, status)
+
+        for function in ("count", "sum", "avg"):
+            before = parse_snapshot(_correlated_scalar_snapshot(function))
+            nodes = before.plan.node_map()
+            del nodes["main_project"]
+            bind = nodes["outer_bind"]
+            nodes[bind.id] = replace(bind, dependency="captured.name", output="outer.k")
+            where = nodes["correlation_filter"]
+            nodes[where.id] = replace(where, predicate=replace(where.predicate, null_safe=True))
+            # The right side reads its own "outer.k" in the second projection.
+            # At the apply boundary the original left value wins that name.
+            right = nodes["scalar_result"]
+            nodes[right.id] = replace(right, columns=(replace(right.columns[0], output="outer.k"),))
+            value = Expr("column", column="outer.k")
+            result = Project("result", right.id, (Projection("outer.k", value), Projection("sub.value", value)), False)
+            apply = LateralApply("apply", "outer_scan", result.id, ((bind.id, "outer.k"),))
+            output = ("outer.k", "sub.value")
+            before = replace(before, plan=Plan((*nodes.values(), result, apply), apply.id, output, ()))
+            validated = ValidatedPlan(before)
+            after = _expand_lateral_aggregates(validated).snapshot
+            self.assertFalse(any(isinstance(n, LateralApply) for n in after.plan.nodes))
+            check(before, after, "VERIFIED_BOUNDED")
+            if function == "count":
+                def check_mutant(original, changed):
+                    mutated = tuple(changed if n.id == original.id else n for n in after.plan.nodes)
+                    check(before, replace(after, plan=replace(after.plan, nodes=mutated)), "COUNTEREXAMPLE")
+
+                domain = next(n for n in after.plan.nodes if isinstance(n, Aggregate) and not n.aggregates)
+                columns = tuple(Projection(k, Expr("column", column=k)) for k in domain.keys)
+                check_mutant(domain, Project(domain.id, domain.input, columns, False))
+                attach = next(n for n in after.plan.nodes if isinstance(n, Join) and n.kind == "left")
+                check_mutant(attach, replace(attach, keys=(replace(attach.keys[0], equal_nulls=False),)))
+                defaults = next(n for n in after.plan.nodes if isinstance(n, Project) and n.input == attach.id)
+                count = defaults.columns[-1]
+                arg, present, zero = count.expression.args
+                wrong = replace(count, expression=replace(count.expression, args=(arg, present, replace(zero, value=1))))
+                check_mutant(defaults, replace(defaults, columns=(*defaults.columns[:-1], wrong)))
+
+        # A second consumer of the same apply observes its visitation order.
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        limited = Limit("first", apply.id, one, None, "undefined")
+        both = UnionAll("both", (UnionInput(apply.id, output), UnionInput(limited.id, output)), output, False)
+        shared = replace(before, plan=replace(before.plan, root=both.id, nodes=(*before.plan.nodes, limited, both)))
+        shared = ValidatedPlan(shared)
+        self.assertIs(_expand_lateral_aggregates(shared), shared)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_scalar_lookup_matches_each_correlated_invocation(self):

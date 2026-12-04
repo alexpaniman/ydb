@@ -770,6 +770,21 @@ checks that repeated reads of the domain source give the same bag.
 Each candidate must pass IR validation and a separate comparison against
 the other plan. Logical rule comparisons use this step with a bag
 observation, including underneath an independently checked terminal sort.
+
+A logical dependent join can also contain a global aggregate below its
+right output projections. Each left row invokes the body once and gets one
+right row, even for an empty aggregate input. For bag comparison the
+verifier can evaluate the body once per distinct tuple of bound values.
+It carries the tuple separately through the body's filters and projections,
+groups by it, and joins the results back to every original left occurrence
+using NULL-safe equality. COUNT recovers zero before the right output
+expressions run. If both sides expose the same field name, the right
+projections see their own value and the dependent join exposes the left
+value. The expansion requires repeatable input bags, total row-local
+expressions and bag-insensitive consumers on every path from the join.
+A LIMIT, window, or checked projection on a shared path prevents it.
+The comparison of the resulting bags separately checks aggregate arithmetic
+at the requested bound.
 [Subquery proof rules](rbo_verifier/subquery_congruence.py)
 
 ### Unstaged CBO joins
