@@ -46,6 +46,15 @@ included a scalar-cardinality error and zero rows. New RBO returned zero rows
 or raised a MiniKQL error about unsupported `WideFetch`.
 [Generated SQL](generated_membership_limit_zero.yql)
 
+## Correlated lookup for a discarded key
+
+Run `replay_scalar_demand.py filtered_correlated_lookup --work /tmp/rbo-correlated-lookup`.
+One detail row fails `v = 7`. Two lookup rows match its key, each carrying
+the same value. With one lookup row both optimizers returned zero rows.
+With two lookup rows legacy returned zero rows and new RBO raised
+`PRECONDITION_FAILED`. The output directories contain the seed, plans,
+result sets and logs for both modes. [Generated SQL](generated_correlated_scalar_filter.yql)
+
 ## ColumnShard scan limit width
 
 Run `replay_scalar_demand.py column_limit_width --work /tmp/rbo-column-limit`

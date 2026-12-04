@@ -3047,3 +3047,62 @@ With the structural proofs disabled, explicit two-row SMT also verified
 all twelve physical endpoints and ten expansion stages. The two
 composite-key AVG stages verified at one row and timed out at two
 under the 12-second solver deadline.
+
+### A correlated scalar can fail for a key removed by a filter
+
+A generated query joins a detail row to a gate row, requires
+`detail.v = 7`, and checks whether a scalar lookup on `detail.k`
+returns a present value. On the four rows below, legacy YDB returned
+zero rows and new RBO raised `PRECONDITION_FAILED`. Both lookup values
+are zero. Two matching rows are sufficient to raise a cardinality error.
+
+| Table | id | k | v |
+|---|---:|---:|---:|
+| detail | 0 | 0 | 8 |
+| gate | 0 | 0 | 3 |
+| lookup | −1 | 0 | 0 |
+| lookup | 0 | 0 | 0 |
+
+With one lookup row both modes returned zero rows. With both lookup rows
+and `detail.v = 7`, both modes raised the error. The divergence also
+reproduced on the original six-row Z3 witness. [SQL](runtime_ut/generated_correlated_scalar_filter.yql)
+[Runtime replay](runtime_ut/README.md#correlated-lookup-for-a-discarded-key)
+
+Pinning every input column in the offline verifier distinguishes two
+changes within new RBO. Before event 2, the scalar runs on the input
+of the compound WHERE clause and raises an error. After **Push filter
+into join**, the detail predicate discards its only row before the
+scalar runs. The result is empty through event 5. At event 6,
+**Eliminate dependent join domain** removes the join to the surviving
+outer keys on the lookup side. Its aggregate now counts both lookup
+rows for key zero and its checked projection can fail. The guard
+remains reachable in the physical Final plan. The general
+initial-to-final verifier reports UNKNOWN at two rows because this
+guard can fail. The complete optimizer-mode comparison above comes
+from the engine replay.
+
+### Correlated scalar proofs at benchmark scale
+
+The verifier can interpret a scalar lookup as a function of its captured
+arguments and the common database. It proves that the body is
+repeatable and that it returns at most one row for each argument tuple.
+For a possibly multirow body it can instead compare the actual
+consumer rows demanding a returned value.
+
+At 10¹⁸ rows per table, the filter-pushdown stages in TPC-DS Q1, Q30,
+Q32, Q41, Q81 and Q92 and TPC-H Q2, Q17 and Q20 now prove. Across 886
+benchmark stages there are 814 proofs, 69 open comparisons and three
+success-versus-error witnesses. TPC-DS accounts for 587 proofs, 59
+open stages and all three witnesses. The 386 benchmark initial-to-final
+captures retain 364 proofs. On one CPU the median two-row Q1 stage check
+fell from 5.29 s to 1.10 s. The large-bound proof took 1.04 s. Timings
+use two fresh processes per revision and case.
+
+With structural proofs disabled, Z3 verified 36 generated comparisons
+at two rows per table and found a counterexample for each change of
+the captured lookup field. Cases used SUM, AVG and COUNT with nullable
+and required integer, text and date arguments, including composite
+correlations. On a separate set of twenty fresh SQL queries, ten
+fired the filter-pushdown rule. Nine changed stages proved at 10¹⁸ and
+one yielded the four-row counterexample above. Seven of the twenty
+complete physical endpoints proved at 10¹⁸.

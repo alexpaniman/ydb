@@ -800,6 +800,22 @@ must have disjoint operator occurrences, and any capture-free input
 shared across invocations must be deterministic. Both the enclosure
 comparison and an independent pre-evaluation bag proof must succeed.
 
+For a correlated scalar, the logical algebra can interpret the body in a
+separate row scope. Each captured column has a typed formal argument.
+The result describes the full bag of rows, including empty results, for
+a fixed argument tuple and database. This path requires deterministic
+operators and order-independent reductions at the stated bound. Nested
+subquery calls, window choices and checked concatenations require other
+proofs. The body can return zero or one row when a full key is fixed by
+the formal parameters. Ordinary equality implies both keys are present.
+A NULL-safe comparison can fix a key to NULL, so a nullable unique key
+with NULLs distinct may still match several rows. For a possibly
+multirow body, the error-aware proof requires the same consumer input
+bag, argument expressions and body on both sides. A terminal filter or
+observed direct projection may be followed by column copies and an
+unlimited sort. This retains the rows on which a second lookup result
+raises the scalar-cardinality error.
+
 For a row-valued scalar lookup the bag prover can bound the number of
 matches for each specific tuple of parameters using keys, predicates,
 join multiplicities and table bounds. When the upper bound is one,
