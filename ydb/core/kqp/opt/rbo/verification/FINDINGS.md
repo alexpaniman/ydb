@@ -2659,3 +2659,40 @@ the same mutation on both sides proved at the original bounds through the
 native CLI. With structural proofs disabled, the one-row solver proved
 both original pairs. At two rows the isolated row encoding timed out for
 scalar inlining on both original and matched-mutant inputs.
+
+### Scalar inlining over distinct outer parameter tuples
+
+The saved Inline scalar subplan rule now proves at 10¹⁸ rows per table for
+`Decorrelation-{02,13,24,26,27,47,48}.sql`. The TPC-DS Q41 Inline scalar
+subplans stage also proves at one million and at 10¹⁸ rows per table. Q41
+was already provable at two rows. All eight large-bound proofs reproduced
+in fresh offline processes. Median wall time including startup was 0.87 s.
+
+| Captured comparisons | Total | Proofs at two rows per table | Proofs at 10¹⁸ |
+|---|---:|---:|---:|
+| Individual rules | 1,727 | 1,643 | 1,558 (+7) |
+| TPC-DS stages | 649 | 630 | 562 (+1) |
+| TPC-DS, TPC-H and ClickBench stages | 886 | 867 | 784 (+1) |
+
+The verifier constructs a distinct domain from the original consumer's
+actual input. It checks that repeated invocations on a tuple give the
+same result and that each invocation returns at most one row. A left join
+then preserves multiplicity, including the NULL result of a scalar with
+zero rows. The comparison with the captured rewrite includes all join keys,
+the scalar body, its nested probes and the operators consuming the value.
+
+Five of the eight rewritten joins exposed an alternative outer column of
+the same physical type. Changing only that join key withdrew all five
+large-bound proofs. The row solver found one-row-per-table witnesses for
+the deliberate mutations of Q41 and Decorrelation-02, -13 and -27.
+The altered -26 still proved at two rows. Independent kernel tests cover
+a missing DISTINCT, a NULL key that loses its match, and a missing scalar
+row. Decimal(34,2) SUM checks pass at ten rows and withhold the certificate
+at eleven. A separate verifier regression reproduces an exception on the
+previous revision when examining Double-input variance in a shared subtree.
+The verifier now declines that integer magnitude argument for Double.
+
+All earlier proofs and all three TPC-DS witnesses reproduced. The sparse
+two-row checks of scalar inlining for Q6, Q14's second result, Q54 and Q58
+still reach a cardinality guard where the verifier cannot establish totality.
+The mutation witnesses above are separate from those original captures.
