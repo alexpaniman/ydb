@@ -23,7 +23,7 @@ from .types import (
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_ordered_type,
 )
 from .ir import (
-    Aggregate, AggregateTrait, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project,
+    Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _closed_probe_input, _conjuncts, _disjuncts,
     _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns, has_bound_body,
 )
@@ -149,6 +149,45 @@ def _count_before_deduplication(node, nodes):
         # Ordinary COUNT drops the NULL representative, including in an all-NULL group.
         return replace(node, input=inner.input, aggregates=(replace(count, distinct=True),))
     return node
+
+
+def _partition_window_join(join, group, row_input, aliases, schemas):
+    """A complete lookup of the row's own partition supplies one aggregate value per row."""
+    if (not isinstance(group, Aggregate) or group.phase != "undefined" or group.distinct_all
+            or not group.aggregates or len(join.keys) != len(group.keys)):
+        return None
+
+    def origin(node_id):
+        if node_id in aliases:
+            return aliases[node_id]
+        return node_id, {k: k for k in schemas[node_id]}
+
+    source, rows = origin(row_input)
+    other, grouped = origin(group.input)
+    if source != other:
+        return None
+    links = [(k.left, k.right) if row_input == join.left else (k.right, k.left) for k in join.keys]
+    if {key for _, key in links} != set(group.keys):
+        return None
+    for (field, key), link in zip(links, join.keys):
+        column = schemas[group.input][key]
+        if (rows[field] != grouped[key] or column.type not in _TRANSITIVE_TYPES | {"Bool"}
+                or column.nullable and not link.equal_nulls):
+            return None
+    partition = tuple(grouped[key] for key in group.keys)
+    columns = {name: Expr("column", column=value) for name, value in rows.items()}
+    columns.update((key, Expr("column", column=grouped[key])) for key in group.keys)
+    for trait in group.aggregates:
+        dtype = schemas[group.input][trait.input].type
+        if (not decimal.is_type(dtype) or trait.output_type != dtype or not trait.output_nullable
+                or trait.distinct or trait.unwrap or trait.function not in {"sum", "avg"}):
+            return None
+        state = AverageStateType(dtype, "Uint64", True) if trait.function == "avg" else None
+        if trait.state != state:
+            return None
+        columns[trait.output] = Expr("window_" + trait.function, result_type=dtype, nullable=True,
+                                     window_input=grouped[trait.input], partition_by=partition)
+    return Project(join.id, source, tuple(Projection(name, expr) for name, expr in columns.items()), False, True)
 
 
 def _single_scan_aggregate(nodes):
@@ -470,7 +509,7 @@ def _scalar_use(expr, columns, intern):
 def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
                schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
                group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
-               concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False):
+               concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False):
     if snapshot.stage_graph is not None:
         raise _OutsideAlgebra
     instances = Counter()
@@ -1386,6 +1425,16 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         if remaining_visits < 0:
             raise _OutsideAlgebra
         node = nodes[node_id]
+        partition_join = False
+        if (fold_partition_joins and isinstance(node, Join) and node.predicate == _TRUE
+                and (node.kind == "inner" or node.kind == "cross" and not node.keys)):
+            window = (_partition_window_join(node, nodes[node.right], node.left, alias_chains, schemas)
+                      or _partition_window_join(node, nodes[node.left], node.right, alias_chains, schemas))
+            if window is not None:
+                # The ordinary window proof below checks finite sums, count
+                # capacity and the complete input bag at the current bound.
+                node = window
+                partition_join = True
         if isinstance(node, Scan) and node.pushed_limit is None:
             label = scan_labels.get(node.id) if scan_labels else None
             occurrence = node.table, label
@@ -1474,6 +1523,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             rows = _Rows(frozenset(), frozenset(), {}, 1, exactly_one=True)
         elif isinstance(node, Project):
             source = visit(node.input)
+            if partition_join and running_windows:
+                # Reusing a row-number or ROWS result across the two input
+                # ports requires a separate proof about their peer choices.
+                raise _OutsideAlgebra
             if node.id in bindings:
                 source.bag()
             source, inputs = bind_subplans(node, source)
@@ -1546,8 +1599,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 partition = frozenset(source.columns[k] for k in expr.partition_by or ())
                 order = tuple((source.columns[k.column], k.ascending, k.nulls_first, k.comparison) for k in expr.order_by or ())
                 argument = source.columns[expr.window_input] if expr.window_input is not None else None
-                if before_evaluation and source.max_rows >= 1 << 64:
-                    raise _OutsideAlgebra
+                if before_evaluation and source.max_rows >= 1 << 64 and expr.kind != "window_sum":
+                    # SUM has no count. AVG counts only present values in the
+                    # current partition, with a Uint64 accumulator.
+                    if expr.kind != "window_avg" or joined_row_bound(source, partition) >= 1 << 64:
+                        raise _OutsideAlgebra
                 if before_evaluation and expr.kind in {"window_sum", "window_avg", "window_rows_sum"}:
                     # A partition consumes a subset of the input bag. Group
                     # totals can share one absolute-sum bound over all groups.
@@ -2057,6 +2113,25 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                 return "sequence" if left[-2] is not None else "bag"
     except _OutsideAlgebra:
         pass
+    def has_window_lookup(window_plan, join_plan):
+        groups = {n.id for n in join_plan.nodes if isinstance(n, Aggregate) and n.phase == "undefined"}
+        return (groups and any(isinstance(n, Join) and (n.left in groups or n.right in groups) for n in join_plan.nodes)
+                and any(isinstance(n, Project) and any(c.expression.kind in {"window_sum", "window_avg"} for c in n.columns)
+                        for n in window_plan.nodes))
+
+    if (before_evaluation and all(s is not None for s in schemas)
+            and (has_window_lookup(before.plan, after.plan) or has_window_lookup(after.plan, before.plan))):
+        # A grouped lookup and a Window have different operator trees. Try
+        # their shared bag interpretation only after the ordinary proof.
+        try:
+            left, right = (_signature(snapshot, intern, before_evaluation=True, fold_counts=True, row_bound=row_bound,
+                                      schemas=schema, preserve_scan_order=False, fold_partition_joins=True,
+                                      match_scalar_errors=match_scalar_errors)
+                           for snapshot, schema in zip((before, after), schemas))
+            if left == right:
+                return "sequence" if left[-2] is not None else "bag"
+        except _OutsideAlgebra:
+            pass
     return None
 
 
