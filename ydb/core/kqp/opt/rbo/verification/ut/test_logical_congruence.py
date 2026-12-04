@@ -8,7 +8,7 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
-    _expand_lateral_aggregates, domain_exists_filters, grouped_scalar_filters, restricted_membership,
+    _expand_lateral_joins, domain_exists_filters, grouped_scalar_filters, restricted_membership, singleton_scalar_lookups,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, Plan, Project, Projection,
@@ -1236,6 +1236,41 @@ class LogicalCongruenceTest(unittest.TestCase):
         check(before, replace(after, plan=replace(after.plan, nodes=changed)), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_singleton_scalar_lookup_requires_the_complete_unique_key(self):
+        source = parse_snapshot(_correlated_scalar_snapshot("sum", composite=True))
+        nodes = source.plan.node_map()
+        del nodes["scalar_aggregate"]
+        result = nodes["scalar_result"]
+        nodes[result.id] = replace(result, input="inner_project", columns=(
+            Projection("sub.value", Expr("column", column="inner.v")),))
+        ordinary = nodes["correlation_filter"]
+        unique = replace(source.tables[1], unique_keys=(UniqueKey(("k", "second"), False),))
+        plan = replace(source.plan, nodes=tuple(nodes.values()))
+        before = replace(source, tables=(source.tables[0], unique), plan=plan)
+        forms = list(singleton_scalar_lookups(ValidatedPlan(before), 10**18))
+        self.assertTrue(forms)
+        for form in forms:
+            problem = build_logical_kernel_problem_for_tests(before, form.snapshot, 2, 15000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 15000).status, "VERIFIED_BOUNDED")
+        no_key = replace(before, tables=source.tables)
+        self.assertFalse(list(singleton_scalar_lookups(ValidatedPlan(no_key), 2)))
+        # Two matches generate a cardinality error even when their values agree.
+        bad = replace(forms[0].snapshot, tables=no_key.tables)
+        problem = build_logical_kernel_problem_for_tests(no_key, bad, 2, 15000)
+        self.assertEqual(solve(problem, SOLVER, 2, 15000).status, "COUNTEREXAMPLE")
+        nodes[ordinary.id] = replace(ordinary, predicate=ordinary.predicate.args[0])
+        omitted = replace(before, plan=replace(plan, nodes=tuple(nodes.values())))
+        self.assertFalse(list(singleton_scalar_lookups(ValidatedPlan(omitted), 2)))
+        # NULL-safe correlation can match multiple NULLs under NULLS DISTINCT.
+        nodes[ordinary.id] = replace(ordinary, predicate=replace(ordinary.predicate, args=tuple(
+            replace(a, null_safe=True) for a in ordinary.predicate.args)))
+        distinct_nulls = replace(unique, unique_keys=(UniqueKey(("k", "second"), True),))
+        nullable = replace(before, tables=(before.tables[0], distinct_nulls),
+                           plan=replace(plan, nodes=tuple(nodes.values())))
+        self.assertFalse(list(singleton_scalar_lookups(ValidatedPlan(nullable), 2)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_correlated_aggregate_arguments_respect_project_scope(self):
         before = parse_snapshot(_correlated_scalar_snapshot("sum"))
         sub, = before.plan.subplans
@@ -1271,6 +1306,32 @@ class LogicalCongruenceTest(unittest.TestCase):
             self.assertEqual(solve(problem, SOLVER, 1, 10000).status, "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_row_valued_lateral_lookup_keeps_outer_multiplicity_and_selection(self):
+        source = parse_snapshot(_correlated_scalar_snapshot("sum"))
+        nodes = source.plan.node_map()
+        body = tuple(nodes[k] for k in ("outer_scan", "inner_scan", "outer_bind", "correlation_filter"))
+        value = Expr("column", column="inner.v")
+        project = Project("result", "correlation_filter", (Projection("outer.k", value), Projection("v", value)), False)
+        order = Sort("sorted", project.id, (SortOrder("v", True, False),), None, "undefined")
+        apply = LateralApply("apply", "outer_scan", order.id, (("outer_bind", "outer.k"),))
+        before = replace(source, plan=Plan((*body, project, order, apply), apply.id, ("outer.k", "v"), ()))
+        validated = ValidatedPlan(before)
+        after = _expand_lateral_joins(validated).snapshot
+        self.assertIsNot(before, after)
+        problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
+        self.assertIsNone(problem.proof_method)
+        self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+        changed = tuple(replace(n, predicate=Expr("literal", result_type="Bool", nullable=False, value=True))
+                        if isinstance(n, Filter) else n for n in after.plan.nodes)
+        bad = replace(after, plan=replace(after.plan, nodes=changed))
+        problem = build_logical_kernel_problem_for_tests(before, bad, 1, 10000)
+        self.assertEqual(solve(problem, SOLVER, 1, 10000).status, "COUNTEREXAMPLE")
+        top = replace(order, limit=Expr("literal", result_type="Uint64", nullable=False, value=1))
+        chosen = replace(before, plan=replace(before.plan, nodes=(*body, project, top, apply)))
+        checked = ValidatedPlan(chosen)
+        self.assertIs(_expand_lateral_joins(checked), checked)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_lateral_aggregate_preserves_duplicates_empty_groups_and_shadowed_fields(self):
         def check(before, after, status):
             problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
@@ -1295,7 +1356,7 @@ class LogicalCongruenceTest(unittest.TestCase):
             output = ("outer.k", "sub.value")
             before = replace(before, plan=Plan((*nodes.values(), result, apply), apply.id, output, ()))
             validated = ValidatedPlan(before)
-            after = _expand_lateral_aggregates(validated).snapshot
+            after = _expand_lateral_joins(validated).snapshot
             self.assertFalse(any(isinstance(n, LateralApply) for n in after.plan.nodes))
             check(before, after, "VERIFIED_BOUNDED")
             if function == "count":
@@ -1320,7 +1381,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         both = UnionAll("both", (UnionInput(apply.id, output), UnionInput(limited.id, output)), output, False)
         shared = replace(before, plan=replace(before.plan, root=both.id, nodes=(*before.plan.nodes, limited, both)))
         shared = ValidatedPlan(shared)
-        self.assertIs(_expand_lateral_aggregates(shared), shared)
+        self.assertIs(_expand_lateral_joins(shared), shared)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_scalar_lookup_matches_each_correlated_invocation(self):

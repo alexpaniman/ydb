@@ -2168,26 +2168,30 @@ class Evaluator:
                 {} for _row in outcome.relation.rows
             ]
             correlated_errors: list[smt.Term] = []
+            enabled = [outcome.enabled]
+            choices = []
             for subplan in correlated_scalars:
-                values, errors = self._evaluate_correlated_scalar_rows(
+                invocations = self._evaluate_correlated_scalar_rows(
                     subplan,
                     outcome.relation,
                     outer_outcome_index,
                     outcome.enabled,
                 )
-                for row_index, value in enumerate(values):
+                for row_index, (value, possible, error, local_choices) in enumerate(invocations):
                     row_bindings[row_index][subplan.binding] = value
-                correlated_errors.extend(errors)
+                    enabled.append(possible)
+                    correlated_errors.append(error)
+                    choices.extend(local_choices)
             partials.append(
                 _SubplanPartial(
-                    enabled=outcome.enabled,
+                    enabled=smt.and_(*enabled),
                     relations=(outcome.relation,),
                     inherited_errors=(outcome.error,),
                     cardinality_errors=(),
                     row_bindings=tuple(row_bindings),
                     correlated_errors=tuple(correlated_errors),
                     decisions=outcome.decisions,
-                    choices=outcome.choices,
+                    choices=_merge_choices(outcome.choices, tuple(choices)),
                 )
             )
 
@@ -2389,29 +2393,35 @@ class Evaluator:
                 values = {bind: outer.values[name] for bind, name in node.bindings}
                 invocation = child(f"{i}:{j}", smt.and_(outcome.enabled, outer.present), shared, values)
                 alternatives = invocation.node(node.right).outcomes
-                # A body executes once for this outer occurrence. Its complete
-                # alternatives already satisfy internal DAG sharing. The only
-                # inputs shared across invocations were checked above. A local
-                # selector avoids a Cartesian product over all domain rows.
-                selector = None
-                if len(alternatives) > 1:
-                    selector = self.scalar.script.fresh_constant(f"{invocation.choice_scope}:body", smt.INT)
-                    self.scalar.script.register_quantified_choice(selector, len(alternatives))
-                    local_choices.append(BoundedChoice(selector, len(alternatives)))
-                possible = []
-                for index, inner in enumerate(alternatives):
-                    selected = smt.TRUE if selector is None else smt.eq(selector, smt.int_value(index))
-                    possible.append(smt.and_(selected, inner.enabled))
+                selections, possible, choices = invocation._invocation_choices(alternatives)
+                local_choices.extend(choices)
+                for selected, inner in zip(selections, alternatives):
                     demand = smt.and_(outer.present, selected)
-                    local_choices.extend(inner.choices)
                     errors.append(smt.and_(demand, inner.error))
                     _require_relation_rows(len(rows) + len(inner.relation.rows), "dependent join output")
                     rows.extend(Row(smt.and_(demand, row.present), row.values | outer.values)
                                 for row in inner.relation.rows)
-                enabled.append(smt.or_(smt.not_(outer.present), *possible))
+                enabled.append(smt.or_(smt.not_(outer.present), possible))
             output.append(replace(outcome, enabled=smt.and_(*enabled), relation=Relation(columns, tuple(rows)),
                                   choices=_merge_choices(outcome.choices, tuple(local_choices)), error=smt.or_(*errors)))
         return RelationFamily(tuple(output))
+
+    def _invocation_choices(self, alternatives: tuple[Outcome, ...]):
+        """Select one complete body outcome for this occurrence of the outer row."""
+        if not alternatives:
+            raise RelationError("correlated body has no outcomes")
+        if len(alternatives) == 1:
+            only, = alternatives
+            return (smt.TRUE,), only.enabled, only.choices
+        # Decisions internal to each alternative already satisfy DAG sharing.
+        # The closed inputs are choice-free. A separate bounded selector per
+        # invocation avoids enumerating a product across all outer rows.
+        selector = self.scalar.script.fresh_constant(f"{self.choice_scope}:body", smt.INT)
+        self.scalar.script.register_quantified_choice(selector, len(alternatives))
+        selections = tuple(smt.eq(selector, smt.int_value(i)) for i in range(len(alternatives)))
+        possible = smt.or_(*(smt.and_(s, o.enabled) for s, o in zip(selections, alternatives)))
+        choices = (BoundedChoice(selector, len(alternatives)), *(c for o in alternatives for c in o.choices))
+        return selections, possible, choices
 
     def _evaluate_correlated_scalar_rows(
         self,
@@ -2419,32 +2429,26 @@ class Evaluator:
         outer: Relation,
         outer_outcome_index: int,
         outer_outcome_enabled: smt.Term,
-    ) -> tuple[tuple[Value, ...], tuple[smt.Term, ...]]:
+    ) -> Iterator[tuple[Value, smt.Term, smt.Term, tuple[BoundedChoice, ...]]]:
         outer_binds = self.scalar_outer_binds[subplan.binding]
-        closed_input = outer_binds[0].input
-        closed = self.node(closed_input)
-        closed_outcome = self._deterministic_correlated_outcome(
-            subplan,
-            closed.outcomes,
-            "closed input",
-        )
-        self._correlated_pair_budget.charge(
-            len(outer.rows) * len(closed_outcome.relation.rows),
-        )
-
-        values: list[Value] = []
-        errors: list[smt.Term] = []
+        shared = {}
+        closed_rows = 0
+        for node_id in self._context.scalar_closed_inputs[subplan.binding]:
+            family = self.node(node_id)
+            outcome = self._deterministic_correlated_outcome(subplan, family.outcomes, "closed input")
+            shared[node_id] = family
+            closed_rows += len(outcome.relation.rows)
+        self._correlated_pair_budget.charge(len(outer.rows) * max(1, closed_rows))
         for row_index, outer_row in enumerate(outer.rows):
             if outer_row.present == smt.FALSE:
-                values.append(self.scalar.null(subplan.output.type))
-                errors.append(smt.FALSE)
+                yield self.scalar.null(subplan.output.type), smt.TRUE, smt.FALSE, ()
                 continue
             assert subplan.dependencies
             child = Evaluator(
                 self.snapshot,
                 self.database,
                 self.scalar,
-                node_overrides={closed_input: closed},
+                node_overrides=shared,
                 choice_scope=(
                     f"{self.choice_scope}:correlated_scalar:"
                     f"{subplan.binding}:outcome:{outer_outcome_index}:"
@@ -2470,25 +2474,17 @@ class Evaluator:
                 subplan,
                 child.node(subplan.root),
             )
-            scalar_outcome = self._deterministic_correlated_outcome(
-                subplan,
-                tuple(item.outcome for item in scalar_family.outcomes),
-                "result",
-            )
-            scalarized = scalar_family.outcomes[0]
-            values.append(
-                scalarized.outcome.relation.rows[0].values[subplan.binding]
-            )
-            errors.append(
-                smt.and_(
-                    outer_row.present,
-                    smt.or_(
-                        scalar_outcome.error,
-                        scalarized.cardinality_error,
-                    ),
-                )
-            )
-        return tuple(values), tuple(errors)
+            alternatives = scalar_family.outcomes
+            selections, possible, choices = child._invocation_choices(tuple(a.outcome for a in alternatives))
+            value = self.scalar.null(subplan.output.type)
+            errors = []
+            for selected, alternative in zip(selections, alternatives):
+                outcome = alternative.outcome
+                candidate = outcome.relation.rows[0].values[subplan.binding]
+                value = candidate if selected == smt.TRUE else self._select_value(selected, candidate, value)
+                errors.append(smt.and_(selected, smt.or_(outcome.error, alternative.cardinality_error)))
+            yield (value, smt.or_(smt.not_(outer_row.present), possible),
+                   smt.and_(outer_row.present, smt.or_(*errors)), choices)
 
     @staticmethod
     def _invocation_observer(
