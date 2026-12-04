@@ -3227,6 +3227,35 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         UNIT_ASSERT(invalid.Has("execution_error"));
     }
 
+    Y_UNIT_TEST(NativeStructurePreservesUnstagedPropertyValues) {
+        TFixture f;
+        auto read = f.Read();
+        const auto pos = TPositionHandle();
+        auto join = MakeIntrusive<TOpJoin>(read, read, pos, "LeftSemi", TJoinIUs{{f.Key, f.Key}});
+        join->Type = read->Type;
+        TOpRoot root(join, pos, {{f.Key, "key"}});
+        root.PlanProps.InfoUnitRegistry = f.Registry;
+        const auto catalog = CaptureSemanticSnapshotCatalogV1(root, f.Rbo);
+        UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
+        const auto capture = [&] { return Parse(ExportNativeStructureSnapshotV1(root, f.Rbo, &catalog.Catalog)); };
+        UNIT_ASSERT(!capture()["operators"][1].Has("unstaged_properties"));
+        join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        join->Props.LeftShuffleBy = TOrderedIUs<>{};
+        join->Props.RightShuffleBy = TOrderedIUs<>{f.Key};
+        join->Props.UseBlockHashJoin = false;
+        const auto raw = capture();
+        UNIT_ASSERT(!raw["logical_complete"].GetBooleanSafe());
+        const auto& op = raw["operators"][1];
+        UNIT_ASSERT(op["physical_properties_present"].GetBooleanSafe());
+        UNIT_ASSERT(!op["complete"].GetBooleanSafe());
+        const auto& props = op["unstaged_properties"];
+        UNIT_ASSERT_VALUES_EQUAL(props["join_algo"].GetUIntegerSafe(), static_cast<ui32>(EJoinAlgoType::GraceJoin));
+        UNIT_ASSERT(!props["use_block_hash_join"].GetBooleanSafe());
+        UNIT_ASSERT(props["left_shuffle_by"].GetArraySafe().empty());
+        UNIT_ASSERT_VALUES_EQUAL(props["right_shuffle_by"][0].GetStringSafe(), ToString(f.Key));
+        UNIT_ASSERT(!props.Has("order_enforcer"));
+    }
+
     Y_UNIT_TEST(NativeStructureCapturesCatalogInsidePackedTree) {
         TFixture f;
         auto read = f.Read();

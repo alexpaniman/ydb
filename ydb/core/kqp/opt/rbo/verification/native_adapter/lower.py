@@ -12,7 +12,7 @@ from rbo_verifier.types import (
 )
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
-from . import decimal_states, relational
+from . import cbo, decimal_states, relational
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
 from .storage import check_ordered_reads, column_range, olap_filter, storage_predicate
 from .subplans import Subplans
@@ -82,6 +82,7 @@ class Lowerer:
         self.endpoint = endpoint
         self.execution = self.raw.get("execution") if endpoint else None
         self.unstaged_filtered_reads = set()
+        self.unstaged_joins = set()
         self.stage_expansions = {}
         self.read_directions = {}
         self.handlers = DEFAULT_SCALAR_HANDLERS if scalar_handlers is None else scalar_handlers
@@ -557,6 +558,8 @@ class Lowerer:
         key_pairs = array(fields["keys"])
         for key in key_pairs:
             keys(key, {"left", "right", "equal_nulls"})
+        if node["id"] in self.unstaged_joins:
+            cbo.check_join(node, left, right)
         if self.execution is not None and (predicates or any(key["equal_nulls"] for key in key_pairs)):
             # Only BlockHashJoin implements residual lambdas and null-equal keys.
             # In particular the narrow Cross FlatMap builds an unfiltered product.
@@ -755,8 +758,8 @@ class Lowerer:
         self.reachable.add(node_id)
         kind = node["kind"]
         if self.execution is None:
-            require((node["complete"] or node_id in self.unstaged_filtered_reads)
-                    and node["stage_id"] is None and not node["physical_properties_present"],
+            require(node["stage_id"] is None and (node_id in self.unstaged_joins or
+                    (node["complete"] or node_id in self.unstaged_filtered_reads) and not node["physical_properties_present"]),
                     "incomplete or physically assigned operator")
         else:
             require(kind in {"Root", "Read", "EmptySource", "Map", "Filter", "Join", "Aggregate", "Window", "Replicate", "Sort", "TopSort", "Limit", "UnionAll"},
@@ -1010,9 +1013,12 @@ class Lowerer:
                 incomplete = [node for node in self.archive.operators.values() if not node["complete"]]
                 require(incomplete, "incomplete logical capture without an identified operator")
                 for node in incomplete:
+                    if node["kind"] == "Join" and "unstaged_properties" in node and not self.endpoint:
+                        self.unstaged_joins.add(node["id"])
+                        continue
                     require(node["kind"] == "Read" and node["stage_id"] is None and not node["physical_properties_present"],
                             f"incomplete native {node['kind']} at {node['id']}: missing logical operator semantics")
-                self.unstaged_filtered_reads = {node["id"] for node in incomplete}
+                    self.unstaged_filtered_reads.add(node["id"])
         else:
             require(not self.raw["subplans"] and set(self.execution["reads"]) ==
                     {n["id"] for n in self.archive.operators.values() if n["kind"] == "Read"},
@@ -1147,6 +1153,8 @@ class Lowerer:
                 (c.type, c.nullable) == expected[name] or
                 (name in names and not c.nullable and expected[name] == (c.type, True))
                 for name, c in columns.items()), f"{node_id} native output annotation differs from semantic operator output")
+        if self.unstaged_joins:
+            cbo.check_observation(validated, inferred)
         return validated if parsed else snapshot
 
 

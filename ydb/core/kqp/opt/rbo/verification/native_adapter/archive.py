@@ -136,13 +136,17 @@ class NativeArchive:
             unhex(item["column_hex"], text=False)
         for node in self.operators.values():
             keys(node, {"id", "kind", "native_kind", "complete", "type", "children", "fields",
-                        "expressions", "stage_id", "physical_properties_present"})
+                        "expressions", "stage_id", "physical_properties_present"}, {"unstaged_properties"})
             string(node["kind"])
             uint(node["native_kind"])
             boolean(node["complete"])
             boolean(node["physical_properties_present"])
             if node["stage_id"] is not None:
                 uint(node["stage_id"])
+            if "unstaged_properties" in node:
+                require(node["stage_id"] is None and node["physical_properties_present"] and not node["complete"]
+                        and isinstance(node["unstaged_properties"], dict) and node["unstaged_properties"],
+                        "unstaged properties require an unassigned operator with physical properties")
             self._type(node["type"])
             require(isinstance(node["fields"], dict), "operator fields must be an object")
             for child in self._edges(node):
