@@ -99,6 +99,7 @@ class ProjectionCongruenceTest(unittest.TestCase):
         take = Limit("take", "j", literal("Uint64", 1), None, "undefined")
         count = Aggregate("counts", "j", ("x",), (AggregateTrait("y", "count", "n", "Uint64", False, False, False),),
                           "undefined", False)
+
         def pair(tail, after_join=permuted):
             return (self.plan((s, left, right, join, *tail), ("x",)),
                     self.plan((s, extra, right, after_join, *tail), ("x",)))
@@ -125,6 +126,7 @@ class ProjectionCongruenceTest(unittest.TestCase):
         left = parse_snapshot(raw)
         s, rank = left.plan.nodes
         renamed = project("names", s.id, ("id", "id"), ("key_a", "key_a"), ("key_b", "key_b"), ("alias", "key_a"))
+
         def modified(key="alias", ascending=True, partition=(), split=False):
             columns = [*rank.columns[:-2], Projection("alias", col("alias"))]
             for i, p in enumerate(rank.columns[-2:]):
@@ -166,6 +168,7 @@ class ProjectionCongruenceTest(unittest.TestCase):
         s = Scan("s", table.name, tuple(ScanColumn(n, n) for n in ("a", "b")), None, None)
         p = project("rename", s.id, ("x", "a"), ("b", "b"))
         empty = literal("Bool", False)
+
         def result(nodes, expr, discard_first=False):
             source = nodes[-1].id
             keep = Filter("keep", source if discard_first else "value", empty)
@@ -194,3 +197,44 @@ class ProjectionCongruenceTest(unittest.TestCase):
         if SOLVER:
             p = build_transformation_pair_problem(before, after, 2, 3000, observation_snapshot=before)
             self.assertEqual(solve(p, SOLVER, 2, 3000).status, "COUNTEREXAMPLE")
+
+    def test_pruned_scan_preserves_storage_predicate_and_each_result_source(self):
+        s = self.scan
+        one = literal("Uint64", 1)
+
+        def below(name):
+            return Expr("lte", (col(name), one))
+
+        before = self.plan((replace(s, predicate=below("m")),), ("v",))
+        pruned = replace(s, columns=(ScanColumn("v", "v"),), predicate_columns=(ScanColumn("m", "private"),),
+                         predicate=below("private"))
+        after = self.plan((pruned,), ("v",))
+        self.assertEqual(proof(before, after), "bag")
+        for mutant in (replace(pruned, predicate_columns=(ScanColumn("n", "private"),)),
+                       replace(pruned, columns=(ScanColumn("n", "v"),))):
+            changed = self.plan((mutant,), ("v",))
+            self.assertIsNone(proof(before, changed))
+            if SOLVER:
+                p = build_transformation_pair_problem(before, changed, 1, 2000, observation_snapshot=before)
+                self.assertEqual(solve(p, SOLVER, 1, 2000).status, "COUNTEREXAMPLE")
+
+    def test_total_expression_resolves_at_every_consumer(self):
+        s = self.scan
+        one = literal("Uint64", 1)
+        addition = Expr("add", (col("v"), one), result_type="Uint64", nullable=False)
+        fields = (Projection("sum", addition), Projection("copy", addition), Projection("v", col("v")))
+        computed = Project("p", s.id, fields, False)
+        pred = Expr("eq", (col("copy"), one))
+        keep = Filter("keep", computed.id, pred)
+        before = self.plan((s, computed, keep), ("sum",))
+        after_filter = Filter("keep", s.id, replace(pred, args=(addition, one)))
+        after = self.plan((s, after_filter, replace(computed, input="keep", columns=fields[:1])), ("sum",))
+        self.assertEqual(proof(before, after), "bag")
+        wrong = replace(after_filter, predicate=replace(pred, args=(col("v"), one)))
+        mutant = self.plan((s, wrong, after.plan.nodes[-1]), ("sum",))
+        self.assertIsNone(proof(before, mutant))
+        if SOLVER:
+            for other, expected in ((after, "VERIFIED_BOUNDED"), (mutant, "COUNTEREXAMPLE")):
+                p = build_transformation_pair_problem(before, other, 2, 2000, observation_snapshot=before,
+                                                       boundary_observer=lambda *_: None)
+                self.assertEqual(solve(p, SOLVER, 2, 2000).status, expected)
