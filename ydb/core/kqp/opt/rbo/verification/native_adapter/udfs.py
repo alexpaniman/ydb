@@ -21,6 +21,35 @@ PURE_UDFS = {
 }
 
 
+def _parsed_date(pattern, text):
+    require(pattern.expression["kind"] == "literal", "DateTime2.Parse needs a constant format")
+    fmt = pattern.expression["value"]
+    parts = re.findall(r"%[\s\S]?|[^%]+", fmt)
+    directives = sorted(token for token in parts if token.startswith("%") and token != "%%")
+    require(directives == ["%Y", "%d", "%m"], "DateTime2.Parse needs one numeric year, month and day")
+    scans = {"%Y": "(?P<year>[0-9]{4})", "%m": "(?P<month>[0-9]{2})", "%d": "(?P<day>[0-9]{2})"}
+    if text.expression["kind"] == "literal":
+        regex = "".join(scans.get(token, re.escape("%" if token == "%%" else token)) for token in parts)
+        match = re.fullmatch(regex, text.expression["value"])
+        if match is None:
+            return Scalar({"kind": "null", "type": "Date"}, "Date", True)
+        fields = {k: int(v) for k, v in match.groupdict().items()}
+        # Native TM stores the year in twelve bits. Keep wider years abstract.
+        if fields["year"] < 4096:
+            try:
+                day = (date(**fields) - EPOCH).days
+            except ValueError:
+                day = -1
+            if 0 <= day < MAX_DATE:
+                value = Scalar({"kind": "literal", "type": "Date", "value": day}, "Date", False)
+                return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [value])
+            return Scalar({"kind": "null", "type": "Date"}, "Date", True)
+    # This validated UTC parser is total on String. Equal calls share both
+    # the optional presence bit and the date. Keep the format as an argument.
+    return Scalar({"kind": "opaque", "fingerprint": NATIVE_UDF_FINGERPRINT_PREFIX + "DateTime2.Parse.MakeDate",
+                   "args": [pattern.expression, text.expression], "type": "Date", "nullable": True}, "Date", True)
+
+
 def _annotation(node, kind, text):
     annotation = node["type"]
     require(annotation is not None and annotation["kind"] == kind and annotation["text"] == text,
@@ -122,6 +151,24 @@ class UdfCalls:
         udf = self.children(node["children"][0], "Callable", 8, "Udf")
         return self.lowerer.atom(udf[0])
 
+    def tree(self, node, shape):
+        if isinstance(shape, str):
+            require(self.lowerer.atom(node) == shape, "Udf descriptor atom differs")
+        else:
+            op, *args = shape
+            children = self.children(node, "List" if op is None else "Callable", len(args), op)
+            for child, expected in zip(children, args):
+                self.tree(child, expected)
+
+    def configured_udf(self, node, name, callable_type, cached, options):
+        atom, config, user, extra, ty, config_type, tail, settings = self.children(node, "Callable", 8, "Udf")
+        _annotation(self.nodes[node], 12, callable_type)
+        _annotation(self.nodes[ty], 9, f"Type<{callable_type}>")
+        for actual, expected in ((atom, name), (user, ("VoidType",)), (extra, ""), (tail, ""),
+                                 (ty, cached), (settings, options)):
+            self.tree(actual, expected)
+        return config, config_type
+
     def compiled_like(self, node_id, operand):
         # The optimizer normalizes LIKE to an instance of Re2.Match whose
         # run configuration is itself a typed YQL expression DAG.
@@ -131,39 +178,21 @@ class UdfCalls:
         _annotation(self.nodes[fn], 12, signature)
         _value_type(self.nodes[node_id], "Bool")
 
-        def tree(node, shape):
-            if isinstance(shape, str):
-                require(self.lowerer.atom(node) == shape, "compiled LIKE atom differs")
-            else:
-                op, *args = shape
-                children = self.children(node, "List" if op is None else "Callable", len(args), op)
-                for child, expected in zip(children, args):
-                    tree(child, expected)
-
         def desc(name):
             if name.endswith("?"):
                 return ("OptionalType", desc(name[:-1]))
             return ("DataType", name)
 
-        def udf(node, name, callable_type, cached, options):
-            atom, config, user, extra, ty, config_type, tail, settings = self.children(node, "Callable", 8, "Udf")
-            _annotation(self.nodes[node], 12, callable_type)
-            _annotation(self.nodes[ty], 9, f"Type<{callable_type}>")
-            for actual, expected in ((atom, name), (user, ("VoidType",)), (extra, ""), (tail, ""),
-                                     (ty, cached), (settings, options)):
-                tree(actual, expected)
-            return config, config_type
-
         empty = (None,)
         cached_match = ("CallableType", empty, (None, desc("Bool")), (None, desc("String?")))
-        config, config_type = udf(match, "Re2.Match", signature, cached_match, empty)
+        config, config_type = self.configured_udf(match, "Re2.Match", signature, cached_match, empty)
         fields = ("Utf8", "PosixSyntax", "LongestMatch", "LogErrors", "MaxMem", "Literal", "NeverNl", "DotNl",
                   "NeverCapture", "CaseSensitive", "PerlClasses", "WordBoundary", "OneLine")
         types = {f: "Uint64" if f == "MaxMem" else "Bool" for f in fields}
         struct = ("StructType", *((None, f, desc(types[f])) for f in sorted(fields)))
         printed = "Struct<" + ",".join(f"'{f}':{types[f]}" for f in sorted(fields)) + ">"
         config_name = f"Tuple<String,{printed}?>"
-        tree(config_type, ("TupleType", desc("String"), ("OptionalType", struct)))
+        self.tree(config_type, ("TupleType", desc("String"), ("OptionalType", struct)))
         _annotation(self.nodes[config_type], 9, f"Type<{config_name}>")
         _annotation(self.nodes[config], 2, config_name)
         pattern_call, optional = self.children(config, "List", 2)
@@ -174,18 +203,18 @@ class UdfCalls:
         opt_signature = "Callable<([" + ",".join(f"'{f}':{types[f]}?" for f in fields) + "])->" + printed + ">"
         opt_cached = ("CallableType", (None, str(len(fields))), (None, struct),
                       *((None, desc(types[f] + "?"), f) for f in fields))
-        void, void_type = udf(opt, "Re2.Options", opt_signature, opt_cached, (None, (None, "strict")))
+        void, void_type = self.configured_udf(opt, "Re2.Options", opt_signature, opt_cached, (None, (None, "strict")))
         for actual, expected in ((void, ("Void",)), (void_type, ("VoidType",)), (positional, empty),
                                  (named, ("AsStruct", (None, "CaseSensitive", ("Just", ("Bool", "true")))))):
-            tree(actual, expected)
+            self.tree(actual, expected)
 
         pattern_fn, literal = self.children(pattern_call, "Callable", 2, "Apply")
         _value_type(self.nodes[pattern_call], "String")
         pattern_cached = ("CallableType", (None, "1"), (None, desc("String")), (None, desc("String")),
                           (None, desc("String?")))
-        void, void_type = udf(pattern_fn, "Re2.PatternFromLike", "Callable<(String,[String?])->String>", pattern_cached, empty)
-        tree(void, ("Void",))
-        tree(void_type, ("VoidType",))
+        void, void_type = self.configured_udf(pattern_fn, "Re2.PatternFromLike", "Callable<(String,[String?])->String>", pattern_cached, empty)
+        self.tree(void, ("Void",))
+        self.tree(void_type, ("VoidType",))
         pattern = operand(literal)
         require(pattern.signature == ("String", False) and pattern.expression["kind"] == "literal"
                 and re.fullmatch(r"[a-zA-Z0-9%_ ():-]{1,4096}", pattern.expression["value"]), "unsupported compiled LIKE pattern")
@@ -249,22 +278,50 @@ class UdfCalls:
         return Scalar({"kind": "is_nan_double" if result == "Bool" else "sqrt_double", "arg": operand(src).expression,
                        "type": result, "nullable": False}, result, False)
 
-    def calendar_shift_operands(self, source, handler):
+    def calendar_operands(self, source, handler, missing=None):
+        lam, bound, body = self.lowerer.lambda_body(handler)
+        _value_type(bound, TM)
+        if lam["type"] is not None:
+            _value_type(lam, "Date?" if missing is not None else "Date")
+        if missing is not None:
+            _value_type(self.nodes[body], "Date?")
+            body, = self.children(body, "Callable", 1, "Just")
+            _value_type(self.nodes[missing], "Date?")
+            descriptor, = self.children(missing, "Callable", 1, "Nothing")
+            self.descriptor(descriptor, "Date?")
+        arg, = self.application(body, "DateTime2.MakeDate", (TM,), "Date", blocks=True)
+        require(arg == bound["id"], "MakeDate must consume the bound calendar resource")
+        children = self.nodes[source]["children"]
+        require(children, "expected a calendar resource producer")
+        fn = self.nodes[children[0]]
+        if fn["kind"] == "Callable" and unhex(fn["content_hex"]) == "Apply":
+            factory, text = self.children(source, "Callable", 2, "Apply")
+            udf, pattern = self.children(factory, "Callable", 2, "Apply")
+            signature = f"Callable<(String{{Flags:AutoMap}})->{TM}?>"
+            parse = ("CallableType", (None,), (None, ("OptionalType", ("ResourceType", "DateTime2.TM"))),
+                     (None, ("DataType", "String"), "", "1"))
+            cached = ("CallableType", (None, "1"), (None, parse), (None, ("DataType", "String")),
+                      (None, ("OptionalType", ("DataType", "Uint16"))))
+            config, ty = self.configured_udf(udf, "DateTime2.Parse", f"Callable<(String,[Uint16?])->{signature}>", cached, (None,))
+            self.children(config, "Callable", 0, "Void")
+            _annotation(self.nodes[config], 11, "Void")
+            self.descriptor(ty, "Void")
+            _annotation(self.nodes[factory], 12, signature)
+            _value_type(self.nodes[source], TM + "?")
+            _value_type(self.nodes[text], "String")
+            _value_type(self.nodes[pattern], "String")
+            return "DateTime2.Parse", pattern, text
         name = self.name(source)
         require(name in {"DateTime2.ShiftMonths", "DateTime2.ShiftYears"}, "unsupported calendar resource producer")
         split, amount = self.application(source, name, (TM, "Int32"), TM + "?", user=("Date", "Int32"))
         day, = self.application(split, "DateTime2.Split", ("Date",), TM, user=("Date",), blocks=True)
-        lam, bound, body = self.lowerer.lambda_body(handler)
-        _value_type(bound, TM)
-        if lam["type"] is not None:
-            _value_type(lam, "Date")
-        arg, = self.application(body, "DateTime2.MakeDate", (TM,), "Date", blocks=True)
-        require(arg == bound["id"], "MakeDate must consume the shifted resource")
         return name, day, amount
 
-    def shifted_date(self, source, handler, operand):
-        name, day, amount = self.calendar_shift_operands(source, handler)
-        day, amount = operand(day).expression, operand(amount).expression
+    def calendar_date(self, source, handler, missing=None, *, operand):
+        name, first, second = self.calendar_operands(source, handler, missing)
+        if name == "DateTime2.Parse":
+            return _parsed_date(operand(first), operand(second))
+        day, amount = operand(first).expression, operand(second).expression
         require(day["kind"] == amount["kind"] == "literal", "calendar shifts require literal dates and offsets")
         original = EPOCH + timedelta(days=day["value"])
         months = amount["value"] * (12 if name == "DateTime2.ShiftYears" else 1)

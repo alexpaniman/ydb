@@ -60,6 +60,32 @@ class Calls:
     def literal(self, name, value):
         return self.f.call(name, [self.atom(str(value))], self.annotation(name))
 
+    def parsed_date(self, fmt, text, *, if_present=False):
+        f = self.f
+        signature = f"Callable<(String{{Flags:AutoMap}})->{TM}?>"
+        factory = f"Callable<(String,[Uint16?])->{signature}>"
+        def fn_type(sig, *args):
+            return f.call("CallableType", args, {"kind": 9, "text": f"Type<{sig}>", "flags": 0})
+        parser = fn_type(signature, self.list(), self.list(self.desc(TM + "?")),
+                         self.list(self.desc("String"), self.atom(""), self.atom("1")))
+        cached = fn_type(factory, self.list(self.atom("1")), self.list(parser),
+                         self.list(self.desc("String")), self.list(self.desc("Uint16?")))
+        fn = f.call("Udf", [self.atom("DateTime2.Parse"), f.call("Void", [], fixtures.data_type("Void")),
+                            self.desc("Void"), self.atom(""), cached, self.desc("Void"), self.atom(""), self.list()],
+                    {"kind": 12, "text": factory, "flags": 0})
+        parser = f.call("Apply", [fn, fmt], {"kind": 12, "text": signature, "flags": 0})
+        resource = f.call("Apply", [parser, text], self.annotation(TM + "?"))
+        arg = f.expr("Argument", "tm", annotation=self.annotation(TM))
+        date_value = self.apply("DateTime2.MakeDate", (TM,), "Date", [arg], blocks=True)
+        if if_present:
+            date_value = f.call("Just", [date_value], self.annotation("Date?"))
+        lam = f.expr("Lambda", children=[f.expr("Arguments", children=[arg]), date_value],
+                     annotation=self.annotation("Date?" if if_present else "Date"))
+        if if_present:
+            missing = f.call("Nothing", [self.desc("Date?")], self.annotation("Date?"))
+            return f.call("IfPresent", [resource, lam, missing], self.annotation("Date?"))
+        return f.call("Map", [resource, lam], self.annotation("Date?"))
+
 
 @unittest.skipUnless(fixtures.SOLVER, "set RBO_Z3")
 class UdfTest(unittest.TestCase):
@@ -154,6 +180,53 @@ class UdfTest(unittest.TestCase):
         day = next(n for n in f.expressions if n["kind"] == "Atom" and n["content_hex"] == fixtures.hx("11016"))
         day["content_hex"] = fixtures.hx("11017")
         self.assertEqual(fixtures.SolverTest.verdict(self, fixtures.Fixture().raw, f.raw), "COUNTEREXAMPLE")
+
+    def test_numeric_date_parser_checks_format_and_both_optional_forms(self):
+        for fmt, text, expected in (("%d%%%m/%Y", "29%02/2000", date(2000, 2, 29)),
+                                    ("%Y%m%d", "19700101", date(1970, 1, 1)),
+                                    ("%Y-%m-%d", "2105-12-31", date(2105, 12, 31)),
+                                    ("%Y-%m-%d", "2106-01-01", None), ("%Y-%m-%d", "1969-12-31", None),
+                                    ("%d/%m/%Y", "29/02/2100", None), ("%d/%m/%Y", "3/02/2000", None),
+                                    ("%Y%m%d", "20231020x", None)):
+            with self.subTest(fmt=fmt, text=text):
+                f = fixtures.Fixture()
+                u = Calls(f)
+                def parsed(_):
+                    return u.parsed_date(u.literal("String", fmt), u.literal("String", text),
+                                         if_present=expected is None or "%" in text)
+                def literal(_):
+                    if expected is None:
+                        return f.call("Nothing", [u.desc("Date?")], u.annotation("Date?"))
+                    return u.literal("Date", (expected - date(1970, 1, 1)).days)
+                self.assert_filter(f, parsed, literal)
+
+    def test_numeric_date_parser_rejects_unreviewed_formats(self):
+        for fmt in ("%Y-%m-%d%Z", "%Y%m%d%", "%Y%Y%m%d"):
+            with self.subTest(fmt=fmt):
+                f = fixtures.Fixture()
+                u = Calls(f)
+                parsed = u.parsed_date(u.literal("String", fmt), u.literal("String", "20231020"))
+                root = f.lambda_(lambda _: f.call("Exists", [parsed], u.annotation("Bool")), u.annotation("Bool"))
+                f.raw["operators"][1]["expressions"][0]["root"] = root
+                with self.assertRaisesRegex(AdapterError, "numeric year, month and day"):
+                    lower(f.raw)
+
+    def test_symbolic_date_parser_shares_only_the_same_format_and_text(self):
+        f = fixtures.Fixture()
+        u = Calls(f)
+        def parsed(fmt, if_present):
+            text = f.call("Parameter", [u.atom("$text"), u.desc("String")], u.annotation("String"))
+            return u.parsed_date(u.literal("String", fmt), text, if_present=if_present)
+        self.assert_filter(f, lambda _: parsed("%Y-%m-%d", True), lambda _: parsed("%Y-%m-%d", False),
+                           mutation_status="UNKNOWN")
+        patterns = [n for n in f.expressions if n["content_hex"] == fixtures.hx("%Y-%m-%d")]
+        self.assertEqual(len(patterns), 2)
+        patterns[0]["content_hex"] = fixtures.hx("%Y-%d-%m")
+        self.assertEqual(fixtures.SolverTest.verdict(self, fixtures.Fixture().raw, f.raw), "UNKNOWN")
+        fallback = next(n for n in f.expressions if n["content_hex"] == fixtures.hx("Nothing"))
+        fallback.update(content_hex=fixtures.hx("Just"), children=[u.literal("Date", 0)])
+        with self.assertRaisesRegex(AdapterError, "expected Nothing"):
+            lower(f.raw)
 
     def test_year_through_optional_map_and_timestamp_conversion(self):
         for day in [date(1970, 1, 1), date(2000, 2, 29), date(2099, 12, 31), date(2100, 3, 1), date(2105, 12, 31)]:
