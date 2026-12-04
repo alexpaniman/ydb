@@ -2368,35 +2368,49 @@ class Evaluator:
                 _boolean_subplan_pair_budget=self._boolean_subplan_pair_budget,
             )
 
-        def deterministic(family):
-            if (len(family.outcomes) != 1 or family.outcomes[0].enabled != smt.TRUE or
-                    family.outcomes[0].decisions or family.outcomes[0].choices):
-                raise RelationError("dependent join has per-invocation relational choices")
-            return family.outcomes[0]
-
         demanded = smt.or_(*(smt.and_(o.enabled, r.present) for o in left.outcomes for r in o.relation.rows))
         shared = {}
         if demanded != smt.FALSE:
             closed = child("closed", demanded, {}, {})
             for frontier in self._context.lateral_closed_inputs[node.id]:
                 family = closed.node(frontier)
-                deterministic(family)
+                if (len(family.outcomes) != 1 or family.outcomes[0].enabled != smt.TRUE
+                        or family.outcomes[0].decisions or family.outcomes[0].choices):
+                    raise RelationError("dependent join closed input has shared relational choices")
                 shared[frontier] = family
         work_per_row = max(1, sum(len(f.outcomes[0].relation.rows) for f in shared.values()))
         for i, outcome in enumerate(left.outcomes):
-            rows, errors = [], [outcome.error]
+            rows, errors, enabled = [], [outcome.error], [outcome.enabled]
+            local_choices = []
             for j, outer in enumerate(outcome.relation.rows):
                 if outer.present == smt.FALSE:
                     continue
                 self._correlated_pair_budget.charge(work_per_row)
                 values = {bind: outer.values[name] for bind, name in node.bindings}
                 invocation = child(f"{i}:{j}", smt.and_(outcome.enabled, outer.present), shared, values)
-                inner = deterministic(invocation.node(node.right))
-                errors.append(smt.and_(outer.present, inner.error))
-                _require_relation_rows(len(rows) + len(inner.relation.rows), "dependent join output")
-                rows.extend(Row(smt.and_(outer.present, row.present), row.values | outer.values)
-                            for row in inner.relation.rows)
-            output.append(replace(outcome, relation=Relation(columns, tuple(rows)), error=smt.or_(*errors)))
+                alternatives = invocation.node(node.right).outcomes
+                # A body executes once for this outer occurrence. Its complete
+                # alternatives already satisfy internal DAG sharing. The only
+                # inputs shared across invocations were checked above. A local
+                # selector avoids a Cartesian product over all domain rows.
+                selector = None
+                if len(alternatives) > 1:
+                    selector = self.scalar.script.fresh_constant(f"{invocation.choice_scope}:body", smt.INT)
+                    self.scalar.script.register_quantified_choice(selector, len(alternatives))
+                    local_choices.append(BoundedChoice(selector, len(alternatives)))
+                possible = []
+                for index, inner in enumerate(alternatives):
+                    selected = smt.TRUE if selector is None else smt.eq(selector, smt.int_value(index))
+                    possible.append(smt.and_(selected, inner.enabled))
+                    demand = smt.and_(outer.present, selected)
+                    local_choices.extend(inner.choices)
+                    errors.append(smt.and_(demand, inner.error))
+                    _require_relation_rows(len(rows) + len(inner.relation.rows), "dependent join output")
+                    rows.extend(Row(smt.and_(demand, row.present), row.values | outer.values)
+                                for row in inner.relation.rows)
+                enabled.append(smt.or_(smt.not_(outer.present), *possible))
+            output.append(replace(outcome, enabled=smt.and_(*enabled), relation=Relation(columns, tuple(rows)),
+                                  choices=_merge_choices(outcome.choices, tuple(local_choices)), error=smt.or_(*errors)))
         return RelationFamily(tuple(output))
 
     def _evaluate_correlated_scalar_rows(

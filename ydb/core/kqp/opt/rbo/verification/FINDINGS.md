@@ -2262,3 +2262,25 @@ partition keys and an absent row reproduced the SMT window positions.
 Splitting two ROW_NUMBER definitions into independently executed Windows,
 changing the sort direction, substituting RANK, or pushing a filter below
 the Window each produced a two-row counterexample in generated controls.
+
+### Independent choices in correlated LIMIT
+
+Thirteen more individual-rule comparisons reached the row-level SMT solver
+once each outer row could choose its own tied or unordered LIMIT result.
+Six proved at two rows per table and seven reached the solver deadline.
+The new proofs cover events 3 and 4 of `Decorrelation-59.sql` and
+`Decorrelation-61.sql`, and event 5 of `Decorrelation-58.sql` and
+`Decorrelation-60.sql`. All six reproduced offline with matching native
+input digests. Median elapsed time including startup was 11.69 seconds.
+Across the 1,727 individual-rule comparisons, this gives 1,260 proofs at
+two rows with targeted retries and 1,153 at 10¹⁸.
+
+A generated control replaced LIMIT 1 per outer row with a join and
+ROW_NUMBER partitioned by outer key. Two outer rows with the same key
+and one matching probe row expose a difference. The dependent join
+returns two copies and filtering the window to position one returns one.
+The captured rewrites in `Decorrelation-61.sql` through
+`Decorrelation-64.sql` group the outer domain by the parameter columns.
+For the control with a unique outer key and values restricted to zero and
+one, SMT proved equivalence with and without ordering for domain/probe
+row bounds (1, 2), (2, 1) and (2, 2).
