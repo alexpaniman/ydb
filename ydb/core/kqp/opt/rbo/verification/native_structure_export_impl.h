@@ -418,6 +418,41 @@ private:
         return result;
     }
 
+    NJson::TJsonValue UnstagedProperties(const TPhysicalOpProps& props) {
+        auto result = JsonMap();
+        if (props.Algorithm) {
+            result["algorithm_hex"] = Hex(*props.Algorithm);
+        }
+        if (props.JoinAlgo) {
+            result["join_algo"] = static_cast<ui32>(*props.JoinAlgo);
+        }
+        if (props.UseBlockHashJoin) {
+            result["use_block_hash_join"] = *props.UseBlockHashJoin;
+        }
+        if (props.OrderEnforcer) {
+            auto enforcer = JsonMap();
+            enforcer["action"] = static_cast<ui32>(props.OrderEnforcer->Action);
+            enforcer["reason"] = static_cast<ui32>(props.OrderEnforcer->Reason);
+            enforcer["order"] = SortOrder(props.OrderEnforcer->SortElements);
+            result["order_enforcer"] = std::move(enforcer);
+        }
+        if (props.LeftShuffleBy) {
+            result["left_shuffle_by"] = Ids(props.LeftShuffleBy->Items());
+        }
+        if (props.RightShuffleBy) {
+            result["right_shuffle_by"] = Ids(props.RightShuffleBy->Items());
+        }
+        if (!props.StageInputEdges.empty()) {
+            auto edges = JsonArray();
+            for (const auto& edge : props.StageInputEdges) {
+                Charge();
+                edges.AppendValue(edge ? NJson::TJsonValue(static_cast<ui32>(*edge)) : NJson::TJsonValue(NJson::JSON_NULL));
+            }
+            result["stage_input_edges"] = std::move(edges);
+        }
+        return result;
+    }
+
     NJson::TJsonValue Operator(const IOperator& source) {
         auto result = JsonMap();
         result["id"] = OperatorIds.at(&source);
@@ -435,8 +470,11 @@ private:
         auto fields = JsonMap();
         const bool physical = source.Props.StageId || source.Props.Algorithm || source.Props.OrderEnforcer ||
             source.Props.JoinAlgo || source.Props.UseBlockHashJoin ||
-            source.Props.LeftShuffleBy || source.Props.RightShuffleBy;
+            source.Props.LeftShuffleBy || source.Props.RightShuffleBy || !source.Props.StageInputEdges.empty();
         result["physical_properties_present"] = physical;
+        if (physical && !source.Props.StageId) {
+            result["unstaged_properties"] = UnstagedProperties(source.Props);
+        }
         bool complete = !physical;
         switch (source.Kind) {
             case EOperator::EmptySource: {

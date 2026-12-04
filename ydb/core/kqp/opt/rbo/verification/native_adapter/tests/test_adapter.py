@@ -2001,6 +2001,42 @@ class SolverTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "evaluation dependency"):
             lower(fixture.raw)
 
+    def test_unstaged_cbo_join_checks_routing_and_visible_order(self):
+        f = Fixture(nullable=True)
+        join = f.wrap("Join", f.scope, {"join_kind": "LeftSemi", "preserve_input_order": False, "predicates": [],
+                      "keys": [{"left": "0", "right": "0", "equal_nulls": False}]}, extra_inputs=["o2"])
+        order = [{"column": name, "ascending": True, "nulls_first": True} for name in f.scope]
+        sort = f.wrap("Sort", f.scope, {"phase": "Undefined", "order": order}, [{"role": "limit", "root": None}])
+        before = copy.deepcopy(f.raw)
+        f.raw["logical_complete"] = False
+        join.update(complete=False, physical_properties_present=True)
+        for props in ({"join_algo": 3}, {"join_algo": 4}, {"join_algo": 4, "left_shuffle_by": ["0"], "right_shuffle_by": ["0"]}):
+            join["unstaged_properties"] = props
+            self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+        join["fields"]["join_kind"] = "LeftOnly"
+        self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
+        join["fields"]["join_kind"] = "LeftSemi"
+        for props in ({"join_algo": 1}, {"join_algo": True}, {"join_algo": 3, "left_shuffle_by": ["0"]},
+                      {"join_algo": 4, "left_shuffle_by": []}, {"join_algo": 4, "right_shuffle_by": ["1"]},
+                      {"join_algo": 4, "order_enforcer": {}}, {"join_algo": 4, "stage_input_edges": [1, 2]}):
+            with self.subTest(props=props), self.assertRaises(AdapterError):
+                join["unstaged_properties"] = props
+                lower(f.raw)
+        del join["unstaged_properties"]
+        with self.assertRaisesRegex(AdapterError, "incomplete native Join"):
+            lower(f.raw)
+        join["unstaged_properties"] = {"join_algo": 3}
+        join["fields"]["keys"][0]["equal_nulls"] = True
+        with self.assertRaisesRegex(AdapterError, "ordinary equijoin"):
+            lower(f.raw)
+        join["fields"]["keys"][0]["equal_nulls"] = False
+        sort["fields"]["order"] = order[:1]
+        with self.assertRaisesRegex(AdapterError, "visible result"):
+            lower(f.raw)
+        sort["fields"]["order"] = order
+        with self.assertRaisesRegex(AdapterError, "incomplete native Join"):
+            Lowerer(f.raw, endpoint=True).run()
+
     def test_union_multiplicity_and_grouping(self):
         fixture = Fixture()
         before = copy.deepcopy(fixture.raw)
