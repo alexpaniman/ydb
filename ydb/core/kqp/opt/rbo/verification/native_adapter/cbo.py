@@ -57,11 +57,23 @@ def check_observation(snapshot, schemas):
     require(all(c.type in _EXACT_TYPES for schema in schemas.values() for c in schema.values()),
             "unstaged join observation has an unreviewed scalar carrier")
     nodes = snapshot.plan.node_map()
+    unique = _unique_keys(snapshot, schemas)
     for node in nodes.values():
-        if isinstance(node, Project):
-            admitted = not node.logical_window and all(
+        if isinstance(node, Project) and node.logical_window:
+            admitted = _ranking_bag(node, schemas[node.input], unique[node.input])
+        elif isinstance(node, Project):
+            counts = {p.require_at_most_one for p in node.columns if p.require_at_most_one is not None}
+            admitted = all(
                 (p.expression.kind == "void" or _total_probe_expression(p.expression))
-                and not p.error_on_null and not p.require_total and p.require_at_most_one is None for p in node.columns)
+                and not p.error_on_null and not p.require_total for p in node.columns)
+            if counts:
+                # The actual count used by every guard must come from a group
+                # with at most one input. A COUNT of a nullable field may be zero.
+                group = nodes[node.input]
+                admitted = (admitted and isinstance(group, Aggregate) and group.phase == "undefined"
+                            and unique[group.input] is not None and unique[group.input] <= set(group.keys)
+                            and counts <= {t.output for t in group.aggregates if t.function == "count"
+                                           and t.state is None and not t.unwrap})
         elif isinstance(node, (Join, Filter)):
             admitted = _total_probe_expression(node.predicate)
         elif isinstance(node, Scan):
@@ -77,7 +89,7 @@ def check_observation(snapshot, schemas):
 
     visible = set(snapshot.plan.output)
     node = nodes[snapshot.plan.root]
-    while isinstance(node, (Project, Filter)):
+    while isinstance(node, Filter) or isinstance(node, Project) and not node.logical_window:
         if isinstance(node, Project):
             visible = {name for p in node.columns if p.output in visible for name in expression_columns(p.expression)}
         node = nodes[node.input]
@@ -86,12 +98,26 @@ def check_observation(snapshot, schemas):
     require(isinstance(node, Sort) and node.order and all(k.comparison is None for k in node.order),
             "unstaged join needs a sort determining the visible result")
     order = {k.column for k in node.order}
-    require(visible <= order or _unique_order(snapshot, schemas, node.input, order),
+    require(visible <= order or unique[node.input] is not None and unique[node.input] <= order,
             "unstaged join needs a sort determining the visible result")
 
 
-def _unique_order(snapshot, schemas, target, order):
-    """Track a null-safe unique key up to the sort. The empty key means at most one row."""
+def _ranking_bag(node, inputs, unique):
+    # A validated logical Window carries all input fields. RANK gives each
+    # peer the same rank. ROW_NUMBER can permute a tie only if every possible
+    # assignment yields the same bag of (input row, number) pairs.
+    functions = [p.expression for p in node.columns if p.expression.kind != "column"]
+    if len(functions) != 1:
+        return False
+    rank = functions[0]
+    if rank.kind not in {"window_rank", "window_row_number"} or any(k.comparison is not None for k in rank.order_by):
+        return False
+    peers = set(rank.partition_by).union(k.column for k in rank.order_by)
+    return rank.kind == "window_rank" or inputs.keys() <= peers or unique is not None and unique <= peers
+
+
+def _unique_keys(snapshot, schemas):
+    """Track a null-safe unique key at each producer. The empty key means at most one row."""
     tables, nodes, unique = snapshot.table_map(), snapshot.plan.node_map(), {}
     for ident in schemas:
         node = nodes[ident]
@@ -123,7 +149,9 @@ def _unique_order(snapshot, schemas, target, order):
                     key = left
                 if key is None and node.kind in {"right", "inner", "cross"} and left is not None and left <= {k.left for k in node.keys}:
                     key = right
-        if ident == target:
-            return key is not None and key <= order
+                if key is None and node.kind in {"left", "right", "inner", "cross"} and left is not None and right is not None:
+                    # The pair identifies a match. An unmatched preserved row
+                    # occurs once and cannot also have a matched partner.
+                    key = left | right
         unique[ident] = key
-    return False
+    return unique
