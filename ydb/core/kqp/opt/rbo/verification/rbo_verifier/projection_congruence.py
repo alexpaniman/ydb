@@ -1,10 +1,11 @@
 """Equality of logical operator DAGs modulo projections of total row expressions."""
 
+from collections import Counter
 from dataclasses import replace
 
 from .analysis import AnalysisError, analyze_validated
 from .ir import (
-    Aggregate, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
+    Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
     ScalarSubplan, Scan, Sort, UnionAll, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS, _total_probe_expression, expression_columns, plan_node_inputs,
 )
 from .logical_congruence import _PURE
@@ -92,6 +93,45 @@ def _order_hidden_by_sort(context):
     return hidden
 
 
+def _private_union_prefixes(context):
+    """Local sorted prefixes hidden by the same global top K on an unordered union."""
+    def logical_count(node):
+        if isinstance(node, Sort) and node.phase == "undefined":
+            cap = node.limit
+            if (cap is not None and cap.kind == "literal" and cap.result_type == "Uint64"
+                    and type(cap.value) is int and 0 <= cap.value < 1 << 64):
+                return cap.value
+        return None
+
+    plan = context.snapshot.plan
+    if plan.subplans or context.lateral_closed_inputs:
+        # A closed input can be sampled once and reused by several invocations.
+        return set()
+    uses = Counter(child for node in plan.nodes for child in plan_node_inputs(node))
+    uses[plan.root] += 1
+    redundant = set()
+    for top in plan.nodes:
+        count = logical_count(top)
+        if count is None:
+            continue
+        union = context.nodes[top.input]
+        if not isinstance(union, UnionAll) or union.ordered or uses[union.id] != 1:
+            continue
+        if not top.order or any(k.comparison not in (None, BINARY64_ORDER_COMPARISON) for k in top.order):
+            continue
+        for arm in union.inputs:
+            local = context.nodes[arm.node]
+            local_count = logical_count(local)
+            if local_count is None or local_count < count or uses[local.id] != 1:
+                continue
+            names = dict(zip(union.output, arm.columns))
+            if local.order == tuple(replace(k, column=names[k.column]) for k in top.order):
+                # Restrict a legal global tie order to this arm to realize its
+                # prefix. Every discarded row has at least K local predecessors.
+                redundant.add(local.id)
+    return redundant
+
+
 def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
     """Match operator occurrences by input port, resolving column names at each use.
 
@@ -104,6 +144,7 @@ def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
     binding_ids = {}
     window_names = {}
     composite_joins = {}
+    private_prefixes = _private_union_prefixes(context) if expand_top_sort else set()
     # A direct one-to-one copy of a live field forwards the original input
     # demand. Keep a map that can fan one partial input out to several lanes.
     partial = set()
@@ -189,6 +230,9 @@ def _signature(context, intern, *, abstract_body=None, expand_top_sort=False):
         if key in seen:
             return seen[key]
         node = context.nodes[key]
+        if key in private_prefixes:
+            seen[key] = visit(node.input)
+            return seen[key]
         children = [visit(k) for k in plan_node_inputs(node)]
         ports = tuple(stream for stream, _ in children)
         subplans = context.subplans_by_consumer.get(key, ())

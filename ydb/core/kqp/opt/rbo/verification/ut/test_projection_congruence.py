@@ -4,6 +4,7 @@ import unittest
 from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
     ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table, UnionAll, UnionInput, parse_snapshot,
@@ -86,6 +87,56 @@ class ProjectionCongruenceTest(unittest.TestCase):
         check(replace(late, plan=replace(late.plan, subplans=(sub,))),
               replace(early, plan=replace(early.plan, subplans=(sub,))), False)
 
+    def test_global_prefix_covers_private_union_arm_prefixes(self):
+        key, value = Column("key", "Uint64", True), Column("value", "Uint64", False)
+        tables = tuple(Table(name, (key, value), ()) for name in ("left", "right"))
+        left, right = tuple(Scan(name, name, (ScanColumn("value", name + ".v"), ScanColumn("key", name + ".k")), None, None)
+                            for name in ("left", "right"))
+        union = UnionAll("u", (UnionInput(left.id, ("left.v", "left.k")), UnionInput(right.id, ("right.v", "right.k"))),
+                         ("v", "k"), False)
+        full = Sort("sorted", union.id, (SortOrder("k", True, True),), None, "undefined")
+        one = literal("Uint64", 1)
+        take = Limit("take", full.id, one, None, "undefined")
+        top = replace(full, id="top", limit=one)
+        local = Sort("local", right.id, (SortOrder("right.k", True, True),), one, "undefined")
+        limited = replace(union, inputs=(union.inputs[0], replace(union.inputs[1], node=local.id)))
+
+        def snapshot(*tail):
+            return Snapshot(tables, Plan((left, right, *tail), tail[-1].id, ("v",), ()))
+
+        def check(before, after, matches, *, raw=True):
+            observation = projected_observation(ValidatedPlan(before), ValidatedPlan(after),
+                                                require_layout_change=False, expand_top_sort=True)
+            self.assertEqual(observation is not None, matches)
+            if SOLVER and raw:
+                # The right arm can have two tied or duplicate rows with nullable
+                # keys. Either can win the single slot, alongside an independent left row.
+                bound = TableRowBounds(2, {"left": 1})
+                p = build_logical_kernel_problem_for_tests(before, after, bound, 20000)
+                self.assertIsNone(p.proof_method)
+                self.assertEqual(solve(p, SOLVER, bound, 20000).status, "VERIFIED_BOUNDED" if matches else "COUNTEREXAMPLE")
+
+        before = snapshot(union, full, take)
+        check(before, snapshot(local, limited, top), True)
+        check(before, snapshot(replace(local, limit=literal("Uint64", 3)), limited, top), True)
+        wrong_orders = (SortOrder("right.v", True, True), SortOrder("right.k", False, True), SortOrder("right.k", True, False))
+        for change in (replace(local, limit=literal("Uint64", 0)), *(replace(local, order=(key,)) for key in wrong_orders)):
+            with self.subTest(local=change):
+                check(before, snapshot(change, limited, top), False)
+
+        def extra(root, source, field):
+            return UnionAll("both", (UnionInput(root, ("v",)), UnionInput(source, (field,))), ("v",), False)
+
+        # A second consumer can observe the discarded rows of the local top or union.
+        check(snapshot(union, full, take, extra(take.id, right.id, "right.v")),
+              snapshot(local, limited, top, extra(top.id, local.id, "right.v")), False)
+        check(snapshot(union, full, take, extra(take.id, union.id, "v")),
+              snapshot(local, limited, top, extra(top.id, union.id, "v")), False)
+
+        # Two ports of the same union also reuse the same local choice.
+        both_right = replace(union, inputs=(*union.inputs, union.inputs[1]))
+        reused = replace(limited, inputs=(*limited.inputs, limited.inputs[1]))
+        check(snapshot(both_right, full, take), snapshot(local, reused, top), False, raw=False)
 
     def test_checked_field_demand_is_paired_at_the_original_site(self):
         s = self.scan

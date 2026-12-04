@@ -114,7 +114,13 @@ with the row kernel's two operations, a private full sort followed by
 an ordered LIMIT. It checks every sort key, direction, NULL placement,
 comparison mode and count. The comparison retains shared operators,
 the position of checked computations, and the original bag or sequence
-observation. It applies to undefined logical phases.
+observation. It applies to undefined logical phases. For a global top K on
+an unordered UNION ALL, a private arm may retain any number of rows at least
+K under the same ordering. The verifier checks the union's positional column
+mapping, including multi-column keys. Restricting a legal global tie order
+to each arm gives local choices that retain the entire global prefix. This
+deduction requires a single use of the union and each truncated arm and
+currently applies to plans without subquery or lateral invocations.
 
 For scalar, EXISTS and IN subqueries, the proof compares the body, each
 captured field and the consumer that demands the result. A dependent join
