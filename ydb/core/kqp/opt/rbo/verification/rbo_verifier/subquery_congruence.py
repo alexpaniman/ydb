@@ -7,9 +7,9 @@ from .analysis import AnalysisError, ValidatedPlan, _project_effects, analyze_va
 from .ir import (
     Aggregate, AggregateTrait, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
-    _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs,
+    _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs, query_parameters,
 )
-from .types import INTEGER_TYPES, STRING_TYPES
+from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 from .logical_congruence import input_cardinality_bound, proven_observation
 
 
@@ -37,6 +37,8 @@ def subquery_observation(before, after, after_schemas, row_bound):
 
 def correlated_bag_observation(before, after, row_bound):
     """Compare logical boundaries under an independently established bag observation."""
+    if _same_parameterized_body(before, after, row_bound):
+        return "bag"
     for form in folded_boolean_probes(before, after, row_bound):
         # The fold proves bag equality at the semijoin. Check the original
         # invocation, its consumer and every subsequent computation as well.
@@ -204,6 +206,86 @@ def _bag_observed_nodes(validated, nodes, *, checked_counts=False):
         for child in plan_node_inputs(nodes[ident]):
             safe[child] = safe.get(child, True) and carries_bag
     return safe
+
+
+def _boolean_body(validated):
+    """Find a private relational body and the descriptors invoked inside it."""
+    plan = validated.snapshot.plan
+    if not any(isinstance(s, (ExistsSubplan, InSubplan)) and s.bound_body for s in plan.subplans):
+        return None
+    nodes = plan.node_map()
+    main = _plan_descendants(nodes, plan.root)
+    top = [s for s in plan.subplans if main.intersection(s.consumers)]
+    if len(top) != 1 or not isinstance(top[0], (ExistsSubplan, InSubplan)) or not top[0].bound_body:
+        return None
+    owner, = top
+    inside = _plan_descendants(nodes, owner.root)
+    nested = tuple(s for s in plan.subplans if s is not owner)
+    if any(not set(s.consumers) <= inside for s in nested):
+        return None
+    for sub in nested:
+        inside |= _plan_descendants(nodes, sub.root)
+    if main & inside:
+        return None
+    try:
+        context = analyze_validated(validated)
+    except AnalysisError:
+        return None
+    # Scalars at these binds must be plain typed values. An intermediate
+    # aggregate state can carry more information than a query parameter.
+    if any(b.type not in INTEGER_TYPES and b.type not in STRING_TYPES and b.type not in DATE_TIME_BOUNDS and b.type != BOOL
+           for b in context.subplan_outer_binds[owner.binding]):
+        return None
+    if not all(_closed_probe_input(k, nodes, context.subplans_by_consumer) for k in context.subplan_closed_inputs[owner.binding]):
+        return None
+    return context, owner, nested, inside
+
+
+def _parameterized_relation(validated, body, parameters, output):
+    context, owner, nested, inside = body
+    nodes = {n.id: n for n in validated.snapshot.plan.nodes if n.id in inside}
+    for bind in context.subplan_outer_binds[owner.binding]:
+        # A formal is constant within this invocation and arbitrary across
+        # input tuples. Retain the local alias and original row scope.
+        fields = tuple(_projection(k, k) for k in context.schemas[bind.input])
+        value = Expr("parameter", parameter=parameters[bind.dependency], result_type=bind.type, nullable=bind.nullable)
+        nodes[bind.id] = Project(bind.id, bind.input, fields + (Projection(bind.local_column, value),), True)
+    observable = Expr("column", column=owner.output.column) if isinstance(owner, InSubplan) else _TRUE
+    project = Project(_fresh_names(validated)("body_result"), owner.root, (Projection(output, observable),), False)
+    plan = replace(validated.snapshot.plan, nodes=(*nodes.values(), project), root=project.id, output=(output,), subplans=nested)
+    return ValidatedPlan(replace(validated.snapshot, plan=plan, unordered_result=True))
+
+
+def _same_parameterized_body(before, after, row_bound):
+    left, right = before.snapshot, after.snapshot
+    if (left.stage_graph or right.stage_graph or left.semantic_mode or right.semantic_mode
+            or not left.plan.subplans or not right.plan.subplans or before.output_schema != after.output_schema):
+        return False
+    first, second = _boolean_body(before), _boolean_body(after)
+    if not first or not second or first[1].dependencies != second[1].dependencies:
+        return False
+    from .projection_congruence import same_boolean_enclosure
+    if not same_boolean_enclosure(first[0], second[0], first[1], second[1]):
+        return False
+    occupied = query_parameters(left).keys() | query_parameters(right).keys()
+    names = (f"$rbo_verifier_formal_{i}" for i in count())
+    parameters = {k: next(n for n in names if n not in occupied) for k in first[1].dependencies}
+    bindings = {s.binding for plan in (left.plan, right.plan) for s in plan.subplans}
+    outputs = (f"$body_result_{i}" for i in count())
+    output = next(name for name in outputs if name not in bindings)
+    try:
+        a = _parameterized_relation(before, first, parameters, output)
+        b = _parameterized_relation(after, second, parameters, output)
+    except SnapshotError:
+        return False
+    if a.output_schema != b.output_schema or query_parameters(a.snapshot) != query_parameters(b.snapshot):
+        return False
+    # Only total bag certificates can discharge the hole. Row examples or
+    # matching the enclosure alone cannot establish the result of the call.
+    if proven_observation(a.snapshot, b.snapshot, before_evaluation=True, row_bound=row_bound,
+                          schemas=(a.schemas, b.schemas), preserve_scan_order=False) is not None:
+        return True
+    return subquery_observation(a, b.snapshot, b.schemas, row_bound) is not None
 
 
 def _copy_origins(node, nodes, schemas):

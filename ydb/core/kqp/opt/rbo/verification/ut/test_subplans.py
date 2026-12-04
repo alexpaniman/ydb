@@ -1596,7 +1596,9 @@ class BoundBooleanSubplanTest(unittest.TestCase):
                         expected.append(None)
                     else:
                         expected.append(False)
-                for outcome, env in _enabled_outcomes(family, constants):
+                outcomes = _enabled_outcomes(family, constants)
+                self.assertTrue(outcomes)
+                for outcome, env in outcomes:
                     self.assertFalse(_ground(outcome.error, env))
                     cells = [r.values["result"] for r in outcome.relation.rows if _ground(r.present, env)]
                     self.assertEqual([None if _ground(c.is_null, env) else _ground(c.value, env) for c in cells], expected)

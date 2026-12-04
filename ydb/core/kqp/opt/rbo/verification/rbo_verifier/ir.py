@@ -4116,7 +4116,7 @@ def _total_probe_expression(expression):
     pending = [expression]
     while pending:
         term = pending.pop()
-        if term.kind not in {"column", "literal", "null", "eq", "lt", "lte", "gt", "gte", "in",
+        if term.kind not in {"column", "literal", "null", "parameter", "eq", "lt", "lte", "gt", "gte", "in",
                              "and", "or", "not", "exists", "if", "if_present", "bound"} and not (
             term.kind in {"add", "sub", "mul", "cast_integral", "widen_integral"} and term.result_type in INTEGER_TYPES
         ):

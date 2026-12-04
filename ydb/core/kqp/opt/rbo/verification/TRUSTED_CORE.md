@@ -780,6 +780,18 @@ when LIMIT can choose independently for duplicate outer rows. The
 verifier reconstructs the filter, validates it and compares the entire
 plan including its body and consumers under the required bag observation.
 
+The prover can also compare a rewrite inside a retained Boolean subquery.
+It matches every outer operator, the consumer, the lookup operands and
+the typed captures with a placeholder at the invocation site. It then
+compares both private bodies using a fresh query parameter for each
+captured column. These parameters range over the full scalar domain and
+have distinct names from external query parameters. For IN it proves
+equality of the bags of selected values. For EXISTS a constant projection
+compares the numbers of qualifying rows. The body and its enclosing plan
+must have disjoint operator occurrences, and any capture-free input
+shared across invocations must be deterministic. Both the enclosure
+comparison and an independent pre-evaluation bag proof must succeed.
+
 For a row-valued scalar lookup the bag prover can bound the number of
 matches for each specific tuple of parameters using keys, predicates,
 join multiplicities and table bounds. When the upper bound is one,

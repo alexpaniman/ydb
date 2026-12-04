@@ -70,6 +70,44 @@ def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=Fa
 
 class LogicalCongruenceTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_boolean_body_proof_checks_parameters_result_and_consumer(self):
+        def raw_solve(a, b, status):
+            problem = build_logical_kernel_problem_for_tests(a, b, 1, 10000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 1, 10000).status, status)
+
+        for kind in ("exists", "in"):
+            a = parse_snapshot(_bound_boolean_snapshot(kind))
+            n = a.plan.node_map()
+            sub, = a.plan.subplans
+            where = n[sub.root]
+            dep = Expr("column", column="outer.k")
+            parameter = Expr("parameter", parameter="$rbo_verifier_formal_0", result_type="Int64", nullable=True)
+            test = Expr("eq", (dep, parameter), null_safe=True)
+            combined = replace(where, predicate=Expr("and", (where.predicate, test)))
+            left = replace(a, plan=replace(a.plan, nodes=tuple(combined if k.id == where.id else k for k in a.plan.nodes)))
+            split = Filter("selected", where.id, test)
+            right = replace(a, plan=replace(a.plan, nodes=(*a.plan.nodes, split), subplans=(replace(sub, root=split.id),)))
+            checked = ValidatedPlan(left)
+            self.assertEqual(correlated_bag_observation(checked, ValidatedPlan(right), 10**18), "bag")
+            raw_solve(left, right, "VERIFIED_BOUNDED")
+
+            # Confusing the formal and an external parameter would make this
+            # change appear valid. Their values can differ on a real input.
+            wrong = replace(split, predicate=Expr("eq", (parameter, parameter), null_safe=True))
+            bad = replace(right, plan=replace(right.plan, nodes=(*a.plan.nodes, wrong)))
+            self.assertIsNone(correlated_bag_observation(checked, ValidatedPlan(bad), 10**18))
+            raw_solve(left, bad, "COUNTEREXAMPLE")
+
+            consumer = n[sub.consumers[0]]
+            projected = tuple(replace(p, expression=Expr("not", (p.expression,))) if p.output == "result" else p
+                              for p in consumer.columns)
+            nodes = tuple(replace(k, columns=projected) if k.id == consumer.id else k for k in right.plan.nodes)
+            bad = replace(right, plan=replace(right.plan, nodes=nodes))
+            self.assertIsNone(correlated_bag_observation(checked, ValidatedPlan(bad), 10**18))
+            raw_solve(left, bad, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_boolean_probe_domain_requires_complete_keys_and_compatible_choices(self):
         def plans(kind, *, limited=False, unique=False, strict=False, null_match=False):
             raw = _bound_boolean_snapshot(kind, limited=limited)
@@ -95,7 +133,7 @@ class LogicalCongruenceTest(unittest.TestCase):
                                             + (bind, parameter, domain, apply, probe), probe.id, left.plan.output, ()))
             return left, right
 
-        for kind, options, equivalent in (
+        for kind, options, matches in (
             ("exists", {}, True), ("in", {}, True), ("exists", {"strict": True}, False),
             ("in", {"null_match": True}, False), ("in", {"limited": True, "unique": True}, True),
             ("in", {"limited": True}, False),
@@ -103,13 +141,14 @@ class LogicalCongruenceTest(unittest.TestCase):
             with self.subTest(kind=kind, options=options):
                 left, right = plans(kind, **options)
                 proof = correlated_bag_observation(ValidatedPlan(left), ValidatedPlan(right), 10**18)
-                self.assertEqual(proof, "bag" if equivalent else None)
+                self.assertEqual(proof, "bag" if matches else None)
                 if options.get("limited"):
                     # Enumerate both result families on the same small database.
                     # Equal outer keys can independently keep zero, one or two
                     # rows before the fold. A shared lookup keeps zero or two.
                     from .test_subplans import _correlated_constants, _enabled_outcomes, _ground
                     from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation, scalar, smt
+
                     def counts(snapshot, outer):
                         script = smt.Script()
                         db = relation.Database(snapshot, 2, script)
@@ -126,7 +165,7 @@ class LogicalCongruenceTest(unittest.TestCase):
                     continue
                 raw = build_logical_kernel_problem_for_tests(left, right, 2, 10000)
                 self.assertIsNone(raw.proof_method)
-                self.assertEqual(solve(raw, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED" if equivalent else "COUNTEREXAMPLE")
+                self.assertEqual(solve(raw, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED" if matches else "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_row_local_filter_equivalence_lifts_from_one_row(self):
