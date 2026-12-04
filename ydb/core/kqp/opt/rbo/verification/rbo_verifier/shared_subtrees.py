@@ -1,0 +1,204 @@
+"""Prove expansion of a shared logical producer against its actual consumer ports."""
+
+from collections import Counter
+from dataclasses import replace
+from functools import cache
+
+from . import decimal
+from .analysis import AnalysisError, ValidatedPlan, _order_insensitive_limits, analyze_validated
+from .bounds import table_rows
+from .ir import (
+    Aggregate, EmptySource, Filter, Join, LateralApply, Limit, Project, Scan, SnapshotError, Sort, UnionAll, plan_node_inputs,
+)
+from .logical_congruence import _total_aggregate, input_cardinality_bound
+from .projection_congruence import projected_observation
+from .types import DOUBLE, integer_bounds
+
+
+class _OutsideExpansion(Exception):
+    pass
+
+
+def _aliases(node):
+    return isinstance(node, Project) and not node.logical_window and all(
+        c.expression.kind == "column" and not c.error_on_null and not c.require_total and c.require_at_most_one is None
+        for c in node.columns)
+
+
+def _template_size(validated):
+    return sum(not _aliases(n) for n in validated.snapshot.plan.nodes)
+
+
+def _copyable_nodes(context, bound, duplicates, work_limit):
+    """Check both the produced values and every path that could observe a different visitation."""
+    snapshot, nodes = context.snapshot, context.nodes
+    tables = snapshot.table_map()
+    inert = _order_insensitive_limits(snapshot, nodes)
+    # The bag algebra visits input occurrences. Bound its optional use on a
+    # compact diamond before asking for a more precise per-group certificate.
+    visits = {}
+    for key in context.schemas:
+        visits[key] = min(work_limit + 1, 1 + sum(visits[k] for k in plan_node_inputs(nodes[key])))
+
+    @cache
+    def max_rows(key):
+        n = nodes[key]
+        if isinstance(n, Scan):
+            return table_rows(bound, tables[n.table])
+        if isinstance(n, EmptySource) or (isinstance(n, Aggregate) and not n.keys
+                and not (n.phase == "intermediate" and any(t.function == "stddev_samp" for t in n.aggregates))):
+            return 1
+        if isinstance(n, (Project, Filter, Sort, Aggregate)):
+            return max_rows(n.input)
+        if isinstance(n, Limit):
+            return min(n.count.value, max_rows(n.input))
+        if isinstance(n, UnionAll):
+            return min(decimal.INF, sum(max_rows(a.node) for a in n.inputs))
+        if isinstance(n, Join):
+            left, right = max_rows(n.left), max_rows(n.right)
+            if n.kind in ("left_semi", "left_anti"):
+                return left
+            if n.kind in ("right_semi", "right_anti"):
+                return right
+            unmatched = (left if n.kind in {"full", "left", "exclusion"} else 0) + (
+                right if n.kind in {"full", "right", "exclusion"} else 0)
+            return min(decimal.INF, left * right + unmatched)
+        return decimal.INF
+
+    @cache
+    def stable_group(key):
+        n = nodes[key]
+        schema = context.schemas[n.input]
+        if any(schema[k].type == DOUBLE for k in n.keys):
+            return False
+
+        def stable(rows):
+            for trait in n.aggregates:
+                # Final AVG/variance consumes private multi-row accumulator
+                # states. An integral AVG partial can also expose its rounded
+                # numerator. The completed-value certificate cannot cover either.
+                if ((n.phase == "final" and trait.state is not None)
+                        or (n.phase == "intermediate" and trait.state is not None and trait.state.kind != "decimal")):
+                    return False
+                if (trait.unwrap and n.phase == "final" and not n.keys and trait.function == "sum"
+                        and trait.output_type == "Uint64" and schema[trait.input].type == "Uint64"):
+                    trait = replace(trait, unwrap=False)  # fixed empty-input coalesce
+                dtype = decimal.parse_type(schema[trait.input].type)
+                magnitude = rows * (10**dtype.precision - 1) if dtype is not None else None
+                units = None
+                if trait.state is not None and trait.state.kind in {"binary64_variance_v1", "integral_double_v1"}:
+                    lo, end = integer_bounds(trait.state.source_type)
+                    units = max(-lo, end - 1)
+                if not _total_aggregate(trait, False, rows, magnitude, units, False, False):
+                    return False
+            return True
+
+        if stable(max_rows(n.input)):
+            return True
+        if visits[key] > work_limit:
+            return False
+        # The pre-evaluation algebra checks all aggregate traits without a
+        # scan-order assumption. It also tracks narrower Decimal sums through
+        # aliases, joins and earlier grouping stages.
+        if n.phase == "undefined" and input_cardinality_bound(snapshot, key, bound, context.schemas) is not None:
+            return True
+        rows = input_cardinality_bound(snapshot, n.input, bound, context.schemas, group_columns=n.keys)
+        return rows is not None and stable(rows)
+
+    def rowwise(n):
+        # The separate congruence check must still match each typed expression,
+        # invocation-free evaluation site, input field and checked projection.
+        return isinstance(n, (Join, Filter)) or isinstance(n, Project) and not n.logical_window
+
+    def repeatable(n):
+        return (rowwise(n) or isinstance(n, Scan) and n.pushed_limit is None or isinstance(n, EmptySource)
+                or isinstance(n, UnionAll) and not n.ordered
+                or isinstance(n, Aggregate) and n.phase == "undefined" and stable_group(n.id))
+
+    @cache
+    def bag_observed(key):
+        if key == snapshot.plan.root:
+            return not context.logical_result_ordered()
+        for parent in context.parents[key]:
+            n = nodes[parent]
+            if isinstance(n, Sort) and n.phase == "undefined":
+                continue  # A fresh sort admits every ordering of its peers.
+            if isinstance(n, Aggregate) and not n.keys and stable_group(parent):
+                continue  # A single group has no output visitation to preserve.
+            if not (rowwise(n) or parent in inert or isinstance(n, UnionAll) and not n.ordered
+                    or isinstance(n, Aggregate) and stable_group(parent)):
+                return False
+            if not bag_observed(parent):
+                return False
+        return True
+
+    return all(repeatable(nodes[k]) and bag_observed(k) for k in duplicates)
+
+
+def _expanded(source, template, bound):
+    """Copy source occurrences only where the other native graph has distinct uses."""
+    context = analyze_validated(source)
+    nodes, targets = context.nodes, template.snapshot.plan.node_map()
+    copies, matched, rebuilt = Counter(), {}, []
+    # Each non-alias template operator must correspond to one source operator.
+    # Limit extra matches through chains of aliases to linear work in the two DAGs.
+    remaining = work_limit = 4 * (len(nodes) + len(targets) + sum(len(plan_node_inputs(n)) for n in targets.values()))
+
+    def emit(node, inputs):
+        ident = str(len(rebuilt))
+        if isinstance(node, Join):
+            new = replace(node, id=ident, left=inputs[0], right=inputs[1])
+        elif isinstance(node, UnionAll):
+            new = replace(node, id=ident, inputs=tuple(replace(a, node=k) for a, k in zip(node.inputs, inputs)))
+        elif not inputs:
+            new = replace(node, id=ident)
+        elif len(inputs) == 1:
+            new = replace(node, id=ident, input=inputs[0])
+        else:
+            raise _OutsideExpansion
+        copies[node.id] += 1
+        rebuilt.append(new)
+        return ident
+
+    @cache
+    def align(key, other):
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0:
+            raise _OutsideExpansion
+        node, target = nodes[key], targets[other]
+        if _aliases(target):
+            return align(key, target.input)
+        if _aliases(node):
+            return emit(node, (align(node.input, other),))
+        left, right = plan_node_inputs(node), plan_node_inputs(target)
+        if type(node) is not type(target) or len(left) != len(right) or matched.setdefault(other, key) != key:
+            raise _OutsideExpansion
+        return emit(node, tuple(align(a, b) for a, b in zip(left, right)))
+
+    root = align(source.snapshot.plan.root, template.snapshot.plan.root)
+    duplicates = [k for k, count in copies.items() if count > 1]
+    if not duplicates or not _copyable_nodes(context, bound, duplicates, work_limit):
+        return None
+    return ValidatedPlan(replace(source.snapshot, plan=replace(source.snapshot.plan, nodes=tuple(rebuilt), root=root)))
+
+
+def shared_subtree_observation(left, right, bound):
+    """Match the completely checked expansion, keeping choices and errors at their sites."""
+    if any(v.snapshot.stage_graph is not None or v.snapshot.plan.subplans
+           or any(isinstance(n, LateralApply) for n in v.snapshot.plan.nodes) for v in (left, right)):
+        return None
+    a, b = _template_size(left), _template_size(right)
+    if a == b:
+        return None
+    source, template = (left, right) if a < b else (right, left)
+    ports = [k for node in source.snapshot.plan.nodes for k in plan_node_inputs(node)]
+    if len(ports) == len(set(ports)):
+        return None
+    try:
+        expanded = _expanded(source, template, bound)
+        if expanded is not None:
+            return projected_observation(expanded, template, require_layout_change=False)
+    except (_OutsideExpansion, AnalysisError, SnapshotError, RecursionError):
+        pass
+    return None
