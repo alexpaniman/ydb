@@ -1624,8 +1624,8 @@ class LogicalCongruenceTest(unittest.TestCase):
         count = AggregateTrait("v", "count", "n", "Uint64", False, False, False)
         group = Aggregate("count", filtered.id, (), (count,), "undefined", False)
         apply = LateralApply("lookup", domain.id, group.id, ((bind.id, "k"),))
-        before = Snapshot((source, target, checks), Plan((outer, read, guard, semi, domain, inner, bind, filtered, group, apply),
-                                                          apply.id, ("k", "n"), ()))
+        nodes = (outer, read, guard, semi, domain, inner, bind, filtered, group, apply)
+        before = Snapshot((source, target, checks), Plan(nodes, apply.id, ("k", "n"), ()))
         valid = ValidatedPlan(before)
         after = _grouped_lateral_lookups(valid, 10**18)
         self.assertIsNotNone(after)
