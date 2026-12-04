@@ -89,6 +89,30 @@ singleton is already a valid counterexample. Receipts for this method record
 require other proof methods. A row-local original query also establishes a bag
 observation directly, which allows existing structural proofs to run at large bounds.
 
+<a id="logical-projection-congruence"></a>
+
+The `logical_projection_congruence` proof checks projected expressions at
+their uses. It identifies each storage field by its table, read occurrence
+and source column. An unlimited logical read can omit unused fields. A map
+can rename a field, or drop, copy or inline a total expression over total
+inputs. The verifier retains operations that can fail at their evaluation
+sites. For a direct copy of a partial value it follows demand through all
+consumers and keeps the map if several live output lanes require that value.
+
+The comparison preserves the input ports and sharing of joins, aggregates,
+windows, unions, sorts and limits. It checks grouping and accumulator types,
+NULL extension and observable row order. For an inner equijoin it can also
+match the same key pairs in a different order when every path to the result
+reaches a full sort through row-wise operations, joins or RANK. A selector
+or an order-sensitive aggregate before that sort prevents this deduction.
+
+For scalar, EXISTS and IN subqueries, the proof compares the body, each
+captured field and the consumer that demands the result. A dependent join
+must invoke the same body for each domain row with corresponding parameters
+and shared closed inputs. These checks can establish equality even when both
+sides can fail for the same input. A successful receipt records the requested
+bound and bag or sequence observation without constructing symbolic input rows.
+
 The `native_expression_congruence` proof compares the executable logical
 programs and permits closed scalar substitutions. It matches the operator graph, output fields, subplan
 consumers, expression sharing and lambda bindings. A changed value operand
