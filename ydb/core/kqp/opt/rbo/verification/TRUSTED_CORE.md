@@ -745,12 +745,29 @@ choice-free outcome for this encoding to apply.
 
 ### Correlated aggregate and existence predicates
 
-The scalar row evaluator binds the current outer row to the captured
-local columns and evaluates the typed filter on the inner rows. The
-global aggregate still produces one scalar result when that filter
-matches zero rows. The validator checks binding ownership, exact types,
-scope and the scalar aggregate shape. Equality is a sufficient condition
-for one faster proof.
+The scalar row evaluator binds the current outer row at every declared
+capture site and evaluates the logical body with those values in scope.
+It then counts its present result rows. Zero yields NULL, one supplies
+that row's value, and two or more raise a cardinality error even when
+all values are equal. A global aggregate supplies one row on empty
+input. Grouped aggregates can supply zero or multiple rows. The
+validator checks binding ownership, logical phases, exact types and scope.
+
+A sort, LIMIT or OFFSET in the dependent body can select rows independently
+for equal outer occurrences. The evaluator selects a complete outcome
+per invocation, preserving decisions shared by branches within that
+invocation. Only a present outer row demands an enabled body and can
+observe its error. A capture-free input shared by invocations must have
+one unconditional outcome without relational choices.
+
+For a row-valued scalar lookup the bag prover can bound the number of
+matches for each specific tuple of parameters using keys, predicates,
+join multiplicities and table bounds. When the upper bound is one,
+grouped MIN returns the sole value and a left join restores NULL for
+missing tuples. The bound counts input rows before Uint64 arithmetic.
+A full sort in a lookup with at most one row has no effect on the
+returned scalar. A checked COUNT in the captured plan can use a bound
+on its own grouping input to discharge its cardinality check.
 
 When every disjunct requires the same ordinary equality for a parameter,
 the prover can group by the corresponding inner column. For a general
@@ -788,9 +805,16 @@ expressions run. If both sides expose the same field name, the right
 projections see their own value and the dependent join exposes the left
 value. The expansion requires repeatable input bags, total row-local
 expressions and bag-insensitive consumers on every path from the join.
-A LIMIT, window, or checked projection on a shared path prevents it.
+A LIMIT, window, or unresolved checked projection on a shared path prevents it.
 The comparison of the resulting bags separately checks aggregate arithmetic
 at the requested bound.
+
+For a row-valued dependent join with a total filter and projections, the
+verifier can evaluate the body over the product of the original outer bag
+and a repeatable inner bag. Each matching inner occurrence contributes a
+row to that outer occurrence. A full inner sort can be dropped when every
+consumer observes only the bag. A sort with a row limit must retain its
+selection semantics.
 [Subquery proof rules](rbo_verifier/subquery_congruence.py)
 
 ### Unstaged CBO joins

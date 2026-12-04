@@ -2383,6 +2383,71 @@ class CorrelatedScalarSubplanEvaluationTest(unittest.TestCase):
                 self.assertFalse(_ground(family.outcomes[0].error, constants))
                 self.assertEqual(self._results(family, constants), [(False, n) for n in counts])
 
+    def test_row_selection_and_scalar_cardinality_per_invocation(self):
+        raw = _correlated_scalar_snapshot("sum")
+        nodes = raw["plan"]["nodes"]
+        nodes[:] = [n for n in nodes if n["op"] != "aggregate"]
+        result = next(n for n in nodes if n["id"] == "scalar_result")
+        result["input"] = "inner_project"
+        result["columns"][0]["expression"]["column"] = "inner.v"
+
+        def observations(outer=(1, 1), inner=((1, 11), (1, 12)), present=(True, True)):
+            _, database, family = self._evaluate(raw)
+            constants = _correlated_constants(database, outer, inner, outer_present=present)
+            seen = set()
+            for outcome, env in _enabled_outcomes(family, constants):
+                if _ground(outcome.error, env):
+                    seen.add("error")
+                else:
+                    seen.add(tuple(None if _ground(r.values["result"].is_null, env) else
+                                   _ground(r.values["result"].value, env) for r in outcome.relation.rows
+                                   if _ground(r.present, env)))
+            return seen
+
+        self.assertEqual(observations(), {"error"})
+        self.assertEqual(observations(inner=((1, 11), (1, 11))), {"error"})
+        self.assertEqual(observations(outer=(2, 2)), {(None, None)})
+        self.assertEqual(observations(inner=((1, None), (2, 5))), {(None, None)})
+        self.assertEqual(observations(present=(False, False)), {()})
+        order = {"id": "sorted", "op": "sort", "input": "inner_project", "limit": None, "phase": "undefined",
+                 "order": [{"column": "inner.k", "ascending": True, "nulls_first": False}]}
+        take = {"id": "chosen", "op": "limit", "input": "sorted", "count": _literal("Uint64", 1),
+                "offset": None, "phase": "undefined"}
+        nodes.extend((order, take))
+        result["input"] = "chosen"
+        # Two equal outer keys invoke independently, including independent tie choices.
+        self.assertEqual(observations(), {(11, 11), (11, 12), (12, 11), (12, 12)})
+        order["order"][0]["column"] = "inner.v"
+        take["offset"] = _literal("Uint64", 1)
+        self.assertEqual(observations(), {(12, 12)})
+        self.assertEqual(observations(inner=((1, 11), (2, 12))), {(None, None)})
+        order["order"][0]["ascending"] = False
+        self.assertEqual(observations(), {(11, 11)})
+
+        # A shared selected row feeds two union arms inside one invocation.
+        # Choosing 11 produces two rows and choosing 12 produces none.
+        order["order"][0]["column"] = "inner.k"
+        take["offset"] = None
+        keep = {"id": "keep", "op": "filter", "input": "chosen", "predicate": {
+            "kind": "eq", "left": {"kind": "column", "column": "inner.v"}, "right": _literal("Int64", 11)}}
+        arm = {"node": "keep", "columns": ["inner.v"]}
+        both = {"id": "both", "op": "union_all", "inputs": [arm, arm], "output": ["inner.v"], "ordered": False}
+        nodes.extend((keep, both))
+        result["input"] = "both"
+        self.assertEqual(observations(), {"error", (None, None)})
+        self.assertEqual(observations(present=(False, False)), {()})
+
+        # A second branch captures the same outer field at a different bind
+        # site. Its independent inner scan still sees this invocation's key.
+        binding = next(n for n in nodes if n["op"] == "outer_bind")
+        other = dict(binding, id="other_bind", output="other.key")
+        match = {"id": "other_match", "op": "filter", "input": other["id"],
+                 "predicate": _equality("other.key", "inner.v")}
+        both["inputs"][1] = dict(arm, node=match["id"])
+        nodes.extend((other, match))
+        self.assertEqual(observations(outer=(12, 4)), {(12, None)})
+        self.assertEqual(observations(inner=((1, 1), (2, 1))), {"error"})
+
     def test_composite_correlation_keeps_all_keys_nulls_and_empty_aggregate(self):
         cases = (
             ((1, 1), (10, 20), ((1, 7), (1, 8)), (10, 20), (True, True)),
@@ -2433,7 +2498,7 @@ class CorrelatedScalarSubplanEvaluationTest(unittest.TestCase):
         mutations = []
         missing = copy.deepcopy(raw)
         missing["plan"]["subplans"][0]["dependencies"].pop()
-        mutations.append((missing, "exactly one outer_bind"))
+        mutations.append((missing, "disagrees with outer_bind"))
         duplicate = copy.deepcopy(raw)
         duplicate["plan"]["subplans"][0]["dependencies"] = ["outer.k", "outer.k"]
         mutations.append((duplicate, "duplicate"))
@@ -2843,7 +2908,7 @@ class CorrelatedScalarSubplanValidationTest(unittest.TestCase):
             }
         )
         raw["plan"]["nodes"][3]["input"] = "second_outer_bind"
-        with self.assertRaisesRegex(SnapshotError, "exactly one outer_bind"):
+        with self.assertRaisesRegex(SnapshotError, "disagrees with outer_bind"):
             parse_snapshot(raw)
 
         raw = _correlated_scalar_snapshot()
@@ -2939,15 +3004,14 @@ class CorrelatedScalarSubplanValidationTest(unittest.TestCase):
         ):
             parse_snapshot(raw)
 
-    def test_aggregate_path_and_row_selection_contracts_are_exact(self):
+    def test_logical_aggregate_phases_and_shared_row_selection(self):
         raw = _correlated_scalar_snapshot()
         aggregate = next(
             node for node in raw["plan"]["nodes"]
             if node["id"] == "scalar_aggregate"
         )
         aggregate["keys"] = ["inner.k"]
-        with self.assertRaisesRegex(SnapshotError, "must be ungrouped"):
-            parse_snapshot(raw)
+        parse_snapshot(raw)
 
         raw = _correlated_scalar_snapshot()
         aggregate = next(
@@ -2975,8 +3039,8 @@ class CorrelatedScalarSubplanValidationTest(unittest.TestCase):
             if node["id"] == "outer_bind"
         )
         outer_bind["input"] = "inner_limit"
-        with self.assertRaisesRegex(SnapshotError, "row selection"):
-            parse_snapshot(raw)
+        with self.assertRaisesRegex(RelationError, "closed input has per-invocation relational choices"):
+            CorrelatedScalarSubplanEvaluationTest._evaluate(raw)
 
         raw = _correlated_scalar_snapshot()
         inner_scan = next(
@@ -2984,7 +3048,7 @@ class CorrelatedScalarSubplanValidationTest(unittest.TestCase):
             if node["id"] == "inner_scan"
         )
         inner_scan["pushed_limit"] = _literal("Uint64", 1)
-        with self.assertRaisesRegex(SnapshotError, "row selection"):
+        with self.assertRaisesRegex(SnapshotError, "pushed scan limit requires a column-storage source stage"):
             parse_snapshot(raw)
 
     def test_correlation_predicate_is_checked_in_the_bound_input_schema(self):

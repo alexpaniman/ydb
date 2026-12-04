@@ -459,7 +459,7 @@ def _match_scan_occurrences(signature):
 
 
 def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
-               schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(),
+               schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
                group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
                concat_inputs=None, record_concat_inputs=False):
     if snapshot.stage_graph is not None:
@@ -467,6 +467,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     instances = Counter()
     running_windows = set()
     nodes = snapshot.plan.node_map()
+    checked_counts = {(n.input, c.require_at_most_one) for n in nodes.values() if isinstance(n, Project)
+                      for c in n.columns if c.require_at_most_one is not None}
+    singleton_counts = set()
     bindings = defaultdict(list)
     for subplan in snapshot.plan.subplans:
         if isinstance(subplan, ScalarSubplan) and subplan.dependencies:
@@ -1427,7 +1430,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     if (not before_evaluation or not c.require_total or
                             (value not in required_values and call(Expr("exists"), (value,)) not in source.predicates)):
                         raise _OutsideAlgebra
-                if c.require_at_most_one is not None and integral_magnitudes.get(inputs[c.require_at_most_one], 2) > 1:
+                if (c.require_at_most_one is not None and (node.input, c.require_at_most_one) not in singleton_counts
+                        and integral_magnitudes.get(inputs[c.require_at_most_one], 2) > 1):
                     raise _OutsideAlgebra
             schema = schemas[node.input] if schemas is not None else None
             if schema is not None and node.id in bindings:
@@ -1830,6 +1834,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         required_values.add(output)
                         if before_evaluation and not keys:
                             integral_magnitudes[output] = source.max_rows
+                        elif (before_evaluation and (node.id, trait.output) in checked_counts
+                              and joined_row_bound(source, keys) <= 1):
+                            # This bound holds at the actual producer and is
+                            # consumed only by a directly attached guard.
+                            singleton_counts.add((node.id, trait.output))
                     bound = finite_bound(source, node.input, trait.input)
                     if bound is not None and trait.function in {"sum", "avg"}:
                         finite_bounds[output] = min(decimal.INF - 1, source.max_rows * bound)
@@ -1906,18 +1915,20 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
 
     if bound_root is not None:
         rows = visit(bound_root)
+        if group_columns:
+            return joined_row_bound(rows, {rows.columns[k] for k in group_columns})
         return checked_demand(rows, checked_columns) if checked_columns else product_bound(rows)
     root = visit(snapshot.plan.root)
     return root.factors, root.predicates, tuple(root.columns[c] for c in snapshot.plan.output), root.order, root.limit
 
 
-def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_columns=()):
-    """Bound producer rows, or the prefix covering every checked argument tuple."""
+def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_columns=(), group_columns=()):
+    """Bound producer rows, rows per grouping tuple, or a checked prefix."""
     identifiers = {}
     try:
         return _signature(snapshot, lambda k: identifiers.setdefault(k, len(identifiers)), before_evaluation=True,
                           row_bound=row_bound, schemas=schemas, preserve_scan_order=False, bound_root=node,
-                          checked_columns=checked_columns)
+                          checked_columns=checked_columns, group_columns=group_columns)
     except _OutsideAlgebra:
         return None
 

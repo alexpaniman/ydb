@@ -4985,10 +4985,10 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
         for owner_binding, owner_nodes in subplan_nodes.items()
     }
     lateral_owned = set()
-    if any(isinstance(node, LateralApply) for node in snapshot.plan.nodes):
+    free = {}
+    if any(isinstance(node, (OuterBind, LateralApply)) for node in snapshot.plan.nodes):
         # schema_for inserts nodes after their inputs. Track free captures through
         # shared DAGs so a bound subtree cannot escape to a sibling or main root.
-        free = {}
         for node_id in schemas:
             node = nodes[node_id]
             if isinstance(node, LateralApply):
@@ -4998,10 +4998,9 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 lateral_owned.update(declared)
                 free[node_id] = free[node.left]
             else:
-                captures = set().union(*(free[i] for i in plan_node_inputs(node)))
-                if isinstance(node, OuterBind):
-                    captures.add(node.id)
-                free[node_id] = captures
+                children = plan_node_inputs(node)
+                captures = free[children[0]] if len(children) == 1 else frozenset().union(*(free[i] for i in children))
+                free[node_id] = captures | {node.id} if isinstance(node, OuterBind) else captures
         for root in (snapshot.plan.root, *subplan_roots):
             if free[root] & lateral_owned:
                 _fail(f"node {root!r}", "lateral capture escapes its owning right input")
@@ -5039,6 +5038,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
     for index, subplan in enumerate(snapshot.plan.subplans):
         path = f"snapshot.plan.subplans[{index}]"
         schema = subplan_schemas[subplan.binding]
+        if isinstance(subplan, ExistsSubplan) and free.get(subplan.root):
+            _fail(f"{path}.root", "scalar outer_bind escapes into an EXISTS subplan")
         if (
             isinstance(subplan, ExistsSubplan)
             and has_observable_error(subplan_nodes[subplan.binding])
@@ -5092,11 +5093,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     f"{path}.output",
                     "declared scalar output schema does not match its root",
                 )
-            outer_binds = tuple(
-                nodes[node_id]
-                for node_id in subplan_nodes[subplan.binding]
-                if isinstance(nodes[node_id], OuterBind) and node_id not in lateral_owned
-            )
+            outer_binds = tuple(nodes[node_id] for node_id in free.get(subplan.root, ()))
             if not subplan.dependencies:
                 if outer_binds:
                     _fail(
@@ -5104,12 +5101,6 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         "an uncorrelated scalar root may not contain outer_bind",
                     )
             else:
-                if len(outer_binds) != len(subplan.dependencies):
-                    _fail(
-                        f"{path}.root",
-                        "a correlated scalar root must contain exactly one outer_bind "
-                        "per dependency",
-                    )
                 for outer_bind in outer_binds:
                     assert isinstance(outer_bind, OuterBind)
                     outer_bind_owners[outer_bind.id].append(subplan.binding)
@@ -5121,98 +5112,19 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 if {bind.dependency for bind in outer_binds} != set(subplan.dependencies):
                     _fail(
                         f"{path}.dependencies",
-                        "scalar dependency disagrees with outer_bind",
+                        "correlated scalar dependency disagrees with outer_bind",
                     )
 
-                correlated_nodes = subplan_nodes[subplan.binding]
-                parents: dict[str, list[str]] = {
-                    node_id: [] for node_id in correlated_nodes
-                }
-                for parent_id in correlated_nodes:
-                    for child_id in plan_node_inputs(nodes[parent_id]):
-                        if child_id in parents:
-                            parents[child_id].append(parent_id)
-
-                shape = nodes[subplan.root]
-                aggregate_count = 0
-                while isinstance(shape, (Project, Aggregate)):
-                    if (
-                        shape.id != subplan.root
-                        and len(parents[shape.id]) != 1
-                    ):
-                        _fail(
-                            f"{path}.root",
-                            "the correlated scalar root path must not fan out",
-                        )
-                    if isinstance(shape, Aggregate):
-                        aggregate_count += 1
-                        if (
-                            shape.keys
-                            or shape.phase != "undefined"
-                            or shape.distinct_all
-                        ):
-                            _fail(
-                                f"{path}.root",
-                                "the correlated scalar Aggregate must be "
-                                "ungrouped, undefined, and non-DistinctAll",
-                            )
-                    shape = nodes[shape.input]
-                if aggregate_count != 1:
-                    _fail(
-                        f"{path}.root",
-                        "a correlated scalar root path must contain exactly "
-                        "one Aggregate among Project wrappers",
-                    )
-                if not isinstance(shape, Filter):
-                    _fail(
-                        f"{path}.root",
-                        "the correlated scalar unary path must end in Filter "
-                        "over outer_bind",
-                    )
-                correlation_filter = shape
-                # One AddDependencies tuple is serialized as adjacent typed
-                # bindings. No other operation may intervene or own a key.
-                binding_input = nodes[correlation_filter.input]
-                chain: list[OuterBind] = []
-                while isinstance(binding_input, OuterBind):
-                    chain.append(binding_input)
-                    binding_input = nodes[binding_input.input]
-                if {bind.id for bind in chain} != {bind.id for bind in outer_binds}:
-                    _fail(
-                        f"{path}.root",
-                        "the correlation Filter must directly consume one "
-                        "contiguous outer_bind chain covering every dependency",
-                    )
-                if (
-                    len(parents[correlation_filter.id]) != 1
-                    or any(len(parents[bind.id]) != 1 for bind in chain)
-                ):
-                    _fail(
-                        f"{path}.root",
-                        "the correlated scalar Filter and outer_bind must not fan out",
-                    )
-                if any(
-                    isinstance(nodes[node_id], (Limit, Sort))
-                    or (
-                        isinstance(nodes[node_id], Scan)
-                        and nodes[node_id].pushed_limit is not None
-                    )
-                    or (
-                        isinstance(nodes[node_id], UnionAll)
-                        and nodes[node_id].ordered
-                    )
-                    for node_id in subplan_nodes[subplan.binding]
-                ):
-                    _fail(
-                        f"{path}.root",
-                        "correlated scalar roots with per-invocation row "
-                        "selection are not modeled",
-                    )
+                # Evaluate the captured logical body under each outer binding.
+                # Scalarization counts its result rows after all its operators.
+                if any(free[i] and isinstance(nodes[i], (Aggregate, Limit, Sort)) and nodes[i].phase != "undefined"
+                       for i in subplan_nodes[subplan.binding]):
+                    _fail(f"{path}.root", "correlated scalar operators require undefined logical phases")
 
                 consumer = nodes[subplan.consumers[0]]
                 assert isinstance(consumer, (Project, Filter))
                 outer_schema = schemas[consumer.input]
-                for outer_bind in chain:
+                for outer_bind in outer_binds:
                     dependency = outer_bind.dependency
                     outer_column = outer_schema.get(dependency)
                     if outer_column is None:
@@ -5327,10 +5239,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     f"{path}.output",
                     "declared IN output schema does not match its root",
                 )
-            if any(
-                isinstance(nodes[node_id], OuterBind) and node_id not in lateral_owned
-                for node_id in subplan_nodes[subplan.binding]
-            ):
+            if free.get(subplan.root):
                 _fail(
                     f"{path}.root",
                     "an uncorrelated IN root may not contain outer_bind",

@@ -85,6 +85,7 @@ class AnalyzedPlan:
     decimal_sum_state_consumers: frozenset[tuple[str, str]]
     subplans_by_consumer: Mapping[str, tuple[Subplan, ...]]
     scalar_outer_binds: Mapping[str, tuple[OuterBind, ...]]
+    scalar_closed_inputs: Mapping[str, tuple[str, ...]]
     project_effects: Mapping[str, ProjectEffects]
     lateral_closed_inputs: Mapping[str, tuple[str, ...]]
 
@@ -129,44 +130,45 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
     producers, consumers = _decimal_sum_state_lineages(snapshot, nodes, frozen_parents)
 
     by_consumer: dict[str, list[Subplan]] = {}
-    outer_binds: dict[str, tuple[OuterBind, ...]] = {}
+    scalar_roots = {}
     for subplan in snapshot.plan.subplans:
         for consumer in subplan.consumers:
             by_consumer.setdefault(consumer, []).append(subplan)
         if isinstance(subplan, ScalarSubplan) and subplan.dependencies:
-            shape = nodes[subplan.root]
-            while isinstance(shape, (Project, Aggregate)):
-                shape = nodes[shape.input]
-            assert isinstance(shape, Filter)
-            shape = nodes[shape.input]
-            chain: list[OuterBind] = []
-            while isinstance(shape, OuterBind):
-                chain.append(shape)
-                shape = nodes[shape.input]
-            # Bottom-up: the first binding's input is the shared closed root.
-            outer_binds[subplan.binding] = tuple(reversed(chain))
-    closed_inputs = {}
-    if any(isinstance(node, LateralApply) for node in nodes.values()):
-        # Capture-free inputs can be shared across invocations when their
-        # outcomes are deterministic. Visit each boundary of a DAG once.
+            scalar_roots[subplan.binding] = subplan.root
+    lateral_roots = {node.id: node.right for node in nodes.values() if isinstance(node, LateralApply)}
+    outer_binds, scalar_inputs, lateral_inputs = {}, {}, {}
+    if scalar_roots or lateral_roots:
+        # A nested apply binds its right body locally. Its left input can
+        # still carry a parameter supplied by an enclosing invocation.
+        def children(node):
+            return (node.left,) if isinstance(node, LateralApply) else plan_node_inputs(node)
+
         independent = {}
         for node_id in validated.schemas:
             node = nodes[node_id]
-            children = (node.left,) if isinstance(node, LateralApply) else plan_node_inputs(node)
-            independent[node_id] = not isinstance(node, OuterBind) and all(independent[i] for i in children)
-            if isinstance(node, LateralApply):
-                frontier, visited, pending = [], set(), [node.right]
-                while pending:
-                    current = pending.pop()
-                    if current in visited:
-                        continue
-                    visited.add(current)
-                    if independent[current]:
-                        frontier.append(current)
-                    else:
-                        owner = nodes[current]
-                        pending.extend((owner.left,) if isinstance(owner, LateralApply) else plan_node_inputs(owner))
-                closed_inputs[node_id] = tuple(frontier)
+            independent[node_id] = not isinstance(node, OuterBind) and all(independent[i] for i in children(node))
+
+        def inputs(root):
+            closed, captures, visited, pending = [], [], set(), [root]
+            while pending:
+                current = pending.pop()
+                if current in visited:
+                    continue
+                visited.add(current)
+                if independent[current]:
+                    closed.append(current)
+                    continue
+                node = nodes[current]
+                if isinstance(node, OuterBind):
+                    captures.append(node)
+                pending.extend(children(node))
+            return tuple(closed), tuple(captures)
+
+        for binding, root in scalar_roots.items():
+            scalar_inputs[binding], outer_binds[binding] = inputs(root)
+        for owner, root in lateral_roots.items():
+            lateral_inputs[owner], _ = inputs(root)
     return AnalyzedPlan(
         snapshot,
         MappingProxyType(nodes),
@@ -176,8 +178,9 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
         consumers,
         MappingProxyType({key: tuple(value) for key, value in by_consumer.items()}),
         MappingProxyType(outer_binds),
+        MappingProxyType(scalar_inputs),
         MappingProxyType(effects),
-        MappingProxyType(closed_inputs),
+        MappingProxyType(lateral_inputs),
     )
 
 
