@@ -481,17 +481,17 @@ def _scalar_input(nodes, node, output, stop=None):
     return node, output
 
 
-def _counted_scalar(nodes, checked, value, schemas):
+def _counted_scalar(nodes, checked, value, schemas, *, allow_group_keys=False):
     """Recognize MIN(value) and a count that includes every input row, even NULL."""
     group = nodes[checked.input]
-    if (not isinstance(group, Aggregate) or group.keys or group.distinct_all or group.phase != "undefined"
+    if (not isinstance(group, Aggregate) or (group.keys and not allow_group_keys) or group.distinct_all or group.phase != "undefined"
             or len(group.aggregates) != 2 or any(t.unwrap or t.distinct or t.state for t in group.aggregates)):
         return None
     traits = {t.output: t for t in group.aggregates}
     count, sole = traits.get(value.require_at_most_one), traits.get(value.expression.column)
     if (count is None or count.function != "count" or count.output_type != "Uint64" or count.output_nullable
             or schemas[group.input][count.input].nullable
-            or sole is None or sole.function != "min" or not sole.output_nullable
+            or sole is None or sole.function != "min" or (not group.keys and not sole.output_nullable)
             or not (sole.output_type == "Bool" or is_ordered_type(sole.output_type))):
         return None
     return group, sole
@@ -500,7 +500,7 @@ def _counted_scalar(nodes, checked, value, schemas):
 def bounded_scalar_guards(snapshot, guards, row_bound):
     """Can every named physical COUNT/MIN guard receive at most one lookup row?"""
     validated = ValidatedPlan(snapshot)
-    folded = _logical_endpoint(snapshot, validated.schemas)
+    folded = _logical_endpoint(snapshot, validated.schemas, row_bound=row_bound)
     if folded is None:
         return False
     schemas = ValidatedPlan(folded).schemas
@@ -508,10 +508,12 @@ def bounded_scalar_guards(snapshot, guards, row_bound):
     for project, column in guards:
         if nodes.get(project.id) != project:
             return False
-        counted = _counted_scalar(nodes, project, column, schemas)
+        counted = _counted_scalar(nodes, project, column, schemas, allow_group_keys=True)
         if counted is None:
             return False
-        source = counted[0].input
+        group, _ = counted
+        # The guard tests each group's COUNT independently.
+        source = group.input
         # The folded lookup may filter, project and deduplicate its base rows.
         # Other aggregates can change filter values with task visitation order.
         for node_id in _plan_descendants(nodes, source):
@@ -520,7 +522,7 @@ def bounded_scalar_guards(snapshot, guards, row_bound):
                 continue
             if not isinstance(node, (EmptySource, Scan, Filter, Project)):
                 return False
-        maximum = input_cardinality_bound(folded, source, row_bound, schemas)
+        maximum = input_cardinality_bound(folded, source, row_bound, schemas, group_columns=group.keys)
         if maximum is None or maximum > 1:
             return False
     analyze_validated(validated)

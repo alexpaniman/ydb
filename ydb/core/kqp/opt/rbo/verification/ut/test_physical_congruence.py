@@ -123,11 +123,11 @@ class EndpointCongruenceTest(unittest.TestCase):
         result = Project("result", unit.id, (Projection("out", Expr("column", column="scalar")),), False)
         left = Snapshot((table,), Plan((scan, unit, result), result.id, ("out",), (scalar,)))
 
-        def endpoint(count_input="w", value_input="v"):
+        def endpoint(count_input="w", value_input="v", keys=()):
             count = AggregateTrait(count_input, "count", "c", "Uint64", False, False, False)
             minimum = AggregateTrait(value_input, "min", "m", "Int32", True, False, False)
-            partial = Aggregate("part", scan.id, (), (count, minimum), "intermediate", False)
-            total = Aggregate("total", partial.id, (), (replace(count, input="c", function="sum", output="n"),
+            partial = Aggregate("part", scan.id, keys, (count, minimum), "intermediate", False)
+            total = Aggregate("total", partial.id, keys, (replace(count, input="c", function="sum", output="n"),
                                                         replace(minimum, input="m", output="v")), "final", False)
             checked = Project("checked", total.id, (Projection("out", Expr("column", column="v"), require_at_most_one="n"),), False)
             graph = StageGraph("root", (stage("read_task", [scan.id, partial.id], storage="column"),
@@ -143,6 +143,13 @@ class EndpointCongruenceTest(unittest.TestCase):
             project = physical.plan.nodes[-1]
             self.assertEqual(physical_congruence.bounded_scalar_guards(physical, [(project, project.columns[0])], bound),
                              expected)
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        keyed = endpoint(keys=("other",))
+        checked = keyed.plan.nodes[-1]
+        for cap, expected in (("A:other=1", True), ("A:other=2", False), ("A:v=1", False)):
+            bound = resolve_table_bounds(10**18, [], (table,), key_row_bounds=[cap])
+            self.assertEqual(physical_congruence.bounded_scalar_guards(keyed, [(checked, checked.columns[0])], bound), expected)
         self.assertTrue(proves(left, endpoint(), 2**64 - 1))
         self.assertFalse(proves(left, endpoint(), 2**64))
         self.assertFalse(proves(left, endpoint(count_input="v"), 2))

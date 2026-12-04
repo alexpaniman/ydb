@@ -1785,10 +1785,25 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 return marked
             columns = left.columns | right.columns
 
+            present = set()
+            if before_evaluation and schemas is not None and any(k.equal_nulls for k in node.keys):
+                for side in (left, right):
+                    for predicate in comparisons.keys() & side.predicates:
+                        op, args = comparisons[predicate]
+                        if op.kind in {"eq", "lt", "lte", "gt", "gte"} and not op.null_safe:
+                            present.update(args)
+
             def join_key(k):
                 pair = (left.columns[k.left], right.columns[k.right])
-                # Raw aggregate equality (including NULL and Decimal NaN).
                 if k.equal_nulls:
+                    # For exact scalar keys the two comparisons differ only
+                    # when both values are NULL. Facts are local to the
+                    # inputs of this join, before either side is padded.
+                    if before_evaluation and schemas is not None:
+                        a, b = schemas[node.left][k.left], schemas[node.right][k.right]
+                        if (a.type == b.type and a.type in _TRANSITIVE_TYPES
+                                and (not a.nullable or not b.nullable or pair[0] in present or pair[1] in present)):
+                            return call(Expr("eq"), pair)
                     return intern(("not distinct", *sorted(pair)))
                 return call(Expr("eq"), pair)
             keys = frozenset(join_key(k) for k in node.keys)

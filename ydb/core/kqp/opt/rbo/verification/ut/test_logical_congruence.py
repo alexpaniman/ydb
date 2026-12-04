@@ -2234,6 +2234,23 @@ class LogicalCongruenceTest(unittest.TestCase):
                 nodes = tuple(modified if n == defaults else n for n in after.plan.nodes)
                 self.assertEqual(verdict(before, replace(after, plan=replace(after.plan, nodes=nodes))), "COUNTEREXAMPLE")
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_null_safe_join_uses_presence_on_the_actual_join_input(self):
+        base = _snapshot("inner", unique=False)
+        left, right, join = base.plan.nodes
+        tables = tuple(replace(t, columns=(replace(t.columns[0], nullable=True),)) for t in base.tables)
+        key = Expr("column", column="R.k")
+        safe = replace(join, keys=(replace(join.keys[0], equal_nulls=True),))
+        for filtered in (False, True):
+            scan = replace(right, predicate=Expr("eq", (key, key))) if filtered else right
+            pair = [replace(base, tables=tables, plan=replace(base.plan, nodes=(left, scan, j))) for j in (join, safe)]
+            schemas = tuple(ValidatedPlan(s).schemas for s in pair)
+            self.assertEqual(proven_observation(*pair, before_evaluation=True, schemas=schemas, row_bound=10**18),
+                             "bag" if filtered else None)
+            problem = build_logical_kernel_problem_for_tests(*pair, 2, 5000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED" if filtered else "COUNTEREXAMPLE")
+
     def test_union_cardinality_uses_unique_matches_before_and_after_each_arm(self):
         source = _snapshot(unique=False)
         first = source.plan.nodes[-1]
