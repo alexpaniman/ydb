@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Sequence
 
 from .analysis import source_table_sets
-from .ir import ResultObservation, ScalarSubplan, SnapshotError, load_snapshot, parse_snapshot
+from .ir import NativeContextBoundary, ResultObservation, ScalarSubplan, SnapshotError, load_snapshot, parse_snapshot
 from .bounds import bound_json, resolve_table_bounds
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
@@ -268,6 +268,8 @@ def _scalar_witness(options, results, load, check):
     try:
         with _construction_deadline(options.construction_timeout_ms):
             before, after = load(options.before)[0], load(options.after)[0]
+            if isinstance(before, NativeContextBoundary) or isinstance(after, NativeContextBoundary):
+                return None
             sources = set()
             for snapshot in (before, after):
                 roots = {s.root for s in snapshot.plan.subplans if isinstance(s, ScalarSubplan)}
@@ -320,6 +322,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                     definition = snapshots[options.diagnostic_observation_snapshot][0]
                     if digests["before"] == digests["observation"]:
                         definition = snapshots[options.before][0]
+                    if isinstance(definition, NativeContextBoundary):
+                        raise VerificationError("a context-only boundary cannot establish the original observation")
                     if isinstance(definition, ResultObservation):
                         observation_metadata["observation_source"] = "native_terminal_sort"
                     observation_options["observation_snapshot"] = definition
@@ -340,6 +344,13 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             else:
                 before = load_snapshot(options.before) if native_loader is None else snapshots[options.before][0]
                 after = load_snapshot(options.after) if native_loader is None else snapshots[options.after][0]
+                if isinstance(before, NativeContextBoundary) or isinstance(after, NativeContextBoundary):
+                    if not options.diagnostic_transformation_pair:
+                        raise VerificationError("a context-only boundary requires a native transformation pair")
+                    boundary = before if isinstance(before, NativeContextBoundary) else after
+                    observation_options["required_native_context"] = boundary.reason
+                    before = before.snapshot if isinstance(before, NativeContextBoundary) else before
+                    after = after.snapshot if isinstance(after, NativeContextBoundary) else after
                 pairs = ((before, after),)
             if restricted:
                 try:

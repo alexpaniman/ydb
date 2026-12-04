@@ -743,6 +743,37 @@ alternatives, so the number of selectors grows linearly with outer rows.
 A closed input shared across invocations must have one unconditional,
 choice-free outcome for this encoding to apply.
 
+### Unstaged CBO joins
+
+The native archive records the assigned properties and preserves the
+difference between an absent shuffle decision and an explicitly empty key
+list. For a MapJoin the right input is broadcast. Each preserved left row
+has one owner, with its complete set of right matches. This covers inner,
+left, left semi and left anti joins. For a GraceJoin with two nonempty hash
+routes, the vectors must have equal length and each position must use a
+pair of equality keys with matching representations. Hash propagation
+assigns the same function to both incoming shuffles. An eliminated shuffle
+would additionally require the partitioning of its producer.
+[Stage assignment](../rules/assign_stages.cpp) and
+[hash propagation](../rules/propagate_hash_func_stage.cpp)
+
+The independent row interpretation requires ordinary equality keys, total
+row expressions and bag-determined operators throughout. The final sort
+must determine every visible value in a tie or cover a null-safe unique
+key. A projection can forward such a key, a grouped aggregate supplies its
+grouping key, and a join can preserve a key when every preserved occurrence
+has at most one partner. A nullable NULLS DISTINCT key alone cannot
+establish uniqueness in a sort tie.
+
+When visitation, guarded evaluation or the unresolved block implementation
+matters, the verifier can still compare complete native programs by
+identity or substitute equal closed scalar values in the same native
+context. Both typed interfaces and the original observation must validate.
+The contextual proof retains the join's exact properties, keys, ports and
+expression sites. A failed contextual check yields an unsupported result.
+Only an independently interpretable boundary can supply a row-level witness
+or a nonempty-output diagnostic. [Offline join checks](native_adapter/cbo.py)
+
 ### Private scan predicate inputs and logical pushdown
 
 A scan may bind catalog columns privately for its reviewed row-local predicate

@@ -132,9 +132,10 @@ def _operator_roots(node):
 
 
 def proves_constant_context(left, right):
-    """Both archives must have passed ordinary native lowering and validation."""
+    """Both native interfaces must already be lowered and validated."""
     skip = {"expressions", "operators"}
-    if (not left.raw["logical_complete"] or left.raw["stage_graph_present"]
+    if (left.raw["stage_graph_present"]
+            or not (left.raw["logical_complete"] or any("unstaged_properties" in n for n in left.operators.values()))
             or {k: v for k, v in left.raw.items() if k not in skip} != {k: v for k, v in right.raw.items() if k not in skip}
             or left.operators.keys() != right.operators.keys()):
         return False
@@ -144,7 +145,11 @@ def proves_constant_context(left, right):
     retyped = set()
     for key, node in left.operators.items():
         other = right.operators[key]
-        if (not node["complete"] or node["physical_properties_present"] or node["stage_id"] is not None
+        # A reviewed unstaged join can remain opaque here. The exact property
+        # record and the ports stay at the same site; only proved equal scalar
+        # operands may change in the enclosing native program.
+        retained = node["kind"] == "Join" and "unstaged_properties" in node
+        if (node["stage_id"] is not None or (not retained and (not node["complete"] or node["physical_properties_present"]))
                 or {k: v for k, v in node.items() if k not in {"expressions", "fields", "type"}}
                 != {k: v for k, v in other.items() if k not in {"expressions", "fields", "type"}}):
             return False

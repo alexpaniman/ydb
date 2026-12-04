@@ -555,6 +555,14 @@ class Snapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class NativeContextBoundary:
+    """A checked native interface whose rows cannot be evaluated independently."""
+
+    snapshot: Snapshot
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class CheckedConcatCorridor:
     """One eager checked-Concat producer and its rootward row selectors."""
 

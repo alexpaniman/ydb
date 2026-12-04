@@ -5,7 +5,7 @@ from collections import Counter
 
 from rbo_verifier import decimal
 from rbo_verifier.ir import (
-    BINARY64_SEMANTIC_MODE, Column, ResultObservation, ValueType, parse_catalog, parse_snapshot_with_schemas,
+    BINARY64_SEMANTIC_MODE, Column, NativeContextBoundary, ResultObservation, ValueType, parse_catalog, parse_snapshot_with_schemas,
 )
 from rbo_verifier.types import (
     DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type, is_ordered_type,
@@ -83,6 +83,7 @@ class Lowerer:
         self.execution = self.raw.get("execution") if endpoint else None
         self.unstaged_filtered_reads = set()
         self.unstaged_joins = set()
+        self.unstaged_obligation = None
         self.stage_expansions = {}
         self.read_directions = {}
         self.handlers = DEFAULT_SCALAR_HANDLERS if scalar_handlers is None else scalar_handlers
@@ -559,7 +560,9 @@ class Lowerer:
         for key in key_pairs:
             keys(key, {"left", "right", "equal_nulls"})
         if node["id"] in self.unstaged_joins:
-            cbo.check_join(node, left, right)
+            obligation = cbo.check_join(node, left, right)
+            if obligation:
+                self.unstaged_obligation = obligation
         if self.execution is not None and (predicates or any(key["equal_nulls"] for key in key_pairs)):
             # Only BlockHashJoin implements residual lambdas and null-equal keys.
             # In particular the narrow Cross FlatMap builds an unfiltered product.
@@ -1090,7 +1093,7 @@ class Lowerer:
             return BINARY64_SEMANTIC_MODE
         return None
 
-    def run(self, *, parsed=False):
+    def run(self, *, parsed=False, allow_native_context=False):
         self.prepare()
         for root in self.subplans.roots:
             self.operator(root)
@@ -1154,7 +1157,14 @@ class Lowerer:
                 (name in names and not c.nullable and expected[name] == (c.type, True))
                 for name, c in columns.items()), f"{node_id} native output annotation differs from semantic operator output")
         if self.unstaged_joins:
-            cbo.check_observation(validated, inferred)
+            if self.unstaged_obligation is None:
+                try:
+                    cbo.check_observation(validated, inferred)
+                except AdapterError as error:
+                    self.unstaged_obligation = str(error)
+            if self.unstaged_obligation is not None:
+                require(parsed and allow_native_context, self.unstaged_obligation)
+                return NativeContextBoundary(validated, self.unstaged_obligation)
         return validated if parsed else snapshot
 
 

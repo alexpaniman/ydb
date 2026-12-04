@@ -395,6 +395,7 @@ def build_transformation_pair_problem(
     observation_snapshot: Snapshot | ResultObservation,
     boundary_observer: BoundaryObserver | None = None,
     native_context_prover: Callable[[], str | None] | None = None,
+    required_native_context: str | None = None,
 ) -> Problem:
     """Compare two boundaries under the original logical query's observation.
 
@@ -404,11 +405,13 @@ def build_transformation_pair_problem(
     Physical row selection is retained, with independent execution choices and
     shared routing contracts. Normal Initial/Final admission is unchanged.
     """
+    if required_native_context is not None and (boundary_observer is not None or native_context_prover is None):
+        raise VerificationError(f"native boundary requires a contextual proof: {required_native_context}")
     if isinstance(observation_snapshot, ResultObservation):
         return _build_problem(before, after, row_bound, timeout_ms, None, None, None, boundary_observer, None,
                               separate_stage_choices=True, observed_order=observation_snapshot.ordered,
                               result_observation=observation_snapshot,
-                              native_context_prover=native_context_prover,
+                              native_context_prover=native_context_prover, required_native_context=required_native_context,
                               allow_logical_terminal=True, allow_endpoint_bag_probe=True)
     if observation_snapshot.stage_graph is not None:
         raise VerificationError("transformation-pair observation requires a logical initial snapshot")
@@ -417,7 +420,7 @@ def build_transformation_pair_problem(
         # Reuse its observation kind without sharing choices between the two runs.
         return _build_problem(before, after, row_bound, timeout_ms, None, None, None,
                               boundary_observer, None, separate_stage_choices=True, allow_endpoint_bag_probe=True,
-                              native_context_prover=native_context_prover,
+                              native_context_prover=native_context_prover, required_native_context=required_native_context,
                               allow_logical_terminal=True,
                               observed_order=False if before.unordered_result else None)
     before, after, observation_snapshot = _problem_snapshots((before, after, observation_snapshot))
@@ -446,6 +449,8 @@ def build_transformation_pair_problem(
                                               "bag_and_sequence")
             if problem is not None:
                 return problem
+            if required_native_context is not None:
+                raise VerificationError(f"native contexts differ: {required_native_context}")
             native_context_prover = None
         try:
             observed_order = analyze_validated(observation_validated).logical_result_ordered()
@@ -454,7 +459,7 @@ def build_transformation_pair_problem(
     return _build_problem(
         before, after, row_bound, timeout_ms, None, None, None,
         boundary_observer, None, separate_stage_choices=True, observed_order=observed_order,
-        native_context_prover=native_context_prover,
+        native_context_prover=native_context_prover, required_native_context=required_native_context,
         allow_logical_terminal=True, allow_endpoint_bag_probe=True,
     )
 
@@ -806,6 +811,7 @@ def _build_problem(
     allow_logical_terminal: bool = False,
     allow_endpoint_bag_probe: bool = False,
     native_context_prover: Callable[[], str | None] | None = None,
+    required_native_context: str | None = None,
 ) -> Problem:
     before, after = _problem_snapshots((before, after), required_mode=result_observation.semantic_mode if result_observation else None)
     before_validated, after_validated = _validate_pair(before, after, row_bound)
@@ -819,6 +825,14 @@ def _build_problem(
             for name, declaration in query_parameters(side).items():
                 if name in result_observation.parameters and result_observation.parameters[name] != declaration:
                     raise VerificationError(f"query parameter {name!r} has inconsistent declared types across transformation snapshots")
+    if required_native_context is not None:
+        # Only the native proof interprets the retained implementation choices.
+        # The typed interfaces above establish compatibility with the anchor.
+        observation = "bag_and_sequence" if observed_order is None else ("sequence" if observed_order else "bag")
+        problem = _native_context_problem(before, after, row_bound, timeout_ms, native_context_prover, observation)
+        if problem is None:
+            raise VerificationError(f"native contexts differ: {required_native_context}")
+        return problem
     logical = None
     proof_method = None
     originals = before, after
