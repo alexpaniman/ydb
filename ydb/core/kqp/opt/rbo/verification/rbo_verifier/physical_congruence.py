@@ -2,11 +2,10 @@
 
 from collections import Counter
 from dataclasses import dataclass, replace
-from itertools import chain
 
 from .analysis import ValidatedPlan, _order_insensitive_limits, _project_effects, analyze_validated
 from .bounds import table_rows
-from .subquery_congruence import grouped_scalar_filters, restricted_membership
+from .subquery_congruence import subquery_observation
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
@@ -1385,15 +1384,7 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact
     if proved is None and before.snapshot.plan.subplans and _membership_scalars(before, after, candidate, schemas, row_bound):
         proved = "bag"
     if proved is None and before.snapshot.plan.subplans:
-        for rewritten in chain(grouped_scalar_filters(before), restricted_membership(before)):
-            try:
-                rewritten_schemas = ValidatedPlan(rewritten).schemas
-            except SnapshotError:
-                continue
-            proved = proven_observation(rewritten, candidate, before_evaluation=True, row_bound=row_bound,
-                                        schemas=(rewritten_schemas, schemas), preserve_scan_order=False)
-            if proved is not None:
-                break
+        proved = subquery_observation(before, candidate, schemas, row_bound)
     if proved is None and any(_project_effects(n).partition_windows for n in before.snapshot.plan.nodes
                               if isinstance(n, Project)):
         window = _window_endpoint(candidate, schemas, row_bound)

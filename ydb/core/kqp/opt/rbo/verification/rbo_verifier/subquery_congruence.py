@@ -1,17 +1,32 @@
 """Equivalent subquery forms using the lookup keys of eligible outer rows."""
 
 from dataclasses import replace
-from itertools import count
+from itertools import chain, count
 
-from .analysis import _project_effects
+from .analysis import ValidatedPlan, _project_effects
 from .ir import (
-    Aggregate, Expr, Filter, InSubplan, Join, JoinKey, OuterBind, Project, Projection, ScalarSubplan, Scan,
-    _conjuncts, _plan_descendants, _scalar_correlation_inner_column, expression_columns,
+    Aggregate, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, OuterBind, Project, Projection, ScalarSubplan, Scan, SnapshotError,
+    _closed_probe_input, _conjuncts, _disjuncts, _plan_descendants, _total_probe_expression, expression_columns,
 )
 from .types import INTEGER_TYPES, STRING_TYPES
+from .logical_congruence import proven_observation
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+
+def subquery_observation(before, after, after_schemas, row_bound):
+    """Compare an equivalent relational form under the total bag algebra."""
+    for form in chain(grouped_scalar_filters(before), restricted_membership(before), domain_exists_filters(before)):
+        try:
+            schemas = ValidatedPlan(form).schemas
+        except SnapshotError:
+            continue
+        result = proven_observation(form, after, before_evaluation=True, row_bound=row_bound,
+                                    schemas=(schemas, after_schemas), preserve_scan_order=False)
+        if result is not None:
+            return result
+    return None
 
 
 def _and(terms):
@@ -28,6 +43,24 @@ def _bind_inner(expr, keys):
     if expr.kind == "column" and expr.column in keys:
         return replace(expr, column=keys[expr.column])
     return replace(expr, args=tuple(_bind_inner(a, keys) for a in expr.args)) if expr.args else expr
+
+
+def _inner_group_key(predicate, local, inner_schema, outer_type):
+    """Every disjunct must match this parameter to the same ordinary inner key."""
+    common = None
+    for branch in _disjuncts(predicate):
+        terms = [t for t in _conjuncts(branch) if local in expression_columns(t)]
+        if len(terms) != 1:
+            return None
+        term, = terms
+        if (term.kind != "eq" or term.null_safe or len(term.args) != 2 or
+                any(a.kind != "column" for a in term.args)):
+            return None
+        key = next((a.column for a in term.args if a.column != local), None)
+        if key not in inner_schema or inner_schema[key].type != outer_type or common not in (None, key):
+            return None
+        common = key
+    return common
 
 
 def _projects(nodes, node):
@@ -108,6 +141,48 @@ def restricted_membership(validated):
     yield replace(snapshot, plan=replace(plan, nodes=(*plan.nodes, eligible, project, domain, members), subplans=(descriptor,)))
 
 
+def domain_exists_filters(validated):
+    """Reattach existence from one copy of each actual tuple of outer parameters."""
+    snapshot = validated.snapshot
+    plan = snapshot.plan
+    if snapshot.stage_graph or snapshot.semantic_mode or len(plan.subplans) != 1:
+        return
+    sub, = plan.subplans
+    if not isinstance(sub, ExistsSubplan) or not sub.dependencies or not _total_probe_expression(sub.predicate):
+        return
+    nodes = plan.node_map()
+    consumer = nodes[sub.consumers[0]]
+    if not isinstance(consumer, Filter):
+        return
+    if not (_closed_probe_input(consumer.input, nodes, {}) and _closed_probe_input(sub.root, nodes, {})):
+        return
+    columns = validated.schemas[consumer.input]
+    if any(columns[d].type not in INTEGER_TYPES | STRING_TYPES for d in sub.dependencies):
+        return
+    terms = _conjuncts(consumer.predicate)
+    uses = [term for term in terms if sub.binding in expression_columns(term)]
+    binding = Expr("column", column=sub.binding)
+    if len(uses) != 1 or uses[0] not in (binding, Expr("not", (binding,))):
+        return
+    remaining = [term for term in terms if term != uses[0]]
+    if not all(map(_total_probe_expression, remaining)):
+        return
+    fresh = _fresh_names(validated)
+    names = {d: fresh("parameter") for d in sub.dependencies}
+    keys = tuple(names.values())
+    domain_columns = Project(fresh("parameters"), consumer.input, tuple(_projection(k, d) for d, k in names.items()), False)
+    domain = Aggregate(fresh("domain"), domain_columns.id, keys, (), "undefined", False)
+    matched = Join(fresh("matches"), domain.id, sub.root, "inner", (), _bind_inner(sub.predicate, names))
+    # Each outer tuple occurs in the domain, including tuples with NULLs.
+    # A semijoin keeps every matching outer occurrence exactly once.
+    attach_keys = tuple(JoinKey(d, k, columns[d].nullable) for d, k in names.items())
+    attach = Join(fresh("attach"), consumer.input, matched.id, "left_semi" if uses[0] == binding else "left_anti",
+                  attach_keys, _TRUE)
+    selected = replace(consumer, input=attach.id, predicate=_and(remaining))
+    candidate = nodes | {n.id: n for n in (domain_columns, domain, matched, attach, selected)}
+    yield _form(snapshot, candidate, _plan_descendants(candidate, plan.root), ())
+
+
 def grouped_scalar_filters(validated):
     """Yield candidates for the ordinary total, order-independent bag proof.
 
@@ -149,9 +224,9 @@ def grouped_scalar_filters(validated):
         inner = nodes[inner.input]
     if set(captures) != set(sub.dependencies):
         return
-    keys = {captures[d]: _scalar_correlation_inner_column(where.predicate, captures[d], schemas[inner.id],
-                                                          where.id, "correlated scalar", "binding input")
-            for d in sub.dependencies}
+    local_columns = tuple(captures[d] for d in sub.dependencies)
+    inner_columns = tuple(_inner_group_key(where.predicate, captures[d], schemas[inner.id],
+                                           schemas[consumer.input][d].type) for d in sub.dependencies)
 
     bindings = {s.binding for s in plan.subplans}
     fresh = _fresh_names(validated)
@@ -160,22 +235,40 @@ def grouped_scalar_filters(validated):
     outer_terms, dependent = [], []
     for expr in _conjuncts(consumer.predicate):
         (dependent if bindings.intersection(expression_columns(expr)) else outer_terms).append(expr)
-    domain_keys = tuple(fresh("domain_key") for _ in keys)
-    inner_keys = tuple(fresh("inner_key") for _ in keys)
+    use_parameters = None in inner_columns or len(set(inner_columns)) != len(inner_columns)
+    if use_parameters and not (_total_probe_expression(where.predicate)
+                               and _closed_probe_input(outer.id, nodes, {}) and _closed_probe_input(inner.id, nodes, {})):
+        return
+    domain_keys = tuple(fresh("domain_key") for _ in sub.dependencies)
+    inner_keys = tuple(fresh("inner_key") for _ in sub.dependencies)
     domain_fields = tuple(_projection(k, k) for k in domain_keys)
-    eligible = Filter(fresh("eligible"), outer.id, _and(outer_terms))
+    # A general scalar predicate can be evaluated before the outer filter.
+    # Include every outer tuple that could demand the aggregate.
+    eligible = Filter(fresh("eligible"), outer.id, _TRUE if use_parameters else _and(outer_terms))
     domain_columns = Project(fresh("domain_columns"), eligible.id, tuple(map(_projection, domain_keys, sub.dependencies)), False)
     domain = Aggregate(fresh("domain"), domain_columns.id, domain_keys, (), "undefined", False)
 
-    # SQL equality excludes inner NULLs even for a NULL outer parameter.
-    selected = replace(where, input=inner.id, predicate=_bind_inner(where.predicate, keys))
-    common = [eligible, domain_columns, domain, selected]
-    source, carried = selected.id, tuple(keys.values())
+    common = [eligible, domain_columns, domain]
+    source, carried = inner.id, inner_columns
+    if use_parameters:
+        # Evaluate the full predicate for each distinct tuple of outer parameters.
+        # A separate set of field names keeps the later null-safe lookup disjoint.
+        params = Project(fresh("parameters"), domain.id, tuple(map(_projection, inner_keys, domain_keys)), False)
+        product = Join(fresh("parameter_rows"), params.id, inner.id, "cross", (), _TRUE)
+        common.extend((params, product))
+        source, carried = product.id, inner_keys
+    selected = replace(where, input=source, predicate=_bind_inner(where.predicate, dict(zip(local_columns, carried))))
+    common.append(selected)
+    source = selected.id
     for project in input_projects:
-        columns = tuple(c for c in project.columns if c.output not in keys)
+        columns = tuple(c for c in project.columns if c.output not in local_columns)
         common.append(replace(project, input=source, columns=columns + tuple(map(_projection, inner_keys, carried))))
         source, carried = project.id, inner_keys
-    grouped = replace(group, input=source, keys=carried)
+    # Each produced group is nonempty. The left join below restores the
+    # scalar aggregate's missing-row result for keys with no input.
+    traits = tuple(t if t.function == "count" else replace(t, output_nullable=schemas[group.input][t.input].nullable)
+                   for t in group.aggregates)
+    grouped = replace(group, input=source, keys=carried, aggregates=traits)
     # Missing groups supply NULL for SUM, MIN, MAX and AVG, and zero for
     # COUNT. Restore these values before evaluating the scalar expression.
     lookup = Join(fresh("lookup"), domain.id, grouped.id, "left", tuple(JoinKey(d, k, True) for d, k in zip(domain_keys, carried)), _TRUE)
@@ -220,7 +313,7 @@ def grouped_scalar_filters(validated):
             # inner join may attach it, including with a superset of the keys.
             candidate[attach.id] = replace(attach, kind="inner")
             yield _form(snapshot, candidate, keep, other_subplans)
-            if outer_terms:
+            if outer_terms and not use_parameters:
                 candidate[eligible.id] = replace(eligible, predicate=_TRUE)
                 yield _form(snapshot, candidate, keep, other_subplans)
         if not isinstance(target, Join) or target.kind not in {"cross", "inner"}:

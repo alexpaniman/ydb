@@ -4179,84 +4179,6 @@ def _direct_correlation(
     return comparison_kind, inner_column
 
 
-def _direct_correlation_inner_column(
-    predicate: Expr,
-    dependency: str,
-    inner_schema: Mapping[str, Column],
-    path: str,
-    label: str,
-    inner_source: str,
-) -> str:
-    """Validate the shared strict outer/inner equality contract."""
-
-    comparison_kind, inner_column = _direct_correlation(
-        predicate,
-        dependency,
-        inner_schema,
-        path,
-        label,
-        inner_source,
-    )
-    assert comparison_kind == "eq"
-    return inner_column
-
-
-def _scalar_correlation_inner_column(
-    predicate: Expr,
-    dependency: str,
-    inner_schema: Mapping[str, Column],
-    path: str,
-    label: str,
-    inner_source: str,
-) -> str:
-    """Admit an exact common direct equality across scalar OR branches."""
-
-    if predicate.kind != "or":
-        return _direct_correlation_inner_column(
-            predicate,
-            dependency,
-            inner_schema,
-            path,
-            label,
-            inner_source,
-        )
-
-    branches = _disjuncts(predicate)
-    if len(branches) < 2:
-        _fail(path, f"{label} disjunction requires at least two branches")
-
-    correlations: list[Expr] = []
-    for index, branch in enumerate(branches):
-        dependent_conjuncts = tuple(
-            conjunct
-            for conjunct in _conjuncts(branch)
-            if dependency in expression_columns(conjunct)
-        )
-        if len(dependent_conjuncts) != 1:
-            _fail(
-                path,
-                f"{label} disjunction branch {index} requires exactly one "
-                "dependency-bearing conjunct",
-            )
-        correlations.append(dependent_conjuncts[0])
-
-    common = correlations[0]
-    if any(correlation != common for correlation in correlations[1:]):
-        _fail(
-            path,
-            f"{label} disjunction branches must share the same "
-            "dependency-bearing conjunct",
-        )
-    return _direct_correlation_inner_column(
-        common,
-        dependency,
-        inner_schema,
-        path,
-        label,
-        inner_source,
-    )
-
-
 def _node_expression_columns(node: PlanNode) -> frozenset[str]:
     result = frozenset()
     for expression in _node_expressions(node):
@@ -5290,8 +5212,6 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 consumer = nodes[subplan.consumers[0]]
                 assert isinstance(consumer, (Project, Filter))
                 outer_schema = schemas[consumer.input]
-                inner_schema = schemas[binding_input.id]
-                predicate = correlation_filter.predicate
                 for outer_bind in chain:
                     dependency = outer_bind.dependency
                     outer_column = outer_schema.get(dependency)
@@ -5308,20 +5228,9 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                             f"{path}.dependencies",
                             "outer_bind type or nullability disagrees with its consumer input",
                         )
-                    inner_column = _scalar_correlation_inner_column(
-                        predicate,
-                        outer_bind.local_column,
-                        inner_schema,
-                        f"node {correlation_filter.id!r}.predicate",
-                        "correlated scalar",
-                        "the outer_bind input",
-                    )
-                    if outer_column.type != inner_schema[inner_column].type:
-                        _fail(
-                            f"node {correlation_filter.id!r}.predicate",
-                            "correlated scalar equality column types must match exactly",
-                        )
 
+                # The Filter was type-checked with all local bindings in scope.
+                # Its original expression is evaluated for each outer invocation.
                 dependencies = {bind.local_column for bind in chain}
                 for node_id in correlated_nodes:
                     candidate = nodes[node_id]
