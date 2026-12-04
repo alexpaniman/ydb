@@ -2284,3 +2284,42 @@ The captured rewrites in `Decorrelation-61.sql` through
 For the control with a unique outer key and values restricted to zero and
 one, SMT proved equivalence with and without ordering for domain/probe
 row bounds (1, 2), (2, 1) and (2, 2).
+
+### Join properties after cost-based optimization
+
+Of the 1,727 individual-rule comparisons, 357 stopped at a Join carrying
+an unspecified physical property. Recapturing the 421 affected boundary
+positions produced 842 native archives. All optimizer event histories
+matched, and removing the new property records reproduced every original
+JSON object. The 689 annotated join occurrences all selected MapJoin.
+
+| Maximum rows per table | Bounded proofs | Unsupported | Inconclusive |
+|---:|---:|---:|---:|
+| 2 | 1,557 | 154 | 16 |
+| 10¹⁸ | 1,448 | 279 | 0 |
+
+At 10¹⁸ the extra evidence yielded 295 proofs in the affected comparisons.
+The before and after archives differed in 71 of these, covering 63 CBO
+optimizations and eight pruning events. The other 224 events retained
+identical archives. Of the 295 proofs, 182 used bag congruence and 113
+required native archive identity. All 295 reproduced in the portable
+runner with matching input digests. Median time including process startup
+was 1.23 seconds. At two rows, SMT also proved `SubqueryInProjection-06.sql`
+event 42. A longer SMT retry independently proved `Decorrelation-63.sql`
+event 8 from its original captures. Both two-row results reproduced in
+fresh portable runs.
+
+The two-task SMT row model independently proved all four admitted join
+kinds with broadcast and with each of two aligned hash functions at two
+rows per table. Reversing the broadcast for a left join, misaligning hash
+functions, and hashing only one side each produced a counterexample.
+Mutations of the recaptured plans yielded 16 concrete sort counterexamples
+and six join counterexamples. Ten other join mutations failed type validation.
+
+Of the 62 affected comparisons still open at 10¹⁸, 43 contain null-equal
+keys whose block-hash implementation has not been selected. Eleven need
+additional evaluation semantics, four have duplicate native row fields,
+three have unresolved sort ties, and one reaches the construction limit.
+All 886 benchmark stage verdicts and all 386 whole-query endpoint verdicts
+matched the previous run. The three stage counterexamples remain TPC-DS Q6,
+Q14's second result and Q54 at filter pushdown.

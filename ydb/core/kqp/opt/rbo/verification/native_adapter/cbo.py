@@ -3,6 +3,7 @@
 from rbo_verifier.ir import (
     Aggregate, EmptySource, Filter, Join, Project, Scan, Sort, UnionAll, _total_probe_expression, expression_columns,
 )
+from rbo_verifier.relation import _aggregate_unique_key, _projected_key
 from rbo_verifier.types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 
 from .archive import array, keys, require, string, uint
@@ -19,9 +20,8 @@ def check_join(node, left, right):
     keys(props, {"join_algo"}, {"left_shuffle_by", "right_shuffle_by"})
     algorithm = uint(props["join_algo"])
     require(algorithm in {_MAP_JOIN, _GRACE_JOIN}, "unreviewed unstaged join algorithm")
-    require(fields["join_kind"] in {"Inner", "Left", "LeftSemi", "LeftOnly"} and fields["keys"]
-            and not fields["predicates"] and all(k["equal_nulls"] is False for k in fields["keys"]),
-            "unstaged join requires ordinary equijoin keys and no residual predicate")
+    require(fields["join_kind"] in {"Inner", "Left", "LeftSemi", "LeftOnly"} and fields["keys"],
+            "unstaged join requires a supported equijoin")
     pairs = [(string(k["left"]), string(k["right"])) for k in fields["keys"]]
     require(all(l in left and r in right and left[l][0] == right[r][0] and left[l][0] in INTEGER_TYPES | STRING_TYPES
                 for l, r in pairs), "unstaged join needs matching key representations")
@@ -29,18 +29,21 @@ def check_join(node, left, right):
         # AssignStage broadcasts the right side. Each preserved left occurrence
         # is on one task, with all matching right payloads available there.
         require(len(props) == 1, "unexpected shuffle assignment for a broadcast join")
-        return
-    # An absent vector defaults to the full join key. An explicitly empty
-    # vector eliminates that shuffle and needs evidence from the producer.
-    left_keys, right_keys = zip(*pairs)
-    if "left_shuffle_by" in props:
-        left_keys = tuple(map(string, array(props["left_shuffle_by"])))
-    if "right_shuffle_by" in props:
-        right_keys = tuple(map(string, array(props["right_shuffle_by"])))
-    # Hash propagation assigns one function to both incoming shuffles. Every
-    # matching pair must reach the same task at every position of the vector.
-    require(left_keys and len(left_keys) == len(right_keys) and set(zip(left_keys, right_keys)) <= set(pairs),
-            "unstaged join needs two aligned, nonempty shuffle keys")
+    else:
+        # An absent vector defaults to the full join key. An explicitly empty
+        # vector eliminates that shuffle and needs evidence from the producer.
+        left_keys, right_keys = zip(*pairs)
+        if "left_shuffle_by" in props:
+            left_keys = tuple(map(string, array(props["left_shuffle_by"])))
+        if "right_shuffle_by" in props:
+            right_keys = tuple(map(string, array(props["right_shuffle_by"])))
+        # Hash propagation assigns one function to both incoming shuffles. Every
+        # matching pair must reach the same task at every position of the vector.
+        require(left_keys and len(left_keys) == len(right_keys) and set(zip(left_keys, right_keys)) <= set(pairs),
+                "unstaged join needs two aligned, nonempty shuffle keys")
+    if fields["predicates"] or any(k["equal_nulls"] for k in fields["keys"]):
+        return "unstaged join requires ordinary equijoin keys and no residual predicate without BlockHashJoin selection"
+    return None
 
 
 def check_observation(snapshot, schemas):
@@ -75,5 +78,47 @@ def check_observation(snapshot, schemas):
         node = nodes[node.input]
     # Each complete sort-key tie must have the same visible row. This also
     # covers computed result columns that depend only on the sorted fields.
-    require(isinstance(node, Sort) and node.order and all(k.comparison is None for k in node.order)
-            and visible <= {k.column for k in node.order}, "unstaged join needs a sort determining the visible result")
+    require(isinstance(node, Sort) and node.order and all(k.comparison is None for k in node.order),
+            "unstaged join needs a sort determining the visible result")
+    order = {k.column for k in node.order}
+    require(visible <= order or _unique_order(snapshot, schemas, node.input, order),
+            "unstaged join needs a sort determining the visible result")
+
+
+def _unique_order(snapshot, schemas, target, order):
+    """Track a null-safe unique key up to the sort. The empty key means at most one row."""
+    tables, nodes, unique = snapshot.table_map(), snapshot.plan.node_map(), {}
+    for ident in schemas:
+        node = nodes[ident]
+        key = None
+        if isinstance(node, Scan):
+            table = tables[node.table]
+            columns = table.column_map()
+            names = {c.source: c.output for c in node.columns}
+            key = next((frozenset(names[c] for c in k.columns) for k in table.unique_keys if
+                        all(c in names and (not k.nulls_distinct or not columns[c].nullable) for c in k.columns)), None)
+        elif isinstance(node, (Filter, Sort)):
+            key = unique[node.input]
+        elif isinstance(node, Project):
+            key = _projected_key(unique[node.input], node)
+        elif isinstance(node, EmptySource):
+            key = frozenset()
+        elif isinstance(node, Aggregate):
+            key = _aggregate_unique_key(node) if node.keys else frozenset()
+        elif isinstance(node, Join):
+            left, right = unique[node.left], unique[node.right]
+            if node.kind in {"left_semi", "left_anti"}:
+                key = left
+            elif node.kind in {"right_semi", "right_anti"}:
+                key = right
+            elif schemas[node.left].keys().isdisjoint(schemas[node.right]):
+                # Each kept occurrence has at most one partner if the opposite
+                # equality columns cover a key. An outer miss emits it once.
+                if node.kind in {"left", "inner", "cross"} and right is not None and right <= {k.right for k in node.keys}:
+                    key = left
+                if key is None and node.kind in {"right", "inner", "cross"} and left is not None and left <= {k.left for k in node.keys}:
+                    key = right
+        if ident == target:
+            return key is not None and key <= order
+        unique[ident] = key
+    return False

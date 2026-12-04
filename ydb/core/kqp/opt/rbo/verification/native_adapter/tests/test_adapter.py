@@ -2033,9 +2033,82 @@ class SolverTest(unittest.TestCase):
         sort["fields"]["order"] = order[:1]
         with self.assertRaisesRegex(AdapterError, "visible result"):
             lower(f.raw)
+        table = f.raw["catalog"]["tables"][0]
+        table["unique_keys"] = [{"columns": ["k"], "nulls_distinct": True}]
+        lower(f.raw)
+        table["unique_keys"] = [{"columns": ["x"], "nulls_distinct": True}]
+        sort["fields"]["order"] = order[1:]
+        with self.assertRaisesRegex(AdapterError, "visible result"):
+            lower(f.raw)
+        table["unique_keys"][0]["nulls_distinct"] = False
+        lower(f.raw)
         sort["fields"]["order"] = order
         with self.assertRaisesRegex(AdapterError, "incomplete native Join"):
             Lowerer(f.raw, endpoint=True).run()
+
+    def test_unstaged_join_context_requires_a_native_certificate(self):
+        def fixture(folded):
+            f = Fixture(nullable=True)
+            threshold = next(n for n in f.expressions if n["content_hex"] == hx(">"))
+            threshold["children"][1] = f.literal(10) if folded else f.call("+", [f.literal(7), f.literal(3)], data_type())
+            join = f.wrap("Join", f.scope, {"join_kind": "LeftSemi", "preserve_input_order": False, "predicates": [],
+                          "keys": [{"left": "1", "right": "1", "equal_nulls": True}]}, extra_inputs=["o2"])
+            join.update(complete=False, physical_properties_present=True, unstaged_properties={"join_algo": 3})
+            f.raw["logical_complete"] = False
+            return f.raw, join
+
+        with tempfile.TemporaryDirectory() as directory:
+            before, after, anchor = (Path(directory) / n for n in ("before", "after", "anchor"))
+            original, _ = fixture(False)
+            changed, join = fixture(True)
+            before.write_text(json.dumps(original))
+            anchor.write_text(json.dumps(Fixture(nullable=True).raw))
+
+            def check(right, *extra, observation=anchor):
+                after.write_text(json.dumps(right))
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    main(["verify", str(before), str(after), "--observation", str(observation), "--solver", SOLVER, *extra])
+                return json.loads(output.getvalue())
+
+            receipt = check(original, "--row-bounds", "2", str(10**18))
+            self.assertEqual([r["proof_method"] for r in receipt["results"]], ["native_archive_identity"] * 2)
+            self.assertEqual(check(changed)["proof_method"], "native_expression_congruence")
+            self.assertEqual(check(original, "--diagnose-nonempty-output")["status"], "UNSUPPORTED")
+            self.assertEqual(check(original, observation=before)["status"], "UNSUPPORTED")
+            join["unstaged_properties"]["join_algo"] = 4
+            self.assertEqual(check(changed, "--search-scalar-witness")["status"], "UNSUPPORTED")
+            join["unstaged_properties"]["join_algo"] = 3
+            join["fields"]["keys"][0]["equal_nulls"] = False
+            self.assertEqual(check(changed)["status"], "UNSUPPORTED")
+            del original["operators"][-1]["unstaged_properties"]
+            before.write_text(json.dumps(original))
+            self.assertEqual(check(original)["status"], "UNSUPPORTED")
+
+    def test_unstaged_join_sort_key_needs_at_most_one_partner(self):
+        f = Fixture()
+        f.raw["catalog"]["tables"][0]["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
+        right = copy.deepcopy(f.raw["operators"][2])
+        right.update(id="right", type=row_type({"2": ("Int32", False), "3": ("Int32", False)}))
+        right["fields"]["columns"] = [{"id": "2", "column_hex": hx("k")}, {"id": "3", "column_hex": hx("x")}]
+        f.raw["registry"][2]["column_hex"] = hx("k")
+        f.raw["registry"].append({"id": "3", "alias_hex": hx("r"), "column_hex": hx("x")})
+        f.raw["operators"].append(right)
+        scope = f.scope | {"2": ("Int32", False), "3": ("Int32", False)}
+        fields = {"join_kind": "Inner", "preserve_input_order": False, "predicates": [],
+                  "keys": [{"left": "0", "right": "2", "equal_nulls": False}]}
+        join = f.wrap("Join", scope, fields, extra_inputs=["right"])
+        join.update(complete=False, physical_properties_present=True, unstaged_properties={"join_algo": 3})
+        f.raw["logical_complete"] = False
+        f.wrap("Sort", scope, {"phase": "Undefined", "order": [{"column": "0", "ascending": True, "nulls_first": True}]},
+               [{"role": "limit", "root": None}])
+        f.raw["operators"][0]["fields"]["columns"][1]["id"] = "2"
+        lower(f.raw)
+        # Two equal right.x values can join to one left row and expose two
+        # different right.k values within a terminal sort tie.
+        fields["keys"][0]["right"] = "3"
+        with self.assertRaisesRegex(AdapterError, "visible result"):
+            lower(f.raw)
 
     def test_union_multiplicity_and_grouping(self):
         fixture = Fixture()

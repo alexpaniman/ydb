@@ -136,6 +136,16 @@ verifier. The separate `native_archive_identity` method compares the SHA-256
 digests of already admitted before and after archives. A rule event can leave
 the entire program byte-identical.
 
+After cost-based optimization, an unstaged Join can already carry its
+algorithm and shuffle keys. New captures retain the values of those
+properties. The offline adapter checks the routes and whether the result
+can observe join visitation. If a checked join still depends on an
+unresolved implementation choice, `verify` can compare identical native
+programs or prove a closed constant fold in the same native context.
+Standalone lowering requires enough evidence to evaluate the plan. Older
+captures with only a physical-property presence flag report the missing
+join semantics. [Proof conditions](../TRUSTED_CORE.md#unstaged-cbo-joins)
+
 An ordered ColumnShard read records its direction and item limit in the
 execution archive. If its only consumer sorts the complete required integer
 primary key in the same direction, each shard can discard everything after
