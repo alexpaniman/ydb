@@ -1600,16 +1600,24 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 partition = frozenset(source.columns[k] for k in expr.partition_by or ())
                 order = tuple((source.columns[k.column], k.ascending, k.nulls_first, k.comparison) for k in expr.order_by or ())
                 argument = source.columns[expr.window_input] if expr.window_input is not None else None
-                if before_evaluation and source.max_rows >= 1 << 64 and expr.kind != "window_sum":
-                    # SUM has no count. AVG counts only present values in the
-                    # current partition, with a Uint64 accumulator.
-                    if expr.kind != "window_avg" or joined_row_bound(source, partition) >= 1 << 64:
-                        raise _OutsideAlgebra
+                whole_partition = expr.kind in {"window_sum", "window_avg"}
+                if before_evaluation and not whole_partition and source.max_rows >= 1 << 64:
+                    raise _OutsideAlgebra
                 if before_evaluation and expr.kind in {"window_sum", "window_avg", "window_rows_sum"}:
                     # A partition consumes a subset of the input bag. Group
                     # totals can share one absolute-sum bound over all groups.
                     bound = finite_sum_bound(source, node.input, expr.window_input)
+                    members = source.max_rows
+                    count_may_wrap = expr.kind == "window_avg" and members >= 1 << 64
+                    if whole_partition and bound is not None and (bound >= decimal.INF or count_may_wrap):
+                        # Only non-NULL arguments in this partition update the
+                        # accumulator. A unique nullable key with NULLs distinct
+                        # still needs evidence of presence on each contributing row.
+                        members = joined_row_bound(source, partition, nonnull=(argument,))
+                        bound = min(bound, members * finite_bound(source, node.input, expr.window_input))
                     if bound is None or bound >= decimal.INF:
+                        raise _OutsideAlgebra
+                    if expr.kind == "window_avg" and members >= 1 << 64:
                         raise _OutsideAlgebra
                 # ANSI Rank gives ties one rank. Whole-partition SUM and AVG
                 # depend only on this input bag and the current row's keys.
