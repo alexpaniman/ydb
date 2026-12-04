@@ -5,12 +5,15 @@ from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection,
+    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
     Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, solve
 from .test_join import SOLVER
+from .test_subplans import (
+    _correlated_scalar_snapshot, _exists_snapshot, _in_snapshot, _nested_scalar_in_snapshot, _scan_scalar_snapshot,
+)
 from .test_window_rank import _snapshot as rank_spec
 
 
@@ -235,6 +238,110 @@ class ProjectionCongruenceTest(unittest.TestCase):
         self.assertIsNone(proof(before, mutant))
         if SOLVER:
             for other, expected in ((after, "VERIFIED_BOUNDED"), (mutant, "COUNTEREXAMPLE")):
-                p = build_transformation_pair_problem(before, other, 2, 2000, observation_snapshot=before,
-                                                       boundary_observer=lambda *_: None)
+                p = build_transformation_pair_problem(
+                    before, other, 2, 2000, observation_snapshot=before, boundary_observer=lambda *_: None)
                 self.assertEqual(solve(p, SOLVER, 2, 2000).status, expected)
+
+    def test_subplan_roots_captures_and_consumers_survive_pruning(self):
+        for raw, scan_id in ((_scan_scalar_snapshot(), "sub_scan"), (_correlated_scalar_snapshot(), "outer_scan"),
+                             (_exists_snapshot(), "outer_scan"), (_in_snapshot(lookup_nullable=True), "inner_scan"),
+                             (_nested_scalar_in_snapshot(correlated=True), "scalar_scan")):
+            with self.subTest(scan=scan_id, bindings=len(raw["plan"]["subplans"])):
+                source = next(n for n in raw["plan"]["nodes"] if n["id"] == scan_id)
+                table = next(t for t in raw["schema"]["tables"] if t["name"] == source["table"])
+                table["columns"].append({"name": "spare", "type": "Int64", "nullable": False})
+                pruned = parse_snapshot(raw)
+                source["columns"].append({"source": "spare", "output": "unused"})
+                original = parse_snapshot(raw)
+                self.assertEqual(proof(original, pruned), "bag")
+                if SOLVER:
+                    p = build_transformation_pair_problem(original, pruned, 1, 2000, observation_snapshot=original,
+                                                          boundary_observer=lambda *_: None)
+                    self.assertEqual(solve(p, SOLVER, 1, 2000).status, "VERIFIED_BOUNDED")
+
+    def test_shared_scan_in_correlated_exists_uses_distinct_outer_and_inner_rows(self):
+        raw = _exists_snapshot()
+        nodes = raw["plan"]["nodes"]
+        nodes[1] = {"id": "inner_scan", "op": "project", "ordered": False, "input": "outer_scan",
+                    "columns": [{"output": "inner.x", "expression": {"kind": "column", "column": "outer.x"}}]}
+        descriptor = raw["plan"]["subplans"][0]
+        descriptor["predicate"]["kind"] = "lt"
+        before = parse_snapshot(raw)
+        nodes[0]["columns"].append({"source": "y", "output": "spare"})
+        self.assertEqual(proof(before, parse_snapshot(raw)), "bag")
+        predicate = descriptor["predicate"]
+        predicate["left"], predicate["right"] = predicate["right"], predicate["left"]
+        mutant = parse_snapshot(raw)
+        self.assertIsNone(proof(before, mutant))
+        if SOLVER:
+            p = build_transformation_pair_problem(before, mutant, 2, 3000, observation_snapshot=before)
+            self.assertEqual(solve(p, SOLVER, 2, 3000).status, "COUNTEREXAMPLE")
+
+    def test_changed_nested_capture_and_membership_output(self):
+        raw = _nested_scalar_in_snapshot(correlated=True)
+        s = raw["plan"]
+        before = parse_snapshot(raw)
+        s["nodes"][0]["columns"].append({"source": "spare", "output": "spare"})
+        raw["schema"]["tables"][0]["columns"].append({"name": "spare", "type": "Int32", "nullable": False})
+        # Both plans share the same catalog; only the second reads the spare field.
+        after = parse_snapshot(raw)
+        before = replace(before, tables=after.tables)
+        self.assertEqual(proof(before, after), "bag")
+
+        def check_mutant():
+            changed = parse_snapshot(raw)
+            self.assertIsNone(proof(before, changed))
+            if SOLVER:
+                p = build_transformation_pair_problem(before, changed, 1, 3000, observation_snapshot=before,
+                                                      boundary_observer=lambda *_: None)
+                self.assertEqual(solve(p, SOLVER, 1, 3000).status, "COUNTEREXAMPLE")
+
+        body = next(n for n in s["nodes"] if n["id"] == "scalar_filter")
+        a, b = body["predicate"]["args"]
+        a["left"], b["left"] = b["left"], a["left"]
+        check_mutant()
+        a["left"], b["left"] = b["left"], a["left"]
+        s["subplans"][0]["output"]["column"] = "inner.group"
+        check_mutant()
+
+    def test_moving_a_scalar_consumer_across_an_empty_filter_changes_errors(self):
+        before = parse_snapshot(_scan_scalar_snapshot())
+        source, consumer, scan = before.plan.nodes
+        discard = Filter("discard", consumer.id, literal("Bool", False))
+        early = replace(before, plan=replace(before.plan, nodes=(source, scan, consumer, discard), root=discard.id))
+        later = replace(before, plan=replace(before.plan, nodes=(source, scan, replace(discard, input=source.id),
+                                                                 replace(consumer, input=discard.id))))
+        self.assertIsNone(proof(early, later))
+        if SOLVER:
+            p = build_transformation_pair_problem(early, later, 2, 3000, observation_snapshot=early)
+            result = solve(p, SOLVER, 2, 3000)
+            self.assertEqual(result.status, "COUNTEREXAMPLE")
+            self.assertEqual(len(result.witness["A"]), 2)
+
+    def test_lateral_parameters_are_supplied_by_each_domain_row(self):
+        s = self.scan
+        read = project("inner", s.id, ("inner.v", "v"))
+        bind = OuterBind("bind", read.id, "parameter", "Uint64", False, "arg")
+        where = Filter("selected", bind.id, Expr("eq", (col("arg"), col("inner.v"))))
+        # The body also has a v. The domain owns the public v column.
+        body = project("body", where.id, ("v", "arg"), ("payload", "inner.v"))
+        apply = LateralApply("apply", s.id, body.id, ((bind.id, "n"),))
+        before = self.plan((s, read, bind, where, body, apply), ("payload", "v"))
+        rename = project("rename", s.id, ("v", "v"), ("key", "n"), ("other", "m"))
+
+        def candidate(key):
+            node = replace(apply, left=rename.id, bindings=((bind.id, key),))
+            return self.plan((s, read, bind, where, body, rename, node), ("payload", "v"))
+
+        self.assertEqual(proof(before, candidate("key")), "bag")
+        wrong = candidate("other")
+        self.assertIsNone(proof(before, wrong))
+        changed_domain = project("rename", s.id, ("v", "m"), ("key", "n"), ("other", "m"))
+        matched = candidate("key")
+        shadowed = self.plan((*matched.plan.nodes[:-2], changed_domain, matched.plan.nodes[-1]), ("payload", "v"))
+        self.assertIsNone(proof(before, shadowed))
+        if SOLVER:
+            for other, expected in ((matched, "VERIFIED_BOUNDED"), (wrong, "COUNTEREXAMPLE"), (shadowed, "COUNTEREXAMPLE")):
+                p = build_transformation_pair_problem(
+                    before, other, 2, 3000, observation_snapshot=before, boundary_observer=lambda *_: None)
+                self.assertEqual(solve(p, SOLVER, 2, 3000).status, expected)

@@ -4,8 +4,8 @@ from dataclasses import replace
 
 from .analysis import AnalysisError, analyze_validated
 from .ir import (
-    Aggregate, EmptySource, Expr, Filter, Join, Limit, Project, Scan, Sort, UnionAll, WINDOW_ROWS_KINDS,
-    _total_probe_expression, expression_columns, plan_node_inputs,
+    Aggregate, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
+    ScalarSubplan, Scan, Sort, UnionAll, WINDOW_ROWS_KINDS, _total_probe_expression, expression_columns, plan_node_inputs,
 )
 from .logical_congruence import _PURE
 from .types import STRING_TYPES
@@ -92,6 +92,7 @@ def _signature(context, intern):
     records = []
     layouts = []
     seen = {}
+    binding_ids = {}
     window_names = {}
     composite_joins = {}
     # A direct one-to-one copy of a live field forwards the original input
@@ -139,6 +140,32 @@ def _signature(context, intern):
         return field(("window", constructor, value, partition, keys, name),
                      value in partial or any(v in partial for v in partition) or any(v in partial for v, _ in keys))
 
+    def subplan_call(subplan, body, inputs, site):
+        stream, inner = body
+        binding = binding_ids.setdefault(subplan.binding, len(binding_ids))
+        captures = {name: inputs[name] for name in subplan.dependencies}
+        spec = (type(subplan), binding, stream, tuple(captures.items()))
+        if isinstance(subplan, ScalarSubplan):
+            result = subplan.output
+            return (*spec, inner[result.column], result.type, result.nullable)
+        predicate, element = None, None
+        if subplan.predicate is not None:
+            # One scan may supply both rows of a correlated membership test.
+            # Inner and outer references always inhabit different row scopes.
+            scope = {name: field(("outer value", site, binding, v), v in partial) for name, v in captures.items()}
+            scope.update({name: field(("inner value", site, binding, v), v in partial) for name, v in inner.items()})
+            predicate = scalar(subplan.predicate, scope)
+            if isinstance(subplan, InSubplan) and subplan.element is not None:
+                element = scalar(subplan.element, scope)
+        if isinstance(subplan, ExistsSubplan):
+            return (*spec, predicate)
+        if isinstance(subplan, InSubplan):
+            lookup, result = subplan.lookup, subplan.output
+            selected = ("field", inner[result.column]) if element is None else ("expression", element)
+            return (*spec, predicate, inputs[lookup.column], lookup.type, lookup.nullable,
+                    selected, result.type, result.nullable, subplan.nullable)
+        raise _OutsideProjectionProof
+
     def visit(key):
         nonlocal needed
         if key in seen:
@@ -146,8 +173,15 @@ def _signature(context, intern):
         node = context.nodes[key]
         children = [visit(k) for k in plan_node_inputs(node)]
         ports = tuple(stream for stream, _ in children)
+        subplans = context.subplans_by_consumer.get(key, ())
+        bodies = [visit(sub.root) for sub in subplans]
         site = len(records)
         inputs = children[0][1] if children else {}
+        # A scalar body can fail on its second row. Attach each invocation to
+        # this consumer even if it appears inside a conditional expression.
+        calls = tuple(subplan_call(sub, body, inputs, site) for sub, body in zip(subplans, bodies))
+        virtual = {sub.binding: field(("invocation", site, i), True) for i, sub in enumerate(subplans)}
+        scope = inputs | virtual if virtual else inputs
 
         if isinstance(node, EmptySource):
             spec, columns = (), {}
@@ -163,18 +197,21 @@ def _signature(context, intern):
             spec = (node.table, node.storage, predicate)
         elif isinstance(node, Project):
             columns, definitions, aliases, evaluation = {}, [], [], []
-            input_can_fail = not partial.isdisjoint(inputs.values())
+            input_can_fail = not partial.isdisjoint(scope.values())
             if needed is None and input_can_fail:
-                needed = _live_fields(context)
+                # Descriptor roots and correlated inputs are additional demand
+                # edges. Conservatively keep every partial lane in such plans.
+                has_captures = context.snapshot.plan.subplans or context.lateral_closed_inputs
+                needed = context.schemas if has_captures else _live_fields(context)
             for p in node.columns:
                 expr = p.expression
                 if node.logical_window and expr.kind in _WINDOWS:
                     value = window(expr, inputs)
                 else:
-                    value = scalar(expr, inputs)
+                    value = scalar(expr, scope)
                 count = inputs[p.require_at_most_one] if p.require_at_most_one is not None else None
                 checked = p.error_on_null or p.require_total or count is not None
-                if expr.kind == "column" and not checked:
+                if expr.kind == "column" and not checked and expr.column not in virtual:
                     columns[p.output] = value
                     aliases.append((p.output, expr.column))
                     if value in partial and p.output in needed[key]:
@@ -192,12 +229,25 @@ def _signature(context, intern):
                                         p.error_on_null, p.require_total, count))
                     evaluation.append(("define", i))
             layouts.append(tuple(aliases))
-            if not definitions and not node.logical_window and len(evaluation) == len(set(evaluation)):
+            if not definitions and not calls and not node.logical_window and len(evaluation) == len(set(evaluation)):
                 seen[key] = ports[0], columns
                 return seen[key]
             spec = (node.ordered, node.logical_window, tuple(definitions), tuple(evaluation))
         elif isinstance(node, Filter):
-            spec, columns = (scalar(node.predicate, inputs),), inputs
+            spec, columns = (scalar(node.predicate, scope),), inputs
+        elif isinstance(node, OuterBind):
+            spec = (node.dependency, node.type, node.nullable)
+            columns = inputs | {node.local_column: field(("formal", site), True)}
+        elif isinstance(node, LateralApply):
+            domain, body = (c for _, c in children)
+            # Each domain row invokes this body with these exact formal
+            # parameters. Closed input producers are shared across invocations.
+            bindings = tuple((seen[bind][0], domain[name]) for bind, name in node.bindings)
+            closed = tuple(seen[k][0] for k in context.lateral_closed_inputs[key])
+            spec = (bindings, closed)
+            # A same-named domain column wins in the result of a dependent join.
+            columns = {name: field(("apply field", site, side, v), v in partial)
+                       for side, source in enumerate((body, domain)) for name, v in source.items()}
         elif isinstance(node, Limit):
             spec, columns = (node.phase, node.count, node.offset, node.ensure_at_most_one), inputs
         elif isinstance(node, Sort):
@@ -238,13 +288,15 @@ def _signature(context, intern):
         else:
             raise _OutsideProjectionProof
 
-        records.append((type(node), ports, spec))
+        records.append((type(node), ports, ("with subplans", calls, spec) if calls else spec))
         seen[key] = site, columns
         return seen[key]
 
     stream, columns = visit(context.snapshot.plan.root)
+    if len(binding_ids) != len(context.snapshot.plan.subplans):
+        raise _OutsideProjectionProof
     outputs = tuple(columns[n] for n in context.snapshot.plan.output)
-    if composite_joins and not partial:
+    if composite_joins and not partial and not context.snapshot.plan.subplans:
         hidden = _order_hidden_by_sort(context)
         for site, key in composite_joins.items():
             if key in hidden:
@@ -258,7 +310,7 @@ def _signature(context, intern):
 def projected_observation(before, after):
     """Return the common observation when projected field computations match at their uses."""
     left, right = before.snapshot, after.snapshot
-    if (left.stage_graph is not None or right.stage_graph is not None or left.plan.subplans or right.plan.subplans
+    if (left.stage_graph is not None or right.stage_graph is not None
             or left.tables != right.tables or left.semantic_mode != right.semantic_mode
             or left.unordered_result != right.unordered_result or before.output_schema != after.output_schema
             or left.plan == right.plan):
