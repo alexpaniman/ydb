@@ -2362,3 +2362,35 @@ two at 10¹⁸. The three MAX endpoints exposed a limitation in the verifier's
 correlated scalar predicate model. Four other endpoints reached the row
 construction limit at the larger bound. These generated inputs yielded no
 optimizer counterexamples.
+
+### Correlated predicates over distinct parameter tuples
+
+The nine generated queries above all proved at 10¹⁸ rows per table using
+their saved native Initial and Final plans. Fresh verifier processes
+reproduced the nine proofs in a median of 0.78 seconds including startup.
+The row-level SMT encoding independently proved every endpoint with one and
+two rows per table. In nine negative controls the final plan stayed fixed
+while the initial correlation predicate changed. The mutations switched
+equality to inequality, OR to AND, or a strict range to an inclusive range.
+Each produced a witness with one row in each input table.
+
+| Comparison set | Total | Proofs at two rows | Proofs at 10¹⁸ rows |
+|---|---:|---:|---:|
+| Generated logical rule boundaries | 184 | 184 | 178 |
+| Individual rule corpus | 1,727 | 1,606 | 1,496 |
+| Benchmark stages | 886 | 847 | 745 |
+
+The six remaining large-bound generated comparisons cover scalar subplan
+inlining and pushing a dependent join through an aggregate, in the three
+MAX queries. In the individual-rule corpus, 105 were unsupported and 16
+inconclusive at two rows. At the large bound, 231 were unsupported.
+The portable runner reproduced the 18 newly proved individual and
+generated rule pairs at their largest newly proved bound with matching
+input, verifier and solver digests.
+
+TPC-DS Q45 gained a large-bound stage proof for `Inline in/exists subplans`.
+Its standalone portable replay took 1.02 seconds at 10¹⁸. The three
+previously reproduced TPC-DS filter-pushdown counterexamples persisted.
+The 386 original whole-query endpoint results matched the previous run,
+including 372 proofs at one million rows and 364 at 10¹⁸. All checks
+in this comparison used saved native plans.
