@@ -2805,3 +2805,46 @@ potentially multirow closed scalars with keyless MIN and removing the native
 count guards made seven of the eleven pairs admit a structural proof at
 10¹⁸. Those seven comparisons cover modified plans. Their original
 success-versus-error obligations remain open.
+
+### Grouped lookups over the original scalar parameter domain
+
+The Decorrelation stage of TPC-DS Q6 proves at two, one million and
+10¹⁸ rows per table. Its incoming plan computes the average item price
+separately for every category supplied by the outer query. The next
+plan groups items once and looks up the average by category. The verifier
+retains the original outer relation and its shared date scalar, including
+the cardinality check. The same SQL query still has a success-versus-error
+witness at the earlier filter-pushdown stage.
+
+The proof checks which inner key determines each bound parameter on
+every arm of the filter. It retains the full predicate, checks aggregate
+visitation independence even for groups no outer row requests, and
+restores one result per outer row. COUNT on an empty group returns zero.
+An empty AVG returns NULL. For Q6, the Decimal(7,2) inputs fit the
+Decimal(35,2) accumulator throughout the stated bounds. The same proof
+covers TPC-H Q2's correlated minimum supply cost at 10¹⁸.
+
+Two-row SMT checks with the structural proofs disabled cover duplicate
+outer rows and nullable two-column keys with ordinary and null-safe
+equality. Dropping a lookup key, changing whether NULL matches, and
+returning one for an empty count each produced a counterexample. A
+separate nullable-string example checks errors in the parameter domain.
+Suppressing its failing row produced a one-row-bound witness.
+
+At 2⁶⁴−1 rows per table, the verifier still certifies the Q6 pair. At
+2⁶⁴, its Decimal AVG could wrap the Uint64 count and the verifier declines
+that proof. Q2's MIN still proves at the larger bound. In alternating
+single-CPU runs with two rows per table, Q6 went from UNKNOWN in 1.60 s
+to a proof in 1.04 s. Q2 went from a 2.13 s row-SMT proof to a 0.93 s
+structural proof. Times include process startup and are medians of two
+runs per case and revision.
+
+With explicit calendar assumptions, the ten remaining scalar-guard stage
+pairs all proved on the original plans at two rows per table. Q6 and Q54
+used the dependency `d_year,d_moy → d_month_seq`, and Q14's second result
+used `d_year,d_moy,d_dom → d_date_sk`. For Q58 this check bounded the
+date table at one row. With the same restrictions and 10¹⁸ as the default
+bound, all three Q14 and three Q58 stages proved, as did Q6's first
+logical rewrite. Q6's scalar inlining and Q54's scalar inlining and
+first logical rewrite still exceeded the explicit construction budget.
+The unrestricted benchmark totals exclude all ten conditional checks.

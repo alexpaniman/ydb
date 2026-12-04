@@ -49,6 +49,10 @@ def correlated_bag_observation(before, after, row_bound):
     for form in scalar_domain_lookups(before, after, row_bound):
         if projected_observation(form, after, require_layout_change=False) is not None:
             return "bag"
+    if any(isinstance(n, LateralApply) for n in before.snapshot.plan.nodes):
+        form = _grouped_lateral_lookups(before, row_bound)
+        if form is not None and projected_observation(form, after, require_layout_change=False) is not None:
+            return "bag"
     left = _expand_lateral_joins(before)
     right = _expand_lateral_joins(after)
     if left is not before or right is not after:
@@ -77,15 +81,15 @@ def _bind_inner(expr, keys):
     return replace(expr, args=tuple(_bind_inner(a, keys) for a in expr.args)) if expr.args else expr
 
 
-def _inner_group_key(predicate, local, inner_schema, outer_type):
-    """Every disjunct must match this parameter to the same ordinary inner key."""
+def _inner_group_key(predicate, local, inner_schema, outer_type, *, allow_null_safe=False):
+    """Every disjunct must match this parameter to the same inner key."""
     common = None
     for branch in _disjuncts(predicate):
         terms = [t for t in _conjuncts(branch) if local in expression_columns(t)]
         if len(terms) != 1:
             return None
         term, = terms
-        if (term.kind != "eq" or term.null_safe or len(term.args) != 2 or
+        if (term.kind != "eq" or (term.null_safe and not allow_null_safe) or len(term.args) != 2 or
                 any(a.kind != "column" for a in term.args)):
             return None
         key = next((a.column for a in term.args if a.column != local), None)
@@ -182,14 +186,14 @@ def _fresh_names(validated):
     return fresh
 
 
-def _bag_consumer(node, *, checked_counts=False):
+def _bag_consumer(node, *, checked_counts=False, total=_total_probe_expression):
     if isinstance(node, Project):
         return not node.logical_window and all(
-            _total_probe_expression(c.expression) and not c.error_on_null
+            total(c.expression) and not c.error_on_null
             and not c.require_total and (checked_counts or c.require_at_most_one is None) for c in node.columns
         )
     if isinstance(node, (Join, Filter)):
-        return _total_probe_expression(node.predicate)
+        return total(node.predicate)
     if isinstance(node, Sort):
         return node.phase == "undefined" and node.limit is None
     if isinstance(node, Aggregate):
@@ -198,7 +202,7 @@ def _bag_consumer(node, *, checked_counts=False):
     return isinstance(node, UnionAll)
 
 
-def _bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=None):
+def _bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=None, total=_total_probe_expression):
     # Every consumer of a replaced relation must tolerate a change in row
     # visitation. A single LIMIT, window or checked projection on any path
     # can expose it, including on a second use of a shared relation.
@@ -212,7 +216,7 @@ def _bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=
             if isinstance(node, Aggregate) and stable_group is not None:
                 carries_bag = node.phase == "undefined" and stable_group(ident)
             else:
-                carries_bag = _bag_consumer(node, checked_counts=checked_counts)
+                carries_bag = _bag_consumer(node, checked_counts=checked_counts, total=total)
         for child in plan_node_inputs(node):
             safe[child] = safe.get(child, True) and carries_bag
     return safe
@@ -499,6 +503,89 @@ def folded_boolean_probes(before, after, row_bound):
             continue
 
 
+def _grouped_lateral_lookup(apply, nodes, schemas, fresh):
+    """Replace per-row scalar aggregation by a lookup in the grouped inner bag."""
+    outputs, group = _projects(nodes, nodes[apply.right])
+    if not _scalar_group(group):
+        return None
+    inputs, where = _projects(nodes, nodes[group.input])
+    if not isinstance(where, Filter) or not _bag_consumer(where):
+        return None
+    inputs, outputs = tuple(inputs), tuple(outputs)
+    if not all(_bag_consumer(p) for p in (*inputs, *outputs)):
+        return None
+    if not isinstance(nodes[where.input], OuterBind):
+        return None
+    parsed = _lateral_body(apply, where, nodes)
+    if parsed is None:
+        return None
+    inner, local, _ = parsed
+    params = tuple(local.values())
+    if len(set(params)) != len(params):
+        return None
+    outer = nodes[apply.left]
+    # A DISTINCT domain has already evaluated every parameter as a grouping
+    # key. Preserve that very producer, including its shared inputs and errors.
+    # Otherwise require a total outer bag before changing when its keys are read.
+    if not (isinstance(outer, Aggregate) and outer.phase == "undefined" and not outer.distinct_all
+            and not outer.aggregates and set(params) == set(outer.keys)) and not _closed_probe_input(outer.id, nodes, {}):
+        return None
+    outer_schema, inner_schema = schemas[outer.id], schemas[inner.id]
+    compares = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL}
+    if any(outer_schema[d].type not in compares or outer_schema[d].integral_avg_rank for d in params):
+        return None
+    source_keys = tuple(_inner_group_key(where.predicate, name, inner_schema, outer_schema[d].type, allow_null_safe=True)
+                        for name, d in local.items())
+    if None in source_keys:
+        return None
+    # Each surviving inner row determines its own tuple of parameter values.
+    # Retain the predicate. A NULL group survives exactly the disjuncts
+    # that accept NULL, and the restoring join matches it to a NULL parameter.
+    keys = tuple(fresh("inner_key") for _ in params)
+    steps = _filtered_parameter_rows(replace(where, id=fresh("matching")),
+                                     (replace(p, id=fresh("values")) for p in inputs), inner_schema, inner.id,
+                                     dict(zip(local, source_keys)), keys, fresh)
+    grouped = _grouped_aggregate(replace(group, id=fresh("by_key")), steps[-1].id, keys, schemas[group.input])
+    steps.extend(_restore_lateral_groups(apply, schemas, grouped, zip(params, keys), outputs, fresh))
+    return steps, grouped.id
+
+
+def _grouped_lateral_lookups(validated, row_bound):
+    from .projection_congruence import _total_at_site
+    snapshot = validated.snapshot
+    if snapshot.stage_graph or snapshot.semantic_mode or snapshot.plan.subplans:
+        return None
+    try:
+        context = analyze_validated(validated)
+    except AnalysisError:
+        return None
+    nodes = context.nodes
+    stable = order_independent_groups(context, row_bound, 4 * len(nodes))
+    safe = _bag_observed_nodes(validated, nodes, stable_group=stable, total=_total_at_site)
+    fresh = _fresh_names(validated)
+    rewritten = dict(nodes)
+    groups = []
+    for key, node in nodes.items():
+        if isinstance(node, LateralApply) and safe.get(key):
+            change = _grouped_lateral_lookup(node, nodes, context.schemas, fresh)
+            if change is not None:
+                steps, group = change
+                rewritten.update((n.id, n) for n in steps)
+                groups.append(group)
+    if not groups:
+        return None
+    try:
+        form = ValidatedPlan(_form(snapshot, rewritten, _plan_descendants(rewritten, snapshot.plan.root), ()))
+        # The decorrelated plan can visit a group no outer row asks for.
+        # Prove totality and visitation independence on the entire new input.
+        stable = order_independent_groups(analyze_validated(form), row_bound, 4 * len(form.schemas))
+        if all(g in form.schemas and stable(g) for g in groups):
+            return form
+    except (AnalysisError, SnapshotError):
+        pass
+    return None
+
+
 def _expand_lateral_joins(validated):
     snapshot = validated.snapshot
     plan = snapshot.plan
@@ -599,18 +686,24 @@ def _lateral_aggregate(apply, nodes, schemas, fresh):
     steps.append(Project(fresh("bindings"), steps[-1].id, inner_fields + bound + carry, False))
     _carry_lateral_fields(steps, body, carry, fresh)
     grouped = _grouped_aggregate(replace(group, id=fresh("group")), steps[-1].id, keys, schemas[group.input])
+    outputs = tuple(output_projects)
+    if not all(_bag_consumer(p) for p in outputs):
+        return ()
+    steps.extend(_restore_lateral_groups(apply, schemas, grouped, parameters.items(), outputs, fresh))
+    return steps
+
+
+def _restore_lateral_groups(apply, schemas, grouped, parameters, output_projects, fresh):
     # Preserve the left row even when the right projections reuse its field
     # names. LateralApply exposes the left value for a colliding output name.
-    outer_names = {d: fresh("outer") for d in outer_schema}
-    saved = Project(fresh("left_rows"), outer.id, tuple(_projection(a, d) for d, a in outer_names.items()), False)
-    match = tuple(JoinKey(outer_names[d], k, True) for d, k in parameters.items())
-    steps.extend((grouped, saved, Join(fresh("restore"), saved.id, grouped.id, "left", match, _TRUE)))
+    outer_names = {d: fresh("outer") for d in schemas[apply.left]}
+    saved = Project(fresh("left_rows"), apply.left, tuple(_projection(a, d) for d, a in outer_names.items()), False)
+    match = tuple(JoinKey(outer_names[d], k, True) for d, k in parameters)
+    steps = [grouped, saved, Join(fresh("restore"), saved.id, grouped.id, "left", match, _TRUE)]
     outer_fields = tuple(_projection(a, a) for a in outer_names.values())
-    if any(t.function == "count" for t in group.aggregates):
-        steps.append(Project(fresh("defaults"), steps[-1].id, _empty_group_columns(group.aggregates, outer_fields), False))
+    if any(t.function == "count" for t in grouped.aggregates):
+        steps.append(Project(fresh("defaults"), steps[-1].id, _empty_group_columns(grouped.aggregates, outer_fields), False))
     for node in output_projects:
-        if not _bag_consumer(node):
-            return ()
         steps.append(replace(node, id=fresh("result"), input=steps[-1].id, columns=node.columns + outer_fields))
     result = tuple(_projection(d, outer_names.get(d, d)) for d in schemas[apply.id])
     steps.append(Project(apply.id, steps[-1].id, result, False))

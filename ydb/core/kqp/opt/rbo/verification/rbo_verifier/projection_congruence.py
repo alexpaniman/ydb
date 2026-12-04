@@ -10,7 +10,7 @@ from .ir import (
     _total_probe_expression, expression_columns, plan_node_inputs,
 )
 from .logical_congruence import _PURE, input_cardinality_bound, proven_observation
-from .types import STRING_TYPES, is_decimal_type
+from .types import STRING_TYPES
 
 
 _WINDOWS = {"window_sum", "window_avg"} | WINDOW_RANKING_KINDS | WINDOW_ROWS_KINDS
@@ -21,12 +21,9 @@ class _OutsideProjectionProof(Exception):
 
 
 def _total_at_site(expr):
-    if expr.kind == "void" or _total_probe_expression(expr):
-        return True
     # Native Decimal arithmetic returns NULL or an in-band result, including
     # infinity and NaN. Only reuse it when evaluating its operands is total.
-    return (expr.kind in {"add", "sub", "mul", "div"} and expr.result_type is not None
-            and is_decimal_type(expr.result_type) and all(_total_probe_expression(arg) for arg in expr.args))
+    return expr.kind == "void" or _total_probe_expression(expr, decimal_arithmetic=True)
 
 
 def _live_fields(context):
