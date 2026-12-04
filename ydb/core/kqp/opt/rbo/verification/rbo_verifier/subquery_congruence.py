@@ -5,7 +5,7 @@ from itertools import chain, count
 
 from .analysis import AnalysisError, ValidatedPlan, _project_effects, analyze_validated
 from .ir import (
-    Aggregate, AggregateTrait, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection,
+    Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
     _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs, query_parameters,
 )
@@ -20,7 +20,7 @@ _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 def subquery_observation(before, after, after_schemas, row_bound):
     """Compare an equivalent relational form under the total bag algebra."""
     for form in chain(grouped_scalar_filters(before), restricted_membership(before), domain_exists_probes(before),
-                      membership_values(before, row_bound)):
+                      membership_values(before, row_bound), _inline_sibling_probes(before, after, row_bound)):
         try:
             schemas = ValidatedPlan(form).schemas
         except SnapshotError:
@@ -744,13 +744,86 @@ def restricted_membership(validated):
     yield replace(snapshot, plan=replace(plan, nodes=(*plan.nodes, eligible, project, domain, members), subplans=(descriptor,)))
 
 
-def membership_values(validated, row_bound):
+def _closed_boolean_input(validated, root, nodes, consumers):
+    """A repeatable bag, including the counted and joined results of earlier Boolean lookups."""
+    for ident in _plan_descendants(nodes, root):
+        node = nodes[ident]
+        if ident in consumers:
+            return False
+        if isinstance(node, Aggregate):
+            if (node.phase != "undefined" or node.distinct_all
+                    or any(validated.schemas[node.input][k].type not in INTEGER_TYPES | STRING_TYPES | {BOOL} for k in node.keys)
+                    or any(t.function != "count" or t.distinct or t.unwrap or t.state is not None for t in node.aggregates)):
+                return False
+        elif isinstance(node, Scan):
+            if node.pushed_limit is not None or node.predicate and not _total_probe_expression(node.predicate):
+                return False
+        elif not isinstance(node, EmptySource) and not (isinstance(node, (Project, Filter, Join, UnionAll)) and _bag_consumer(node)):
+            return False
+    return True
+
+
+def _inlined_probe(validated, sub, nodes, fresh, *, drop_binding=False):
+    snapshot = validated.snapshot
+    remaining = tuple(s for s in snapshot.plan.subplans if s != sub)
+    if drop_binding:
+        # A virtual value expires at its Filter. A physical column carrying
+        # the same name must not shadow a field on a later join's other port.
+        site, = sub.consumers
+        filtered = replace(nodes[site], id=fresh("filter"))
+        nodes[filtered.id] = filtered
+        nodes[site] = Project(site, filtered.id, tuple(_projection(k, k) for k in validated.schemas[site]), False)
+        remaining = tuple(replace(s, consumers=(filtered.id,)) if s.consumers == (site,) else s for s in remaining)
+    keep = _plan_descendants(nodes, snapshot.plan.root)
+    for sibling in remaining:
+        keep |= _plan_descendants(nodes, sibling.root)
+    return _form(snapshot, nodes, keep, remaining)
+
+
+def _inline_sibling_probes(validated, after, row_bound):
+    """Inline independent, total Boolean calls in their captured order at one consumer."""
+    plan = validated.snapshot.plan
+    if len(plan.subplans) < 2 or validated.snapshot.semantic_mode or validated.snapshot.stage_graph:
+        return
+    nodes = plan.node_map()
+    sites = {c for s in plan.subplans for c in s.consumers}
+    if len(sites) != 1:
+        return
+    # A semijoin can reduce the rows reaching a sibling. A partial or
+    # invocation-dependent sibling cannot move across that filter.
+    for sub in plan.subplans:
+        if (not isinstance(sub, (InSubplan, ExistsSubplan)) or sub.bound_body
+                or not _closed_boolean_input(validated, sub.root, nodes, sites)
+                or sub.predicate and not _total_probe_expression(sub.predicate)
+                or isinstance(sub, InSubplan) and sub.element and not _total_probe_expression(sub.element)):
+            return
+    survivors = {s.binding for s in after.plan.subplans}
+    for selected in plan.subplans:
+        if selected.binding in survivors:
+            continue
+        sub = next(s for s in validated.snapshot.plan.subplans if s.binding == selected.binding)
+        forms = (membership_values(validated, row_bound, sub) if isinstance(sub, InSubplan)
+                 else domain_exists_probes(validated, sub))
+        form = next(forms, None)
+        if form is None:
+            # The algebra can compare a surviving call with its target form
+            # directly, for example EXISTS with COUNT over a nonempty prefix.
+            continue
+        try:
+            validated = ValidatedPlan(form)
+        except SnapshotError:
+            return
+    if len(validated.snapshot.plan.subplans) < len(plan.subplans):
+        yield validated.snapshot
+
+
+def membership_values(validated, row_bound, sub=None):
     """Compute SQL membership as a marker per match and NULL evidence per parameter tuple."""
     snapshot = validated.snapshot
     plan = snapshot.plan
-    if snapshot.stage_graph or snapshot.semantic_mode or len(plan.subplans) != 1:
+    if snapshot.stage_graph or snapshot.semantic_mode or sub is None and len(plan.subplans) != 1:
         return
-    sub, = plan.subplans
+    sub = sub or plan.subplans[0]
     if (not isinstance(sub, InSubplan) or sub.bound_body or len(sub.consumers) != 1
             or sub.lookup.type != sub.output.type or sub.lookup.type not in INTEGER_TYPES | STRING_TYPES
             or not sub.nullable and (sub.output.nullable or sub.lookup.nullable)
@@ -759,9 +832,11 @@ def membership_values(validated, row_bound):
         return
     nodes = plan.node_map()
     consumer = nodes[sub.consumers[0]]
+    sites = {c for s in plan.subplans for c in s.consumers}
     if (not isinstance(consumer, (Filter, Project)) or not _bag_consumer(consumer)
             or not _bag_observed_nodes(validated, nodes)[consumer.id]
-            or not _closed_probe_input(consumer.input, nodes, {}) or not _closed_probe_input(sub.root, nodes, {})):
+            or not _closed_boolean_input(validated, consumer.input, nodes, sites)
+            or not _closed_boolean_input(validated, sub.root, nodes, sites)):
         return
     outer = validated.schemas[consumer.input]
     needle = sub.lookup.column
@@ -769,15 +844,6 @@ def membership_values(validated, row_bound):
     if (not set(sub.dependencies).isdisjoint(validated.schemas[sub.root])
             or any(outer[k].type not in INTEGER_TYPES | STRING_TYPES for k in parameters)):
         return
-    if sub.nullable:
-        # Even with correlations, a parameter tuple sees at most the original
-        # inner rows. The NULL test below compares two exact Uint64 counts.
-        body_nodes = _plan_descendants(nodes, sub.root)
-        body = replace(snapshot, plan=replace(plan, root=sub.root, output=tuple(validated.schemas[sub.root]), subplans=(),
-                                              nodes=tuple(n for n in plan.nodes if n.id in body_nodes)))
-        maximum = input_cardinality_bound(body, sub.root, row_bound, validated.schemas)
-        if maximum is None or maximum >= 1 << 64:
-            return
 
     def col(name):
         return Expr("column", column=name)
@@ -811,6 +877,29 @@ def membership_values(validated, row_bound):
         match_keys = (JoinKey(needle, key),)
         steps.extend((matches, hits))
         counted, groups = sub.root, ()
+
+    if isinstance(consumer, Filter):
+        terms = _conjuncts(consumer.predicate)
+        uses = [term for term in terms if sub.binding in expression_columns(term)]
+        if uses == [col(sub.binding)] or not sub.nullable and uses == [Expr("not", (col(sub.binding),))]:
+            # A positive conjunct accepts only TRUE. Even for a nullable
+            # membership, ordinary equality on the member implements this
+            # test without a NULL count. Negation requires two-valued IN.
+            side = items.id if sub.dependencies else matches.id
+            probe = Join(fresh("probe"), consumer.input, side, "left_semi" if uses[0].kind == "column" else "left_anti",
+                         match_keys, _TRUE)
+            filtered = replace(consumer, input=probe.id, predicate=_and([t for t in terms if t != uses[0]]))
+            yield _inlined_probe(validated, sub, nodes | {n.id: n for n in (*steps, probe, filtered)}, fresh)
+
+    if sub.nullable:
+        # Even with correlations, a parameter tuple sees at most the original
+        # inner rows. The NULL test below compares two exact Uint64 counts.
+        body_nodes = _plan_descendants(nodes, sub.root)
+        body = replace(snapshot, plan=replace(plan, root=sub.root, output=tuple(validated.schemas[sub.root]), subplans=(),
+                                              nodes=tuple(n for n in plan.nodes if n.id in body_nodes)))
+        maximum = input_cardinality_bound(body, sub.root, row_bound, validated.schemas)
+        if maximum is None or maximum >= 1 << 64:
+            return
 
     marker = fresh("matched")
     marked = Project(fresh("mark"), hits.id, (*(_projection(k, k) for k in hits.keys), Projection(marker, _TRUE)), False)
@@ -853,24 +942,26 @@ def membership_values(validated, row_bound):
     bound = Project(fresh("membership"), source, (*(_projection(k, k) for k in outer), Projection(sub.binding, result)), False)
     steps.extend((bound, replace(consumer, input=bound.id)))
     candidate = nodes | {n.id: n for n in steps}
-    yield _form(snapshot, candidate, _plan_descendants(candidate, plan.root), ())
+    yield _inlined_probe(validated, sub, candidate, fresh, drop_binding=isinstance(consumer, Filter))
 
 
-def domain_exists_probes(validated):
+def domain_exists_probes(validated, sub=None):
     """Reattach existence from one copy of each actual tuple of outer parameters."""
     snapshot = validated.snapshot
     plan = snapshot.plan
-    if snapshot.stage_graph or snapshot.semantic_mode or len(plan.subplans) != 1:
+    if snapshot.stage_graph or snapshot.semantic_mode or sub is None and len(plan.subplans) != 1:
         return
-    sub, = plan.subplans
+    sub = sub or plan.subplans[0]
     if (not isinstance(sub, ExistsSubplan) or sub.predicate is None or not sub.dependencies or len(sub.consumers) != 1
             or not _total_probe_expression(sub.predicate)):
         return
     nodes = plan.node_map()
     consumer = nodes[sub.consumers[0]]
-    if not isinstance(consumer, (Filter, Project)) or not _bag_consumer(consumer):
+    if (not isinstance(consumer, (Filter, Project)) or not _bag_consumer(consumer)
+            or not _bag_observed_nodes(validated, nodes).get(consumer.id)):
         return
-    if not (_closed_probe_input(consumer.input, nodes, {}) and _closed_probe_input(sub.root, nodes, {})):
+    sites = {c for s in plan.subplans for c in s.consumers}
+    if not (_closed_boolean_input(validated, consumer.input, nodes, sites) and _closed_boolean_input(validated, sub.root, nodes, sites)):
         return
     columns = validated.schemas[consumer.input]
     if any(columns[d].type not in INTEGER_TYPES | STRING_TYPES for d in sub.dependencies):
@@ -893,8 +984,6 @@ def domain_exists_probes(validated):
                       attach_keys, _TRUE)
         steps.extend((attach, replace(consumer, input=attach.id, predicate=_and([t for t in terms if t != uses[0]]))))
     else:
-        if not _bag_observed_nodes(validated, nodes)[consumer.id]:
-            return
         # A distinct set of matches lets each original occurrence reattach
         # exactly once. Only the required TRUE marker becomes NULL on misses.
         grouped = Aggregate(fresh("hits"), matched.id, keys, (), "undefined", False)
@@ -905,7 +994,7 @@ def domain_exists_probes(validated):
         probe = Project(fresh("probe"), attach.id, (*(_projection(k, k) for k in columns), Projection(sub.binding, hit)), False)
         steps.extend((grouped, marked, attach, probe, replace(consumer, input=probe.id)))
     candidate = nodes | {n.id: n for n in steps}
-    yield _form(snapshot, candidate, _plan_descendants(candidate, plan.root), ())
+    yield _inlined_probe(validated, sub, candidate, fresh, drop_binding=isinstance(consumer, Filter) and attach.kind == "left")
 
 
 def singleton_scalar_lookups(validated, row_bound):

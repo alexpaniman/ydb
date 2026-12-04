@@ -24,7 +24,8 @@ from .types import (
 )
 from .ir import (
     Aggregate, AggregateTrait, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project,
-    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _closed_probe_input, _conjuncts, _disjuncts, _plan_descendants, checked_concat_corridor, expression_columns, has_bound_body,
+    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _closed_probe_input, _conjuncts, _disjuncts,
+    _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns, has_bound_body,
 )
 
 
@@ -480,12 +481,19 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     singleton_counts = set()
     scalar_errors = set()
     bindings = defaultdict(list)
+    virtual_sites = {c for s in snapshot.plan.subplans for c in s.consumers}
     for subplan in snapshot.plan.subplans:
         if has_bound_body(subplan):
             raise _OutsideAlgebra
         # A projected scalar can be shared across many outer rows. Its value
         # must be deterministic before replacing the binding with a product.
-        consumers = (Project, Filter) if before_evaluation and isinstance(subplan, ScalarSubplan) else (Filter,)
+        consumers = (Filter,)
+        if before_evaluation and (isinstance(subplan, ScalarSubplan) or (
+                any(isinstance(nodes[c], Project) for c in subplan.consumers)
+                and _closed_probe_input(subplan.root, nodes, virtual_sites)
+                and (subplan.predicate is None or _total_probe_expression(subplan.predicate))
+                and (not isinstance(subplan, InSubplan) or subplan.element is None or _total_probe_expression(subplan.element)))):
+            consumers = (Project, Filter)
         if any(not isinstance(nodes[c], consumers) for c in subplan.consumers):
             raise _OutsideAlgebra
         for consumer in subplan.consumers:
@@ -516,6 +524,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     equality_types = {}
     deduplications = {}
     markers = {}
+    count_presence = {}
+    empty_count_tests = {}
     required_values = set()
     stored_text = {}
     byte_sources = {}
@@ -856,6 +866,19 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         return total(source.columns[name], bound)
 
     def call(expr, args, input_schema=None):
+        if expr.kind == "not" and args[0] in empty_count_tests:
+            return empty_count_tests[args[0]]
+        if count_presence and expr.kind in {"eq", "gt", "lt"} and not expr.null_safe:
+            value, zero = args if args[0] in count_presence else args[::-1]
+            literal = literals.get(zero)
+            if value in count_presence and literal and literal.result_type in INTEGER_TYPES and literal.value == 0:
+                present = count_presence[value]
+                if expr.kind == "eq":
+                    empty = call(Expr("not"), (present,))
+                    empty_count_tests[empty] = present
+                    return empty
+                if expr.kind == ("gt" if value == args[0] else "lt"):
+                    return present
         if before_evaluation and expr.kind in {"eq", "lt", "lte", "gt", "gte"} and not expr.null_safe:
             left, right = args
             if left in literals and right not in literals:
@@ -1670,10 +1693,34 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 if schemas is not None:
                     owners.update({value: (join, schemas[node.id][name].type) for name, value in projected.items()
                                    if schemas[node.id][name].type in INTEGER_TYPES})
-        elif isinstance(node, Aggregate) and node.phase == "undefined":
-            if fold_counts:
+        elif isinstance(node, Aggregate) and node.phase in {"undefined", "final"}:
+            if fold_counts and node.phase == "undefined":
                 node = _count_before_deduplication(node, nodes)
+            counts_rows = (before_evaluation and schemas is not None and not node.keys and not node.distinct_all
+                           and node.aggregates and all(t.function == "count" and not t.distinct and not t.unwrap and t.state is None
+                                                       and not schemas[node.input][t.input].nullable for t in node.aggregates))
+            if node.phase == "final" and not counts_rows:
+                raise _OutsideAlgebra
             source = visit(node.input)
+            if counts_rows and source.limit is not None and source.limit[1] is None:
+                prefix = nodes[node.input]
+                while (isinstance(prefix, Project) and not prefix.logical_window and prefix.id not in bindings
+                       and all(_total_probe_expression(c.expression) and not c.error_on_null and not c.require_total
+                               and c.require_at_most_one is None for c in prefix.columns)):
+                    prefix = nodes[prefix.input]
+                if (isinstance(prefix, Limit) and prefix.offset is None and not prefix.ensure_at_most_one
+                        and prefix.count.kind == "literal" and 0 < prefix.count.value < 2**64
+                        and _closed_probe_input(prefix.input, nodes, virtual_sites)):
+                    # Every retained row contributes exactly one. A global
+                    # COUNT returns one row even when the prefix is empty.
+                    domain = replace(source, limit=None)
+                    size = intern(("capped row count", domain.bag(), prefix.count.value))
+                    count_presence[size] = exists(domain, frozenset())
+                    integral_magnitudes[size] = prefix.count.value
+                    required_values.add(size)
+                    return _Rows(frozenset(), frozenset(), {t.output: size for t in node.aggregates}, 1, exactly_one=True)
+            if node.phase != "undefined":
+                raise _OutsideAlgebra
             if before_evaluation:
                 source = replace(source, max_rows=product_bound(source))
             keys = frozenset(source.columns[key] for key in node.keys)
