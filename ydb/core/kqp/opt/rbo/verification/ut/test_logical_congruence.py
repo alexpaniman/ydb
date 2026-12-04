@@ -1151,6 +1151,26 @@ class LogicalCongruenceTest(unittest.TestCase):
                                        schemas=(plan.schemas, plan.schemas), preserve_scan_order=False)
             self.assertEqual(proof, expected)
 
+    def test_partition_key_bounds_the_decimal_accumulator_on_wide_tables(self):
+        raw = window_sum_spec()
+        table, = raw["schema"]["tables"]
+        table["columns"][2]["type"] = "Decimal(35,2)"
+        scan, _, window = raw["plan"]["nodes"]
+        window.update(op="logical_window", input=scan["id"], columns=[
+            {"output": c["output"], "expression": {"kind": "column", "column": c["output"]}} for c in scan["columns"]])
+        expr = {"kind": "window_avg", "type": "Decimal(35,2)", "nullable": True, "partition_by": ["item"], "input": "amount"}
+        window["columns"].append({"output": "result", "expression": expr})
+        raw["plan"].update(nodes=[scan, window], output=["item", "result"])
+        for fn in ("window_sum", "window_avg"):
+            expr["kind"] = fn
+            for optional_key, nulls_distinct, expected in ((False, True, "bag"), (True, False, "bag"), (True, True, None)):
+                table["columns"][1]["nullable"] = optional_key
+                table["unique_keys"] = [{"columns": ["item"], "nulls_distinct": nulls_distinct}]
+                plan = ValidatedPlan(parse_snapshot(raw))
+                proof = proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True, row_bound=10**30,
+                                           schemas=(plan.schemas, plan.schemas))
+                self.assertEqual(proof, expected)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_partition_aggregate_join_preserves_duplicates_and_null_groups(self):
         raw = window_sum_spec()
@@ -1176,7 +1196,7 @@ class LogicalCongruenceTest(unittest.TestCase):
             for label, group, attachment, status in (
                 ("same", partition, join, "VERIFIED_BOUNDED"),
                 ("opposite port", partition, replace(join, left=join.right, right=join.left,
-                    keys=(JoinKey("r.class", "class", equal_nulls=True),)), "VERIFIED_BOUNDED"),
+                                                     keys=(JoinKey("r.class", "class", equal_nulls=True),)), "VERIFIED_BOUNDED"),
                 ("lose NULL class", partition, replace(join, keys=(replace(key, equal_nulls=False),)), "COUNTEREXAMPLE"),
                 ("other partition", partition, replace(join, keys=(replace(key, left="item"),)), "COUNTEREXAMPLE"),
                 ("incomplete key", replace(partition, keys=("r.class", "r.item")), join, "COUNTEREXAMPLE"),
