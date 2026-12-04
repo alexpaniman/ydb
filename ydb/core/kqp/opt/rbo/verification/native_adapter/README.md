@@ -109,6 +109,13 @@ match the same key pairs in a different order when every path to the result
 reaches a full sort through row-wise operations, joins or RANK. A selector
 or an order-sensitive aggregate before that sort prevents this deduction.
 
+The `logical_sort_limit_congruence` proof compares a logical TopSort
+with the row kernel's two operations, a private full sort followed by
+an ordered LIMIT. It checks every sort key, direction, NULL placement,
+comparison mode and count. The comparison retains shared operators,
+the position of checked computations, and the original bag or sequence
+observation. It applies to undefined logical phases.
+
 For scalar, EXISTS and IN subqueries, the proof compares the body, each
 captured field and the consumer that demands the result. A dependent join
 must invoke the same body for each domain row with corresponding parameters

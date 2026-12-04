@@ -6,10 +6,12 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
-    Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, parse_snapshot,
+    ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table, UnionAll, UnionInput, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, solve
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
+    build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
+)
 from .test_join import SOLVER
 from .test_subplans import (
     _correlated_scalar_snapshot, _exists_snapshot, _in_snapshot, _nested_scalar_in_snapshot, _scan_scalar_snapshot,
@@ -40,6 +42,50 @@ class ProjectionCongruenceTest(unittest.TestCase):
 
     def plan(self, nodes, output):
         return Snapshot((self.table,), Plan(tuple(nodes), nodes[-1].id, tuple(output), ()))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_logical_top_sort_is_one_private_sort_and_one_ordered_limit(self):
+        def check(left, right, matches):
+            observed = projected_observation(ValidatedPlan(left), ValidatedPlan(right), require_layout_change=False, expand_top_sort=True)
+            self.assertEqual(observed is not None, matches)
+            raw = build_logical_kernel_problem_for_tests(left, right, 2, 10000)
+            self.assertIsNone(raw.proof_method)
+            self.assertEqual(solve(raw, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED" if matches else "COUNTEREXAMPLE")
+
+        s = self.scan
+        one = literal("Uint64", 1)
+        full = Sort("sorted", s.id, (SortOrder("m", True, False),), None, "undefined")
+        take = Limit("take", full.id, one, None, "undefined")
+        top = replace(full, id="top", limit=one)
+        before = self.plan((s, full, take), ("v",))
+        after = self.plan((s, top), ("v",))
+        check(before, after, True)
+        check(self.plan((s, full, replace(take, offset=one)), ("v",)), after, False)
+        check(before, self.plan((s, replace(top, limit=literal("Uint64", 0))), ("v",)), False)
+        check(before, self.plan((s, replace(top, order=(SortOrder("m", False, False),))), ("v",)), False)
+
+        # Both consumers of one prefix see the same tied row. Separate
+        # logical TopSort occurrences can pick two different rows.
+        both = UnionAll("both", (UnionInput(take.id, ("v",)), UnionInput(take.id, ("v",))), ("v",), False)
+        reused = self.plan((s, full, take, both), ("v",))
+        same = replace(both, inputs=(UnionInput(top.id, ("v",)), UnionInput(top.id, ("v",))))
+        check(reused, self.plan((s, top, same), ("v",)), True)
+        other = replace(top, id="other")
+        independent = replace(same, inputs=(same.inputs[0], UnionInput(other.id, ("v",))))
+        check(reused, self.plan((s, top, other, independent), ("v",)), False)
+
+        # Moving a scalar lookup across the cutoff can raise a cardinality
+        # error for an outer row which the original LIMIT discards.
+        lookup = replace(s, id="lookup", columns=(ScanColumn("n", "x"),))
+        bind = OuterBind("bind", lookup.id, "v", "Uint64", False, output="outer")
+        matches = Filter("matches", bind.id, Expr("lte", (col("x"), col("outer"))))
+        checked = Project("checked", take.id, (Projection("value", col("$lookup")), Projection("m", col("m"))), False)
+        sub = ScalarSubplan("$lookup", matches.id, SubplanOutput("x", "Uint64", False), (checked.id,), ("v",))
+        late = self.plan((s, lookup, bind, matches, full, take, checked), ("value",))
+        early = self.plan((s, lookup, bind, matches, replace(checked, input=s.id), replace(top, input=checked.id)), ("value",))
+        check(replace(late, plan=replace(late.plan, subplans=(sub,))),
+              replace(early, plan=replace(early.plan, subplans=(sub,))), False)
+
 
     def test_checked_field_demand_is_paired_at_the_original_site(self):
         s = self.scan
