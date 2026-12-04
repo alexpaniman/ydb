@@ -14,7 +14,7 @@ _GRACE_JOIN = 4
 _EXACT_TYPES = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL, "Void"}
 
 
-def check_join(node, left, right):
+def check_join(node, left, right, join_settings):
     """Discharge the two input routes from the pre-stage CBO assignment."""
     props, fields = node["unstaged_properties"], node["fields"]
     keys(props, {"join_algo"}, {"left_shuffle_by", "right_shuffle_by"})
@@ -41,8 +41,13 @@ def check_join(node, left, right):
         # matching pair must reach the same task at every position of the vector.
         require(left_keys and len(left_keys) == len(right_keys) and set(zip(left_keys, right_keys)) <= set(pairs),
                 "unstaged join needs two aligned, nonempty shuffle keys")
-    if fields["predicates"] or any(k["equal_nulls"] for k in fields["keys"]):
-        return "unstaged join requires ordinary equijoin keys and no residual predicate without BlockHashJoin selection"
+    if fields["predicates"]:
+        return "unstaged join residual predicate evaluation is unreviewed"
+    # FinalizeJoinPhysicalProps selects the block implementation for every
+    # admitted algorithm and kind when this setting is enabled. The physical
+    # builder accepts these scalar key types and passes EqualNulls by ordinal.
+    if any(k["equal_nulls"] for k in fields["keys"]) and not join_settings.get("use_block_hash_join"):
+        return "unstaged null-equal join requires an enabled BlockHashJoin setting"
     return None
 
 

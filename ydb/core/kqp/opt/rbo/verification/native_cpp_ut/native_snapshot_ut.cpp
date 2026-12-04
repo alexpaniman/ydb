@@ -3239,11 +3239,16 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
         const auto capture = [&] { return Parse(ExportNativeStructureSnapshotV1(root, f.Rbo, &catalog.Catalog)); };
         UNIT_ASSERT(!capture()["operators"][1].Has("unstaged_properties"));
+        UNIT_ASSERT(!capture().Has("join_settings"));
         join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        f.Config->UseBlockHashJoin = false;
+        UNIT_ASSERT(!capture()["join_settings"]["use_block_hash_join"].GetBooleanSafe());
+        f.Config->UseBlockHashJoin = true;
         join->Props.LeftShuffleBy = TOrderedIUs<>{};
         join->Props.RightShuffleBy = TOrderedIUs<>{f.Key};
         join->Props.UseBlockHashJoin = false;
         const auto raw = capture();
+        UNIT_ASSERT(raw["join_settings"]["use_block_hash_join"].GetBooleanSafe());
         UNIT_ASSERT(!raw["logical_complete"].GetBooleanSafe());
         const auto& op = raw["operators"][1];
         UNIT_ASSERT(op["physical_properties_present"].GetBooleanSafe());

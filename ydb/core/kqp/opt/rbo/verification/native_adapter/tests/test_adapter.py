@@ -2027,7 +2027,7 @@ class SolverTest(unittest.TestCase):
             lower(f.raw)
         join["unstaged_properties"] = {"join_algo": 3}
         join["fields"]["keys"][0]["equal_nulls"] = True
-        with self.assertRaisesRegex(AdapterError, "ordinary equijoin"):
+        with self.assertRaisesRegex(AdapterError, "enabled BlockHashJoin"):
             lower(f.raw)
         join["fields"]["keys"][0]["equal_nulls"] = False
         sort["fields"]["order"] = order[:1]
@@ -2045,6 +2045,37 @@ class SolverTest(unittest.TestCase):
         sort["fields"]["order"] = order
         with self.assertRaisesRegex(AdapterError, "incomplete native Join"):
             Lowerer(f.raw, endpoint=True).run()
+
+    def test_unstaged_null_equal_keys_need_the_captured_setting(self):
+        f = Fixture(nullable=True)
+        # Keep rows with NULL x available to both sides of the self semijoin.
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(lambda arg: f.call(
+            ">", [f.member(arg, "0"), f.literal(10)], data_type("Bool")), data_type("Bool"))
+        keys = [{"left": k, "right": k, "equal_nulls": k == "1"} for k in f.scope]
+        join = f.wrap("Join", f.scope, {"join_kind": "LeftSemi", "predicates": [], "keys": keys,
+                      "preserve_input_order": False}, extra_inputs=["o2"])
+        f.wrap("Sort", f.scope, {"phase": "Undefined", "order": [
+            {"column": k, "ascending": True, "nulls_first": True} for k in f.scope]}, [{"role": "limit", "root": None}])
+        before = copy.deepcopy(f.raw)
+        f.raw["logical_complete"] = False
+        join.update(complete=False, physical_properties_present=True, unstaged_properties={"join_algo": 3})
+        f.raw["join_settings"] = {"use_block_hash_join": True}
+        for algo in (3, 4):
+            join["unstaged_properties"]["join_algo"] = algo
+            self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+            keys[0]["equal_nulls"], keys[1]["equal_nulls"] = True, False
+            self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
+            keys[0]["equal_nulls"], keys[1]["equal_nulls"] = False, True
+        f.raw["join_settings"]["use_block_hash_join"] = False
+        with self.assertRaisesRegex(AdapterError, "enabled BlockHashJoin"):
+            lower(f.raw)
+        for setting in ({"use_block_hash_join": 1}, {}, {"use_block_hash_join": True, "other": True}):
+            f.raw["join_settings"] = setting
+            with self.assertRaises(AdapterError):
+                lower(f.raw)
+        before["join_settings"] = {"use_block_hash_join": True}
+        with self.assertRaisesRegex(AdapterError, "unstaged join algorithm"):
+            lower(before)
 
     def test_unstaged_join_context_requires_a_native_certificate(self):
         def fixture(folded):
