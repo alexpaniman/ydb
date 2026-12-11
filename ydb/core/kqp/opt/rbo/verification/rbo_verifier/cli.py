@@ -466,6 +466,10 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             )
             return 0, verdict
         result = solve(problem, options.solver, bound, options.timeout_ms)
+        if result.status == "VERIFIED_BOUNDED" and problem.proof_method is None:
+            # Structural certificates and reduced obligations name their method
+            # at construction. The general path proves the bounded mismatch UNSAT.
+            observation_metadata["proof_method"] = "smt"
     except _ConstructionTimeout as error:
         verdict = _scoped({
             "status": "UNKNOWN", "reason": str(error), "phase": "construction",

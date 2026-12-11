@@ -1329,6 +1329,26 @@ class SolverTest(unittest.TestCase):
         self.assertEqual((rc, result["status"]), (2, "UNKNOWN"))
         self.assertEqual([a["status"] for a in result["attempts"]], ["UNSAT", "UNKNOWN"])
 
+    def test_native_smt_proof_reports_its_method_only_on_success(self):
+        fixture = Fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            before, after = (Path(directory) / name for name in ("before", "after"))
+            before.write_text(json.dumps(fixture.raw))
+            after.write_text(json.dumps(fixture.drop_filter()))
+            args = ["verify", str(before), str(after), "--observation", str(before),
+                    "--solver", SOLVER, "--row-bounds", "1", "0"]
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([*args, "--integer-range", "T.x=11..13"]), 0)
+            direct, implied = json.loads(output.getvalue())["results"]
+            self.assertEqual((direct["proof_method"], implied["proof_method"]), ("smt", "smt"))
+            self.assertEqual(implied["implied_by_row_bound"], 1)
+
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main(args), 1)
+            mismatch = json.loads(output.getvalue())["results"][0]
+            self.assertEqual(mismatch["status"], "COUNTEREXAMPLE")
+            self.assertNotIn("proof_method", mismatch)
+
     def test_integer_range_applies_to_present_values_and_preserves_nulls(self):
         from rbo_verifier.bounds import resolve_table_bounds
 
