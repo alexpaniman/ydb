@@ -22,6 +22,7 @@ from .ir import (
     INTEGRAL_AVG_RANK_COMPARISON,
     Join,
     Limit,
+    NativeContextBoundary,
     Project,
     ResultObservation,
     Scan,
@@ -426,6 +427,23 @@ def _row_local_table(snapshot: Snapshot) -> str | None:
     if (isinstance(node, Scan) and node.pushed_limit is None and not snapshot.table_map()[node.table].derived_from
             and (node.predicate is None or _total_probe_expression(node.predicate))):
         return node.table
+    return None
+
+
+def native_context_requirement(boundary: NativeContextBoundary, row_bound: RowBound) -> str | None:
+    """Check the adapter's remaining obligations afresh for this row domain."""
+    from .logical_congruence import input_cardinality_bound
+
+    if not boundary.group_bounds:
+        return boundary.reason
+    snapshot = boundary.snapshot
+    schemas = ValidatedPlan(snapshot).schemas
+    for limit in boundary.group_bounds:
+        maximum = input_cardinality_bound(snapshot, limit.input, row_bound, schemas, group_columns=limit.keys)
+        if maximum is None or maximum > limit.maximum:
+            group = f" per key {limit.keys}" if limit.keys else ""
+            return (f"{boundary.reason} (cannot establish a maximum of {limit.maximum} "
+                    f"rows{group} at {limit.input})")
     return None
 
 

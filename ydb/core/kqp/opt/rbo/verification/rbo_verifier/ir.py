@@ -562,11 +562,25 @@ class Snapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class RequiredGroupBound:
+    """Upper bound needed on input occurrences per null-safe key."""
+
+    input: str
+    keys: tuple[str, ...]
+    maximum: int
+
+
+@dataclass(frozen=True, slots=True)
 class NativeContextBoundary:
-    """A checked native interface whose rows cannot be evaluated independently."""
+    """Require a contextual proof unless all specified group bounds are proved.
+
+    An empty tuple means the boundary always requires native context.
+    These obligations come only from the adapter, never from serialized IR.
+    """
 
     snapshot: Snapshot
     reason: str
+    group_bounds: tuple[RequiredGroupBound, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

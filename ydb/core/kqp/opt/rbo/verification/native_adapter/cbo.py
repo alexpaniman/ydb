@@ -1,9 +1,11 @@
 """When an unstaged CBO join implements the observed logical result."""
 
-from rbo_verifier.ir import (
-    Aggregate, EmptySource, Filter, Join, Project, Scan, Sort, UnionAll, _total_probe_expression, expression_columns,
-)
 from rbo_verifier import keys as key_facts
+from rbo_verifier.group_cardinality import single_position_partition
+from rbo_verifier.ir import (
+    Aggregate, EmptySource, Filter, Join, Project, RequiredGroupBound, Scan, Sort, UnionAll,
+    _total_probe_expression, expression_columns,
+)
 from rbo_verifier.types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 
 from .archive import array, keys, require, string, uint
@@ -51,29 +53,24 @@ def check_join(node, left, right, join_settings):
     return None
 
 
-def check_observation(snapshot, schemas):
-    """The join may change row visitation. Prove that the whole result is fixed by its bag."""
+def observation_requirements(snapshot, schemas) -> tuple[RequiredGroupBound, ...]:
+    """Check visit-order independence and return any remaining scalar guard obligations."""
     require(not snapshot.plan.subplans, "unstaged join observation has subplan demand")
     require(all(c.type in _EXACT_TYPES for schema in schemas.values() for c in schema.values()),
             "unstaged join observation has an unreviewed scalar carrier")
     nodes = snapshot.plan.node_map()
     unique = _unique_keys(snapshot, schemas)
+    required = []
     for node in nodes.values():
         if isinstance(node, Project) and node.logical_window:
             admitted = _ranking_bag(node, schemas[node.input], unique[node.input])
         elif isinstance(node, Project):
-            counts = {p.require_at_most_one for p in node.columns if p.require_at_most_one is not None}
+            limit = _scalar_guard_requirement(node, nodes, unique)
+            if limit is not None:
+                required.append(limit)
             admitted = all(
                 (p.expression.kind == "void" or _total_probe_expression(p.expression))
                 and not p.error_on_null and not p.require_total for p in node.columns)
-            if counts:
-                # The actual count used by every guard must come from a group
-                # with at most one input. A COUNT of a nullable field may be zero.
-                group = nodes[node.input]
-                admitted = (admitted and isinstance(group, Aggregate) and group.phase == "undefined"
-                            and unique[group.input] is not None and unique[group.input] <= set(group.keys)
-                            and counts <= {t.output for t in group.aggregates if t.function == "count"
-                                           and t.state is None and not t.unwrap})
         elif isinstance(node, (Join, Filter)):
             admitted = _total_probe_expression(node.predicate)
         elif isinstance(node, Scan):
@@ -86,8 +83,33 @@ def check_observation(snapshot, schemas):
             admitted = isinstance(node, (EmptySource, UnionAll))
         require(admitted, f"unstaged join observation depends on unreviewed evaluation at {node.id}")
 
-    visible = set(snapshot.plan.output)
-    node = nodes[snapshot.plan.root]
+    _check_visible_order(snapshot.plan, nodes, unique)
+    return tuple(dict.fromkeys(required))
+
+
+def _scalar_guard_requirement(node, nodes, unique):
+    """Every guard must test an actual COUNT on at most one input row."""
+    counts = {p.require_at_most_one for p in node.columns if p.require_at_most_one is not None}
+    if not counts:
+        return None
+    group = nodes[node.input]
+    require(isinstance(group, Aggregate) and group.phase == "undefined"
+            and counts <= {t.output for t in group.aggregates if t.function == "count"
+                           and t.state is None and not t.unwrap},
+            f"unstaged join observation depends on unreviewed evaluation at {node.id}")
+    if unique[group.input] is not None and unique[group.input] <= set(group.keys):
+        return None
+    selected = single_position_partition(group, nodes)
+    if selected is not None:
+        # A position is unique only if the partition counter cannot wrap.
+        source, partition = selected
+        return RequiredGroupBound(source, partition, (1 << 64) - 1)
+    return RequiredGroupBound(group.input, group.keys, 1)
+
+
+def _check_visible_order(plan, nodes, unique):
+    visible = set(plan.output)
+    node = nodes[plan.root]
     while isinstance(node, Filter) or isinstance(node, Project) and not node.logical_window:
         if isinstance(node, Project):
             visible = {name for p in node.columns if p.output in visible for name in expression_columns(p.expression)}

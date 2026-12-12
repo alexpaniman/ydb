@@ -1226,14 +1226,16 @@ class Lowerer:
                 (name in names and not c.nullable and expected[name] == (c.type, True))
                 for name, c in columns.items()), f"{node_id} native output annotation differs from semantic operator output")
         if self.unstaged_joins:
+            required = ()
             if self.unstaged_obligation is None:
                 try:
-                    cbo.check_observation(validated, inferred)
+                    required = cbo.observation_requirements(validated, inferred)
                 except AdapterError as error:
                     self.unstaged_obligation = str(error)
-            if self.unstaged_obligation is not None:
-                require(parsed and allow_native_context, self.unstaged_obligation)
-                return NativeContextBoundary(validated, self.unstaged_obligation)
+            if self.unstaged_obligation is not None or required:
+                reason = self.unstaged_obligation or "unstaged join has unreviewed evaluation of a scalar COUNT guard"
+                require(parsed and allow_native_context, reason)
+                return NativeContextBoundary(validated, reason, required)
         return validated if parsed else snapshot
 
 
