@@ -1804,6 +1804,19 @@ class SmtTest(unittest.TestCase):
         self.assertIs(smt.forall((), body), body)
         self.assertIs(smt.exists((), body), body)
 
+    def test_instantiate_choices_is_simultaneous_typed_and_bounded(self):
+        x, y = smt.symbol("x", smt.INT), smt.symbol("y", smt.INT)
+        body = smt.lt(smt.symbol("x", smt.INT), y)
+        self.assertEqual(smt.instantiate_choices(body, {x: y, y: x}), smt.lt(y, x))
+        self.assertEqual(smt.instantiate_choices(body, {x: smt.add(x, y), y: smt.ZERO}),
+                         smt.lt(smt.add(x, y), smt.ZERO))
+        self.assertIsNone(smt.instantiate_choices(body, {x: y}, max_nodes=2))
+        self.assertIsNone(smt.instantiate_choices(smt.exists((y,), body), {x: y}))
+        self.assertIsNone(smt.instantiate_choices(smt.forall((x,), body), {x: y}))
+        for invalid in ({smt.ONE: y}, {x: smt.TRUE}, {body: smt.ZERO}):
+            with self.assertRaises(smt.SmtError):
+                smt.instantiate_choices(body, invalid)
+
     def test_binary_exists_expands_the_named_symbol_only_and_declines_shadowing(self):
         x, y = smt.symbol("x", smt.INT), smt.symbol("y", smt.INT)
         body = smt.eq(smt.symbol("x", smt.INT), y)

@@ -11,7 +11,7 @@ import re
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Iterator, Sequence, TypeAlias
+from typing import Callable, Iterable, Iterator, Mapping, Sequence, TypeAlias
 
 from .string_order import MAX_REPRESENTATIVES, StringOrderUniverse
 
@@ -33,6 +33,8 @@ _MAX_RENDERED_SCOPE_ENTRIES = 4096
 _MIN_SCOPE_CACHE_DAG_NODES = 65_536
 # One substitution makes at most two copies of each dependent node.
 _MAX_BINARY_SUBSTITUTION_NODES = 512
+# Limit the additional DAG built by an optional schedule proof.
+_MAX_CHOICE_SUBSTITUTION_NODES = 65_536
 
 
 class SmtError(ValueError):
@@ -793,38 +795,52 @@ def exists(variables: Sequence[Term], body: Term) -> Term:
     return _quantifier("exists", variables, body)
 
 
-def binary_exists(variable: Term, body: Term) -> Term | None:
-    """Return body[0] OR body[1] for a tiny quantifier-free predicate.
+def instantiate_choices(
+    body: Term,
+    replacements: Mapping[Term, Term],
+    *,
+    max_nodes: int = _MAX_CHOICE_SUBSTITUTION_NODES,
+) -> Term | None:
+    """Simultaneously substitute integer symbols in a quantifier-free predicate.
 
-    The domain here is exactly {0, 1}. The caller decides when that domain
-    applies. Decline nested binders instead of substituting under a shadow.
+    Replacement terms are inserted as-is. Even a guess involving another
+    choice denotes a value in the original environment. Decline binders
+    to avoid capture and shadowing. Preserve sharing in the input DAG.
     """
-    _require(variable, INT)
     _require(body, BOOL)
-    if variable.operation != "symbol":
-        raise SmtError("binary choice must be a named integer")
+    for variable, value in replacements.items():
+        _require(variable, INT)
+        _require(value, INT)
+        if variable.operation != "symbol" or variable.arguments:
+            raise SmtError("choice must be a named integer")
     pending = [body]
-    instances = {id(variable): (ZERO, ONE)}
+    instances: dict[int, Term] = {}
     while pending:
         term = pending[-1]
         if id(term) in instances:
             pending.pop()
             continue
-        if len(pending) + len(instances) > _MAX_BINARY_SUBSTITUTION_NODES or term.operation in {"exists", "forall"}:
+        if len(pending) + len(instances) > max_nodes or term.operation in {"exists", "forall"}:
             return None
-        if term == variable:
-            instances[id(term)] = ZERO, ONE
+        if term.operation == "symbol":
+            instances[id(term)] = replacements.get(term, term)
             continue
         missing = [a for a in term.arguments if id(a) not in instances]
         if missing:
             pending.extend(missing)
             continue
-        pair = []
-        for i in (0, 1):
-            args = tuple(instances[id(a)][i] for a in term.arguments)
-            pair.append(term if args == term.arguments else Term(term.sort, term.operation, args, term.atom))
-        instances[id(term)] = tuple(pair)
-    return or_(*instances[id(body)])
+        args = tuple(instances[id(a)] for a in term.arguments)
+        instances[id(term)] = term if args == term.arguments else Term(term.sort, term.operation, args, term.atom)
+    return instances[id(body)]
+
+
+def binary_exists(variable: Term, body: Term) -> Term | None:
+    """Return body[0] OR body[1] when the caller guarantees a binary domain."""
+    zero = instantiate_choices(body, {variable: ZERO}, max_nodes=_MAX_BINARY_SUBSTITUTION_NODES)
+    if zero is None:
+        return None
+    one = instantiate_choices(body, {variable: ONE}, max_nodes=_MAX_BINARY_SUBSTITUTION_NODES)
+    return None if one is None else or_(zero, one)
 
 
 def _quantifier(operation: str, variables: Sequence[Term], body: Term) -> Term:

@@ -74,6 +74,44 @@ def _unmatched(source, target, equality):
         yield smt.and_(outcome.enabled, smt.not_(matches))
 
 
+def _candidate_failure(outcome: Outcome) -> MismatchBranch | None:
+    """A guessed execution must satisfy all original guards and choice ranges."""
+    candidates = {c.term: c.candidate for c in outcome.choices if c.candidate is not None}
+    if not candidates or len(candidates) != len(outcome.choices):
+        return None
+    feasible = smt.instantiate_choices(outcome.enabled, candidates)
+    if feasible is None:
+        return None
+    return MismatchBranch("candidate_schedule_disabled", smt.not_(feasible))
+
+
+def _matched_schedules(left: Outcome, right: Outcome, equal: smt.Term) -> tuple[MismatchBranch, ...]:
+    """Prove equality by a bijection of choices and one legal execution.
+
+    Both vectors have distinct, disjoint symbols with audited bounds. Rename
+    the right vector to the left one. For every possible vector, enabledness
+    must coincide and the complete observations must agree when enabled.
+    This proves both inclusions, even if different vectors give different
+    results. Separately exhibit one enabled vector for every legal input.
+
+    This is only sufficient. A different pairing or witness may work, so
+    SAT on either test must fall back to the original language comparison.
+    """
+    if tuple(c.bound for c in left.choices) != tuple(c.bound for c in right.choices):
+        return ()
+    failure = _candidate_failure(left)
+    if failure is None:
+        return ()
+    rename = {b.term: a.term for a, b in zip(left.choices, right.choices, strict=True)}
+    differs = smt.instantiate_choices(smt.or_(
+        smt.not_(smt.eq(left.enabled, right.enabled)),
+        smt.and_(left.enabled, smt.not_(equal)),
+    ), rename)
+    if differs is None:
+        return ()
+    return MismatchBranch("matched_schedules_differ", differs), failure
+
+
 def language_mismatch(
     left: tuple[Outcome, ...],
     right: tuple[Outcome, ...],
@@ -116,14 +154,25 @@ def language_mismatch(
         MismatchBranch(f"{name}_outcome_{i}_unmatched", smt.and_(enabled, predicate))
         for name, side in unmatched for i, predicate in enumerate(side)
     )
-    if (len(left) == len(right) == 1 and equality[0][0] != smt.TRUE
-            and (left[0].choices or right[0].choices)):
-        # If both plans can execute and all pairs agree, both languages
-        # contain the same single observation. When one plan has no choices,
-        # equality also implies this property. Only then is SAT conclusive.
-        differs = smt.and_(enabled, smt.not_(equality[0][0]))
-        checks = (MismatchBranch("some_schedule_pair_differs", differs), *empty)
-        if left[0].choices and right[0].choices:
-            return FamilyMismatch(counterexample, branches, sufficient_proof=checks)
-        return FamilyMismatch(counterexample, branches, preferred_branches=checks)
-    return FamilyMismatch(counterexample, branches)
+    if len(left) != 1 or len(right) != 1 or not (left[0].choices or right[0].choices):
+        return FamilyMismatch(counterexample, branches)
+
+    # If both plans can execute and all pairs agree, both languages contain
+    # the same single observation. Only with a deterministic side is this
+    # also necessary, so only then can a differing pair supply a witness.
+    a, b = left[0], right[0]
+    same = equality[0][0]
+    differs = MismatchBranch("some_schedule_pair_differs", smt.and_(enabled, smt.not_(same)))
+    checks = (differs, *empty)
+    if a.choices and b.choices:
+        matched = _matched_schedules(a, b, same)
+        if not matched and same != smt.TRUE:
+            matched = checks
+        return FamilyMismatch(counterexample, branches, sufficient_proof=matched)
+
+    # Keep the exact portfolio for fallback. In the stronger test only
+    # the nondeterministic side needs a candidate execution.
+    varying, fixed_empty = (a, empty[1]) if a.choices else (b, empty[0])
+    failure = _candidate_failure(varying)
+    sufficient = (failure, fixed_empty, differs) if failure is not None else ()
+    return FamilyMismatch(counterexample, branches, preferred_branches=checks, sufficient_proof=sufficient)
