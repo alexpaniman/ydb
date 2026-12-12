@@ -104,9 +104,9 @@ def main(arguments=None):
             result = report(options.corpus, options.runs)
         elif options.command == "sweep":
             from .sweep import sweep
+            limits = Limits(rows=options.rows, solver_ms=options.solver_ms, construction_ms=60000, wall_seconds=240)
             result = sweep(options.corpora, options.output, options.solver,
-                           Limits(rows=options.rows, solver_ms=options.solver_ms), options.workers,
-                           options.minimum_proof_percent)
+                           limits, options.workers, options.minimum_proof_percent)
         elif options.command == "mutate":
             from .mutations import run_mutations
             result = run_mutations(options.output, options.solver, root=options.corpus, rule=options.rule,

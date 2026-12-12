@@ -80,7 +80,8 @@ python3 -m offline sweep "$corpora"/{subqueries,joins,aggregation,functions} \
 Each worker runs the serial guard below. The default is one worker.
 `sweep.json` records every suite and the combined counts. Per-suite
 `report.json` files link to the individual receipts. By default the sweep
-checks two rows with a 45-second solver budget and scalar witness search.
+checks two rows with a 60-second construction budget, a 45-second solver
+budget, a 240-second wall limit and scalar witness search.
 Use `--rows 1000000000000000000` and a fresh output directory to try the
 large bound. Structural proofs can discharge a large bound without expanding
 every row. Explicit row construction has a separate limit.
