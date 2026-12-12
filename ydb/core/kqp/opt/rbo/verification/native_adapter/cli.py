@@ -59,10 +59,11 @@ def main(arguments=None):
         from functools import partial
         from .source_profile import main as verify_sources
         return verify_sources(arguments[1:], partial(load_for_verification, endpoint=True))
-    if arguments[:1] == ["find-scalar-input"]:
+    if arguments and arguments[0] in {"find-scalar-input", "verify-scalar-timing"}:
         from functools import partial
         from .scalar_diagnostic import main as find
-        return find(arguments[1:], partial(load_for_verification, endpoint=True), load_for_verification)
+        return find(arguments[1:], partial(load_for_verification, endpoint=True), load_for_verification,
+                    compare=arguments[0] == "verify-scalar-timing")
     if arguments[:1] == ["verify"]:
         from functools import partial
         from rbo_verifier.cli import main as verify
@@ -89,6 +90,7 @@ def main(arguments=None):
     commands.add_parser("verify-scalar-lookups", help="prove endpoints when each reported Initial scalar lookup returns at most one row")
     commands.add_parser("verify-avg-inputs", help="prove a logical pair or endpoints subject to integral AVG inputs")
     commands.add_parser("verify-reduction-schedules", help="compare possible logical results under matching reduction schedules")
+    commands.add_parser("verify-scalar-timing", help="compare logical results under a specified scalar demand hypothesis")
     commands.add_parser("verify-concat-inputs", help="prove endpoints subject to the byte lengths on each Initial Concat input row")
     commands.add_parser("verify-moment-inputs", help="prove a logical pair or endpoints subject to integral AVG and STDDEV_SAMPLE inputs")
     avg = commands.add_parser("check-avg-group", help="check the input condition for one integral AVG group")

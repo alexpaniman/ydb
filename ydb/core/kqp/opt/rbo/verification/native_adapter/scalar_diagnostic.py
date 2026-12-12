@@ -139,14 +139,19 @@ def find_inputs(pairs, tables, bound, solver, timeout_ms, construction_ms):
     return {**report, "status": "NO_CANDIDATE" if absent else "UNKNOWN"}
 
 
-def main(arguments, load_endpoint, load_logical):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--capture", type=Path, help="buffered Initial/Final capture")
+def main(arguments, load_endpoint, load_logical, *, compare=False):
+    parser = argparse.ArgumentParser(description=(
+        "Compare logical results assuming one explicit timing for checked scalars." if compare else __doc__))
+    if compare:
+        parser.set_defaults(capture=None, paired=False)
+        parser.add_argument("--timing", choices=("producer", "consumer"), required=True)
+    else:
+        parser.add_argument("--capture", type=Path, help="buffered Initial/Final capture")
+        parser.add_argument("--paired", action="store_true",
+                            help="seek two databases with identical scalar inputs that rule out any fixed check timing")
     parser.add_argument("before", nargs="?", type=Path, help="logical archive before the rewrite")
     parser.add_argument("after", nargs="?", type=Path, help="logical archive after the rewrite")
     parser.add_argument("--observation", type=Path, help="original logical archive for a rewrite pair")
-    parser.add_argument("--paired", action="store_true",
-                        help="seek two databases with identical scalar inputs that rule out any fixed check timing")
     parser.add_argument("--solver", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=2)
     parser.add_argument("--timeout-ms", type=int, default=5000, help="solver and model extraction budget per search")
@@ -156,20 +161,24 @@ def main(arguments, load_endpoint, load_logical):
     pair = options.before, options.after, options.observation
     logical = options.capture is None
     if (logical and not all(pair)) or (not logical and any(pair)):
-        parser.error("provide BEFORE AFTER --observation INITIAL or --capture ATTEMPT")
+        parser.error("provide BEFORE AFTER --observation INITIAL" if compare else
+                     "provide BEFORE AFTER --observation INITIAL or --capture ATTEMPT")
     if options.paired and not logical:
         parser.error("--paired requires BEFORE AFTER --observation INITIAL")
     scope = "logical_scalar_demand" if logical else "scalar_cardinality_replay_input"
     if options.paired:
         scope = "logical_scalar_demand_pair"
     metadata = {}
+    if compare:
+        scope = "logical_pair_with_scalar_timing"
+        metadata["timing"] = options.timing
     try:
         if options.rows < 0 or min(options.timeout_ms, options.construction_timeout_ms) <= 0:
             raise ValueError("row bounds must be nonnegative and time budgets positive")
         with _construction_deadline(options.construction_timeout_ms):
             if logical:
                 before, after, anchor, digests = load_native_pair(*pair, load_logical)
-                metadata = {"native_structure_sha256": digests}
+                metadata["native_structure_sha256"] = digests
                 tables = before.tables
             else:
                 pairs, metadata = load_capture(options.capture, load_endpoint)
@@ -177,12 +186,18 @@ def main(arguments, load_endpoint, load_logical):
             bound = resolve_table_bounds(options.rows, options.table_rows, tables, options.integer_range, options.determines,
                                          options.max_text_bytes, options.max_key_rows, options.max_decimal_abs_sum)
             metadata.update(bound_json(bound))
-        if logical:
+        if compare:
+            from .scalar_timing import verify_timing
+            report = verify_timing(before, after, anchor, bound, options.solver, options.timeout_ms,
+                                   options.construction_timeout_ms, options.timing)
+        elif logical:
             report = find_demand_input(before, after, anchor, bound, options.solver, options.timeout_ms,
                                        options.construction_timeout_ms, paired=options.paired)
         else:
             report = find_inputs(pairs, tables, bound, options.solver, options.timeout_ms, options.construction_timeout_ms)
         print(json.dumps({**metadata, **report}, sort_keys=True))
+        if report["status"] == "COUNTEREXAMPLE_CONDITIONAL":
+            return 1
         return 2 if report["status"] == "UNKNOWN" else 0
     except (ValueError, OSError, SolverError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
         print(json.dumps({**metadata, "scope": scope, "status": "UNKNOWN", "reason": str(error)}), file=sys.stderr)

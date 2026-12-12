@@ -11,10 +11,11 @@ from unittest import mock
 
 from native_adapter.cli import main
 from native_adapter.scalar_demand import find_demand_input
+from native_adapter.scalar_timing import verify_timing
 from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection,
-    ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput, Table, UniqueKey,
+    ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table, UniqueKey,
 )
 from rbo_verifier.verify import SolverQuery
 
@@ -79,6 +80,121 @@ def pushed_filter(gate_value=None):
     early = Filter("early", cross.left, gate)
     after = replace(after, plan=replace(after.plan, nodes=(*prefix, early, replace(cross, left=early.id), test)))
     return before, after
+
+
+class ScalarTimingTests(unittest.TestCase):
+    def check(self, before, after, timing, bound=2):
+        return verify_timing(before, after, before, bound, SOLVER, 5000, 5000, timing)
+
+    def test_matching_probe_and_lookup_avoid_row_expansion_in_both_directions(self):
+        a, b = pair()
+        for before, after in ((a, b), (b, a)):
+            report = self.check(before, after, "consumer", 10**18)
+            self.assertEqual(report["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+            self.assertEqual(report["proof_method"], "scalar_demand_congruence")
+            self.assertEqual(report["timing"], "consumer")
+            self.assertEqual(report["row_bound"], 10**18)
+        self.assertEqual(self.check(b, b, "producer", 10**18)["proof_method"], "scalar_demand_congruence")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_same_filter_but_eager_error_with_empty_probe(self):
+        before, after = pair()
+        report = self.check(before, after, "producer", 10**18)
+        self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
+        self.assertEqual(report["witness_error_side"], "after")
+        self.assertEqual(report["outcomes"], {"before": "success", "after": "error"})
+        self.assertEqual(report["sample_bounds"]["row_bound"], 2)
+        rows = report["witness"]
+        self.assertEqual(len(rows["T"]), 2)
+        self.assertEqual(rows["P"], [])
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_probe_filter_and_changed_lookup_break_demand(self):
+        before, after = pushed_filter()
+        report = self.check(before, after, "consumer")
+        self.assertEqual(report["witness_error_side"], "before")
+        self.assertTrue(report["witness"]["P"])
+        _, checked = pair()
+        new = Scan("lookup", "A", (ScanColumn("k", "v"),), None, None)
+        right = replace(checked, plan=replace(checked.plan, nodes=(new, *checked.plan.nodes[1:])))
+        report = self.check(checked, right, "producer", TableRowBounds(2, {"A": 0, "P": 0}))
+        self.assertEqual(report["witness_error_side"], "before")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_successful_bags_are_compared_even_when_errors_agree(self):
+        before, after = pair()
+        *prefix, test = after.plan.nodes
+        changed = replace(test, predicate=replace(test.predicate, kind="lt"))
+        after = replace(after, plan=replace(after.plan, nodes=(*prefix, changed)))
+        report = self.check(before, after, "consumer")
+        self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
+        self.assertIsNone(report["witness_error_side"])
+        self.assertEqual(report["outcomes"], {"before": "success", "after": "success"})
+        tables = report["witness"]
+        v, = tables["T"]
+        self.assertNotEqual([r for r in tables["P"] if r["p"] == v["v"]],
+                            [r for r in tables["P"] if r["p"] < v["v"]])
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_direct_smt_checks_both_branches(self):
+        before, after = pair()
+        with mock.patch("native_adapter.scalar_timing._structural", return_value=False):
+            report = self.check(before, after, "consumer")
+        self.assertEqual(report["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+        self.assertEqual(report["proof_method"], "scalar_timing_smt")
+
+    def test_sample_and_one_unsat_branch_cannot_prove_the_requested_bound(self):
+        def partial(problem, branches, *args, **kwargs):
+            for b in branches:
+                yield SolverQuery("unsat", {}) if b.name == "different_errors" else SolverQuery("unknown", {}, "timeout")
+
+        with mock.patch("native_adapter.scalar_timing.verify.query_diagnostic_obligations", partial):
+            report = self.check(*pair(), "producer", 3)
+        self.assertEqual(report["status"], "UNKNOWN")
+        self.assertEqual(report["reason"], "timeout")
+
+    def test_cli_preserves_timing_and_input_hashes(self):
+        before, after = pair()
+        with mock.patch("native_adapter.cli.load_for_verification", side_effect=[(before, "a"), (after, "b")]):
+            with redirect_stdout(io.StringIO()) as out:
+                code = main(["verify-scalar-timing", "left", "right", "--observation", "left",
+                             "--solver", "unused", "--timing", "consumer"])
+        report = json.loads(out.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(report["timing"], "consumer")
+        self.assertIn("filter", report["assumption"])
+        self.assertEqual(report["native_structure_sha256"], {"before": "a", "after": "b", "observation": "a"})
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_cli_conditional_counterexample_has_failure_exit_and_witness(self):
+        before, after = pair()
+        with mock.patch("native_adapter.cli.load_for_verification", side_effect=[(before, "a"), (after, "b")]):
+            with redirect_stdout(io.StringIO()) as out:
+                code = main(["verify-scalar-timing", "left", "right", "--observation", "left",
+                             "--solver", SOLVER, "--timing", "producer"])
+        report = json.loads(out.getvalue())
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
+        self.assertEqual(report["timing"], "producer")
+        self.assertEqual(report["witness"]["P"], [])
+        self.assertEqual(report["witness"]["A"], [])
+
+    def test_order_and_limit_must_match_for_a_sequence_proof(self):
+        before, after = pair()
+
+        def sorted_prefix(s, ascending=True, limit=1):
+            order = (SortOrder("p", ascending, True),)
+            cap = Expr("literal", result_type="Uint64", nullable=False, value=limit)
+            sort = Sort("sorted", s.plan.root, order, cap, "undefined")
+            return replace(s, unordered_result=False, plan=replace(s.plan, nodes=(*s.plan.nodes, sort), root=sort.id))
+
+        left, right = sorted_prefix(before), sorted_prefix(after)
+        report = self.check(left, right, "consumer")
+        self.assertEqual(report["observation_kind"], "sequence")
+        self.assertEqual(report["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+        for changed in (sorted_prefix(after, False), sorted_prefix(after, limit=2)):
+            with self.assertRaisesRegex(ValueError, "matching terminal"):
+                self.check(left, changed, "consumer")
 
 
 class ScalarDemandTests(unittest.TestCase):

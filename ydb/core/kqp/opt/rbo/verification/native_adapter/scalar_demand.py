@@ -150,7 +150,7 @@ def _outcome(family):
 
 
 def _evaluate(plans, sites, database, scalar):
-    """Evaluate the two error hypotheses on one database, without comparing successful rows."""
+    """Evaluate both error hypotheses and retain the original successful rows."""
     roots, inputs, symbols = {}, {}, {}
     exclusions = []
     router = Router(scalar.script)
@@ -185,7 +185,6 @@ def _evaluate(plans, sites, database, scalar):
         failures[index] = exclusion.predicate
     for side in sites:
         root = _outcome(roots[side])
-        scalar.script.assert_global(root.enabled)
         producer, consumer = [root.error], [root.error]
         for node, (_, uses) in sites[side].items():
             if (side, node) not in failures or any((side, i) not in inputs for port in uses.values() for i in port):
@@ -199,7 +198,7 @@ def _evaluate(plans, sites, database, scalar):
             consumer.append(smt.and_(failed, demanded))
         report((side, "producer"), smt.or_(*producer))
         report((side, "consumer"), smt.or_(*consumer))
-    return symbols
+    return symbols, {side: _outcome(family) for side, family in roots.items()}
 
 
 def _lookup_tables(plans):
@@ -257,7 +256,9 @@ def _search(left, right, bound, timeout_ms, *, paired=False):
     for v in plans.values():
         scalar.register_parameters(query_parameters(v.snapshot))
     database = Database(left.snapshot, bound, script, logical_key_compaction=True)
-    symbols = _evaluate(plans, sites, database, scalar)
+    symbols, outcomes = _evaluate(plans, sites, database, scalar)
+    for root in outcomes.values():
+        script.assert_global(root.enabled)
     shared = None
     if paired:
         shared = _lookup_tables(plans)
@@ -269,7 +270,9 @@ def _search(left, right, bound, timeout_ms, *, paired=False):
         for table in left.snapshot.tables:
             if (table.derived_from or table.name) not in shared:
                 projected.relations[table.name] = replace(database.relations[table.name], rows=())
-        sparse = _evaluate(plans, sites, projected, scalar)
+        sparse, outcomes = _evaluate(plans, sites, projected, scalar)
+        for root in outcomes.values():
+            script.assert_global(root.enabled)
         changed = _paired_condition(sites, symbols, sparse)
         symbols.update({("lookup_only", *key): term for key, term in sparse.items()})
     else:

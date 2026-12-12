@@ -1,0 +1,248 @@
+"""Compare complete logical results under a specified scalar demand hypothesis."""
+
+from dataclasses import replace
+
+from rbo_verifier import smt, verify
+from rbo_verifier.analysis import analyze_validated
+from rbo_verifier.bounds import TableRowBounds, bound_json, table_rows
+from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
+from rbo_verifier.ir import (
+    Aggregate, Expr, Filter, Join, Project, ScalarSubplan, _plan_descendants, query_parameters,
+)
+from rbo_verifier.logical_congruence import input_cardinality_bound, proven_observation
+from rbo_verifier.physical_congruence import (
+    _closed_lookup, _counted_scalar, _has_only_blocking_limits, _subtree, guarded_logical_bags,
+)
+from rbo_verifier.relation import Database, MismatchBranch, bag_equal
+from rbo_verifier.scalar import Encoder
+from rbo_verifier.stages import TASKS
+from rbo_verifier.terminal_order import logical_terminal
+
+from .scalar_demand import _bounded, _consumer_inputs, _evaluate, _example, _lookup_tables, _sites, guarded_columns
+
+
+_ASSUMPTIONS = {
+    "producer": "Every checked COUNT/MIN projection checks cardinality at its producer, even without probe rows.",
+    "consumer": "A checked COUNT/MIN projection checks cardinality only on input to a filter or inner join "
+                "testing the value, after any recognized leading two-valued membership test.",
+}
+_TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+
+def _probe(snapshot, nodes, site):
+    """Keep enough of a filter's input to decide whether it has any rows."""
+    if not isinstance(nodes[site], Filter):
+        return None
+
+    def singleton(node):
+        while isinstance(node, Project):
+            node = nodes[node.input]
+        return (isinstance(node, Aggregate) and node.phase == "undefined" and not node.keys
+                and not node.distinct_all and node.aggregates)
+
+    node = nodes[nodes[site].input]
+    while True:
+        # A map emits one row per input. A left join emits at least one.
+        # A keyless aggregate emits one row even on empty input.
+        if isinstance(node, Project):
+            node = nodes[node.input]
+        elif isinstance(node, Join) and node.kind == "left":
+            node = nodes[node.left]
+        elif isinstance(node, Join) and node.kind == "cross" and not node.keys and node.predicate == _TRUE:
+            if singleton(nodes[node.right]):
+                node = nodes[node.left]
+            elif singleton(nodes[node.left]):
+                node = nodes[node.right]
+            else:
+                break
+        else:
+            break
+    kept = _plan_descendants(nodes, node.id)
+    if any(kept.intersection(s.consumers) for s in snapshot.plan.subplans):
+        return None
+    closed = replace(snapshot, plan=replace(snapshot.plan, subplans=()))
+    return _subtree(closed, nodes, node.id, ())
+
+
+def _demands(plan, sites, timing, bound):
+    """Return all potentially failing lookups and their common demand condition."""
+    snapshot = plan.snapshot
+    nodes = snapshot.plan.node_map()
+    main = _plan_descendants(nodes, snapshot.plan.root)
+    filters = set()
+    lookups = []
+    for node, column in guarded_columns(snapshot.plan):
+        if node.id not in main:
+            return None
+        group, value = _counted_scalar(nodes, node, column, plan.schemas)
+        lookups.append((group.input, value.input))
+        if timing == "consumer":
+            uses = sites[node.id][1]
+            if not uses:
+                return None
+            filters.update(uses)
+    for sub in snapshot.plan.subplans:
+        if not isinstance(sub, ScalarSubplan) or sub.dependencies:
+            continue
+        # Original scalar calls always check cardinality at their consumer.
+        if timing == "producer":
+            return None
+        filters.update(sub.consumers)
+        lookups.append((sub.root, sub.output.column))
+    if not lookups:
+        return None
+    probe = None
+    if timing == "consumer":
+        if len(filters) != 1 or not filters <= main:
+            return None
+        probe = _probe(snapshot, nodes, next(iter(filters)))
+        if probe is None:
+            return None
+    closed = []
+    for root, name in lookups:
+        lookup = _closed_lookup(snapshot, nodes, root, name)
+        if lookup is None:
+            return None
+        maximum = input_cardinality_bound(lookup, root, bound, plan.schemas)
+        if maximum is None or maximum >= 1 << 64:
+            return None
+        closed.append(lookup)
+    return closed, probe
+
+
+def _structural(plans, sites, timing, bound):
+    left, right = plans.values()
+    a, b = (_demands(plan, sites[side], timing, bound) for side, plan in plans.items())
+    if a is None or b is None:
+        return False
+
+    def equal(x, y):
+        return proven_observation(x, y, before_evaluation=True, row_bound=bound,
+                                  schemas=(left.schemas, right.schemas), preserve_scan_order=False) == "bag"
+
+    if timing == "consumer" and not equal(a[1], b[1]):
+        return False
+    # A duplicate check at the same demand site cannot change the OR of
+    # cardinality failures. Cover every lookup in both directions.
+    if (not all(any(equal(x, y) for y in b[0]) for x in a[0])
+            or not all(any(equal(x, y) for x in a[0]) for y in b[0])):
+        return False
+    # Equal failures are now established. On success a demanded scalar is
+    # empty or singleton. When the common probe is empty, the filter sees
+    # no rows, so replacing its unused scalar by MIN is also harmless.
+    guards = {(side, node) for side in sites for node in sites[side]}
+    return guarded_logical_bags(left, right, bound, guards)
+
+
+def _problem(plans, sites, bound, timing, timeout_ms, *, errors_only):
+    script = smt.Script(timeout_ms)
+    scalar = Encoder(script, text_size_exclusions={})
+    for plan in plans.values():
+        scalar.register_parameters(query_parameters(plan.snapshot))
+    db = Database(plans["before"].snapshot, bound, script, logical_key_compaction=True)
+    flags, results = _evaluate(plans, sites, db, scalar)
+    if any(outcome.enabled != smt.TRUE for outcome in results.values()):
+        raise ValueError("timing proof requires unconditionally enabled results")
+    before, after = (flags[side, timing] for side in plans)
+    branches = [MismatchBranch("different_errors", smt.not_(smt.eq(before, after)))]
+    if not errors_only:
+        same = bag_equal(results["before"].relation, results["after"].relation, scalar)
+        different = smt.and_(smt.not_(before), smt.not_(after), smt.not_(same))
+        branches.append(MismatchBranch("different_successful_bags", different))
+    if scalar.uses_abstract_integral_average or scalar.list_parameters or scalar.text_size_exclusions:
+        raise ValueError("timing proof requires exact aggregate, parameter and text domains")
+    script.assert_obligation(smt.or_(*(b.predicate for b in branches)))
+    problem = verify.Problem(script, db.witness, parameters=scalar.parameters,
+                             abstract_udf=scalar.uses_abstract_udf, abstract_text=bool(scalar.text_functions))
+    return problem, branches, flags
+
+
+def verify_timing(before, after, observation, bound, solver, timeout_ms, construction_ms, timing):
+    """A verdict under an explicit timing contract never changes the ordinary verdict."""
+    if isinstance(bound, int):
+        bound = TableRowBounds(bound, {})
+    report = {"scope": "logical_pair_with_scalar_timing", "timing": timing, "assumption": _ASSUMPTIONS[timing],
+              "comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR", **bound_json(bound), "task_bound": TASKS}
+    with _construction_deadline(construction_ms):
+        if any(s.stage_graph is not None or s.semantic_mode is not None for s in (before, after, observation)):
+            raise ValueError("scalar timing requires logical plans in the default scalar mode")
+        left, right, anchor = verify._validate_transformation(before, after, observation, bound)
+        if not all(_has_only_blocking_limits(s) for s in (before, after)):
+            raise ValueError("streaming limits can suppress scalar evaluation")
+        ordered = analyze_validated(anchor).logical_result_ordered()
+        report["observation_kind"] = "sequence" if ordered else "bag"
+        checks = [(v, guarded_columns(v.snapshot.plan)) for v in (left, right)]
+        if not any(columns for _, columns in checks):
+            raise ValueError("neither plan has a checked scalar projection")
+        # Reuse an ordinary proof only if checks cannot fail, or it
+        # explicitly matches the demand at both ends. The membership
+        # certificate proves a failing lookup reaches its comparison.
+        # The filter certificate pairs the checks and preserves the
+        # leading membership gate, left input or checked range.
+        strict = verify.build_transformation_pair_problem(
+            before, after, bound, timeout_ms, observation_snapshot=observation, structural_only=True)
+        if (strict is not None and strict.proof_method and not strict.soundness_exclusions
+                and (strict.proof_method in {"logical_membership_scalar_congruence", "logical_checked_filter_congruence"}
+                     or all(_bounded(v, columns, bound) for v, columns in checks))):
+            return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": strict.proof_method}
+        a, b = logical_terminal(left), logical_terminal(right)
+        limited = False
+        if a and b and a.order == b.order and a.limit == b.limit:
+            left, right = a.bag, b.bag
+            limited = a.limit is not None
+        elif ordered:
+            raise ValueError("scalar timing requires a matching terminal order and limit")
+        plans = {"before": left, "after": right}
+        if timing == "consumer":
+            plans = {k: _consumer_inputs(v) for k, v in plans.items()}
+        sites = {k: _sites(v) for k, v in plans.items()}
+        if _structural(plans, sites, timing, bound):
+            return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "scalar_demand_congruence"}
+    searches = [bound]
+    if any(table_rows(bound, t) > 2 for t in before.tables if not t.derived_from):
+        searches.insert(0, replace(bound, default=2))
+    if timing == "producer" and not all(sites.values()):
+        # A newly eager guard often differs on the lookup alone. Elide
+        # unrelated probe tables before allocating their join products.
+        tables = _lookup_tables(plans)
+        small = searches[0]
+        empty = {t.name: 0 for t in before.tables if not t.derived_from and t.name not in tables
+                 and table_rows(small, t)}
+        if empty:
+            searches.insert(0, replace(small, caps={**small.caps, **empty}))
+    for sample in searches:
+        try:
+            with _construction_deadline(construction_ms):
+                problem, branches, flags = _problem(plans, sites, sample, timing, timeout_ms, errors_only=sample != bound)
+        except (ValueError, _ConstructionTimeout):
+            if sample == bound:
+                raise
+            continue
+        queries = verify.query_diagnostic_obligations(
+            problem, branches, solver, timeout_ms, include_inputs=True, extra_values=tuple(flags.values()))
+        unknown = None
+        for branch, query in zip(branches, queries, strict=True):
+            if query.status == "unsat":
+                continue
+            if query.status != "sat":
+                unknown = query.reason or "inconclusive scalar timing check"
+                continue
+            if problem.abstract_udf or problem.abstract_text:
+                return {**report, "status": "UNKNOWN", "reason": "candidate uses abstract functions"}
+            values = {k: verify.term_value(v, query.values) for k, v in flags.items()}
+            if any(type(value) is not bool for value in values.values()):
+                raise verify.SolverError("invalid scalar timing flag")
+            errors = [s for s in plans if values[s, timing]]
+            if len(errors) != int(branch.name == "different_errors"):
+                raise verify.SolverError("inconsistent scalar timing witness")
+            if not errors and limited:
+                return {**report, "status": "UNKNOWN", "reason": "the terminal limit might hide the bag difference"}
+            inputs = verify.decode_model_inputs(problem, query.values)
+            example = _example(sites, values, inputs)
+            return {**report, "status": "COUNTEREXAMPLE_CONDITIONAL", "sample_bounds": bound_json(sample),
+                    "witness_error_side": errors[0] if errors else None, "outcomes": example["outcomes"][timing],
+                    "guards": example["guards"], **inputs}
+        if sample == bound:
+            if unknown:
+                return {**report, "status": "UNKNOWN", "reason": unknown}
+            return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "scalar_timing_smt"}
