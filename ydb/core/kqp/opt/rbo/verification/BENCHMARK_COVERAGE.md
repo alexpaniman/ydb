@@ -24,6 +24,76 @@ that necessarily pass through the verifier.
 Render the replacement table with `python3 benchmark_ut/render_policy.py` from
 this directory; use `--check` to check this document without writing it.
 
+## Offline rule coverage
+
+The [v2 rule workflow](offline/README.md#check-a-rule-across-queries) checks
+adjacent transformations on 166 SQL queries from the YDB regression tests and
+47 generated queries. These inputs produced 218 optimizer roots. The original
+[stage release](#offline-stage-release) remains a separate regression set.
+
+The run used Z3 4.16.0 and the `generic` preparation mode. The exporter was
+built at `64756bfd1d632e47314235cf5bcb7bac5e9debd0`. Its binary SHA-256 was
+`70273ff17571e3d6f125c8588e60debc0ee698d52056d658be8c33b85fd469df`.
+The verifier at `30e624dac52` had offline source digest
+`4bdd2180640082f15a68a733df97ee12e46b8c448ffce6175f3dfe3ac539f283`.
+No extra UDF contracts or data restrictions were supplied.
+
+Logical coverage stops before Physical rewrites I. Each comparison uses
+the same Initial observation and adjacent ordinals with matching history.
+Both rule applications and atomic stage commits count. A change in archive
+bytes includes metadata changes. The two-row target is 95% proofs for the
+entire logical set and independently for changed logical comparisons.
+
+| SQL suite | Inputs | Logical proofs at 2 rows | Changed logical proofs at 2 rows | Logical proofs at 10¹⁸ rows | Changed logical proofs at 10¹⁸ rows |
+|---|---:|---:|---:|---:|---:|
+| Subqueries, constant folding and JSON | 88 | 1,111 / 1,130 | 698 / 717 | 1,066 / 1,130 | 653 / 717 |
+| Aggregation | 71 | 524 / 553 | 184 / 198 | 513 / 553 | 173 / 198 |
+| Joins | 10 | 79 / 79 | 29 / 29 | 79 / 79 | 29 / 29 |
+| Generated digest calls | 44 | 330 / 330 | 83 / 83 | 330 / 330 | 83 / 83 |
+| **Combined** | **213** | **2,044 / 2,092** | **994 / 1,027** | **1,988 / 2,092** | **938 / 1,027** |
+
+At two rows, 547 of the 571 individual logical rule applications proved
+(95.8%). The other 1,521 logical events were atomic stage commits. Including
+post-logical events, 3,260 of 3,343 comparisons proved. There were 63
+unsupported comparisons and 20 unknowns. No new counterexample surfaced.
+With 32 independent guards, the median recorded verifier process time was
+1.38 seconds and the 95th percentile was 1.60 seconds. These timings include
+Python startup and exclude native capture, corpus validation and reporting.
+
+Of 3,348 events before stage assignment, 3,343 have reliable adjacent
+captures. The missing before-plans are the first pruning event on roots
+1 through 4 in `UdfConstantFold-01.sql` and root 1 in `UdfConstantFold-05.sql`.
+Earlier roots can modify shared expressions after Initial. The importer
+reports these five gaps even when the numerical coverage target is met.
+In particular, the two-row sweep exits 1 with `meets_coverage: true` and
+`passed: false`. At 10¹⁸ rows the changed subset falls below 95%.
+
+The two-row logical gaps were concentrated in the following inputs.
+
+| Inputs | Comparisons | Reason |
+|---|---:|---|
+| Aggregation 07, 10, 11 and 62 | 29 | SOME needs a model of row choice. DISTINCT AVG and the expanded partial states are outside the admitted forms. |
+| Decorrelation 62 through 64 | 7 | Z3 reached the deadline on correlated sorts and limits. |
+| Decorrelation 66 through 69 | 10 | Scalar cardinality exclusions were reachable. |
+| UdfConstantFold 01 and 05 | 2 | Abstract DyNumber equality could disagree with the folded Boolean. |
+
+The mutation run used `--per-kind 5 --timeout-ms 30000` separately on
+each suite. All 26 negative controls produced witnesses that replayed
+in explicit row SMT and passed the independent Python checks. All four
+equivalent controls proved. Among 56 mutations of captured after-plans,
+27 produced replayed witnesses, 17 were equivalent at two rows and 12
+were inconclusive. The latter comprised ten abstract digest mismatches
+and two incomplete explicit SMT checks. None contradicted a bounded proof.
+
+The v1 audit reproduced all 4,302 reference records. These comprised 886
+two-row stage pairs, 94 intermediate-bound checks, 778 whole-plan checks
+and 2,544 large-bound results. The two-row stage set had 878 proofs, five
+unknowns and three replayed counterexamples. On TPC-DS Q6, Q14's second
+result with spilling, and Q54, the input can fail before the rewrite and
+succeed after it. The audit also rechecked 66 rounding examples, 17 scalar
+guard cases and 53 conditional results. These diagnostics add no unrestricted
+proofs to the counts.
+
 ## Offline stage release
 
 The **New RBO verifier v1** archives contain the frozen native stage
