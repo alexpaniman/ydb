@@ -3439,6 +3439,45 @@ def scalar_subplan_inline_snapshot(staged, aggregate_input="a.x"):
 
 
 class SolverProtocolTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_schedule_agreement_is_sufficient_and_needs_two_nonempty_languages(self):
+        def problem(left, right, *, excluded=False):
+            script = smt.Script()
+
+            def family(name, allowed):
+                choice = script.fresh_constant(name, smt.INT)
+                enabled = smt.or_(*(smt.eq(choice, smt.int_value(i)) for i in allowed))
+                row = relation_model.Row(smt.TRUE, {"x": Value("Int64", smt.FALSE, choice)})
+                relation = relation_model.Relation((Column("x", "Int64", False),), (row,))
+                return relation_model.RelationFamily((relation_model.Outcome(
+                    enabled, relation, smt.FALSE, choices=(relation_model.BoundedChoice(choice, 2),),
+                ),))
+
+            mismatch = relation_model.family_mismatch(
+                family("left", left), family("right", right), ScalarEncoder(script))
+            self.assertTrue(mismatch.sufficient_proof)
+            guards = [relation_model.MismatchBranch("excluded", smt.TRUE)] if excluded else []
+            return verifier._finish_problem(script, {}, mismatch, guards)
+
+        for left, right, expected in (
+            ((1,), (1,), "unsat"),
+            ((0, 1), (0, 1), "unsat"),  # The pair (0, 1) differs, but the languages agree.
+            ((1,), (0, 1), "sat"),
+            ((0, 1), (1,), "sat"),
+            ((), (1,), "sat"),
+            ((1,), (), "sat"),
+        ):
+            with self.subTest(left=left, right=right):
+                item = problem(left, right)
+                exact = replace(item, sufficient_proof=())
+                self.assertEqual(item.formula(), exact.formula())
+                self.assertEqual(verifier.query_solver(exact, SOLVER, timeout_ms=5000).status, expected)
+                result = verifier.query_solver(item, SOLVER, timeout_ms=5000)
+                self.assertEqual(result.status, expected)
+                self.assertEqual(result.phase == "all_schedules", left == right == (1,))
+        excluded = verifier.query_solver(problem((1,), (1,), excluded=True), SOLVER, timeout_ms=5000)
+        self.assertEqual((excluded.status, excluded.phase), ("unknown", "soundness"))
+
     def test_binary64_requires_all_pairs_not_equal_enlarged_languages(self):
         columns = (Column("x", "Int64", False),)
         family = relation_model.RelationFamily(tuple(relation_model.Outcome(
