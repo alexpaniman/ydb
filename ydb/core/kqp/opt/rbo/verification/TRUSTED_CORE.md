@@ -61,9 +61,12 @@ solver paths in [outcomes.py](rbo_verifier/outcomes.py).
   stronger all-schedules requirement throughout.
 
 The evaluator checks choice ranges and disjointness between sides before
-comparison. A tiny predicate over one choice in `{0, 1}` can be checked at
-both values explicitly. [The SMT helper](rbo_verifier/smt.py) declines
-substitution under a nested binder. The ordinary quantifier is the fallback.
+comparison. For up to two binary choices, the verifier can check the joint
+predicate on all two or four assignments. It substitutes only the responding
+choices. The witness and input values stay free. If [the SMT helper](rbo_verifier/smt.py)
+encounters a nested binder or exceeds its size budget on either substitution,
+the original predicate keeps its full quantifier. [The solver test](ut/test_smt.py)
+checks that both forms agree even when choices constrain each other.
 
 ### Review a new shortcut
 
