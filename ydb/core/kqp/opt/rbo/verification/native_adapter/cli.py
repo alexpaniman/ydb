@@ -61,7 +61,7 @@ def main(arguments=None):
     if arguments[:1] == ["find-scalar-input"]:
         from functools import partial
         from .scalar_diagnostic import main as find
-        return find(arguments[1:], partial(load_for_verification, endpoint=True))
+        return find(arguments[1:], partial(load_for_verification, endpoint=True), load_for_verification)
     if arguments[:1] == ["verify"]:
         from functools import partial
         from rbo_verifier.cli import main as verify
@@ -96,7 +96,7 @@ def main(arguments=None):
         profile.add_argument("--counts", type=argparse.FileType("r"), default=sys.stdin,
                              help="JSONL pairs [value or null, nonnegative multiplicity] (default: stdin)")
     avg.add_argument("--compare-reductions", action="store_true", help="evaluate two binary64 reductions of this histogram")
-    commands.add_parser("find-scalar-input", help="find a concrete replay candidate for a final scalar cardinality guard")
+    commands.add_parser("find-scalar-input", help="find a replay candidate for a logical pair or a final scalar guard")
     convert = commands.add_parser("lower", help="lower reviewed operators and captured execution routes")
     convert.add_argument("input", type=Path)
     convert.add_argument("--output", type=Path, required=True)

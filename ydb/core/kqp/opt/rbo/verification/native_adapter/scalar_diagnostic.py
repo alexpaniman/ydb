@@ -1,4 +1,4 @@
-"""Find concrete inputs for comparing a native scalar-cardinality check in both optimizers."""
+"""Find concrete replay inputs for scalar cardinality checks in logical rewrites or final captures."""
 
 import argparse
 from dataclasses import replace
@@ -10,18 +10,16 @@ from rbo_verifier import smt
 from rbo_verifier.analysis import source_table_sets
 from rbo_verifier.bounds import bound_json, resolve_table_bounds, table_rows
 from rbo_verifier.bundle import _prepare_bundle, _union_catalog, build_scalar_guard_search
-from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions
-from rbo_verifier.ir import Expr, Filter, Project, ScalarSubplan, _conjuncts, expression_columns
+from rbo_verifier.cli import (
+    _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions, load_native_pair,
+)
+from rbo_verifier.ir import Expr, Filter, ScalarSubplan, _conjuncts, expression_columns
 from rbo_verifier.physical_congruence import bounded_scalar_guards, scalar_guards_match_demanded_errors
 from rbo_verifier.stages import TASKS
 from rbo_verifier.verify import SolverError, VerificationError, decode_model_inputs, query_diagnostic_obligations
 
 from .endpoints import load_capture
-
-
-def _guarded_columns(plan):
-    return [(n, c) for n in plan.nodes if isinstance(n, Project)
-            for c in n.columns if c.require_at_most_one is not None]
+from .scalar_demand import find_demand_input, guarded_columns
 
 
 def _prefilter_scalar_comparisons(snapshot):
@@ -67,7 +65,7 @@ def _search_bounds(pairs, tables, bound):
     guard_tables = set()
     subplan_tables = set()
     for left, right in pairs:
-        guard_tables.update(source_table_sets(right, {n.input for n, _ in _guarded_columns(right.plan)}))
+        guard_tables.update(source_table_sets(right, {n.input for n, _ in guarded_columns(right.plan)}))
         subplan_tables.update(source_table_sets(left, (s.root for s in left.plan.subplans if isinstance(s, ScalarSubplan))))
     base = {t.name: table_rows(bound, t) for t in tables if not t.derived_from}
     tried = set()
@@ -85,7 +83,7 @@ def _search_bounds(pairs, tables, bound):
 
 def find_inputs(pairs, tables, bound, solver, timeout_ms, construction_ms):
     report = {"scope": "scalar_cardinality_replay_input", **bound_json(bound), "task_bound": TASKS, "attempts": []}
-    guarded = {i: guards for i, (_, right) in enumerate(pairs) if (guards := _guarded_columns(right.plan))}
+    guarded = {i: guards for i, (_, right) in enumerate(pairs) if (guards := guarded_columns(right.plan))}
     if not guarded:
         return {**report, "status": "NO_FINAL_GUARD"}
     try:
@@ -141,26 +139,45 @@ def find_inputs(pairs, tables, bound, solver, timeout_ms, construction_ms):
     return {**report, "status": "NO_CANDIDATE" if absent else "UNKNOWN"}
 
 
-def main(arguments, load_endpoint):
+def main(arguments, load_endpoint, load_logical):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--capture", type=Path, required=True)
+    parser.add_argument("--capture", type=Path, help="buffered Initial/Final capture")
+    parser.add_argument("before", nargs="?", type=Path, help="logical archive before the rewrite")
+    parser.add_argument("after", nargs="?", type=Path, help="logical archive after the rewrite")
+    parser.add_argument("--observation", type=Path, help="original logical archive for a rewrite pair")
     parser.add_argument("--solver", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=2)
     parser.add_argument("--timeout-ms", type=int, default=5000, help="solver and model extraction budget per search")
     parser.add_argument("--construction-timeout-ms", type=int, default=10000, help="loading or construction budget per search")
     add_input_restrictions(parser)
     options = parser.parse_args(arguments)
+    pair = options.before, options.after, options.observation
+    logical = options.capture is None
+    if (logical and not all(pair)) or (not logical and any(pair)):
+        parser.error("provide BEFORE AFTER --observation INITIAL or --capture ATTEMPT")
+    scope = "logical_scalar_demand" if logical else "scalar_cardinality_replay_input"
+    metadata = {}
     try:
         if options.rows < 0 or min(options.timeout_ms, options.construction_timeout_ms) <= 0:
             raise ValueError("row bounds must be nonnegative and time budgets positive")
         with _construction_deadline(options.construction_timeout_ms):
-            pairs, metadata = load_capture(options.capture, load_endpoint)
-            tables = _union_catalog(pairs)
+            if logical:
+                before, after, anchor, digests = load_native_pair(*pair, load_logical)
+                metadata = {"native_structure_sha256": digests}
+                tables = before.tables
+            else:
+                pairs, metadata = load_capture(options.capture, load_endpoint)
+                tables = _union_catalog(pairs)
             bound = resolve_table_bounds(options.rows, options.table_rows, tables, options.integer_range, options.determines,
                                          options.max_text_bytes, options.max_key_rows, options.max_decimal_abs_sum)
-        report = find_inputs(pairs, tables, bound, options.solver, options.timeout_ms, options.construction_timeout_ms)
+            metadata.update(bound_json(bound))
+        if logical:
+            report = find_demand_input(before, after, anchor, bound, options.solver, options.timeout_ms,
+                                       options.construction_timeout_ms)
+        else:
+            report = find_inputs(pairs, tables, bound, options.solver, options.timeout_ms, options.construction_timeout_ms)
         print(json.dumps({**metadata, **report}, sort_keys=True))
         return 2 if report["status"] == "UNKNOWN" else 0
     except (ValueError, OSError, SolverError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
-        print(json.dumps({"scope": "scalar_cardinality_replay_input", "status": "UNKNOWN", "reason": str(error)}), file=sys.stderr)
+        print(json.dumps({**metadata, "scope": scope, "status": "UNKNOWN", "reason": str(error)}), file=sys.stderr)
         return 2

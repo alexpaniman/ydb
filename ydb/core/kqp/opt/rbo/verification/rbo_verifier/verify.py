@@ -1369,17 +1369,22 @@ def query_diagnostic_obligations(
     timeout_ms: int,
     *,
     include_inputs: bool = False,
+    extra_values: tuple[smt.Term, ...] = (),
 ) -> Iterator[SolverQuery]:
     """Raw predicate checks under a separate deadline, without proof classification.
 
     Iteration can stop after an inconclusive prerequisite. Replacing the marked
     obligation preserves the database/model constraints, not the mismatch.
-    Neither the original problem nor its equivalence verdict is modified.
+    Request diagnostic symbols alongside the inputs to observe the same
+    satisfying assignment. Neither the problem nor its verdict is modified.
     """
+    def requested(remaining):
+        return (problem.witness_values(remaining) if include_inputs else ()) + extra_values
+
     budget = _SolverBudget.start(timeout_ms)
     for branch in branches:
         diagnostic = replace(problem, semantic_mismatch=branch)
-        yield _query_obligation(diagnostic, solver, problem.witness_values if include_inputs else (), budget, branch)
+        yield _query_obligation(diagnostic, solver, requested if include_inputs or extra_values else (), budget, branch)
 
 
 def _query_obligation(
