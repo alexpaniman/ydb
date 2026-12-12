@@ -27,20 +27,20 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`8bc356a3674` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`ab751eccc6a` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`a06f88c457575d7b7db3b7804baec05dfde075ef450248fbde2a9c3b92c1045e`.
+`04bede7601bd1e9dcfb8a993bd94ce6e5f6373278bd80b1e78c08530c58baaf6`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table.
 
 | Captured logical comparisons | All proved at 2 rows (inputs) | Proofs at 2 rows | Changed proofs at 2 rows | Proofs at 10¹⁸ rows | Changed proofs at 10¹⁸ rows |
 |---|---:|---:|---:|---:|---:|
-| Subqueries, constant folding and JSON | 84 / 88 | 1,125 / 1,130 | 712 / 717 | 1,068 / 1,130 | 655 / 717 |
+| Subqueries, constant folding and JSON | 84 / 88 | 1,125 / 1,130 | 712 / 717 | 1,096 / 1,130 | 683 / 717 |
 | Aggregation | 71 / 71 | 553 / 553 | 198 / 198 | 549 / 553 | 194 / 198 |
 | Joins | 10 / 10 | 79 / 79 | 29 / 29 | 79 / 79 | 29 / 29 |
 | Generated digest calls | 44 / 44 | 330 / 330 | 83 / 83 | 330 / 330 | 83 / 83 |
-| **Combined** | **209 / 213** | **2,087 / 2,092** | **1,022 / 1,027** | **2,026 / 2,092** | **961 / 1,027** |
+| **Combined** | **209 / 213** | **2,087 / 2,092** | **1,022 / 1,027** | **2,054 / 2,092** | **989 / 1,027** |
 
 All 213 inputs reached the verifier. At two rows every captured logical
 comparison either proved or returned a scalar domain exclusion. These
@@ -51,14 +51,19 @@ group. Each result includes an `in_domain_proof_method` and remains
 Including post-logical events gives 3,315 proofs, six unknowns and
 22 unsupported comparisons out of 3,343.
 
-Both sweeps exited 1. Five first pruning events are missing a reliable
+Both bounds met the 95% target for changed logical comparisons. Both
+sweeps exited 1 because five first pruning events are missing a reliable
 before-plan on later roots of UdfConstantFold 01 and 05. These capture
-gaps are outside the table. The large bound also missed the 95% target
-for changed plans. Of the 66 open logical checks, 64 needed an unsupported
+gaps are outside the table. Of the 38 open large-bound checks, 36 needed an unsupported
 encoding at this bound and two had scalar exclusions. Most of the gaps
 involve dependent joins. Structural proofs reason about whole operators
 without constructing 10¹⁸ rows. If their conditions fail, the explicit
 row model can exceed its construction limit.
+
+The 28 additional large-bound proofs since `8bc356a3674` cover 14
+lookups with a redundant key domain, 11 grouped lateral invocations
+and three other checks where a single row number bounds a scalar group.
+See the [proof premises](TRUSTED_CORE.md#review-a-logical-proof).
 
 The [generated query set](#generated-query-checks) used 24 workers and
 a 10-second solver deadline at two rows. All 338 previous timeouts proved.
@@ -87,20 +92,20 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.469 s | 0.594 s |
-| Adjacent, 10¹⁸ rows | 18 | 0.419 s | 0.572 s |
-| Generated, 2 rows | 24 | 0.474 s | 0.906 s |
+| Adjacent, 2 rows | 20 | 0.468 s | 0.623 s |
+| Adjacent, 10¹⁸ rows | 18 | 0.418 s | 0.586 s |
+| Generated, 2 rows | 24 | 0.475 s | 0.891 s |
 
 The process times include Python startup and exclude capture, one-time
 cache preparation and reporting. In a separate serial check of 15 join
-comparisons on the same verifier, reusing checked bytecode lowered the
+comparisons on `8bc356a3674`, reusing checked bytecode lowered the
 median from 1.082 s to 0.315 s. All 15 verdicts matched. Timings depend
 on the machine and concurrent work.
 
 ### Diagnosing scalar cardinality gaps
 
 The five open adjacent comparisons and 96 generated scalar cases all
-proved at two rows when the scalar lookup could return at most one row.
+proved at both bounds when the scalar lookup could return at most one row.
 To reproduce these **conditional** results, add the indicated argument
 to the [single-pair command](README.md#check-a-captured-rule-change).
 Use these results only where the data or schema guarantees the restriction.
@@ -109,12 +114,11 @@ The unrestricted verdicts above remain unchanged.
 | Case | Additional argument | Proofs at 2 rows | Proofs at 10¹⁸ rows |
 |---|---|---:|---:|
 | Decorrelation 66 events 2 and 7, uncorrelated scalar | `--table-rows /Root/t2=1` | 2 / 2 | 2 / 2 |
-| Decorrelation 67, 68 and 69, lookup on `b` | `--max-key-rows /Root/t2:b=1` | 3 / 3 | 0 / 3 |
+| Decorrelation 67, 68 and 69, lookup on `b` | `--max-key-rows /Root/t2:b=1` | 3 / 3 | 3 / 3 |
 | Generated scalars, lookup on `k` | `--max-key-rows /Root/rhs:k=1` | 96 / 96 | 96 / 96 |
 
-The three remaining large-bound cases need an explicit row model that
-exceeds the construction limit. As a control, restricting `t2.c` instead
-of `t2.b` left all three unknown at two rows. Restricting `rhs.v` instead
+As a control, restricting `t2.c` instead of `t2.b` left all three
+unknown at two rows and unsupported at 10¹⁸. Restricting `rhs.v` instead
 of `rhs.k` left 72 unknown. The other 24 filtered on `r.v IS NULL`.
 The [per-key bound](native_adapter/README.md) counts NULL as a single
 key, so it admits at most one row through that filter.
