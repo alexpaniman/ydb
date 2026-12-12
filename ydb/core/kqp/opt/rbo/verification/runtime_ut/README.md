@@ -65,6 +65,26 @@ or raised a MiniKQL error about unsupported `WideFetch`.
 
 ## Correlated lookup for a discarded key
 
+The generated cases `00-scalar-12` and `00-scalar-13` need just two rows
+with the same key and payload in `rhs`. From the verification directory,
+run the following controls with a built `kqprun`.
+
+```bash
+work=$(mktemp -d)
+for case in unused_scalar_projection unused_scalar_filter rejected_scalar_filter
+do
+  python3 runtime_ut/replay_scalar_demand.py "$case" --work "$work"
+done
+```
+
+The first two cases leave `lhs` empty. The third adds a row with the
+matching key and a NULL value that fails the outer filter. With one
+lookup row both optimizers returned an empty result in all three cases.
+With two rows legacy still returned an empty result and new RBO raised
+`PRECONDITION_FAILED`. Both runs use the same forced YQL frontend.
+The [offline checks](../native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
+take captured plans and require only the verifier and solver.
+
 Run `replay_scalar_demand.py filtered_correlated_lookup --work /tmp/rbo-correlated-lookup`.
 One detail row fails `v = 7`. Two lookup rows match its key, each carrying
 the same value. With one lookup row both optimizers returned zero rows.

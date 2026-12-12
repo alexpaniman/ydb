@@ -46,6 +46,7 @@ COLUMN_LIMITS = {
     "ordered_column_limit_boundary": (" ORDER BY id", 2**32),
 }
 VARIANCE_CASES = ("constant_variance", "constant_variance_frontier")
+KEYED_SCALAR_CASES = ("unused_scalar_projection", "unused_scalar_filter", "rejected_scalar_filter")
 
 
 def clickbench_q4_setup():
@@ -80,6 +81,21 @@ def clickbench_q4_inputs(count):
 
 
 def inputs(case, count):
+    if case in KEYED_SCALAR_CASES:
+        # Generated 00-scalar-12 and 00-scalar-13. Both queries leave the
+        # duplicate group unconsumed. One inner row is the success control.
+        schema = "\n".join(f"CREATE TABLE `/Root/{name}` (id Int64 NOT NULL, k Int64, v Int64, "
+                           "PRIMARY KEY (id)) WITH (STORE=COLUMN);" for name in ("lhs", "rhs"))
+        scalar = "(SELECT r.v FROM `/Root/rhs` AS r WHERE l.id = r.k AND r.v IS NOT NULL)"
+        projection = case == "unused_scalar_projection"
+        select = f"l.id, {scalar} AS x" if projection else "l.id"
+        tail = "" if projection else f" AND l.v > {scalar}"
+        query = f"PRAGMA YqlSelect = 'force';\nSELECT {select} FROM `/Root/lhs` AS l WHERE l.v IS NOT NULL{tail};"
+        rows = ("(0l,0l,0l)", "(1l,0l,0l)")[:count]
+        seed = "UPSERT INTO `/Root/rhs` (id,k,v) VALUES " + ",".join(rows) + ";"
+        if case == "rejected_scalar_filter":
+            seed += "\nUPSERT INTO `/Root/lhs` (id,k,v) VALUES (0l,0l,NULL);"
+        return schema, query, seed
     if case == "outer_join_schema":
         schema = "\n".join(f"CREATE TABLE {name} (id Int64 NOT NULL, k Int64, PRIMARY KEY (id)) "
                            "WITH (STORE=COLUMN);" for name in ("lhs", "rhs"))
@@ -257,7 +273,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=(*DATES, *GENERATED, *SIGNED_ZERO, *COLUMN_LIMITS, "top_payload", "q58_filtered",
                                          "membership_limit_zero", "filtered_correlated_lookup", "outer_join_schema",
-                                         "clickbench_q4", *VARIANCE_CASES))
+                                         "clickbench_q4", *VARIANCE_CASES, *KEYED_SCALAR_CASES))
     parser.add_argument("--work", type=Path, required=True, help="directory for fresh run subdirectories")
     args = parser.parse_args()
     counts = (3, 4) if args.case in VARIANCE_CASES else (1, 2)
