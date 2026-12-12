@@ -1306,6 +1306,54 @@ def _check_boundary_roles(before: Snapshot, after: Snapshot) -> None:
         )
 
 
+def _function_independent_witness(problem, solver, requested, budget):
+    """Prove that a concrete input distinguishes the plans for every UF.
+
+    An abstract model only suggests the database. Leave all function graphs
+    free on the second check. Also leave string ranks free, since fixing a
+    relative rank could exclude valid orderings of the actual function results.
+    """
+    if (problem.semantic_mismatch is None or problem.abstract_text or problem.abstract_integral_average
+            or problem.semantic_mode is not None or problem.parameters or problem.list_parameters
+            or isinstance(problem.witness, _ProvenInputs) or callable(requested)):
+        return None
+    if any(family(cell.type) not in {"int", "bool", "date", "string"}
+           for rows in problem.witness.values() for row in rows for cell in row.cells.values()):
+        return None
+    inputs = problem.witness_values()
+    if not set(requested).issubset(inputs):
+        return None
+    candidate = _query_obligation(problem, solver, inputs, budget, problem.semantic_mismatch)
+    if candidate.status != "sat" or _text_witness_error(problem, candidate.values):
+        return None
+    pins = []
+
+    def flag(term):
+        enabled = term_value(term, candidate.values)
+        pins.append(term if enabled else smt.not_(term))
+        return enabled
+
+    for rows in problem.witness.values():
+        for row in rows:
+            if not flag(row.present):
+                continue
+            for cell in row.cells.values():
+                if flag(cell.is_null) or family(cell.type) == "string":
+                    continue
+                if cell.type == "Bool":
+                    flag(cell.value)
+                else:
+                    pins.append(smt.eq(cell.value, smt.int_value(term_value(cell.value, candidate.values))))
+    # This path is entered only after proving all model exclusions unreachable.
+    # SAT above proves the partial assignment itself is feasible.
+    agreement = MismatchBranch("agreement_on_candidate",
+                               smt.and_(*pins, smt.not_(problem.semantic_mismatch.predicate)))
+    check = _query_obligation(replace(problem, semantic_mismatch=agreement), solver, (), budget, agreement)
+    if check.status == "unsat":
+        return replace(candidate, phase="function_independent")
+    return None
+
+
 def query_solver(
     problem: Problem,
     solver: str | Path,
@@ -1338,6 +1386,9 @@ def query_solver(
 
     def classify_exact(query: SolverQuery) -> SolverQuery:
         if query.status == "sat" and problem.abstract_udf:
+            witness = _function_independent_witness(problem, solver, requested, budget)
+            if witness is not None:
+                return witness
             return SolverQuery("unknown", {}, "uninterpreted function or opaque input admits a mismatch requiring exact replay", "abstract")
         if query.status == "sat" and problem.abstract_text:
             return SolverQuery("unknown", {}, "byte-string function abstraction admits a mismatch; exact replay is required", "abstract")
