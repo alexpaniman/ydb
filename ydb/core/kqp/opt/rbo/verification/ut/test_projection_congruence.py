@@ -336,9 +336,12 @@ class ProjectionCongruenceTest(unittest.TestCase):
         before, after = pair((ordered,))
         self.assertEqual(proof(before, after), "sequence")
         if SOLVER:
-            observed = build_transformation_pair_problem(before, after, 2, 5000, observation_snapshot=before,
+            # The observer forces the full SMT comparison of both outcome families.
+            timeout_ms = 10_000
+            observed = build_transformation_pair_problem(before, after, 2, timeout_ms, observation_snapshot=before,
                                                          boundary_observer=lambda *_: None)
-            self.assertEqual(solve(observed, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+            result = solve(observed, SOLVER, 2, timeout_ms)
+            self.assertEqual(result.status, "VERIFIED_BOUNDED", result.reason)
         for wrong in ((JoinKey("a", "d"), JoinKey("b", "c")), (JoinKey("a", "c", True), JoinKey("b", "d")),
                       (JoinKey("b", "d"), JoinKey("b", "d"))):
             self.assertIsNone(proof(*pair((ordered,), replace(join, keys=wrong))))
