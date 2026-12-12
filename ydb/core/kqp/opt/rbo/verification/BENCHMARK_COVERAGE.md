@@ -556,6 +556,60 @@ These are elapsed times from individual process receipts, including startup.
 The runs used the same captures, Python, Z3 and 60-second solver budget
 in twelve disjoint batches. Machine load can differ between runs.
 
+### Paired scalar inputs
+
+On `7345eae1f7d`, the [paired search](native_adapter/README.md#testing-whether-any-fixed-choice-of-check-timing-works)
+found four comparisons where every fixed placement of the scalar checks
+disagrees on at least one of two inputs. The lookup-only database has
+two dates. The second database keeps both date rows and adds probe rows.
+
+| Comparison | Total rows with probes | Rows added to the dates |
+|---|---:|---|
+| TPC-DS Q6, whole logical result | 6 | One item, customer, store sale and customer address |
+| Q14 second result, scalar inlining | 4 | One item and one store sale for that item |
+| Q14 second result, whole logical result | 4 | One item and one store sale for another item |
+| Q54, whole logical result | 8 | One item, store, customer, store sale, catalog sale and customer address |
+
+For Q14, these four rows suffice. Leave omitted fields NULL and all
+other tables empty. For the whole logical comparison change the sale's
+`ss_item_sk` to 2. The schema allows two keys for the same civil day.
+
+| Table | Columns in order | Rows |
+|---|---|---|
+| `date_dim` | `d_date_sk, d_date_id, d_year, d_moy, d_dom, d_week_seq` | `(1, 'D1', 1999, 12, 16, 1)` and `(2, 'D2', 1999, 12, 16, 1)` |
+| `item` | `i_item_sk, i_item_id` | `(1, 'I')` |
+| `store_sales` | `ss_item_sk, ss_ticket_number, ss_sold_date_sk` | `(1, 1, 2)` |
+
+| Modeled outcome in all four comparisons | Dates only | With probes |
+|---|---|---|
+| Before | Success | Error |
+| After, check at the producer | Error | Error |
+| After, check at the consumer | Success | Success |
+
+Each comparison has two checked projections. Independent row SMT
+replay used a checked LIMIT for each eager check and an ordinary scalar
+subplan at each delayed use. The four choices per comparison gave 32
+replays across both databases. Each choice disagreed on exactly one
+database. All four searches also found pairs at a requested bound of
+10¹⁸ using at most two rows per table. Adding the corresponding
+[calendar dependencies](#sufficient-conditions-for-the-open-logical-comparisons)
+ruled out a failing count in each case.
+
+To find a pair on the frozen Q14 stage, run the following command.
+The solver can choose other column values.
+
+```bash
+pair="$corpus/cases/tpcds-q14-r1-s1-inline-scalar-subplans"
+python3 -m native_adapter find-scalar-input "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --rows 2 --solver "$solver" --paired
+```
+
+Of the 886 stages and 389 logical result slots, 41 have checked
+projections. The original single-input search still found seven
+candidates. Three had no paired conflict at two rows per table.
+The paired inputs constrain possible explanations of the error behavior.
+They leave actual execution timing open and add no confirmed bugs.
+
 ### Correlated aggregates and filtered outer joins
 
 Verifier `4f2e2598deb` proves 19 additional stages at both large bounds

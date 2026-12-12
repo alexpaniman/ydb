@@ -627,6 +627,37 @@ four rows in total before searching all sizes. The `attempts` list records
 the caps and solver results. All input restrictions apply throughout.
 This command never changes the verdict from `verify`.
 
+#### Testing whether any fixed choice of check timing works
+
+Pass `--paired` to search two databases together. This can rule out a
+proposed explanation such as “always perform the check at the first
+filter that reads the scalar.” Each checked projection may choose its
+own timing. The choice at a given projection must stay fixed across
+the two databases.
+
+```sh
+python3 -m native_adapter find-scalar-input before.json after.json \
+  --observation initial.json --solver "$z3" --rows 2 --paired
+```
+
+In a `CANDIDATE`, compare `candidate`, `guards` and `outcomes` at the
+top level with the same fields under `lookup_only`. The latter keeps
+the query parameters and all rows in `shared_lookup_tables`. Every
+other table is empty. The solver tries up to two, four, six and eight
+rows in total before the full search.
+
+On the `timing_sensitive_side`, the same checks exceed one row and no
+consumer has input in either database. Each fixed choice of which
+checks run at the producer gives the same outcome on those two inputs.
+The opposite plan succeeds on one database and fails on the other
+under every such choice. At least one database therefore distinguishes
+the plans for each choice. See the [Q14 example](../BENCHMARK_COVERAGE.md#paired-scalar-inputs).
+
+This conclusion covers only the two evaluation rules above and mixtures
+of them at different projections. An engine can make evaluation depend
+on data or scheduling. `NO_CANDIDATE` excludes this particular pattern
+within the bound. A single input can still expose a timing difference.
+
 ### Finding inputs for a scalar cardinality error
 
 ```sh

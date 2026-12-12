@@ -272,6 +272,23 @@ hypotheses. The diagnostic requires deterministic outcomes and isolated
 scalar exclusions. Its results cannot discharge an exclusion or establish
 which checks the engine evaluates.
 
+With `--paired`, both plans are also evaluated on a second database
+in the same SMT problem. It shares the parameters and every base table
+read by any checked lookup, following subplan calls and index projections.
+Other tables and their indexes are empty. All input constraints are
+preserved when dropping whole tables. Both evaluations must be enabled.
+
+For any fixed subset of checks S evaluated at their producers, the
+error predicate is the consumer predicate above OR ⋁ᵢ∈S Fᵢ. On one side
+the two databases have identical failure bits, no consumer inputs,
+producer error and consumer success. Hence every fixed S yields the
+same outcome on both databases. On the other side the all-producer and
+all-consumer predicates agree within each database and disagree across
+databases. Every mixed choice lies between these predicates and thus
+also flips. This establishes a conflict for every fixed placement
+without enumerating the subsets. The diagnostic reports both inputs
+and leaves the equivalence verdict unchanged.
+
 Explicit text byte limits tighten the maximum size tracked on each base
 column and its index projections. The SMT rank assigned to a literal denotes
 its exact bytes. Other ranks can represent many strings in the same interval.
