@@ -23,6 +23,19 @@ its premise cannot be established.
 | Construct the bounded comparison | [rows](rbo_verifier/relation.py), [scalars](rbo_verifier/scalar.py) | Both plans read the same symbolic database. Track row presence, duplicate counts, NULL flags, values, possible errors and execution choices. |
 | Compare observations | [outcomes](rbo_verifier/outcomes.py), [solver protocol](rbo_verifier/verify.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
 
+### Cross-check a proof
+
+Use the [explicit row command](README.md#cross-check-a-structural-proof-with-z3)
+on the original pair. It retains the Initial observation, schema and
+domain checks. The [pair builder](rbo_verifier/verify.py) bypasses
+native context proofs, logical normalization, terminal sort removal,
+singleton reduction and the specialized bag comparison. The solver
+must check the original outcomes and all reachable exclusions. A
+multi-bound run builds each requested problem separately. An explicit
+check still shares the IR, scalar encoding, row evaluator and solver
+protocol. Mutate the rewrite as a negative control and check that the
+result can change.
+
 ### Where to add a structural proof
 
 [LogicalComparison](rbo_verifier/logical_proofs.py) keeps the original

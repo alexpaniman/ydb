@@ -106,6 +106,31 @@ for the reference inputs and expected results, and the
 [native adapter](native_adapter/README.md) for whole-query captures and
 multiple row bounds.
 
+### Cross-check a structural proof with Z3
+
+For review, run the same pair at a small bound with `--explicit-rows`.
+Keep the original observation and any input restrictions. This example
+also writes the canonical SMT obligation for inspection.
+
+```bash
+PYTHONPATH=ydb/core/kqp/opt/rbo/verification \
+python3 -m native_adapter verify before.json after.json --observation initial.json \
+  --explicit-rows --rows 2 --solver /path/to/z3 --timeout-ms 60000 \
+  --emit-smt check.smt2
+```
+
+Look for `"explicit_rows": true` and, on success, `"proof_method": "smt"`.
+This mode evaluates both original plans, including their sorts, without
+the structural proof or a reduced row bound. It can expose a mistake in
+a proof rule. Both paths share the adapter and scalar interpretation,
+and agreement at two rows only checks that bound. A solver timeout leaves
+the cross-check open.
+
+For a separate obligation at each bound, omit `--emit-smt` and replace
+`--rows 2` with `--row-bounds 2 3`. Use a direct pair without `--via` or
+`--search-scalar-witness`. A boundary that requires native context alone
+has no complete row interpretation and returns `UNSUPPORTED`.
+
 ## Develop from exports
 
 The normal development loop uses saved exports and source Python. It does not
