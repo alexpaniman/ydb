@@ -85,11 +85,11 @@ def correlated_bag_observation(before, after, row_bound):
                                     schemas=(lhs.schemas, rhs.schemas), preserve_scan_order=False)
         if result is not None:
             return result
-    left = expand_lateral_joins(before)
+    left = expand_lateral_joins(_inline_lateral_test(before), row_bound=row_bound)
     # An EXISTS subplan has no visible row position. In comparisons
     # between two relational forms keep the slice to match ROW_NUMBER.
     compares_exists = any(isinstance(s, ExistsSubplan) for s in left.snapshot.plan.subplans)
-    right = expand_lateral_joins(after, reduce_exists=compares_exists)
+    right = expand_lateral_joins(_inline_lateral_test(after), reduce_exists=compares_exists, row_bound=row_bound)
     if left is not before or right is not after:
         result = proven_observation(left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
                                     schemas=(left.schemas, right.schemas), preserve_scan_order=False)
@@ -104,6 +104,50 @@ def _and(terms):
     if not terms:
         return _TRUE
     return terms[0] if len(terms) == 1 else Expr("and", tuple(terms))
+
+
+def _inline_lateral_test(validated):
+    """Replace a positive filter conjunct inside a lateral body by a semijoin.
+
+    IN passes a row iff some eligible member compares TRUE. A NULL
+    member or needle cannot supply that match. NOT, OR and projected
+    membership can distinguish FALSE from UNKNOWN and stay untouched.
+    """
+    snapshot = validated.snapshot
+    plan = snapshot.plan
+    if snapshot.stage_graph or snapshot.semantic_mode or len(plan.subplans) != 1:
+        return validated
+    sub, = plan.subplans
+    if (not isinstance(sub, (InSubplan, ExistsSubplan)) or sub.bound_body or len(sub.consumers) != 1
+            or sub.predicate is not None and not _total_probe_expression(sub.predicate)):
+        return validated
+    nodes = plan.node_map()
+    site = nodes[sub.consumers[0]]
+    if (not isinstance(site, Filter) or not bag_consumer(site)
+            or not any(isinstance(n, LateralApply) and site.id in _plan_descendants(nodes, n.right) for n in plan.nodes)
+            or not bag_observed_nodes(validated, nodes, expand_lateral=True)[site.id]
+            or not _closed_probe_input(sub.root, nodes, {site.id})):
+        return validated
+    terms = list(_conjuncts(site.predicate))
+    binding = Expr("column", column=sub.binding)
+    if binding not in terms:
+        return validated
+    terms.remove(binding)
+    if any(sub.binding in expression_columns(term) for term in terms):
+        return validated
+    keys = ()
+    if isinstance(sub, InSubplan):
+        if (sub.element is not None or sub.lookup.type != sub.output.type
+                or sub.lookup.type not in INTEGER_TYPES | STRING_TYPES):
+            return validated
+        keys = (JoinKey(sub.lookup.column, sub.output.column),)
+    join = Join(fresh_names(validated)("matches"), site.input, sub.root, "left_semi", keys, sub.predicate or _TRUE)
+    nodes[join.id] = join
+    nodes[site.id] = replace(site, input=join.id, predicate=_and(terms))
+    try:
+        return ValidatedPlan(subquery_form(snapshot, nodes, nodes.keys(), ()))
+    except SnapshotError:
+        return validated
 
 
 def _bind_inner(expr, keys):
