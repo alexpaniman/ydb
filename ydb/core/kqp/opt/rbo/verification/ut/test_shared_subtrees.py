@@ -95,6 +95,28 @@ class SharedSubtreeTests(unittest.TestCase):
         self.assertProof(before, independent, False)
         self.assertKernel(before, independent, "COUNTEREXAMPLE")
 
+    def test_consuming_rank_preserves_bag_observation_but_row_number_needs_an_order_proof(self):
+        t = table("t", ("k", "Int64", False))
+        shared = scan(t, "a", "")
+        other = scan(t, "b", "")
+
+        def plan(copied, kind, ascending=True):
+            both = union("a", "b" if copied else "a", "k", "k")
+            rank = Expr(kind, result_type="Uint64", nullable=False, partition_by=(), window_name="w",
+                        execution_order=0, order_by=(SortOrder("out", ascending, ascending),),
+                        window_frame="rows_unbounded_preceding_current_row")
+            attach = Project("rank", both.id, (Projection("out", column("out")), Projection("r", rank)), False, True)
+            sources = (shared, other) if copied else (shared,)
+            return Snapshot((t,), Plan((*sources, both, attach), attach.id, ("out", "r"), ()))
+
+        before, after = plan(False, "window_rank"), plan(True, "window_rank")
+        self.assertProof(before, after, True, 10**18)
+        self.assertKernel(before, after, "VERIFIED_BOUNDED")
+        changed = plan(True, "window_rank", ascending=False)
+        self.assertProof(before, changed, False)
+        self.assertKernel(before, changed, "COUNTEREXAMPLE")
+        self.assertProof(plan(False, "window_row_number"), plan(True, "window_row_number"), False)
+
     def test_same_checked_expression_and_changed_error_condition(self):
         t = table("t", ("v", "String", True))
         s = scan(t, "s", "")
