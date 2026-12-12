@@ -243,7 +243,7 @@ class LogicalTerminal:
     limit: int | None
 
 
-def logical_terminal(validated: ValidatedPlan) -> LogicalTerminal | None:
+def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False) -> LogicalTerminal | None:
     """Expose the bag below a full logical ORDER BY with visible, exact keys.
 
     A bag determines all its tie-respecting sequences and their top-K prefixes.
@@ -252,7 +252,7 @@ def logical_terminal(validated: ValidatedPlan) -> LogicalTerminal | None:
     All pre-sort effects remain in the model. Only direct projections may
     follow the sort, and no subplan may observe a replaced node.
     """
-    from .ir import Limit, UnionAll, plan_node_inputs
+    from .ir import BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Limit, UnionAll, plan_node_inputs
 
     snap = validated.snapshot
     if snap.stage_graph is not None:
@@ -313,12 +313,19 @@ def logical_terminal(validated: ValidatedPlan) -> LogicalTerminal | None:
         return node.id, column
 
     sources = [origin(name) for name in visible]
+    # This opt-in requires a separate stability check on the completed
+    # means. Require ties to agree on every result field.
+    average_order = (stable_avg_union and snap.semantic_mode == BINARY64_SEMANTIC_MODE
+                     and all(isinstance(nodes[node], UnionAll) for node, _ in sources)
+                     and set(sources) == {origin(k.column) for k in current.order})
     signature = []
     for key in current.order:
         info = validated.schemas[current.input][key.column]
         name = origin(key.column)
-        if (key.comparison is not None or info.type == DOUBLE or info.integral_avg_rank
-                or not is_ordered_type(info.type) or name not in sources):
+        mean = (average_order and info.type == DOUBLE and info.integral_avg_rank
+                and key.comparison == BINARY64_ORDER_COMPARISON)
+        if not mean and (key.comparison is not None or info.type == DOUBLE or info.integral_avg_rank
+                         or not is_ordered_type(info.type) or name not in sources):
             return None
         signature.append((sources.index(name), key.ascending, key.nulls_first))
     if current.limit is not None and isinstance(nodes[current.input], UnionAll):
@@ -337,3 +344,23 @@ def logical_terminal(validated: ValidatedPlan) -> LogicalTerminal | None:
     except SnapshotError:
         return None
     return LogicalTerminal(bag, tuple(signature), limit)
+
+
+def stable_average_union_observation(before, after, row_bound):
+    """Prove a complete ordered result without changing the general SMT sort model."""
+    from .ir import BINARY64_SEMANTIC_MODE, UnionAll
+    from .logical_congruence import proven_observation
+
+    if any(v.snapshot.semantic_mode != BINARY64_SEMANTIC_MODE or v.snapshot.plan.subplans
+           or not any(isinstance(n, UnionAll) for n in v.snapshot.plan.nodes) for v in (before, after)):
+        return None
+    a, b = (logical_terminal(v, stable_avg_union=True) for v in (before, after))
+    if a is None or b is None or a.order != b.order or a.limit != b.limit:
+        return None
+    # Check every aggregate on both sides at the requested bound, without
+    # a group premise or an assumption of shared visitation order.
+    left, right = a.bag, b.bag
+    if proven_observation(left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
+                          schemas=(left.schemas, right.schemas), preserve_scan_order=False) is not None:
+        return "sequence"
+    return None

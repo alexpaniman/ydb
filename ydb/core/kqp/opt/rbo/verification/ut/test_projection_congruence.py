@@ -5,8 +5,9 @@ from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds, resolve_table_bounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_aggregate_inputs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit,
+    Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit,
     OuterBind, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table,
     UnionAll, UnionInput, VarianceStateType, parse_snapshot,
 )
@@ -152,6 +153,55 @@ class ProjectionCongruenceTest(unittest.TestCase):
             return Snapshot(tables, Plan((left, right, *tail), tail[-1].id, output, ()))
 
         return snapshot, union, top, local, limited
+
+    def test_completed_average_union_prefix_requires_stable_means_and_visible_ties(self):
+        table = Table("sales", (Column("k", "Int64", True), Column("v", "Int64", True)), ())
+        read = Scan("read", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        avg = AggregateTrait("v", "avg", "m", "Double", True, False, False,
+                             AverageStateType("Double", "Uint64", True, "integral_double_v1", "Int64", 2))
+        group = Aggregate("g", read.id, ("k",), (avg,), "undefined", False)
+        other = replace(group, id="other")
+        union = UnionAll("both", (UnionInput(group.id, ("k", "m")), UnionInput(other.id, ("k", "m"))),
+                         ("key", "mean"), False)
+        one = literal("Uint64", 1)
+        order = (SortOrder("mean", True, True, BINARY64_ORDER_COMPARISON), SortOrder("key", True, True))
+        top = Sort("sorted", union.id, order, one, "undefined")
+        local = Sort("local", other.id, (replace(order[0], column="m"), replace(order[1], column="k")),
+                     one, "undefined")
+        limited = replace(union, inputs=(union.inputs[0], replace(union.inputs[1], node=local.id)))
+
+        def plan(*tail):
+            # The rewrite also reads the second group's input independently.
+            second = (replace(read, id="copy"), replace(other, input="copy")) if limited in tail else (other,)
+            return Snapshot((table,), Plan((read, group, *second, *tail), top.id, union.output, ()),
+                            semantic_mode=BINARY64_SEMANTIC_MODE)
+
+        full = plan(union, top)
+        candidate = plan(local, limited, top)
+        self.assertIsNone(logical_terminal(ValidatedPlan(candidate)))
+        self.assertIsNotNone(logical_terminal(ValidatedPlan(candidate), stable_avg_union=True))
+        # A local prefix alone provides no arithmetic certificate.
+        self.assertIsNone(build_transformation_pair_problem(
+            full, candidate, 10, observation_snapshot=full, structural_only=True))
+        bound = resolve_table_bounds(10**12, [], full.tables, ["sales.v=0..1000"])
+        for size in (2, bound):
+            problem = build_transformation_pair_problem(full, candidate, size, observation_snapshot=full, structural_only=True)
+            self.assertEqual((problem.proof_method, problem.observation_kind), ("logical_bag_congruence", "sequence"))
+        proved, inputs, kind, _ = verify_logical_aggregate_inputs(full, candidate, full, 10)
+        self.assertTrue(proved)
+        self.assertEqual((len(inputs), kind), (2, "sequence"))
+        for change in (replace(local, limit=literal("Uint64", 0)),
+                       replace(local, order=(replace(local.order[0], ascending=False), local.order[1])),
+                       replace(local, order=(local.order[0], replace(local.order[1], nulls_first=False)))):
+            changed = plan(change, limited, top)
+            self.assertFalse(verify_logical_aggregate_inputs(full, changed, full, 10)[0])
+            self.assertIsNone(build_transformation_pair_problem(full, changed, bound, observation_snapshot=full, structural_only=True))
+        for change in (replace(top, limit=literal("Uint64", 0)),
+                       replace(top, order=(replace(order[0], ascending=False), order[1]))):
+            self.assertIsNone(build_transformation_pair_problem(
+                full, plan(local, limited, change), bound, observation_snapshot=full, structural_only=True))
+        hidden = plan(union, replace(top, order=order[:1]))
+        self.assertIsNone(logical_terminal(ValidatedPlan(hidden), stable_avg_union=True))
 
     def test_global_prefix_covers_private_union_arm_prefixes(self):
         snapshot, union, top, local, limited = self._union_prefix_plans(("v",))
