@@ -735,12 +735,18 @@ The verifier drops the temporary column at the filter and checks the
 entire resulting plan. A raw scalar that might return multiple rows
 cannot supply the singleton without the separate count argument above.
 
-For native logical pairs above two rows the verifier can look for a
-failing guard on a smaller input. It first tries the ordinary structural
-proof at the requested bound. The two-row evaluator must then establish
-guarded congruence with only unconditional logical scalar exclusions.
-The verifier repeats the bag argument at the requested bound using the
-same guard sites, including the full aggregate range and count checks.
+For logical pairs at two rows the verifier can reuse the ordinary
+problem to explain why a proof is conditional. The mismatch within
+the admitted domain must be false, with only top-level logical scalar
+exclusions remaining. If several guards are present, diagnostic Boolean
+variables name their failure predicates in the same model as the input
+rows. They occur only in the example query. A failed count alone says
+nothing about whether the plan demands the value.
+
+Above two rows the verifier first tries the ordinary structural proof
+at the requested bound. To use a two-row example it also repeats the
+conditional bag argument at the requested bound using the same guard
+sites, including the full aggregate range and count checks.
 Only a SAT result with decoded inputs can establish that a guard may fail.
 The example respects smaller table caps and all other input restrictions.
 It yields `UNKNOWN` with a conditional proof. An unsuccessful search falls

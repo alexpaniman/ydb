@@ -158,6 +158,8 @@ class KeyedScalarTests(unittest.TestCase):
         self.assertEqual(report["status"], "UNKNOWN")
         self.assertNotIn("proof_method", report)
         self.assertEqual(report["in_domain_proof_method"], "logical_guarded_congruence")
+        self.assertEqual(report["guard_example"]["failed_guards"],
+                         [{"side": "after", "node": "checked", "condition": "unprobed_group"}])
         witness = report["guard_example"]["witness"]
         self.assertEqual(len(witness["T"]), 2)
         key, other = (r["k"] for r in witness["T"])

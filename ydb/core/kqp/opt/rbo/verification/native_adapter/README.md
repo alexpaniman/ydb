@@ -413,10 +413,13 @@ prove that its COUNT guard always passes. For example, a calendar dependency
 can bound the DISTINCT month lookup in [TPC-DS Q6](../BENCHMARK_COVERAGE.md#sufficient-conditions-for-the-open-logical-comparisons).
 Use `--determines` only when the data satisfies the stated dependency.
 
-For logical pairs above two rows, `guard_example` can show an input on
+For logical pairs at two rows or more, `guard_example` can show an input on
 which a scalar cardinality check can fail. The search first tries at most
 two rows across all tables together. The nested `sample_bounds`
-and `witness` describe that input. The conditional proof still covers
+and `witness` describe that input. Each entry in `failed_guards` gives
+the plan `side`, the `node` and the failed `condition`. A `producer_count`
+exceeds one. An `unprobed_group` exceeds one for a key without a matching
+probe. The conditional proof still covers
 the requested `row_bound`. The example does not establish that the plans
 behave differently. To investigate when the plans demand the value, use
 [`find-scalar-input`](#checking-when-a-logical-rewrite-demands-a-scalar).
