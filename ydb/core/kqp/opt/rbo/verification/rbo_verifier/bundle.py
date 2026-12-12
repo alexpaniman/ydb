@@ -13,11 +13,11 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import smt
-from .analysis import AnalysisError, _project_effects, analyze_validated
+from .analysis import AnalysisError, ValidatedPlan, _project_effects, analyze_validated
 from .bounds import RowBound, TableRowBounds, table_rows
 from .ir import (
-    Aggregate, Column, EmptySource, Filter, Join, Limit, Project, ResultObservation, Scan, Snapshot, Sort, Table, UnionAll,
-    load_snapshot, query_parameters, snapshot_expressions,
+    Aggregate, Column, EmptySource, ExistsSubplan, Expr, Filter, Join, Limit, Project, Projection, ResultObservation, Scan,
+    Snapshot, SnapshotError, Sort, Table, UnionAll, _plan_descendants, load_snapshot, query_parameters, snapshot_expressions,
 )
 from .relation import Database, MismatchBranch, RelationError, bundle_mismatch, check_bundle_choices, successful_family_reachable
 from .scalar import Encoder as ScalarEncoder
@@ -193,6 +193,82 @@ def _moment_inputs(snapshot, include_deviation):
     return inputs
 
 
+def _visible_group_input(validated):
+    """Expose the bag consumed by a final group, aligned by result positions."""
+    from .integral_average import integral_average_input
+    from .types import INTEGER_TYPES
+
+    snapshot = validated.snapshot
+    plan = snapshot.plan
+    nodes = plan.node_map()
+    if any(not isinstance(s, ExistsSubplan) or s.bound_body for s in plan.subplans):
+        return None
+    fields = plan.output
+    group = nodes[plan.root]
+    while isinstance(group, Project):
+        if group.logical_window or any(c.expression.kind != "column" or c.error_on_null or c.require_total
+                                       or c.require_at_most_one is not None for c in group.columns):
+            return None
+        columns = {c.output: c.expression.column for c in group.columns}
+        fields = tuple(columns[name] for name in fields)
+        group = nodes[group.input]
+        if not set(fields) <= validated.schemas[group.id].keys():
+            return None
+    if (not isinstance(group, Aggregate) or group.phase != "undefined" or not group.keys or group.distinct_all
+            or not any(integral_average_input(t) for t in group.aggregates)
+            or set(fields) != set(validated.schemas[group.id])):
+        return None
+
+    # Every grouping key is visible. Repeating an output just repeats its
+    # argument, so sharing two identical counts cannot change the comparison.
+    traits = {t.output: t for t in group.aggregates}
+    layout, arguments = [], []
+    for output, name in zip(plan.output, fields):
+        trait = traits.get(name)
+        argument = trait.input if trait else name
+        kind = validated.schemas[group.input][argument].type
+        if trait is not None:
+            average = integral_average_input(trait) and argument in group.keys
+            exact = trait.state is None and (
+                trait.function == "count" or trait.function in {"sum", "min", "max"} and kind in INTEGER_TYPES)
+            if trait.unwrap or trait.distinct or not (average or exact):
+                return None
+        layout.append((kind, replace(trait, input="", output="") if trait else None))
+        if kind != "Void":
+            arguments.append(Projection(output, Expr("column", column=argument)))
+    # COUNT(*) depends on multiplicity alone. Remove its private Void
+    # literals, which cannot flow through a result projection.
+    source = nodes[group.input]
+    if isinstance(source, Project):
+        nodes[source.id] = replace(source, columns=tuple(c for c in source.columns if c.expression.kind != "void"))
+    nodes[group.id] = Project(group.id, group.input, tuple(arguments), False)
+    keep = set(_plan_descendants(nodes, group.id))
+    for sub in plan.subplans:
+        if not set(sub.consumers) <= keep:
+            return None
+        keep.update(_plan_descendants(nodes, sub.root))
+    prefix = replace(plan, nodes=tuple(n for k, n in nodes.items() if k in keep),
+                     root=group.id, output=tuple(c.output for c in arguments))
+    try:
+        return layout, ValidatedPlan(replace(snapshot, plan=prefix, semantic_mode=None, unordered_result=True))
+    except SnapshotError:
+        return None
+
+
+def _same_visible_group_inputs(left, right, row_bound):
+    """Compare the complete input bags before assuming stability of the visible averages."""
+    from .logical_congruence import proven_observation
+    from .subquery_congruence import correlated_bag_observation
+
+    lhs, rhs = _visible_group_input(left), _visible_group_input(right)
+    if lhs is None or rhs is None or lhs[0] != rhs[0]:
+        return False
+    a, b = lhs[1], rhs[1]
+    return (proven_observation(a.snapshot, b.snapshot, before_evaluation=True, row_bound=row_bound,
+                               schemas=(a.schemas, b.schemas), preserve_scan_order=False) is not None
+            or correlated_bag_observation(a, b, row_bound) is not None)
+
+
 def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, group_limit=None, include_deviation=False):
     """Check a logical pair under premises on the before plan, independent of the observation anchor."""
     from .logical_congruence import proven_observation
@@ -239,6 +315,9 @@ def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, gr
         if not proved and before.semantic_mode is not None:
             inputs = _moment_inputs(before, include_deviation)
             proved = bool(inputs) and prove(exact_avg_inputs=not include_deviation, exact_moment_inputs=include_deviation)
+            if (not proved and (terminal or not ordered) and inputs
+                    and all(t["argument"] in t["keys"] for t in inputs)):
+                proved = _same_visible_group_inputs(left, right, row_bound)
     return proved, inputs, "sequence" if ordered else "bag", before.semantic_mode
 
 

@@ -14,7 +14,7 @@ from native_adapter.cli import main
 from native_adapter.group_csv import check_group_files
 from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import (
-    Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
+    Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
     Join, JoinKey, Plan, Project, Projection, ResultObservation, Scan, ScanColumn, Snapshot, Sort, SortOrder,
     StageGraph, Table, VarianceStateType,
 )
@@ -228,6 +228,60 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.assertEqual(report["chain_stopped"]["link"], 1)
         self.assertEqual(report["rounding_example"]["side"], "before")
         self.assertNotIn("proof_chain", report)
+
+    def _key_average(self, inline, *, match="k", average="k", counted="star", join_kind="left_semi"):
+        # Five sales can have the same key. An inner join can incorrectly
+        # multiply each sale by the number of matching items.
+        nodes = list(self.scans)
+        if inline:
+            nodes.append(replace(self.join, kind=join_kind, keys=(JoinKey(match, "ik"),)))
+            calls = ()
+        else:
+            nodes.append(Filter("exists", "s", col("found")))
+            calls = (ExistsSubplan("found", "i", Expr("eq", (col("k"), col("ik"))), ("k",), ("exists",)),)
+        columns = [Projection("k", col("k")), Projection("v", col("v"))]
+        if counted == "star":
+            columns.append(Projection("star", Expr("void", result_type="Void", nullable=False)))
+        nodes.append(Project("columns", nodes[-1].id, tuple(columns), False))
+        mean = replace(self.group.aggregates[0], input=average)
+        count = AggregateTrait(counted, "count", "n", "Uint64", False, False, False)
+        nodes.append(replace(self.group, input="columns", aggregates=(mean, count)))
+        nodes.append(self.sort)
+        return replace(self.before, plan=Plan(tuple(nodes), self.sort.id, ("k", "mean", "n"), calls))
+
+    def test_visible_key_average_compares_bags_and_aggregate_arguments(self):
+        before, after = self._key_average(False), self._key_average(True)
+        args = [*self.args, "--rows", str(10**18)]
+        # Start from the semijoin. Its prefix needs the explicit input bag
+        # comparison, since it is outside the inner-join algebra for moments.
+        self.plans.update(before=after, after=before, anchor=before)
+        report = self.check("verify-avg-inputs", *args)
+        self.assertEqual(report["before_average_inputs"], [
+            {"node": "g", "input": "columns", "keys": ["k"], "argument": "k", "type": "Int64"}])
+        for change in ({"match": "v"}, {"average": "v"}, {"counted": "v"}, {"join_kind": "inner"}):
+            with self.subTest(change=change):
+                self.plans["before"] = self._key_average(True, **change)
+                self.check("verify-avg-inputs", *args, status="UNKNOWN")
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
+    def test_repeated_key_example_honors_real_exists_and_sample_bounds(self):
+        from rbo_verifier.average_probe import prepare
+        before, after = self._key_average(False), self._key_average(True)
+        self.plans.update(before=before, after=after, anchor=before)
+        args = [*self.args, "--rows", "10", "--solver", os.environ["RBO_Z3"]]
+        report = self.check("verify", *args, status="UNKNOWN")
+        self.assertNotIn("witness", report)
+        example = report["rounding_example"]
+        rows = example["witness"]
+        x = (1 << 54) // 5 + 3
+        self.assertEqual(example["counts"], [[x, 5]])
+        self.assertEqual([r["k"] for r in rows["sales"]], [x] * 5)
+        self.assertIn(x, [r["k"] for r in rows["items"]])
+        self.assertEqual(example["sample_bounds"]["row_bound"], 5)
+        self.assertIsNone(prepare(before, after, before, TableRowBounds(10, {"sales": 4}), 3000))
+        self.assertIsNone(prepare(before, self._key_average(True, join_kind="inner"), before, 10, 3000))
+        limited = self.check("verify", *args, "--integer-range", "sales.k=1..4", status="VERIFIED_BOUNDED")
+        self.assertNotIn("rounding_example", limited)
 
     def test_mismatched_join_order_and_limit_are_not_covered(self):
         for changed in (replace(self.join, keys=(JoinKey("v", "ik"),)),
