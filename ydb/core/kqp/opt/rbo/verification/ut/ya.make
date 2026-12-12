@@ -6,6 +6,7 @@ TEST_SRCS(
     test_cardinality_projection.py
     test_checked_concat.py
     test_cli_budget.py
+    test_full_join.py
     test_integral_average.py
     test_integral_variance.py
     test_ir.py
