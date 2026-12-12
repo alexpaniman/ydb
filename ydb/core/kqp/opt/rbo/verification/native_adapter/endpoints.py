@@ -254,6 +254,9 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
     except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
         report.update(status="UNKNOWN", reason=str(error))
     if logical and report["status"] != "UNKNOWN":
+        if "semantic_mode" in report:
+            from rbo_verifier.verify import outcome_equality_metadata
+            report.update(outcome_equality_metadata(report.pop("semantic_mode")))
         method = "joint_reduction_congruence" if schedules else "logical_bag_congruence"
         if concat and report["before_concat_inputs"]:
             method = "logical_checked_concat_congruence"

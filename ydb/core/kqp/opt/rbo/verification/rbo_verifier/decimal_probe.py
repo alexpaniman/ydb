@@ -158,7 +158,8 @@ def explain(before, after, observation, bound, timeout_ms, solver):
     reason = "cannot prove order independence of Decimal SUM at the requested input bounds"
     if domain.dependencies != limits.dependencies:
         reason += " or bound scalar lookup cardinality without an additional functional dependency"
+    mode = proof.get("input_semantic_mode", proof.get("semantic_mode"))
     return {
-        **verify.Result("UNKNOWN", bound, reason=reason, semantic_mode=proof.get("semantic_mode")).to_json(),
+        **verify.Result("UNKNOWN", bound, reason=reason, semantic_mode=mode).to_json(),
         "observation_kind": proof["observation_kind"], "restricted_proofs": proofs,
     }

@@ -28,6 +28,7 @@ from .verify import (
     build_problem,
     build_transformation_pair_problem,
     build_transformation_prefix_problem,
+    outcome_equality_metadata,
     solve,
 )
 
@@ -304,6 +305,7 @@ def _chain_proof(options, original, load, direct):
     pinned = {options.before: hashes["before"], options.after: hashes["after"]}
     parameters, steps = {}, []
     domain = None
+    matched_choices = False
     observation = "bag_and_sequence"
     local_fields = {"status", "proof_method", "observation_kind", "observation_source",
                     "native_structure_sha256", "solver_row_bound"}
@@ -341,6 +343,14 @@ def _chain_proof(options, original, load, direct):
         if digest != {"before": pinned[first], "after": pinned[last], "observation": hashes["observation"]}:
             return stopped(index, "UNKNOWN", "native plan bytes changed along the chain")
         common = {k: v for k, v in link.items() if k not in local_fields}
+        # Independent-schedule agreement implies equal outcome languages.
+        # If any link needs matching choices, only the latter composes.
+        if "input_semantic_mode" in common:
+            mode = common.pop("input_semantic_mode")
+            if "semantic_mode" in common or common.pop("proof_obligation", None) != "outcome_language_equality":
+                return stopped(index, "UNKNOWN", "inconsistent link proof obligation")
+            common["semantic_mode"] = mode
+            matched_choices = True
         if domain is None:
             domain = common
         if (common != domain or any(k in original and v != original[k] for k, v in common.items())
@@ -358,6 +368,8 @@ def _chain_proof(options, original, load, direct):
     expected = original.get("observation_kind")
     if expected is not None and observation not in {expected, "bag_and_sequence"}:
         return stopped(len(steps), "UNKNOWN", "chain does not cover the original observation")
+    if matched_choices:
+        domain.update(outcome_equality_metadata(domain.pop("semantic_mode")))
     return 0, {**domain, "status": "VERIFIED_BOUNDED", "proof_method": "native_pair_chain",
                "observation_kind": observation, "native_structure_sha256": hashes, "proof_chain": steps}
 
@@ -618,7 +630,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                     "status": "FORMULA_EMITTED",
                     "row_bound": options.rows,
                     "task_bound": TASKS,
-                    **({"semantic_mode": problem.semantic_mode} if problem.semantic_mode is not None else {}),
+                    **problem.formula_metadata(),
                 },
                 comparison_scope, observation_metadata,
             )
