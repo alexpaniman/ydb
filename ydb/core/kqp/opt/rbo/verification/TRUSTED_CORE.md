@@ -471,8 +471,22 @@ labels for subsequent copies. The verifier composes ordered column renames
 once and reuses their field mapping. Each visit still binds an independent row.
 
 The [shared subtree proof](rbo_verifier/shared_subtrees.py) follows
-each copy to its consumers and checks whether a different visitation
-order can affect a reduction. A scalar count check outside the copied
+each copy in the expanded graph to its actual consumers. Every copy must
+produce the same bag. For each original operator, at most one copy can
+have consumers that observe its row order. Given a shared execution,
+replay it at every copy. In the reverse direction, keep the exact order
+of the one sensitive copy. Every other consumer accepts that bag in any
+order. Following the consumers through intermediate operators propagates
+the same requirement to their inputs.
+
+For example, one copy can supply a rounded AVG while a second supplies
+the rows joined to that average and sorted afresh. The proof preserves
+the AVG visitation order. It declines two copies that each feed an
+order-sensitive reduction. A logical RANK counts strictly preceding
+occurrences and is independent of the order among peers. A ROW_NUMBER
+in the same window can distinguish them.
+
+A scalar count check outside the copied
 nodes returns its direct input whenever it succeeds. To bound successful
 reductions, the verifier can use that value on every input, including
 inputs on which the check could fail. This calculation proves only

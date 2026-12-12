@@ -188,6 +188,47 @@ class SharedSubtreeTests(unittest.TestCase):
         self.assertKernel(case(False, explicit=True), case(True, explicit=True), "VERIFIED_BOUNDED")
         self.assertKernel(case(False, explicit=True), case(True, checked=False), "COUNTEREXAMPLE")
 
+    def test_exactly_one_copy_can_supply_the_visitation_for_a_retained_reduction(self):
+        t = table("t", ("x", "Decimal(34,2)", True))
+        s, other = scan(t, "s", ""), scan(t, "other", "")
+        trait = AggregateTrait("x", "sum", "out", "Decimal(35,2)", True, False, False)
+        reduction = Aggregate("g", s.id, (), (trait,), "undefined", False)
+        # One use observes the scan as a bag. Keep the order of the
+        # input that feeds the SUM, even if it is the second port.
+        cross = Join("attach", s.id, reduction.id, "cross", (), Expr("literal", result_type="Bool", nullable=False, value=True))
+        before = snapshot((t,), s, reduction, cross)
+        for group, join in ((replace(reduction, input=other.id), cross), (reduction, replace(cross, left=other.id))):
+            after = snapshot((t,), s, other, group, join)
+            self.assertProof(before, after, True, 11)
+            self.assertKernel(before, after, "VERIFIED_BOUNDED")
+
+        # Both SUMs can observe visitation above the headroom bound.
+        # Distinct output operators do not make those scan choices independent.
+        other_sum = replace(reduction, id="second")
+        both = union(reduction.id, other_sum.id, "out", "out")
+        coupled = snapshot((t,), s, reduction, other_sum, both)
+        independent = snapshot((t,), s, other, reduction, replace(other_sum, input=other.id), both)
+        self.assertProof(coupled, independent, True, 10)
+        self.assertProof(coupled, independent, False, 11)
+
+    def test_one_sensitive_copy_cannot_hide_a_second_ordered_dependency(self):
+        t = table("t", ("v", "Uint64", False))
+        s = scan(t, "s", "")
+        other = replace(s, id="other")
+
+        def plan(copy, *, both):
+            prefix = Limit("first", s.id, literal(1), None, "undefined")
+            right = other if copy else s
+            nodes = [s, other, prefix] if copy else [s, prefix]
+            if both:
+                right = replace(prefix, id="second", input=right.id)
+                nodes.append(right)
+            return snapshot((t,), *nodes, union(prefix.id, right.id, "v", "v"))
+
+        self.assertProof(plan(False, both=False), plan(True, both=False), True)
+        self.assertKernel(plan(False, both=False), plan(True, both=False), "VERIFIED_BOUNDED")
+        self.assertProof(plan(False, both=True), plan(True, both=True), False)
+
     def test_observer_can_see_a_copied_bags_encounter_order(self):
         t = table("t", ("v", "Uint64", False))
         s = scan(t, "s", "")
