@@ -85,6 +85,18 @@ The [window results](../BENCHMARK_COVERAGE.md#window-rewrites) separate
 logical rewrites from subsequent join planning. To include every event,
 run the sweep below with `"$corpora/windows"` as the corpus argument.
 
+To check a large table with a small partition, add an explicit key limit.
+For example, the following condition allows at most two occurrences of
+each `b`, including NULL. Compare with the same command without
+`--max-key-rows` to see which proof needs the condition.
+
+```bash
+p="$corpora/windows/cases/windows.Window-72.sql.r0.e002"
+python3 -m native_adapter verify "$p/before.json" "$p/after.json" \
+  --observation "$p/observation.json" --solver "$solver" \
+  --rows 1000000000000000000 --max-key-rows /Root/t1:b=2
+```
+
 ### Recheck all captured events
 
 ```bash
