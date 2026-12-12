@@ -139,20 +139,26 @@ class ContractTest(unittest.TestCase):
             lower(raw)
 
     @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
-    def test_dynumber_equality_remains_abstract(self):
-        def compare(value):
+    def test_dynumber_equality_folds_only_proven_present_decimal_literals(self):
+        def compare(value, reference="1.23"):
             f = fixtures.Fixture()
             u = Calls(f)
             def predicate(row):
                 def cast(text):
                     return f.call("SafeCast", [u.literal("String", text), u.desc("DyNumber?")],
                                   u.annotation("DyNumber?"))
-                return f.call("==", [cast("1.23"), cast(value)], u.annotation("Bool?"))
+                return f.call("==", [cast(reference), cast(value)], u.annotation("Bool?"))
             f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(predicate, u.annotation("Bool?"))
             return f.raw
         initial = compare("1.23")
-        self.assertEqual(self.verify(initial, initial)["status"], "VERIFIED_BOUNDED")
-        self.assertEqual(self.verify(initial, compare("1.32"))["status"], "UNKNOWN")
+        for left, right in (("1.23", "+001.230"), ("-0.00", "0"), ("-0010", "-10.0"),
+                            ("0.01", "00.0100"), ("9" * 38, "9" * 38)):
+            self.assertEqual(self.verify(initial, compare(left, right))["status"], "VERIFIED_BOUNDED")
+        for left, right in (("1.32", "1.23"), ("0.01", "0.1"), ("10", "1"), ("-1", "1"),
+                            ("9" * 38, "9" * 37 + "8")):
+            self.assertEqual(self.verify(initial, compare(left, right))["status"], "COUNTEREXAMPLE")
+        for value in ("9" * 39, "123e-2", "1.2.3", "１.２３"):
+            self.assertEqual(self.verify(initial, compare(value))["status"], "UNKNOWN")
         with self.assertRaisesRegex(AdapterError, "short source literal"):
             lower(compare("1" * 4097))
 

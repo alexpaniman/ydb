@@ -13,7 +13,7 @@ from rbo_verifier.types import (
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
 from . import cbo, decimal_states, relational
-from .contracts import json_member, total_call
+from .contracts import dynumber_equal, json_member, total_call
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
 from .storage import check_ordered_reads, column_range, olap_filter, olap_json_projection, storage_predicate
 from .subplans import Subplans
@@ -411,9 +411,7 @@ class Lowerer:
             require(name in self.handlers, f"unsupported callable {name!r}; add a reviewed Python handler")
             args = [operand(child) for child in children]
             if name == "==" and len(args) == 2 and all(a.signature == ("DyNumber", True) for a in args):
-                # The input token has no numeric or comparison semantics.
-                # Keep the optional result abstract even for constant casts.
-                result = total_call("builtin:DyNumber.Equal", args, "Bool?")
+                result = dynumber_equal(*args)
             else:
                 result = self.handlers[name](name, args)
             require(isinstance(result, Scalar), "scalar handler must return a typed Scalar")
