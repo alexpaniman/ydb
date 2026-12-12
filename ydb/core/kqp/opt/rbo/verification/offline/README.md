@@ -194,7 +194,11 @@ preserves the output schema. It samples at most one case per query and
 mutation kind. Some edits preserve results under the captured constraints.
 
 The normal verifier and explicit bounded row model share the scalar encoder.
-Each witness is pinned to a fresh row model for replay. A proof contradicted
+The runner pins the first available witness to a fresh row model for replay.
+If the solver finds a difference but times out returning the rows, the runner
+can use the explicit check's witness. The report records `replay_source`.
+A missing witness on both checks or a failed replay leaves the difference
+`UNCONFIRMED`. A proof contradicted
 by explicit SMT, a missed or unconfirmed witness, or a failed control makes
 the command fail. Inconclusive samples are counted separately. Findings here
 refer to deliberately changed plans and cannot establish a bug in YDB.
