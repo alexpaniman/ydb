@@ -894,6 +894,24 @@ lookup may also compute summaries for extra outer keys under these
 conditions. The comparison checks the full returned columns, final sort
 and multiplicities against the physical plan.
 
+For logical inlining and decorrelation, the verifier can derive a grouped
+lookup on either side of the comparison. A LateralApply must compute one
+global aggregate for each parameter tuple. Every qualifying inner row
+must determine those parameters by equality. The proof retains the whole
+predicate, including its treatment of NULLs. A shared input may itself
+contain grouping if the reduction is total and independent of visitation
+order. A COUNT over a Void marker still counts every row. Decimal result
+maps run after restoration of the empty group's value.
+
+The verifier checks the new groups even for keys that no outer row requests.
+It then checks all consumers of each restored lookup in the validated plan,
+where uniqueness of the grouped keys can bound downstream sums. A positive
+LIMIT over a single global aggregate cannot select between rows. A LIMIT
+on the lookup itself can expose order and prevents this proof. A closed
+IN subplan consumes a bag, so the lookup may appear inside its set. The
+proof keeps all membership bindings and excludes membership calls in the
+parameterized body. It compares both complete plans after normalization.
+
 Bound parameters can also occur in typed expressions feeding aggregate
 arguments, such as `MAX(inner.c - outer.b)`. The grouped proof restores
 the bound fields immediately after filtering. Each projection then

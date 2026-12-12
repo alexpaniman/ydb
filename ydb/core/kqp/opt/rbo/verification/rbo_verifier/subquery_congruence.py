@@ -50,9 +50,20 @@ def correlated_bag_observation(before, after, row_bound):
     for form in scalar_domain_lookups(before, after, row_bound):
         if projected_observation(form, after, require_layout_change=False) is not None:
             return "bag"
-    if any(isinstance(n, LateralApply) for n in before.snapshot.plan.nodes):
-        form = _grouped_lateral_lookups(before, row_bound)
-        if form is not None and projected_observation(form, after, require_layout_change=False) is not None:
+    # Scalar inlining can stop at an Apply, including inside an IN set.
+    # Derive a grouped lookup independently from each side and compare
+    # the complete plans, including any surrounding membership filters.
+    grouped = _grouped_lateral_lookups(before, row_bound)
+    if grouped is not None and projected_observation(grouped, after, require_layout_change=False) is not None:
+        return "bag"
+    if grouped is not None or any(isinstance(s, ScalarSubplan) and s.dependencies for s in before.snapshot.plan.subplans):
+        target = _grouped_lateral_lookups(after, row_bound)
+        if grouped is not None:
+            target = target or after
+            if proven_observation(grouped.snapshot, target.snapshot, before_evaluation=True, row_bound=row_bound,
+                                  schemas=(grouped.schemas, target.schemas), preserve_scan_order=False) is not None:
+                return "bag"
+        elif target is not None and subquery_observation(before, target.snapshot, target.schemas, row_bound) is not None:
             return "bag"
     left = _expand_lateral_joins(before)
     right = _expand_lateral_joins(after)
@@ -203,11 +214,22 @@ def _bag_consumer(node, *, checked_counts=False, total=_total_probe_expression):
     return isinstance(node, UnionAll)
 
 
-def _bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=None, total=_total_probe_expression):
+def _singleton_prefix(limit, nodes):
+    """A positive prefix cannot select between rows of a global aggregate."""
+    if (limit.phase != "undefined" or limit.offset is not None or limit.ensure_at_most_one
+            or limit.count.kind != "literal" or limit.count.value <= 0):
+        return False
+    _, group = _projects(nodes, nodes[limit.input])
+    return _scalar_group(group)
+
+
+def _bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=None, total=_total_probe_expression,
+                        bag_roots=()):
     # Every consumer of a replaced relation must tolerate a change in row
     # visitation. A single LIMIT, window or checked projection on any path
     # can expose it, including on a second use of a shared relation.
     safe = {validated.snapshot.plan.root: True}
+    safe.update(dict.fromkeys(bag_roots, True))
     for ident in reversed(validated.schemas):
         # A count guard above the rewrite stays on its actual rows. The
         # independent signature comparison must also prove this guard total.
@@ -216,6 +238,8 @@ def _bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=
         if carries_bag:
             if isinstance(node, Aggregate) and stable_group is not None:
                 carries_bag = node.phase == "undefined" and stable_group(ident)
+            elif isinstance(node, Limit) and stable_group is not None:
+                carries_bag = _singleton_prefix(node, nodes)
             else:
                 carries_bag = _bag_consumer(node, checked_counts=checked_counts, total=total)
         for child in plan_node_inputs(node):
@@ -504,8 +528,22 @@ def folded_boolean_probes(before, after, row_bound):
             continue
 
 
-def _grouped_lateral_lookup(apply, nodes, schemas, fresh):
+def _closed_group_input(inner, nodes, stable_group):
+    """A shared grouped input must be repeatable even for unrequested keys."""
+    from .projection_congruence import _total_at_site
+    while isinstance(inner, (Aggregate, Project, Filter)):
+        if isinstance(inner, Aggregate):
+            if inner.phase != "undefined" or not stable_group(inner.id):
+                return False
+        elif not _bag_consumer(inner, total=_total_at_site):
+            return False
+        inner = nodes[inner.input]
+    return _closed_probe_input(inner.id, nodes, {})
+
+
+def _grouped_lateral_lookup(apply, nodes, schemas, fresh, stable_group):
     """Replace per-row scalar aggregation by a lookup in the grouped inner bag."""
+    from .projection_congruence import _total_at_site
     outputs, group = _projects(nodes, nodes[apply.right])
     if not _scalar_group(group):
         return None
@@ -513,11 +551,11 @@ def _grouped_lateral_lookup(apply, nodes, schemas, fresh):
     if not isinstance(where, Filter) or not _bag_consumer(where):
         return None
     inputs, outputs = tuple(inputs), tuple(outputs)
-    if not all(_bag_consumer(p) for p in (*inputs, *outputs)):
+    if not all(_bag_consumer(p, total=_total_at_site) for p in (*inputs, *outputs)):
         return None
     if not isinstance(nodes[where.input], OuterBind):
         return None
-    parsed = _lateral_body(apply, where, nodes)
+    parsed = _lateral_body(apply, where, nodes, stable_group=stable_group)
     if parsed is None:
         return None
     inner, local, _ = parsed
@@ -554,7 +592,9 @@ def _grouped_lateral_lookup(apply, nodes, schemas, fresh):
 def _grouped_lateral_lookups(validated, row_bound):
     from .projection_congruence import _total_at_site
     snapshot = validated.snapshot
-    if snapshot.stage_graph or snapshot.semantic_mode or snapshot.plan.subplans:
+    if (snapshot.stage_graph or snapshot.semantic_mode or not any(isinstance(n, LateralApply) for n in snapshot.plan.nodes)
+            or any(not isinstance(s, InSubplan) or s.bound_body or s.dependencies or s.element or s.predicate
+                   for s in snapshot.plan.subplans)):
         return None
     try:
         context = analyze_validated(validated)
@@ -562,25 +602,40 @@ def _grouped_lateral_lookups(validated, row_bound):
         return None
     nodes = context.nodes
     stable = order_independent_groups(context, row_bound, 4 * len(nodes))
-    safe = _bag_observed_nodes(validated, nodes, stable_group=stable, total=_total_at_site)
     fresh = _fresh_names(validated)
     rewritten = dict(nodes)
-    groups = []
+    groups = {}
+    # A closed membership set observes the bag at its root. Keep its exact
+    # consumer and binding. A call in the parameterized body could instead
+    # move across the lookup, changing when that call is evaluated.
+    members = snapshot.plan.subplans
+    consumers = {c for s in members for c in s.consumers}
     for key, node in nodes.items():
-        if isinstance(node, LateralApply) and safe.get(key):
-            change = _grouped_lateral_lookup(node, nodes, context.schemas, fresh)
+        if isinstance(node, LateralApply):
+            if consumers and not consumers.isdisjoint(_plan_descendants(nodes, node.right)):
+                return None
+            change = _grouped_lateral_lookup(node, nodes, context.schemas, fresh, stable)
             if change is not None:
                 steps, group = change
                 rewritten.update((n.id, n) for n in steps)
-                groups.append(group)
+                groups[key] = group
     if not groups:
         return None
     try:
-        form = ValidatedPlan(_form(snapshot, rewritten, _plan_descendants(rewritten, snapshot.plan.root), ()))
+        keep = _plan_descendants(rewritten, snapshot.plan.root)
+        for sub in members:
+            keep = keep.union(_plan_descendants(rewritten, sub.root))
+        form = ValidatedPlan(_form(snapshot, rewritten, keep, members))
         # The decorrelated plan can visit a group no outer row asks for.
         # Prove totality and visitation independence on the entire new input.
-        stable = order_independent_groups(analyze_validated(form), row_bound, 4 * len(form.schemas))
-        if all(g in form.schemas and stable(g) for g in groups):
+        normalized = analyze_validated(form)
+        stable = order_independent_groups(normalized, row_bound, 4 * len(form.schemas))
+        # Each restored lookup retains the original Apply ID and produces
+        # one row per left row. Check every consumer here, where the bag
+        # algebra can bound downstream aggregates using the lookup's keys.
+        safe = _bag_observed_nodes(form, normalized.nodes, stable_group=stable, total=_total_at_site,
+                                   bag_roots=(s.root for s in members))
+        if all(safe.get(key) and g in form.schemas and stable(g) for key, g in groups.items()):
             return form
     except (AnalysisError, SnapshotError):
         pass
@@ -612,7 +667,7 @@ def _expand_lateral_joins(validated):
         return validated
 
 
-def _lateral_body(apply, inner, nodes, *, drop_sorts=False):
+def _lateral_body(apply, inner, nodes, *, drop_sorts=False, stable_group=None):
     body = []
     while isinstance(inner, (Filter, Project)) or drop_sorts and isinstance(inner, Sort):
         if not _bag_consumer(inner):
@@ -625,7 +680,12 @@ def _lateral_body(apply, inner, nodes, *, drop_sorts=False):
     while isinstance(inner, OuterBind) and inner.id in bindings:
         local[inner.local_column] = bindings.pop(inner.id)
         inner = nodes[inner.input]
-    if bindings or not local or not _closed_probe_input(inner.id, nodes, {}):
+    if bindings or not local:
+        return None
+    if stable_group is not None:
+        if not _closed_group_input(inner, nodes, stable_group):
+            return None
+    elif not _closed_probe_input(inner.id, nodes, {}):
         return None
     return inner, local, reversed(body)
 
