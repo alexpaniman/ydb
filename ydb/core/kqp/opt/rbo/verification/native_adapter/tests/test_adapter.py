@@ -901,6 +901,30 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(rows[0]["native_capture_sha256"], "capture")
         self.assertTrue(all("implied_by_row_bound" not in v for v in rows[1:]))
 
+    def test_pair_memory_exhaustion_preserves_bound_and_digests_without_claiming_a_proof(self):
+        from rbo_verifier import cli
+        args = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
+                "--solver", "z3", "--rows", "10", "--construction-timeout-ms", "60000"]
+        loader = mock.Mock(side_effect=lambda path: (object(), str(path)))
+        problem = mock.Mock(observation_kind="bag", proof_method="single_row_bag_smt")
+        for stage in ("build", "solve"):
+            with (self.subTest(stage=stage),
+                  mock.patch.object(cli, "build_transformation_pair_problem", return_value=problem,
+                                    side_effect=MemoryError if stage == "build" else None),
+                  mock.patch.object(cli, "solve", side_effect=MemoryError),
+                  redirect_stdout(io.StringIO()) as output):
+                rc = cli.main(args, native_loader=loader)
+                self.assertEqual(rc, 2)
+                verdict = json.loads(output.getvalue())
+                self.assertEqual(verdict["status"], "UNKNOWN")
+                self.assertEqual(verdict["phase"], "memory")
+                self.assertIn("memory", verdict["reason"])
+                self.assertEqual((verdict["row_bound"], verdict["task_bound"]), (10, 2))
+                self.assertEqual(verdict["native_structure_sha256"],
+                                 {"before": "before", "after": "after", "observation": "anchor"})
+                for key in ("construction_timeout_ms", "proof_method", "solver_row_bound", "witness"):
+                    self.assertNotIn(key, verdict)
+
     def test_pair_bound_sweep_pins_plans_observation_and_domain(self):
         from rbo_verifier import cli
         args = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",

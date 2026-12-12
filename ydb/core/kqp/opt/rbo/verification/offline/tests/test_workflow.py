@@ -217,6 +217,23 @@ class OfflineWorkflowTest(unittest.TestCase):
         self.assertEqual(verdict["status"], "UNKNOWN")
         self.assertEqual(verdict["phase"], "offline_guard")
 
+    def test_data_guard_stops_verifier_before_it_exhausts_the_heap(self):
+        self.add()
+        # A private, untouched mapping counts against RLIMIT_DATA without
+        # using the corresponding physical memory or hitting the RSS guard.
+        self.fake_verifier(extra="""
+import mmap, resource, time
+with open('/proc/self/status') as status:
+    data = next(int(line.split()[1]) * 1024 for line in status if line.startswith('VmData:'))
+limit = resource.getrlimit(resource.RLIMIT_DATA)[0]
+allocation = mmap.mmap(-1, limit - data - 2**20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+time.sleep(5)
+""")
+        self.assertEqual(self.run_fake("memory")["counts"], {"UNKNOWN": 1})
+        receipt = json.loads((self.root / "memory/q1/receipt.json").read_text())
+        self.assertEqual(receipt["process"]["stop_reason"], "verifier_data_limit")
+        self.assertEqual(receipt["verdict"]["phase"], "offline_guard")
+
     def test_real_wall_guard_prevents_late_success(self):
         self.add()
         self.fake_verifier(extra="import time; time.sleep(5)")

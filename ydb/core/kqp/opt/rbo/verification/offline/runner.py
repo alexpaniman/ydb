@@ -84,6 +84,20 @@ def _inspect(pid: int):
         return None
 
 
+def _near_data_limit(pid: int, limit: int) -> bool:
+    # CPython can fail while allocating an exception or even its traceback.
+    # Leave a little room before RLIMIT_DATA. VmData tracks this process's
+    # writable private mappings, unlike RSS which also includes shared pages.
+    reserve = min(4 * MIB, limit // 100)
+    try:
+        for line in Path(f"/proc/{pid}/status").read_bytes().splitlines():
+            if line.startswith(b"VmData:"):
+                return int(line.split()[1]) * 1024 >= limit - reserve
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
 def _available_memory() -> int:
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
@@ -171,6 +185,8 @@ def guarded_process(arguments: list[str], directory: Path, limits: Limits, envir
                     stopped = "wall_timeout"
                 elif total > limits.tree_rss_mib * MIB:
                     stopped = "tree_memory_limit"
+                elif _near_data_limit(process.pid, effective[resource.RLIMIT_DATA]):
+                    stopped = "verifier_data_limit"
                 elif _available_memory() < limits.host_reserve_mib * MIB:
                     stopped = "host_memory_reserve"
                 if stopped:
