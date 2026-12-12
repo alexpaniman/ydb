@@ -69,8 +69,8 @@ all three counterexamples and added three structural proofs for TPC-DS Q58.
 Its scalar lookups are demanded inside the IN sets even on empty sales
 tables. The [membership proof](TRUSTED_CORE.md) compares when both plans
 fail and separately checks successful results. The seven remaining scalar
-obligations are in Q6, Q14's second result and Q54. Q17 still needs an
-argument about integral AVG rounding.
+obligations are in Q6, Q14's second result and Q54. Q17 still needs a
+proof that accounts for integral AVG and sample deviation rounding.
 
 | Per-table bound | Stage proofs | Counterexamples | Inconclusive or unsupported |
 |---|---:|---:|---:|
@@ -91,6 +91,39 @@ is the median of four fresh processes on one CPU, including startup.
 The sum of medians for seven controls changed by less than one percent
 at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
 with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
+
+### Conditional diagnostics for open logical comparisons
+
+Verifier `1a47736c173` reproduced every unrestricted stage and whole-plan
+verdict above. At 10¹⁸ rows per table, the [logical aggregate checks](native_adapter/README.md#diagnosing-aggregates-in-a-logical-rewrite)
+give the following additional **conditional** proofs among the 66 open
+stages and 22 open whole-plan result slots. The rows overlap. None of
+these outcomes contributes to the unrestricted totals above.
+
+| Condition on the before plan | Stages | Logical result slots |
+|---|---:|---:|
+| Stable integral AVG | 8 | 6 |
+| Stable integral AVG and sample deviation | 11 | 9 |
+| At most two joined rows per aggregate group | 12 | 10 |
+
+The group cap works for TPC-DS Q7, Q13, Q17, Q25, Q26, Q27, Q35, both
+Q39 results and Q85. The stage set also includes Q22 filter pushdown
+and a second Q27 comparison for shared subtree expansion. Q25 needs
+a bound on sums. Adding sample deviation to the AVG condition covers
+Q17 and both Q39 results.
+
+At two rows per table, Q17 filter pushdown and the whole logical result
+also prove with a two-row group cap. The [four-row group](runtime_ut/tpcds_q17_seed.yql)
+from the Q17 seed violates that cap. Checking the exported seed histograms
+finds stable averages and two sample deviations one binary64 step apart.
+Removing one catalog sale leaves two joined rows and both source checks
+succeed. These diagnostics isolate a numerical obligation. The ordinary
+Q17 comparison remains open.
+
+The two-row replay also applied all three conditions to the seven open
+scalar comparisons, the three known counterexamples and the other three
+open whole-plan slots. Each of these conditional checks returned
+`UNKNOWN`. Use the unrestricted command for witness search.
 
 ### Frozen v1 stage results
 
