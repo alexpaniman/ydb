@@ -558,20 +558,24 @@ def _closed_lookup(snapshot, nodes, root, column):
     return fragment
 
 
-def guarded_logical_bags(before, after, row_bound, checked):
-    """Prove bag equality only where the row evaluator's count exclusions all hold."""
+def guarded_logical_bags(before, after, row_bound, checked=frozenset()):
+    """Use statically bounded lookups or count exclusions retained by the row evaluator."""
     lookups = []
+    removable = set()
     for side, validated in (("before", before), ("after", after)):
         snapshot = validated.snapshot
         if snapshot.stage_graph is not None:
             return False
         nodes = snapshot.plan.node_map()
         for n in snapshot.plan.nodes:
-            if not isinstance(n, Project) or (side, n.id) not in checked:
+            if not isinstance(n, Project):
                 continue
             for c in n.columns:
                 if c.require_at_most_one is None:
                     continue
+                site = side, n.id, c.output
+                if (side, n.id) in checked:
+                    removable.add(site)
                 counted = _counted_scalar(nodes, n, c, validated.schemas)
                 if counted is None:
                     continue
@@ -580,16 +584,26 @@ def guarded_logical_bags(before, after, row_bound, checked):
                 if lookup is None:
                     continue
                 maximum = input_cardinality_bound(lookup, group.input, row_bound, validated.schemas)
-                if maximum is not None and maximum < 1 << 64:
+                # A closed lookup with at most one row can never fail its
+                # count check, even if the consumer never demands the scalar.
+                # This says nothing about other checks in the same project.
+                if maximum is not None and maximum <= 1:
+                    removable.add(site)
+                if site in removable and maximum is not None and maximum < 1 << 64:
                     lookups.append((lookup, sole.output_type, validated.schemas))
+
+    if not removable:
+        return False
 
     def normalize(side, validated):
         snapshot = validated.snapshot
         original = snapshot.plan.node_map()
         nodes = dict(original)
         for node in snapshot.plan.nodes:
-            if isinstance(node, Project) and (side, node.id) in checked:
-                nodes[node.id] = replace(node, columns=tuple(replace(c, require_at_most_one=None) for c in node.columns))
+            if isinstance(node, Project):
+                columns = tuple(replace(c, require_at_most_one=None) if (side, node.id, c.output) in removable else c
+                                for c in node.columns)
+                nodes[node.id] = replace(node, columns=columns)
         descriptors = []
         for sub in snapshot.plan.subplans:
             if isinstance(sub, ScalarSubplan) and not sub.dependencies:
@@ -624,6 +638,8 @@ def guarded_logical_bags(before, after, row_bound, checked):
                           schemas=(lhs.schemas, rhs.schemas)) is not None:
         return True
     from .subquery_congruence import correlated_bag_observation
+    if rhs.snapshot.plan.subplans and not lhs.snapshot.plan.subplans:
+        lhs, rhs = rhs, lhs
     return correlated_bag_observation(lhs, rhs, row_bound) is not None
 
 

@@ -2650,7 +2650,38 @@ class LogicalCongruenceTest(unittest.TestCase):
         raw = replace(sibling, root=scan.id, output=replace(sibling.output, column="value"))
         raw_plan = replace(source.plan, nodes=tuple(n for n in source.plan.nodes if n != group),
                            subplans=(raw, source.plan.subplans[1]))
-        self.assertIsNone(correlated_bag_observation(ValidatedPlan(replace(source, plan=raw_plan)), ValidatedPlan(target), 2))
+        raw_source = replace(source, plan=raw_plan)
+        self.assertIsNone(correlated_bag_observation(ValidatedPlan(raw_source), ValidatedPlan(target), 2))
+
+        # A checked MIN preserves the raw scalar if the lookup has at most
+        # one row, including when that row is NULL or the lookup is empty.
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+        marked = Project("marked", scan.id, (
+            Projection("value", Expr("column", column="value")),
+            Projection("one", Expr("literal", result_type="Uint64", nullable=False, value=1)),
+        ), False)
+        count = AggregateTrait("one", "count", "n", "Uint64", False, False, False)
+        counted = replace(group, input=marked.id, aggregates=(minimum, count))
+        checked = Project("checked", counted.id, (
+            Projection("minimum", Expr("column", column="minimum"), require_at_most_one="n"),), False)
+        nodes = target.plan.node_map()
+        nodes.update({marked.id: marked, counted.id: counted, checked.id: checked,
+                      "product": replace(nodes["product"], right=checked.id)})
+        guarded = replace(target, plan=replace(target.plan, nodes=tuple(nodes.values())))
+        for lhs, rhs in ((raw_source, guarded), (guarded, raw_source)):
+            problem = build_transformation_pair_problem(lhs, rhs, TableRowBounds(10**18, {"Inner": 1}),
+                                                         observation_snapshot=raw_source, structural_only=True)
+            self.assertEqual(problem.proof_method, "logical_bag_congruence")
+            self.assertIsNone(build_transformation_pair_problem(
+                lhs, rhs, TableRowBounds(10**18, {"Outer": 1}), observation_snapshot=raw_source, structural_only=True))
+        ordered = Sort("sorted", raw_plan.root, (SortOrder("outer.k", True, False),), None, "undefined")
+        anchor = replace(raw_source, plan=replace(raw_plan, root=ordered.id, nodes=(*raw_plan.nodes, ordered)))
+        self.assertIsNone(build_transformation_pair_problem(
+            raw_source, guarded, TableRowBounds(10**18, {"Inner": 1}), observation_snapshot=anchor, structural_only=True))
+        cap = TableRowBounds(2, {"Inner": 1})
+        kernel = build_logical_kernel_problem_for_tests(raw_source, guarded, cap, 6000)
+        self.assertIsNone(kernel.proof_method)
+        self.assertEqual(solve(kernel, SOLVER, cap, 6000).status, "VERIFIED_BOUNDED")
 
     def test_scalar_domain_requires_a_singleton_body_and_an_order_insensitive_consumer(self):
         raw = _correlated_scalar_snapshot()
