@@ -31,6 +31,19 @@ class SourceMomentTest(unittest.TestCase):
         return check_moment_files(files or [("events", self.path)], slots, [(snap, snap)] * 2, tables,
                                   TableRowBounds(bound, {}), "|", 5000, "initial_moment_inputs", marker)
 
+    def test_exact_histogram_tolerates_only_unused_void_markers(self):
+        fields = tuple(Projection(c, Expr("column", column=c)) for c in ("k", "v"))
+        row = Projection("row", Expr("void", result_type="Void", nullable=False))
+        project = Project("p", "s", (*fields, row), False)
+        nodes = [self.scan, project]
+        self.assertTrue(self.verify(nodes)["satisfied"])
+        with self.assertRaisesRegex(ValueError, "grouping key"):
+            self.verify(nodes, keys=("row",))
+        with self.assertRaisesRegex(ValueError, "aggregate argument"):
+            self.verify(nodes, argument="row")
+        with self.assertRaisesRegex(ValueError, "direct column"):
+            self.verify([self.scan, replace(project, columns=(*fields, replace(row, require_total=True)))])
+
     def test_histograms_shared_by_slots_and_functions_and_subset_instability(self):
         statements = []
         db = sqlite3.connect(":memory:")

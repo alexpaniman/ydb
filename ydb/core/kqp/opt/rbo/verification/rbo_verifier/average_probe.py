@@ -1,4 +1,4 @@
-"""Small input examples for a failed integral AVG stability premise.
+"""Small or compressed input examples for a failed integral AVG stability premise.
 
 A hit can explain an inconclusive all-schedules check. Neither the search
 nor two different arithmetic reductions establish plan inequivalence.
@@ -7,7 +7,7 @@ nor two different arithmetic reductions establish plan inequivalence.
 from dataclasses import dataclass, replace
 
 from . import smt, verify
-from .bounds import TableRowBounds, bound_json
+from .bounds import KeyRowBound, RowBound, TableRowBounds, bound_json, table_rows
 from .bundle import verify_logical_aggregate_inputs
 from .integral_average import group_profile, integral_average_input
 from .ir import (
@@ -16,6 +16,7 @@ from .ir import (
 )
 from .relation import Database, Evaluator, MismatchBranch
 from .scalar import Encoder
+from .types import INTEGER_TYPES, STRING_TYPES, integer_bounds
 
 
 # The first positive integer whose five-copy sums can round to
@@ -23,14 +24,142 @@ from .scalar import Encoder
 _REPEATED_VALUE = (1 << 54) // 5 + 3
 
 
-def applicable(before, after):
+def applicable(before, after, bound):
+    rows = bound if isinstance(bound, int) else bound.default
+
+    def candidate(group, trait):
+        if not integral_average_input(trait):
+            return False
+        block = _block_size(trait.state.source_type)
+        if not block:  # Int64 and Uint64 use the small SMT probe.
+            return group.phase == "undefined"
+        return rows >= block + 2
+
     return (isinstance(before, Snapshot) and isinstance(after, Snapshot)
             and before.semantic_mode == BINARY64_SEMANTIC_MODE and before.stage_graph is None
             and after.stage_graph is None
             and all(isinstance(s, ExistsSubplan) and not s.bound_body for s in before.plan.subplans)
-            and any(integral_average_input(t) and t.state.source_type in {"Int64", "Uint64"}
-                    for g in before.plan.nodes if isinstance(g, Aggregate) and g.phase == "undefined"
+            and any(candidate(g, t)
+                    for g in before.plan.nodes if isinstance(g, Aggregate) and g.phase in {"undefined", "intermediate"}
                     for t in g.aggregates))
+
+
+def _block_size(source_type):
+    low, high = integer_bounds(source_type)
+    return (1 << 53) // max(-low, high - 1)
+
+
+def _scan_average(snapshot):
+    """Resolve the actual leaves of one AVG, through aliases on a full read."""
+    if snapshot.plan.subplans or len(snapshot.tables) != 1 or snapshot.tables[0].derived_from:
+        return None
+    nodes = snapshot.plan.node_map()
+    targets = [(g, t) for g in nodes.values() if isinstance(g, Aggregate) and g.phase in {"undefined", "intermediate"}
+               for t in g.aggregates if integral_average_input(t)]
+    if len(targets) != 1:
+        return None
+    group, trait = targets[0]
+    fields = (*group.keys, trait.input)
+    node = nodes[group.input]
+    while isinstance(node, Project):
+        if node.logical_window or any(c.expression.kind not in {"column", "void"} or c.error_on_null
+                                      or c.require_total or c.require_at_most_one is not None for c in node.columns):
+            return None
+        aliases = {c.output: c.expression.column for c in node.columns}
+        fields = tuple(aliases[f] for f in fields)
+        if None in fields:
+            return None
+        node = nodes[node.input]
+    if not isinstance(node, Scan) or node.predicate is not None or node.pushed_limit is not None:
+        return None
+    columns = {c.output: c.source for c in node.columns}
+    keys = tuple(sorted({columns[k] for k in fields[:-1]}))
+    argument = columns[fields[-1]]
+    if argument in keys:
+        return None
+    return snapshot.tables[0], keys, argument, trait.state.source_type
+
+
+def _constant_group(table, keys, argument, rows):
+    """Use one independent integer sequence per unique key, reusing it where possible."""
+    constants = {}
+    for column in table.columns:
+        if column.name == argument:
+            continue
+        if column.type in INTEGER_TYPES or column.type in {"Date", "Datetime", "Timestamp"}:
+            constants[column.name] = 0
+        elif column.type in STRING_TYPES:
+            constants[column.name] = ""
+        elif column.type == "Bool":
+            constants[column.name] = False
+        elif column.nullable:
+            constants[column.name] = None
+        else:
+            return None
+    sequences = []
+    columns = table.column_map()
+    for key in table.unique_keys:
+        if any(c in key.columns for c in sequences):
+            continue
+        for name in key.columns:
+            domain = integer_bounds(columns[name].type)
+            if name not in keys and name != argument and domain and rows <= domain[1]:
+                sequences.append(name)
+                del constants[name]
+                break
+        else:
+            return None
+    return {"table": table.name, "rows": rows, "constants": constants, "zero_based_row_number": sequences}
+
+
+@dataclass(frozen=True)
+class CompactAverageProbe:
+    observation: str
+    proofs: tuple[tuple[str, RowBound, verify.Problem], ...]
+    example: dict
+
+
+def _compact_probe(before, after, observation, bound, timeout_ms):
+    # No extra promises about column ranges, multiplicities or dependencies
+    # may invalidate the generated rows.
+    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    if limits != TableRowBounds(limits.default, limits.caps):
+        return None
+    source = _scan_average(before)
+    if source is None or source != _scan_average(after):
+        return None
+    table, keys, argument, source_type = source
+    block = _block_size(source_type)
+    if not block or block + 2 > table_rows(bound, table):
+        return None
+    recipe = _constant_group(table, keys, argument, block + 2)
+    if recipe is None:
+        return None
+    # For a group of block+1 leaves, every proper subtotal fits in 53
+    # bits of precision. Try two more leaves after the exact block.
+    low, high = integer_bounds(source_type)
+    runs = [[low, block], [low + 1, 2]] if low else [[high - 1, block], [high - 3, 2]]
+    reductions = group_profile(source_type, runs, compare_reductions=True)["reductions"]
+    if not reductions["different_means"]:
+        return None
+    example = {**recipe, "keys": list(keys), "argument": argument, "source_type": source_type,
+               "counts": runs, "reductions": reductions["examples"]}
+
+    def certificate(cap):
+        return verify.build_transformation_pair_problem(before, after, cap, timeout_ms,
+                                                        observation_snapshot=observation, structural_only=True)
+
+    smaller = certificate(block + 1)
+    if smaller is None or smaller.proof_method != "logical_split_aggregate_congruence":
+        return None
+    proofs = [("smaller_bound_proof", block + 1, smaller)]
+    columns = table.column_map()
+    if keys and all(columns[k].type in INTEGER_TYPES | STRING_TYPES for k in keys):
+        restricted = replace(limits, key_row_bounds=(KeyRowBound(table.name, keys, block + 1),))
+        grouped = certificate(restricted)
+        if grouped is not None and grouped.proof_method == smaller.proof_method:
+            proofs.append(("group_bound_proof", restricted, grouped))
+    return CompactAverageProbe(smaller.observation_kind, tuple(proofs), example)
 
 
 def _simple_input(nodes, root):
@@ -91,6 +220,9 @@ class AverageProbe:
 
 def prepare(before, after, observation, bound, timeout_ms):
     """Look for a small violation only after the remaining rewrite has a conditional proof."""
+    compact = _compact_probe(before, after, observation, bound, timeout_ms)
+    if compact is not None:
+        return compact
     proved, inputs, order, mode = verify_logical_aggregate_inputs(
         before, after, observation, bound, include_deviation=True)
     if not proved or mode != BINARY64_SEMANTIC_MODE:
@@ -156,6 +288,16 @@ def prepare(before, after, observation, bound, timeout_ms):
 
 
 def check(probe, solver, bound, timeout_ms):
+    if isinstance(probe, CompactAverageProbe):
+        result = verify.Result("UNKNOWN", bound, semantic_mode=BINARY64_SEMANTIC_MODE,
+                               reason=verify.INTEGRAL_AVG_EXCLUSION)
+        report = {**result.to_json(), "observation_kind": probe.observation, "compact_rounding_example": probe.example}
+        for name, cap, problem in probe.proofs:
+            verified = verify.solve(problem, solver, cap, max(1, timeout_ms // len(probe.proofs)))
+            if verified.status != "VERIFIED_BOUNDED":
+                return None
+            report[name] = {**verified.to_json(), "proof_method": problem.proof_method}
+        return report
     problem = probe.problem
     answer, = verify.query_diagnostic_obligations(
         problem, (problem.semantic_mismatch,), solver, timeout_ms, include_inputs=True,

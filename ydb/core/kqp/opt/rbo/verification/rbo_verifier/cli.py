@@ -465,7 +465,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                     and solver_ms >= 1000 and "required_native_context" not in observation_options):
                 from . import average_probe, guard_probe
                 search = (guard_probe if options.rows > 2 and guard_probe.applicable(*inputs)
-                          else average_probe if average_probe.applicable(*inputs) else None)
+                          else average_probe if average_probe.applicable(*inputs, bound) else None)
                 if search is not None:
                     problem = builder(*inputs, bound, solver_ms, structural_only=True, **observation_options)
                     if problem is None:

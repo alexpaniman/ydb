@@ -171,7 +171,7 @@ def _collapse(validated):
     return candidate
 
 
-def split_aggregate_observation(before, after, row_bound):
+def split_aggregate_observation(before, after, row_bound, *, exact_avg_inputs=False):
     """Prove the normalized bags, including aggregate bounds on both sides."""
     if any(v.snapshot.stage_graph is not None for v in (before, after)):
         return None
@@ -183,5 +183,9 @@ def split_aggregate_observation(before, after, row_bound):
         return None
     # A two-phase AVG may regroup partial sums. Require a proof independent
     # of visitation order, even when both inputs are the very same scan.
+    # For the optional stability premise, _merge_arm preserves the full
+    # input group of each AVG, tracing keys and argument through aliases.
+    # Only COUNT can consume a deduplicated arm.
     return proven_observation(left.snapshot, right.snapshot, before_evaluation=True,
-                              row_bound=row_bound, schemas=(left.schemas, right.schemas), preserve_scan_order=False)
+                              row_bound=row_bound, schemas=(left.schemas, right.schemas), preserve_scan_order=False,
+                              exact_avg_inputs=exact_avg_inputs)

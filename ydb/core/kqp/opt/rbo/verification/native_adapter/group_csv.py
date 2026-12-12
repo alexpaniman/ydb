@@ -106,8 +106,12 @@ class GroupInput:
             if isinstance(node, Filter):
                 self._filter(node.predicate, names)
             if isinstance(node, Project):
+                # A Void marker for COUNT(*) cannot change an AVG histogram.
+                # Leave it unmapped so any use as a key, filter or argument
+                # still fails the exact input checks.
                 if self.exact and (node.logical_window or any(
-                        c.expression.kind != "column" or c.error_on_null or c.require_total or c.require_at_most_one
+                        c.expression.kind not in {"column", "void"} or c.error_on_null
+                        or c.require_total or c.require_at_most_one is not None
                         for c in node.columns)):
                     raise ValueError(f"{key}: exact group histograms require a direct column projection")
                 return {c.output: names[c.expression.column] for c in node.columns
