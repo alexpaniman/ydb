@@ -145,6 +145,8 @@ def main(arguments, load_endpoint, load_logical):
     parser.add_argument("before", nargs="?", type=Path, help="logical archive before the rewrite")
     parser.add_argument("after", nargs="?", type=Path, help="logical archive after the rewrite")
     parser.add_argument("--observation", type=Path, help="original logical archive for a rewrite pair")
+    parser.add_argument("--paired", action="store_true",
+                        help="seek two databases with identical scalar inputs that rule out any fixed check timing")
     parser.add_argument("--solver", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=2)
     parser.add_argument("--timeout-ms", type=int, default=5000, help="solver and model extraction budget per search")
@@ -155,7 +157,11 @@ def main(arguments, load_endpoint, load_logical):
     logical = options.capture is None
     if (logical and not all(pair)) or (not logical and any(pair)):
         parser.error("provide BEFORE AFTER --observation INITIAL or --capture ATTEMPT")
+    if options.paired and not logical:
+        parser.error("--paired requires BEFORE AFTER --observation INITIAL")
     scope = "logical_scalar_demand" if logical else "scalar_cardinality_replay_input"
+    if options.paired:
+        scope = "logical_scalar_demand_pair"
     metadata = {}
     try:
         if options.rows < 0 or min(options.timeout_ms, options.construction_timeout_ms) <= 0:
@@ -173,7 +179,7 @@ def main(arguments, load_endpoint, load_logical):
             metadata.update(bound_json(bound))
         if logical:
             report = find_demand_input(before, after, anchor, bound, options.solver, options.timeout_ms,
-                                       options.construction_timeout_ms)
+                                       options.construction_timeout_ms, paired=options.paired)
         else:
             report = find_inputs(pairs, tables, bound, options.solver, options.timeout_ms, options.construction_timeout_ms)
         print(json.dumps({**metadata, **report}, sort_keys=True))

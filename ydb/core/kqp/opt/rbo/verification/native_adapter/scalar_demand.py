@@ -1,16 +1,20 @@
 """Find a logical rewrite whose error behavior depends on scalar check timing."""
 
+from copy import copy
 from dataclasses import replace
 
 from rbo_verifier import smt, verify
 from rbo_verifier.analysis import ValidatedPlan, analyze_validated
 from rbo_verifier.bounds import TableRowBounds, bound_json, table_rows
 from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
-from rbo_verifier.ir import Aggregate, Expr, Filter, InSubplan, Join, Project, expression_columns, plan_node_inputs
+from rbo_verifier.ir import (
+    Aggregate, Expr, Filter, InSubplan, Join, PointLookup, Project, Scan, expression_columns, plan_node_inputs, query_parameters,
+)
 from rbo_verifier.logical_congruence import input_cardinality_bound
 from rbo_verifier.physical_congruence import _counted_scalar, _has_only_blocking_limits
-from rbo_verifier.relation import MismatchBranch
-from rbo_verifier.stages import TASKS
+from rbo_verifier.relation import Database, MismatchBranch
+from rbo_verifier.scalar import Encoder
+from rbo_verifier.stages import Router, TASKS
 from rbo_verifier.subquery_congruence import _fresh_names
 from rbo_verifier.terminal_order import logical_terminal
 
@@ -145,48 +149,43 @@ def _outcome(family):
     return family.outcomes[0]
 
 
-def _search(left, right, bound, timeout_ms):
-    # A blocking terminal sort and positive prefix cannot suppress an
-    # input error. Keep all other operators, including the original guards.
-    plans = tuple(_consumer_inputs(t.bag if (t := logical_terminal(v)) else v) for v in (left, right))
-    sides = ("before", "after")
-    sites = {s: _sites(v) for s, v in zip(sides, plans)}
-    roots, inputs = {}, {}
+def _evaluate(plans, sites, database, scalar):
+    """Evaluate the two error hypotheses on one database, without comparing successful rows."""
+    roots, inputs, symbols = {}, {}, {}
+    exclusions = []
+    router = Router(scalar.script)
 
     def observe(side):
         needed = {i for _, uses in sites[side].values() for port in uses.values() for i in port}
 
         def record(scope, key, family):
-            if scope == f"{side}:logical" and key in needed:
+            if scope != f"{side}:logical":
+                return
+            if key in sites[side]:
+                _outcome(family)  # A producer's check must have a single error bit.
+            if key in needed:
                 inputs[side, key] = smt.or_(*(r.present for r in _outcome(family).relation.rows))
         return record
 
-    # Ignore result order only for these error predicates. The row kernel
-    # constructs both boundaries over the same database and parameters.
-    problem = verify._build_problem(
-        plans[0].snapshot, plans[1].snapshot, bound, timeout_ms,
-        observe("before"), observe("after"), None, roots.__setitem__, None,
-        separate_stage_choices=True, observed_order=False)
-    if problem.abstract_integral_average or problem.list_parameters:
-        raise ValueError("scalar timing does not support approximate AVG or list parameters")
-    symbols = {}
+    for side, plan in plans.items():
+        roots[side] = verify._evaluate_boundary(
+            plan.snapshot, plan, database, scalar, router, side, exclusions, observe(side), choice_scope=side)
 
     def report(key, term):
-        value = problem.script.fresh_constant("scalar demand", smt.BOOL)
-        problem.script.assert_global(smt.eq(value, term))
+        value = scalar.script.fresh_constant("scalar demand", smt.BOOL)
+        scalar.script.assert_global(smt.eq(value, term))
         symbols[key] = value
         return value
 
     failures = {}
-    for exclusion in problem.soundness_exclusions:
+    for exclusion in exclusions:
         index = exclusion.scalar_guard_side, exclusion.logical_guard_node
         if index[1] not in sites.get(index[0], {}) or index in failures:
             raise ValueError(f"cannot isolate a scalar guard from {exclusion.name}")
         failures[index] = exclusion.predicate
-    constraints = []
-    for side in sides:
+    for side in sites:
         root = _outcome(roots[side])
-        constraints.append(root.enabled)
+        scalar.script.assert_global(root.enabled)
         producer, consumer = [root.error], [root.error]
         for node, (_, uses) in sites[side].items():
             if (side, node) not in failures or any((side, i) not in inputs for port in uses.values() for i in port):
@@ -200,21 +199,115 @@ def _search(left, right, bound, timeout_ms):
             consumer.append(smt.and_(failed, demanded))
         report((side, "producer"), smt.or_(*producer))
         report((side, "consumer"), smt.or_(*consumer))
-    agree = [smt.eq(*(symbols[s, mode] for s in sides)) for mode in ("producer", "consumer")]
-    changed = smt.and_(*constraints, smt.not_(smt.eq(*agree)))
+    return symbols
+
+
+def _lookup_tables(plans):
+    """Trace all checked inputs, including nested calls and derived index reads."""
+    tables = set()
+    for plan in plans.values():
+        snapshot = plan.snapshot
+        nodes = snapshot.plan.node_map()
+        catalog = snapshot.table_map()
+        calls = {}
+        for sub in snapshot.plan.subplans:
+            for site in sub.consumers:
+                calls.setdefault(site, []).append(sub.root)
+        pending = [node.input for node, _ in guarded_columns(snapshot.plan)]
+        seen = set()
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            node = nodes[key]
+            if isinstance(node, (Scan, PointLookup)):
+                tables.add(catalog[node.table].derived_from or node.table)
+            pending.extend(plan_node_inputs(node))
+            pending.extend(calls.get(key, ()))
+    return tables
+
+
+def _paired_condition(sites, populated, sparse):
+    """Rule out even mixed fixed choices of check timing, one per producer."""
+    alternatives = []
+    for fixed, other in (("after", "before"), ("before", "after")):
+        # With no consumer input, any fixed subset of eager checks gives
+        # the same error bit on both databases. The other plan must flip.
+        same = []
+        for node in sites[fixed]:
+            same.append(smt.eq(populated[fixed, node, "failed"], sparse[fixed, node, "failed"]))
+            for view in (populated, sparse):
+                same.append(smt.not_(view[fixed, node, "demanded"]))
+        for view in (populated, sparse):
+            same.extend((view[fixed, "producer"], smt.not_(view[fixed, "consumer"]),
+                         smt.eq(view[other, "producer"], view[other, "consumer"])))
+        alternatives.append(smt.and_(*same, smt.not_(smt.eq(populated[other, "producer"], sparse[other, "producer"]))))
+    return smt.or_(*alternatives)
+
+
+def _search(left, right, bound, timeout_ms, *, paired=False):
+    # A blocking terminal sort and positive prefix cannot suppress an
+    # input error. Keep all other operators, including the original guards.
+    plans = {side: _consumer_inputs(t.bag if (t := logical_terminal(v)) else v)
+             for side, v in (("before", left), ("after", right))}
+    sites = {s: _sites(v) for s, v in plans.items()}
+    script = smt.Script(timeout_ms)
+    scalar = Encoder(script, text_size_exclusions={})
+    for v in plans.values():
+        scalar.register_parameters(query_parameters(v.snapshot))
+    database = Database(left.snapshot, bound, script, logical_key_compaction=True)
+    symbols = _evaluate(plans, sites, database, scalar)
+    shared = None
+    if paired:
+        shared = _lookup_tables(plans)
+        # Reuse the exact rows and parameters. Remove every unrelated
+        # table together with all of its derived indexes.
+        projected = copy(database)
+        projected.relations = dict(database.relations)
+        projected.witness = {name: rows if name in shared else () for name, rows in database.witness.items()}
+        for table in left.snapshot.tables:
+            if (table.derived_from or table.name) not in shared:
+                projected.relations[table.name] = replace(database.relations[table.name], rows=())
+        sparse = _evaluate(plans, sites, projected, scalar)
+        changed = _paired_condition(sites, symbols, sparse)
+        symbols.update({("lookup_only", *key): term for key, term in sparse.items()})
+    else:
+        agree = [smt.eq(*(symbols[s, mode] for s in sites)) for mode in ("producer", "consumer")]
+        changed = smt.not_(smt.eq(*agree))
+    if scalar.uses_abstract_integral_average or scalar.list_parameters:
+        raise ValueError("scalar timing does not support approximate AVG or list parameters")
+    if scalar.text_size_exclusions:
+        raise ValueError("cannot isolate a scalar guard from a text size exclusion")
+    script.assert_obligation(changed)
+    problem = verify.Problem(script, database.witness, observation_kind="scalar_cardinality_replay_input",
+                             parameters=scalar.parameters, abstract_udf=scalar.uses_abstract_udf,
+                             abstract_text=bool(scalar.text_functions))
     rows = [r for table in problem.witness.values() for r in table]
     count = smt.add(*(smt.ite(r.present, smt.ONE, smt.ZERO) for r in rows))
+    sizes = (2, 4, 6, 8) if paired else (2, 4)
     branches = [MismatchBranch(f"up_to_{n}", smt.and_(changed, smt.lt(count, smt.int_value(n + 1))))
-                for n in (2, 4) if n < len(rows)]
+                for n in sizes if n < len(rows)]
     branches.append(MismatchBranch("full", changed))
-    return problem, sites, symbols, branches
+    return problem, sites, symbols, branches, shared
 
 
-def find_demand_input(before, after, observation, bound, solver, timeout_ms, construction_ms):
+def _example(sites, values, candidate):
+    outcomes = {mode: {s: "error" if values[s, mode] else "success" for s in sites}
+                for mode in ("producer", "consumer")}
+    checks = [{"side": s, "node": n, "column": field, "consumers": sorted(uses),
+               "count_exceeded": values[s, n, "failed"], "has_consumer_input": values[s, n, "demanded"]}
+              for s, group in sites.items() for n, (field, uses) in group.items()]
+    return {"candidate": candidate, "outcomes": outcomes, "guards": checks}
+
+
+def find_demand_input(before, after, observation, bound, solver, timeout_ms, construction_ms, *, paired=False):
     """A timing-sensitive example is a replay candidate, never an equivalence verdict."""
     if isinstance(bound, int):
         bound = TableRowBounds(bound, {})
     report = {"scope": "logical_scalar_demand", **bound_json(bound), "task_bound": TASKS, "attempts": []}
+    if paired:
+        report["scope"] = "logical_scalar_demand_pair"
     with _construction_deadline(construction_ms):
         if any(s.stage_graph for s in (before, after, observation)):
             raise ValueError("scalar timing requires logical plans")
@@ -234,7 +327,7 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
     for search in searches:
         try:
             with _construction_deadline(construction_ms):
-                problem, sites, symbols, branches = _search(left, right, search, timeout_ms)
+                problem, sites, symbols, branches, shared = _search(left, right, search, timeout_ms, paired=paired)
         except (_ConstructionTimeout, ValueError) as error:
             report["attempts"].append({**bound_json(search), "status": "UNKNOWN", "reason": str(error)})
             continue
@@ -253,12 +346,14 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
             values = {k: verify.term_value(v, query.values) for k, v in symbols.items()}
             if any(type(value) is not bool for value in values.values()):
                 raise verify.SolverError("invalid scalar timing flag")
-            outcomes = {mode: {s: "error" if values[s, mode] else "success" for s in sites}
-                        for mode in ("producer", "consumer")}
-            checks = [{"side": s, "node": n, "column": field, "consumers": sorted(uses),
-                       "count_exceeded": values[s, n, "failed"], "has_consumer_input": values[s, n, "demanded"]}
-                      for s, group in sites.items() for n, (field, uses) in group.items()]
-            return {**report, "status": "CANDIDATE", "candidate": candidate, "outcomes": outcomes, "guards": checks}
+            result = {**report, "status": "CANDIDATE", **_example(sites, values, candidate)}
+            if paired:
+                tables = {t: rows if t in shared else [] for t, rows in candidate["witness"].items()}
+                result["shared_lookup_tables"] = sorted(shared)
+                sparse = {key[1:]: v for key, v in values.items() if key[0] == "lookup_only"}
+                result["lookup_only"] = _example(sites, sparse, {**candidate, "witness": tables})
+                result["timing_sensitive_side"] = next(s for s in sites if values[s, "producer"] != values[s, "consumer"])
+            return result
     last = report["attempts"][-1]
     if last["status"] == "UNSAT":
         return {**report, "status": "NO_CANDIDATE"}
