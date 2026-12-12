@@ -219,8 +219,8 @@ def _by_root(record, path):
 
 
 class _ObservedLowerer(Lowerer):
-    def __init__(self, archive):
-        super().__init__(archive, endpoint=archive.raw["stage_graph_present"])
+    def __init__(self, archive, assumed_udfs):
+        super().__init__(archive, endpoint=archive.raw["stage_graph_present"], assumed_udfs=assumed_udfs)
         self.dispatch = defaultdict(set)
 
     def scalar(self, node_id, *args, **kwargs):
@@ -235,8 +235,8 @@ class _ObservedLowerer(Lowerer):
         return result
 
 
-def _lower(archive):
-    lowerer = _ObservedLowerer(archive)
+def _lower(archive, assumed_udfs=None):
+    lowerer = _ObservedLowerer(archive, assumed_udfs)
     try:
         lowerer.run(parsed=True)
         status = {"status": "lowered"}
@@ -245,7 +245,7 @@ def _lower(archive):
     return status, lowerer.dispatch
 
 
-def inventory(path, previous=None):
+def inventory(path, previous=None, *, files_only=False):
     record, _ = load_json_artifact(path)
     slots = _by_root(record, path)
     if previous:
@@ -287,6 +287,14 @@ def inventory(path, previous=None):
             event = history[-1]
         elif root == 0 and boundary["boundary"] == "Prefix" and record.get("requested_ordinal") == 1 and history:
             event = history[0]
+        if files_only:
+            require(event and len(history) == record["requested_ordinal"], "missing adjacent event")
+            observation = path.parent / slot["initial"]["native_structure"]
+            pairs.append({"root": root, "result": boundary["result_ordinal"], "event": event,
+                          "paths": {"observation": observation, "after": path.parent / boundary["native_structure"],
+                                    "before": previous.parent / prev["native_structure"] if previous else observation},
+                          "hashes": {"before": left_hash, "after": right_hash, "observation": initial_hash}})
+            continue
         left_status, left_dispatch = _lower(left)
         right_status, right_dispatch = _lower(right)
         pairs.append({"root": root, "result": boundary["result_ordinal"], "event": event,

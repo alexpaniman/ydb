@@ -288,7 +288,8 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
 
 
 def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, limits: Limits,
-               selected: list[str] | None = None, emit_smt: bool = False, search_scalar_witness: bool = False) -> dict:
+               selected: list[str] | None = None, emit_smt: bool = False, search_scalar_witness: bool = False,
+               assume_total_udfs: Path | None = None, shard: str | None = None) -> dict:
     limits.validate()
     if emit_smt and search_scalar_witness:
         raise OfflineError("scalar witness search requires verdict-only output")
@@ -303,7 +304,14 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
     if selected is not None:
         if len(set(selected)) != len(selected) or set(selected) - {case["id"] for case in cases}:
             raise OfflineError("case selection contains duplicates or unknown ids")
-        cases = [case for case in cases if case["id"] in set(selected)]
+        chosen = set(selected)
+        cases = [case for case in cases if case["id"] in chosen]
+    if shard is not None:
+        index, _, count = shard.partition("/")
+        if not (index.isascii() and count.isascii() and index.isdecimal() and count.isdecimal()
+                and 0 <= int(index) < int(count) <= len(cases)):
+            raise OfflineError("--shard requires 0 <= I < N <= number of selected cases")
+        cases = cases[int(index)::int(count)]
     if not cases:
         raise OfflineError("no cases selected")
     source = source_identity(verifier_root)
@@ -313,6 +321,12 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
                 "task_bound": 2, "emit_smt": emit_smt}
     if search_scalar_witness:
         identity["search_scalar_witness"] = True
+    if assume_total_udfs is not None:
+        from native_adapter.contracts import load_assumptions
+        if any(case["scope"] != "native-pair" for case in cases):
+            raise OfflineError("UDF assumptions require native pairs")
+        _, assumptions = load_assumptions(assume_total_udfs)
+        identity["assumed_total_udfs"] = assumptions
     configuration = {"format": "ydb-rbo-offline-run", "version": 1, "comparison": identity,
                      "comparison_sha256": fingerprint(identity), "verifier": source,
                      "solver": {"path": str(solver), "sha256": solver_hash},
@@ -320,6 +334,11 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
                      "host": {"node": platform.node(), "platform": platform.platform()},
                      "capture_provenance_is_user_supplied": True}
     output.mkdir(parents=True)
+    if assume_total_udfs is not None:
+        contract_file = output / "udfs.json"
+        contract_file.write_bytes(assume_total_udfs.read_bytes())
+        if digest(contract_file) != assumptions["sha256"]:
+            raise OfflineError("UDF contracts changed while reading")
     atomic_json(output / "configuration.json", configuration)
     # Snapshot the selected portable manifest, while cases remain in the corpus.
     atomic_json(output / "inputs.json", {**manifest, "cases": cases})
@@ -354,6 +373,8 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
             arguments.extend(("--emit-smt", str(directory / "obligation.smt2")))
         if search_scalar_witness and case["scope"] == "native-pair":
             arguments.append("--search-scalar-witness")
+        if assume_total_udfs is not None:
+            arguments.extend(("--assume-total-udfs", str(contract_file)))
         atomic_json(directory / "command.json", arguments)
         process = None
         try:
@@ -368,6 +389,9 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
             if digest(root / "corpus.json") != manifest_hash or source_identity(verifier_root) != source or digest(solver) != solver_hash:
                 raise OfflineError("inputs, verifier sources or solver changed during the run")
             verdict = _decode_verdict(directory, process, case, limits, search_scalar_witness=search_scalar_witness)
+            if (not process["stop_reason"]
+                    and verdict.get("assumed_total_udfs") != identity.get("assumed_total_udfs")):
+                raise OfflineError("verdict UDF assumptions differ from the run configuration")
         except (OSError, UnicodeError, OfflineError) as error:
             verdict = {"status": "INFRA_ERROR", "reason": str(error)}
         receipt = {"case_id": case["id"], "case_sha256": case["sha256"], "scope": case["scope"],

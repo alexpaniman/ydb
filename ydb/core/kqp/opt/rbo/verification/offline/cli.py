@@ -26,13 +26,15 @@ def parser():
     add.add_argument("--via", action="append", type=Path, default=[], metavar="PLAN",
                      help="ordered intermediate archive for a native-pair proof (repeatable)")
     add.add_argument("--attachment", action="append", default=[], metavar="NAME=PATH")
+    rules = commands.add_parser("import-rules", help="check adjacent prefixes against Final histories and import individual events")
     stage = commands.add_parser("import-stage", help="import named-stage native captures and report missing benchmark queries")
-    stage.add_argument("--corpus", type=Path, required=True)
-    stage.add_argument("--captures", type=Path, required=True)
-    stage.add_argument("--queries", type=Path, required=True)
-    stage.add_argument("--suite", required=True)
+    for sub in (stage, rules):
+        sub.add_argument("--corpus", type=Path, required=True)
+        sub.add_argument("--captures", type=Path, required=True)
+        sub.add_argument("--queries", type=Path, required=True)
+        sub.add_argument("--suite", required=True)
+        sub.add_argument("--provenance", type=Path, required=True)
     stage.add_argument("--stage", required=True)
-    stage.add_argument("--provenance", type=Path, required=True)
     check = commands.add_parser("check", help="verify all corpus identities and saved bytes")
     check.add_argument("corpus", type=Path)
     run = commands.add_parser("run", help="run current Python source serially; never build native programs")
@@ -41,6 +43,30 @@ def parser():
     run.add_argument("--solver", type=Path, required=True)
     run.add_argument("--verifier-root", type=Path, default=Path(__file__).resolve().parent.parent)
     run.add_argument("--case", action="append", dest="selected")
+    run.add_argument("--shard", metavar="I/N", help="run one zero-based, interleaved shard of the selected cases")
+    run.add_argument("--rule", help="exact rule or atomic event name in an import-rules corpus")
+    run.add_argument("--assume-total-udfs", type=Path, help="pin explicit total, deterministic UDF contracts for native pairs")
+    run.add_argument("--stage", help="exact optimizer stage name in an import-rules corpus")
+    run.add_argument("--changed-only", action="store_true", help="select only rule pairs with different native archive bytes")
+    report = commands.add_parser("report", help="aggregate rule receipts and rank unsupported expressions")
+    report.add_argument("corpus", type=Path)
+    report.add_argument("runs", type=Path, nargs="+")
+    sweep = commands.add_parser("sweep", help="replay complete rule corpora and check logical proof coverage")
+    sweep.add_argument("corpora", type=Path, nargs="+")
+    sweep.add_argument("--solver", type=Path, required=True)
+    sweep.add_argument("--output", type=Path, required=True)
+    sweep.add_argument("--workers", type=int, default=1, help="number of independent serial guards")
+    sweep.add_argument("--rows", type=int, default=2)
+    sweep.add_argument("--solver-ms", type=int, default=45000)
+    sweep.add_argument("--minimum-proof-percent", type=int, default=95)
+    mutate = commands.add_parser("mutate", help="test the verifier on intentionally altered logical plans")
+    mutate.add_argument("--corpus", type=Path, help="also sample mutations of captured after plans")
+    mutate.add_argument("--rule", help="limit captured samples to an exact rule name")
+    mutate.add_argument("--output", type=Path, required=True, help="new JSON report file")
+    mutate.add_argument("--solver", type=Path, required=True)
+    mutate.add_argument("--rows", type=int, default=2)
+    mutate.add_argument("--per-kind", type=int, default=4, help="maximum captured mutations per category")
+    mutate.add_argument("--timeout-ms", type=int, default=10000)
     mode = run.add_mutually_exclusive_group()
     mode.add_argument("--emit-smt", action="store_true", help="optional canonical formulas; counts against output and wall budgets")
     mode.add_argument("--search-scalar-witness", action="store_true", help="try a smaller scalar counterexample search on inconclusive native pairs")
@@ -69,21 +95,46 @@ def main(arguments=None):
         elif options.command == "import-stage":
             result = import_stage(options.corpus, options.captures, options.queries, options.suite, options.stage,
                                   read_json(options.provenance))
+        elif options.command == "import-rules":
+            from .rules import import_rules
+            result = import_rules(options.corpus, options.captures, options.queries, options.suite,
+                                  read_json(options.provenance))
+        elif options.command == "report":
+            from .rules import report
+            result = report(options.corpus, options.runs)
+        elif options.command == "sweep":
+            from .sweep import sweep
+            result = sweep(options.corpora, options.output, options.solver,
+                           Limits(rows=options.rows, solver_ms=options.solver_ms), options.workers,
+                           options.minimum_proof_percent)
+        elif options.command == "mutate":
+            from .mutations import run_mutations
+            result = run_mutations(options.output, options.solver, root=options.corpus, rule=options.rule,
+                                   rows=options.rows, per_kind=options.per_kind, timeout_ms=options.timeout_ms)
         elif options.command == "check":
             corpus = load_corpus(options.corpus)
             result = {"status": "INTEGRITY_OK", "cases": len(corpus["cases"]),
                       "note": "Integrity is not semantic admission or a proof."}
         elif options.command == "run":
+            if options.rule is not None or options.stage is not None or options.changed_only:
+                from .rules import select
+                if options.selected:
+                    raise OfflineError("use --case or rule selection, not both")
+                options.selected = select(options.corpus, rule=options.rule, stage=options.stage,
+                                          changed_only=options.changed_only)
             limits = Limits(**{field.name: getattr(options, field.name) for field in fields(Limits)})
             result = run_corpus(options.corpus, options.output, options.solver, verifier_root=options.verifier_root,
                                 limits=limits, selected=options.selected, emit_smt=options.emit_smt,
-                                search_scalar_witness=options.search_scalar_witness)
+                                search_scalar_witness=options.search_scalar_witness,
+                                assume_total_udfs=options.assume_total_udfs, shard=options.shard)
         else:
             result = compare_runs(options.before, options.after)
         print(json.dumps(result, sort_keys=True, indent=2))
         if options.command == "run":
             return 0 if set(result["counts"]) <= {"VERIFIED_BOUNDED"} else 1
-        if options.command == "import-stage" and result["capture_gaps"]:
+        if options.command in {"mutate", "sweep"}:
+            return 0 if result["passed"] else 1
+        if options.command in {"import-stage", "import-rules"} and result["capture_gaps"]:
             return 1
         return 0
     except KeyboardInterrupt:

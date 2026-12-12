@@ -176,7 +176,7 @@ def via_roles(inputs):
 
 
 def insert_case(root, manifest, case_id, provenance, *, scope, before=None, after=None,
-                observation=None, bundle=None, via=(), attachments=None, attachment_hashes=None):
+                observation=None, bundle=None, via=(), attachments=None, attachment_hashes=None, staged=False):
     """Import one case under the caller’s manifest lock."""
     _identifier(case_id, "case id")
     if scope not in SCOPES:
@@ -252,6 +252,11 @@ def insert_case(root, manifest, case_id, provenance, *, scope, before=None, afte
         case = {"id": case_id, "scope": scope, "provenance": provenance, "inputs": inputs, "attachments": saved_attachments}
         case["sha256"] = fingerprint(case)
         os.rename(temporary, destination)
+        if staged:
+            # Only for a private staging directory. The caller publishes
+            # the entire directory after committing one final manifest.
+            manifest["cases"].append(case)
+            return case
         updated = sorted([*manifest["cases"], case], key=lambda item: item["id"])
         try:
             atomic_json(root / "corpus.json", {**manifest, "cases": updated})

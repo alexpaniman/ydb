@@ -1,0 +1,219 @@
+"""Import and replay checked adjacent native rule events."""
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from native_adapter.tests.test_adapter import Fixture
+from native_adapter.tests.test_contracts import filtered
+from offline.corpus import OfflineError, atomic_json, digest, load_corpus, read_json
+from offline.rules import import_rules, report, select
+from offline.runner import Limits, run_corpus
+
+
+SOLVER = os.environ.get("RBO_Z3")
+PROVENANCE = {"export_kind": "synthetic", "description": "illustrative rule events"}
+
+
+class RuleTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.queries = self.root / "queries"
+        self.queries.mkdir()
+        (self.queries / "sample.sql").write_text("SELECT k, x FROM T WHERE x > 10;")
+        self.captures = self.root / "capture"
+        self.corpus = self.root / "corpus"
+        self.events = [{"ordinal": n, "name": name, "stage": "Example", "kind": "RULE_APPLICATION"}
+                       for n, name in enumerate(("Visit", "Change"), 1)]
+        for n in (1, 2, None):
+            self.record(n)
+
+    def record(self, ordinal, *, initial=None, final=None, events=None):
+        directory = self.captures / (f"step-{ordinal:02d}" if ordinal else "history") / "sample.sql"
+        directory.mkdir(parents=True, exist_ok=True)
+        for i, raw in enumerate((initial, final)):
+            atomic_json(directory / f"native-structure-{i}.json", raw or Fixture().raw)
+        events = events or self.events[:ordinal]
+        base = dict(root_count=1, root_ordinal=0, result_count=1, result_ordinal=0, native_structure_error="")
+        record = {"query_path": "sample.sql", "requested_ordinal": ordinal or 999, "boundaries": [
+            dict(base, boundary="Initial", native_structure="native-structure-0.json", events=[], transformation_count=0),
+            dict(base, boundary="Prefix" if ordinal else "Final", native_structure="native-structure-1.json",
+                 events=events, transformation_count=len(events))]}
+        atomic_json(directory / "attempt.json", record)
+
+    def ingest(self):
+        return import_rules(self.corpus, self.captures, self.queries, "unit", PROVENANCE)
+
+    def test_hash_and_event_continuity_are_required(self):
+        self.record(2, initial=Fixture().drop_filter())
+        (self.queries / "missing.sql").write_text("SELECT 1;")
+        info = self.ingest()
+        self.assertEqual(info["imported"], 1)
+        self.assertEqual(set(info["capture_gaps"]), {"unit.sample.sql.r0.e002", "missing.sql"})
+        self.assertEqual(len(select(self.corpus, stage="Example")), 1)
+        with self.assertRaises(OfflineError):
+            select(self.corpus, rule="Change")
+        with self.assertRaises(OfflineError):
+            self.ingest()
+
+    def test_final_history_must_match_each_prefix(self):
+        self.record(2, events=[self.events[0], self.events[1] | {"name": "Other"}])
+        info = self.ingest()
+        self.assertIn("diverges", info["capture_gaps"]["unit.sample.sql.r0.e002"])
+        self.assertEqual(info["imported"], 1)
+
+    def test_inactive_physical_rule_stage_does_not_make_cbo_logical(self):
+        self.events[1]["stage"] = "Invoke CBO"
+        for n in (1, 2, None):
+            self.record(n)
+        self.ingest()
+        phases = [case["provenance"]["phase"] for case in load_corpus(self.corpus)["cases"]]
+        self.assertEqual(phases, ["logical", "post_logical"])
+
+    def test_import_pins_campaign_sql_and_schema(self):
+        query = self.queries / "sample.sql"
+        schema = self.root / "schema.sql"
+        schema.write_text("CREATE TABLE T (k Int32, x Int32, PRIMARY KEY (k));")
+        campaign = {"capture_binary_sha256": "a" * 64, "query_mode": "generic",
+                    "query_sha256": {query.name: digest(query)}, "schema_sha256": digest(schema)}
+        atomic_json(self.captures / "campaign.json", campaign)
+        original = query.read_text()
+        query.write_text("SELECT 1;")
+        with self.assertRaisesRegex(OfflineError, "SQL files"):
+            self.ingest()
+        query.write_text(original)
+        for path in self.captures.glob("*/*/attempt.json"):
+            atomic_json(path, {**read_json(path), "query_mode": "generic"})
+        self.assertEqual(self.ingest()["imported"], 2)
+        case = load_corpus(self.corpus)["cases"][0]
+        self.assertEqual(case["provenance"]["schema_sha256"], digest(schema))
+
+    def test_capture_driver_retires_only_completed_queries(self):
+        from tools.capture_rules import capture
+
+        schema = self.root / "schema.sql"
+        schema.write_text("CREATE TABLE T (k Int32, x Int32, PRIMARY KEY (k));")
+        (self.queries / "single.sql").write_text("SELECT k FROM T;")
+        output = self.root / "prepared"
+        calls = []
+
+        def fake(command, **kwargs):
+            def value(flag):
+                return command[command.index(flag) + 1]
+            source = Path(value("--query-dir"))
+            target = Path(value("--rbo-transformation-prefix-output"))
+            ordinal = int(value("--rbo-transformation-prefix-ordinal"))
+            calls.append((ordinal, sorted(p.name for p in source.iterdir())))
+            for path in source.iterdir():
+                folder = target / path.name
+                folder.mkdir(parents=True)
+                base = self.captures / target.name / "sample.sql"
+                record = read_json(base / "attempt.json")
+                record.update(query_mode="generic", query_path=str(path), requested_ordinal=ordinal)
+                if path.name == "single.sql":
+                    record["boundaries"][-1].update(events=self.events[:1], transformation_count=1)
+                for item in record["boundaries"]:
+                    atomic_json(folder / item["native_structure"], Fixture().raw)
+                atomic_json(folder / "attempt.json", record)
+            return unittest.mock.Mock(returncode=0)
+
+        with patch("tools.capture_rules.subprocess.run", side_effect=fake), patch("builtins.print"):
+            capture(schema, self.root, output, "generic", "b" * 40)
+        self.assertEqual(calls, [(100000, ["sample.sql", "single.sql"]), (1, ["sample.sql", "single.sql"]),
+                                 (2, ["sample.sql"])])
+        result = import_rules(self.corpus, output, self.queries, "tests", read_json(output / "provenance.json"))
+        self.assertEqual(result["imported"], 3)
+        self.assertFalse(result["capture_gaps"])
+
+    def test_multi_root_requires_adjacent_captures_after_previous_root_finished(self):
+        for path in self.captures.glob("*/*/attempt.json"):
+            record = read_json(path)
+            a, b = record["boundaries"]
+            def at(item, slot):
+                index = slot + (0 if item["boundary"] == "Initial" else 2)
+                return dict(item, root_count=2, result_count=2, root_ordinal=slot, result_ordinal=slot,
+                            native_structure=f"native-structure-{index}.json")
+            def write(target, *items, **kwargs):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                for item in items:
+                    atomic_json(target.parent / item["native_structure"], Fixture().raw)
+                atomic_json(target, dict(record, boundaries=items, **kwargs))
+            if b["boundary"] == "Final":
+                write(path, at(a, 0), at(a, 1), at(b, 0), at(b, 1))
+            else:
+                complete = dict(at(b, 0), boundary="Final", events=[], transformation_count=0)
+                for slot in (0, 1):
+                    target = self.captures / f"root-{slot:02d}" / path.relative_to(self.captures)
+                    write(target, at(a, 0), at(a, 1), *([complete] if slot else []), at(b, slot),
+                          requested_root=slot, preparation_succeeded=False)
+        info = self.ingest()
+        self.assertEqual(info["imported"], 3, info)
+        self.assertEqual(list(info["capture_gaps"]), ["unit.sample.sql.r1.e001"])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_merge_independent_shards(self):
+        self.ingest()
+        def part(spec):
+            output = self.root / spec.replace("/", "-")
+            run_corpus(self.corpus, output, Path(SOLVER), verifier_root=Path(__file__).resolve().parents[2],
+                       limits=Limits(), shard=spec)
+            return output
+        summary = report(self.corpus, [part("0/2"), part("1/2")])
+        self.assertEqual(summary["counts"], {"VERIFIED_BOUNDED": 2})
+        self.assertEqual(summary["not_run"], 0)
+        for spec in ("1", "3/2", "0/3", "-1/1", "0/0"):
+            with self.assertRaisesRegex(OfflineError, "--shard"):
+                part(spec)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_sweep_counts_changed_logical_including_unsupported(self):
+        from offline.sweep import sweep
+
+        self.record(2, final=filtered())
+        self.ingest()
+        output = self.root / "sweep"
+        result = sweep([self.corpus], output, Path(SOLVER), Limits(), 1, 50)
+        self.assertEqual(result["logical"]["proof_percent"], 50)
+        self.assertEqual(result["changed_logical"]["proof_percent"], 0)
+        self.assertEqual(result["counts"], {"UNSUPPORTED": 1, "VERIFIED_BOUNDED": 1})
+        self.assertFalse(result["meets_coverage"])
+        self.assertEqual(read_json(output / "sweep.json"), result)
+        with self.assertRaisesRegex(OfflineError, "distinct"):
+            sweep([self.corpus, self.corpus], output, Path(SOLVER), Limits(), 1, 50)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_select_report_and_pin_user_assumptions(self):
+        self.record(2, final=filtered())
+        self.assertEqual(self.ingest()["capture_gaps"], {})
+        keys = select(self.corpus, rule="Change")
+        self.assertEqual(keys, select(self.corpus, changed_only=True))
+        self.assertEqual(len(load_corpus(self.corpus)["cases"]), 2)
+        def run(name, **kwargs):
+            path = self.root / name
+            run_corpus(self.corpus, path, Path(SOLVER), verifier_root=Path(__file__).resolve().parents[2],
+                       limits=Limits(), selected=keys, **kwargs)
+            return path
+        first = run("plain")
+        summary = report(self.corpus, [first])
+        self.assertEqual(summary["counts"], {"UNSUPPORTED": 1})
+        self.assertEqual(summary["not_run"], 1)
+        self.assertTrue(summary["rejected_signatures"])
+        assumptions = self.root / "trusted.json"
+        atomic_json(assumptions, {"format": "total-deterministic-udfs-v1", "functions": [
+            dict(name="Example.Score", args=["Int32"], result="Int32?", automap=True, blocks=False)]})
+        second = run("assumed", assume_total_udfs=assumptions)
+        summary = report(self.corpus, [second])
+        self.assertEqual(summary["changed"], {"VERIFIED_BOUNDED": 1}, summary)
+        self.assertIn("assumed_total_udfs", summary["settings"])
+        with self.assertRaisesRegex(OfflineError, "different"):
+            report(self.corpus, [first, second])
+        with self.assertRaisesRegex(OfflineError, "repeated"):
+            report(self.corpus, [first, first])
+        atomic_json(second / "udfs.json", {**read_json(assumptions), "functions": [
+            dict(name="Other.Score", args=["Int32"], result="Int32?", automap=True, blocks=False)]})
+        with self.assertRaisesRegex(OfflineError, "assumptions changed"):
+            report(self.corpus, [second])
