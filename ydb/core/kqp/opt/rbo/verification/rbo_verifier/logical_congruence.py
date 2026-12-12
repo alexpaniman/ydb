@@ -1683,6 +1683,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             owners.update({field: (factor, declared[name].type) for name, field in integer_fields.items()})
             unique_keys[factor] = {tuple(integer_fields[k] for k in key.columns): key.nulls_distinct
                                    for key in table.unique_keys if all(k in integer_fields for k in key.columns)}
+            # The explicit per-key cap counts NULLs together. A cap of one
+            # therefore supplies a null-safe key, including after grouping
+            # by this key and additional fields of the same occurrence.
+            for limit in key_limits:
+                if limit.maximum == 1 and limit.columns and all(k in integer_fields for k in limit.columns):
+                    unique_keys[factor][tuple(integer_fields[k] for k in limit.columns)] = False
             for d in dependencies:
                 if not all(c in integer_fields for c in d.columns):
                     continue

@@ -140,6 +140,17 @@ class DependentDomainTest(unittest.TestCase):
         self.assertIsNone(proof)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_grouping_preserves_the_single_row_cap_on_its_own_input_key(self):
+        before, after = pair(scalar=True, deduplicate=True, null_safe=True)
+        for keys, maximum, expected in ((("x",), 1, True), (("x", "y"), 1, False), (("x",), 2, False)):
+            with self.subTest(keys=keys, maximum=maximum):
+                limits = (KeyRowBound("S", keys, maximum),)
+                cap = TableRowBounds(LARGE, {}, key_row_bounds=limits)
+                self.assertEqual(certificate(before, after, cap), expected)
+                small = replace(cap, default=2)
+                self.assertEqual(explicit(before, after, small), "VERIFIED_BOUNDED" if expected else "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_second_consumer_can_see_the_extra_keys(self):
         def expose(snap):
             arms = (UnionInput("probe", ("a", "b")), UnionInput("match", ("d", "y")))
