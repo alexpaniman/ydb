@@ -681,6 +681,19 @@ in the projected input plans. Equal input bags give identical member
 histograms, so stability of the reported means on the before side
 suffices for both plans. Any terminal order and limit must match.
 
+For an unordered UNION ALL with a terminal top K, a completed integral
+AVG can participate in the sort under `binary64_uf_universal_v1`. The
+[terminal check](rbo_verifier/terminal_order.py) traces direct aliases
+to the union and requires the keys to cover the entire visible result.
+Tied rows then agree on every output field. A private sorted prefix of
+an arm is redundant only when it retains at least K rows if available
+and uses the same keys, comparisons, directions and NULL placement after
+column remapping. The union and the prefix must each have a single use.
+The verifier still compares the complete bags below the terminal sort.
+An unconditional proof checks stability at the requested bound, without
+assuming the same scan order. Conditional checks can instead report
+the required stable means. The ordinary SMT sort model is unchanged.
+
 The search chooses a present member and counts non-NULL contributors
 with null-safe equality on the grouping keys. It tests two ones and one
 2⁵³, two twos and two copies of 2⁵³, or five copies of the same key.
