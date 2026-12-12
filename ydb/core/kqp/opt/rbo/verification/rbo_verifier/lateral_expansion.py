@@ -10,10 +10,10 @@ from dataclasses import replace
 from .analysis import ValidatedPlan
 from .ir import (
     Aggregate, Expr, Filter, Join, JoinKey, LateralApply, OuterBind, Project, SnapshotError, Sort,
-    _closed_probe_input, _plan_descendants,
+    _closed_probe_input, _plan_descendants, _total_probe_expression,
 )
 from .subquery_rules import (
-    bag_consumer, bag_observed_nodes, copy_column, empty_group_columns, fresh_names, grouped_aggregate,
+    bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names, grouped_aggregate,
     is_scalar_group, projection_chain, subquery_form,
 )
 from .types import INTEGER_TYPES, STRING_TYPES
@@ -60,10 +60,20 @@ def _closed_group_input(inner, nodes, stable_group):
     return _closed_probe_input(inner.id, nodes, {})
 
 
-def lateral_body(apply, inner, nodes, *, drop_sorts=False, stable_group=None):
+def _total_body_expression(expr):
+    # COUNT(*) can use a Void marker. It is constant on every input row.
+    return expr.kind == "void" or _total_probe_expression(expr)
+
+
+def lateral_body(apply, inner, nodes, *, drop_sorts=False, stable_group=None, distinct_outer=False):
+    """Collect total operators above the bindings and a repeatable closed input."""
     body = []
-    while isinstance(inner, (Filter, Project)) or drop_sorts and isinstance(inner, Sort):
-        if not bag_consumer(inner):
+    while isinstance(inner, (Filter, Project, Sort, Aggregate)):
+        if isinstance(inner, Sort) and not drop_sorts:
+            break
+        if isinstance(inner, Aggregate) and (not distinct_outer or not inner.keys or inner.distinct_all):
+            break
+        if not bag_consumer(inner, total=_total_body_expression):
             return None
         if not isinstance(inner, Sort):
             body.append(inner)
@@ -87,12 +97,31 @@ def _carry_lateral_fields(steps, body, carry, fresh):
     for node in body:
         if isinstance(node, Project):
             node = replace(node, columns=node.columns + carry)
+        elif isinstance(node, Aggregate):
+            # Grouped aggregation emits no row for an empty invocation.
+            # A global aggregate would need separate missing-row restoration.
+            node = replace(node, keys=tuple(c.output for c in carry) + node.keys)
         steps.append(replace(node, id=fresh("body"), input=steps[-1].id))
 
 
+def _distinct_outer(node, nodes, schemas):
+    """The carried fields must separate invocations even when keys contain NULL."""
+    origin, aliases = copy_origins(node, nodes, schemas)
+    group = nodes[origin]
+    return (isinstance(group, Aggregate) and group.phase == "undefined" and not group.distinct_all
+            and bool(group.keys) and set(group.keys) <= set(aliases.values())
+            and all(c.type in INTEGER_TYPES | STRING_TYPES for c in schemas[node.id].values()))
+
+
 def _lateral_row_lookup(apply, nodes, schemas, fresh):
-    """Distribute a total row-local lookup over the actual outer bag."""
-    parsed = lateral_body(apply, nodes[apply.right], nodes, drop_sorts=True)
+    """Distribute a total lookup over the actual outer bag.
+
+    Filters and maps retain duplicate invocations. A grouping step would
+    combine them, so it needs a proved outer key. Carry all left fields
+    under private names even if the body shadows their original names.
+    """
+    distinct = _distinct_outer(nodes[apply.left], nodes, schemas)
+    parsed = lateral_body(apply, nodes[apply.right], nodes, drop_sorts=True, distinct_outer=distinct)
     if parsed is None:
         return ()
     inner, local, body = parsed

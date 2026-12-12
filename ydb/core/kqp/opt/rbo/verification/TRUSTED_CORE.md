@@ -1368,6 +1368,15 @@ A LIMIT, window, or unresolved checked projection on a shared path prevents it.
 The comparison of the resulting bags separately checks aggregate arithmetic
 at the requested bound.
 
+For a body with GROUP BY, each invocation emits one row per nonempty
+group and nothing on empty input. The [expansion](rbo_verifier/lateral_expansion.py)
+can carry all outer fields as additional grouping keys if a complete
+null-safe key separates the invocations. It traces aliases back to the
+outer grouping and requires all its keys to survive. Dropping a key can
+combine distinct invocations and multiply COUNT. The [row-model tests](ut/test_lateral_expansion.py)
+exercise this failure, a changed HAVING predicate, shadowed columns and
+the different empty-input behavior of a global COUNT.
+
 For a row-valued dependent join with a total filter and projections, the
 verifier can evaluate the body over the product of the original outer bag
 and a repeatable inner bag. Each matching inner occurrence contributes a
