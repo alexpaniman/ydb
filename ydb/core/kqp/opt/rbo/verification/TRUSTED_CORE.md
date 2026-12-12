@@ -928,6 +928,46 @@ checks the source for row-local operations, and uses predicates below row
 selection. This argument tightens the contributor bound only while proving
 the final observation. [Implementation](rbo_verifier/group_cardinality.py)
 
+### Matching logical reduction schedules
+
+`verify-reduction-schedules` makes the premise `joint_reduction_schedules_v1`
+explicit. On each bounded database the two logical plans must admit the
+same nonempty set of joint scheduling choices after matching input row
+occurrences. A choice specifies the visits, flushes and merge trees across
+all sites together. Every trait at a site sees the same visits and flush
+boundaries, and every consumer of that site reads the same result. Identical
+typed states and values have deterministic updates, merges and finalization.
+For example, admitting all permutations and all partial trees of each
+input bag satisfies the premise. Physical routing can invalidate it.
+
+[Logical congruence](rbo_verifier/logical_congruence.py) binds every key
+and typed aggregate argument to the **same input tuple**. It compares all
+input factors and predicates before moving any key predicates above the
+group. Equal bags give a bijection of tuple occurrences including duplicates
+and NULLs. Transport a schedule along this bijection. Each corresponding
+accumulator starts alike, skips the same NULLs and sees identical inputs
+on each update and merge. Induction gives identical final states, even if
+another schedule would round differently. Duplicated identical traits at
+one site always agree. Non-moment traits retain their usual checks.
+
+The checker pairs the sites one to one and compares all uses, including
+the order of the traits at repeated uses. This prevents a shared result
+from matching two independent evaluations. The direct check declines
+nested groups, windows and subplans. For a fully visible final group
+with AVG on grouping keys, [the input projection](rbo_verifier/bundle.py)
+can instead align the complete tuple by output positions and handle
+EXISTS predicates. The surrounding logical proof compares consumers,
+errors, ordering and limits with the same observation anchor. Any final
+tie choices can be repeated on the matching bag. Transport in both
+directions establishes equality of possible results under the premise.
+
+Equal histograms alone would be insufficient. On the cross product of
+`{7, 9}` with itself, visit `(7,7), (7,9), (9,9), (9,7)`.
+Computing sample deviation on the two fields gives adjacent binary64
+values. Computing both deviations on the first field always gives equal
+values. The [regression test](native_adapter/tests/test_group_csv.py)
+checks this calculation and rejects the change.
+
 ### Native ANSI Rank
 
 Native `TOpWindow` Rank now exports the existing typed `window_rank` kernel.

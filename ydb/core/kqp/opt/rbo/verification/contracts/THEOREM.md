@@ -75,6 +75,18 @@ it can reflect abstraction or schedule dependence. The integral-AVG
 count-at-most-two exclusion below remains mandatory. Omitting the mode preserves
 the default comparison and its existing admission rules.
 
+The separate logical command [verify-reduction-schedules](../native_adapter/README.md#comparing-possible-rounded-results)
+checks a conditional statement for captures using binary64 arithmetic.
+For each bounded input, assume that the same joint schedules are possible
+under the correspondence of group inputs established by the verifier.
+Then every result of the before plan is also possible after the rewrite
+and conversely. This quantifies over complete results with all aggregate
+values observed together. The command records the original mode as
+`input_semantic_mode` and reports at most `VERIFIED_BOUNDED_CONDITIONAL`.
+The [schedule premise](../TRUSTED_CORE.md#matching-logical-reduction-schedules)
+requires separate justification for a particular runtime. The ordinary
+binary64 obligation above still compares every pair of schedules.
+
 The canonical formula is retained as one grouped mismatch assertion. The
 ordinary solver schedule first gives that check at most three quarters of the
 one global deadline. If it returns `UNKNOWN`, the verifier replaces only that

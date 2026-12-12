@@ -964,6 +964,34 @@ multiplicity. Expect exit code 2 with `admitted: false` and extrema
 printf '%s\n' '[4,2]' '[5,2]' | python3 -m native_adapter check-stddev-group --type Int64
 ```
 
+### Comparing possible rounded results
+
+When the same group can round several ways, an optimizer author can ask
+whether the rewrite preserves the **set of possible results** under the
+same scheduling choices. For the Q17 pair above, run
+
+```bash
+pair="$corpus/cases/tpcds-q17-r0-s0-push-filters-before-inlining"
+python3 -m native_adapter verify-reduction-schedules "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --rows 2
+```
+
+The answer is `VERIFIED_BOUNDED_CONDITIONAL`. The two logical plans must
+allow the same row visits, partial flushes and merges on matching input
+tuples. One visit feeds all aggregates of a group. All consumers of a
+shared aggregate see the same result. Under this condition every possible
+result on either side also occurs on the other. Two runs can return
+different values. A physical plan can restrict the schedules through its
+partitioning or input order, so this check only accepts logical plans.
+
+The report names the assumption in `schedule_condition`, pairs the
+aggregate node IDs in `matched_reductions` and records how often each
+pair is used. A changed filter, grouping argument, result expression,
+sort or sharing pattern can leave the answer `UNKNOWN`. For a whole
+logical result, pass its Initial archive as both the first argument
+and `--observation`. No table exports, solver or running YDB are needed.
+Use `verify` for the stricter check across independent schedules.
+
 ### Understanding an AVG rounding example
 
 The ordinary `verify` command can explain why a proof depends on how

@@ -184,6 +184,26 @@ python3 -m native_adapter verify-moment-inputs "$pair/before.json" "$pair/after.
   --observation "$pair/observation.json" --rows 2
 ```
 
+### Possible results under matching reduction schedules
+
+[The schedule check](native_adapter/README.md#comparing-possible-rounded-results)
+in `357a04d4b6e` covered all 66 logical comparisons with a rounding
+example across the measured bounds. At 10¹⁸ this includes 15 stages and
+10 whole logical result slots. At two rows it covers Q17's filter
+pushdown and its whole logical result. All 66 outcomes are conditional
+on the plans admitting the same joint schedules over matched input
+tuples. The ordinary proof counts above are unchanged.
+
+On the [Q17 seed](runtime_ut/tpcds_q17_seed.yql), binding the six tables
+in the row evaluator gave the same four quantity triples before and
+after both comparisons. They were `(4,4,4), (4,4,5), (5,5,4), (5,5,5)`.
+An independent arithmetic check tried the 24 permutations and 22 ways
+per permutation to form a binary merge tree or append a singleton with
+a row update. Of these 528 choices, 96 gave the lower sample deviation
+on all three fields and 432 gave the higher value on all three.
+These counts describe the enumerated trees. They give no probabilities
+or evidence that a specific executable plan admits each tree.
+
 ### Small examples of integral AVG rounding
 
 The [rounding search](native_adapter/README.md#understanding-an-avg-rounding-example)
