@@ -2300,6 +2300,54 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertEqual(verify_rows(replace(after, plan=replace(after.plan, nodes=changed))), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_strict_exists_keys_reject_null_even_when_the_lookup_is_null_safe(self):
+        source = parse_snapshot(_exists_snapshot(repeat_binding=True))
+        sub, = source.plan.subplans
+        after, = domain_exists_probes(ValidatedPlan(source), inner_keys=True)
+
+        def check(candidate, expected):
+            proof = correlated_bag_observation(ValidatedPlan(source), ValidatedPlan(candidate), 10**18)
+            self.assertEqual(proof, "bag" if expected == "VERIFIED_BOUNDED" else None)
+            problem = build_logical_kernel_problem_for_tests(source, candidate, 2, 5000)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status, expected)
+
+        check(after, "VERIFIED_BOUNDED")
+        # Dropping k = k admits a NULL parameter whenever the inner input
+        # contains NULL. The NULL-safe lookup can now return a spurious hit.
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        nodes = tuple(replace(n, predicate=true) if isinstance(n, Filter) and n.input == sub.root else n
+                      for n in after.plan.nodes)
+        check(replace(after, plan=replace(after.plan, nodes=nodes)), "COUNTEREXAMPLE")
+        for predicate in (replace(sub.predicate, null_safe=True), Expr("or", (sub.predicate, true))):
+            altered = replace(source, plan=replace(source.plan, subplans=(replace(sub, predicate=predicate),)))
+            self.assertFalse(list(domain_exists_probes(ValidatedPlan(altered), inner_keys=True)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_correlated_membership_uses_only_complete_inner_keys(self):
+        raw = _in_snapshot(lookup_nullable=True, output_nullable=True)
+        table = raw["schema"]["tables"][1]
+        table["columns"].append({"name": "p", "type": "Int32", "nullable": True})
+        raw["plan"]["nodes"][1]["columns"].append({"source": "p", "output": "inner.p"})
+        sub, = raw["plan"]["subplans"]
+        sub.update(nullable=True, dependencies=["outer.k"])
+        outer = {"kind": "column", "column": "outer.k"}
+        inner = {"kind": "column", "column": "inner.p"}
+        sub["predicate"] = {"kind": "eq", "left": outer, "right": inner}
+        raw["plan"]["nodes"][-1] = {
+            "id": "main_filter", "op": "project", "input": "outer_scan", "ordered": False,
+            "columns": [{"output": "result", "expression": {"kind": "column", "column": sub["binding"]}}]}
+        raw["plan"]["output"] = ["result"]
+        source = parse_snapshot(raw)
+        validated = ValidatedPlan(source)
+        target, = membership_values(validated, 10**18, inner_keys=True)
+        self.assertEqual(correlated_bag_observation(validated, ValidatedPlan(target), 10**18), "bag")
+        self.assertFalse(list(membership_values(validated, 2**64, inner_keys=True)))
+        problem = build_logical_kernel_problem_for_tests(source, target, 2, 5000)
+        self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+        sub["predicate"]["kind"] = "lt"
+        self.assertFalse(list(membership_values(ValidatedPlan(parse_snapshot(raw)), 2, inner_keys=True)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_projected_exists_keeps_unmatched_and_duplicate_outer_rows(self):
         before = parse_snapshot(_exists_snapshot())
         sub, = before.plan.subplans
