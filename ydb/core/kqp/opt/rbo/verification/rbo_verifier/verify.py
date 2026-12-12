@@ -23,6 +23,7 @@ from .ir import (
     Join,
     Limit,
     NativeContextBoundary,
+    NativeWindowProgram,
     Project,
     ResultObservation,
     Scan,
@@ -472,8 +473,8 @@ def _validate_transformation(before, after, observation_snapshot, row_bound):
 
 
 def build_transformation_pair_problem(
-    before: Snapshot,
-    after: Snapshot,
+    before: Snapshot | NativeWindowProgram,
+    after: Snapshot | NativeWindowProgram,
     row_bound: RowBound,
     timeout_ms: int | None = None,
     *,
@@ -496,6 +497,24 @@ def build_transformation_pair_problem(
     With explicit_rows, keep the same observation and admission checks and
     evaluate both original plans without plan-level proof shortcuts.
     """
+    if isinstance(before, NativeWindowProgram) or isinstance(after, NativeWindowProgram):
+        if explicit_rows or boundary_observer is not None:
+            raise VerificationError("native window congruence cannot evaluate explicit rows")
+        if required_native_context is not None:
+            raise VerificationError("window congruence cannot discharge other native obligations")
+        if not isinstance(before, NativeWindowProgram) or not isinstance(after, NativeWindowProgram):
+            raise VerificationError("changed window pipeline requires an independent proof")
+        if before.observation != observation_snapshot or after.observation != observation_snapshot:
+            raise VerificationError("window pipeline differs from the original result interface")
+        if before.steps != after.steps:
+            raise VerificationError("window inputs, kernels or observations differ after resolving aliases")
+        # A complete occurrence-preserving replay proves equality for all
+        # inputs. There is no row interpreter or decoded witness for this IR.
+        method = "native_window_congruence"
+        branch = MismatchBranch(method, smt.FALSE)
+        problem = _finish_problem(smt.Script(timeout_ms), {}, FamilyMismatch(smt.FALSE, (branch,), (branch,)),
+                                  [], before.observation.semantic_mode)
+        return replace(problem, proof_method=method, observation_kind="sequence")
     if explicit_rows:
         if structural_only:
             raise VerificationError("a structural-only check cannot evaluate explicit rows")

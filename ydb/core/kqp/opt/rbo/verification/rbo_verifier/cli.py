@@ -14,7 +14,10 @@ from pathlib import Path
 from typing import Sequence
 
 from .analysis import source_table_sets
-from .ir import NativeContextBoundary, ResultObservation, ScalarSubplan, SnapshotError, load_snapshot, parse_snapshot, query_parameters
+from .ir import (
+    NativeContextBoundary, NativeWindowProgram, ResultObservation, ScalarSubplan, SnapshotError,
+    load_snapshot, parse_snapshot, query_parameters,
+)
 from .bounds import bound_json, resolve_table_bounds
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
@@ -325,7 +328,7 @@ def _chain_proof(options, original, load, direct):
                     snapshot, digest = load(path)
                     if pinned.setdefault(path, digest) != digest:
                         return stopped(index, "UNKNOWN", "native plan bytes changed along the chain")
-                    if isinstance(snapshot, NativeContextBoundary) or snapshot.stage_graph is not None:
+                    if isinstance(snapshot, (NativeContextBoundary, NativeWindowProgram)) or snapshot.stage_graph is not None:
                         return stopped(index, "UNSUPPORTED", "proof chains require decoded logical boundaries")
                     for name, declaration in query_parameters(snapshot).items():
                         if parameters.setdefault(name, declaration) != declaration:
@@ -391,7 +394,7 @@ def _scalar_witness(options, results, load, check):
     try:
         with _construction_deadline(options.construction_timeout_ms):
             before, after = load(options.before)[0], load(options.after)[0]
-            if isinstance(before, NativeContextBoundary) or isinstance(after, NativeContextBoundary):
+            if any(isinstance(p, (NativeContextBoundary, NativeWindowProgram)) for p in (before, after)):
                 return None
             sources = set()
             for snapshot in (before, after):
@@ -493,6 +496,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 if definition is not None:
                     if isinstance(definition, NativeContextBoundary):
                         raise VerificationError("a context-only boundary cannot establish the original observation")
+                    if isinstance(definition, NativeWindowProgram):
+                        definition = definition.observation
                     if isinstance(definition, ResultObservation):
                         observation_metadata["observation_source"] = "native_terminal_sort"
                     observation_options["observation_snapshot"] = definition
@@ -547,6 +552,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             # These explanations depend only on the admitted IR and the
             # original observation. A context-only boundary cannot use them.
             pair_diagnostics = (options.diagnostic_transformation_pair and not options.explicit_rows
+                                and not any(isinstance(p, NativeWindowProgram) for p in inputs)
                                 and "observation_snapshot" in observation_options
                                 and "required_native_context" not in observation_options and observer is None
                                 and options.emit_smt is None and options.solver is not None)
