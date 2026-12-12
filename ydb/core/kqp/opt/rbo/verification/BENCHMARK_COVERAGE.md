@@ -27,9 +27,9 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`dccb4a38245` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`5ebbd6e5450` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`c5724ea9d73ad0ca7197b6d667e1715d14a91ae228825404a877cd0cff437c2c`.
+`a8fb00706e0eff524efa0ce8d5fbc2a3e4570637c9347b66fcf5c7d919287085`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table.
@@ -63,8 +63,8 @@ lookups with a redundant key domain, 11 grouped lateral invocations,
 15 checks of existence, slices or row numbering, three outer joins
 and one dependent join over UNION ALL, five scalar rewrites over
 the probe's own keys and eight nested joins in Decorrelation 13 and 65.
-For the last 13, disabling the algebraic proofs and solving the
-explicit row model verified all 13 at two and three rows. Changing
+For the last 13, Z3 verified the rows below matching terminal sorts
+at two and three rows with the algebraic bag proofs disabled. Changing
 a predicate in each produced 13 counterexamples at two rows.
 The [structural proofs](TRUSTED_CORE.md#review-a-logical-proof) reason
 about whole operators without constructing 10¹⁸ rows.
@@ -133,9 +133,9 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.469 s | 0.839 s |
-| Adjacent, 10¹⁸ rows | 18 | 0.417 s | 0.851 s |
-| Generated, 2 rows | 24 | 0.419 s | 0.526 s |
+| Adjacent, 2 rows | 20 | 0.519 s | 0.895 s |
+| Adjacent, 10¹⁸ rows | 18 | 0.467 s | 0.887 s |
+| Generated, 2 rows | 24 | 0.421 s | 0.577 s |
 
 The sweeps ran alongside other tests and compilation. The process times
 include Python startup and exclude capture, one-time cache preparation
@@ -148,6 +148,26 @@ joins. All 30 changed from SMT to structural proofs. Median time fell
 from 0.806 s to 0.613 s and total time from 26.03 s to 21.09 s.
 This sample measures cases affected by the new rules. Timings depend
 on the machine and concurrent work.
+
+### Checking the original plans with explicit rows
+
+The [explicit row check](README.md#cross-check-a-structural-proof-with-z3)
+retains the original terminal sorts. It verified all 18 comparisons
+whose proof method changed since `03f0e36ad1a` at two rows. These were
+Decorrelation 13 events 3–10, Decorrelation 65 events 6–11 and
+Aggregation 10 and 62 events 2 and 8. The packaged verifier reproduced
+all 18 proofs on lowered plans. All eight altered nested predicates
+produced counterexamples. On TPC-DS Q6, Q14 result 2 and Q54 the explicit
+check rediscovered the success-versus-error witnesses. Fixing those rows
+and querying each outcome separately confirmed that only the before
+plan could error and only the after plan could succeed.
+
+At three rows this check verified nine of the 14 Decorrelation
+comparisons. Events 3–7 of Decorrelation 13 stayed `UNKNOWN` even with
+`--timeout-ms 180000`. The row obligations include quantified choices
+for ordering peers. The normal verifier proves all 14 through a common
+terminal sort and bag equality. The four AVG comparisons have the
+separate arithmetic limitation described above.
 
 ### Diagnosing scalar cardinality gaps
 
