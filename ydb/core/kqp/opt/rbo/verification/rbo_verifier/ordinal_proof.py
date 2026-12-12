@@ -97,14 +97,25 @@ def _single_payload(relation: Relation) -> tuple[Value, ...]:
 def _zero_schedule(outcome: Outcome) -> smt.Term | None:
     """Check all guards at zero under the separately proved single-row premise.
 
-    Every distinct pair of slots has a true exclusion. Discard only
-    conjuncts with such a literal as a direct disjunct. Keep any other
-    condition intact, including extra guards introduced after sorting.
+    For two distinct slots, P = present_i AND present_j is false. A
+    disjunct NOT(P AND ...) therefore makes its entire clause true.
+    Match P either as a single conjunct or as a flattened prefix. A
+    missed match merely leaves the original clause for the solver.
     """
-    exclusions = {
-        smt.not_(smt.and_(a.present, b.present))
-        for a, b in combinations(outcome.relation.rows, 2)
-    }
+    prefixes: dict[int, set[tuple[smt.Term, ...]]] = {}
+    for a, b in combinations(outcome.relation.rows, 2):
+        pair = smt.and_(a.present, b.present)
+        prefixes.setdefault(1, set()).add((pair,))
+        if pair.operation == "and":
+            prefixes.setdefault(len(pair.arguments), set()).add(pair.arguments)
+
+    def implied(disjunct: smt.Term) -> bool:
+        if disjunct.operation != "not":
+            return False
+        premise, = disjunct.arguments
+        terms = premise.arguments if premise.operation == "and" else (premise,)
+        return any(terms[:size] in group for size, group in prefixes.items())
+
     remaining = []
     pending = [outcome.enabled]
     seen = set()
@@ -115,58 +126,68 @@ def _zero_schedule(outcome: Outcome) -> smt.Term | None:
         seen.add(id(term))
         if term.operation == "and":
             pending.extend(term.arguments)
-        elif term.operation != "or" or not any(arg in exclusions for arg in term.arguments):
+        elif term.operation != "or" or not any(implied(arg) for arg in term.arguments):
             remaining.append(term)
     return smt.instantiate_choices(
         smt.and_(*remaining), {c.term: smt.ZERO for c in outcome.choices},
     )
 
 
+def _choice_independent_rows(left: Outcome, right: Outcome, script: smt.Script) -> bool:
+    """The family audit registers all choices before comparing outcomes."""
+    a, b = left.relation, right.relation
+    if tuple(c.type for c in a.columns) != tuple(c.type for c in b.columns):
+        return False
+
+    observable = [left.error, right.error]
+    for relation in (a, b):
+        if not relation.sequence or relation.present_prefix:
+            return False
+        for row in relation.rows:
+            observable.append(row.present)
+            for col in relation.columns:
+                cell = row.values[col.name]
+                if cell.type != col.type or cell.average_metadata is not None or cell.binary64_state is not None:
+                    return False
+                observable.extend((cell.is_null, cell.value))
+    return not script.quantified_choice_dependencies(observable)
+
+
+def _multiple_rows(relation: Relation) -> smt.Term:
+    count = smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in relation.rows))
+    return smt.lt(smt.ONE, count)
+
+
 def single_row_comparison(left: Outcome, right: Outcome, scalar: Encoder) -> ScheduleProof | None:
     """Reduce a large sort to an optional row after proving all prerequisites.
 
-    Only the ordinals may vary across enabled schedules. Check that the
-    zero assignment is legal and that at most one slot is present per
-    side, on every input. Then all schedules have the same observation
-    and the residual is exact, including on errors or two empty results.
+    Only the ordinals may vary across enabled schedules. Check that at
+    most one slot is present per side and the zero assignment is legal
+    on every input. Then all schedules have the same observation and the
+    residual is exact, including on errors or two empty results.
     """
     a, b = left.relation, right.relation
     if not a.rows or not b.rows or not (left.choices or right.choices):
         return None
     if not _MAX_ORDINALS < max(len(a.rows), len(b.rows)) <= 128:
         return None
-    if tuple(c.type for c in a.columns) != tuple(c.type for c in b.columns):
+    if not _choice_independent_rows(left, right, scalar.script):
         return None
 
-    observable = [left.error, right.error]
-    for relation in (a, b):
-        if not relation.sequence or relation.present_prefix:
-            return None
-        for row in relation.rows:
-            observable.append(row.present)
-            for col in relation.columns:
-                cell = row.values[col.name]
-                if cell.type != col.type or cell.average_metadata is not None or cell.binary64_state is not None:
-                    return None
-                observable.extend((cell.is_null, cell.value))
-    if scalar.script.quantified_choice_dependencies(observable):
+    zero_a, zero_b = _zero_schedule(left), _zero_schedule(right)
+    if zero_a is None or zero_b is None:
         return None
-
-    checks = []
-    for name, relation in (("left", a), ("right", b)):
-        count = smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in relation.rows))
-        checks.append(MismatchBranch(f"{name}_multiple_rows", smt.lt(smt.ONE, count)))
-    for name, outcome in (("left", left), ("right", right)):
-        enabled = _zero_schedule(outcome)
-        if enabled is None:
-            return None
-        checks.append(MismatchBranch(f"{name}_zero_schedule_disabled", smt.not_(enabled)))
+    # One solver call per premise lets Z3 share common subexpressions.
+    checks = (
+        MismatchBranch("multiple_rows", smt.or_(_multiple_rows(a), _multiple_rows(b))),
+        MismatchBranch("zero_schedule_disabled", smt.not_(smt.and_(zero_a, zero_b))),
+    )
 
     present_a = smt.or_(*(row.present for row in a.rows))
     present_b = smt.or_(*(row.present for row in b.rows))
     success = smt.and_(smt.not_(left.error), smt.not_(right.error))
-    equal = smt.and_(*(scalar.not_distinct(x, y)
-                       for x, y in zip(_single_payload(a), _single_payload(b), strict=True)))
+    cells = zip(_single_payload(a), _single_payload(b), strict=True)
+    equal = smt.and_(*(scalar.not_distinct(x, y) for x, y in cells))
     residual = (
         MismatchBranch("single_row_status", smt.not_(smt.eq(left.error, right.error))),
         MismatchBranch("single_row_presence", smt.and_(success, smt.not_(smt.eq(present_a, present_b)))),
@@ -176,6 +197,6 @@ def single_row_comparison(left: Outcome, right: Outcome, scalar: Encoder) -> Sch
         scalar.script, smt.or_(*(b.predicate for b in residual)),
     )
     return ScheduleProof(
-        tuple(checks), residual,
+        checks, residual,
         None if abstract is None else MismatchBranch("single_row_abstract_arithmetic", abstract),
     )

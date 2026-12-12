@@ -297,11 +297,14 @@ class SingleRowScheduleProofTest(unittest.TestCase):
 
     def test_zero_schedule_pruning_is_equivalent_under_the_cardinality_premise(self):
         script = smt.Script()
-        present = tuple(script.fresh_constant("live", smt.BOOL) for _ in range(4))
+        flags = tuple(script.fresh_constant("live", smt.BOOL) for _ in range(5))
+        present = (smt.and_(flags[0], flags[1]), smt.and_(flags[0], flags[2]), *flags[3:])
         payloads = tuple(Value("Int64", smt.FALSE, script.fresh_constant("x", smt.INT)) for _ in present)
         outcome, = self._sorted(script, present, payloads).outcomes
         # The extra guard is unrelated to pairwise order and must survive.
-        guard = smt.or_(present[1], smt.eq(outcome.choices[0].term, smt.ONE))
+        # A partial match of two flattened presence guards is insufficient.
+        partial = smt.not_(smt.and_(flags[0], flags[1], smt.not_(flags[2])))
+        guard = smt.or_(partial, smt.eq(outcome.choices[0].term, smt.ONE))
         outcome = replace(outcome, enabled=smt.and_(outcome.enabled, guard))
         exact = smt.instantiate_choices(outcome.enabled, {c.term: smt.ZERO for c in outcome.choices})
         reduced = ordinal_proof._zero_schedule(outcome)

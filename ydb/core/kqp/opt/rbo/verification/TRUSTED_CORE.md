@@ -170,8 +170,9 @@ facts before replacing a sequence comparison with an optional row.
 2. Z3 rules out two or more present slots on each side for every input.
    The count includes duplicates and counts rows even on failure.
 3. Assigning zero to every choice enables a legal execution on each side.
-   After step 2 a guard of the form `NOT (present_i AND present_j) OR P`
-   for distinct slots is true. The check can skip those conjuncts. It
+   After step 2 any clause containing `NOT (present_i AND present_j AND …)`
+   as a disjunct for distinct slots is true, even with additional sort
+   conditions in the conjunction. The check can skip those clauses. It
    substitutes zero into all remaining guards, including range constraints.
 
 Every execution now has the same observation on its side. A present row
