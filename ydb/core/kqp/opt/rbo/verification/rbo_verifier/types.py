@@ -59,7 +59,10 @@ STRING_TYPES = frozenset({"String", "Utf8"})
 # Decimal and nested optionals need separate runtime audits.
 # Timestamp64 packing is deliberately excluded until independently audited.
 STABLE_PICKLE_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "Timestamp"}
-FIXED_SCALAR_TYPES = frozenset({BOOL, DOUBLE, *DATE_TIME_BOUNDS}) | INTEGER_TYPES | STRING_TYPES
+# Opaque input tokens support identity and transport only. Their arbitrary
+# SMT representatives cannot be decoded into concrete database witnesses.
+OPAQUE_INPUT_TYPES = frozenset({"JsonDocument"})
+FIXED_SCALAR_TYPES = frozenset({BOOL, DOUBLE, *DATE_TIME_BOUNDS}) | INTEGER_TYPES | STRING_TYPES | OPAQUE_INPUT_TYPES
 
 
 def is_decimal_type(scalar_type: str) -> bool:
@@ -117,7 +120,7 @@ def ordinary_integer_comparison_compatible(left: str, right: str) -> bool:
 def equality_comparison_compatible(left: str, right: str) -> bool:
     """Whether ordinary equality compares both scalar values without loss."""
 
-    if DOUBLE in {left, right}:
+    if DOUBLE in {left, right} or OPAQUE_INPUT_TYPES.intersection((left, right)):
         return False
     return (
         left == right
@@ -130,7 +133,7 @@ def equality_comparison_compatible(left: str, right: str) -> bool:
 def static_in_comparison_compatible(left: str, right: str) -> bool:
     """Static IN admits lossless integers and raw-byte String/Utf8 equality."""
 
-    if DOUBLE in {left, right}:
+    if DOUBLE in {left, right} or OPAQUE_INPUT_TYPES.intersection((left, right)):
         return False
     return (
         left == right
@@ -188,7 +191,7 @@ def family(scalar_type: str) -> str:
         return "date"
     if scalar_type == DOUBLE:
         return "carrier"
-    if is_decimal_type(scalar_type):
+    if is_decimal_type(scalar_type) or scalar_type in OPAQUE_INPUT_TYPES:
         return "atom"
     raise ValueError(f"unsupported scalar type {scalar_type!r}")
 

@@ -10,17 +10,18 @@ from .archive import AdapterError, MAX_BYTES, load_archive, require
 from .lower import Lowerer, SCOPE, lower
 
 
-def load_for_verification(path, *, endpoint=False, observation=False, allow_native_context=False):
+def load_for_verification(path, *, endpoint=False, observation=False, allow_native_context=False, assumed_udfs=None):
     from rbo_verifier.ir import SnapshotError
     try:
         archive, digest = load_archive(path, with_digest=True)
+        lowerer = Lowerer(archive, endpoint=endpoint, assumed_udfs=assumed_udfs)
         if observation:
             try:
-                return Lowerer(archive).sorted_observation(), digest
+                return lowerer.sorted_observation(), digest
             except (ValueError, KeyError, TypeError):
                 # Other output operators may need the full logical evaluation.
-                pass
-        return Lowerer(archive, endpoint=endpoint).run(parsed=True, allow_native_context=allow_native_context), digest
+                lowerer = Lowerer(archive, endpoint=endpoint, assumed_udfs=assumed_udfs)
+        return lowerer.run(parsed=True, allow_native_context=allow_native_context), digest
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         raise SnapshotError(f"{path}: {error}") from error
 
@@ -68,10 +69,11 @@ def main(arguments=None):
         from functools import partial
         from rbo_verifier.cli import main as verify
         from .constant_context import check_files
+        from .contracts import load_assumptions
         return verify([*arguments[1:], "--diagnostic-transformation-pair"],
                       native_loader=partial(load_for_verification, allow_native_context=True),
                       native_observation_loader=partial(load_for_verification, observation=True),
-                      native_context_prover=check_files)
+                      native_context_prover=check_files, native_contract_loader=load_assumptions)
     if arguments[:1] == ["verify-endpoint"]:
         from functools import partial
         from rbo_verifier.cli import main as verify

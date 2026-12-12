@@ -13,14 +13,15 @@ from rbo_verifier.types import (
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
 from . import cbo, decimal_states, relational
+from .contracts import json_member, total_call
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
-from .storage import check_ordered_reads, column_range, olap_filter, storage_predicate
+from .storage import check_ordered_reads, column_range, olap_filter, olap_json_projection, storage_predicate
 from .subplans import Subplans
 from .udfs import UdfCalls
 
 
 SCOPE = "OPTIMIZER_TRANSFORMATION_PAIR"
-SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool", "Double"}
+SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool", "Double", "JsonDocument"}
 # Schema-v1 producer's EOperator IDs. Enum changes need an explicit adapter
 # review; a contradictory display name must not reinterpret another operator.
 NATIVE_KINDS = {
@@ -62,22 +63,28 @@ def column_type(raw, name, carriers):
     return scalar_type(raw)
 
 
-def row_type(raw, carriers=None):
+def row_type(raw, carriers=None, repeated=()):
     require(raw is not None and raw["kind"] == 5 and raw["item"]["kind"] == 3,
             "operator must carry List<Struct> annotation")
-    return struct_type(raw["item"], carriers)
+    return struct_type(raw["item"], carriers, repeated)
 
 
-def struct_type(raw, carriers=None):
+def struct_type(raw, carriers=None, repeated=()):
     require(raw is not None and raw["kind"] == 3, "row argument must be Struct annotated")
-    columns = {unhex(item["name_hex"]): column_type(item["type"], unhex(item["name_hex"]), carriers) for item in raw["items"]}
-    require(len(columns) == len(raw["items"]), "interpreted row annotation contains duplicate columns")
+    columns = {}
+    for item in raw["items"]:
+        name = unhex(item["name_hex"])
+        signature = column_type(item["type"], name, carriers)
+        require(name not in columns or name in repeated and columns[name] == signature,
+                "interpreted row annotation contains duplicate columns")
+        columns[name] = signature
     return columns
 
 
 class Lowerer:
-    def __init__(self, archive, scalar_handlers=None, *, endpoint=False):
+    def __init__(self, archive, scalar_handlers=None, *, endpoint=False, assumed_udfs=None):
         self.archive = archive if isinstance(archive, NativeArchive) else NativeArchive(archive)
+        self.assumed_udfs = assumed_udfs or {}
         self.raw = self.archive.raw
         self.endpoint = endpoint
         self.execution = self.raw.get("execution") if endpoint else None
@@ -96,6 +103,9 @@ class Lowerer:
         self.uses_binary64 = False
         self.tuple_outputs = {}
         self.carriers = {}
+        self.repeated_keys = set()
+        self.repeated_outputs = {}
+        self.pending_map_outputs = {}
         self.udfs = UdfCalls(self)
 
     def safe(self, node, *, unordered=False):
@@ -310,7 +320,24 @@ class Lowerer:
             else:
                 require(self.descriptor(children[1], require_annotation=True) == annotated,
                         f"{name} target differs from its result")
-            result = numeric_cast(name, operand(children[0]), annotated)
+            source = operand(children[0])
+            if name == "SafeCast" and annotated == ("JsonDocument", True):
+                require(source.signature == ("String", False) and source.expression["kind"] == "literal"
+                        and len(source.expression["value"]) <= 4096, "expected a short JSON source literal")
+                result = total_call("builtin:SafeCast.JsonDocument", [source], "JsonDocument?")
+            else:
+                result = numeric_cast(name, source, annotated)
+        elif name == "JsonValue":
+            require(len(children) == 7, "unsupported JsonValue arity")
+            doc, path, variables, empty, empty_value, error, error_value = children
+            for ref, kind, expected in ((variables, "Callable", "JsonVariables"), (empty, "Atom", "DefaultValue"),
+                                        (error, "Atom", "DefaultValue"), (empty_value, "Callable", "Null"),
+                                        (error_value, "Callable", "Null")):
+                part = self.archive.expressions[ref]
+                self.safe(part)
+                require(part["kind"] == kind and not part["children"] and unhex(part["content_hex"]) == expected,
+                        "JsonValue requires empty variables and NULL ON EMPTY/ERROR")
+            result = json_member(operand(doc), operand(path))
         elif name == "Contains":
             result = self.set_contains(children, operand)
         elif name == "SqlIn":
@@ -361,7 +388,7 @@ class Lowerer:
             require(annotated[0] == f"Decimal({precision},{scale})", "Decimal literal parameters differ")
             result = Scalar({"kind": "literal", "type": annotated[0], "value": decimal_literal(text, annotated[0])},
                             *annotated)
-        elif name in SCALARS:
+        elif name in SCALARS and name != "JsonDocument":
             require(len(children) == 1 and annotated == (name, False), "literal type/arity mismatch")
             text = self.atom(children[0])
             if name == "Bool":
@@ -427,7 +454,7 @@ class Lowerer:
 
     def expression(self, root, scope, consumer=None, projection=None):
         node, argument, body = self.lambda_body(root)
-        annotated = struct_type(argument["type"], self.carriers) if argument["type"] is not None else dict(scope)
+        annotated = struct_type(argument["type"], self.carriers, self.repeated_keys) if argument["type"] is not None else dict(scope)
         if argument["type"] is None and self.subplans.types:
             # Newly constructed lambdas sometimes precede ComputeTypes.
             # Bind only actual direct members of their own row parameter.
@@ -715,6 +742,8 @@ class Lowerer:
                 traits.append(semantic_trait)
             aggregate = {**result, "op": "aggregate", "keys": array(fields["keys"]), "aggregates": traits,
                          "distinct_all": boolean(fields["distinct_all"])}
+            if phase == "Undefined" and not traits and not aggregate["distinct_all"] and self.execution is None:
+                aggregate["keys"] = list(dict.fromkeys(aggregate["keys"]))
             checked = set()
             if phase == "Final" and aggregate["keys"]:
                 for trait in traits:
@@ -782,6 +811,19 @@ class Lowerer:
         fields = node["fields"]
         self.carriers = {name: logical for child in children for name, logical in self.tuple_outputs[child].items()}
         self.carriers.update(self.carrier_definitions.get(node_id, {}))
+        self.repeated_keys = set().union(*(self.repeated_outputs.get(child, ()) for child in children))
+        pending = set().union(*(self.pending_map_outputs.get(child, ()) for child in children))
+        if pending and kind != "Join":
+            require(kind == "Map" and pending <= {d["output"] for d in fields["definitions"]},
+                    "Join has unexplained stale output columns")
+            pending.clear()
+        if (kind == "Aggregate" and self.execution is None and fields.get("phase") == "Undefined"
+                and fields.get("traits") == [] and fields.get("distinct_all") is False):
+            # Decorrelation may group by both a correlation field and a
+            # selected value with the same IU. Repeating k in a grouping
+            # tuple leaves the partition unchanged, even for NULL.
+            counts = Counter(array(fields["keys"]))
+            self.repeated_keys.update(k for k, n in counts.items() if n > 1 and k in source)
         if kind == "Read" and self.execution is not None:
             semantic = self.execution["reads"][node_id]
             require(semantic.get("id") == node_id and semantic.get("op") == "scan"
@@ -869,9 +911,18 @@ class Lowerer:
                     if hidden:
                         semantic["predicate_columns"] = hidden
                     predicates.append(column_range(self, node, semantic, table))
-                if roles["olap_filter"] is not None:
+                root = roles["olap_filter"]
+                projection = olap_json_projection(self, root, schema) if root is not None and not ranged else None
+                if projection is not None:
+                    name, value = projection
+                    scan = self.internal_node(semantic, schema)
+                    semantic = {"id": node_id, "op": "project", "input": scan, "ordered": True,
+                                "columns": [{"output": name, "expression": value.expression}]}
+                    schema = {name: value.signature}
+                elif root is not None:
                     predicates.append(olap_filter(self, node, schema))
-                semantic["predicate"] = predicates[0] if len(predicates) == 1 else {"kind": "and", "args": predicates}
+                if predicates:
+                    semantic["predicate"] = predicates[0] if len(predicates) == 1 else {"kind": "and", "args": predicates}
             if len(first) != len(columns):
                 unique = [{"source": name, "output": iu} for name, iu in first.items()]
                 scan = self.internal_node({**semantic, "columns": unique}, {iu: schema[iu] for iu in first.values()})
@@ -929,6 +980,7 @@ class Lowerer:
             self.roles(node, set())
             packed = relational.packed_root(node, self.archive.operators)
             schema = self.operator(packed)
+            pending = self.pending_map_outputs.get(packed, set()).copy()
             self.carriers = dict(self.tuple_outputs[packed])
             semantic = {"id": node_id, "op": "project", "input": packed, "ordered": True,
                         "columns": [relational.column(name, name) for name in schema]}
@@ -938,12 +990,22 @@ class Lowerer:
             elif node["type"] is None:
                 schema = relational.infer_row(node, sources, self.archive.registry)
             else:
-                schema = row_type(node["type"], self.carriers)
+                schema = row_type(node["type"], self.carriers, self.repeated_keys)
             require(schema.keys() <= self.archive.registry.keys(), f"{kind} has an unregistered output IU")
             semantic = {"id": node_id, **self.analytical(node, sources, schema)}
         if kind != "Root" and node["type"] is not None:
-            recorded = row_type(node["type"], self.carriers)
-            if kind in {"Map", "Filter", "Limit", "Sort", "TopSort"}:
+            recorded = row_type(node["type"], self.carriers, self.repeated_keys)
+            if kind == "Join" and self.execution is None and (extra := recorded.keys() - sources[0].keys() - sources[1].keys()):
+                # After moving a Map above the join, its outputs can linger
+                # in the join annotation until the next type pass. None of
+                # those fields exists in either input. Check every live
+                # field and require the Map above this (possibly packed)
+                # join tree to define the missing IUs.
+                pending.update(extra)
+                schema = {k: v for k, v in recorded.items() if k not in extra}
+                require(schema == relational.infer_row(node, sources, self.archive.registry),
+                        "Join live fields differ from derived schema")
+            elif kind in {"Map", "Filter", "Limit", "Sort", "TopSort"}:
                 # A pre-ComputeTypes parent can retain a narrower input row
                 # after subplan inlining. These operators transport all input IUs.
                 require(recorded.items() <= schema.items() and schema.keys() - recorded.keys() <= source.keys(),
@@ -954,6 +1016,8 @@ class Lowerer:
         self.nodes[node_id] = semantic
         self.tuple_outputs[node_id] = {name: self.carriers[name] for name in schema if name in self.carriers}
         self.schemas[node_id] = schema
+        self.repeated_outputs[node_id] = self.repeated_keys.intersection(schema)
+        self.pending_map_outputs[node_id] = pending
         return schema
 
     def routed_graph(self, graph):

@@ -1,0 +1,84 @@
+"""Closed descriptors for total deterministic scalar calls.
+
+An unrecognized callable, a shape hash and CSE safety are insufficient to
+establish totality. Additional UDFs require an explicit caller assumption.
+"""
+
+from dataclasses import dataclass
+import re
+
+from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
+from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
+from .archive import keys, load_json_artifact, require
+from .scalars import Scalar
+
+
+@dataclass(frozen=True)
+class TotalUdf:
+    args: tuple[str, ...]
+    result: str
+    automap: bool = True
+    blocks: bool = False
+
+
+# Strict UDFs with the default configuration, no captures and no hidden
+# inputs. The adapter verifies both encodings of the complete signature.
+REVIEWED = {
+    "Digest.IntHash64": TotalUdf(("Uint64",), "Uint64"),
+    "Digest.NumericHash": TotalUdf(("Uint64",), "Uint64"),
+    "Digest.Crc32c": TotalUdf(("String",), "Uint32"),
+    "Digest.Md5Hex": TotalUdf(("String",), "String"),
+    "Digest.Md5Raw": TotalUdf(("String",), "String"),
+    "Digest.Md5HalfMix": TotalUdf(("String",), "Uint64"),
+    "Digest.Sha1": TotalUdf(("String",), "String"),
+    "Digest.Sha256": TotalUdf(("String",), "String"),
+    "Digest.FarmHashFingerprint": TotalUdf(("Uint64",), "Uint64"),
+    "Digest.FarmHashFingerprint32": TotalUdf(("String",), "Uint32"),
+    "Digest.FarmHashFingerprint64": TotalUdf(("String",), "Uint64"),
+    "String.HexDecode": TotalUdf(("String?",), "String?", automap=False, blocks=True),
+}
+
+_TYPES = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool"}
+_SPECIAL = {"Unicode.ToUpper", "DateTime2.IntervalFromDays", "DateTime2.GetYear",
+            "DateTime2.Parse", "DateTime2.Split", "DateTime2.MakeDate", "Math.IsNaN", "Math.Sqrt"}
+
+
+def load_assumptions(path):
+    """Load a user assertion, never a rule supplied by a captured plan."""
+    doc, digest = load_json_artifact(path)
+    keys(doc, {"format", "functions"})
+    require(doc["format"] == "total-deterministic-udfs-v1", "unknown UDF contract format")
+    entries = doc["functions"]
+    require(type(entries) is list and 1 <= len(entries) <= 128, "expected 1 to 128 total UDF contracts")
+    contracts = {}
+    for item in entries:
+        keys(item, {"name", "args", "result", "automap", "blocks"})
+        name, args = item["name"], item["args"]
+        require(type(name) is str and len(name) <= 128 and re.fullmatch(r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*", name, re.ASCII),
+                "expected Module.Function UDF name")
+        require(name not in REVIEWED and name not in _SPECIAL and name not in contracts,
+                f"duplicate or reserved UDF contract {name}")
+        require(type(args) is list and 1 <= len(args) <= 16, "expected 1 to 16 UDF arguments")
+        require(all(type(t) is str and t.removesuffix("?") in _TYPES for t in [*args, item["result"]]),
+                "unsupported UDF contract scalar type")
+        require(type(item["automap"]) is bool and type(item["blocks"]) is bool, "expected boolean UDF settings")
+        contracts[name] = TotalUdf(tuple(args), item["result"], item["automap"], item["blocks"])
+    return contracts, {**doc, "sha256": digest}
+
+
+def total_call(identity, values, result):
+    """Nullable presence and value are shared on identical typed arguments."""
+    name, nullable = result.removesuffix("?"), result.endswith("?")
+    return Scalar({"kind": "opaque", "fingerprint": NATIVE_UDF_FINGERPRINT_PREFIX + identity,
+                   "args": [v.expression for v in values], "type": name, "nullable": nullable}, name, nullable)
+
+
+def json_member(document, key, *, storage=False):
+    require(document.type == "JsonDocument" and key.signature == ("Utf8", False)
+            and key.expression["kind"] == "literal"
+            and re.fullmatch(r'\$\.(?:[A-Za-z_][A-Za-z_0-9]*|"[.A-Za-z_0-9-]+")', key.expression["value"]),
+            "JsonValue requires a static single-member path")
+    # A storage kernel can implement different path or output conversions.
+    # Sharing a function with YQL would assume the very rewrite under test.
+    identity = "storage:KqpOlapJsonValue" if storage else "builtin:JsonValue.NullOnEmptyOrError"
+    return total_call(identity, [document, key], "Utf8?")

@@ -19,6 +19,7 @@ from .types import (
     DATE,
     DOUBLE,
     INTEGER_TYPES,
+    OPAQUE_INPUT_TYPES,
     STABLE_PICKLE_TYPES,
     DATE_TIME_BOUNDS,
     VOID,
@@ -2124,7 +2125,7 @@ def _infer_expr(
             partition = columns.get(name)
             if partition is None:
                 _fail(path, f"window partition column {name!r} is not available")
-            if not is_scalar_type(partition.type) or partition.type == DOUBLE:
+            if not is_scalar_type(partition.type) or partition.type == DOUBLE or partition.type in OPAQUE_INPUT_TYPES:
                 _fail(path, f"{expr.kind} partition key type {partition.type!r} is unsupported")
         return expected
 
@@ -2199,7 +2200,7 @@ def _infer_expr(
             column = columns.get(partition)
             if column is None:
                 _fail(path, f"window rank partition column {partition!r} is not available")
-            if not is_scalar_type(column.type) or column.type == DOUBLE:
+            if not is_scalar_type(column.type) or column.type == DOUBLE or column.type in OPAQUE_INPUT_TYPES:
                 _fail(path, f"window rank partition type {column.type!r} is unsupported")
         return ValueType(WINDOW_RANK_RESULT_TYPE, False)
 
@@ -4187,8 +4188,9 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             for column in key.columns:
                 if column not in table_columns:
                     _fail(f"table {table.name!r}", f"unique key references unknown column {column!r}")
-                if table_columns[column].type == DOUBLE:
-                    _fail(f"table {table.name!r}", "storage uniqueness over Double keys is not modeled")
+                key_type = table_columns[column].type
+                if key_type == DOUBLE or key_type in OPAQUE_INPUT_TYPES:
+                    _fail(f"table {table.name!r}", f"storage uniqueness over {key_type} keys is not modeled")
         if table.primary_key is not None:
             if not isinstance(table.primary_key, tuple) or not table.primary_key:
                 _fail(f"table {table.name!r}", "physical primary key must be a nonempty tuple")
@@ -4579,8 +4581,9 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             for key in node.keys:
                 if key not in input_schema:
                     _fail(f"node {node.id!r}.keys", f"column {key!r} is not available")
-                if input_schema[key].type == DOUBLE:
-                    _fail(f"node {node.id!r}.keys", "aggregate keys may not consume Double")
+                key_type = input_schema[key].type
+                if key_type == DOUBLE or key_type in OPAQUE_INPUT_TYPES:
+                    _fail(f"node {node.id!r}.keys", f"aggregate keys may not consume {key_type}")
             if not node.aggregates and (not node.keys or node.distinct_all):
                 _fail(f"node {node.id!r}.aggregates",
                       "empty traits require nonempty grouping keys and distinct_all:false")

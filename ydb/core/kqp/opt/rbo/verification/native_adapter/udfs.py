@@ -7,18 +7,12 @@ import re
 from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import MAX_DATE, MICROS_PER_UNIT
 from .archive import require, unhex
+from .contracts import REVIEWED, total_call
 from .scalars import Scalar, DEFAULT_SCALAR_HANDLERS
 
 
 TM = "Resource<'DateTime2.TM'>"
 EPOCH = date(1970, 1, 1)
-
-# Reviewed total deterministic overloads with no run configuration or captures.
-# Tuple fields are input types, output, AutoMap on the first input, and blocks.
-PURE_UDFS = {
-    "Digest.IntHash64": (("Uint64",), "Uint64", True, False),
-    "String.HexDecode": (("String?",), "String?", False, True),
-}
 
 
 def _parsed_date(pattern, text):
@@ -228,10 +222,13 @@ class UdfCalls:
         if fn and fn["kind"] == "Callable" and unhex(fn["content_hex"]) == "AssumeStrict":
             return self.compiled_like(node_id, operand)
         name = self.name(node_id)
-        if name in PURE_UDFS:
-            args, result, automap, blocks = PURE_UDFS[name]
-            operands = self.application(node_id, name, args, result, automap=automap, blocks=blocks)
+        contract = REVIEWED.get(name) or self.lowerer.assumed_udfs.get(name)
+        if contract is not None:
+            operands = self.application(node_id, name, contract.args, contract.result,
+                                        automap=contract.automap, blocks=contract.blocks)
             values = [operand(child) for child in operands]
+            require(tuple(v.type + ("?" if v.nullable else "") for v in values) == contract.args,
+                    "Udf operand types differ from the contract")
             if name == "String.HexDecode":
                 value = values[0]
                 if value.expression["kind"] == "null":
@@ -248,10 +245,7 @@ class UdfCalls:
                     else:
                         text = Scalar({"kind": "literal", "type": "String", "value": decoded}, "String", False)
                         return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [text])
-            required, nullable = result.rstrip("?"), result.endswith("?")
-            return Scalar({"kind": "opaque", "fingerprint": NATIVE_UDF_FINGERPRINT_PREFIX + name,
-                           "args": [v.expression for v in values], "type": required, "nullable": nullable},
-                          required, nullable)
+            return total_call(name, values, contract.result)
         if name == "Unicode.ToUpper":
             src, = self.application(node_id, name, ("Utf8",), "Utf8", blocks=True)
             arg = operand(src)

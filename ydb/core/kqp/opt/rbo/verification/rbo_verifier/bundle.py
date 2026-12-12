@@ -535,6 +535,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
             script.assert_obligation(predicate)
             return Problem(script, database.witness, semantic_mismatch=branch, observation_kind="scalar_cardinality_replay_input",
                            parameters=scalar.parameters,
+                           abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
                            list_parameters=scalar.list_parameters, semantic_mode=scalar.semantic_mode,
                            abstract_text=bool(scalar.text_functions), abstract_integral_average=scalar.uses_abstract_integral_average)
         unordered = frozenset(i for i, slot in enumerate(remaining) if pairs[slot][0].unordered_result)
@@ -546,7 +547,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
         return _finish_problem(
             script, database.witness, mismatch, exclusions, scalar.semantic_mode,
             abstract_integral_average=scalar.uses_abstract_integral_average,
-            abstract_udf=scalar.uses_abstract_udf,
+            abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
             abstract_text=bool(scalar.text_functions) or omitted_text_error,
             parameters=scalar.parameters, list_parameters=scalar.list_parameters,
         )

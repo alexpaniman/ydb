@@ -1,0 +1,159 @@
+"""Contract boundaries for native scalar applications."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from native_adapter import AdapterError
+from native_adapter.lower import lower
+from native_adapter.cli import main
+from native_adapter.contracts import load_assumptions
+from . import test_adapter as fixtures
+from .test_udfs import Calls
+
+
+def filtered(name="Example.Score", different=False):
+    f = fixtures.Fixture()
+    calls = Calls(f)
+
+    def predicate(row):
+        def score(key):
+            return calls.apply(name, ("Int32",), "Int32?", [f.member(row, key)])
+        same = f.call("IsNotDistinctFrom", [score("1"), score("0" if different else "1")], calls.annotation("Bool"))
+        test = f.call(">", [f.member(row, "1"), f.literal(10)], calls.annotation("Bool"))
+        return f.call("And", [test, same], calls.annotation("Bool"))
+
+    f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(predicate, calls.annotation("Bool"))
+    return f.raw
+
+
+def project_json(path):
+    f = fixtures.Fixture()
+    u = Calls(f)
+
+    def extract(row):
+        data = f.call("SafeCast", [u.literal("String", '{"item":"v"}'), u.desc("JsonDocument?")],
+                      u.annotation("JsonDocument?"))
+        parts = [data, u.literal("Utf8", path), f.call("JsonVariables", [], None)]
+        for _ in range(2):
+            parts.extend([u.atom("DefaultValue"), f.call("Null", [], None)])
+        return f.call("JsonValue", parts, u.annotation("Utf8?"))
+
+    expr = f.lambda_(extract, u.annotation("Utf8?"))
+    f.wrap("Map", {**f.scope, "2": ("Utf8", True)},
+           {"need_to_push": False, "definitions": [{"expression": expr, "output": "2"}]})
+    f.raw["operators"][0]["fields"]["columns"] = [{"id": "2", "label_hex": fixtures.hx("json")}]
+    return f.raw
+
+
+def stored_json(path):
+    f = fixtures.Fixture()
+    u = Calls(f)
+    root, _, read = f.raw["operators"]
+    root["children"] = [read["id"]]
+    root["fields"]["columns"] = root["fields"]["columns"][:1]
+    read["fields"]["columns"] = read["fields"]["columns"][:1]
+    table = f.raw["catalog"]["tables"][0]
+    table["columns"] = [dict(name="k", type="JsonDocument", nullable=True)]
+    f.raw.update(operators=[root, read], logical_complete=False)
+    read.update(complete=False, type=fixtures.row_type({"0": ("Utf8", True)}))
+    read["fields"]["storage_type"] = 2
+    src = {"kind": 20, "text": "Flow<Struct<'0':JsonDocument?>>", "flags": 0}
+    out = {"kind": 20, "text": "Flow<Struct<'0':Utf8?>>", "flags": 0}
+    flow = f.expr("Argument", "arg", annotation=src)
+    result = u.annotation("Utf8?")
+    value = f.call("KqpOlapJsonValue", [u.atom("0"), u.literal("Utf8", path), u.desc("Utf8")], result)
+    item = f.call("KqpOlapProjection", [value, u.atom("0")], result)
+    items = f.expr("List", children=[item], annotation={"kind": 2, "text": "Tuple<Utf8?>", "flags": 0})
+    project = f.call("KqpOlapProjections", [flow, items], out)
+    process = f.expr("Lambda", children=[f.expr("Arguments", children=[flow]), project], annotation=out)
+    next(e for e in read["expressions"] if e["role"] == "olap_filter")["root"] = process
+    return f.raw
+
+
+class ContractTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.path = self.root / "contracts.json"
+        self.signature = dict(name="Example.Score", args=["Int32"], result="Int32?", automap=True, blocks=False)
+        self.write(self.signature)
+
+    def write(self, *entries):
+        self.path.write_text(json.dumps({"format": "total-deterministic-udfs-v1", "functions": entries}))
+
+    def verify(self, left, right, *flags):
+        a, b = self.root / "a.json", self.root / "b.json"
+        a.write_text(json.dumps(left))
+        b.write_text(json.dumps(right))
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            main(["verify", str(a), str(b), "--observation", str(a), "--solver", fixtures.SOLVER, *flags])
+        return json.loads(out.getvalue() or err.getvalue())
+
+    def test_contract_grammar_is_closed(self):
+        for patch in (dict(name="Digest.IntHash64"), dict(name="Random"), dict(blocks=1), dict(extra=True),
+                      dict(result="Int32??"), dict(args=["Double"]), dict(args=[]), dict(automap=None)):
+            self.write(self.signature | patch)
+            with self.assertRaises(AdapterError):
+                load_assumptions(self.path)
+        self.write(self.signature, self.signature)
+        with self.assertRaises(AdapterError):
+            load_assumptions(self.path)
+
+    @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
+    def test_contracts_do_not_leak_between_checks_or_invent_witnesses(self):
+        original = fixtures.Fixture().raw
+        flags = ("--assume-total-udfs", str(self.path))
+        status = self.verify(original, filtered(), *flags, "--row-bounds", "1", "2")
+        for r in status["results"]:
+            self.assertEqual(r["status"], "VERIFIED_BOUNDED", r)
+            self.assertEqual(r["assumed_total_udfs"]["functions"], [self.signature])
+            self.assertEqual(r["assumed_total_udfs"]["sha256"], hashlib.sha256(self.path.read_bytes()).hexdigest())
+        mismatch = self.verify(original, filtered(different=True), *flags)
+        self.assertEqual(mismatch["status"], "UNKNOWN", mismatch)
+        self.assertNotIn("witness", mismatch)
+        self.assertEqual(self.verify(original, filtered())["status"], "UNSUPPORTED")
+        for patch in (dict(result="Int32"), dict(args=["Uint32"]), dict(blocks=True), dict(automap=False)):
+            self.write(self.signature | patch)
+            self.assertEqual(self.verify(original, filtered(), *flags)["status"], "UNSUPPORTED")
+        self.write(self.signature)
+        for flag, value in (("has_side_effects", True), ("cse_safe", False), ("position_aware", True)):
+            raw = filtered()
+            next(n for n in raw["expressions"] if n["content_hex"] == fixtures.hx("Apply"))[flag] = value
+            self.assertEqual(self.verify(original, raw, *flags)["status"], "UNSUPPORTED")
+
+    @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
+    def test_json_path_is_an_argument_and_unknown_defaults_are_rejected(self):
+        raw = project_json("$.item")
+        self.assertEqual(self.verify(raw, raw)["status"], "VERIFIED_BOUNDED")
+        self.assertEqual(self.verify(raw, project_json("$.other"))["status"], "UNKNOWN")
+        with self.assertRaises(AdapterError):
+            lower(project_json("bad path"))
+        next(n for n in raw["expressions"] if n["content_hex"] == fixtures.hx("DefaultValue"))["content_hex"] = fixtures.hx("Error")
+        with self.assertRaises(AdapterError):
+            lower(raw)
+
+    @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
+    def test_opaque_catalog_column_blocks_a_nonconcrete_counterexample(self):
+        fixture = fixtures.Fixture()
+        table = fixture.raw["catalog"]["tables"][0]
+        table["columns"].append(dict(name="doc", type="JsonDocument", nullable=True))
+        verdict = self.verify(fixture.raw, fixture.drop_filter())
+        self.assertEqual(verdict["status"], "UNKNOWN", verdict)
+        self.assertNotIn("witness", verdict)
+        self.assertIn("opaque input", verdict["reason"])
+
+    @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
+    def test_column_projection_checks_its_own_signature(self):
+        raw = stored_json('$."a.b"')
+        self.assertEqual(self.verify(raw, raw)["status"], "VERIFIED_BOUNDED")
+        self.assertEqual(self.verify(raw, stored_json("$.other"))["status"], "UNKNOWN")
+        op = next(n for n in raw["expressions"] if n["content_hex"] == fixtures.hx("KqpOlapJsonValue"))
+        op["type"] = fixtures.data_type("String", True)
+        with self.assertRaises(AdapterError):
+            lower(raw)
