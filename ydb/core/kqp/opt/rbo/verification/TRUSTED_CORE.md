@@ -330,6 +330,10 @@ complete filter must be total and free of subquery bindings at this
 site. A scalar binding could raise an error even on a discarded row.
 The proof keeps all predicates, multiplicities and any other use of
 the same outer join, then compares the full result again.
+Moving a filter one level through nested joins can put it over a
+different join on the other side. The verifier tries the reduction
+on both sides together and on each side alone. It never needs to
+enumerate subsets of the candidate joins.
 
 For a keyless aggregation split over UNION ALL, the verifier checks which
 branch supplies each COUNT, SUM or Decimal AVG and that every other branch
