@@ -12,7 +12,7 @@ from . import aggregate as aggregate_kernel
 from . import decimal, floating, join as join_kernel, smt, sort_network, sort_strategy
 from . import window as window_kernel
 from .bounds import RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
-from .errors import RelationError
+from .errors import RelationError, RowConstructionLimit
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import plan_node_inputs  # noqa: F401 - public traversal helper used by verifier callers
 from .ir import (
@@ -369,7 +369,7 @@ GROUPED_MISMATCH_BRANCH_WIDTH = 4
 
 def _require_relation_rows(count: int, operation: str) -> None:
     if count > MAX_RELATION_ROWS:
-        raise RelationError(
+        raise RowConstructionLimit(
             f"{operation} requires {count} candidate rows, exceeding "
             f"the {MAX_RELATION_ROWS} row construction audit bound"
         )
@@ -377,7 +377,7 @@ def _require_relation_rows(count: int, operation: str) -> None:
 
 def _require_relation_row_pairs(count: int, operation: str) -> None:
     if count > MAX_RELATION_ROW_PAIRS:
-        raise RelationError(
+        raise RowConstructionLimit(
             f"{operation} requires {count} candidate-row pairs, exceeding "
             f"the {MAX_RELATION_ROW_PAIRS} pair construction audit bound"
         )

@@ -1612,6 +1612,35 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact
     return True
 
 
+def _concat_condition(before, checked):
+    condition = checked.length_condition
+    source = _concat_utf8_source(before, condition["input"], [term["column"] for term in condition["columns"]])
+    return {**condition, "source_utf8_row": source} if source is not None else condition
+
+
+def logical_concat_observation(before, after, row_bound, *, allow_condition=False):
+    """Compare original logical roots, keeping every selector on the checked result."""
+    if before.snapshot.stage_graph is not None or after.snapshot.stage_graph is not None:
+        return None
+    left = _checked_text_endpoint(before)
+    if left is None:
+        return None
+    right = _checked_text_endpoint(after)
+    if right is None or left.fingerprint != right.fingerprint:
+        return None
+    # Never peel the terminal sort or LIMIT here. Every eligible argument
+    # tuple must survive at least once unless the caller assumes totality.
+    for conditional in ((False, True) if allow_condition else (False,)):
+        kind = proven_observation(left.plan.snapshot, right.plan.snapshot, before_evaluation=True,
+                                  row_bound=row_bound, schemas=(left.plan.schemas, right.plan.schemas),
+                                  preserve_scan_order=False, bounded_concat_inputs=conditional)
+        if kind is not None:
+            analyze_validated(left.plan)
+            analyze_validated(right.plan)
+            return kind, [_concat_condition(before, left)] if conditional else []
+    return None
+
+
 def prove_concat_inputs(before, after, row_bound):
     """Prove the result when every reported Initial input row fits the native string width."""
     if proves_endpoint(before, after, row_bound):
@@ -1635,6 +1664,4 @@ def prove_concat_inputs(before, after, row_bound):
         return None
     analyze_validated(initial)
     analyze_validated(final)
-    condition = left.length_condition
-    source = _concat_utf8_source(before, condition["input"], [term["column"] for term in condition["columns"]])
-    return [{**condition, "source_utf8_row": source} if source is not None else condition]
+    return [_concat_condition(before, left)]

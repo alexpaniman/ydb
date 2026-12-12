@@ -18,6 +18,7 @@ from .ir import NativeContextBoundary, ResultObservation, ScalarSubplan, Snapsho
 from .bounds import bound_json, resolve_table_bounds
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
+from .errors import RowConstructionLimit
 from .stages import TASKS
 from .verify import (
     SchemaMismatch,
@@ -476,7 +477,20 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                         except ValueError:
                             pass  # The general encoder handles unsupported prefixes.
             if problem is None and probe is None:
-                problem = builder(*inputs, bound, solver_ms, **observation_options)
+                try:
+                    problem = builder(*inputs, bound, solver_ms, **observation_options)
+                except VerificationError as error:
+                    # Preserve the ordinary row check whenever it fits. A failed
+                    # allocation budget alone says nothing about text totality.
+                    if (isinstance(error.__cause__, RowConstructionLimit) and native_loader is not None
+                            and options.diagnostic_transformation_pair and options.solver and observer is None
+                            and options.emit_smt is None and "required_native_context" not in observation_options):
+                        from .bundle import concat_limit_diagnostic
+                        report = concat_limit_diagnostic(*inputs, observation_options["observation_snapshot"], bound)
+                        if report is not None:
+                            report["construction_limit"] = str(error)
+                            return 2, _scoped(report, comparison_scope, observation_metadata)
+                    raise
             formula = problem.formula() if options.emit_smt is not None else None
         if probe is not None:
             # Keep subprocesses outside the construction alarm. Charge a

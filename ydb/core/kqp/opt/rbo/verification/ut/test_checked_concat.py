@@ -204,7 +204,7 @@ def _staged_top_snapshot():
     return physical
 
 
-def _native_concat(raw, delimiter=", ", *, fallback="", reverse=False, repeat_first=False):
+def _native_concat(raw, delimiter=", ", *, fallback="", reverse=False, repeat_first=False, prefix="a"):
     from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 
     def name(column):
@@ -214,9 +214,10 @@ def _native_concat(raw, delimiter=", ", *, fallback="", reverse=False, repeat_fi
     def concat(left, right):
         return {"kind": "text_call", "name": "Concat", "args": [left, right], "type": "String", "nullable": False}
 
-    left, right = ("a.first", "a.last") if reverse else ("a.last", "a.first")
+    left, right = (prefix + ".first", prefix + ".last") if reverse else (prefix + ".last", prefix + ".first")
     payload = concat(concat(name(left), _literal("String", delimiter)), name(right))
-    raw["plan"]["nodes"][1]["columns"][1]["expression"] = concat(payload, name(right)) if repeat_first else payload
+    producer = next(n for n in raw["plan"]["nodes"] if n["id"] == "checked")
+    producer["columns"][1]["expression"] = concat(payload, name(right)) if repeat_first else payload
     return ValidatedPlan(parse_snapshot(raw))
 
 
@@ -1138,6 +1139,62 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
 
 @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3 for solver tests")
 class CheckedConcatProofTest(unittest.TestCase):
+    def test_logical_concat_through_filter_reordering_and_top_requires_each_input_tuple(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_concat_inputs
+
+        before = _native_concat(_six_scan_snapshot(), prefix="t0").snapshot
+        raw = _six_scan_snapshot()
+        nodes = raw["plan"]["nodes"]
+        # Reverse the first product and turn a full sort plus LIMIT into a top.
+        nodes[6].update(left="scan1", right="scan0")
+        limit = nodes.pop()
+        nodes[-1]["limit"] = limit["count"]
+        raw["plan"]["root"] = "sort"
+        after = _native_concat(raw, prefix="t0").snapshot
+        caps = {f"T{i}": 1 for i in range(2, 6)}
+        for customers, returns, covered in ((1, 10**18, True), (10, 11, True), (11, 10, False),
+                                            (2, 99, True), (2, 100, False)):
+            bound = TableRowBounds(10**18, {**caps, "T0": customers, "T1": returns})
+            for a, b in ((before, after), (after, before)):
+                with self.subTest(customers=customers, returns=returns, root=a.plan.root):
+                    problem = verifier.build_transformation_pair_problem(
+                        a, b, bound, 5000, observation_snapshot=before, structural_only=True)
+                    proved, inputs, kind, _ = verify_logical_concat_inputs(a, b, before, bound)
+                    self.assertTrue(proved)
+                    self.assertEqual(kind, "sequence")
+                    if covered:
+                        self.assertEqual(inputs, [])
+                        self.assertEqual(problem.proof_method, "logical_checked_concat_congruence")
+                        self.assertEqual(problem.observation_kind, "sequence")
+                        self.assertEqual(solve(problem, "unused", bound, 5000).status, "VERIFIED_BOUNDED")
+                    else:
+                        self.assertIsNone(problem)
+                        condition, = inputs
+                        self.assertEqual(condition["input"], "filter")
+                        self.assertEqual(condition["literal_bytes"], 2)
+
+    def test_logical_concat_condition_rejects_changed_eligibility_sort_limit_and_payload(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_concat_inputs
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import logical_concat_observation
+
+        before = _native_concat(_six_scan_snapshot(), prefix="t0")
+        for mutation in ("filter", "order", "limit", "operand", "delimiter", "default"):
+            raw = _six_scan_snapshot()
+            nodes = {n["id"]: n for n in raw["plan"]["nodes"]}
+            if mutation == "filter":
+                nodes["filter"]["predicate"] = _literal("Bool", False)
+            if mutation == "order":
+                nodes["sort"]["order"][0]["ascending"] = False
+            if mutation == "limit":
+                nodes["limit"]["count"] = _literal("Uint64", 99)
+            after = _native_concat(raw, "; " if mutation == "delimiter" else ", ", prefix="t0",
+                                   fallback="x" if mutation == "default" else "", reverse=mutation == "operand")
+            with self.subTest(mutation=mutation):
+                self.assertIsNone(logical_concat_observation(before, after, 2))
+                self.assertFalse(verify_logical_concat_inputs(
+                    before.snapshot, after.snapshot, before.snapshot, 10**18)[0])
+
     def test_base_row_evidence_follows_one_scan_occurrence(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import _concat_utf8_source

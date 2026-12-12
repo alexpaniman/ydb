@@ -1,12 +1,90 @@
 import csv
 import hashlib
+import io
+import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
+from native_adapter.cli import main
 from native_adapter.concat_csv import check_source_files
 from rbo_verifier.bounds import TableRowBounds
-from rbo_verifier.ir import Table
+from rbo_verifier.ir import (
+    Column, Expr, Filter, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table,
+)
+
+
+class LogicalConcatTest(unittest.TestCase):
+    def setUp(self):
+        table = Table("customer", (Column("id", "Uint64", False), Column("last", "Utf8", False),
+                                   Column("first", "Utf8", False)), ())
+        scan = Scan("s", table.name, tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None,
+                    storage="column")
+        selected = Filter("selected", "s", Expr("literal", result_type="Bool", value=True, nullable=False))
+        order = (SortOrder("id", True, False),)
+        limit = Expr("literal", result_type="Uint64", nullable=False, value=2)
+
+        def concat(a, b):
+            return Expr("text_call", (a, b), result_type="Utf8", nullable=False, fingerprint="Concat")
+
+        def plan(top, separator):
+            last = Expr("column", column="last")
+            first = Expr("column", column="first")
+            payload = concat(concat(last, Expr("literal", result_type="Utf8", value=separator, nullable=False)), first)
+            source = (scan, selected) if top else (scan,)
+            project = Project("p", source[-1].id, (Projection("id", Expr("column", column="id")),
+                                                   Projection("name", payload)), False)
+            sort = Sort("sorted", "p", order, limit if top else None, "undefined")
+            nodes = (*source, project, sort)
+            if not top:
+                nodes += (Limit("limit", sort.id, limit, None, "undefined"),)
+            return Snapshot((table,), Plan(nodes, nodes[-1].id, ("id", "name"), ()))
+
+        self.plans = {"before": plan(False, ", "), "after": plan(True, ", "), "changed": plan(True, "; ")}
+
+    def run_pair(self, *args, status="VERIFIED_BOUNDED_CONDITIONAL", after="after", ordinary=False):
+        def load(path, **kwargs):
+            return self.plans[path.name], hashlib.sha256(path.name.encode()).hexdigest()
+
+        cmd = "verify" if ordinary else "verify-concat-inputs"
+        with patch("native_adapter.cli.load_for_verification", side_effect=load), redirect_stdout(io.StringIO()) as out:
+            code = main([cmd, "before", after, "--observation", "before", "--rows", str(10**18), *args])
+        report = json.loads(out.getvalue())
+        self.assertEqual((code, report["status"]), (2 if status == "UNKNOWN" else 0, status), report)
+        return report
+
+    def test_logical_byte_limit_and_row_budget_report_use_the_same_plan_and_premise(self):
+        checked = self.run_pair()
+        self.assertEqual(checked["observation_kind"], "sequence")
+        self.assertEqual(checked["scope"], "logical_pair_with_before_concat_inputs")
+        condition, = checked["before_concat_inputs"]
+        self.assertEqual(condition["source_utf8_row"], {"table": "customer", "columns": ["last", "first"]})
+        report = self.run_pair("--solver", "unused", status="UNKNOWN", ordinary=True)
+        self.assertEqual(report["native_structure_sha256"], checked["native_structure_sha256"])
+        self.assertEqual(report["conditional_proof"]["before_concat_inputs"], [condition])
+        self.assertIn("candidate rows", report["construction_limit"])
+        self.assertTrue({"proof_method", "witness"}.isdisjoint(report))
+        self.run_pair("--rows", "2", status="VERIFIED_BOUNDED")
+        self.run_pair("--max-text-bytes", "customer.first=2147483646", status="VERIFIED_BOUNDED")
+        self.run_pair(status="UNKNOWN", after="changed")
+
+    def test_logical_byte_check_discharges_only_measured_source_conditions(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "names.csv"
+            path.write_text("first,last\nAnn,A\n京,Smith\n")
+            args = ["--source-utf8-csv", "customer", str(path)]
+            report = self.run_pair(*args, status="VERIFIED_BOUNDED_FOR_SOURCE_CSV")
+            table, = report["source_csv_check"]["tables"]
+            self.assertEqual((table["rows"], table["checks"][0]["upper_bytes"]), (2, 10))
+            limited = self.run_pair(*args, "--csv-size-only", status="VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS")
+            self.assertEqual(limited["scope"], "logical_pair_with_csv_size_limits")
+            self.run_pair(*args, "--integer-range", "customer.id=1..99")
+            for option in ([], ["--csv-size-only"]):
+                failed = self.run_pair(*args, *option, "--table-rows", "customer=1", status="UNKNOWN")
+                self.assertIn("table bound", failed["reason"])
+            self.run_pair(*args, after="changed", status="UNKNOWN")
 
 
 class ConcatCsvTest(unittest.TestCase):

@@ -3,3 +3,7 @@
 
 class RelationError(ValueError):
     """A valid snapshot uses relational semantics not modeled by this evaluator."""
+
+
+class RowConstructionLimit(RelationError):
+    """The explicit row encoding would exceed its construction budget."""

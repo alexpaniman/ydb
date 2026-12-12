@@ -969,6 +969,12 @@ def _build_problem(
                 from .subquery_congruence import grouped_boolean_observation
                 method = "logical_subquery_group_congruence"
                 observation = grouped_boolean_observation(*original_validated, row_bound)
+            if observation is None:
+                from .physical_congruence import logical_concat_observation
+                checked = logical_concat_observation(*original_validated, row_bound)
+                if checked is not None and (original_observed_order is not True or checked[0] == "sequence"):
+                    method = "logical_checked_concat_congruence"
+                    observation = checked[0]
             if observation is None and logical is None and before.semantic_mode == BINARY64_SEMANTIC_MODE:
                 from .terminal_order import stable_average_union_observation
                 method = "logical_bag_congruence"
