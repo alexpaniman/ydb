@@ -15,7 +15,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
     Scan, ScanColumn, Snapshot, SnapshotError, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
-    BINARY64_SEMANTIC_MODE, ExistsSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
+    BINARY64_SEMANTIC_MODE, ExistsSubplan, InSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, input_cardinality_bound, proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -2044,6 +2044,84 @@ class LogicalCongruenceTest(unittest.TestCase):
             limit = Limit("first", apply.id, Expr("literal", result_type="Uint64", nullable=False, value=1), None, "undefined")
             limited = replace(before, plan=replace(before.plan, root=limit.id, nodes=(*before.plan.nodes, limit)))
             self.assertIsNone(_grouped_lateral_lookups(ValidatedPlan(limited), 2))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_grouped_lookup_in_a_membership_set_keeps_the_consumer(self):
+        before, after = scalar_apply_pair(_correlated_scalar_snapshot("sum"))
+
+        def membership(s, comparison):
+            nodes = s.plan.node_map()
+            use = nodes["main_project"]
+            zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+            nodes[use.id] = Filter(use.id, use.input, Expr(comparison, (use.columns[1].expression, zero)))
+            probe = Scan("probe", "Outer", (ScanColumn("k", "key"),), None, None)
+            choice = Filter("outer", probe.id, Expr("column", column="found"))
+            member = InSubplan("found", use.id, SubplanOutput("key", "Int64", True),
+                               SubplanOutput("outer.k", "Int64", True), (choice.id,), True)
+            return replace(s, plan=Plan((*nodes.values(), probe, choice), choice.id, ("key",), (*s.plan.subplans, member)))
+
+        left = membership(before, "gt")
+        for comparison, expected in (("gt", "VERIFIED_BOUNDED"), ("lt", "COUNTEREXAMPLE")):
+            right = membership(after, comparison)
+            grouped = _grouped_lateral_lookups(ValidatedPlan(right), 10**18)
+            self.assertEqual(grouped.snapshot.plan.subplans, right.plan.subplans)
+            proof = correlated_bag_observation(ValidatedPlan(left), ValidatedPlan(right), 10**18)
+            self.assertEqual(proof, "bag" if comparison == "gt" else None)
+            problem = build_logical_kernel_problem_for_tests(left, right, 2, 10000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 10000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_grouped_lookup_preserves_inner_distinct_and_counts_rows_with_nulls(self):
+        base = parse_snapshot(_correlated_scalar_snapshot("count"))
+        nodes = base.plan.node_map()
+        del nodes["main_project"]
+        values = nodes["inner_project"]
+        row = Projection("row", Expr("void", result_type="Void", nullable=False))
+        nodes[values.id] = replace(values, columns=(*values.columns, row))
+        group = nodes["scalar_aggregate"]
+        nodes[group.id] = replace(group, aggregates=(replace(group.aggregates[0], input="row"),))
+        apply = LateralApply("lookup", "outer_scan", "scalar_result", (("outer_bind", "outer.k"),))
+        output = ("outer.k", "sub.value")
+        duplicates = replace(base, plan=Plan((*nodes.values(), apply), apply.id, output, ()))
+        distinct = Aggregate("unique", "inner_scan", ("inner.k", "inner.v"), (), "undefined", False)
+        nodes["outer_bind"] = replace(nodes["outer_bind"], input=distinct.id)
+        original = replace(base, plan=Plan((*nodes.values(), distinct, apply), apply.id, output, ()))
+        target = _grouped_lateral_lookups(ValidatedPlan(original), 10**18)
+        for source, expected in ((original, "VERIFIED_BOUNDED"), (duplicates, "COUNTEREXAMPLE")):
+            proof = correlated_bag_observation(ValidatedPlan(source), target, 10**18)
+            self.assertEqual(proof, "bag" if source is original else None)
+            problem = build_logical_kernel_problem_for_tests(source, target.snapshot, 2, 10000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 10000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_grouped_lookup_checks_decimal_result_and_all_prefix_consumers(self):
+        base = parse_snapshot(_correlated_scalar_snapshot("avg"))
+        nodes = base.plan.node_map()
+        del nodes["main_project"]
+        result = nodes["scalar_result"]
+        two = Expr("literal", result_type="Uint64", nullable=False, value=2)
+        scale = Expr("mul", (result.columns[0].expression, two), result_type="Decimal(7,2)", nullable=True)
+        nodes[result.id] = replace(result, columns=(Projection("sub.value", scale),))
+        apply = LateralApply("lookup", "outer_scan", result.id, (("outer_bind", "outer.k"),))
+        minimum = AggregateTrait("sub.value", "min", "v", "Decimal(7,2)", True, False, False)
+        group = Aggregate("minimum", apply.id, (), (minimum,), "undefined", False)
+        limit = Limit("first", group.id, replace(two, value=1), None, "undefined")
+        source = replace(base, plan=Plan((*nodes.values(), apply, group, limit), limit.id, ("v",), ()))
+        checked = ValidatedPlan(source)
+        target = _grouped_lateral_lookups(checked, 10**18)
+        self.assertIsNotNone(target)
+        self.assertIsNone(_grouped_lateral_lookups(checked, 1 << 64))  # AVG count can wrap.
+        problem = build_logical_kernel_problem_for_tests(source, target.snapshot, 1, 10000)
+        self.assertIsNone(problem.proof_method)
+        self.assertEqual(solve(problem, SOLVER, 1, 10000).status, "VERIFIED_BOUNDED")
+        # An additional consumer selects one of several rows before the aggregate.
+        picked = replace(limit, id="pick", input=apply.id)
+        second = replace(group, id="other", input=picked.id)
+        both = UnionAll("both", (UnionInput(limit.id, ("v",)), UnionInput(second.id, ("v",))), ("v",), False)
+        shared = replace(source, plan=Plan((*source.plan.nodes, picked, second, both), both.id, ("v",), ()))
+        self.assertIsNone(_grouped_lateral_lookups(ValidatedPlan(shared), 2))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_inner_lookup_preserves_a_failing_domain(self):
