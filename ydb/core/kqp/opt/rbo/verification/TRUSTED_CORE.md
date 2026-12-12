@@ -847,6 +847,24 @@ when LIMIT can choose independently for duplicate outer rows. The
 verifier reconstructs the filter, validates it and compares the entire
 plan including its body and consumers under the required bag observation.
 
+An EXISTS inside an OR can instead become a left join that marks matches
+with TRUE. Its right side uses LateralApply over distinct outer keys and
+keeps one copy of each key with a match. The prover traces both the probe
+and the domain through column copies to the same producer. The join must
+compare the entire tuple by ordinary equality. Each predicate disjunct
+must equate every parameter to the same integer or string field of a
+closed, repeatable inner input.
+
+The prover can then collect matching keys directly from the inner rows.
+It substitutes the corresponding inner fields for the parameters and
+retains the full filter. In particular, `k = k` still rejects NULL.
+Extra inner keys cannot match any outer row. DISTINCT prevents multiple
+hits from duplicating an outer row, while duplicate probes each retain
+their own marker. The prover validates the new plan, checks the join
+schemas and every consumer for sensitivity to row order, then compares
+both complete plans. A downstream AVG must still pass its rounding check
+at the requested bound.
+
 The prover can also compare a rewrite inside a retained Boolean subquery.
 It matches every outer operator, the consumer, the lookup operands and
 the typed captures with a placeholder at the invocation site. It then
