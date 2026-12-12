@@ -25,7 +25,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, decimal, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, decimal, smt, verify
 from .test_join import SOLVER, _snapshot
 from .test_subplans import (
     _bound_boolean_snapshot, _correlated_scalar_snapshot, _exists_snapshot, _in_snapshot, _lower_in_snapshot,
@@ -84,9 +84,13 @@ def lateral_exists_pair():
 
 
 def sum_requiring_headroom(nodes):
-    # Each row contributes almost 10**16 to a Decimal(35,0) accumulator.
-    amount = Expr("literal", result_type="Decimal(16,0)", nullable=False,
-                  value=decimal.Literal("finite", 10**16 - 1))
+    # Either sign must be possible so saturation cannot by itself prove
+    # order independence. Each row contributes almost 10**16 in magnitude.
+    field = Expr("column", column=nodes[-1].keys[0].left)
+    negative = Expr("lt", (field, Expr("literal", result_type="Int64", value=0, nullable=False)))
+    values = tuple(Expr("literal", result_type="Decimal(16,0)", nullable=True,
+                        value=decimal.Literal("finite", sign * (10**16 - 1))) for sign in (-1, 1))
+    amount = Expr("if", (negative, *values), result_type="Decimal(16,0)", nullable=True)
     amounts = Project("amounts", nodes[-1].id, (Projection("v", amount),), False)
     total = AggregateTrait("v", "sum", "n", "Decimal(35,0)", True, False, False)
     group = Aggregate("total", amounts.id, (), (total,), "undefined", False)
@@ -2944,6 +2948,65 @@ class LogicalCongruenceTest(unittest.TestCase):
             with self.subTest(inner=inner, outer=outer):
                 self.assertEqual(proven_observation(snap, snap, before_evaluation=True,
                                                     schemas=(schemas, schemas), row_bound=10**10), expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_decimal_sum_one_sign_is_closed_commutative_and_associative(self):
+        # Non-NULL partials include saturated values and the absorbing NaN.
+        # Removing the sign restriction must give Z3 an actual counterexample.
+        def plus(a, b):
+            return decimal.add(a, b, "Decimal(35,2)")
+
+        for lo, hi, expected in ((0, decimal.INF, "unsat"), (-decimal.INF, 0, "unsat"),
+                                 (-decimal.INF, decimal.INF, "sat")):
+            def admitted(v):
+                return smt.or_(smt.eq(v, smt.int_value(decimal.NAN)),
+                               smt.and_(smt.not_(smt.lt(v, smt.int_value(lo))),
+                                        smt.not_(smt.lt(smt.int_value(hi), v))))
+
+            script = smt.Script(5000)
+            a, b, c = (script.fresh_constant(name, smt.INT) for name in "abc")
+            pair = plus(a, b)
+            laws = smt.and_(admitted(pair), smt.eq(pair, plus(b, a)),
+                            smt.eq(plus(pair, c), plus(a, plus(b, c))))
+            script.assert_obligation(smt.and_(admitted(a), admitted(b), admitted(c), smt.not_(laws)))
+            actual = subprocess.run([SOLVER, "-in"], input=script.render(), text=True,
+                                    capture_output=True, check=True, timeout=15)
+            self.assertEqual(actual.stdout.strip(), expected)
+
+    def test_decimal_sum_one_sign_needs_a_group_wide_guarantee(self):
+        kind = "Decimal(35,2)"
+        table = Table("t", (Column("v", kind, True), Column("w", kind, True)), ())
+        scan = Scan("read", table.name, (ScanColumn("v", "v"), ScanColumn("w", "w")), None, None)
+        amount = Expr("column", column="v")
+
+        def literal(n):
+            return Expr("literal", result_type=kind, value=decimal.Literal(decimal.FINITE, n), nullable=False)
+
+        def plan(test, pushed, expr=amount, keys=()):
+            nodes = ([replace(scan, predicate=test)] if pushed else [scan, Filter("f", scan.id, test)])
+            nodes.append(Project("p", nodes[-1].id, (Projection("a", expr), Projection("v", amount)), False))
+            trait = AggregateTrait("a", "sum", "s", kind, True, False, False)
+            nodes.append(Aggregate("total", "p", keys, (trait,), "undefined", False))
+            return Snapshot((table,), Plan(tuple(nodes), "total", ("s",), ()))
+
+        def check(before, after, expected):
+            schemas = tuple(ValidatedPlan(s).schemas for s in (before, after))
+            self.assertEqual(proven_observation(before, after, before_evaluation=True,
+                                                schemas=schemas, row_bound=10**18), expected)
+
+        pos = Expr("gte", (amount, literal(0)))
+        neg = Expr("lte", (amount, literal(0)))
+        for test in (pos, neg, Expr("lt", (literal(5), amount)), Expr("gte", (literal(-1), amount)),
+                     Expr("eq", (amount, literal(-1)))):
+            check(plan(test, False), plan(test, True), "bag")
+        for test in (Expr("gte", (amount, literal(-1))), Expr("gte", (literal(1), amount)),
+                     Expr("or", (pos, neg)), Expr("gt", (Expr("column", column="w"), literal(0)))):
+            check(plan(test, False), plan(test, True), None)
+        check(plan(pos, False), plan(neg, True), None)
+        any_sign = Expr("gt", (Expr("column", column="w"), literal(0)))
+        for expr, keys in ((Expr("decimal_abs", (amount,), result_type=kind, nullable=True), ()),
+                           (literal(-decimal.INF + 1), ()), (amount, ("v",))):
+            check(plan(any_sign, False, expr, keys), plan(any_sign, True, expr, keys), "bag")
 
     def test_decimal_subtotal_fanout_uses_only_joined_unique_keys(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
