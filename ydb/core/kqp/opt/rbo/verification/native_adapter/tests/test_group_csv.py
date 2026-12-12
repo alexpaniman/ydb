@@ -1,14 +1,22 @@
 import hashlib
+import io
+import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from native_adapter.cli import main
 from native_adapter.group_csv import check_group_files
 from rbo_verifier.bounds import TableRowBounds
-from rbo_verifier.ir import Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table
+from rbo_verifier.ir import (
+    Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
+    Join, JoinKey, Plan, Project, Projection, ResultObservation, Scan, ScanColumn, Snapshot, Sort, SortOrder,
+    StageGraph, Table, VarianceStateType,
+)
 
 
 def col(name):
@@ -96,3 +104,121 @@ class GroupCsvTest(unittest.TestCase):
                                        TableRowBounds(100, {}), 1, "|", 10000)
         self.assertEqual([c["upper_group_rows"] for c in report["checks"]], [1, 1, 0])
         self.assertEqual(sum(stmt.startswith("SELECT coalesce(max(n)") for stmt in statements), 2)
+
+
+class LogicalAggregateInputsTest(unittest.TestCase):
+    def setUp(self):
+        tables = (Table("sales", (Column("k", "Int64", True), Column("v", "Int64", True)), ()),
+                  Table("items", (Column("k", "Int64", True),), ()))
+        self.scans = (Scan("s", "sales", (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None),
+                      Scan("i", "items", (ScanColumn("k", "ik"),), None, None))
+        self.join = Join("j", "s", "i", "inner", (JoinKey("k", "ik"),), Expr("literal", result_type="Bool", nullable=False, value=True))
+        cross = replace(self.join, kind="cross", keys=())
+        match = Filter("f", "j", Expr("eq", (col("k"), col("ik"))))
+        self.group = Aggregate("g", "j", ("k",), (
+            AggregateTrait("v", "avg", "mean", "Double", True, False, False, INTEGRAL_DOUBLE_AVERAGE_STATE),
+            AggregateTrait("v", "stddev_samp", "dev", "Double", True, False, False, VarianceStateType("Int64", True)),
+        ), "undefined", False)
+        self.sort = Sort("o", "g", (SortOrder("k", True, True),), Expr("literal", result_type="Uint64", nullable=False, value=5), "undefined")
+
+        def plan(*nodes):
+            return Snapshot(tables, Plan((*self.scans, *nodes), nodes[-1].id, ("k", "mean", "dev"), ()),
+                            semantic_mode=BINARY64_SEMANTIC_MODE)
+
+        self.before = plan(cross, match, replace(self.group, input="f"), self.sort)
+        self.after = plan(self.join, self.group, self.sort)
+        self.plans = {"before": self.before, "after": self.after, "anchor": self.after}
+        self.args = ["before", "after", "--observation", "anchor"]
+
+    def check(self, command, *args, status="VERIFIED_BOUNDED_CONDITIONAL"):
+        def load(path, **kwargs):
+            return self.plans[path.name], hashlib.sha256(path.name.encode()).hexdigest()
+
+        with patch("native_adapter.cli.load_for_verification", side_effect=load), redirect_stdout(io.StringIO()) as out:
+            code = main([command, *args])
+        report = json.loads(out.getvalue())
+        self.assertEqual((code, report["status"]), (2 if status == "UNKNOWN" else 0, status), report)
+        if code:
+            self.assertIn("reason", report)
+            self.assertNotIn("proof_method", report)
+        return report
+
+    def test_group_condition_refers_to_joined_before_rows_even_with_separate_anchor(self):
+        report = self.check("verify-group-bound", *self.args, "--max-group-rows", "2", "--rows", str(10**18))
+        self.assertEqual(report["before_aggregates"], [{"input": "f", "node": "g", "keys": ["k"]}])
+        self.assertEqual(report["max_before_group_rows"], 2)
+        self.assertEqual(report["semantic_mode"], BINARY64_SEMANTIC_MODE)
+        self.assertEqual(report["observation_kind"], "sequence")
+        self.assertEqual(set(report["native_structure_sha256"]), {"before", "after", "observation"})
+        self.check("verify-group-bound", *self.args, "--max-group-rows", "3", status="UNKNOWN")
+        self.check("verify-avg-inputs", *self.args, status="UNKNOWN")
+        moments = self.check("verify-moment-inputs", *self.args)
+        self.assertEqual([(i["input"], i["function"]) for i in moments["before_moment_inputs"]],
+                         [("f", "avg"), ("f", "stddev_samp")])
+
+    def test_mismatched_join_order_and_limit_are_not_covered(self):
+        for changed in (replace(self.join, keys=(JoinKey("v", "ik"),)),
+                        replace(self.sort, limit=replace(self.sort.limit, value=1)),
+                        replace(self.sort, order=(SortOrder("k", False, True),))):
+            with self.subTest(changed=changed):
+                plan = self.after.plan
+                self.plans["after"] = replace(self.after, plan=replace(
+                    plan, nodes=tuple(changed if n.id == changed.id else n for n in plan.nodes)))
+                self.check("verify-moment-inputs", *self.args, status="UNKNOWN")
+                self.check("verify-group-bound", *self.args, "--max-group-rows", "2", status="UNKNOWN")
+
+    def test_ordered_anchor_requires_sequence_and_compatible_schema(self):
+        for name in ("before", "after"):
+            s = self.plans[name]
+            self.plans[name] = replace(s, plan=replace(s.plan, nodes=s.plan.nodes[:-1], root="g"))
+        self.check("verify-moment-inputs", *self.args, status="UNKNOWN")
+        output = (Column("k", "Int64", True), Column("mean", "Double", True), Column("dev", "Double", True))
+        anchor = ResultObservation(self.before.tables, output, True, {}, BINARY64_SEMANTIC_MODE)
+        self.plans["anchor"] = anchor
+        self.check("verify-moment-inputs", *self.args, status="UNKNOWN")
+        self.plans["anchor"] = replace(anchor, ordered=False)
+        self.assertEqual(self.check("verify-moment-inputs", *self.args)["observation_kind"], "bag")
+        self.plans["anchor"] = replace(anchor, ordered=False, output=output[:-1])
+        self.assertIn("incompatible", self.check("verify-moment-inputs", *self.args, status="UNKNOWN")["reason"])
+
+    def test_single_row_group_needs_no_histogram_condition(self):
+        report = self.check("verify-moment-inputs", *self.args, "--rows", "1", status="VERIFIED_BOUNDED")
+        self.assertEqual(report["before_moment_inputs"], [])
+
+    def test_pair_rejects_routed_graphs(self):
+        for role in ("before", "after", "anchor"):
+            with self.subTest(role=role):
+                routed = replace(self.plans[role], stage_graph=StageGraph("r", (), ()))
+                with patch.dict(self.plans, {role: routed}):
+                    result = self.check("verify-moment-inputs", *self.args, status="UNKNOWN")
+                    self.assertIn("logical", result["reason"])
+
+    def test_pair_requires_anchor_and_cannot_mix_capture(self):
+        for args in (["before", "after"], ["--capture", "unused", *self.args], []):
+            self.check("verify-moment-inputs", *args, status="UNKNOWN")
+
+    def test_csv_fanout_and_numerical_instability(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sales, items = Path(folder) / "sales.csv", Path(folder) / "items.csv"
+            sales.write_text("k,v\n1,4\n1,5\n")
+            items.write_text("k\n1\n1\n")
+            args = [*self.args, "--source-utf8-csv", "sales", str(sales), "--source-utf8-csv", "items", str(items)]
+            groups = self.check("verify-group-bound", *args, "--max-group-rows", "2", status="UNKNOWN")
+            self.assertEqual(groups["source_csv_check"]["checks"][0]["upper_group_rows"], 4)
+            moments = self.check("verify-moment-inputs", *args, status="UNKNOWN")
+            self.assertIn("stddev_samp", moments["reason"])
+            avg, dev = moments["source_csv_check"]["checks"]
+            self.assertTrue(avg["satisfied"])
+            profile = dev["first_unproved_group"]["profile"]
+            self.assertNotEqual(profile["min_stddev_hex"], profile["max_stddev_hex"])
+            sales.write_text("k,v\n1,0\n1,1\n")
+            stable = self.check("verify-moment-inputs", *args, status="VERIFIED_BOUNDED_FOR_SOURCE_CSV")
+            self.assertEqual(stable["source_csv_check"]["checks"][1]["joined_rows_checked"], 4)
+            self.check("verify-group-bound", *args, "--max-group-rows", "2", status="UNKNOWN")
+            size = self.check("verify-moment-inputs", *args, "--rows", "1", status="UNKNOWN")
+            self.assertIn("row count", size["reason"])
+            items.write_text("k\n1\n")
+            for cmd in (["verify-moment-inputs"], ["verify-group-bound", "--max-group-rows", "2"]):
+                report = self.check(*cmd, *args, status="VERIFIED_BOUNDED_FOR_SOURCE_CSV")
+                self.assertEqual(report["scope"], "logical_pair_with_csv_source_tables")
+                self.check(*cmd, *args, "--max-key-rows", "items:k=1")

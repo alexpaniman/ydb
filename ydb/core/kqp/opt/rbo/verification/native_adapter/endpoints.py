@@ -1,4 +1,4 @@
-"""Pair all result slots of a completed Final capture on one shared database."""
+"""Check buffered Final captures and conditional logical transformation pairs."""
 
 from dataclasses import replace
 from pathlib import Path
@@ -53,7 +53,8 @@ def load_capture(path, load_endpoint):
         raise SnapshotError(f"{path}: {error}") from error
 
 
-def check_input_condition(arguments, load_endpoint, command):
+def check_input_condition(arguments, load_endpoint, command, load_logical):
+    from functools import partial
     from rbo_verifier.bounds import bound_json, resolve_table_bounds
     from rbo_verifier.integral_average import AVG_INPUT_CONDITION
     from rbo_verifier.integral_variance import DEVIATION_INPUT_CONDITION
@@ -61,11 +62,15 @@ def check_input_condition(arguments, load_endpoint, command):
     from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions
     from rbo_verifier.stages import TASKS
 
-    parser = argparse.ArgumentParser(description="Check all result slots subject to the reported Initial input condition")
-    parser.add_argument("--capture", type=Path, required=True)
-    parser.add_argument("--rows", type=int, default=2)
     group_rows = command == "verify-group-bound"
     moments = command in {"verify-avg-inputs", "verify-moment-inputs"}
+    parser = argparse.ArgumentParser(description="Check a rewrite subject to the reported input conditions")
+    parser.add_argument("--capture", type=Path, required=not (group_rows or moments), help="complete Final capture manifest")
+    parser.add_argument("--rows", type=int, default=2)
+    if group_rows or moments:
+        parser.add_argument("before", nargs="?", type=Path, help="logical before archive defining the aggregate inputs")
+        parser.add_argument("after", nargs="?", type=Path, help="logical after archive")
+        parser.add_argument("--observation", type=Path, help="original logical Initial archive required for a pair")
     if group_rows:
         parser.add_argument("--max-group-rows", type=int, required=True)
     if moments:
@@ -83,27 +88,43 @@ def check_input_condition(arguments, load_endpoint, command):
     parser.add_argument("--construction-timeout-ms", type=int, default=10000)
     add_input_restrictions(parser)
     options = parser.parse_args(arguments)
+    logical = options.capture is None
+    scope = "logical_pair_with_before_" if logical else "buffered_results_with_initial_"
     if command == "verify-scalar-lookups":
         report = {"scope": "buffered_results_with_initial_scalar_lookup_limit", "max_initial_scalar_rows": 1}
     elif command == "verify-avg-inputs":
-        report = {"scope": "buffered_results_with_initial_avg_inputs", "input_condition": AVG_INPUT_CONDITION}
+        report = {"scope": scope + "avg_inputs", "input_condition": AVG_INPUT_CONDITION}
     elif command == "verify-moment-inputs":
-        report = {"scope": "buffered_results_with_initial_moment_inputs", "input_conditions": {
+        report = {"scope": scope + "moment_inputs", "input_conditions": {
             "avg": AVG_INPUT_CONDITION, "stddev_samp": DEVIATION_INPUT_CONDITION}}
     elif command == "verify-concat-inputs":
         report = {"scope": "buffered_results_with_initial_concat_inputs", "input_condition": "concat_row_bytes_v1"}
     else:
-        report = {"scope": "buffered_results_with_initial_group_limit", "max_initial_group_rows": options.max_group_rows}
+        report = {"scope": scope + "group_limit"}
+        report["max_before_group_rows" if logical else "max_initial_group_rows"] = options.max_group_rows
     report.update(row_bound=options.rows, task_bound=TASKS)
     try:
+        if logical:
+            report["comparison_scope"] = "OPTIMIZER_TRANSFORMATION_PAIR"
+            if not (options.before and options.after and options.observation):
+                raise ValueError("supply --capture or both logical archives and --observation INITIAL")
+        elif (group_rows or moments) and (options.before or options.after or options.observation):
+            raise ValueError("--capture cannot be combined with logical archives or --observation")
         if command == "verify-concat-inputs" and options.csv_size_only and not options.source_utf8_csv:
             raise ValueError("--csv-size-only requires --source-utf8-csv")
         if (options.rows < 0 or (group_rows and options.max_group_rows < 0) or options.construction_timeout_ms <= 0
                 or (group_rows or moments) and options.source_query_timeout_ms <= 0):
             raise ValueError("row bounds must be nonnegative and timeouts positive")
         with _construction_deadline(options.construction_timeout_ms):
-            pairs, metadata = load_capture(options.capture, load_endpoint)
-            report.update(metadata)
+            if logical:
+                from rbo_verifier.cli import load_native_pair
+                before, after, observation, digests = load_native_pair(
+                    options.before, options.after, options.observation, load_logical, partial(load_logical, observation=True))
+                pairs = ((before, after),)
+                report["native_structure_sha256"] = digests
+            else:
+                pairs, metadata = load_capture(options.capture, load_endpoint)
+                report.update(metadata)
             catalog = _union_catalog(pairs)
             bound = resolve_table_bounds(options.rows, options.table_rows, catalog, options.integer_range,
                                          options.determines, options.max_text_bytes, options.max_key_rows, options.max_decimal_abs_sum)
@@ -118,7 +139,23 @@ def check_input_condition(arguments, load_endpoint, command):
                     caps[table] = min(caps.get(table, bound.default), sum(p.stat().st_size for p in paths))
                 bound = replace(bound, caps=caps)
             report.update(bound_json(bound))
-            if command == "verify-avg-inputs":
+            if logical:
+                from rbo_verifier.bundle import verify_logical_aggregate_inputs
+                deviation = command == "verify-moment-inputs"
+                proved, inputs, kind, mode = verify_logical_aggregate_inputs(
+                    before, after, observation, bound, group_limit=options.max_group_rows if group_rows else None,
+                    include_deviation=deviation)
+                if mode is not None:
+                    report["semantic_mode"] = mode
+                key = "aggregates" if group_rows else ("moment_inputs" if deviation else "average_inputs")
+                report["before_" + key] = inputs
+                if not proved:
+                    report["reason"] = f"logical congruence could not establish {kind} equality under the reported aggregate condition"
+                # Source checks consume the left plan of each pair. The
+                # observation anchor supplies no group or histogram facts.
+                premise = None if group_rows else "initial_" + key
+                slots = [{"result_ordinal": 0, "proved": proved, "initial_" + key: inputs}]
+            elif command == "verify-avg-inputs":
                 slots = verify_average_inputs(pairs, bound)
                 premise = "initial_average_inputs"
             elif command == "verify-moment-inputs":
@@ -133,7 +170,8 @@ def check_input_condition(arguments, load_endpoint, command):
             else:
                 slots = verify_group_bound(pairs, bound, options.max_group_rows)
                 premise = None
-            report["results"] = slots
+            if not logical:
+                report["results"] = slots
             report["status"] = "VERIFIED_BOUNDED_CONDITIONAL" if all(s["proved"] for s in slots) else "UNKNOWN"
             if premise is not None and all(s["proved"] and s[premise] == [] for s in slots):
                 report["status"] = "VERIFIED_BOUNDED"
@@ -157,15 +195,27 @@ def check_input_condition(arguments, load_endpoint, command):
             report["source_csv_check"] = checked
             if not checked["satisfied"]:
                 report["status"] = "UNKNOWN"
+                if logical:
+                    if any(t["rows"] > t["row_bound"] for t in checked["tables"]):
+                        report["reason"] = "source CSV row count exceeds the declared table bound"
+                    elif group_rows:
+                        report["reason"] = "source CSV group size estimate exceeds --max-group-rows"
+                    else:
+                        failed = next(c for c in checked["checks"] if not c["satisfied"])
+                        report["reason"] = (f"source CSV cannot establish reduction stability for "
+                                            f"{failed.get('function', 'avg')} at {failed['node']}")
             elif any((options.integer_range, options.determines, options.max_text_bytes,
                       options.max_key_rows, options.max_decimal_abs_sum)):
                 report["status"] = "VERIFIED_BOUNDED_CONDITIONAL"
             elif command == "verify-concat-inputs" and options.csv_size_only:
                 report.update(status="VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS", scope="buffered_results_with_csv_size_limits")
             else:
-                report.update(status="VERIFIED_BOUNDED_FOR_SOURCE_CSV", scope="buffered_results_with_csv_source_tables")
+                report.update(status="VERIFIED_BOUNDED_FOR_SOURCE_CSV",
+                              scope="logical_pair_with_csv_source_tables" if logical else "buffered_results_with_csv_source_tables")
     except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
         report.update(status="UNKNOWN", reason=str(error))
+    if logical and report["status"] != "UNKNOWN":
+        report.update(proof_method="logical_bag_congruence", observation_kind=kind)
     print(json.dumps(report, sort_keys=True))
     return 0 if report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL", "VERIFIED_BOUNDED_FOR_SOURCE_CSV",
                                      "VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS"} else 2

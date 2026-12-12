@@ -386,6 +386,29 @@ def _row_local_table(snapshot: Snapshot) -> str | None:
     return None
 
 
+def _validate_transformation(before, after, observation_snapshot, row_bound):
+    same_anchor = observation_snapshot is before
+    before, after, observation_snapshot = _problem_snapshots((before, after, observation_snapshot))
+    # An input can disappear at the middle boundary and reappear later. Compare
+    # the anchor declaration with the after side without importing anchor axioms.
+    anchor_parameters = query_parameters(observation_snapshot)
+    for name, declaration in query_parameters(after).items():
+        if name in anchor_parameters and anchor_parameters[name] != declaration:
+            raise VerificationError(
+                f"query parameter {name!r} has inconsistent declared types across transformation snapshots"
+            )
+    left, right = _validate_pair(before, after, row_bound)
+    if same_anchor:
+        return left, right, left
+    try:
+        observation_validated, _ = _validate_pair(observation_snapshot, before, row_bound)
+    except SchemaMismatch as error:
+        # An earlier boundary may already have drifted from the query schema;
+        # that is not a new schema defect in this adjacent transformation.
+        raise VerificationError(f"observation snapshot is incompatible with pair output: {error}") from error
+    return left, right, observation_validated
+
+
 def build_transformation_pair_problem(
     before: Snapshot,
     after: Snapshot,
@@ -423,22 +446,8 @@ def build_transformation_pair_problem(
                               native_context_prover=native_context_prover, required_native_context=required_native_context,
                               allow_logical_terminal=True,
                               observed_order=False if before.unordered_result else None)
-    before, after, observation_snapshot = _problem_snapshots((before, after, observation_snapshot))
-    # An input can disappear at the middle boundary and reappear later. Compare
-    # the anchor declaration with the after side without importing anchor axioms.
-    anchor_parameters = query_parameters(observation_snapshot)
-    for name, declaration in query_parameters(after).items():
-        if name in anchor_parameters and anchor_parameters[name] != declaration:
-            raise VerificationError(
-                f"query parameter {name!r} has inconsistent declared types across transformation snapshots"
-            )
-    _validate_pair(before, after, row_bound)
-    try:
-        observation_validated, _ = _validate_pair(observation_snapshot, before, row_bound)
-    except SchemaMismatch as error:
-        # An earlier boundary may already have drifted from the query schema;
-        # that is not a new schema defect in this adjacent transformation.
-        raise VerificationError(f"observation snapshot is incompatible with pair output: {error}") from error
+    left, right, observation_validated = _validate_transformation(before, after, observation_snapshot, row_bound)
+    before, after = left.snapshot, right.snapshot
     observed_order = False
     if _row_local_table(observation_snapshot) is None:
         if boundary_observer is None and native_context_prover is not None:
@@ -792,6 +801,19 @@ def _evaluate_boundary(
     ).root()
 
 
+def _validate_result_observation(before_validated, after_validated, result_observation):
+    before, after = before_validated.snapshot, after_validated.snapshot
+    if before.tables != result_observation.tables:
+        raise VerificationError("observation and transformation pair have different ordered table schemas")
+    if tuple((c.name, c.value_type) for c in before_validated.output_schema) != tuple(
+            (c.name, c.value_type) for c in result_observation.output):
+        raise VerificationError("observation snapshot is incompatible with pair output names or types")
+    for side in (before, after):
+        for name, declaration in query_parameters(side).items():
+            if name in result_observation.parameters and result_observation.parameters[name] != declaration:
+                raise VerificationError(f"query parameter {name!r} has inconsistent declared types across transformation snapshots")
+
+
 def _build_problem(
     before: Snapshot,
     after: Snapshot,
@@ -816,15 +838,7 @@ def _build_problem(
     before, after = _problem_snapshots((before, after), required_mode=result_observation.semantic_mode if result_observation else None)
     before_validated, after_validated = _validate_pair(before, after, row_bound)
     if result_observation is not None:
-        if before.tables != result_observation.tables:
-            raise VerificationError("observation and transformation pair have different ordered table schemas")
-        if tuple((c.name, c.value_type) for c in before_validated.output_schema) != tuple(
-                (c.name, c.value_type) for c in result_observation.output):
-            raise VerificationError("observation snapshot is incompatible with pair output names or types")
-        for side in (before, after):
-            for name, declaration in query_parameters(side).items():
-                if name in result_observation.parameters and result_observation.parameters[name] != declaration:
-                    raise VerificationError(f"query parameter {name!r} has inconsistent declared types across transformation snapshots")
+        _validate_result_observation(before_validated, after_validated, result_observation)
     if required_native_context is not None:
         # Only the native proof interprets the retained implementation choices.
         # The typed interfaces above establish compatibility with the anchor.

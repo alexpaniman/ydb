@@ -50,7 +50,7 @@ def main(arguments=None):
     if arguments and arguments[0] in {"verify-group-bound", "verify-scalar-lookups", "verify-avg-inputs", "verify-moment-inputs", "verify-concat-inputs"}:
         from functools import partial
         from .endpoints import check_input_condition
-        return check_input_condition(arguments[1:], partial(load_for_verification, endpoint=True), arguments[0])
+        return check_input_condition(arguments[1:], partial(load_for_verification, endpoint=True), arguments[0], load_for_verification)
     if arguments[:1] == ["inventory"]:
         from .inventory import main as inventory
         return inventory(arguments[1:])
@@ -84,11 +84,11 @@ def main(arguments=None):
     commands.add_parser("verify", help="compare two native archives under the original logical observation")
     commands.add_parser("verify-endpoint", help="compare a logical initial archive with a routed final archive")
     commands.add_parser("verify-source-tables", help="prove captured endpoints using measured source table bounds shared across queries")
-    commands.add_parser("verify-group-bound", help="prove endpoints subject to a limit per Initial aggregate group")
+    commands.add_parser("verify-group-bound", help="prove a logical pair or endpoints with a row limit per input group")
     commands.add_parser("verify-scalar-lookups", help="prove endpoints when each reported Initial scalar lookup returns at most one row")
-    commands.add_parser("verify-avg-inputs", help="prove endpoints subject to the integer inputs of each reported Initial AVG")
+    commands.add_parser("verify-avg-inputs", help="prove a logical pair or endpoints subject to integral AVG inputs")
     commands.add_parser("verify-concat-inputs", help="prove endpoints subject to the byte lengths on each Initial Concat input row")
-    commands.add_parser("verify-moment-inputs", help="prove endpoints subject to the reported integral AVG and STDDEV_SAMPLE groups")
+    commands.add_parser("verify-moment-inputs", help="prove a logical pair or endpoints subject to integral AVG and STDDEV_SAMPLE inputs")
     avg = commands.add_parser("check-avg-group", help="check the input condition for one integral AVG group")
     deviation = commands.add_parser("check-stddev-group", help="check the input condition for one integral STDDEV_SAMPLE group")
     for profile in (avg, deviation):

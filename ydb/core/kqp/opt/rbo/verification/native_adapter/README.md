@@ -804,6 +804,57 @@ SUM of grouped subtotals can reuse the original total when each subtotal
 joins to at most one matching dimension row. A join on a nonunique column
 can multiply the subtotal by the number of matches.
 
+### Diagnosing aggregates in a logical rewrite
+
+When an unrestricted `verify` run leaves a logical rewrite open, try a
+conditional check on the same pair. The following example uses the Q17
+filter pushdown from the [stage corpus](../BENCHMARK_COVERAGE.md).
+
+```bash
+pair="$corpus/cases/tpcds-q17-r0-s0-push-filters-before-inlining"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
+python3 -m native_adapter verify-group-bound "${plans[@]}" --rows 2 --max-group-rows 2
+python3 -m native_adapter verify-avg-inputs "${plans[@]}" --rows 2
+python3 -m native_adapter verify-moment-inputs "${plans[@]}" --rows 2
+```
+
+The first command assumes at most two **joined rows per group**. The second
+assumes stable integral AVG results and leaves Q17 inconclusive. The third
+checks the rewrite assuming both integral AVG and sample deviation have
+stable results under every allowed reduction. The first and third return
+`VERIFIED_BOUNDED_CONDITIONAL`. These structural checks use no solver or
+database. They report the archive hashes, the comparison bound and the
+before-side aggregate nodes, grouping keys and any required input columns.
+
+Use the original logical Initial archive for `--observation`. It determines
+whether the query observes a bag or a sequence. Each condition applies to
+the **before archive**, which can be a later optimizer boundary. For a
+whole logical result use Initial as both the before archive and observation.
+Use `--capture` alone for buffered Initial to routed Final checks.
+
+To check the condition on complete table exports, add the same
+[`--source-utf8-csv` arguments](#checking-actual-integral-avg-and-sample-deviation-groups)
+as for buffered results. A successful check restricted to those files
+reports `VERIFIED_BOUNDED_FOR_SOURCE_CSV`. Additional unmeasured input
+restrictions leave the answer conditional. An inconclusive source check
+returns `UNKNOWN` and includes its measurements when available.
+
+The [Q17 seed](../runtime_ut/tpcds_q17_seed.yql) illustrates why the two
+bounds differ. Two sales with matching returns join two catalog sales each.
+Each quantity histogram has two fours and two fives. Its average is 4.5,
+but sample deviation can round to either of two adjacent binary64 numbers.
+The CSV check reports the affected aggregate and the two extrema. A
+failure of this stability condition alone does not establish a difference
+between the possible results of the two logical plans.
+
+To reproduce the arithmetic check alone, pass each value and its
+multiplicity. Expect exit code 2 with `admitted: false` and extrema
+`0x1.279a74590331cp-1` and `0x1.279a74590331dp-1`.
+
+```bash
+printf '%s\n' '[4,2]' '[5,2]' | python3 -m native_adapter check-stddev-group --type Int64
+```
+
 ### Checking the integers reaching AVG
 
 `verify-avg-inputs` checks the entire Initial-to-Final buffered result under
