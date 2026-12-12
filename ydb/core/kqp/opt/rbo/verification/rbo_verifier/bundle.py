@@ -177,12 +177,12 @@ def _aggregate_groups(snapshot):
             for n in snapshot.plan.nodes if isinstance(n, Aggregate)]
 
 
-def _moment_inputs(snapshot, include_deviation):
+def _moment_inputs(snapshot, include_deviation, *, include_partial=False):
     from .integral_average import integral_average_input
     from .integral_variance import integral_deviation_input
     inputs = []
     for n in snapshot.plan.nodes:
-        if isinstance(n, Aggregate) and n.phase == "undefined":
+        if isinstance(n, Aggregate) and (n.phase == "undefined" or include_partial and n.phase == "intermediate"):
             lanes = {(t.input, t.state.source_type, t.function) for t in n.aggregates
                      if integral_average_input(t) or include_deviation and integral_deviation_input(t)}
             for arg, kind, function in sorted(lanes):
@@ -327,17 +327,20 @@ def verify_logical_reduction_schedules(before, after, observation, row_bound):
 def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, group_limit=None, include_deviation=False):
     """Check a logical pair under premises on the before plan, independent of the observation anchor."""
     from .logical_congruence import proven_observation
+    from .split_aggregate import split_aggregate_observation
 
     if group_limit is not None and (type(group_limit) is not int or group_limit < 0):
         raise VerificationError("a group row limit must be a nonnegative integer")
     before, left, right, ordered, terminal = _logical_aggregate_pair(
         before, after, observation, row_bound, stable_avg_union=group_limit is None)
 
-    def prove(**conditions):
-        kind = proven_observation(
-            left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
-            schemas=(left.schemas, right.schemas), match_scalar_errors=True, **conditions)
+    def sufficient(kind):
         return kind == "sequence" or kind == "bag" and (terminal or not ordered)
+
+    def prove(**conditions):
+        return sufficient(proven_observation(
+            left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
+            schemas=(left.schemas, right.schemas), match_scalar_errors=True, **conditions))
 
     if group_limit is not None:
         inputs = _aggregate_groups(before)
@@ -345,12 +348,22 @@ def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, gr
     else:
         inputs = []
         proved = prove()
+        split = any(isinstance(n, Aggregate) and n.phase == "final"
+                    for side in (left, right) for n in side.snapshot.plan.nodes)
+        if not proved and split:
+            proved = sufficient(split_aggregate_observation(left, right, row_bound))
         if not proved and before.semantic_mode is not None:
             inputs = _moment_inputs(before, include_deviation)
             proved = bool(inputs) and prove(exact_avg_inputs=not include_deviation, exact_moment_inputs=include_deviation)
             if (not proved and (terminal or not ordered) and inputs
                     and all(t["argument"] in t["keys"] for t in inputs)):
                 proved = _same_visible_group_inputs(left, right, row_bound)
+            if not proved and split:
+                # Name the original inputs, not the synthetic merged node.
+                # Check all leaves with the same keys together, across partials.
+                inputs = _moment_inputs(before, include_deviation, include_partial=True)
+                proved = bool(inputs) and sufficient(split_aggregate_observation(
+                    left, right, row_bound, exact_avg_inputs=True))
     return proved, inputs, "sequence" if ordered else "bag", before.semantic_mode
 
 

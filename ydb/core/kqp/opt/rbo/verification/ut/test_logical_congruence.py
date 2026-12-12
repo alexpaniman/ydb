@@ -6,6 +6,8 @@ from unittest import mock
 from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_aggregate_inputs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
     _distinct_lateral_probes, _expand_lateral_joins, _grouped_lateral_lookups, _inline_sibling_probes, membership_values,
@@ -23,7 +25,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, decimal, verify
 from .test_join import SOLVER, _snapshot
 from .test_subplans import (
     _bound_boolean_snapshot, _correlated_scalar_snapshot, _exists_snapshot, _in_snapshot, _lower_in_snapshot,
@@ -121,16 +123,16 @@ def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=Fa
             Snapshot((table,), Plan((scan, dedup, expanded, top), top.id, ("k", "n"), ())))
 
 
-def split_count_pair(grouped, average=False, required_value=False):
+def split_count_pair(grouped, average=False, required_value=False, source_type="Int64"):
     """COUNT(DISTINCT x) and a second aggregate over a shared scan."""
     keys = ("k",) if grouped else ()
     required = grouped or required_value
-    table = Table("t", (Column("k", "Int64", True), Column("x", "Int64", True), Column("v", "Int64", not required)), ())
+    table = Table("t", (Column("k", "Int64", True), Column("x", "Int64", True), Column("v", source_type, not required)), ())
     scan = Scan("scan", "t", tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None)
     count = AggregateTrait("x", "count", "n", "Uint64", False, True, False)
     stat = AggregateTrait("v", "sum", "m", "Int64", not grouped, False, False)
     if average:
-        state = AverageStateType("Double", "Uint64", False, "integral_double_v1", "Int64", 2)
+        state = AverageStateType("Double", "Uint64", False, "integral_double_v1", source_type, 2)
         stat = replace(stat, function="avg", output_type="Double", state=state)
     group = Aggregate("group", scan.id, keys, (count, stat), "undefined", False)
     before = Snapshot((table,), Plan((scan, group), group.id, keys + ("n", "m"), ()),
@@ -203,6 +205,102 @@ class LogicalCongruenceTest(unittest.TestCase):
         left, right = map(ValidatedPlan, split_count_pair(True, average=True))
         self.assertEqual(split_aggregate_observation(left, right, 2), "bag")
         self.assertIsNone(split_aggregate_observation(left, right, 3))
+
+    def test_split_aggregate_stability_condition_uses_original_group_leaves(self):
+        before, after = split_count_pair(True, average=True)
+        for a, b, node, source, key, value in ((before, after, "group", "scan", "k", "v"),
+                                               (after, before, "right", "b", "key", "value")):
+            for moments in (False, True):
+                def check(n):
+                    return verify_logical_aggregate_inputs(a, b, before, n, include_deviation=moments)
+                self.assertEqual(check(2)[:2], (True, []))
+                expected = {"node": node, "input": source, "keys": [key], "argument": value, "type": "Int64"}
+                if moments:
+                    expected["function"] = "avg"
+                self.assertEqual(check(10**18), (True, [expected], "bag", BINARY64_SEMANTIC_MODE))
+
+    def test_split_aggregate_stability_cannot_cover_changed_argument_or_keys(self):
+        before, after = split_count_pair(True, average=True)
+        aliases = after.plan.node_map()["b"]
+        for index in (0, 1):
+            # Use another field of the same type and nullability.
+            field = "x" if index == 0 else "other"
+            table = replace(before.tables[0], columns=(*before.tables[0].columns, Column("other", "Int64", False)))
+            scan = before.plan.node_map()["scan"]
+            scan = replace(scan, columns=(*scan.columns, ScanColumn("other", "other")))
+            changed = replace(aliases, columns=tuple(
+                replace(c, expression=Expr("column", column=field)) if i == index else c
+                for i, c in enumerate(aliases.columns)))
+            nodes = {"b": changed, "scan": scan}
+            lhs, rhs = (replace(s, tables=(table,), plan=replace(s.plan, nodes=tuple(
+                nodes.get(n.id, n) for n in s.plan.nodes))) for s in (before, after))
+            for a, b in ((lhs, rhs), (rhs, lhs)):
+                self.assertFalse(verify_logical_aggregate_inputs(a, b, lhs, 10**18, include_deviation=True)[0])
+
+    def test_split_aggregate_compact_rounding_proves_only_smaller_or_group_limited_inputs(self):
+        before, after = split_count_pair(True, average=True, source_type="Int16")
+        table = replace(before.tables[0], unique_keys=(UniqueKey(("k", "x"), False),))
+        before, after = (replace(s, tables=(table,)) for s in (before, after))
+        limit = 2**38 + 1
+        self.assertFalse(average_probe.applicable(before, after, limit))
+        for a, b in ((before, after), (after, before)):
+            self.assertTrue(average_probe.applicable(a, b, limit + 1))
+            with mock.patch.object(verify, "Database", side_effect=AssertionError("allocated input rows")):
+                probe = average_probe.prepare(a, b, before, 10**18, 1000)
+                report = average_probe.check(probe, "unused", 10**18, 1000)
+            self.assertEqual((report["status"], report["row_bound"]), ("UNKNOWN", 10**18))
+            self.assertTrue({"witness", "rounding_example", "proof_method"}.isdisjoint(report))
+            small, grouped = report["smaller_bound_proof"], report["group_bound_proof"]
+            for proof in (small, grouped):
+                self.assertEqual(proof["status"], "VERIFIED_BOUNDED")
+                self.assertEqual(proof["proof_method"], "logical_split_aggregate_congruence")
+            self.assertEqual(small["row_bound"], limit)
+            self.assertEqual(grouped["row_bound"], 10**18)
+            self.assertEqual(grouped["key_row_bounds"], [{"table": "t", "columns": ["k"], "max": limit}])
+            recipe = report["compact_rounding_example"]
+            self.assertEqual(recipe["constants"], {"k": 0})
+            self.assertEqual(recipe["zero_based_row_number"], ["x"])
+            self.assertEqual(recipe["argument"], "v")
+            self.assertEqual(recipe["counts"], [[-32768, 2**38], [-32767, 2]])
+            self.assertEqual(recipe["rows"], limit + 1)
+            bulk = -float(2**53)
+            sums = (bulk - 2 * 32767, bulk - 32767 - 32767)
+            self.assertEqual([r["mean_hex"] for r in recipe["reductions"]], [(s / (limit + 1)).hex() for s in sums])
+
+    def test_split_aggregate_compact_rounding_all_narrow_widths(self):
+        for width in (8, 16, 32):
+            for signed in (True, False):
+                kind = ("Int" if signed else "Uint") + str(width)
+                before, after = split_count_pair(True, average=True, source_type=kind)
+                magnitude = 2**(width - 1) if signed else 2**width - 1
+                rows = (2**53 // magnitude) + 2
+                with self.subTest(kind=kind):
+                    self.assertIsNone(build_transformation_pair_problem(
+                        before, after, rows, 1000, observation_snapshot=before, structural_only=True))
+                    probe = average_probe.prepare(before, after, before, rows, 1000)
+                    report = average_probe.check(probe, "unused", rows, 1000)
+                    self.assertEqual(report["smaller_bound_proof"]["row_bound"], rows - 1)
+                    recipe = report["compact_rounding_example"]
+                    self.assertEqual(sum(n for _, n in recipe["counts"]), rows)
+                    self.assertEqual(len({r["mean_hex"] for r in recipe["reductions"]}), 2)
+
+    def test_split_aggregate_compact_rounding_rejects_unreachable_groups(self):
+        before, after = split_count_pair(True, average=True, source_type="Int16")
+        for bound in (2**38 + 1, TableRowBounds(10**18, {"t": 2**38}),
+                      TableRowBounds(10**18, {}, {("t", "v"): (0, 100)})):
+            self.assertIsNone(average_probe.prepare(before, after, before, bound, 1000))
+        for key in (("k",), ("v",), ("k", "v")):
+            table = replace(before.tables[0], unique_keys=(UniqueKey(key, False),))
+            pair = [replace(s, tables=(table,)) for s in (before, after)]
+            self.assertIsNone(average_probe.prepare(*pair, pair[0], 10**18, 1000))
+        scan, group = before.plan.nodes
+        false = Expr("literal", result_type="Bool", nullable=False, value=False)
+        filtered = replace(before, plan=replace(before.plan, nodes=(replace(scan, predicate=false), group)))
+        self.assertIsNone(average_probe.prepare(filtered, after, before, 10**18, 1000))
+        # A rekeyed distinct arm invalidates the plan proof even when the AVG leaves match.
+        bad = replace(after, plan=replace(after.plan, nodes=tuple(
+            replace(n, keys=("k", "x", "v")) if n.id == "pairs" else n for n in after.plan.nodes)))
+        self.assertIsNone(average_probe.prepare(before, bad, before, 10**18, 1000))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_split_aggregate_expanded_scans_match_stored_columns(self):
