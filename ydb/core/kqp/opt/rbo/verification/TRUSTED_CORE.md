@@ -1465,6 +1465,14 @@ snapshot JSON or used by the row evaluator. Explicit row checks decline it.
 Both paths run the same [catalog validator](rbo_verifier/ir.py) before
 relying on a unique key, storage identity or derived index.
 
+After expansion, both sides can be ordinary cross products with scalar
+aggregates. The [offline command](rbo_verifier/cli.py) tries row evaluation
+first. If allocation exceeds the row budget, it can read both programs
+again for replay. It checks each digest against the first reading and
+requires the original ordered observation. Explicit row checks, outstanding
+native obligations and user-defined function assumptions exclude this retry.
+When replay cannot prove equality, the row budget diagnostic remains.
+
 Read the proof from the scan upward. Pair each row with the same stored
 occurrence on the other side. The two sides can read different unused
 columns. Follow every referenced column back to its source, through copies
