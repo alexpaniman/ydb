@@ -6,7 +6,7 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, Expr, Filter, LateralApply, Limit, OuterBind, Plan,
+    Aggregate, AggregateTrait, Column, ExistsSubplan, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan,
     Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, WINDOW_RANK_FRAME,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import expand_lateral_joins
@@ -97,6 +97,30 @@ def explicit(before, after, bound=2):
 
 
 class LateralExpansionTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_only_a_positive_prefix_preserves_existence_on_the_outer_key(self):
+        source = sliced_lookup(ordered=False, drop_key=True)
+        left, right, domain, *body = source.plan.nodes
+        probe = Project("probe", left.id, (Projection("p", col("a")),), False)
+        where = Filter("selected", probe.id, col("found"))
+        exists = ExistsSubplan("found", right.id, Expr("gte", (col("x"), col("p"))), ("p",), (where.id,))
+        before = replace(source, plan=Plan((left, right, probe, where), where.id, ("p",), (exists,)))
+        domain = replace(domain, keys=("a",))
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        for key, count, skip in (("a", 1, None), ("a", 0, None), ("a", 1, 1), ("v", 1, None)):
+            with self.subTest(key=key, count=count, skip=skip):
+                join = Join("exists", probe.id, "lookup", "left_semi", (JoinKey("p", key, True),), true)
+                lookup = tuple(replace(n, count=number(count), offset=number(skip) if skip else None)
+                               if isinstance(n, Limit) else n for n in body)
+                nodes = (left, right, probe, domain, *lookup, join)
+                after = replace(source, plan=Plan(nodes, join.id, ("p",), ()))
+                valid = key == "a" and count == 1 and skip is None
+                proof = build_transformation_pair_problem(before, after, 10**18, observation_snapshot=before,
+                                                          structural_only=True)
+                self.assertEqual(proof is not None, valid)
+                reference = explicit(before, after, TableRowBounds(2, {"L": 1}))
+                self.assertEqual(reference, "VERIFIED_BOUNDED" if valid else "COUNTEREXAMPLE")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_limit_with_ties_keeps_one_choice_per_invocation(self):
         for options in ({}, dict(ordered=False), dict(offset=1), dict(count=(1 << 64) - 1, offset=1)):

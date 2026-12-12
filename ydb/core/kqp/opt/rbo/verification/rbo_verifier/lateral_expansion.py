@@ -5,17 +5,18 @@ expansion and preserve the original fields through fresh aliases. The
 complete resulting bags still require an independent algebraic proof.
 """
 
+from collections import Counter
 from dataclasses import dataclass, replace
 
 from .analysis import ValidatedPlan
 from .ir import (
     Aggregate, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection, Scan,
     SnapshotError, Sort, SortOrder, WINDOW_RANK_FRAME,
-    _closed_probe_input, _plan_descendants, _total_probe_expression,
+    _closed_probe_input, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names, grouped_aggregate,
-    is_scalar_group, projection_chain, subquery_form,
+    is_scalar_group, positive_prefix, projection_chain, subquery_form,
 )
 from .types import INTEGER_TYPES, STRING_TYPES
 
@@ -23,20 +24,45 @@ from .types import INTEGER_TYPES, STRING_TYPES
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
 
-def expand_lateral_joins(validated):
+def _presence_probes(nodes, schemas):
+    """Find private applications observed only through existence of a match.
+
+    All returned rows of the invocation agree on the outer fields. Any
+    positive prefix therefore preserves the answer even with arbitrary
+    ties. A test of a right payload could distinguish which row survived.
+    """
+    uses = Counter(child for n in nodes.values() for child in plan_node_inputs(n))
+    for join in nodes.values():
+        if (not isinstance(join, Join) or join.kind not in {"left_semi", "left_anti"}
+                or join.predicate != _TRUE or uses[join.right] != 1):
+            continue
+        apply = nodes[join.right]
+        if not isinstance(apply, LateralApply) or any(k.right not in schemas[apply.left] for k in join.keys):
+            continue
+        if positive_prefix(nodes[apply.right]):
+            yield apply.id
+
+
+def expand_lateral_joins(validated, *, reduce_exists=False):
     snapshot = validated.snapshot
     plan = snapshot.plan
     if snapshot.stage_graph or snapshot.semantic_mode or plan.subplans or not any(isinstance(n, LateralApply) for n in plan.nodes):
         return validated
     nodes = plan.node_map()
     safe = bag_observed_nodes(validated, nodes, checked_counts=True, allow_row_number=True)
+    presence_only = set(_presence_probes(nodes, validated.schemas)) if reduce_exists else set()
     fresh = fresh_names(validated)
     rewritten = {}
     for node in plan.nodes:
         if isinstance(node, LateralApply) and safe[node.id]:
-            changes = _lateral_aggregate(node, nodes, validated.schemas, fresh)
-            if not changes:
-                changes = _lateral_row_lookup(node, nodes, validated.schemas, fresh)
+            if node.id in presence_only:
+                # Erase only the prefix. The remaining lookup must still
+                # pass the same totality and repeatability checks.
+                lookup = replace(node, right=nodes[node.right].input)
+                changes = _lateral_row_lookup(lookup, nodes, validated.schemas, fresh)
+            else:
+                changes = (_lateral_aggregate(node, nodes, validated.schemas, fresh)
+                           or _lateral_row_lookup(node, nodes, validated.schemas, fresh))
             rewritten.update((n.id, n) for n in changes)
     if not rewritten:
         return validated
