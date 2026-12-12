@@ -1159,7 +1159,11 @@ pair is used. A changed filter, grouping argument, result expression,
 sort or sharing pattern can leave the answer `UNKNOWN`. For a whole
 logical result, pass its Initial archive as both the first argument
 and `--observation`. No table exports, solver or running YDB are needed.
-Use `verify` for the stricter check across independent schedules.
+Use `verify --explicit-rows` at a small bound for the stricter binary64
+check across independent schedules. An ordinary structural proof can
+establish [outcome equality](../contracts/THEOREM.md#reading-a-binary64-verdict)
+by proving that the choices correspond. That proof needs no extra
+schedule premise.
 
 ### Understanding an AVG rounding example
 

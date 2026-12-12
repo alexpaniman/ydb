@@ -59,9 +59,28 @@ suppresses the whole tuple. Complete execution pairs compare their slots directl
 before the language quantifiers bind the whole joint choice vector. Streaming partial results, effects and
 cross-result relational bindings are outside this manifest contract.
 
-`semantic_mode: "binary64_uf_universal_v1"` selects a different, sufficient
-obligation: both languages must be nonempty and **every enabled initial/final
-schedule pair must agree**. Binary64 arithmetic uses shared primitive
+### Reading a binary64 verdict
+
+The binary64 input mode selects how the verifier interprets values.
+The proof obligation depends on whether the proof uses a structural
+correspondence or compares executions directly.
+
+A structural proof may establish equality of the possible outcomes by
+matching choices. For example, an unchanged AVG can admit two different
+rounded means. Each execution has a matching execution of the other
+plan, even though independently chosen orders can disagree. A common
+terminal sort can match peer choices in the same way. Such proofs
+report `proof_obligation: "outcome_language_equality"` and record the
+input mode in `input_semantic_mode`. A proof chain inherits this claim
+if any link needs it. Every other link must establish at least equality
+over the same inputs and observation. The structural argument must
+justify the correspondence itself. Equality of two over-approximated
+sets of results would be insufficient.
+
+For the explicit row comparison, `semantic_mode: "binary64_uf_universal_v1"`
+selects a stronger sufficient obligation. Both languages must be nonempty
+and **every enabled initial/final schedule pair must agree**.
+Binary64 arithmetic uses shared primitive
 uninterpreted functions with explicit state transitions, and visitation/flush
 schedules conservatively include runtime executions. This stronger check avoids
 mistaking equality of two enlarged abstract languages for runtime equivalence.
@@ -84,8 +103,9 @@ and conversely. This quantifies over complete results with all aggregate
 values observed together. The command records the original mode as
 `input_semantic_mode` and reports at most `VERIFIED_BOUNDED_CONDITIONAL`.
 The [schedule premise](../TRUSTED_CORE.md#matching-logical-reduction-schedules)
-requires separate justification for a particular runtime. The ordinary
-binary64 obligation above still compares every pair of schedules.
+requires separate justification for a particular runtime. To check
+independent schedules on a captured binary64 pair, use
+[`verify --explicit-rows`](../README.md#cross-check-a-structural-proof-with-z3).
 
 The canonical formula is retained as one grouped mismatch assertion. The
 ordinary solver schedule first gives that check at most three quarters of the
