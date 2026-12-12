@@ -31,6 +31,9 @@ class MismatchBranch:
     scalar_guard_side: str | None = None
     witness_error_side: str | None = None
     logical_guard_node: str | None = None
+    # A matched failure is now a query error. Only unused failures are
+    # excluded, so this cannot serve as a premise that all counts are safe.
+    matched_guard_node: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

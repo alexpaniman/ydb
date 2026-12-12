@@ -138,5 +138,6 @@ def demanded_error(
     # Do not let a conditional congruence assume a total producer from
     # discharging just the unused-key exclusion.
     exclusions[index] = replace(guard, predicate=smt.and_(guard.predicate, smt.not_(demanded)),
-                                logical_guard_node=None, domain_reason="an unprobed scalar group may fail cardinality")
+                                logical_guard_node=None, matched_guard_node=guard.logical_guard_node,
+                                domain_reason="an unprobed scalar group may fail cardinality")
     return RelationFamily(tuple(replace(o, error=smt.or_(o.error, demanded)) for o in result.outcomes))

@@ -6,11 +6,11 @@ import unittest
 
 from native_adapter.scalar_demand import _search, find_demand_input
 from native_adapter.scalar_timing import verify_timing
-from rbo_verifier import verify
+from rbo_verifier import guard_probe, verify
 from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, OuterBind, Plan, Project, Projection,
-    ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput, Table,
+    ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table,
 )
 from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
 
@@ -111,9 +111,20 @@ class KeyedScalarTests(unittest.TestCase):
         self.assertTrue(proves(*pair(nullable=True, gate=gate)))
         self.assertFalse(proves(*pair(nullable=True, gate=gate, null_safe=True)))
 
+    def test_returned_prefix_does_not_demand_every_output_value(self):
+        left, right = pair(output=True)
+
+        def prefix(s):
+            sort = Sort("sorted", s.plan.root, (SortOrder("answer", True, True),), ONE, "undefined")
+            return replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, sort), root=sort.id))
+
+        originals = prefix(left), prefix(right)
+        self.assertFalse(keyed_scalar_equivalent(ValidatedPlan(left), ValidatedPlan(right), 2, originals))
+
     def test_independent_gate_requires_matching_key_and_threshold(self):
         three = Expr("literal", result_type="Int64", nullable=False, value=3)
         gate = Expr("lt", (col("p"), three))
+
         def restrict(plan, value):
             pred = plan.plan.node_map()["body"].predicate
             fallback = Expr("if_present", (col("k"), Expr("bound", depth=0), three), result_type="Int64", nullable=False)
@@ -132,6 +143,49 @@ class KeyedScalarTests(unittest.TestCase):
             report = verify_timing(left, right, left, 10**18, None, 5000, 5000, "consumer")
             self.assertEqual(report["status"], "VERIFIED_BOUNDED_CONDITIONAL")
             self.assertEqual(report["proof_method"], "keyed_scalar_demand_congruence")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_removed_domain_still_checks_the_unprobed_failure(self):
+        bound = 10**18
+        _, before = pair()
+        _, after = pair(domain=False)
+        probe = guard_probe.prepare(before, after, before, bound, 5000)
+        self.assertIsNotNone(probe)
+        for branch in probe.problem.soundness_exclusions:
+            self.assertIsNone(branch.logical_guard_node)
+            self.assertEqual(branch.matched_guard_node, "checked")
+        report = guard_probe.check(probe, SOLVER, bound, 5000)
+        self.assertEqual(report["status"], "UNKNOWN")
+        self.assertNotIn("proof_method", report)
+        self.assertEqual(report["in_domain_proof_method"], "logical_guarded_congruence")
+        witness = report["guard_example"]["witness"]
+        self.assertEqual(len(witness["T"]), 2)
+        key, other = (r["k"] for r in witness["T"])
+        self.assertEqual(key, other)
+        self.assertEqual(witness["P"], [])
+        self.assertIsNone(guard_probe.prepare(before, after, before, 2**64, 5000))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_wider_probe_requires_full_producer_exclusion(self):
+        gate = Expr("exists", (col("z"),))
+        before, after = pair(domain=False, gate=gate)
+        tables = before.tables
+        p, z = tables[0].columns
+        nullable = (replace(tables[0], columns=(p, replace(z, nullable=True))), tables[1])
+        left, right = (replace(s, tables=nullable) for s in (before, after))
+        probe = guard_probe.prepare(left, right, left, 10**18, 5000)
+        self.assertIsNotNone(probe)
+        branch, = probe.problem.soundness_exclusions
+        self.assertEqual(branch.logical_guard_node, "checked")
+        self.assertEqual(guard_probe.check(probe, SOLVER, 10**18, 5000)["status"], "UNKNOWN")
+
+        # A required comparison transfers a matched failure to the error
+        # channel. Dropping its filter could now change that channel.
+        gate = Expr("lt", (col("z"), Expr("literal", result_type="Int64", nullable=False, value=3)))
+        before, after = pair(domain=False, gate=gate)
+        self.assertIsNone(guard_probe.prepare(before, after, before, 10**18, 5000))
+        changed = change(right, "attach", keys=(JoinKey("z", "k"),))
+        self.assertIsNone(guard_probe.prepare(left, changed, left, 10**18, 5000))
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_good_group_cannot_demand_an_unrelated_bad_group(self):
