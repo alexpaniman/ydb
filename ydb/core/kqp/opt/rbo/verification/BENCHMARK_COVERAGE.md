@@ -124,6 +124,12 @@ single-CPU workers. At one million rows only TPC-DS Q84 filter pushdown
 exceeded the row model. At 10¹⁸, nine stages exceeded it. The other
 open stages reached a scalar guard or an arithmetic exclusion.
 
+On `0b747b0c8df`, all 886 stages at one million rows have a proof, a
+counterexample or an explicit reason for an inconclusive result. At
+10¹⁸ the row construction limit still blocks six stages and three whole
+logical slots in TPC-DS Q25, Q54 and Q77. The 21 other inconclusive
+stages at this bound have a scalar, arithmetic or text condition.
+
 In alternating runs against `178a9014c53`, Q58 went from 2.38 to 1.11
 seconds at two rows and from 1.77 to 1.11 seconds at 10¹⁸. Each figure
 is the median of four fresh processes on one CPU, including startup.
@@ -183,6 +189,34 @@ pair="$corpus/cases/tpcds-q17-r0-s0-push-filters-before-inlining"
 python3 -m native_adapter verify-moment-inputs "$pair/before.json" "$pair/after.json" \
   --observation "$pair/observation.json" --rows 2
 ```
+
+### TPC-DS Q84 and evaluation of discarded names
+
+The [logical Concat proof](native_adapter/README.md#checking-concatenated-lengths-on-eligible-rows)
+compares the two original roots, including their selectors. At two rows
+per table this replaces a chain of five rewrite proofs with one direct
+proof for the whole logical result. Both the whole result and filter
+pushdown prove through ten rows per table.
+
+The same comparisons prove with at most ten customers, eleven store
+returns and 10¹⁸ rows in each of the other four tables. Even if the joins
+produce 110 rows, the other nine customers can fill only 99 positions.
+The first 100 must include every eligible customer's name. With eleven
+customers and ten returns, all 100 positions can come from the other
+ten customers. These cases agree with the [native evaluation traces](FINDINGS.md#a-discarded-customer-name-can-raise-an-error-in-a-generated-q84-variant).
+Across 220 checks on the two pairs with varying customer and return caps,
+88 proved directly and 132 required the byte condition. Each result
+matched the independent test that the other customers can fill fewer
+than 100 positions.
+
+At 10¹⁸ rows without table caps, the verifier reports `UNKNOWN` and the
+condition on the total byte length of each eligible name. A local
+100,000-row TPC-DS customer export with the captured column header
+had a maximum of 24 bytes including the separator. Both comparisons
+proved for this export with arbitrary data in the other five tables
+within the bound. The size-only check also sufficed. The export with
+header had 13,214,443 bytes and SHA-256
+`a3eb0402dee7a7a718dec98a16d63176e166189227df12adf5ba69c4c7d657c7`.
 
 ### ClickBench Q10 at the rounding boundary
 
