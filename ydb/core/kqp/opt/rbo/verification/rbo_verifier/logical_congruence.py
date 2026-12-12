@@ -1750,7 +1750,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 order = tuple((source.columns[k.column], k.ascending, k.nulls_first, k.comparison) for k in expr.order_by or ())
                 argument = source.columns[expr.window_input] if expr.window_input is not None else None
                 whole_partition = expr.kind in {"window_sum", "window_avg"}
-                if before_evaluation and not whole_partition and source.max_rows >= 1 << 64:
+                # Rank and row numbers restart in each partition. Even a
+                # large join can have a small bound once these keys are fixed.
+                if (before_evaluation and not whole_partition and source.max_rows >= 1 << 64
+                        and joined_row_bound(source, partition) >= 1 << 64):
                     raise _OutsideAlgebra
                 if before_evaluation and expr.kind in {"window_sum", "window_avg", "window_rows_sum"}:
                     # A partition consumes a subset of the input bag. Group
@@ -1843,12 +1846,22 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                         if (a.type == b.type and a.type in _TRANSITIVE_TYPES
                                 and (not a.nullable or not b.nullable or pair[0] in present or pair[1] in present)):
                             return call(Expr("eq"), pair)
-                    return intern(("not distinct", *sorted(pair)))
+                    # Like a null-safe filter, this fixes one side given
+                    # the other without proving that either is non-NULL.
+                    key = intern(("not distinct", *sorted(pair)))
+                    null_safe_equalities[key] = pair
+                    return key
                 return call(Expr("eq"), pair)
             keys = frozenset(join_key(k) for k in node.keys)
             matches = keys | conjuncts(node.predicate, columns)
             if node.kind in {"cross", "inner"}:
-                rows = _Rows(lvars | rvars, lp | rp | matches, columns, min(decimal.INF, left.max_rows * right.max_rows))
+                maximum = min(decimal.INF, left.max_rows * right.max_rows)
+                if before_evaluation and node.keys:
+                    if unique_join_side(node, right, False):
+                        maximum = min(maximum, left.max_rows)
+                    if unique_join_side(node, left, True):
+                        maximum = min(maximum, right.max_rows)
+                rows = _Rows(lvars | rvars, lp | rp | matches, columns, maximum)
             elif node.kind in {"left_semi", "left_anti", "right_semi", "right_anti"}:
                 outer, inner = (left, right) if node.kind.startswith("left") else (right, left)
                 retains = exists(inner, matches)

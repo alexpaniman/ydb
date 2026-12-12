@@ -1562,6 +1562,72 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assert_agrees_with_rows(snap, parse_snapshot(raw), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_rank_after_a_null_safe_group_lookup(self):
+        raw = rank_spec(rank_count=1)
+        raw["schema"]["tables"][0]["columns"][0]["nullable"] = True
+        base = parse_snapshot(raw)
+        rows, rank = base.plan.nodes
+        table = Table("keys", (Column("k", "Int64", True),), ())
+        keys = Scan("keys", table.name, (ScanColumn("k", "k"),), None, None)
+        group = Aggregate("groups", keys.id, ("k",), (), "undefined", False)
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        join = Join("match", rows.id, group.id, "inner", (JoinKey("id", "k", True),), true)
+
+        def plan(match):
+            nodes = (rows, keys, group, match, replace(rank, input=match.id))
+            return replace(base, tables=(*base.tables, table), plan=replace(base.plan, nodes=nodes))
+
+        before = plan(join)
+        after = plan(replace(join, left=group.id, right=rows.id, keys=(JoinKey("k", "id", True),)))
+        a, b = map(ValidatedPlan, (before, after))
+        for bound, expected in ((2**64 - 1, "bag"), (2**64, None)):
+            self.assertEqual(proven_observation(before, after, before_evaluation=True, row_bound=bound,
+                                                schemas=(a.schemas, b.schemas)), expected)
+        for other, expected in ((after, "VERIFIED_BOUNDED"),
+                                (plan(replace(join, keys=(JoinKey("id", "k"),))), "COUNTEREXAMPLE")):
+            raw = build_logical_kernel_problem_for_tests(before, other, 2, 10000)
+            self.assertIsNone(raw.proof_method)
+            self.assertEqual(solve(raw, SOLVER, 2, 10000).status, expected)
+
+    def test_rank_capacity_depends_on_partition_multiplicity(self):
+        raw = rank_spec(rank_count=1)
+        raw["schema"]["tables"][0]["columns"][0]["nullable"] = True
+        base = parse_snapshot(raw)
+        rows, rank = base.plan.nodes
+        table = Table("copies", (Column("k", "Int64", True),), ())
+        copies = Scan("copies", table.name, (ScanColumn("k", "k"),), None, None)
+        cross = Join("pairs", rows.id, copies.id, "cross", (),
+                     Expr("literal", result_type="Bool", nullable=False, value=True))
+        # The entire cross product may exceed Uint64. Each partition
+        # fits only if even the NULL id can occur on at most one row.
+        for distinct, partition, expected in ((False, ("id",), "bag"), (True, ("id",), None), (False, (), None)):
+            key = UniqueKey(("id",), distinct)
+            tables = (replace(base.tables[0], unique_keys=(key,)), table)
+            *aliases, result = rank.columns
+            result = replace(result, expression=replace(result.expression, partition_by=partition))
+            window = replace(rank, input=cross.id, columns=(*aliases, result))
+            plan = replace(base.plan, nodes=(rows, copies, cross, window))
+            v = ValidatedPlan(replace(base, tables=tables, plan=plan))
+            self.assertEqual(proven_observation(v.snapshot, v.snapshot, before_evaluation=True, row_bound=10**18,
+                                                schemas=(v.schemas, v.schemas)), expected)
+
+    def test_null_safe_join_fixes_part_of_a_composite_key_without_proving_presence(self):
+        base = _snapshot(unique=False)
+        left, right, join = base.plan.nodes
+        right = replace(right, columns=(*right.columns, ScanColumn("t", "R.t")))
+        for null_safe, distinct, maximum in ((True, False, 1), (True, True, 17), (False, True, 1)):
+            columns = (Column("k", "Int64", True), Column("t", "Int64", False))
+            key = UniqueKey(("k", "t"), distinct)
+            tables = (base.tables[0], Table("R", columns, (key,)))
+            match = replace(join, keys=(JoinKey("L.k", "R.k", null_safe),))
+            plan = replace(base.plan, nodes=(left, right, match))
+            v = ValidatedPlan(replace(base, tables=tables, plan=plan))
+            # Fixing a left key alone can still match multiple right rows.
+            self.assertEqual(input_cardinality_bound(v.snapshot, match.id, 17, v.schemas), 17**2)
+            self.assertEqual(input_cardinality_bound(v.snapshot, match.id, 17, v.schemas,
+                                                     group_columns=("L.k", "R.t")), 17 * maximum)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_partitioned_decimal_sum_keeps_its_partition(self):
         raw = window_sum_spec()
         raw["schema"]["tables"][0]["columns"][1].update(type="String", nullable=True)
