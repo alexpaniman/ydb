@@ -46,7 +46,7 @@ def _problem(script, left, right, *, mode=None, excluded=False):
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class ScheduleProofTest(unittest.TestCase):
     def compare_exact(self, problem, expected, *, proved):
-        canonical = replace(problem, sufficient_proof=(), preferred_branches=None)
+        canonical = replace(problem, sufficient_proofs=(), preferred_branches=None)
         self.assertEqual(problem.formula(), canonical.formula())
         self.assertEqual(verify.query_solver(canonical, SOLVER, timeout_ms=5000).status, expected)
         result = verify.query_solver(problem, SOLVER, timeout_ms=5000)
@@ -58,7 +58,7 @@ class ScheduleProofTest(unittest.TestCase):
             with self.subTest(left=left, right=right):
                 script = smt.Script()
                 item = _problem(script, _choices(script, left), _choices(script, right))
-                self.assertEqual([b.name for b in item.sufficient_proof],
+                self.assertEqual([b.name for b in item.sufficient_proofs[0].checks],
                                  ["matched_schedules_differ", "candidate_schedule_disabled"])
                 equal = left == right and bool(left)
                 self.compare_exact(item, "unsat" if equal else "sat", proved=equal and 0 in left)
@@ -95,12 +95,12 @@ class ScheduleProofTest(unittest.TestCase):
     def test_range_mismatch_binary64_and_model_exclusions(self):
         script = smt.Script()
         different = _problem(script, _choices(script, (0, 1)), _choices(script, (0, 1, 2), bound=3))
-        self.assertNotIn("matched_schedules_differ", [b.name for b in different.sufficient_proof])
+        self.assertNotIn("matched_schedules_differ", [b.name for p in different.sufficient_proofs for b in p.checks])
         self.compare_exact(different, "sat", proved=False)
         script = smt.Script()
         binary = _problem(script, _choices(script, (0, 1)), _choices(script, (0, 1)),
                           mode=floating.SEMANTIC_MODE)
-        self.assertFalse(binary.sufficient_proof)
+        self.assertFalse(binary.sufficient_proofs)
         self.assertIn("schedule_pair_0_0_differs", [b.name for b in binary.mismatch_branches])
         script = smt.Script()
         excluded = _problem(script, _choices(script, (0, 1)), _choices(script, (0, 1)), excluded=True)
@@ -130,7 +130,7 @@ class ScheduleProofTest(unittest.TestCase):
         self.assertEqual(result.status, "unsat")
         self.assertIsNone(ordinal_proof.aligned_sequences(left, replace(right, ordinals=None), scalar))
 
-    def test_different_slot_layouts_fall_back_to_the_same_sequence_language(self):
+    def test_different_slot_layouts_can_still_prove_agreement_of_every_pair(self):
         script = smt.Script()
         rows = tuple(relation.Row(smt.TRUE, {"x": Value("Int64", smt.FALSE, smt.int_value(i))})
                      for i in range(3))
@@ -141,8 +141,10 @@ class ScheduleProofTest(unittest.TestCase):
             pair.append(relation.sort_family(family, (SortOrder("x", True, False),), script,
                                              "by x", encoding="ordinals"))
         item = _problem(script, *pair)
-        self.assertEqual(item.sufficient_proof[0].name, "matched_schedules_differ")
-        self.compare_exact(item, "unsat", proved=False)
+        self.assertEqual([p.checks[0].name for p in item.sufficient_proofs],
+                         ["matched_schedules_differ", "some_schedule_pair_differs"])
+        self.compare_exact(replace(item, sufficient_proofs=item.sufficient_proofs[:1]), "unsat", proved=False)
+        self.compare_exact(item, "unsat", proved=True)
 
     def test_sort_candidate_handles_ties_nulls_and_absent_slots(self):
         script = smt.Script()
@@ -156,6 +158,6 @@ class ScheduleProofTest(unittest.TestCase):
         pair = [relation.sort_family(family, (SortOrder("key", False, True),), script, name,
                                      encoding="ordinals") for name in ("left", "right")]
         item = _problem(script, *pair)
-        self.assertEqual(item.sufficient_proof[0].name, "matched_schedules_differ")
+        self.assertEqual(item.sufficient_proofs[0].checks[0].name, "matched_schedules_differ")
         result = verify.query_solver(item, SOLVER, timeout_ms=5000)
         self.assertEqual((result.status, result.phase), ("unsat", "all_schedules"))
