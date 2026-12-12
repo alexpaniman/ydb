@@ -700,13 +700,19 @@ bag, grouping keys, argument expression, function and integer type.
 Source checks evaluate these conditions against the left boundary.
 The ordinary transformation check introduces no aggregate premises.
 
+In an inner join, a complete unique key on one side permits at most
+one match per row of the other side. This applies in either direction
+and includes keys created by GROUP BY. Fixing a field on one side of a
+NULL-safe comparison fixes the other field to the same value, possibly
+NULL. A unique key that allows repeated NULLs needs separate evidence
+that every component is present. Ordinary equality supplies this evidence.
+
 When the lookup side can match at most one row, a left or right outer join
 preserves each occurrence of the other side. Lookup columns depend on the
 complete lookup relation and match predicate. Fixing a single preserved row
 also fixes the lookup columns used in subsequent joins. If the preserved side is unique
 instead, the total matched and unmatched output is bounded by the sum of the
-two input sizes. A unique key
-that permits repeated NULLs requires a present match on each component.
+two input sizes.
 Each output row of a group or union can determine a unique dimension match.
 Decimal SUM and
 AVG use the resulting bound and the maximum finite argument magnitude to
@@ -838,8 +844,11 @@ predecessors using bounded ordinal choices. A unique key covered by the
 partition and sort fields eliminates the choices. Without any keys the
 native chain consumes its incoming order, so the row encoder requires a
 known sequence or a singleton. The algebraic proof checks the input bag,
-partition fields, order keys, choice site and Uint64 headroom. It requires a
-partition or sort key. A physical-stage ROW_NUMBER needs a separate routing
+partition fields, order keys, choice site and Uint64 headroom. For Rank
+and ROW_NUMBER the verifier can bound a single partition by fixing its
+keys, including the NULL group. An empty partition key list still requires
+the entire input to fit. ROW_NUMBER requires a partition or sort key.
+A physical-stage ROW_NUMBER needs a separate routing
 and visitation proof.
 
 For a logical dependent join, each present outer row invokes the body once.
