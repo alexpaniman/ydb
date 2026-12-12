@@ -85,20 +85,21 @@ proof that accounts for integral AVG and sample deviation rounding.
 | Per-table bound | Stage proofs | Counterexamples | Inconclusive or unsupported |
 |---|---:|---:|---:|
 | 2 | 875 | 3 | 8 |
-| 3 | 865 | 3 | 18 |
-| 10 | 859 | 3 | 24 |
-| One million | 856 | 3 | 27 |
-| 10¹⁸ | 844 | 3 | 39 |
+| 3 | 867 | 3 | 16 |
+| 10 | 861 | 3 | 22 |
+| One million | 858 | 3 | 25 |
+| 10¹⁸ | 846 | 3 | 37 |
 
-For the intermediate bounds we reused the 844 proofs at 10¹⁸ and the
+For the intermediate bounds we reused the 846 proofs at 10¹⁸ and the
 three replayed two-row witnesses. The verifier checked the remaining
-39 pairs directly and cross-checked all eight new large-bound proofs
-at each bound. These runs allowed 60 seconds each for construction and
-solving, 240 seconds wall time and scalar witness search. At three rows,
-11 cases reached integral AVG rounding exclusions and seven reached
+37 pairs directly and cross-checked the ten large-bound proofs added
+since `aa961a36af2` at each bound. These runs allowed 60 seconds each
+for construction and solving, 240 seconds wall time and scalar witness
+search. At three rows,
+nine cases reached integral AVG rounding exclusions and seven reached
 scalar cardinality guards. At ten rows there were ten AVG exclusions,
-five scalar guards, three construction timeouts, two solver timeouts
-and four unsupported model sizes.
+five scalar guards, three construction timeouts and four unsupported
+model sizes.
 
 Q58 also proves from Initial to the last logical plan, without a calendar
 constraint or intermediate captures. Its proof covers the original
@@ -114,13 +115,38 @@ The sum of medians for seven controls changed by less than one percent
 at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
 with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
 
+### Correlated EXISTS under OR
+
+Verifier `818a38129a0` proves IN/EXISTS inlining and decorrelation in
+TPC-DS Q10 and Q35 by comparing the [distinct lookup keys](TRUSTED_CORE.md)
+that supply a TRUE marker. All four stages moved from SMT to
+`logical_bag_congruence` at two rows. Only ClickBench Q10 shared subtree
+expansion and TPC-DS Q14's first result in logical rewrites I still
+use the general SMT row model for a two-row proof.
+
+Both Q10 proofs cover 10¹⁸ rows per table. Q35 now proves both stages
+at three rows. The joins preserve the customer row bound and every AVG
+input is itself a grouping key. At most three copies of the same value
+have one possible rounded sum. At ten rows the verifier still cannot
+rule out different sums. At 10¹⁸ TPC-DS has 611 stage proofs, three
+counterexamples and 35 open stages. Whole-plan outcomes did not change.
+
+Across the four stages the sum of median times fell from 11.60 seconds
+on `1133c4cefaa` to 7.45 seconds. Each median covers four fresh processes
+at two rows, alternating revisions on one CPU and including startup.
+The explicit SMT row model independently verified all four comparisons
+below the matching terminal sorts and limits. Adding FALSE to one probe's
+filter blocked all four structural proofs. The row model found differences
+on both altered Q10 comparisons and returned inconclusive results under
+binary64 abstraction on both altered Q35 comparisons.
+
 ### Split aggregates on shared inputs
 
 Verifier `609577ffbf6` adds [a logical proof for split aggregates](TRUSTED_CORE.md#logical-aggregates-split-across-union-all).
 It changed nine two-row proofs from SMT to `logical_split_aggregate_congruence`.
 All other proof methods and all 886 verdicts stayed the same. Six stages
-still need the general SMT model. All nine new proofs hold at one million
-rows per table. Eight hold at 10¹⁸. ClickBench Q10 needs a stronger bound
+still needed the general SMT model at that revision. All nine new proofs
+hold at one million rows per table. Eight hold at 10¹⁸. ClickBench Q10 needs a stronger bound
 on integral AVG rounding there.
 
 | Rewrite | Queries |
@@ -130,9 +156,9 @@ on integral AVG rounding there.
 
 At 10¹⁸ the existing intermediate captures now connect Initial to the last
 logical plan for TPC-DS Q16, Q28, Q94, Q95 and ClickBench Q23. These five
-new whole-query proofs use `native_pair_chain`. At that bound TPC-DS
-has 609 stage proofs, three counterexamples and 37 open stages. TPC-H
-proves 120 of 120 and ClickBench proves 115 of 117.
+new whole-query proofs use `native_pair_chain`. At that revision and bound
+TPC-DS had 609 stage proofs, three counterexamples and 37 open stages.
+TPC-H proved 120 of 120 and ClickBench proved 115 of 117.
 
 At two rows, the sum of per-case median times on the nine stages fell
 from 19.60 seconds on `5cfa7aa49f1` to 8.87 seconds. Four fresh processes
