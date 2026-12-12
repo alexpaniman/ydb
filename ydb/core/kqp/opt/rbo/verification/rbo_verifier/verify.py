@@ -498,23 +498,21 @@ def build_transformation_pair_problem(
     evaluate both original plans without plan-level proof shortcuts.
     """
     if isinstance(before, NativeWindowProgram) or isinstance(after, NativeWindowProgram):
+        if isinstance(row_bound, int) and row_bound < 0:
+            raise VerificationError("row bound must not be negative")
         if explicit_rows or boundary_observer is not None:
             raise VerificationError("native window congruence cannot evaluate explicit rows")
         if required_native_context is not None:
             raise VerificationError("window congruence cannot discharge other native obligations")
-        if not isinstance(before, NativeWindowProgram) or not isinstance(after, NativeWindowProgram):
-            raise VerificationError("changed window pipeline requires an independent proof")
-        if before.observation != observation_snapshot or after.observation != observation_snapshot:
-            raise VerificationError("window pipeline differs from the original result interface")
-        if before.steps != after.steps:
-            raise VerificationError("window inputs, kernels or observations differ after resolving aliases")
-        # A complete occurrence-preserving replay proves equality for all
-        # inputs. There is no row interpreter or decoded witness for this IR.
-        method = "native_window_congruence"
-        branch = MismatchBranch(method, smt.FALSE)
-        problem = _finish_problem(smt.Script(timeout_ms), {}, FamilyMismatch(smt.FALSE, (branch,), (branch,)),
-                                  [], before.observation.semantic_mode)
-        return replace(problem, proof_method=method, observation_kind="sequence")
+        from . import window_proof
+        try:
+            method = window_proof.proof_method(before, after, observation_snapshot, row_bound)
+        except ValueError as error:
+            raise VerificationError(str(error)) from error
+        # Replay proves equality on the requested domain. There is no
+        # row interpreter or decoded witness for this IR.
+        problem = _discharged_problem(smt.Script(timeout_ms), {}, method, before.observation.semantic_mode)
+        return replace(problem, observation_kind="sequence")
     if explicit_rows:
         if structural_only:
             raise VerificationError("a structural-only check cannot evaluate explicit rows")
@@ -1105,10 +1103,15 @@ def _native_context_problem(before, after, row_bound, timeout_ms, prover, observ
 
 
 def _certified_problem(snapshot, row_bound, script, scalar, method):
+    return _discharged_problem(script, _ProvenInputs(snapshot, row_bound, script), method, scalar.semantic_mode,
+                               parameters=scalar.parameters, list_parameters=scalar.list_parameters)
+
+
+def _discharged_problem(script, witness, method, semantic_mode, *, parameters=None, list_parameters=None):
+    """Only call after a checked structural proof has ruled out every mismatch."""
     branch = MismatchBranch(method, smt.FALSE)
-    problem = _finish_problem(script, _ProvenInputs(snapshot, row_bound, script),
-                              FamilyMismatch(smt.FALSE, (branch,), (branch,)), [], scalar.semantic_mode,
-                              parameters=scalar.parameters, list_parameters=scalar.list_parameters)
+    problem = _finish_problem(script, witness, FamilyMismatch(smt.FALSE, (branch,), (branch,)), [], semantic_mode,
+                              parameters=parameters, list_parameters=list_parameters)
     return replace(problem, proof_method=method)
 
 

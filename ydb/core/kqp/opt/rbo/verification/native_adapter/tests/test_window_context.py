@@ -1,6 +1,7 @@
 """Adversarial checks for the proof-only native window path."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import copy
 import io
 import json
 from pathlib import Path
@@ -50,7 +51,140 @@ def program(raw):
     return read_program(NativeArchive(raw))
 
 
+def partition_pair(grouped=True, function="sum"):
+    raw = pipeline()
+    root, scan, window, sort = raw["operators"]
+    frame = window["fields"]["frame"]
+    frame.update(begin="UnboundedPreceding", begin_value=0, end="UnboundedFollowing")
+    if not grouped:
+        window["fields"]["partition"] = []
+    window["fields"]["functions"][0]["function"] = function
+    source = {"0": ("Int64", False), "1": ("Int64", True), "3": ("Int64", True)}
+    values = {"2": ("Double" if function == "avg" else "Int64", True), "5": ("Int64", True)}
+    window["type"] = sort["type"] = row_type(source | values)
+    right = {"6": source["0"], "7": source["1"], "8": source["3"]}
+    raw["registry"].extend({"id": key, "alias_hex": "", "column_hex": hx("port")} for key in right)
+    after = copy.deepcopy(raw)
+    root, scan, _, sort = after["operators"]
+    rows = Fixture.op("o6", "Replicate", [scan["id"]], row_type(source), {"index": 0, "rebindings": []}, [])
+    port = Fixture.op("o7", "Replicate", [scan["id"]], row_type(right), {
+        "index": 1, "rebindings": [{"id": a, "value": b} for a, b in zip(source, right)]}, [])
+    groups = ({"8": right["8"]} if grouped else {}) | values
+    group = Fixture.op("o8", "Aggregate", ["o7"], row_type(groups), {
+        "phase": "Undefined", "keys": ["8"] if grouped else [], "distinct_all": False, "pushed_to_olap": False,
+        "traits": [{"input": "7", "output": out, "function": name, "distinct": False, "unwrap": False}
+                   for out, name in (("2", function), ("5", "max"))]}, [])
+    join = Fixture.op("o9", "Join", ["o6", "o8"], row_type(source | groups), {
+        "join_kind": "Inner" if grouped else "Cross", "predicates": [], "preserve_input_order": False,
+        "keys": [{"left": "3", "right": "8", "equal_nulls": True}] if grouped else []}, [])
+    sort["children"] = ["o9"]
+    sort["type"] = row_type(source | groups)
+    after["operators"] = [root, scan, rows, port, group, join, sort]
+    return raw, after
+
+
+class PartitionExpansionTest(unittest.TestCase):
+    def test_global_join_can_have_the_scalar_on_either_side(self):
+        before, after = partition_pair(grouped=False)
+        after["operators"][-2]["children"].reverse()
+        left, right = program(before), program(after)
+        proof = build_transformation_pair_problem(left, right, 2, observation_snapshot=left.observation)
+        self.assertEqual(proof.proof_method, "native_partition_expansion")
+
+    def test_untyped_ordinary_avg_derives_result_but_partial_state_does_not(self):
+        for grouped in (False, True):
+            before, after = partition_pair(grouped=grouped, function="avg")
+            annotated = program(after)
+            self.assertIsNotNone(annotated)
+            group = after["operators"][-3]
+            group["type"] = None
+            self.assertEqual(annotated, program(after))
+            group["fields"]["phase"] = "Intermediate"
+            self.assertIsNone(program(after))
+
+    def test_empty_global_and_nullable_grouped_inputs(self):
+        for grouped in (True, False):
+            before, after = map(program, partition_pair(grouped))
+            for bound in (0, 1, 2, 10**18):
+                with self.subTest(grouped=grouped, bound=bound):
+                    proof = build_transformation_pair_problem(before, after, bound, observation_snapshot=before.observation)
+                    self.assertEqual(proof.proof_method, "native_partition_expansion")
+
+    def test_cannot_drop_null_keys_or_change_the_partition(self):
+        for fault in ("inner", "nulls", "key", "missing", "extra", "input", "port", "function",
+                      "distinct", "unwrap", "frame", "type", "storage"):
+            with self.subTest(fault=fault):
+                before, after = partition_pair()
+                window = before["operators"][2]["fields"]
+                _, scan, rows, port, group, join, sort = after["operators"]
+                pair = join["fields"]["keys"][0]
+                trait = group["fields"]["traits"][0]
+                if fault == "inner":
+                    join["fields"]["join_kind"] = "Left"
+                elif fault == "nulls":
+                    pair["equal_nulls"] = False
+                elif fault == "key":
+                    pair["left"] = "1"
+                elif fault == "missing":
+                    join["fields"]["keys"] = []
+                elif fault == "extra":
+                    join["fields"]["keys"].append(pair)
+                elif fault == "input":
+                    trait["input"] = "8"
+                elif fault == "port":
+                    port["fields"]["rebindings"][1]["value"] = "8"
+                    port["fields"]["rebindings"][2]["value"] = "7"
+                elif fault == "function":
+                    trait["function"] = "min"
+                elif fault in ("distinct", "unwrap"):
+                    trait[fault] = True
+                elif fault == "frame":
+                    window["frame"]["end"] = "CurrentRow"
+                elif fault == "type":
+                    group["type"] = row_type({"2": ("Int64", False), "5": ("Int64", True), "8": ("Int64", True)})
+                else:
+                    scan["fields"]["storage_type"] = 2
+                left, right = program(before), program(after)
+                if right is not None:
+                    with self.assertRaises(VerificationError):
+                        build_transformation_pair_problem(left, right, 2, observation_snapshot=left.observation)
+
+    def test_integer_avg_requires_at_most_two_rows_even_when_hidden(self):
+        raw, expanded = partition_pair(function="avg")
+        for plan in (raw, expanded):
+            plan["operators"][0]["fields"]["columns"][1]["id"] = "5"
+        before, after = program(raw), program(expanded)
+        args = {"observation_snapshot": before.observation}
+        self.assertEqual(build_transformation_pair_problem(before, after, 2, **args).proof_method,
+                         "native_partition_expansion")
+        with self.assertRaisesRegex(VerificationError, "may round differently"):
+            build_transformation_pair_problem(before, after, 3, **args)
+
+    def test_decimal_and_interval_headroom_are_checked_before_discharge(self):
+        from rbo_verifier.window_proof import _check_reduction
+
+        for name, argument, signature, bound in (
+                ("sum", ("stored",), ("Decimal(22,9)", True), 10**13),
+                ("avg", ("stored",), ("Decimal(22,9)", True), 10**13),
+                ("sum", ("literal", "Interval", 1_000_000), ("Interval", False), 2),
+                ("count", ("void",), ("Void", False), 2**64 - 1)):
+            with self.subTest(name=name, signature=signature):
+                _check_reduction(name, argument, signature, bound)
+                with self.assertRaises(ValueError):
+                    _check_reduction(name, argument, signature, 2**64)
+
+
 class WindowContextTest(unittest.TestCase):
+    def test_frame_that_can_be_empty_makes_required_sum_optional(self):
+        raw = pipeline()
+        window = raw["operators"][2]["fields"]
+        window["functions"][0]["arguments"] = ["0"]
+        self.assertIsNone(program(raw))
+        window["frame"].update(begin="Following", begin_value=1, end_value=2)
+        self.assertIsNotNone(program(raw))
+        window["frame"]["begin_value"] = 0
+        self.assertIsNone(program(raw))
+
     def test_alias_proof_is_separate_from_evaluation(self):
         raw = pipeline()
         with self.assertRaises(AdapterError):

@@ -545,11 +545,21 @@ class ResultObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class NativePartitionStep:
+    """A whole-frame reduction or its one-match grouped join."""
+
+    partition: tuple
+    calls: tuple
+    # Keep the original frame and order together. None denotes a join.
+    window: tuple | None
+
+
+@dataclass(frozen=True, slots=True)
 class NativeWindowProgram:
     """Proof-only logical pipeline. Never parsed from a semantic snapshot."""
 
     observation: ResultObservation
-    steps: tuple[tuple, ...]
+    steps: tuple[tuple | NativePartitionStep, ...]
 
     @property
     def tables(self) -> tuple[Table, ...]:

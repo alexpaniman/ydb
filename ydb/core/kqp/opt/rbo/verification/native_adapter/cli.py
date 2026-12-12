@@ -10,10 +10,15 @@ from .archive import AdapterError, MAX_BYTES, load_archive, require
 from .lower import Lowerer, SCOPE, lower
 
 
-def load_for_verification(path, *, endpoint=False, observation=False, allow_native_context=False, assumed_udfs=None):
+def load_for_verification(path, *, endpoint=False, observation=False, allow_native_context=False, assumed_udfs=None,
+                          window_program=False):
     from rbo_verifier.ir import SnapshotError
     try:
         archive, digest = load_archive(path, with_digest=True)
+        if window_program:
+            from .window_context import read_program
+            require(allow_native_context and not endpoint and not assumed_udfs, "expected logical window context")
+            return read_program(archive), digest
         lowerer = Lowerer(archive, endpoint=endpoint, assumed_udfs=assumed_udfs)
         if observation:
             try:

@@ -2,7 +2,7 @@
 
 from rbo_verifier import decimal
 from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
-from rbo_verifier.types import sum_result_type
+from rbo_verifier.types import INTEGER_TYPES, is_decimal_type, sum_result_type
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
 from .scalars import Scalar, _just
@@ -181,6 +181,11 @@ def infer_row(node, sources, registry):
             source_type, nullable = sources[0][trait["input"]]
             if name == "count":
                 signature = ("Uint64", False)
+            elif name == "avg":
+                require(fields["phase"] == "Undefined" and trait["unwrap"] is False and trait["distinct"] is False
+                        and (source_type in INTEGER_TYPES or is_decimal_type(source_type)),
+                        "untyped avg needs an ordinary logical integer or Decimal input")
+                signature = ("Double" if source_type in INTEGER_TYPES else source_type, nullable or not fields["keys"])
             elif name == "sum":
                 # Final SUM can merge partial COUNTs, with a different
                 # empty-input rule. Only infer the original logical SUM.

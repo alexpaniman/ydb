@@ -61,6 +61,7 @@ PY_SRCS(
     rbo_verifier/verify.py
     rbo_verifier/window.py
     rbo_verifier/window_admission.py
+    rbo_verifier/window_proof.py
 )
 
 END()
