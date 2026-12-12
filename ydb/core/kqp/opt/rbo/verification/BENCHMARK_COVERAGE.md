@@ -24,6 +24,114 @@ that necessarily pass through the verifier.
 Render the replacement table with `python3 benchmark_ut/render_policy.py` from
 this directory; use `--check` to check this document without writing it.
 
+## Offline stage release
+
+The **New RBO verifier v1** archives contain the frozen native stage
+corpus, whole plans and per-case results. The exact exporter source
+revision is unconfirmed. The release checker pins the manifest and
+reference by SHA-256, including the Initial observation for every pair.
+The archive checksums are recorded below in `sha256sum` format.
+
+```text
+b9680a0bba339d9522a6e8ab78861eb80a55eeb15ab4efbd7e7a5a1363b9e841  rbo-logical-stages.tar.gz
+65e2df8964ffe0a482bfb4a360b322cd4594d274e9b9785179d64c1562f07f67  rbo-whole-plans.tar.gz
+```
+
+Extract `rbo-logical-stages.tar.gz` and run from the repository root on Linux
+with an existing Z3 executable. Use a fresh output directory for each run.
+
+```bash
+export PYTHONPATH="$PWD/ydb/core/kqp/opt/rbo/verification"
+corpus=/path/to/rbo-logical-stages
+solver=/path/to/z3
+python3 -m offline run "$corpus" --output stage-run --solver "$solver" \
+  --rows 2 --solver-ms 60000 --construction-ms 60000 --wall-seconds 240 \
+  --search-scalar-witness
+python3 "$PYTHONPATH/benchmark_ut/check_stage_release.py" "$corpus" stage-run
+```
+
+The expected exit code from `offline run` is 1 because three cases differ
+and eleven are inconclusive. The checker returns 0 for an exact match.
+It accepts one complete run or disjoint runs covering the full set with
+the same settings, verifier, Python and solver. It checks case identities,
+the original observation and both plan hashes, bounds and verdicts. Every
+proof needs a method, every counterexample needs decoded rows, and every
+known inconclusive result needs its recorded reason. A timeout on one of
+the eleven open cases counts as a difference.
+
+The two-row release on verifier `0dd62fea517` and Z3 4.16.0 reproduced all
+886 verdicts. Of 872 proofs, 838 used structural methods and 34 used
+general SMT. The median time per case including interpreter startup was
+0.97 seconds and the 95th percentile was 2.09 seconds on this run. Three
+Q54 cases took 61–64 seconds each. The release used twelve disjoint
+single-CPU runs. Each stage can include multiple rule applications.
+
+| Suite | Changed stages | Proved | Counterexamples | Inconclusive |
+|---|---:|---:|---:|---:|
+| TPC-H | 120 | 120 | 0 | 0 |
+| ClickBench | 117 | 117 | 0 | 0 |
+| TPC-DS | 649 | 635 | 3 | 11 |
+
+All three [success-versus-error witnesses](FINDINGS.md#tpc-ds-q6-q14-and-q54-can-raise-a-scalar-error-with-empty-sales-tables)
+occur at `Push filters before inlining` in TPC-DS Q6, Q14's second result
+and Q54. The eleven other comparisons below are separate obligations.
+
+| TPC-DS result | Inconclusive stages | Cause |
+|---|---|---|
+| Q6 | Inline scalar subplans, Logical rewrites I | A scalar may return multiple rows. The checker cannot establish that both plans must evaluate it on the same inputs. |
+| Q14, second result | Inline scalar subplans, Inline in/exists subplans, Logical rewrites I | Same scalar error obligation |
+| Q54 | Inline scalar subplans, Logical rewrites I | Same scalar error obligation |
+| Q58 | Inline scalar subplans, Inline in/exists subplans, Logical rewrites I | Same scalar error obligation |
+| Q17 | Push filters before inlining | Regrouping integral AVG partial sums can change binary64 rounding. |
+
+At one million rows per table, 825 stages proved. At 10¹⁸, 814 proved.
+The three witnesses reproduced at both bounds. The remaining 58 and 69
+checks respectively exceeded the supported model. The two-row release
+counts only the outcomes at that bound.
+
+### Whole-query baselines
+
+The companion `rbo-whole-plans.tar.gz` archive contains 386 queries. For
+logical comparisons each of the 389 result slots must prove for its query
+to count. The physical comparison checks the buffered results together.
+The logical and physical checks use their own Initial captures.
+
+| Comparison | Two rows | One million rows | 10¹⁸ rows |
+|---|---:|---:|---:|
+| Initial to last logical stage, original direct baseline | 367 | — | 354 |
+| Same direct comparison with a 45-second solver budget | 375 | — | 354 |
+| Logical comparison with saved intermediates available | 381 | — | 364 |
+| Initial to routed Final | — | 372 | 364 |
+
+The original two-row direct comparison allowed 4.5 seconds of solver
+time. With 45 seconds, TPC-DS Q12, Q20, Q27, Q28, Q53, Q63, Q89 and Q98
+also proved. Providing intermediate plans for 154 slots added Q5, Q18,
+Q22, Q77, Q80 and Q84 at two rows. At 10¹⁸ the ten additional logical
+proofs cover Q5, Q12, Q18, Q20, Q23's second slot, Q53, Q63, Q80, Q89
+and Q98. These proofs require a continuous chain of matching archive
+hashes. Each link uses the same original observation and input domain.
+The checker reports a counterexample for the complete comparison only
+when the endpoints themselves differ.
+
+At two rows, six logical slots in five TPC-DS queries remain inconclusive.
+Q6, Q54, Q58 and the second result of Q14 with spilling reach a scalar
+cardinality guard. The first result of that Q14 capture reached the solver
+deadline. Q17 still needs an argument about integral AVG rounding.
+
+To replay Q20 through the captured intermediates, extract the companion
+archive and use the same environment as above.
+
+```bash
+plans=/path/to/rbo-whole-plans
+python3 -m offline run "$plans/logical" --output q20-run --case tpcds-q20-s0 \
+  --rows 1000000000000000000 --solver "$solver" --solver-ms 45000 \
+  --construction-ms 60000 --wall-seconds 240
+```
+
+Omit `--case` for the whole logical set. Each archive includes a replay
+guide, per-case baselines and the release verdicts. The original direct
+comparison is described in the [logical boundary report](FINDINGS.md#fixed-benchmark-boundary-before-physical-rewrites).
+
 ## Additional analytical corpora
 
 `ClickBenchExploratory` runs the repository's 43 YQL adaptations of

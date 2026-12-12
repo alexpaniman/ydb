@@ -22,6 +22,33 @@ For a local visual walkthrough, open the standalone
 [RBO Observatory](../verification_explorer/README.md): saved plan graphs,
 operator inspection and counterexample traces, outside the proof-producing code.
 
+## Check a captured rule change
+
+From the repository root, supply the two native structures for the same
+result slot and its original Initial archive. The Initial plan determines
+whether the client observes a bag or a sequence. Use it as `before.json`
+as well when checking the first rewrite.
+
+```bash
+PYTHONPATH=ydb/core/kqp/opt/rbo/verification \
+python3 -m native_adapter verify before.json after.json --observation initial.json \
+  --rows 2 --solver /path/to/z3 --search-scalar-witness
+```
+
+The JSON verdict identifies the compared archives and the row cap per base
+table. `VERIFIED_BOUNDED` reports a `proof_method`. For `smt` the solver ruled
+out a mismatch in the bounded model. Other methods name the structural
+argument or reduction used. `COUNTEREXAMPLE` reports input rows in `witness`
+when the solver supplies a model. `UNKNOWN` and `UNSUPPORTED` give a reason
+and leave the rewrite open. Check the semantic mode and any input restrictions
+before applying a result. A comparison covers the change between its two
+snapshots, which may contain several rule applications.
+
+See the [frozen stage replay](BENCHMARK_COVERAGE.md#offline-stage-release)
+for the reference inputs and expected results, and the
+[native adapter](native_adapter/README.md) for whole-query captures and
+multiple row bounds.
+
 ## Develop from exports
 
 The normal development loop uses saved exports and source Python. It does not
