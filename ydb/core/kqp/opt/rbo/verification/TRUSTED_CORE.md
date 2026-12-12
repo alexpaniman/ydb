@@ -38,6 +38,54 @@ If the rule needs checks performed by the row evaluator, add it to
 The [solver protocol](rbo_verifier/verify.py) must still rule out every
 domain exclusion before reporting a bounded proof.
 
+### Auditing predicate and lookup proofs
+
+The [predicate facts](rbo_verifier/predicate_facts.py) describe expressions
+in a single signature. An equality becomes a constraint only within the
+conjunction that requires it to be TRUE. An ordinary equality on like
+integer keys establishes that both keys are present. On those rows,
+`COALESCE(k, default)` returns `k`. A NULL-safe equality admits two NULLs
+and cannot justify that substitution. After projecting a filter through a
+group, every input in the group must give the same answer. A global group
+can exist even on empty input, so it admits no such movement. At an outer
+join only the preserved side retains its original values on a miss.
+
+For [correlated lookups](rbo_verifier/subquery_congruence.py), check that
+every TRUE branch fixes every parameter to the same inner column. Retain
+the substituted equality `k = k` to reject NULL keys. Grouping by the full
+tuple then allows one lookup per distinct parameter tuple. For `IN`, keep
+the separate record of whether the group contains a NULL member. A missing
+group is empty and a lookup in an empty set is false even for a NULL needle.
+
+For an [ordered scalar](rbo_verifier/lateral_expansion.py), choosing one
+position per tuple can couple independent invocations. Either the returned
+value is itself a sort column or the order covers a complete scan key
+through row-preserving aliases, filters and parameter bindings. A nullable
+unique key that allows repeated NULLs is insufficient. Two tied rows with
+different payloads let repeated invocations disagree. Check the partition
+columns, rank capacity and single-position predicate before reducing the
+result with MIN. The [row tests](ut/test_lateral_expansion.py) bypass the
+structural proof and ask Z3 to distinguish deliberately incorrect forms.
+
+For [FULL JOIN reconstruction](rbo_verifier/full_join.py), start with the
+inner bag of matching pairs. The optimizer can attach each pair back to
+the original tables by ID. Both lookups must use complete, non-NULL unique
+keys of the same unfiltered scans. A missing match on the left carries a
+NULL lookup key, so strict equality cannot attach it to any right row.
+Each unmatched right row then appears exactly once. Rebuild the FULL JOIN
+with the pair filters in ON, revalidate every consumer without the extra
+pair fields, and compare the two complete bags. The [negative tests](ut/test_full_join.py)
+exercise partial keys, residual predicates and mismatched identities.
+
+### Separating row behavior from a schema change
+
+The [output contract check](rbo_verifier/output_contract.py) may add ordered
+projections to the two logical roots after a schema failure. It permits
+only an optional wrapper around a required value at the same name, position
+and base type. It keeps the original observation and reruns the comparison
+without native identity shortcuts. The CLI reports this result under
+`after_optional_lift`. It can never make the original comparison pass.
+
 ### Why two different executions can still be equivalent
 
 For a fixed database let each plan produce a set of possible observations.
