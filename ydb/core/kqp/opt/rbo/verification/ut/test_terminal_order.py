@@ -11,6 +11,12 @@ from unittest import mock
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Project, SnapshotError, Sort, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order import certify, logical_terminal
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, SortOrder
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
+    Relation, RelationError, Row, Value, ordered_slice_bag, single,
+)
+from .test_project_error import _ground
 
 
 def _col(name):
@@ -80,6 +86,38 @@ def _raw(*, staged=False, key_type="Int32", nullable=True, join_kind="inner"):
 
 def _plans(**kwargs):
     return tuple(ValidatedPlan(parse_snapshot(_raw(staged=staged, **kwargs))) for staged in (False, True))
+
+
+class OrderedSliceTest(unittest.TestCase):
+    def test_selected_bag_matches_python_for_all_three_slot_inputs(self):
+        # Use a symbolic presence bit so that earlier slots can disappear
+        # without moving the remaining values to lower slot numbers.
+        script = smt.Script()
+        present = [script.fresh_constant(str(i), smt.BOOL) for i in range(3)]
+        nulls = [script.fresh_constant("n" + str(i), smt.BOOL) for i in range(3)]
+        values = [script.fresh_constant("v" + str(i), smt.INT) for i in range(3)]
+        source = single(Relation((Column("x", "Int64", True),), tuple(
+            Row(p, {"x": Value("Int64", n, v)}) for p, n, v in zip(present, nulls, values))))
+        absent = object()
+        for ascending, first in product((False, True), repeat=2):
+            order = (SortOrder("x", ascending, first),)
+            for skip, count in ((0, 0), (0, 1), (1, 1), (1, 2), (2, 4), (3, 1)):
+                selected = ordered_slice_bag(source, order, skip, skip + count).certain()
+                for cells in product((absent, None, -1, 1), repeat=3):
+                    assignment = {}
+                    for i, x in enumerate(cells):
+                        assignment[present[i].atom] = x is not absent
+                        assignment[nulls[i].atom] = x is None
+                        assignment[values[i].atom] = x if type(x) is int else 0
+                    live = [x for x in cells if x is not absent]
+                    ordered = sorted(live, key=lambda x: ((x is not None) == first, (x or 0) * (1 if ascending else -1)))
+                    result = [cells[i] for i, row in enumerate(selected.rows) if _ground(row.present, assignment)]
+                    self.assertCountEqual(result, ordered[skip:skip + count], (cells, ascending, first, skip, count))
+
+    def test_tied_payload_cannot_be_chosen_by_slot_number(self):
+        columns = tuple(Column(k, "Int64", False) for k in ("key", "payload"))
+        with self.assertRaisesRegex(RelationError, "every output column"):
+            ordered_slice_bag(single(Relation(columns, ())), (SortOrder("key", True, True),), 0, 1)
 
 
 class TerminalOrderAdmissionTest(unittest.TestCase):

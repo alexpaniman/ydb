@@ -4834,6 +4834,42 @@ def _ensure_at_most_one(source: RelationFamily) -> RelationFamily:
     )
 
 
+def ordered_slice_bag(source: RelationFamily, order: tuple[SortOrder, ...],
+                      start: int, stop: int | None) -> RelationFamily:
+    """Select by predecessor count when tied rows are observationally identical.
+
+    For each pair, the later slot precedes the earlier slot only on strict
+    inequality. A tie goes to the earlier slot. Missing slots contribute zero.
+    This avoids allocating any sort choices or quantifying over permutations.
+    """
+    if {key.column for key in order} != {c.name for c in source.columns}:
+        raise RelationError("ordered slice needs every output column in the sort key")
+    _require_order_columns(source.columns, order, "ordered slice")
+    _require_relation_row_pairs(sum(_unordered_row_pairs(_live_row_count(o.relation))
+                                    for o in source.outcomes), "ordered slice")
+
+    def select(relation):
+        rows = [r for r in relation.rows if r.present != smt.FALSE]
+        if start >= len(rows) or start == stop:
+            return Relation(relation.columns, ())
+        if start == 0 and (stop is None or stop >= len(rows)):
+            return Relation(relation.columns, tuple(rows))
+        earlier = [[] for _ in rows]
+        for i, j in combinations(range(len(rows)), 2):
+            reverse = _row_less(rows[j], rows[i], order)
+            earlier[i].append(smt.and_(rows[j].present, reverse))
+            earlier[j].append(smt.and_(rows[i].present, smt.not_(reverse)))
+        result = []
+        for row, predecessors in zip(rows, earlier, strict=True):
+            rank = smt.add(*(smt.ite(p, smt.ONE, smt.ZERO) for p in predecessors))
+            low = smt.not_(smt.lt(rank, smt.int_value(start))) if start else smt.TRUE
+            high = smt.lt(rank, smt.int_value(stop)) if stop is not None and stop < len(rows) else smt.TRUE
+            result.append(replace(row, present=smt.and_(row.present, low, high)))
+        return Relation(relation.columns, tuple(result))
+
+    return map_family(source, select)
+
+
 def _ordered_limit_family(
     source: RelationFamily,
     count_expression: Expr,

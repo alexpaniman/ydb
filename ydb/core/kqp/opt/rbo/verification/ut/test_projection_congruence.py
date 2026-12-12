@@ -480,6 +480,24 @@ class ProjectionCongruenceTest(unittest.TestCase):
             p = build_transformation_pair_problem(before, after, 2, 3000, observation_snapshot=before)
             self.assertEqual(solve(p, SOLVER, 2, 3000).status, "COUNTEREXAMPLE")
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_composed_offsets_and_visible_ties_match_explicit_sort(self):
+        s = self.scan
+        ordered = Sort("sort", s.id, (SortOrder("n", False, False),), None, "undefined")
+        one, two, three = (literal("Uint64", i) for i in (1, 2, 3))
+        take = Limit("take", ordered.id, two, one, "undefined")
+        last = replace(take, id="last", input=take.id, count=one)
+        original = self.plan((s, ordered, take, last), ("n",))
+        self.assertIsNone(logical_terminal(ValidatedPlan(original)))
+        terminal = logical_terminal(ValidatedPlan(original), allow_offset=True)
+        self.assertEqual((terminal.start, terminal.limit), (2, 3))
+        for cap, expected in ((three, "VERIFIED_BOUNDED"), (two, "COUNTEREXAMPLE")):
+            candidate = self.plan((s, replace(ordered, limit=cap), replace(take, offset=two, count=one)), ("n",))
+            for observer in (None, lambda *_: None):
+                p = build_transformation_pair_problem(original, candidate, 3, 5000,
+                    observation_snapshot=original, boundary_observer=observer)
+                self.assertEqual(solve(p, SOLVER, 3, 5000).status, expected)
+
     def test_pruned_scan_preserves_storage_predicate_and_each_result_source(self):
         s = self.scan
         one = literal("Uint64", 1)
