@@ -5,7 +5,8 @@ from dataclasses import replace
 
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import Aggregate, Expr, Project, Projection, Scan, SnapshotError, UnionAll, plan_node_inputs
-from .logical_congruence import _count_before_deduplication, _padded_column, proven_observation
+from .logical_congruence import _before_deduplication, _padded_column, proven_observation
+from .types import INTEGER_TYPES
 
 
 class _OutsideSplit(Exception):
@@ -20,16 +21,17 @@ def _combined_trait(start, end, grouped):
     if (start.unwrap or end.distinct or start.output_type != end.output_type
             or end.function != ("sum" if count else start.function)
             or not end.output_nullable or end.unwrap != (count and not grouped)
-            or (grouped or count) and start.output_nullable):
+            or (count and start.output_nullable)):
         raise _OutsideSplit
     if start.function == "avg":
         if (not start.state or start.state.kind not in {"decimal", "integral_double_v1"}
-                or start.state != end.state or start.distinct):
+                or start.state != end.state or (start.distinct and start.state.kind != "decimal")):
             raise _OutsideSplit
     elif (start.function not in {"count", "min", "max", "sum"} or start.state or end.state
-          or (count and start.output_type != "Uint64") or (start.distinct and not count)):
+          or (count and start.output_type != "Uint64")
+          or (start.distinct and not count and start.output_type not in INTEGER_TYPES)):
         raise _OutsideSplit
-    return replace(start, output=end.output, output_nullable=not grouped and not count)
+    return replace(start, output=end.output, output_nullable=start.output_nullable or (not grouped and not count))
 
 
 def _merge_arm(arm, union, final, nodes, take, merged, arm_input):
@@ -47,10 +49,9 @@ def _merge_arm(arm, union, final, nodes, take, merged, arm_input):
             or tuple(lanes[k] for k in final.keys) != tuple(Expr("column", column=k) for k in partial.keys)):
         raise _OutsideSplit
 
-    # COUNT over exactly (keys, argument) representatives drops the
-    # NULL representative too. A wider or narrower deduplication
-    # cannot be removed by this rule.
-    folded = _count_before_deduplication(partial, nodes)
+    # Fold deduplication only for a single reduction on that exact value.
+    # Independent lanes must retain their own multiplicities.
+    folded = _before_deduplication(partial, nodes)
     if folded is not partial:
         take(partial.input, Aggregate)
     source, inputs = arm_input(folded.input)
@@ -143,16 +144,20 @@ def _collapse(validated):
         changed[final.id] = replace(final, input=source, keys=keys, phase="undefined",
                                     aggregates=tuple(merged[t.output] for t in final.aggregates))
         if grouped:
-            # All arms have the same key domain, including groups where
-            # COUNT(DISTINCT) saw only NULLs. A checked projection can
-            # unwrap each required lane and restore the union key names.
+            # Every arm emits the same groups. A required lane has exactly
+            # one non-NULL producer per group, so its checked unwrap is total.
+            # An optional lane may be NULL for the whole group. Leave it alone.
             if final.id in protected or len(parents[final.id]) != 1:
                 raise _OutsideSplit
             project, = parents[final.id]
             if (not isinstance(project, Project) or project.logical_window or project.id in removed
                     or project.id in changed or any(project.id in sub.consumers for sub in plan.subplans)):
                 raise _OutsideSplit
-            expected = {name: Projection(name, Expr("column", column=name), True, True) for name in merged}
+            expected = {
+                name: Projection(name, Expr("column", column=name),
+                                 error_on_null=not trait.output_nullable, require_total=not trait.output_nullable)
+                for name, trait in merged.items()
+            }
             expected.update({k: Projection(k, Expr("column", column=k)) for k in final.keys})
             if {c.output: c for c in project.columns} != expected:
                 raise _OutsideSplit
@@ -185,7 +190,8 @@ def split_aggregate_observation(before, after, row_bound, *, exact_avg_inputs=Fa
     # of visitation order, even when both inputs are the very same scan.
     # For the optional stability premise, _merge_arm preserves the full
     # input group of each AVG, tracing keys and argument through aliases.
-    # Only COUNT can consume a deduplicated arm.
+    # A deduplicated Decimal AVG still needs independent sum and count
+    # bounds. Integral AVG cannot use that fold.
     return proven_observation(left.snapshot, right.snapshot, before_evaluation=True,
                               row_bound=row_bound, schemas=(left.schemas, right.schemas), preserve_scan_order=False,
                               exact_avg_inputs=exact_avg_inputs)
