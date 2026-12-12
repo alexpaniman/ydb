@@ -1575,6 +1575,30 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertIsNone(_distinct_lateral_probes(ValidatedPlan(capped), 2))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_marker_accepts_a_repeated_equality_only_for_the_same_probe(self):
+        source = parse_snapshot(_exists_snapshot())
+        outer, inner, selected = source.plan.nodes
+        outer = replace(outer, columns=outer.columns + (ScanColumn("y", "outer.y"),))
+        before = replace(source, plan=replace(source.plan, nodes=(outer, inner, selected)))
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        key = Expr("column", column="inner.x")
+        aliases = Project("aliases", inner.id, (Projection("k", key), Projection("copy", key)), False)
+        group = Aggregate("groups", aliases.id, ("k", "copy"), (), "undefined", False)
+        marked = Project("marked", group.id, (Projection("k", Expr("column", column="k")),
+                                               Projection("copy", Expr("column", column="copy")),
+                                               Projection("hit", true)), False)
+        probe = replace(selected, input="join", predicate=Expr("if_present", (
+            Expr("column", column="hit"), Expr("bound", depth=0), replace(true, value=False)),
+            result_type="Bool", nullable=False))
+        for field, expected in (("outer.x", "VERIFIED_BOUNDED"), ("outer.y", "COUNTEREXAMPLE")):
+            with self.subTest(field=field):
+                keys = JoinKey("outer.x", "k"), JoinKey(field, "copy")
+                join = Join("join", outer.id, marked.id, "left", keys, true)
+                nodes = (outer, inner, aliases, group, marked, join, probe)
+                after = replace(before, plan=replace(before.plan, nodes=nodes, subplans=()))
+                self.assert_agrees_with_rows(before, after, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_outer_join_to_distinct_keys_preserves_exists_marker(self):
         before = parse_snapshot(_exists_snapshot())
         outer, inner, selected = before.plan.nodes
@@ -1902,6 +1926,19 @@ class LogicalCongruenceTest(unittest.TestCase):
                     raw_problem = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
                     self.assertIsNone(raw_problem.proof_method)
                     self.assertEqual(solve(raw_problem, SOLVER, 2, 5000).status, status)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_reversed_outer_join_keeps_the_preserved_side_and_column_roles(self):
+        base = _snapshot(kind="right", unique=False)
+        # Both preserved-side variants must present the same client schema.
+        base = replace(base, tables=tuple(replace(t, columns=(Column("k", "Int64", True),)) for t in base.tables))
+        left, right, join = base.plan.nodes
+        for kind, expected in (("left", "VERIFIED_BOUNDED"), ("right", "COUNTEREXAMPLE"),
+                               ("full", "COUNTEREXAMPLE")):
+            with self.subTest(kind=kind):
+                swapped = replace(join, kind=kind, left=right.id, right=left.id, keys=(JoinKey("R.k", "L.k"),))
+                after = replace(base, plan=replace(base.plan, nodes=(right, left, swapped)))
+                self.assert_agrees_with_rows(base, after, expected)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_outer_join_keeps_on_and_where_separate(self):

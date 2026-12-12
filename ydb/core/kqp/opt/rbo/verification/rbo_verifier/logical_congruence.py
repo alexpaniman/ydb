@@ -65,6 +65,23 @@ class _Rows:
         return self.factors, self.predicates
 
 
+def _outer_join_fields(intern, kind, left, right, left_domain, right_domain, matches):
+    """Name both relation instances and every padded output by its role.
+
+    RIGHT JOIN preserves the second input. Swapping both domains and
+    columns gives the same bag of matched and NULL-extended rows. The
+    caller has already separated ON conditions from preserved filters.
+    """
+    if kind == "right":
+        kind = "left"
+        left, right = right, left
+        left_domain, right_domain = right_domain, left_domain
+    join = intern(("join", kind, left_domain, right_domain, matches))
+    fields = {name: intern(("join column", join, side, value))
+              for side, source in enumerate((left, right)) for name, value in source.columns.items()}
+    return join, fields
+
+
 def _product_row_bound(source, unique_keys, owners, equalities, factor_bounds):
     # For a fixed row of the seed table, an ordinary equality on every
     # component of a unique key admits at most one matching row. Follow
@@ -1467,9 +1484,14 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             left_type = schemas[node.left][k.left].type
             right_type = schemas[node.right][k.right].type
             key = right.columns[k.right]
-            if left_type != right_type or left_type not in INTEGER_TYPES | {"String", "Utf8"} or key not in grouped or key in links:
+            if left_type != right_type or left_type not in INTEGER_TYPES | STRING_TYPES or key not in grouped:
                 return None
-            links[key] = left.columns[k.left]
+            # Repeated aliases of one group key can duplicate an equality.
+            # A second, different probe value would add a real restriction.
+            probe = left.columns[k.left]
+            if key in links and links[key] != probe:
+                return None
+            links[key] = probe
         if links.keys() != grouped.keys() or any(v not in grouped and literals.get(v) != _TRUE for v in right.columns.values()):
             return None
         matches = frozenset(call(Expr("eq"), (key, grouped[g])) for g, key in links.items())
@@ -1959,9 +1981,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                                     # equijoin can use it to identify a row.
                                     owners[values[k]] = (next(iter(kept.factors)), equality_types[v])
                         return replace(kept, columns=kept.columns | values)
-                join = intern(("join", node.kind, left_domain, right_domain, matches))
-                projected = {name: intern(("join column", join, side, value))
-                             for side, source in enumerate((left, right)) for name, value in source.columns.items()}
+                join, projected = _outer_join_fields(intern, node.kind, left, right, left_domain, right_domain, matches)
                 lmax, rmax = product_bound(left), product_bound(right)
                 bound = lmax * rmax + lmax + rmax
                 # With a unique left key each right row contributes at most

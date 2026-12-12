@@ -305,6 +305,11 @@ For IN with non-NULL integer or string keys, the verifier can restrict the
 inner input to keys from the eligible outer join. Each eligible outer row
 contributes its key to that domain, preserving both membership and its negation.
 The signature keeps outer-join matches separate from filters on the result.
+For a right join it swaps the input bags and their output column roles
+together so the preserved side always comes first. In a left join used
+to mark existence, repeated aliases of a distinct key may repeat the same
+equality. Comparing that key to a different probe field adds a restriction
+and blocks this reduction.
 Comparisons on available fields can follow the preserved side through a left or
 right outer join. A comparison on integer or string grouping keys can follow
 the entire group. Keyless aggregates keep their empty-input result.
