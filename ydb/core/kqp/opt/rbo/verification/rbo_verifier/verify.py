@@ -982,8 +982,8 @@ def _build_problem(
     original_observed_order = observed_order
     if allow_logical_terminal and boundary_observer is None:
         from .terminal_order import logical_terminal
-        left, right = logical_terminal(before_validated), logical_terminal(after_validated)
-        if left is not None and right is not None and left.order == right.order:
+        left, right = (logical_terminal(v, allow_offset=True) for v in original_validated)
+        if left is not None and right is not None and left.order == right.order and left.start == right.start:
             logical = left, right
             before_validated, after_validated = left.bag, right.bag
             before, after = left.bag.snapshot, right.bag.snapshot
@@ -1019,7 +1019,7 @@ def _build_problem(
             if proof_order is None and observed_order is False and before.stage_graph is None and after.stage_graph is None:
                 from .subquery_congruence import correlated_bag_observation
                 proof_order = correlated_bag_observation(before_validated, after_validated, row_bound)
-                if proof_order is None:
+                if proof_order is None and (logical is None or not logical[0].start):
                     from .projection_congruence import common_result_maps
                     if common_result_maps(before_validated, after_validated, row_bound, logical[0].limit if logical else None):
                         proof_order = "bag"
@@ -1173,16 +1173,15 @@ def _build_problem(
                     branch = MismatchBranch(proof_method, smt.FALSE)
                     mismatch = FamilyMismatch(smt.FALSE, (branch,), (branch,))
             if logical is not None and (mismatch is None or logical[0].limit != logical[1].limit):
-                # Equal bags imply equal prefixes under matching sort keys and LIMIT.
-                # A bag difference can be hidden, so a potentially binding LIMIT
-                # with no such proof needs the original sequence comparison.
-                if any(term.limit is not None and any(
-                    sum(row.present != smt.FALSE for row in outcome.relation.rows) > term.limit
-                    for outcome in family.outcomes
-                ) for term, family in zip(logical, (before_family, after_family))):
+                from .terminal_order import observed_slices
+                sliced = observed_slices(logical, (before_family, after_family))
+                if sliced is None:
                     return _build_problem(*originals, row_bound, timeout_ms, None, None, None, None, None,
                                           separate_stage_choices=True, allow_endpoint_bag_probe=True,
                                           observed_order=original_observed_order)
+                before_family, after_family = sliced
+                # A proof about equal full bags cannot discharge different slices.
+                mismatch = proof_method = None
             if (mismatch is None and allow_endpoint_bag_probe and certificate is None
                     and (observed_order is None or (separate_stage_choices and observed_order is False))
                     and all(observer is None for observer in (

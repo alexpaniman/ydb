@@ -240,10 +240,13 @@ def certify(before: ValidatedPlan, after: ValidatedPlan) -> Certificate | None:
 class LogicalTerminal:
     bag: ValidatedPlan
     order: tuple[tuple[int, bool, bool], ...]
+    # Half-open interval on the full sorted bag. A bare ORDER BY has
+    # no upper endpoint. Existing prefix-only certificates require start=0.
     limit: int | None
+    start: int = 0
 
 
-def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False) -> LogicalTerminal | None:
+def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False, allow_offset=False) -> LogicalTerminal | None:
     """Expose the bag below a full logical ORDER BY with visible, exact keys.
 
     A bag determines all its tie-respecting sequences and their top-K prefixes.
@@ -261,6 +264,7 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False) -> Log
     current = nodes[snap.plan.root]
     visible = list(snap.plan.output)
     replaced = []
+    start = 0
     limit = None
     suffix = set()
     while isinstance(current, (Project, Limit)):
@@ -277,12 +281,20 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False) -> Log
                 # A column supplied by a subplan is local to its consumer.
                 return None
         else:
-            if current.phase != "undefined" or current.ensure_at_most_one or current.offset is not None:
+            if current.phase != "undefined" or current.ensure_at_most_one:
                 return None
             if current.count.kind != "literal" or current.count.result_type != "Uint64":
                 return None
+            skip = 0
+            if current.offset is not None:
+                if not allow_offset or current.offset.kind != "literal" or current.offset.result_type != "Uint64":
+                    return None
+                skip = current.offset.value
+            # Walk from the output toward the sort. Translate the requested
+            # interval back through each Skip/Take, clamping both endpoints.
             count = current.count.value
-            limit = count if limit is None else min(limit, count)
+            start = skip + min(start, count)
+            limit = skip + (count if limit is None else min(limit, count))
             replaced.append(current)
         current = nodes[current.input]
     if not isinstance(current, Sort) or current.phase != "undefined" or not current.order:
@@ -291,6 +303,7 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False) -> Log
         if current.limit.kind != "literal" or current.limit.result_type != "Uint64":
             return None
         count = current.limit.value
+        start = min(start, count)
         limit = count if limit is None else min(limit, count)
     replaced.append(current)
     suffix.add(current.id)
@@ -343,7 +356,43 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False) -> Log
             snap.plan, nodes=tuple(updates.get(n.id, n) for n in snap.plan.nodes))))
     except SnapshotError:
         return None
-    return LogicalTerminal(bag, tuple(signature), limit)
+    return LogicalTerminal(bag, tuple(signature), limit, start)
+
+
+def observed_slices(terminals, families):
+    """Return exact output bags under a common visible order, or request full evaluation.
+
+    With no effective truncation, seeing all sorted rows is equivalent to
+    seeing the bag. For binding slices, tie order may affect the surviving
+    payload unless *every* output column is a sort key. In that case the
+    selected bag determines the entire observed sequence, even with duplicates.
+    """
+    from . import smt
+    from .ir import SortOrder
+    from .relation import ordered_slice_bag
+
+    left, right = terminals
+    if left.order != right.order:
+        return None
+    def unchanged(terminal, family):
+        if terminal.start:
+            return False
+        if terminal.limit is None:
+            return True
+        return all(sum(row.present != smt.FALSE for row in outcome.relation.rows) <= terminal.limit
+                   for outcome in family.outcomes)
+
+    if all(unchanged(t, f) for t, f in zip(terminals, families, strict=True)):
+        return families
+    if {i for i, _, _ in left.order} != set(range(len(left.bag.output_schema))):
+        return None
+
+    def select(t, family):
+        names = t.bag.snapshot.plan.output
+        order = tuple(SortOrder(names[i], asc, nulls) for i, asc, nulls in t.order)
+        return ordered_slice_bag(family, order, t.start, t.limit)
+
+    return tuple(select(t, f) for t, f in zip(terminals, families, strict=True))
 
 
 def stable_average_union_observation(before, after, row_bound):
