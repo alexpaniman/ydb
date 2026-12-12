@@ -574,7 +574,10 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         if probe is not None:
             probe_start = time.monotonic()
             try:
-                example = search.check(probe, options.solver, bound, min(3000, solver_ms // 3))
+                # Reserve two thirds for the general solver if the sample
+                # fails. A longer requested budget must also help this
+                # search when the full bound exceeds the row model.
+                example = search.check(probe, options.solver, bound, solver_ms // 3)
             except VerificationError:
                 example = None  # An unrepresentable model cannot serve as evidence.
             if example is not None:

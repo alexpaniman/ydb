@@ -205,6 +205,19 @@ class LogicalAggregateInputsTest(unittest.TestCase):
             self.assertNotEqual(*means)
             self.assertEqual([r["mean_hex"] for r in example["reductions"]], means)
 
+    def test_rounding_search_scales_with_the_requested_solver_budget(self):
+        from rbo_verifier.verify import Result
+
+        for timeout in (6000, 45000):
+            with self.subTest(timeout=timeout), patch("rbo_verifier.average_probe.check", return_value=None) as search, \
+                    patch("rbo_verifier.cli.solve", return_value=Result("UNKNOWN", 2, reason="general solver")) as solve:
+                report = self.check("verify", *self.args, "--rows", "2", "--timeout-ms", str(timeout),
+                                    "--solver", "unused", status="UNKNOWN")
+                search.assert_called_once()
+                self.assertEqual(search.call_args.args[-1], timeout // 3)
+                self.assertEqual(report["reason"], "general solver")
+                self.assertLessEqual(solve.call_args.args[-1], timeout)
+
     @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
     def test_rounding_search_respects_caps_and_runs_after_structural_proofs(self):
         from rbo_verifier.verify import Result
