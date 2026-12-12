@@ -27,9 +27,9 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`4db038f5c37` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`dd74a11ee0a` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`af711abb8b63b904892c360ff7a8df23c5b438c74ab61ab012ea71efb118e6f9`.
+`be5340c3eabd9c0a783c3b60b2bc021e3b0bce11072256eaf09dc6bc85b4aed4`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -38,30 +38,30 @@ see [which obligation a verdict establishes](contracts/THEOREM.md#reading-a-bina
 
 | Captured logical comparisons | All proved at 2 rows (inputs) | Proofs at 2 rows | Changed proofs at 2 rows | Proofs at 10¹⁸ rows | Changed proofs at 10¹⁸ rows |
 |---|---:|---:|---:|---:|---:|
-| Subqueries, constant folding and JSON | 84 / 88 | 1,125 / 1,130 | 712 / 717 | 1,125 / 1,130 | 712 / 717 |
+| Subqueries, constant folding and JSON | 84 / 88 | 1,126 / 1,130 | 713 / 717 | 1,126 / 1,130 | 713 / 717 |
 | Aggregation | 71 / 71 | 553 / 553 | 198 / 198 | 549 / 553 | 194 / 198 |
 | Joins | 10 / 10 | 79 / 79 | 29 / 29 | 79 / 79 | 29 / 29 |
 | Generated digest calls | 44 / 44 | 330 / 330 | 83 / 83 | 330 / 330 | 83 / 83 |
-| **Combined** | **209 / 213** | **2,087 / 2,092** | **1,022 / 1,027** | **2,083 / 2,092** | **1,018 / 1,027** |
+| **Combined** | **209 / 213** | **2,088 / 2,092** | **1,023 / 1,027** | **2,084 / 2,092** | **1,019 / 1,027** |
 
 All 213 inputs reached the verifier. At two rows every captured logical
 comparison either proved or returned a scalar domain exclusion. These
-five exclusions are Decorrelation 66 events 2 and 7, 67 event 5, and
+four exclusions are Decorrelation 66 event 2, 67 event 5, and
 68 and 69 event 7. A scalar cardinality check may run for an unused
-group. Each result includes an `in_domain_proof_method` and remains
+group. Each result includes a `guard_example` and an `in_domain_proof_method` and remains
 `UNKNOWN`. See [how to review a proof](TRUSTED_CORE.md#review-a-logical-proof).
-Including post-logical events gives **3,330 / 3,343** proofs at two rows
-with six unknowns and seven unsupported comparisons. At 10¹⁸ rows the
-combined result is **3,326 / 3,343** with nine unknowns and eight unsupported.
+Including post-logical events gives **3,331 / 3,343** proofs at two rows
+with five unknowns and seven unsupported comparisons. At 10¹⁸ rows the
+combined result is **3,327 / 3,343** with eight unknowns and eight unsupported.
 
 Both bounds met the 95% target for changed logical comparisons. Both
 sweeps exited 1 because five first pruning events are missing a reliable
 before-plan on later roots of UdfConstantFold 01 and 05. These capture
 gaps are outside the table. At 10¹⁸ rows every captured logical comparison
-proved for 207 of the 213 inputs. The nine open comparisons all returned
+proved for 207 of the 213 inputs. The eight open comparisons all returned
 `UNKNOWN`. No captured logical comparison was unsupported at either bound.
 
-The 57 additional large-bound proofs since `8bc356a3674` cover 14
+Of the 58 additional large-bound proofs since `8bc356a3674`, 57 cover 14
 lookups with a redundant key domain, 11 grouped lateral invocations,
 15 checks of existence, slices or row numbering, three outer joins
 and one dependent join over UNION ALL, five scalar rewrites over
@@ -69,13 +69,21 @@ the probe's own keys and eight nested joins in Decorrelation 13 and 65.
 For the last 13, Z3 verified the rows below matching terminal sorts
 at two and three rows with the algebraic bag proofs disabled. Changing
 a predicate in each produced 13 counterexamples at two rows.
+
+The remaining proof covers Decorrelation 66 event 7. A filter over a
+cross join became an inner join with the same comparison. Both sides
+keep the scalar count check and visit the same pairs. Separate SMT
+checks below the terminal sort found no difference in failures or
+successful results at two, three and four rows, under both producer
+and consumer timing. Reversing the inequality gave a counterexample
+in all six checks. Event 2 still changes where the scalar is checked.
 The [structural proofs](TRUSTED_CORE.md#review-a-logical-proof) reason
 about whole operators without constructing 10¹⁸ rows.
 
 | Open logical inputs at 10¹⁸ rows | Event ordinals | What remains to check |
 |---|---|---|
 | Aggregation 10 and 62 | 2, 8 each | Three distinct integers admit two rounded means. Each verdict includes the input rows and both reductions. |
-| Decorrelation 66 | 2, 7 | Both checks return UNKNOWN because of a possible scalar cardinality error. |
+| Decorrelation 66 | 2 | The scalar count check can fail even with an empty probe. |
 | Decorrelation 67, 68 and 69 | 5 for 67, 7 each for 68 and 69 | Removing the domain can create a failing group for an unrequested key. |
 
 All four AVG comparisons proved at two rows with the explicit row model.
@@ -151,7 +159,7 @@ expose an incorrect rewrite but cannot establish the large-bound result.
 See the [proof obligations](TRUSTED_CORE.md#auditing-predicate-and-lookup-proofs).
 
 The other 160 pairs retain their original contract. The 96 scalar
-lookups return `UNKNOWN` at both bounds. At 10¹⁸ each result includes a
+lookups return `UNKNOWN` at both bounds. Each result includes a
 two-row input that triggers the guard. The [conditional checks](#diagnosing-scalar-cardinality-gaps)
 describe how to test the missing uniqueness premise. The remaining 64
 pairs narrow an optional ID to required, 32 in outer joins and 32 in
@@ -160,8 +168,10 @@ comparison command exits 1. All 64 have a separate proof at both bounds
 after restoring the optional wrapper. A [native replay](FINDINGS.md#outer-join-output-nullability)
 confirmed that result metadata can change even on an empty answer.
 
-The [stage release](#offline-stage-release) reproduced all 4,302 reference
-records across bounds. At two rows 878/886 intermediate comparisons
+The [stage release](#offline-stage-release) reproduced the verdicts, proof
+methods and witnesses of all 4,302 checks at `4db038f5c37`. Only the
+`guard_example` field changed, on 24 records across bounds. At two rows
+878/886 intermediate comparisons
 proved and the TPC-DS Q6, Q14 result 2 and Q54 success-versus-error
 witnesses matched the previous run. Five checks remained unknown. Four involve scalar
 cardinality in those same three queries. Q17 reaches the integral AVG
@@ -191,9 +201,9 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.415 s | 0.726 s |
-| Adjacent, 10¹⁸ rows | 20 | 0.415 s | 0.697 s |
-| Generated, 2 rows | 20 | 0.518 s | 0.706 s |
+| Adjacent, 2 rows | 20 | 0.416 s | 0.724 s |
+| Adjacent, 10¹⁸ rows | 20 | 0.415 s | 0.683 s |
+| Generated, 2 rows | 20 | 0.520 s | 0.705 s |
 
 The sweeps ran alongside other tests and compilation. The process times
 include Python startup and exclude capture, one-time cache preparation
@@ -339,19 +349,26 @@ limitation described above.
 
 ### Diagnosing scalar cardinality gaps
 
-The five open adjacent scalar comparisons and 96 generated scalar cases all
+The four open adjacent scalar comparisons and 96 generated scalar cases all
 proved at both bounds when the scalar lookup could return at most one row.
 To reproduce these **conditional** results, add the indicated argument
 to the [single-pair command](README.md#check-a-captured-rule-change).
 Use these results only where the data or schema guarantees the restriction.
-The unrestricted verdicts above remain unchanged. At 10¹⁸ all 101
-unrestricted cases include an example with two lookup rows and no
-probe rows. An example demonstrates a reachable exclusion, so it
-cannot establish whether the two plans differ.
+The unrestricted verdicts above remain unchanged. At both bounds all
+100 unrestricted cases include an example with two lookup rows and no
+probe rows.
+
+At two rows, fixing these 100 inputs and the four frozen scalar examples
+in the [timing model](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
+reproduced every reported failure site. For 103 examples, checking at
+the producer gives success before and error after. For the other example,
+TPC-DS Q14 result 2 Logical Rewrites I, both plans error. Checking at
+the consumer gives two successes on all 104 inputs. These examples show
+why evaluation timing matters. They leave the unconditional verdict open.
 
 | Case | Additional argument | Proofs at 2 rows | Proofs at 10¹⁸ rows |
 |---|---|---:|---:|
-| Decorrelation 66 events 2 and 7, uncorrelated scalar | `--table-rows /Root/t2=1` | 2 / 2 | 2 / 2 |
+| Decorrelation 66 event 2, uncorrelated scalar | `--table-rows /Root/t2=1` | 1 / 1 | 1 / 1 |
 | Decorrelation 67, 68 and 69, lookup on `b` | `--max-key-rows /Root/t2:b=1` | 3 / 3 | 3 / 3 |
 | Generated scalars, lookup on `k` | `--max-key-rows /Root/rhs:k=1` | 96 / 96 | 96 / 96 |
 
