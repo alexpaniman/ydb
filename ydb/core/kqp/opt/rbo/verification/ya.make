@@ -1,67 +1,10 @@
 PY3_LIBRARY()
 
+INCLUDE(${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/verification/verifier_sources.inc)
+
 PY_SRCS(
-    rbo_verifier/__init__.py
     rbo_verifier/__main__.py
-    rbo_verifier/aggregate.py
-    rbo_verifier/aggregate_inputs.py
-    rbo_verifier/aggregate_stability.py
-    rbo_verifier/analysis.py
-    rbo_verifier/arithmetic_proof.py
-    rbo_verifier/average_probe.py
-    rbo_verifier/bounds.py
-    rbo_verifier/bundle.py
-    rbo_verifier/cli.py
-    rbo_verifier/comparison_proofs.py
-    rbo_verifier/decimal.py
-    rbo_verifier/decimal_probe.py
-    rbo_verifier/dependent_domain.py
-    rbo_verifier/diagnostics.py
-    rbo_verifier/errors.py
-    rbo_verifier/floating.py
-    rbo_verifier/full_join.py
-    rbo_verifier/integral_average.py
-    rbo_verifier/integral_variance.py
-    rbo_verifier/group_cardinality.py
-    rbo_verifier/guard_probe.py
-    rbo_verifier/ir.py
-    rbo_verifier/join.py
-    rbo_verifier/keyed_scalar.py
-    rbo_verifier/keys.py
-    rbo_verifier/lateral_expansion.py
-    rbo_verifier/logical_congruence.py
-    rbo_verifier/logical_proofs.py
-    rbo_verifier/logical_scalar.py
-    rbo_verifier/observation.py
-    rbo_verifier/ordinal_proof.py
-    rbo_verifier/outcomes.py
-    rbo_verifier/output_contract.py
-    rbo_verifier/physical_congruence.py
-    rbo_verifier/predicate_facts.py
-    rbo_verifier/projection_congruence.py
-    rbo_verifier/list_parameters.py
-    rbo_verifier/relation.py
-    rbo_verifier/row_cardinality.py
-    rbo_verifier/scalar.py
-    rbo_verifier/scalar_lookup.py
-    rbo_verifier/scan_matching.py
-    rbo_verifier/shared_subtrees.py
-    rbo_verifier/smt.py
-    rbo_verifier/stable_pickle.py
-    rbo_verifier/sort_network.py
-    rbo_verifier/sort_strategy.py
-    rbo_verifier/split_aggregate.py
-    rbo_verifier/stages.py
-    rbo_verifier/string_order.py
-    rbo_verifier/subquery_congruence.py
-    rbo_verifier/subquery_rules.py
-    rbo_verifier/terminal_order.py
-    rbo_verifier/types.py
-    rbo_verifier/value_transport.py
-    rbo_verifier/verify.py
-    rbo_verifier/window.py
-    rbo_verifier/window_admission.py
-    rbo_verifier/window_proof.py
+    ${RBO_VERIFIER_PY_SOURCES}
 )
 
 END()
