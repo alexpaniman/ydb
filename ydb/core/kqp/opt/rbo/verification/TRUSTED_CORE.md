@@ -1163,9 +1163,16 @@ these proofs must not be reported as replay-confirmed.
 
 The [split aggregate certificate](rbo_verifier/split_aggregate.py) checks
 logical plans before the explicit row model. It recognizes an unordered
-UNION ALL of projected partial aggregates feeding a final aggregate. All
-arms must read the same producer through direct aliases and group by the
-same input columns. A COUNT arm may first group by exactly the grouping
+UNION ALL of projected partial aggregates feeding a final aggregate.
+The arms must group the same input bag by the same fields. They can read
+a shared producer through direct aliases. They can also use private full
+scans of the same table and storage kind after shared subtree expansion.
+In that case the verifier keeps one projection and traces each other
+projection back to stored column names. A Void marker for COUNT(*) must
+match a Void marker. A filter, a scan limit or a missing field prevents
+this substitution.
+
+A COUNT arm may first group by exactly the grouping
 keys and the counted argument. Each distinct argument then contributes
 once, with COUNT ignoring the NULL representative. This preserves even
 a group whose arguments are all NULL.

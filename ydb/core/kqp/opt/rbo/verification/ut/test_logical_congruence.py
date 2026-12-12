@@ -204,6 +204,46 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertEqual(split_aggregate_observation(left, right, 2), "bag")
         self.assertIsNone(split_aggregate_observation(left, right, 3))
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_split_aggregate_expanded_scans_match_stored_columns(self):
+        before, after = split_count_pair(False)
+        nodes = after.plan.node_map()
+        other = replace(before.tables[0], name="other")
+        before = replace(before, tables=(*before.tables, other))
+        copied = replace(nodes["scan"], id="copied", columns=(ScanColumn("v", "renamed"),))
+        nodes["b"] = Project("b", copied.id, (Projection("value", Expr("column", column="renamed")),), False)
+        limited = Limit("copied", "full", Expr("literal", result_type="Uint64", nullable=False, value=1), None, "undefined")
+        for read in (copied, replace(copied, table="other"), replace(copied, columns=(ScanColumn("x", "renamed"),)),
+                     replace(copied, predicate=Expr("literal", result_type="Bool", nullable=False, value=False)), limited):
+            with self.subTest(read=read):
+                branch = (replace(copied, id="full"), limited) if read == limited else (read,)
+                plan = replace(after.plan, nodes=(*nodes.values(), *branch))
+                expanded = replace(after, tables=before.tables, plan=plan)
+                result = split_aggregate_observation(ValidatedPlan(before), ValidatedPlan(expanded), 2)
+                self.assertEqual(result, "bag" if read == copied else None)
+                direct = build_logical_kernel_problem_for_tests(before, expanded, 2, 10000)
+                self.assertIsNone(direct.proof_method)
+                expected = "VERIFIED_BOUNDED" if read == copied else "COUNTEREXAMPLE"
+                self.assertEqual(solve(direct, SOLVER, 2, 10000).status, expected)
+
+    def test_split_aggregate_expanded_scans_check_markers_keys_and_rounding(self):
+        before, after = split_count_pair(True, average=True)
+        nodes = after.plan.node_map()
+        nodes["copy"] = replace(nodes["scan"], id="copy")
+        a, b = nodes["a"], nodes["b"]
+        row = Expr("void", result_type="Void", nullable=False)
+        nodes["a"] = replace(a, columns=(*a.columns, Projection("row", row)))
+        nodes["b"] = replace(b, input="copy", columns=(*b.columns, Projection("other_row", row)))
+
+        def proof(n):
+            expanded = replace(after, plan=replace(after.plan, nodes=tuple(nodes.values())))
+            return split_aggregate_observation(ValidatedPlan(before), ValidatedPlan(expanded), n)
+
+        self.assertEqual(proof(2), "bag")
+        self.assertIsNone(proof(3))
+        nodes["b"] = replace(b, input="copy", columns=(Projection("key", Expr("column", column="x")), b.columns[1]))
+        self.assertIsNone(proof(2))
+
     def test_split_aggregate_checks_shared_group_domain_and_one_source_per_output(self):
         before, after = split_count_pair(True)
         nodes = after.plan.node_map()

@@ -1,10 +1,10 @@
-"""Recognize independent aggregate columns split over one shared logical input."""
+"""Recognize independent aggregate columns split over the same logical input bag."""
 
 from collections import defaultdict
 from dataclasses import replace
 
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
-from .ir import Aggregate, Expr, Project, Projection, SnapshotError, UnionAll, plan_node_inputs
+from .ir import Aggregate, Expr, Project, Projection, Scan, SnapshotError, UnionAll, plan_node_inputs
 from .logical_congruence import _count_before_deduplication, _padded_column, proven_observation
 
 
@@ -32,7 +32,7 @@ def _combined_trait(start, end, grouped):
     return replace(start, output=end.output, output_nullable=not grouped and not count)
 
 
-def _merge_arm(arm, union, final, nodes, take, merged):
+def _merge_arm(arm, union, final, nodes, take, merged, arm_input):
     pad = take(arm.node, Project)
     if pad.logical_window or any(c.error_on_null or c.require_total or c.require_at_most_one is not None
                                  for c in pad.columns):
@@ -53,12 +53,8 @@ def _merge_arm(arm, union, final, nodes, take, merged):
     folded = _count_before_deduplication(partial, nodes)
     if folded is not partial:
         take(partial.input, Aggregate)
-    aliases = take(folded.input, Project)
-    if aliases.logical_window or any(c.expression.kind != "column" or c.error_on_null or c.require_total
-                                     or c.require_at_most_one is not None for c in aliases.columns):
-        raise _OutsideSplit
-    inputs = {c.output: c.expression.column for c in aliases.columns}
-    domain = aliases.input, tuple(inputs[k] for k in folded.keys)
+    source, inputs = arm_input(folded.input)
+    domain = source, tuple(inputs[k] for k in folded.keys)
     starts = {t.output: t for t in folded.aggregates}
     for end in final.aggregates:
         lane = lanes[end.input]
@@ -99,6 +95,35 @@ def _collapse(validated):
         removed.add(name)
         return node
 
+    def arm_input(key):
+        nonlocal primary
+        aliases = take(key, Project)
+        if aliases.logical_window or any(c.expression.kind not in {"column", "void"} or c.error_on_null
+                                         or c.require_total or c.require_at_most_one is not None for c in aliases.columns):
+            raise _OutsideSplit
+        scan = nodes[aliases.input]
+        if (isinstance(scan, Scan) and scan.pushed_limit is None and scan.predicate is None
+                and len(parents[scan.id]) == 1 and scan.id not in protected):
+            # Expansion can replace a shared map with private full reads.
+            # Retain one map, including its Void marker, and translate each
+            # other branch through the stored fields of the same table.
+            stored = {c.output: c.source for c in scan.columns}
+            fields = {c.output: None if c.expression.kind == "void" else stored[c.expression.column]
+                      for c in aliases.columns}
+            if primary is None:
+                primary = scan, key, {v: k for k, v in fields.items()}
+                removed.remove(key)
+            else:
+                take(scan.id, Scan)
+            first, source, names = primary
+            if (first.table != scan.table or first.storage != scan.storage
+                    or any(v not in names for v in fields.values())):
+                raise _OutsideSplit
+            return source, {k: names[v] for k, v in fields.items()}
+        if any(c.expression.kind != "column" for c in aliases.columns):
+            raise _OutsideSplit
+        return aliases.input, {c.output: c.expression.column for c in aliases.columns}
+
     for final in finals:
         union = take(final.input, UnionAll)
         if union.ordered or final.distinct_all or not final.aggregates:
@@ -106,8 +131,9 @@ def _collapse(validated):
         grouped = bool(final.keys)
         common = None
         merged = {}
+        primary = None
         for arm in union.inputs:
-            domain = _merge_arm(arm, union, final, nodes, take, merged)
+            domain = _merge_arm(arm, union, final, nodes, take, merged, arm_input)
             if common is not None and common != domain:
                 raise _OutsideSplit
             common = domain
