@@ -132,6 +132,33 @@ Omit `--case` for the whole logical set. Each archive includes a replay
 guide, per-case baselines and the release verdicts. The original direct
 comparison is described in the [logical boundary report](FINDINGS.md#fixed-benchmark-boundary-before-physical-rewrites).
 
+### Checking saved rewrites before endpoint SMT
+
+On `e778b390c8d`, a direct structural proof or single-row reduction still
+runs first. When a comparison needs general SMT, the verifier tries the
+saved intermediates first and keeps the original problem for a direct
+check if a link fails. An intermediate counterexample cannot stand in for
+a counterexample on the endpoints.
+
+The replay covered all 154 logical result slots with intermediates at
+each bound. It used the release inputs, Z3 4.16.0 and the same budgets
+as the Q20 command above. All 308 verdicts and observations matched.
+At two rows, 14 proofs moved from endpoint SMT to a chain. All 150 proofs
+and four inconclusive results were retained. At 10¹⁸ rows, 134 proved
+and 20 exceeded the model.
+
+| Per-table bound | Sum of case times | Median | 95th percentile | Largest sampled process tree |
+|---|---:|---:|---:|---:|
+| 2 | 606 → 290 s | 0.865 → 0.917 s | 24.0 → 4.6 s | 580.4 → 138.5 MiB |
+| 10¹⁸ | 172 → 173 s | 0.917 → 0.916 s | 2.23 → 2.31 s | 105.3 → 107.1 MiB |
+
+These are individual replay measurements, including process startup.
+The sums count elapsed time for each case even when cases ran in parallel.
+TPC-DS Q18 fell from 48.3 to 3.6 seconds and Q53 from 32.4 to 1.8.
+Short checks can spend more time on the links than on the direct query.
+Q16 rose from 3.0 to 4.6 seconds. Q54 still spent about 92 seconds
+trying both paths and remained inconclusive.
+
 ## Additional analytical corpora
 
 `ClickBenchExploratory` runs the repository's 43 YQL adaptations of
