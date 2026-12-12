@@ -280,6 +280,13 @@ endpoint verifier returns `UNKNOWN` at two rows because its totality check finds
 a reachable cardinality guard. The differing results above come from paired
 engine executions. [Reproduce the cases and inspect both plans](runtime_ut/README.md#scalar-subquery-demand)
 
+The [offline stage replay](BENCHMARK_COVERAGE.md#offline-stage-release)
+compares two adjacent **new RBO** plans at `Push filters before inlining`.
+On its own saved rows for Q6, Q14's second result and Q54, the plan before
+pushdown errors and the plan after it succeeds. This direction applies to
+that local rewrite. The table above compares complete executions of two
+different optimizers on the two-date input.
+
 A two-table reduction projects an uncorrelated `SELECT DISTINCT v` from an
 empty outer table. The Initial plan binds the scalar in the outer Project.
 The Final plan computes the distinct inner values, counts them and sends the
