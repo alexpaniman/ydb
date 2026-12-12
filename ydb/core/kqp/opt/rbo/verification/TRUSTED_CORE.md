@@ -1462,6 +1462,8 @@ window, [window_context.py](native_adapter/window_context.py) can still read
 a complete logical pipeline from one full scan to a terminal sort. Its
 `NativeWindowProgram` is a comparison record. It cannot be loaded from
 snapshot JSON or used by the row evaluator. Explicit row checks decline it.
+Both paths run the same [catalog validator](rbo_verifier/ir.py) before
+relying on a unique key, storage identity or derived index.
 
 Read the proof from the scan upward. Pair each row with the same stored
 occurrence on the other side. The two sides can read different unused
@@ -1507,6 +1509,13 @@ Keep a remaining rank operation and its ordering in the comparison.
   On every surviving row a reduction over a required value is present
   when its nonempty result type is required. Only that fact permits
   removing a checked `Unwrap` of the widened scalar.
+* In the input to a second reduction, a product with an unused scalar
+  can become a product with `EmptySource`. Each gives one partner.
+  The verifier checks the displaced reduction is total and repeatable,
+  keeps the position of each replacement, and checks all other input
+  steps for equality. A reference to a discarded scalar cannot resolve.
+  If a replacement changes, the consuming reduction must also pass the
+  numeric checks below (`native_scalar_product_pruning`).
 * Compare each call, argument origin, result slot and downstream use.
   Neither grouping by a nonempty key nor the checked join increases
   cardinality. The scan bound limits partition size. COUNT must fit
@@ -1859,6 +1868,23 @@ grouping key, and a join can preserve a key when every preserved occurrence
 has at most one partner. A nullable NULLS DISTINCT key alone cannot
 establish uniqueness in a sort tie.
 
+On an inner join, sorting by one of two equal integer keys also fixes
+the other key. A NULL-safe match can have two NULLs. A fixed key that
+identifies one partner fixes its entire payload even if the other input
+has duplicates. This implication stops at an outer join since unmatched
+rows acquire NULLs. Integer division of total operands is a total
+optional expression here. A zero divisor or signed overflow yields NULL.
+
+When a joined count feeds further count windows, the
+[window proof](native_adapter/window_partition.py) checks the selected
+join routes and NULL policy through the same adapter. It requires a
+single grouped join back to the full scan, integer keys, direct count
+arguments or COUNT(*), and a unique final sort. RANGE counts whole
+peer groups on one order key. ROWS requires partition and order keys
+that jointly identify a stored occurrence. At the requested bound, all
+positions and counts must fit Uint64. Only after these checks may
+`native_window_count_order` replay the remaining operations.
+
 The [terminal sort check](native_adapter/cbo.py) follows direct and
 computed outputs back through projections. A full sort includes every
 peer, so a filter above it keeps the same number of peers regardless
@@ -1889,6 +1915,17 @@ Across a change in join visitation, [the adapter](native_adapter/cbo.py)
 admits integer SUM because addition modulo 2⁶⁴ is associative and
 commutative. The input bag also determines duplicate elimination and
 whether any non-NULL input exists.
+
+For integer AVG, at most two inputs allow one binary64 addition in
+either order. For Decimal SUM and AVG, the group size times the largest
+finite input magnitude must fit the widened accumulator, even when
+signs cancel. Counts must fit Uint64. The adapter keeps these as
+per-group obligations and [checks them at each bound](rbo_verifier/verify.py).
+Projections, filters, sorts and nonempty grouping keys cannot increase
+the scan bound. A global aggregation has at most one output. A join
+requires an independent cardinality argument. The new Decimal and
+Double values may travel through copies but cannot be used to compare,
+sort, filter or group rows in this proof.
 
 An `Ensure` that tests scalar cardinality must name a COUNT from the
 immediate grouping operator. A null-safe input key covered by the group

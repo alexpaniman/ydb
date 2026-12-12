@@ -46,19 +46,24 @@ def proof_method(before, after, observation, row_bound):
         raise ValueError("changed window pipeline requires an independent proof")
     if before.observation != observation or after.observation != observation or not observation.ordered:
         raise ValueError("window pipeline differs from the original result interface")
-    if before.steps == after.steps:
-        return "native_window_congruence"
-    if len(before.steps) != len(after.steps):
-        raise ValueError("window pipelines have different operations")
     table = before.steps[0][1]
     bound = table_rows(row_bound, next(t for t in before.tables if t.name == table))
+    assigned = before.assigned_count_join or after.assigned_count_join
+    if assigned and bound >= 1 << 64:
+        raise ValueError("assigned window count may overflow Uint64")
+    if before.steps == after.steps:
+        return "native_window_count_order" if assigned else "native_window_congruence"
+    if len(before.steps) != len(after.steps):
+        raise ValueError("window pipelines have different operations")
+    expanded = False
     for left, right in zip(before.steps, after.steps):
         if left == right:
             continue
         if not (isinstance(left, NativePartitionStep) and isinstance(right, NativePartitionStep)
-                and (left.window is None) != (right.window is None)
+                and (left.window is None or right.window is None)
                 and left.partition == right.partition and left.calls == right.calls):
             raise ValueError("window inputs, kernels or observations differ after resolving aliases")
+        expanded |= left.window != right.window
         for name, argument, signature in left.calls:
             _check_reduction(name, argument, signature, bound)
-    return "native_partition_expansion"
+    return "native_partition_expansion" if expanded else "native_scalar_product_pruning"

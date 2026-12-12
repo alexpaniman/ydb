@@ -552,6 +552,9 @@ class NativePartitionStep:
     calls: tuple
     # Keep the original frame and order together. None denotes a join.
     window: tuple | None
+    # Scalar products replaced by the one-row, no-column relation in
+    # this reduction's input. A change can affect reduction visitation.
+    pruned: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -560,6 +563,7 @@ class NativeWindowProgram:
 
     observation: ResultObservation
     steps: tuple[tuple | NativePartitionStep, ...]
+    assigned_count_join: bool = False
 
     @property
     def tables(self) -> tuple[Table, ...]:
@@ -4190,21 +4194,10 @@ def _node_expression_columns(node: PlanNode) -> frozenset[str]:
     return result
 
 
-def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
-    """Validate references and types, returning every node's output schema."""
-
-    if snapshot.semantic_mode not in {None, BINARY64_SEMANTIC_MODE}:
-        _fail("snapshot.semantic_mode", "unsupported semantic mode")
-    query_parameters(snapshot)
-    binary64_mode = snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
-    orders = [item for node in snapshot.plan.nodes if isinstance(node, Sort) for item in node.order]
-    if snapshot.stage_graph is not None:
-        orders.extend(item for edge in snapshot.stage_graph.edges for item in edge.order)
-    if not binary64_mode and any(item.comparison == BINARY64_ORDER_COMPARISON for item in orders):
-        _fail("snapshot.semantic_mode", "binary64 ordering requires explicit binary64 semantics")
-
-    _unique([table.name for table in snapshot.tables], "snapshot.schema.tables")
-    for table in snapshot.tables:
+def validate_catalog(catalog: tuple[Table, ...], *, binary64_mode: bool) -> dict[str, Table]:
+    """Check identities and constraints before using catalog facts in a proof."""
+    _unique([table.name for table in catalog], "snapshot.schema.tables")
+    for table in catalog:
         _unique([column.name for column in table.columns], f"table {table.name!r}")
         if not binary64_mode and any(column.type == DOUBLE for column in table.columns):
             _fail(
@@ -4238,8 +4231,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     or any(table_columns[k].type not in INTEGER_TYPES for k in keys)):
                 _fail(f"table {table.name!r}", "uniform shard keys must be physical integer primary-key columns")
             _unique(keys, f"table {table.name!r} uniform shard keys")
-    tables = snapshot.table_map()
-    for table in snapshot.tables:
+    tables = {table.name: table for table in catalog}
+    for table in catalog:
         if table.derived_from is None:
             continue
         base = tables.get(table.derived_from)
@@ -4252,7 +4245,23 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
         base_columns = base.column_map()
         if any(base_columns.get(column.name) != column for column in table.columns):
             _fail(f"table {table.name!r}", "derived index columns must exactly match base types and nullability")
+    return tables
 
+
+def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
+    """Validate references and types, returning every node's output schema."""
+
+    if snapshot.semantic_mode not in {None, BINARY64_SEMANTIC_MODE}:
+        _fail("snapshot.semantic_mode", "unsupported semantic mode")
+    query_parameters(snapshot)
+    binary64_mode = snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
+    orders = [item for node in snapshot.plan.nodes if isinstance(node, Sort) for item in node.order]
+    if snapshot.stage_graph is not None:
+        orders.extend(item for edge in snapshot.stage_graph.edges for item in edge.order)
+    if not binary64_mode and any(item.comparison == BINARY64_ORDER_COMPARISON for item in orders):
+        _fail("snapshot.semantic_mode", "binary64 ordering requires explicit binary64 semantics")
+
+    tables = validate_catalog(snapshot.tables, binary64_mode=binary64_mode)
     if not snapshot.plan.nodes:
         _fail("snapshot.plan.nodes", "must not be empty")
     _unique([node.id for node in snapshot.plan.nodes], "snapshot.plan.nodes")

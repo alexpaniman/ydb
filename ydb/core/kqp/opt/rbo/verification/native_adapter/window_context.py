@@ -10,14 +10,16 @@ This representation is private to the equality test. No token denotes a YQL
 value and none can reach row evaluation, SMT, or witness construction.
 """
 
-from rbo_verifier.ir import Column, NativeWindowProgram, ResultObservation, parse_catalog
+from rbo_verifier.ir import (
+    BINARY64_SEMANTIC_MODE, Column, NativeWindowProgram, ResultObservation, parse_catalog, validate_catalog,
+)
 from rbo_verifier.types import INTEGER_TYPES, is_ordered_type
 
 from .archive import array, keys, require, string
 from .lower import Lowerer
 from .relational import window_specification
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar
-from .window_partition import joined_partition, result_type as reduction_type, whole_window
+from .window_partition import check_count_order, joined_partition, result_type as reduction_type, whole_window
 
 
 def _order(items, inputs):
@@ -126,8 +128,8 @@ class _Reader(Lowerer):
         join = super().join(node, left, right)
         # A logical cross product has no preferred side. CBO can put
         # the single global aggregate on the left.
-        if (join["kind"] == "cross" and self.nodes[join["left"]]["op"] == "aggregate"
-                and self.nodes[join["right"]]["op"] != "aggregate"):
+        if (join["kind"] == "cross" and self.nodes[join["left"]]["op"] in {"aggregate", "empty_source"}
+                and self.nodes[join["right"]]["op"] not in {"aggregate", "empty_source"}):
             join["left"], join["right"] = join["right"], join["left"]
         return join
 
@@ -154,13 +156,16 @@ class _Reader(Lowerer):
         return dtype == "Double" or super().checked_unwrap_type(dtype)
 
     def program(self):
-        require(self.raw["logical_complete"] and not self.raw["subplans"] and not self.raw.get("unordered_result"),
-                "expected complete ordered logical query")
+        require("execution" not in self.raw and not self.raw["subplans"] and not self.raw.get("unordered_result"),
+                "expected closed ordered query")
         kinds = {op["kind"] for op in self.archive.operators.values()}
-        require(kinds <= {"Root", "Read", "Map", "Window", "Aggregate", "Sort", "Replicate", "Join", "CBOTree"},
+        require(kinds <= {"Root", "Read", "Map", "Window", "Aggregate", "Sort", "Replicate", "Join", "CBOTree",
+                          "EmptySource"},
                 "unsupported window pipeline operator")
         self.prepare()
+        require(not self.unstaged_filtered_reads, "unresolved scan in window pipeline")
         output = self.operator(self.raw["root"])
+        require(self.unstaged_obligation is None, self.unstaged_obligation)
         require(all(dtype != "Void" for dtype, nullable in output.values()), "Void cannot be a result column")
         require(self.reachable == self.archive.operators.keys() == self.nodes.keys(), "incomplete window pipeline")
         pipelines = {}
@@ -169,16 +174,23 @@ class _Reader(Lowerer):
         groups = {node["right"] for node in self.nodes.values() if node["op"] == "join"}
         for ident, node in self.nodes.items():
             if ident in groups:
-                require(node["op"] == "aggregate", "expected a grouped input")
+                require(node["op"] in {"aggregate", "empty_source"}, "expected a grouped input")
                 continue
             steps, values = self._step(node, pipelines)
             require(values.keys() == self.schemas[ident].keys(), "pipeline schema mismatch")
             pipelines[ident] = steps, values
         steps, values = pipelines[self.raw["root"]]
+        require(("unit_product",) not in steps, "unit products must replace unused scalar reductions")
         require(isinstance(steps[-1], tuple) and steps[-1][0] == "sort", "missing terminal sort")
         interface = ResultObservation(parse_catalog(self.raw["catalog"]), tuple(Column(k, *t) for k, t in output.items()),
                                       True, {}, self.semantic_mode())
-        return NativeWindowProgram(interface, (*steps, ("result", tuple(values.items()))))
+        tables = validate_catalog(interface.tables, binary64_mode=interface.semantic_mode == BINARY64_SEMANTIC_MODE)
+        if self.unstaged_joins:
+            require(len(self.unstaged_joins) == 1 and sum(n["op"] == "join" for n in self.nodes.values()) == 1,
+                    "expected one join assignment")
+            check_count_order(steps, tables)
+        return NativeWindowProgram(interface, (*steps, ("result", tuple(values.items()))),
+                                   assigned_count_join=bool(self.unstaged_joins))
 
     def _step(self, node, pipelines):
         op = node["op"]
