@@ -240,7 +240,10 @@ where this exclusion is false. A [guarded bag proof](../TRUSTED_CORE.md)
 can discharge the semantic part on that domain while leaving the original
 exclusion intact. A separate logical proof, `logical_checked_filter_congruence`,
 keeps the checked producers and compares demand at their uses. A leading
-comparison must see the same probe rows. For a lower and upper range
+comparison must see the same probe rows. A single comparison can
+move from a filter on a private cross join into the join predicate if
+the same guarded producer supplies the right row and the comparison
+is the sole use of the checked value. For a lower and upper range
 test, a split may skip the upper test on UNKNOWN only when both checks
 have equal counts. Then a successful lower check rules out a new failure
 at the upper test. The proof also compares the ordinary returned bags

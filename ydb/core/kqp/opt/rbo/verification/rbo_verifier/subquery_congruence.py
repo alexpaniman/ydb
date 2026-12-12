@@ -337,6 +337,53 @@ def _distinct_count_source(context, guard):
     return _closed_lookup(context.snapshot, nodes, source.id, key)
 
 
+def _checked_join_form(context, guard, value, row_bound):
+    """Fuse the only comparison of a global checked scalar with its private cross join."""
+    from .logical_scalar import comparison_probe
+    from .projection_congruence import _live_fields
+
+    nodes = context.nodes
+    source, field = guard, value
+    while True:
+        if len(context.parents[source]) != 1:
+            return None
+        parent_id, = context.parents[source]
+        parent = nodes[parent_id]
+        if not isinstance(parent, Project):
+            break
+        # Forwarding a value through a private alias preserves its sole use.
+        if any(c.expression.kind != "column" for c in parent.columns):
+            return None
+        aliases = [c.output for c in parent.columns if c.expression.column == field]
+        if len(aliases) != 1:
+            return None
+        source, field = parent.id, aliases[0]
+    cross = parent
+    if (not isinstance(cross, Join) or cross.kind != "cross" or cross.right != source
+            or cross.keys or cross.predicate != _TRUE or len(context.parents[cross.id]) != 1):
+        return None
+    site_id, = context.parents[cross.id]
+    site = nodes[site_id]
+    if not isinstance(site, Filter) or site.predicate.null_safe:
+        return None
+    probe = comparison_probe(site.predicate, field, context.schemas[cross.left])
+    if (probe is None or probe.nullable or probe.type not in INTEGER_TYPES
+            or probe.type != context.schemas[guard][value].type
+            or value in _live_fields(context, skip_predicates={site_id})[guard]):
+        return None
+    # _counted_scalar established a keyless COUNT/MIN with one output
+    # even on empty input. Each probe reaches the same comparison once.
+    # With no probes the guarded right input remains in the same position.
+    group = nodes[nodes[guard].input]
+    maximum = input_cardinality_bound(context.snapshot, group.input, row_bound, context.schemas)
+    if maximum is None or maximum >= 1 << 64:
+        return None
+    rewritten = dict(nodes)
+    rewritten[site_id] = replace(cross, id=site_id, kind="inner", predicate=site.predicate)
+    del rewritten[cross.id]
+    return ValidatedPlan(subquery_form(context.snapshot, rewritten, rewritten, ()))
+
+
 def _checked_range_form(context, guards, row_bound):
     """Move a pair of checked bounds onto the corresponding private join predicates."""
     from .projection_congruence import _live_fields
@@ -392,6 +439,11 @@ def _checked_filter_form(validated, guards, row_bound):
     plan = validated.snapshot.plan
     if len(guards) == 2 and not plan.subplans:
         return _checked_range_form(context, guards, row_bound)
+    if len(guards) == 1 and not plan.subplans:
+        guard, = guards
+        fused = _checked_join_form(context, guard, guards[guard], row_bound)
+        if fused is not None:
+            return fused
     calls = {}
     for sub in plan.subplans:
         if (not isinstance(sub, InSubplan) or sub.dependencies or sub.predicate or sub.element or sub.bound_body

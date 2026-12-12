@@ -17,6 +17,9 @@ from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection,
     ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table, UniqueKey,
 )
+from rbo_verifier import verify
+from rbo_verifier.analysis import ValidatedPlan
+from rbo_verifier.subquery_congruence import checked_filter_observation
 from rbo_verifier.verify import SolverQuery
 
 
@@ -83,15 +86,68 @@ def pushed_filter(gate_value=None):
 
 
 class ScalarTimingTests(unittest.TestCase):
-    def test_move_comparison_into_product_of_probe_and_global_scalar(self):
+    @staticmethod
+    def joined_pair():
         _, before = pair()
         *prefix, cross, test = before.plan.nodes
         joined = replace(cross, kind="inner", predicate=test.predicate)
         after = replace(before, plan=replace(before.plan, nodes=(*prefix, joined), root=joined.id))
+        return before, after
+
+    def test_move_comparison_into_product_of_probe_and_global_scalar(self):
+        before, after = self.joined_pair()
+        problem = verify.build_transformation_pair_problem(before, after, 10**18, observation_snapshot=before)
+        self.assertEqual(problem.proof_method, "logical_checked_filter_congruence")
+        self.assertFalse(problem.soundness_exclusions)
+        self.assertEqual(verify.solve(problem, "unused", 10**18).status, "VERIFIED_BOUNDED")
         for timing in ("producer", "consumer"):
             result = self.check(before, after, timing, 10**18)
-            self.assertEqual(result["proof_method"], "scalar_demand_congruence")
+            self.assertEqual(result["proof_method"], "logical_checked_filter_congruence")
             self.assertEqual(result["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+            # The reverse direction still uses the separate timing proof.
+            reverse = self.check(after, before, timing, 10**18)
+            self.assertEqual(reverse["proof_method"], "scalar_demand_congruence")
+
+    def test_checked_comparison_needs_private_uses_and_the_same_predicate(self):
+        before, after = self.joined_pair()
+
+        def proof(a, b, bound=2):
+            return checked_filter_observation(ValidatedPlan(a), ValidatedPlan(b), bound, (a, b))
+
+        def changed(snapshot, node):
+            nodes = tuple(node if n.id == node.id else n for n in snapshot.plan.nodes)
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes))
+
+        join = after.plan.nodes[-1]
+        self.assertIsNone(proof(before, changed(after, replace(join, predicate=TRUE))))
+        self.assertIsNone(proof(before, changed(after, replace(join, left=join.right, right=join.left))))
+        self.assertIsNone(proof(before, after, 2**64))
+        self.assertEqual(proof(before, after, 2**64 - 1), "bag")
+        self.assertIsNone(proof(*(replace(s, plan=replace(s.plan, output=("p", "s"))) for s in (before, after))))
+        tables = (before.tables[0], Table("P", (Column("p", "Int64", True),), ()), before.tables[2])
+        self.assertIsNone(proof(replace(before, tables=tables), replace(after, tables=tables)))
+        # Removing the check leaves all ordinary values unchanged.
+        check = after.plan.node_map()["checked"]
+        plain = replace(check, columns=(replace(check.columns[0], require_at_most_one=None),))
+        self.assertIsNone(proof(before, changed(after, plain)))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_checked_comparison_against_explicit_rows_at_both_timings(self):
+        from native_adapter.scalar_demand import _sites
+        from native_adapter.scalar_timing import _problem
+
+        before, after = self.joined_pair()
+        *prefix, join = after.plan.nodes
+        wrong = replace(join, predicate=replace(join.predicate, kind="gt"))
+        changed = replace(after, plan=replace(after.plan, nodes=(*prefix, wrong)))
+        for timing in ("consumer", "producer"):
+            for candidate, different in ((after, False), (changed, True)):
+                plans = {"before": ValidatedPlan(before), "after": ValidatedPlan(candidate)}
+                sites = {k: _sites(v) for k, v in plans.items()}
+                problem, branches, _ = _problem(plans, sites, 2, timing, 5000, errors_only=False)
+                errors, values = verify.query_diagnostic_obligations(problem, branches, SOLVER, 5000)
+                self.assertEqual(errors.status, "unsat")
+                self.assertEqual(values.status, "sat" if different else "unsat")
 
     def check(self, before, after, timing, bound=2):
         return verify_timing(before, after, before, bound, SOLVER, 5000, 5000, timing)
