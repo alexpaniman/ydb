@@ -1161,6 +1161,31 @@ class LogicalCongruenceTest(unittest.TestCase):
             snap = Snapshot((*outer.tables, source), plan)
             self.assertEqual(input_cardinality_bound(snap, projected.id, 100, ValidatedPlan(snap).schemas), expected)
 
+    def test_shared_input_budget_counts_explicit_ports_and_bounds_nested_duplication(self):
+        base = _snapshot(unique=False)
+        scan = base.plan.nodes[0]
+        output = (scan.columns[0].output,)
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        nodes = [scan]
+        for i in range(6):
+            nodes.append(Filter(f"keep{i}", nodes[-1].id, true))
+        arm = UnionInput(nodes[-1].id, output)
+
+        def copies(n):
+            union = UnionAll("result", (arm,) * n, output, False)
+            return replace(base, plan=Plan((*nodes, union), union.id, output, ()))
+
+        # Twenty explicit uses of a seven-node input require 141 visits.
+        many = copies(20)
+        self.assertEqual(proven_observation(many, many, before_evaluation=True), "bag")
+        self.assertIsNone(proven_observation(many, copies(19), before_evaluation=True))
+        nested = [scan]
+        for i in range(12):
+            branch = UnionInput(nested[-1].id, output)
+            nested.append(UnionAll(f"double{i}", (branch, branch), output, False))
+        deep = replace(base, plan=Plan(tuple(nested), nested[-1].id, output, ()))
+        self.assertIsNone(proven_observation(deep, deep, before_evaluation=True))
+
     def test_shared_alias_chain_retains_every_union_input_and_its_column(self):
         base = _snapshot(unique=False)
         scan = base.plan.nodes[0]

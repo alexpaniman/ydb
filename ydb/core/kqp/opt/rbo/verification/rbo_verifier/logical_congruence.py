@@ -25,7 +25,8 @@ from .types import (
 from .ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, OuterBind, Project, Projection,
     ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _closed_probe_input, _conjuncts, _disjuncts,
-    _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns, has_bound_body, snapshot_expressions,
+    _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns, has_bound_body, plan_node_inputs,
+    snapshot_expressions,
 )
 
 
@@ -796,9 +797,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             count = min(maximum, count * size)
         return count
 
-    # Reusing a table or deterministic CTE in a product binds independent row
-    # occurrences. Bound expansion of heavily shared DAGs and defer to SMT.
-    remaining_visits = max(128, 8 * len(nodes))
+    # Each input reference binds its own row occurrence. Allow for explicit
+    # fan-out while keeping visits linear in the stored graph, even if a
+    # chain of shared producers would expand into an exponential tree.
+    input_count = sum(len(plan_node_inputs(n)) for n in nodes.values())
+    remaining_visits = max(128, 8 * max(len(nodes), 1 + input_count))
 
     def eligible_factor_rows(factor, domains):
         maximum = factor_bounds[factor]
