@@ -7,7 +7,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.dependent_domain import proves_domain_elimination
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection,
+    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
     Scan, ScanColumn, Snapshot, SortOrder, Table, UnionAll, UnionInput,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -104,6 +104,22 @@ def page(offset, take):
     return Expr("and", (Expr("gt", (col("rn"), number(offset))), Expr("lte", (remaining, number(take)))))
 
 
+def nested(source):
+    """Both the probe and its key domain see the current parameter."""
+    outer = Table("O", (Column("p", "Int64", True),), ())
+    invocation = Scan("outer", "O", (ScanColumn("p", "p"),), None, None)
+    nodes = [invocation]
+    for node in source.plan.nodes:
+        if node.id == "L":
+            nodes.append(replace(node, id="input"))
+            node = OuterBind("L", "input", "p", "Int64", True, "param")
+        nodes.append(node)
+    nodes.append(Filter("eligible", source.plan.root, Expr("lt", (col("b"), col("param")))))
+    nodes.append(LateralApply("lookup", invocation.id, "eligible", (("L", "p"),)))
+    plan = Plan(tuple(nodes), "lookup", ("p", *source.plan.output), ())
+    return Snapshot((*source.tables, outer), plan, unordered_result=True)
+
+
 def certificate(before, after, bound=LARGE):
     return proves_domain_elimination(ValidatedPlan(before), ValidatedPlan(after), bound)
 
@@ -118,6 +134,17 @@ def explicit(before, after, bound=2):
 
 
 class DependentDomainTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_nested_domain_can_only_expose_total_groups(self):
+        left, right = (nested(s) for s in pair(scalar=True))
+        self.assertFalse(certificate(left, right))
+        self.assertEqual(explicit(left, right), "UNKNOWN")
+        for column, maximum, expected in (("x", 1, True), ("y", 1, False), ("x", 2, False)):
+            cap = TableRowBounds(LARGE, {}, key_row_bounds=(KeyRowBound("S", (column,), maximum),))
+            self.assertEqual(certificate(left, right, cap), expected)
+            if expected:
+                self.assertEqual(explicit(left, right, replace(cap, default=2)), "VERIFIED_BOUNDED")
+
     def test_domain_proof_without_an_explicit_order(self):
         before, after = pair()
         problem = build_transformation_pair_problem(

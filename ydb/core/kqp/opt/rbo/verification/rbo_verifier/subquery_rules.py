@@ -9,7 +9,8 @@ from itertools import count
 
 from .analysis import _project_effects
 from .ir import (
-    Aggregate, Expr, Filter, Join, Limit, Project, Projection, Sort, UnionAll, _total_probe_expression, plan_node_inputs,
+    Aggregate, Expr, Filter, Join, LateralApply, Limit, Project, Projection, Sort, UnionAll,
+    _total_probe_expression, plan_node_inputs,
 )
 
 
@@ -118,7 +119,7 @@ def _numbered_bag(project):
 
 
 def bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=None, total=_total_probe_expression,
-                        bag_roots=(), allow_row_number=False):
+                        bag_roots=(), allow_row_number=False, expand_lateral=False):
     # Every consumer of a replaced relation must tolerate a change in row
     # visitation. A single LIMIT, window or checked projection on any path
     # can expose it, including on a second use of a shared relation.
@@ -136,6 +137,10 @@ def bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=N
                 carries_bag = _singleton_prefix(node, nodes)
             elif allow_row_number and isinstance(node, Project) and node.logical_window:
                 carries_bag = _numbered_bag(node)
+            elif expand_lateral and isinstance(node, LateralApply):
+                # The caller must expand the invocation and prove the
+                # entire resulting bag, including all producer checks.
+                carries_bag = True
             else:
                 carries_bag = bag_consumer(node, checked_counts=checked_counts, total=total)
         for child in plan_node_inputs(node):

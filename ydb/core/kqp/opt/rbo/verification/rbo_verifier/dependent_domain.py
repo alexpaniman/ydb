@@ -20,7 +20,7 @@ from dataclasses import replace
 
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
-    Aggregate, Expr, Filter, Join, LateralApply, Project, Projection, SnapshotError,
+    Aggregate, Expr, Filter, Join, Project, Projection, SnapshotError,
     _conjuncts, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .logical_congruence import proven_observation
@@ -145,14 +145,15 @@ def _substitute(validated, probe, nodes, uses):
 
 def proves_domain_elimination(before, after, row_bound):
     """Prove the two complete bags, including every check on the enlarged input."""
+    from .lateral_expansion import expand_lateral_joins
+
     a, b = before.snapshot, after.snapshot
     if (a.stage_graph or b.stage_graph or a.plan.subplans or b.plan.subplans or a.semantic_mode
-            or any(isinstance(n, LateralApply) for n in a.plan.nodes)
             or not any(isinstance(n, Join) and n.kind == "cross" for n in a.plan.nodes)):
         return False
 
     nodes = a.plan.node_map()
-    safe = bag_observed_nodes(before, nodes)
+    safe = bag_observed_nodes(before, nodes, expand_lateral=True)
     uses = Counter(child for n in nodes.values() for child in plan_node_inputs(n))
     for probe in nodes.values():
         if (not isinstance(probe, Join) or probe.kind not in {"inner", "left", "left_semi", "left_anti"}
@@ -162,11 +163,16 @@ def proves_domain_elimination(before, after, row_bound):
             candidate = _substitute(before, probe, nodes, uses)
             if candidate is None:
                 continue
+            # The removed domain can itself read parameters from an
+            # enclosing invocation. Expand only after proving the local
+            # substitution, when the lookup no longer needs those bindings.
+            candidate = expand_lateral_joins(candidate, row_bound=row_bound)
+            target = expand_lateral_joins(after, row_bound=row_bound)
             # The algebra checks all COUNT guards at their producers,
             # including groups outside D. If one could fail, even an exact
             # match of the two layouts is insufficient.
-            if proven_observation(candidate.snapshot, b, before_evaluation=True, row_bound=row_bound,
-                                  schemas=(candidate.schemas, after.schemas), preserve_scan_order=False) == "bag":
+            if proven_observation(candidate.snapshot, target.snapshot, before_evaluation=True, row_bound=row_bound,
+                                  schemas=(candidate.schemas, target.schemas), preserve_scan_order=False) == "bag":
                 analyze_validated(before)
                 analyze_validated(after)
                 return True

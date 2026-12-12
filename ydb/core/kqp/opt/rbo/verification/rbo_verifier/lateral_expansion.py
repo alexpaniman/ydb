@@ -49,7 +49,34 @@ def _key_only_group(node):
             and not node.aggregates and not node.distinct_all)
 
 
-def expand_lateral_joins(validated, *, reduce_exists=False):
+def _closed_join_input(validated, nodes, root, row_bound):
+    """A join inside an invocation may share a repeatable, total right bag.
+
+    Closed scans, filters and projections need no grouping argument. For
+    a grouped lookup, walk the entire input and check every producer guard
+    at the requested bound, even when no invocation would request a row.
+    """
+    node = nodes[root]
+    grouped = False
+    while isinstance(node, (Project, Filter, Aggregate)):
+        if not bag_consumer(node, checked_counts=True, total=_total_body_expression):
+            return False
+        if isinstance(node, Aggregate) or (isinstance(node, Project) and any(
+                c.require_at_most_one is not None for c in node.columns)):
+            grouped = True
+        node = nodes[node.input]
+    if not _closed_probe_input(node.id, nodes, {}):
+        return False
+    if not grouped:
+        return True
+    # The pre-evaluation algebra cannot derive a bound through a failing
+    # count, a possible overflow or a non-total expression.
+    from .logical_congruence import input_cardinality_bound
+    return row_bound is not None and input_cardinality_bound(
+        validated.snapshot, root, row_bound, validated.schemas) is not None
+
+
+def expand_lateral_joins(validated, *, reduce_exists=False, row_bound=None):
     snapshot = validated.snapshot
     plan = snapshot.plan
     if snapshot.stage_graph or snapshot.semantic_mode or plan.subplans or not any(isinstance(n, LateralApply) for n in plan.nodes):
@@ -59,6 +86,10 @@ def expand_lateral_joins(validated, *, reduce_exists=False):
     presence_only = set(_presence_probes(nodes, validated.schemas)) if reduce_exists else set()
     fresh = fresh_names(validated)
     rewritten = {}
+
+    def closed_right(root):
+        return _closed_join_input(validated, nodes, root, row_bound)
+
     for node in plan.nodes:
         if isinstance(node, LateralApply) and safe[node.id]:
             if node.id in presence_only:
@@ -69,8 +100,8 @@ def expand_lateral_joins(validated, *, reduce_exists=False):
             elif isinstance(nodes[node.right], UnionAll):
                 changes = _lateral_union(node, nodes, validated.schemas, fresh)
             else:
-                changes = (_lateral_aggregate(node, nodes, validated.schemas, fresh)
-                           or _lateral_row_lookup(node, nodes, validated.schemas, fresh))
+                changes = (_lateral_aggregate(node, nodes, validated.schemas, fresh, closed_right)
+                           or _lateral_row_lookup(node, nodes, validated.schemas, fresh, closed_right))
             rewritten.update((n.id, n) for n in changes)
     if not rewritten:
         return validated
@@ -100,10 +131,20 @@ def _total_body_expression(expr):
     return expr.kind == "void" or _total_probe_expression(expr)
 
 
-def lateral_body(apply, inner, nodes, *, drop_sorts=False, stable_group=None, distinct_outer=False):
+def lateral_body(apply, inner, nodes, *, drop_sorts=False, stable_group=None, distinct_outer=False,
+                 closed_right=None):
     """Collect total operators above the bindings and a repeatable closed input."""
     body = []
-    while isinstance(inner, (Filter, Project, Sort, Aggregate)):
+    while isinstance(inner, (Filter, Project, Sort, Aggregate, Join)):
+        if isinstance(inner, Join):
+            # Only a join driven by its left rows can carry each invocation
+            # through unchanged. A right-only output row has no parameter.
+            if (closed_right is None or inner.kind not in {"inner", "left", "left_semi", "left_anti", "cross"}
+                    or not bag_consumer(inner) or not closed_right(inner.right)):
+                break
+            body.append(inner)
+            inner = nodes[inner.left]
+            continue
         if isinstance(inner, Sort) and not drop_sorts:
             break
         if isinstance(inner, Aggregate) and (not distinct_outer or not inner.keys or inner.distinct_all):
@@ -130,6 +171,9 @@ def lateral_body(apply, inner, nodes, *, drop_sorts=False, stable_group=None, di
 
 def _carry_lateral_fields(steps, body, carry, fresh):
     for node in body:
+        if isinstance(node, Join):
+            steps.append(replace(node, id=fresh("body"), left=steps[-1].id))
+            continue
         if isinstance(node, Project):
             node = replace(node, columns=node.columns + carry)
         elif isinstance(node, Aggregate):
@@ -298,7 +342,7 @@ def ordered_scalar_lookup(validated, sub, consumer, selection):
     return expanded
 
 
-def _lateral_row_lookup(apply, nodes, schemas, fresh):
+def _lateral_row_lookup(apply, nodes, schemas, fresh, closed_right=None):
     """Distribute a total lookup over the actual outer bag.
 
     Filters and maps retain duplicate invocations. A grouping step would
@@ -316,7 +360,7 @@ def _lateral_row_lookup(apply, nodes, schemas, fresh):
             return ()
         parsed = lateral_body(apply, nodes[selection.source], nodes)
     else:
-        parsed = lateral_body(apply, right, nodes, drop_sorts=True, distinct_outer=distinct)
+        parsed = lateral_body(apply, right, nodes, drop_sorts=True, distinct_outer=distinct, closed_right=closed_right)
     if parsed is None:
         return ()
     return _expand_rows(apply, parsed, schemas, fresh, schemas[apply.id], selection)
@@ -372,7 +416,7 @@ def _expand_rows(apply, parsed, schemas, fresh, outputs, selection=None):
     return steps
 
 
-def _lateral_aggregate(apply, nodes, schemas, fresh):
+def _lateral_aggregate(apply, nodes, schemas, fresh, closed_right):
     """One global aggregate per invocation supplies exactly one right row."""
     output_projects, group = projection_chain(nodes, nodes[apply.right])
     if not is_scalar_group(group):
@@ -382,7 +426,7 @@ def _lateral_aggregate(apply, nodes, schemas, fresh):
               and not outer.distinct_all and set(outer.keys) <= {d for _, d in apply.bindings})
     if not _closed_probe_input(outer.input if unique else outer.id, nodes, {}):
         return ()
-    parsed = lateral_body(apply, nodes[group.input], nodes)
+    parsed = lateral_body(apply, nodes[group.input], nodes, closed_right=closed_right)
     if parsed is None:
         return ()
     inner, local, body = parsed

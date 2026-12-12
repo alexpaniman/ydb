@@ -6,12 +6,14 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, ExistsSubplan, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan,
+    Aggregate, AggregateTrait, Column, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, OuterBind, Plan,
     Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput,
     Table, UnionAll, UnionInput, UniqueKey, WINDOW_RANK_FRAME,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import expand_lateral_joins
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import singleton_scalar_lookups
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
+    _inline_lateral_test, singleton_scalar_lookups,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
@@ -41,6 +43,43 @@ def lookup_inputs(distinct, drop_key):
     binding = OuterBind("bound", "S", "a", "Int64", True, "local")
     nodes.append(binding)
     return tables, nodes, names
+
+
+def nested_lookup(*, kind="left_semi", nullable=True, limited=False):
+    """Compare each invocation's rows with a third table, preserving duplicates."""
+    tables, nodes, names = lookup_inputs(False, False)
+    third = Table("T", (Column("k", "Int64", nullable), Column("v", "Int64", nullable)), ())
+    scan = Scan("T", "T", (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+    nodes.append(scan)
+    if limited:
+        nodes.append(Limit("limit", "T", number(1), None, "undefined"))
+    on = Expr("lte", (col("v"), col("x")))
+    join = Join("test", "bound", nodes[-1].id, kind, (JoinKey("y", "k"),), on)
+    gate = Filter("selected", "test", Expr("lt", (col("x"), col("local"))))
+    apply = LateralApply("lookup", "params", gate.id, (("bound", "a"),))
+    output = (*names, "x", "y")
+    if kind in {"left", "inner"}:
+        output += ("k", "v")
+    plan = Plan((*nodes, join, gate, apply), apply.id, output, ())
+    return Snapshot((*tables, third), plan, unordered_result=True)
+
+
+def nested_test(source, operation, *, expression="and"):
+    *prefix, join, gate, apply = source.plan.nodes
+    member = col("member")
+    if operation == "in":
+        call = InSubplan("member", "T", SubplanOutput("y", "Int64", True), SubplanOutput("k", "Int64", True),
+                         (gate.id,), nullable=True, dependencies=("x", "y"), predicate=join.predicate)
+    else:
+        missing = Expr("eq", (col("y"), col("k")))
+        predicate = Expr("and", (missing, join.predicate))
+        call = ExistsSubplan("member", "T", predicate, ("x", "y"), (gate.id,))
+    if expression == "not":
+        member = Expr("not", (member,))
+    condition = Expr("or" if expression == "or" else "and", (gate.predicate, member))
+    selected = replace(gate, input=join.left, predicate=condition)
+    plan = replace(source.plan, nodes=(*prefix, selected, apply), subplans=(call,))
+    return replace(source, plan=plan)
 
 
 def correlated_count(*, grouped=True, distinct=True, drop_key=False, limit=False):
@@ -151,6 +190,31 @@ def explicit(before, after, bound=2):
 
 
 class LateralExpansionTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_only_left_driven_joins_can_carry_each_invocation(self):
+        for kind in ("left", "inner", "left_semi", "left_anti"):
+            with self.subTest(kind=kind):
+                source = nested_lookup(kind=kind)
+                target = expand_lateral_joins(ValidatedPlan(source), row_bound=10**18).snapshot
+                self.assertIsNot(source, target)
+                self.assertEqual(explicit(source, target), "VERIFIED_BOUNDED")
+        for source in (nested_lookup(kind="right"), nested_lookup(kind="full"), nested_lookup(limited=True)):
+            self.assertIs(expand_lateral_joins(ValidatedPlan(source), row_bound=10**18).snapshot, source)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_nested_positive_membership_matches_true_rows_only(self):
+        target = nested_lookup()
+        for operation in ("in", "exists"):
+            original = nested_test(target, operation)
+            proof = build_transformation_pair_problem(original, target, 10**18, observation_snapshot=original,
+                                                      structural_only=True)
+            self.assertEqual(proof.proof_method, "logical_bag_congruence")
+            self.assertEqual(explicit(original, target), "VERIFIED_BOUNDED")
+            for expression in ("not", "or"):
+                changed = nested_test(target, operation, expression=expression)
+                self.assertIs(_inline_lateral_test(ValidatedPlan(changed)).snapshot, changed)
+                self.assertEqual(explicit(changed, target), "COUNTEREXAMPLE")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_union_keeps_each_arms_columns_and_parameter_bindings(self):
         source = union_lookup()
