@@ -136,6 +136,29 @@ def _union_columns(node, sources, intern, layouts):
     return union, columns
 
 
+def _padding_filters(plan, schemas):
+    """Find filter uses that discard every NULL-extended row of an outer join."""
+    joins = {n.id: n for n in plan.nodes if isinstance(n, Join) and n.kind in {"left", "right", "full"}}
+    if not joins:
+        return set()
+    # A subquery bound at the filter can fail on an unmatched row even
+    # when a different conjunct would discard that row.
+    calls = {c for s in plan.subplans for c in s.consumers}
+    return {f.id for f in plan.nodes if isinstance(f, Filter) and f.input in joins and f.id not in calls
+            and _total_probe_expression(f.predicate) and _rejects_padding(joins[f.input], f.predicate, schemas)}
+
+
+def _rejects_padding(join, predicate, schemas):
+    # A direct operand of a strict comparison must be present for TRUE.
+    # OR, NULL-safe equality and expressions like COALESCE cannot supply
+    # this fact about a column nested inside them.
+    required = {a.column for term in _conjuncts(predicate)
+                if term.kind in {"eq", "lt", "lte", "gt", "gte"} and not term.null_safe
+                for a in term.args if a.kind == "column"}
+    return ((join.kind == "left" or not required.isdisjoint(schemas[join.left]))
+            and (join.kind == "right" or not required.isdisjoint(schemas[join.right])))
+
+
 def _count_before_deduplication(node, nodes):
     if node.distinct_all or len(node.aggregates) != 1:
         return node
@@ -582,7 +605,8 @@ def _correlated_scalar_body(snapshot, nodes, subplan, sites, intern, bound, sche
 def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
                schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
                group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
-               concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False, formal_bindings=None):
+               concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False,
+               formal_bindings=None, padding_filters=()):
     if snapshot.stage_graph is not None:
         raise _OutsideAlgebra
     if fold_partition_joins:
@@ -1512,7 +1536,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             names = {name: previous[k] for name, k in names.items()}
         alias_chains[node.id] = (source, names)
 
-    def visit(node_id):
+    def visit(node_id, *, matched_only=False):
         nonlocal remaining_visits
         if node_id in alias_chains:
             source, names = alias_chains[node_id]
@@ -1525,6 +1549,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         if remaining_visits < 0:
             raise _OutsideAlgebra
         node = nodes[node_id]
+        if matched_only:
+            # Only this use discards every unmatched row. Keep the original
+            # join for other consumers and the complete filter for matches.
+            node = replace(node, kind="inner")
         partition_join = False
         if (fold_partition_joins and isinstance(node, Join) and node.predicate == _TRUE
                 and (node.kind == "inner" or node.kind == "cross" and not node.keys)):
@@ -1754,7 +1782,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 source.bag()
             rows = replace(source, columns={c.output: project(c.expression) for c in node.columns})
         elif isinstance(node, Filter):
-            source = visit(node.input)
+            source = visit(node.input, matched_only=node.id in padding_filters)
             source.bag()
             source, columns = bind_subplans(node, source)
             rows = replace(source, predicates=source.predicates | conjuncts(node.predicate, columns), exactly_one=False)
@@ -2274,6 +2302,21 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                 return "sequence" if left[-2] is not None else "bag"
         except _OutsideAlgebra:
             pass
+    # A matching pair of outer joins may already have the same signature
+    # even if only one has a filter immediately above it. Keep that proof
+    # first, then try the equivalent products of matched rows.
+    if before_evaluation and all(s is not None for s in schemas):
+        filters = tuple(_padding_filters(s.plan, schema) for s, schema in zip((before, after), schemas))
+        if any(filters):
+            try:
+                left, right = (_signature(snapshot, intern, before_evaluation=True, fold_counts=True, row_bound=row_bound,
+                                          schemas=schema, preserve_scan_order=False, padding_filters=sites,
+                                          match_scalar_errors=match_scalar_errors)
+                               for snapshot, schema, sites in zip((before, after), schemas, filters))
+                if left == right:
+                    return "sequence" if left[-2] is not None else "bag"
+            except _OutsideAlgebra:
+                pass
     return None
 
 

@@ -95,6 +95,66 @@ def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=Fa
 
 
 class LogicalCongruenceTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_strict_filter_discards_only_the_padding_it_rejects(self):
+        columns = (Column("k", "Int64", True), Column("v", "Int64", True))
+        tables = tuple(Table(t, columns, ()) for t in ("a", "b"))
+        scans = tuple(Scan(t, t, tuple(ScanColumn(c.name, t + c.name) for c in columns), None, None) for t in ("a", "b"))
+        output = ("av", "bv")
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        a, b = (Expr("column", column=c) for c in output)
+        zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+        equal = Expr("eq", (a, b))
+        positive = Expr("gt", (b, zero))
+
+        def plan(kind, predicate, *, shared=False, scalar=False):
+            join = Join("pairs", "a", "b", kind, (JoinKey("ak", "bk"),), true)
+            nodes = [*scans, join]
+            calls = ()
+            if scalar:
+                # The scalar runs on each filter input, even when a strict
+                # comparison on that same row cannot be TRUE.
+                lookup = Scan("values", "a", (ScanColumn("k", "x"),), None, None)
+                nodes.append(lookup)
+                calls = (ScalarSubplan("s", lookup.id, SubplanOutput("x", "Int64", True), ("keep",)),)
+                predicate = Expr("and", (predicate, Expr("eq", (a, Expr("column", column="s")))))
+            nodes.append(Filter("keep", join.id, predicate))
+            if shared:
+                arms = (UnionInput("keep", output), UnionInput(join.id, output))
+                nodes.append(UnionAll("also_unfiltered", arms, output, False))
+            return Snapshot(tables, Plan(tuple(nodes), nodes[-1].id, output, calls))
+
+        def check(kind, predicate, expected, **options):
+            left, right = plan(kind, predicate, **options), plan("inner", predicate, **options)
+            schemas = ValidatedPlan(left).schemas, ValidatedPlan(right).schemas
+            proof = proven_observation(left, right, before_evaluation=True, row_bound=10**18,
+                                       schemas=schemas, match_scalar_errors=True)
+            self.assertEqual(proof, "bag" if expected == "VERIFIED_BOUNDED" else None)
+            problem = build_logical_kernel_problem_for_tests(left, right, 2, 10000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 10000).status, expected)
+
+        for kind in ("left", "right", "full"):
+            check(kind, equal, "VERIFIED_BOUNDED")
+        check("left", Expr("and", (positive, true)), "VERIFIED_BOUNDED")
+        check("right", positive, "COUNTEREXAMPLE")
+        check("full", positive, "COUNTEREXAMPLE")
+        check("left", replace(equal, null_safe=True), "COUNTEREXAMPLE")
+        check("left", Expr("or", (positive, true)), "COUNTEREXAMPLE")
+        check("left", equal, "COUNTEREXAMPLE", shared=True)
+        check("left", positive, "COUNTEREXAMPLE", scalar=True)
+
+        # A forwarding map separates just one filter from its join. Their
+        # original outer-join signatures still agree without the reduction.
+        original = plan("left", equal)
+        *inputs, keep = original.plan.nodes
+        forwarded = Project("aliases", keep.input, (Projection("av", a), Projection("bv", b)), False)
+        mapped = replace(original, plan=Plan((*inputs, forwarded, replace(keep, input=forwarded.id)), keep.id, output, ()))
+        self.assertEqual(proven_observation(
+            original, mapped, before_evaluation=True, row_bound=10**18,
+            schemas=(ValidatedPlan(original).schemas, ValidatedPlan(mapped).schemas),
+        ), "bag")
+
     def test_correlated_decimal_avg_needs_headroom_on_each_invocation(self):
         raw = _correlated_scalar_snapshot("avg")
         raw["schema"]["tables"][1]["columns"][1]["type"] = "Decimal(34,2)"
