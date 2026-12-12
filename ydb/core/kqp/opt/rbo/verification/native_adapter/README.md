@@ -1183,6 +1183,17 @@ printf '%s\n' '[2,2]' '[9007199254740992,2]' | \
   python3 -m native_adapter check-avg-group --type Int64 --compare-reductions
 ```
 
+For `AVG(DISTINCT x)`, the group report includes `"distinct": true`.
+Count each different non-NULL source integer once, before conversion
+to Double. The Aggregation 10 and 62 examples use three different
+integers. Grouping 1 and 5 first preserves all six units. Adding 5
+and then 1 to 2⁵³ loses two units and changes the rounded mean by 0.5.
+
+```sh
+printf '%s\n' '[1,1]' '[5,1]' '[9007199254740992,1]' | \
+  python3 -m native_adapter check-avg-group --type Int64 --compare-reductions
+```
+
 When the AVG argument is a grouping key, Q35 can supply five copies
 of one integer. Its `four_plus_one` and `three_plus_two` examples differ
 in the sizes of the two partial sums. Rounding the three-member sum first
