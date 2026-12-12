@@ -671,15 +671,26 @@ corpus and bisection runs reject verdicts containing these extra assumptions.
 The [integral AVG search](rbo_verifier/average_probe.py) can return early
 only with `UNKNOWN` in binary64 mode. It first requires a structural
 comparison conditional on stable integral AVG and sample deviation.
-It then chooses one present member as a group representative and counts all
-non-NULL contributors with null-safe equality on the grouping keys. The
-counts must describe exactly two ones and one 2⁵³, or two twos and two
-copies of 2⁵³. Each histogram exceeds the two-contributor exactness bound
-and admits different means under the two tested orders. The witness and
-histogram choice come from one model. Neither reduction is evidence about
-the schedule of a specific plan. Restricting the search to the first
-slot, one aggregate and three input rows per table is safe because a miss
-cannot establish a proof or a counterexample.
+For a final group with all keys and results visible, it can compare the
+entire input bags before grouping. Direct aliases align each key and each
+aggregate argument by result position. The functions, argument types and
+result types must agree. COUNT(*) only needs the bag multiplicity. This
+rule allows exact integer sums, minima, maxima and counts alongside AVG
+of a grouping key. It checks the original EXISTS and join predicates
+in the projected input plans. Equal input bags give identical member
+histograms, so stability of the reported means on the before side
+suffices for both plans. Any terminal order and limit must match.
+
+The search chooses a present member and counts non-NULL contributors
+with null-safe equality on the grouping keys. It tests two ones and one
+2⁵³, two twos and two copies of 2⁵³, or five copies of the same key.
+For the last case the key is floor(2⁵⁴ / 5) + 3. Merging three and two
+copies rounds the three-member sum before the final addition. Merging
+four and one doubles exactly twice before that addition. The two
+rounded means must differ. The database and histogram come from one
+model. Neither reduction identifies the schedule of a specific plan.
+Searching only the first slot of one aggregate with at most five rows
+per table is safe because a miss falls back to the full check.
 
 A declared integer functional dependency maps a tuple of present integer
 keys to one nullable integer. One SMT function serves all slots of the same
