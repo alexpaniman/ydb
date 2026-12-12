@@ -47,7 +47,8 @@ solver=/path/to/z3
 python3 -m offline run "$corpus" --output stage-run --solver "$solver" \
   --rows 2 --solver-ms 60000 --construction-ms 60000 --wall-seconds 240 \
   --search-scalar-witness
-python3 "$PYTHONPATH/benchmark_ut/check_stage_release.py" --baseline current "$corpus" stage-run
+python3 "$PYTHONPATH/benchmark_ut/check_stage_release.py" --baseline current \
+  --replay-errors-with "$solver" "$corpus" stage-run
 ```
 
 The expected exit code from `offline run` is 1 because three cases differ
@@ -61,6 +62,15 @@ the original observation and both plan hashes, bounds and verdicts. Every
 proof needs a method, every counterexample needs decoded rows, and every
 known inconclusive result needs its recorded reason. A timeout in place
 of a known model limitation counts as a difference.
+
+The optional `--replay-errors-with` check uses the solver binary recorded
+in the receipts. It evaluates both original plans again, fixing the database
+to the saved rows, including NULLs and absent rows. For each of the three
+counterexamples, it requires that only error is possible before filter
+pushdown and only success afterward. It also checks that no model exclusion
+is reachable on those inputs. The report includes all solver answers under
+`error_replays` and identifies the verifier used for replay. This works
+with either baseline and needs no running YDB.
 
 ### Current results with scalar errors inside IN
 
@@ -91,6 +101,32 @@ is the median of four fresh processes on one CPU, including startup.
 The sum of medians for seven controls changed by less than one percent
 at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
 with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
+
+### What remains open when a scalar guard can fail
+
+The current two-row check requires `witness_error_side: before` on all
+three counterexamples. It also requires a proof of agreement on inputs
+outside all model exclusions for the seven open scalar comparisons.
+Six use `logical_guarded_congruence`. Q6 scalar inlining uses SMT. The
+same restricted result holds for the three affected whole logical
+result slots. These checks leave the overall verdicts at `UNKNOWN`.
+The open question is which plans must evaluate a scalar when its lookup
+returns multiple rows. Q17 has a separate numerical obligation.
+
+The verifier now checks for an error on just one side before comparing
+successful results on eligible singleton plans. A restricted proof also
+avoids a second witness search on a smaller input. These changes removed
+three long waits on TPC-DS Q54 in the two-row release run.
+
+| Q54 comparison | `636f088d7cd` | `478650a227e` | Verdict |
+|---|---:|---:|---|
+| Push filters before inlining | 66.73 s | 2.45 s | Counterexample |
+| Inline scalar subplans | 65.04 s | 1.48 s | Unknown |
+| Logical rewrites I | 61.50 s | 1.48 s | Unknown |
+
+These are elapsed times from individual process receipts, including startup.
+The runs used the same captures, Python, Z3 and 60-second solver budget
+in twelve disjoint batches. Machine load can differ between runs.
 
 ### Conditional diagnostics for open logical comparisons
 
