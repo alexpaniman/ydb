@@ -914,6 +914,44 @@ multiplicity. Expect exit code 2 with `admitted: false` and extrema
 printf '%s\n' '[4,2]' '[5,2]' | python3 -m native_adapter check-stddev-group --type Int64
 ```
 
+### Understanding an AVG rounding example
+
+The ordinary `verify` command can explain why a proof depends on how
+integral AVG combines partial sums. Try the Q17 rewrite above with a
+two-row cap per table. The expected exit code is 2 for `UNKNOWN`.
+
+```bash
+python3 -m native_adapter verify "${plans[@]}" --rows 2 --solver "$z3"
+```
+
+In `rounding_example`, `witness` contains a small database and `group`
+identifies an aggregate in the before plan. The `counts` array lists each
+non-NULL argument and its multiplicity in one group. For Q17, two copies
+of 2 and two copies of 2⁵³ suffice. Add the smaller numbers first and the
+mean is 4,503,599,627,370,497. Add them last and each rounds away, leaving
+4,503,599,627,370,496. To replay just those additions, run
+
+```sh
+printf '%s\n' '[2,2]' '[9007199254740992,2]' | \
+  python3 -m native_adapter check-avg-group --type Int64 --compare-reductions
+```
+
+The two entries in `reductions` are arithmetic examples. Neither one is
+assigned to a particular plan. A difference leaves the all-schedules
+check open. Establishing an optimizer counterexample would require
+showing that the plans can return different results.
+
+After structural proofs decline a logical pair in binary64 mode, the
+verifier can check whether stable AVG and sample deviation would suffice.
+If so, it searches the before plan for one of two small histograms on a
+simple input to an Int64 or Uint64 AVG. It uses at most three rows per
+table and preserves tighter caps and other restrictions. The requested
+bound stays at the top level and `sample_bounds` records the smaller
+search. A miss falls back to general verification with the remaining
+time budget. With `--via`, a successful proof through the intermediate
+plans takes priority. Formula emission and output diagnostics still
+use the full verification path.
+
 ### Checking the integers reaching AVG
 
 `verify-avg-inputs` checks the entire Initial-to-Final buffered result under

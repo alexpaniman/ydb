@@ -52,6 +52,10 @@ If a scalar cardinality check leaves the verdict open, use
 [`find-scalar-input`](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
 on the same pair. It looks for a small input where the point of evaluation
 changes whether the two plans agree on success or error.
+For an integral AVG, `UNKNOWN` can include a
+[`rounding_example`](native_adapter/README.md#understanding-an-avg-rounding-example).
+It gives the input rows and two ways to sum one group's values that
+produce different means.
 
 To try several caps on one pair, replace `--rows 2` with
 `--row-bounds 2 3 10`. A proof at a larger cap covers every smaller cap.
