@@ -137,6 +137,91 @@ class Fixture:
         return node
 
 
+def conditional_scan(truth, *, present=True):
+    """Match the extractor's full or empty range and a folded Optional<Bool>."""
+    fixture = Fixture()
+    read = fixture.raw["operators"][2]
+    fixture.raw["logical_complete"] = False
+    read["complete"] = False
+    table = fixture.raw["catalog"]["tables"][0]
+    table.update(primary_key=["k"], unique_keys=[{"columns": ["k"], "nulls_distinct": False}])
+    read["fields"].update(storage_type=2, has_range_info=True, range_used_prefix_len=1,
+                          range_key_columns_hex=[hx("k")], range_point_prefix_len=0, range_expected_max_ranges=1,
+                          range_main_table_hex=hx("T"), range_point_prefixes=[])
+
+    def call(op, *args):
+        return fixture.call(op, list(args), None)
+
+    def flag(value):
+        return fixture.call("Bool", [fixture.expr("Atom", "true" if value else "false")], data_type("Bool"))
+
+    value, fallback = flag(truth), flag(not truth)
+    optional = (fixture.call("Just", [value], data_type("Bool", True)) if present
+                else call("Nothing", fixture.descriptor("Bool", optional=True)))
+    guard = call("Coalesce", optional, fallback)
+    missing = call("Nothing", fixture.descriptor("Int32", optional=True))
+    zero = fixture.expr("Atom", "0")
+    end = fixture.expr("List", children=[missing, call("Int32", zero)])
+    full = call("AsRange", fixture.expr("List", children=[end, end]))
+    empty = call("RangeEmpty")
+    choice = call("If", guard, full, empty)
+    cap = call("Uint64", fixture.expr("Atom", "10000"))
+    ranges = call("RangeFinalize", call("RangeMultiply", cap, call("RangeUnion", choice)))
+    next(role for role in read["expressions"] if role["role"] == "ranges")["root"] = ranges
+    nodes = {n["id"]: n for n in fixture.expressions}
+    return fixture, {k: nodes[ref] for k, ref in {
+        "choice": choice, "guard": guard, "zero": zero, "end": end, "empty": empty, "full": full,
+        "missing": missing, "value": value, "fallback": fallback, "optional": optional,
+    }.items()}
+
+
+class ConditionalRangeTest(unittest.TestCase):
+    def test_bad_arms_metadata_and_condition_are_rejected_even_on_a_dead_branch(self):
+        for fault in ("flag", "annotated", "unsafe", "swap", "wrong_type", "arity", "nullable", "input", "integer"):
+            with self.subTest(fault=fault):
+                fixture, nodes = conditional_scan(False)
+                if fault == "flag":
+                    nodes["zero"]["content_hex"] = hx("1")
+                elif fault == "annotated":
+                    nodes["end"]["type"] = data_type()
+                elif fault == "unsafe":
+                    nodes["full"]["has_side_effects"] = True
+                elif fault == "swap":
+                    nodes["choice"]["children"][1:] = [nodes["empty"]["id"], nodes["full"]["id"]]
+                elif fault == "wrong_type":
+                    nodes["missing"]["children"] = [fixture.descriptor("Uint32", optional=True)]
+                elif fault == "arity":
+                    nodes["empty"]["children"] = [fixture.descriptor("Int32")]
+                elif fault == "nullable":
+                    nodes["choice"]["children"][0] = nodes["optional"]["id"]
+                elif fault == "input":
+                    nodes["choice"]["children"][0] = fixture.expr("Argument", "free", annotation=data_type("Bool"))
+                elif fault == "integer":
+                    nodes["choice"]["children"][0] = fixture.literal(1)
+                with self.assertRaises(AdapterError):
+                    lower(fixture.raw)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_range_membership_equals_the_condition_with_or_without_a_value(self):
+        for truth in (True, False):
+            for present in (True, False):
+                with self.subTest(truth=truth, present=present):
+                    fixture, _ = conditional_scan(truth, present=present)
+                    limited = parse_snapshot(lower(fixture.raw))
+                    # Compare to the same scan with no range. If the range
+                    # is empty, a row passing the residual filter witnesses it.
+                    read = fixture.raw["operators"][2]
+                    read["fields"] = Fixture().raw["operators"][2]["fields"]
+                    read["fields"]["storage_type"] = 2
+                    read["expressions"] = Fixture().raw["operators"][2]["expressions"]
+                    read["complete"] = fixture.raw["logical_complete"] = True
+                    original = parse_snapshot(lower(fixture.raw))
+                    problem = build_transformation_pair_problem(original, limited, 1, 5000,
+                                                                observation_snapshot=original, explicit_rows=True)
+                    expected = "VERIFIED_BOUNDED" if truth == present else "COUNTEREXAMPLE"
+                    self.assertEqual(solve(problem, SOLVER, 1, 5000).status, expected)
+
+
 class AdapterTest(unittest.TestCase):
     def test_explicit_rows_cannot_erase_a_required_native_context(self):
         snapshot = parse_snapshot(lower(Fixture().raw))

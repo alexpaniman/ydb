@@ -2,7 +2,7 @@
 
 import re
 
-from rbo_verifier.ir import Sort, plan_node_inputs
+from rbo_verifier.ir import Sort, _parse_expr, _total_probe_expression, expression_columns, plan_node_inputs
 from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds
 from .archive import keys, require, uint, unhex
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
@@ -113,6 +113,16 @@ def _closed_composite_range(reader, root, key, catalog, bindings, wrapper):
     return conditions[0] if len(conditions) == 1 else {"kind": "and", "args": conditions}
 
 
+def _range_guard(reader, root):
+    """A range is computed even on an empty scan. Only move a total test to rows."""
+    guard = reader.scalar(root, None, {})
+    require(guard.signature == ("Bool", False), "conditional range requires a non-nullable Bool")
+    test = _parse_expr(guard.expression, "column range condition")
+    require(not expression_columns(test) and _total_probe_expression(test),
+            "conditional range needs a total row-independent condition")
+    return guard.expression
+
+
 def column_range(reader, node, scan, table):
     """Interpret the ComputeNode passed to the ColumnShard source builder."""
     fields = node["fields"]
@@ -190,7 +200,9 @@ def column_range(reader, node, scan, table):
 
     def full_range(root, types):
         endpoints, = args(root, "AsRange", 1)
+        require(nodes[endpoints]["type"] is None, "unexpected full range tuple annotation")
         for endpoint in expr_list(endpoints, 2, 2):
+            require(nodes[endpoint]["type"] is None, "unexpected full range boundary annotation")
             *values, flag = expr_list(endpoint, len(types) + 1, len(types) + 1)
             for value, type_name in zip(values, types):
                 optional, = args(value, "Nothing", 1)
@@ -277,6 +289,14 @@ def column_range(reader, node, scan, table):
         name = unhex(nodes[root]["content_hex"])
         if name == "RangeFor":
             return comparison(root)
+        if name == "If":
+            # The extractor's RangeConst chooses the whole first-key
+            # domain or the empty list. Validate both branches, even if
+            # the condition has folded to a literal.
+            guard, full, empty = args(root, "If", 3)
+            full_range(full, [column["type"]])
+            args(empty, "RangeEmpty", 0)
+            return _range_guard(reader, guard)
         if name == "IfPresent":
             return literal_points(root)
         require(name in {"RangeUnion", "RangeIntersect"}, "unsupported column range set operation")
