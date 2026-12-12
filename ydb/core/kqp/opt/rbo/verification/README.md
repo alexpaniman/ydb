@@ -1,9 +1,10 @@
 # New RBO equivalence verifier
 
-This standalone checker compares the logical Initial RBO snapshot with the
-Final pre-physical StageGraph over one shared bounded database. A bounded
-proof is about the accepted model, not unbounded SQL equivalence or runtime
-execution. The exporter and every encoding strategy are part of the trusted path.
+This offline checker compares two captured RBO plans over the same bounded
+database. Check a single logical rewrite, compare Initial with the last
+logical plan, or check Initial against the routed Final StageGraph. A proof
+covers every input within the stated bounds and model assumptions. The
+exporter and every encoding strategy are part of the trusted path.
 
 The default checks exact equality of modeled outcome languages. The explicit
 `binary64_uf_universal_v1` mode instead proves the stronger sufficient condition
@@ -42,7 +43,19 @@ argument or reduction used. `COUNTEREXAMPLE` reports input rows in `witness`
 when the solver supplies a model. `UNKNOWN` and `UNSUPPORTED` give a reason
 and leave the rewrite open. Check the semantic mode and any input restrictions
 before applying a result. A comparison covers the change between its two
-snapshots, which may contain several rule applications.
+snapshots, which may contain several rule applications. A counterexample at
+one stage can disappear in a later rewrite. To check the whole logical
+result, pass the Initial archive as both the first input and the observation,
+and the last logical plan as the second input.
+
+To try several caps on one pair, replace `--rows 2` with
+`--row-bounds 2 3 10`. A proof at a larger cap covers every smaller cap.
+A concrete witness at a smaller cap also fits every larger cap for the
+same input domain. The verifier records when it uses either implication.
+For large caps, structural proofs can compare operators without allocating
+a symbolic row for every possible input row. Checks that need the explicit
+row model can hit size or time limits. The [offline runner](offline/README.md)
+adds memory and wall-time guards for batch runs.
 
 See the [frozen stage replay](BENCHMARK_COVERAGE.md#offline-stage-release)
 for the reference inputs and expected results, and the

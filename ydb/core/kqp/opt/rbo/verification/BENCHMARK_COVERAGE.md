@@ -85,6 +85,8 @@ proof that accounts for integral AVG and sample deviation rounding.
 | Per-table bound | Stage proofs | Counterexamples | Inconclusive or unsupported |
 |---|---:|---:|---:|
 | 2 | 875 | 3 | 8 |
+| 3 | 858 | 3 | 25 |
+| 10 | 851 | 3 | 32 |
 | One million | 847 | 3 | 36 |
 | 10¹⁸ | 836 | 3 | 47 |
 
@@ -101,6 +103,43 @@ is the median of four fresh processes on one CPU, including startup.
 The sum of medians for seven controls changed by less than one percent
 at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
 with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
+
+### Three and ten rows per base table
+
+The intermediate rows in the table use verifier `aa961a36af2`. Each
+proof at 10¹⁸ covers all smaller inputs. Each replayed two-row witness
+also fits both larger bounds. This settles 839 comparisons. We checked
+the other 47 pairs directly at each bound, with 60 seconds each for
+construction and solving, 240 seconds wall time and scalar witness
+search enabled. Case and native plan hashes matched the two-row replay.
+
+At three rows, 11 comparisons reached a possible integral AVG rounding
+change and seven reached a scalar cardinality guard. Seven hit solver
+deadlines. At ten rows, ten reached the AVG exclusion, five reached a
+scalar guard, four hit solver deadlines, three hit construction deadlines
+and ten exceeded supported model sizes.
+
+We retried all 11 solver timeouts with 180 seconds for Z3, 120 seconds
+for construction and 360 seconds wall time. These retries raised the
+totals to **862 proofs at three rows** and **852 at ten**. All five
+additional proofs were TPC-DS aggregate expansions. The times below
+include process startup. Q28 at three rows also proved in 49.61 seconds
+on a separate retry with the original budget. These timings can vary
+with machine load.
+
+| Per-table bound | Additional proofs and elapsed seconds | Still timed out |
+|---|---|---|
+| 3 | Q16 (129.67), Q28 (55.94), Q94 (148.67), Q95 (95.19) | Filter pushdown in Q16, Q94 and Q95 |
+| 10 | Q28 (106.73) | ClickBench Q10 aggregate expansion, TPC-DS Q10 decorrelation and IN/EXISTS inlining |
+
+To repeat the longer check for Q28, use the same corpus and solver as
+in the [release command](#offline-stage-release).
+
+```bash
+python3 -m offline run "$corpus" --solver "$solver" --output q28-ten-rows \
+  --case tpcds-q28-r0-s0-expand-aggregation --rows 10 --search-scalar-witness \
+  --construction-ms 120000 --solver-ms 180000 --wall-seconds 360
+```
 
 ### What remains open when a scalar guard can fail
 
