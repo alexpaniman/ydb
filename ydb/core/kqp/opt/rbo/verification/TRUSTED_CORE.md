@@ -8,6 +8,15 @@ The [archive](history/README.md) is evidence history, not the current contract.
 The [findings ledger](FINDINGS.md) separates current runtime reproductions,
 fixed regressions, bounded routing findings, and model false positives.
 
+For native rule comparisons, [contracts.py](native_adapter/contracts.py)
+defines permitted pure signatures. [udfs.py](native_adapter/udfs.py) checks
+the application and its cached type. [storage.py](native_adapter/storage.py)
+keeps storage JSON and scalar JSON separate. See the
+[external assumptions](contracts/EXTERNAL_ASSUMPTIONS.md#native-pure-udf-contracts)
+before relying on a conditional result. The adjacent-event importer checks
+prefix histories and Initial bytes. Mutation checks exercise the implementation
+and never grant a proof of the original optimizer event.
+
 DQ HashV2 uses the same partition function for equal mathematical integers
 across supported widths on the 64-bit YDB runtime built with bundled libc++.
 Both row and block paths hash the unwrapped DataType. Integer hashing converts

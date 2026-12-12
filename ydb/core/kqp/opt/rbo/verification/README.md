@@ -25,6 +25,14 @@ operator inspection and counterexample traces, outside the proof-producing code.
 
 ## Check a captured rule change
 
+For a whole rule across many queries, follow the
+[offline rule workflow](offline/README.md#check-a-rule-across-queries).
+It imports adjacent optimizer events, selects by rule or stage and lists
+inconclusive comparisons by cause. The same captures can be used to
+[test the verifier with deliberate mistakes](offline/README.md#test-the-verifier-with-deliberate-mistakes).
+See the [UDF contract](native_adapter/README.md#check-a-new-pure-udf)
+when a rewrite transports an unfamiliar scalar function.
+
 From the repository root, supply the two native structures for the same
 result slot and its original Initial archive. The Initial plan determines
 whether the client observes a bag or a sequence. Use it as `before.json`

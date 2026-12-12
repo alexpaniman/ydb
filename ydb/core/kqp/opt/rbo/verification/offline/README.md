@@ -12,6 +12,107 @@ export PYTHONDONTWRITEBYTECODE=1
 python3 -m offline --help
 ```
 
+## Check a rule across queries
+
+Use an imported rule corpus to check every application of a specific rewrite.
+For example, set `solver` to an existing Z3 executable and run the following
+from the repository root with the environment above.
+
+```bash
+python3 -m offline run "$corpora/subqueries" --rule 'Rewrite right join' \
+  --rows 2 --solver "$solver" --output right-check
+python3 -m offline report "$corpora/subqueries" right-check
+```
+
+`--stage` selects a complete optimizer stage. Combine it with `--rule` or
+`--changed-only` for narrower checks. Changed means the native file bytes
+differ, which includes changes to metadata. A rule application identifies
+one event. An atomic commit identifies the entire stage. Inspect the
+receipt linked in `non_proofs` for the bound, witness or blocker. The report
+counts a rejected typed scalar signature once per comparison and separates
+operators blocked by an operand. For a manually reviewed overload see
+[new pure UDFs](../native_adapter/README.md#check-a-new-pure-udf).
+
+Use `--shard 0/2` and `--shard 1/2` in separate runs to split the selected
+IDs. Give both output directories to `report`. Shards must be disjoint and
+agree on verifier, solver, Python, assumptions and budgets. Check `not_run`
+when interpreting a partial report.
+
+### Prepare a rule corpus once
+
+This step needs a native build and starts the local YDB preparation harness.
+Replay uses only the saved files. Use the actual revision of the exporter.
+Each capture and import needs a new directory.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin"
+revision=$(git rev-parse HEAD)
+work=$(mktemp -d)
+corpora="$work/corpora"
+for suite in subqueries joins aggregation functions; do
+  inputs="$work/inputs/$suite"
+  captures="$work/captures/$suite"
+  python3 "$v/tools/regression_inputs.py" "$inputs" --suite "$suite"
+  python3 "$v/tools/capture_rules.py" --input "$inputs" --output "$captures" \
+    --capture "$v/prefix_capture/bin/kqp_rbo_prefix_capture" --source-revision "$revision"
+  python3 -m offline import-rules --captures "$captures" --queries "$inputs/queries" \
+    --suite "$suite" --corpus "$corpora/$suite" --provenance "$captures/provenance.json"
+done
+```
+
+The driver prepares complete histories, then captures each required prefix
+before stage assignment. It selects roots separately on multi-result queries.
+The importer checks SQL and schema hashes, event histories, adjacent ordinals,
+root and result indices, and identical Initial bytes. Later roots can share
+expressions already rewritten by earlier roots. Their first event has no
+reliable before-plan. It appears in `import.json` as a capture gap. Import
+exits 1 for gaps and retains valid comparisons. Exit 2 indicates a failed import.
+Queries that never produce a plan do not count as proofs.
+
+### Recheck all captured events
+
+```bash
+python3 -m offline sweep "$corpora"/{subqueries,joins,aggregation,functions} \
+  --solver "$solver" --output "$work/two" --workers 8
+```
+
+Each worker runs the serial guard below. The default is one worker.
+`sweep.json` records every suite and the combined counts. Per-suite
+`report.json` files link to the individual receipts. By default the sweep
+checks two rows with a 45-second solver budget and scalar witness search.
+Use `--rows 1000000000000000000` and a fresh output directory to try the
+large bound. Structural proofs can discharge a large bound without expanding
+every row. Explicit row construction has a separate limit.
+
+The default coverage target is 95% proofs for all captured logical events
+and for the subset with changed bytes. `UNKNOWN` and `UNSUPPORTED` stay in
+both denominators. CBO and physical events after the logical boundary are
+reported separately. The command exits 1 on a coverage miss, any capture
+gap, a mismatch or an infrastructure error. Check `meets_coverage` separately
+from `passed`. The latter requires a complete capture with no such failures.
+
+## Test the verifier with deliberate mistakes
+
+```bash
+python3 -m offline mutate --solver "$solver" --output mutation-check.json \
+  --corpus "$corpora/subqueries" --per-kind 5
+```
+
+Omit `--corpus` to check only 26 known broken rewrites and four equivalent
+controls. Changes cover comparisons, filter removal, joins, NULL equality,
+DISTINCT, grouping and the position of a filter relative to a scalar row
+check. The controls have direct Python checks for each concrete mismatch.
+The optional captured sample mutates one typed plan node at a time and
+preserves the output schema. It samples at most one case per query and
+mutation kind. Some edits preserve results under the captured constraints.
+
+The normal verifier and explicit bounded row model share the scalar encoder.
+Each witness is pinned to a fresh row model for replay. A proof contradicted
+by explicit SMT, a missed or unconfirmed witness, or a failed control makes
+the command fail. Inconclusive samples are counted separately. Findings here
+refer to deliberately changed plans and cannot establish a bug in YDB.
+
 ## Import once
 
 Choose a persistent corpus directory. An import copies the exact snapshot

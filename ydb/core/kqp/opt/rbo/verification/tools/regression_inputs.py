@@ -18,7 +18,7 @@ def literals(source):
     return [s.strip() for s in re.findall(r'R"\((.*?)\)"', source, re.S)]
 
 
-def prepare(directory):
+def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
     manifest = {}
@@ -28,8 +28,50 @@ def prepare(directory):
             name = f"{family}-{i:02}.sql"
             data = (sql + "\n").encode()
             (queries / name).write_bytes(data)
-            manifest[name] = {"source": str(path.relative_to(RBO)), "sha256": hashlib.sha256(data).hexdigest(),
-                              "generated_control": family == "GeneratedDigest"}
+            manifest[name] = {"source": str(path.relative_to(RBO)) if path else "tools/regression_inputs.py",
+                              "sha256": hashlib.sha256(data).hexdigest(),
+                              "generated_control": family.startswith("Generated")}
+
+    def finish(schema):
+        if not manifest or not schema:
+            raise ValueError(f"no SQL fixtures for {suite}")
+        (directory / "schema.sql").write_text("\n".join(schema) + "\n")
+        (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if suite == "aggregation":
+        path = RBO / "aggregation/kqp_rbo_yql_aggregation_ut.cpp"
+        body = section(path.read_text(), "void TestAggregation(bool", "void RunWindowFunctionsTest")
+        store, left, right, *examples = literals(body)
+        if not store.startswith("WITH ") or not all(s.startswith("CREATE TABLE") for s in (left, right)):
+            raise ValueError("unexpected aggregation fixture DDL")
+        add("Aggregation", path, (s for s in examples if s.lower().startswith(("select", "pragma"))))
+        return finish([left + " " + store, right + " " + store])
+
+    if suite == "joins":
+        path = RBO / "joins/kqp_rbo_yql_joins_ut.cpp"
+        body = section(path.read_text(), "void BasicHashJoinTest(", "std::vector<std::string> results")
+        schema, prefix, *examples = literals(body)
+        if schema.count("CREATE TABLE") != 3 or "PRAGMA" not in prefix:
+            raise ValueError("unexpected join fixture DDL or pragmas")
+        add("HashJoin", path, (prefix + "\n" + s for s in examples))
+        return finish([schema])
+
+    if suite == "functions":
+        calls = [f"Digest::{name}(data)" for name in (
+            "Crc32c", "Md5Hex", "Md5HalfMix", "Md5Raw", "FarmHashFingerprint32",
+            "FarmHashFingerprint64", "Sha1", "Sha256")]
+        calls.extend(f"Digest::{name}(id)" for name in ("IntHash64", "NumericHash", "FarmHashFingerprint"))
+        for expr in calls:
+            family = "Generated" + expr.split("::")[1].split("(")[0]
+            add(family, None, (
+                f"SELECT {expr} AS h FROM `/Root/messages` WHERE bucket > 3;",
+                f"SELECT DISTINCT {expr} AS h FROM `/Root/messages` WHERE bucket IS NOT NULL;",
+                f"SELECT id FROM `/Root/messages` WHERE {expr} = {expr} AND bucket < 5;",
+                f"SELECT h FROM (SELECT id, bucket, {expr} AS h FROM `/Root/messages`) AS t "
+                "WHERE bucket > 0 ORDER BY id LIMIT 2;",
+            ))
+        return finish(["CREATE TABLE `/Root/messages` (id Uint64 NOT NULL, data String NOT NULL, "
+                       "bucket Int32, PRIMARY KEY (id)) WITH (STORE=COLUMN);"])
 
     sub = RBO / "subqueries/kqp_rbo_yql_subqueries_ut.cpp"
     source = sub.read_text()
@@ -59,11 +101,12 @@ def prepare(directory):
         "SELECT Digest::IntHash64(CAST(a AS Uint64)) AS h FROM `/Root/t1` ORDER BY b LIMIT 2;",
         "SELECT Digest::IntHash64(CAST(e AS Uint64)) AS h FROM `/Root/t1`;",
     ))
-    (directory / "schema.sql").write_text("\n".join(schema) + "\n")
-    (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    finish(schema)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    prepare(parser.parse_args().directory)
+    parser.add_argument("--suite", choices=("subqueries", "aggregation", "joins", "functions"), default="subqueries")
+    options = parser.parse_args()
+    prepare(options.directory, options.suite)
