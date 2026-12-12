@@ -11,6 +11,7 @@ PY_SRCS(
     rbo_verifier/cli.py
     rbo_verifier/subquery_congruence.py
     rbo_verifier/decimal.py
+    rbo_verifier/decimal_probe.py
     rbo_verifier/diagnostics.py
     rbo_verifier/errors.py
     rbo_verifier/floating.py
@@ -26,6 +27,7 @@ PY_SRCS(
     rbo_verifier/list_parameters.py
     rbo_verifier/relation.py
     rbo_verifier/scalar.py
+    rbo_verifier/scalar_lookup.py
     rbo_verifier/shared_subtrees.py
     rbo_verifier/smt.py
     rbo_verifier/stable_pickle.py

@@ -487,6 +487,13 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                             and options.emit_smt is None and "required_native_context" not in observation_options):
                         from .bundle import concat_limit_diagnostic
                         report = concat_limit_diagnostic(*inputs, observation_options["observation_snapshot"], bound)
+                        if report is None:
+                            from . import decimal_probe
+                            try:
+                                report = decimal_probe.explain(*inputs, observation_options["observation_snapshot"],
+                                                               bound, solver_ms, options.solver)
+                            except ValueError:
+                                pass  # Keep the original construction failure.
                         if report is not None:
                             report["construction_limit"] = str(error)
                             return 2, _scoped(report, comparison_scope, observation_metadata)
