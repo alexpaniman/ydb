@@ -988,8 +988,13 @@ no such bound. A predicate moved above the group restricts only its consumers.
 The same bounds limit matching rows when they cover an entire unique key.
 Integer inequalities contribute the size of their intersection in the
 declared integer domain. A Boolean filter selects one present Boolean value.
-An `IS NULL` filter admits at most one distinct group on that field, while
-a nullable unique key can still have multiple matching NULL rows.
+An `IS NULL` filter fixes the field to a single value. A null-safe
+per-key cap therefore bounds the matching rows. For example, with
+`--max-key-rows t:k,v=1`, the filter `v IS NULL` leaves at most one
+row per `k`. This reasoning keeps fixed fields separate from present
+fields. A nullable UNIQUE key with NULLS DISTINCT can still admit
+many matching rows. A dependency on a missing determinant cannot
+constrain the other fields.
 When the AVG argument is itself a grouping key, every present member converts
 to the same binary64 value. Through four members every reduction order gives
 the same rounded sum. At five members the two reductions of five copies of

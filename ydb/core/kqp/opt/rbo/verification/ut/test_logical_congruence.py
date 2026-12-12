@@ -1924,6 +1924,31 @@ class LogicalCongruenceTest(unittest.TestCase):
             self.assertEqual(proven_observation(v.snapshot, v.snapshot, before_evaluation=True, row_bound=10**18,
                                                 schemas=(v.schemas, v.schemas)), expected)
 
+    def test_null_filter_fixes_a_key_without_proving_presence(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        columns = (Column("k", "Int32", False), Column("v", "Int32", True))
+        scan = Scan("read", "t", (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        present = Expr("exists", (Expr("column", column="v"),))
+        missing = Expr("not", (present,))
+        either = Expr("or", (missing, present))
+        for predicate, nulls_distinct, cap, total, per_key in (
+            (missing, False, None, 1, 1),
+            (missing, True, None, 100, 100),
+            (missing, True, "t:v=2", 2, 2),
+            (missing, True, "t:k,v=1", 100, 1),
+            (present, True, "t:v=1", 100, 100),
+            (either, True, "t:v=1", 100, 100),
+        ):
+            table = Table("t", columns, (UniqueKey(("v",), nulls_distinct),))
+            filt = Filter("selected", scan.id, predicate)
+            snapshot = Snapshot((table,), Plan((scan, filt), filt.id, ("k",), ()))
+            bound = resolve_table_bounds(100, [], (table,), key_row_bounds=[cap] if cap else [])
+            schemas = ValidatedPlan(snapshot).schemas
+            with self.subTest(predicate=predicate.kind, distinct=nulls_distinct, cap=cap):
+                self.assertEqual(input_cardinality_bound(snapshot, filt.id, bound, schemas), total)
+                self.assertEqual(input_cardinality_bound(snapshot, filt.id, bound, schemas, group_columns=("k",)), per_key)
+
     def test_null_safe_join_fixes_part_of_a_composite_key_without_proving_presence(self):
         base = _snapshot(unique=False)
         left, right, join = base.plan.nodes

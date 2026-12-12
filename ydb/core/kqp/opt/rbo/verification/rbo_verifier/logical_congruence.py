@@ -500,8 +500,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             intervals[field] = low, high
         return intervals
 
+    def null_fields(predicates):
+        return {null_conditions[p] for p in predicates if p in null_conditions}
+
     def filtered_text_bounds(predicates):
-        limits = {null_conditions[p]: 0 for p in predicates if p in null_conditions}
+        limits = dict.fromkeys(null_fields(predicates), 0)
         for size, (_, high) in filtered_intervals(predicates).items():
             if size in measured_text:
                 field = measured_text[size]
@@ -544,7 +547,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
 
     def group_bound(maximum, keys, predicates):
         nonnull = key_domains(predicates)
-        null_only = {null_conditions[p] for p in predicates if p in null_conditions}
+        null_only = null_fields(predicates)
 
         def cardinality(field):
             size = nonnull.get(field, maximum)
@@ -577,16 +580,20 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     input_count = sum(len(plan_node_inputs(n)) for n in nodes.values())
     remaining_visits = max(128, 8 * max(len(nodes), 1 + input_count))
 
-    def eligible_factor_rows(factor, domains):
+    def eligible_factor_rows(factor, predicates):
         maximum = factor_bounds[factor]
-        # SQL-TRUE finite domains exclude NULL. A complete unique key
-        # identifies at most one row per tuple even with NULLS DISTINCT.
-        for key in unique_keys.get(factor, ()):
+        present = key_domains(predicates)
+        nullable = dict.fromkeys(null_fields(predicates), 1) | present if null_conditions else present
+        # A filter fixing a key to NULL bounds matching rows only when
+        # that key groups NULLs together. SQL UNIQUE may allow duplicates.
+        for key, nulls_distinct in unique_keys.get(factor, {}).items():
+            domains = present if nulls_distinct else nullable
             if key and all(k in domains for k in key):
                 maximum = min(maximum, prod(domains[k] for k in key))
-        for key, _, cap in factor_key_limits.get(factor, ()):
+        for key, nulls_distinct, cap in factor_key_limits.get(factor, ()):
             if cap == 0:
                 return 0
+            domains = present if nulls_distinct else nullable
             if all(k in domains for k in key):
                 maximum = min(maximum, cap * prod(domains[k] for k in key))
         return maximum
@@ -598,7 +605,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         if len(rows.factors) == 1:
             factor, = rows.factors
             if unique_keys.get(factor) or factor_key_limits.get(factor):
-                maximum = min(maximum, eligible_factor_rows(factor, key_domains(rows.predicates)))
+                maximum = min(maximum, eligible_factor_rows(factor, rows.predicates))
         elif maximum > 1 and rows.predicates:
             # With no grouping fields fixed, the same fanout argument bounds
             # the entire join. Each selected row fixes the equality keys for
@@ -618,7 +625,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         # in the join has the same value and failure. To miss this value a
         # selector must fill its entire output with rows from other sources.
         # Shrink this scan occurrence only, including in a self join.
-        eligible = eligible_factor_rows(factor, key_domains(rows.predicates))
+        eligible = eligible_factor_rows(factor, rows.predicates)
         if len(rows.factors) > 1 and rows.predicates:
             eligible = min(eligible, joined_row_bound(rows, count_factor=factor))
         remaining = {**factor_bounds, factor: max(0, eligible - 1)}
@@ -669,7 +676,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         links = defaultdict(set)
         domains = key_domains(source.predicates)
         present = required_values.union(domains, nonnull)
-        seeds = set(keys) | {k for k, count in domains.items() if count <= 1}
+        # IS NULL fixes a field for null-safe row caps, without proving
+        # presence for SQL uniqueness or a functional dependency.
+        seeds = set(keys) | null_fields(source.predicates) | {k for k, count in domains.items() if count <= 1}
         for predicate in source.predicates:
             ordinary = predicate in conditions.equalities
             pair = conditions.equalities.get(predicate) if ordinary else null_safe_equalities.get(predicate)
