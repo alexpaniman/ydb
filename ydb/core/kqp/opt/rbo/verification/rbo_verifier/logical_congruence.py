@@ -655,10 +655,19 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         return any(set(key) <= (present if nulls_distinct else matched)
                    for key, nulls_distinct in unique_keys.get(factor, {}).items())
 
-    def joined_row_bound(source, keys=(), *, fixed_factor=None, count_factor=None, nonnull=(), group_constants=None):
-        """Bound joined tuples, or participating rows of one factor, with given fields or a row fixed."""
+    def joined_row_bound(source, keys=(), *, fixed_factor=None, count_factor=None, nonnull=()):
+        maximum, _ = joined_row_facts(source, keys, fixed_factor=fixed_factor, count_factor=count_factor, nonnull=nonnull)
+        return maximum
+
+    def joined_row_facts(source, keys, *, fixed_factor=None, count_factor=None, nonnull=(), infer_constants=False):
+        """Return a row bound and fields fixed throughout the group.
+
+        A lookup may determine another field even if a later join fans
+        out. Only facts established before that fanout apply to every row.
+        """
+        keys = frozenset(keys)
         if len(source.factors) > 64:
-            return source.max_rows
+            return source.max_rows, keys
         # A true ordinary equality fixes both operands to the same present
         # value. NULL in a GROUP BY key is fixed too, but cannot activate a
         # NULLS DISTINCT unique key without separate evidence of presence.
@@ -731,13 +740,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             fix(factor_fields.get(fixed_factor, ()))
         bound = 1
         maximum = source.max_rows
+        constants = None if infer_constants else keys
         while remaining:
             cap, factor = min((possibilities(f), f) for f in remaining)
-            if group_constants is not None and cap > 1:
+            if constants is None and cap > 1:
                 # Choosing one of several rows fixes its fields only for
                 # that particular tuple. Stop collecting group-wide facts.
-                group_constants.update(fixed)
-                group_constants = None
+                constants = frozenset(fixed)
             if count_factor is not None:
                 # Each eligible row of this scan must match at least one
                 # prefix tuple. Once selected, later joins can only remove
@@ -745,15 +754,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 # any remaining fanouts, including unrelated dimensions.
                 maximum = min(maximum, bound * possibilities(count_factor))
                 if factor == count_factor:
-                    return maximum
+                    return maximum, keys
             # For each chosen tuple of preceding rows, at most cap rows
             # have the now-fixed key. Choosing one fixes all of its fields.
             bound *= cap
             remaining.remove(factor)
             fix(factor_fields.get(factor, ()))
-        if group_constants is not None:
-            group_constants.update(fixed)
-        return min(source.max_rows, bound)
+        return min(source.max_rows, bound), frozenset(fixed) if constants is None else constants
 
     def finite_bound(source, node_id, name):
         if schemas is None:
@@ -1822,7 +1829,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         field, scale = predicate_divisors[predicate]
                         divisors[field] = max(divisors.get(field, 1), scale)
                 group_maximum = None
-                group_constants = set(keys)
+                group_constants = keys
                 for t in node.aggregates:
                     value = source.columns[t.input]
                     if (t.function == "sum" and t.state is None and not t.unwrap and decimal.is_type(t.output_type)
@@ -1861,13 +1868,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         if group_maximum is None:
                             # The legacy integral AVG model has a separate
                             # exact-domain check even for repeated large inputs.
-                            group_maximum = joined_row_bound(
-                                source, keys, group_constants=group_constants if snapshot.semantic_mode is not None else None)
+                            group_maximum, group_constants = joined_row_facts(
+                                source, keys, infer_constants=snapshot.semantic_mode is not None)
                             if assumed_maximum is not None:
                                 group_maximum = min(group_maximum, assumed_maximum)
                         amount = finite_bound(source, node.input, t.input)
                         if amount is not None:
                             facts = replace(facts, finite_sum_bound=min(facts.finite_sum_bound, group_maximum * amount))
+                        # The first trait that needs a tighter bound can
+                        # discover a constant via a join or dependency.
+                        if value in group_constants:
+                            facts = replace(facts, constant_input=True)
                         if stable_aggregate(t, group_maximum, facts, single_scan=single_scan):
                             continue
                     if (bound_root is not None or t.state is None or t.state.kind not in
