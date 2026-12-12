@@ -859,6 +859,22 @@ Each candidate must pass IR validation and a separate comparison against
 the other plan. Logical rule comparisons use this step with a bag
 observation, including underneath an independently checked terminal sort.
 
+For a logical top K directly over an unordered UNION ALL, the terminal
+proof can compare the input bags before local limits. To omit an arm's
+local top K, the checker requires matching keys through the union's
+positional mapping, the same directions and NULL ordering, and a local
+limit of at least K. The union and each omitted sort must have only one consumer.
+Plans with subplans or lateral calls stay outside this reduction.
+
+Restrict any legal global ordering to each arm. Its local prefix contains
+every occurrence needed for the first K global rows, including tied rows
+and duplicates. Conversely, for any local choices, each discarded row
+has at least K predecessors in its arm. Place it after those predecessors
+within its tie group to extend the global prefix to the full input.
+Only the arm sorts immediately below the terminal union qualify. If the
+input bag comparison fails and a limit can hide the difference, the
+verifier checks the original plans before reporting a counterexample.
+
 A logical dependent join can also contain a global aggregate below its
 right output projections. Each left row invokes the body once and gets one
 right row, even for an empty aggregate input. For bag comparison the

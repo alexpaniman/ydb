@@ -159,6 +159,37 @@ Short checks can spend more time on the links than on the direct query.
 Q16 rose from 3.0 to 4.6 seconds. Q54 still spent about 92 seconds
 trying both paths and remained inconclusive.
 
+### Whole-plan replay with local top K under UNION ALL
+
+The [logical terminal proof](rbo_verifier/terminal_order.py) can now
+compare full input bags when a global top K covers private branch sorts.
+The first result of TPC-DS Q14 with spilling now proves directly from
+the two original captures. The sequence proof takes account of all five
+branch limits, the final limit of 100 and ties on the four visible keys.
+The second result still reaches a scalar cardinality guard.
+Reversing the second key in any one of the five local sorts prevented
+the proof at 10¹⁸. All five mutations exceeded the explicit row model.
+The [small-plan tests](ut/test_projection_congruence.py) also check
+counterexamples for a shorter local limit, reversed direction and
+changed NULL ordering.
+
+The replay used the same release inputs and budgets as above. The only
+verdict change at each bound was the first Q14 result. At two rows, Q5,
+Q18, Q23's second result, Q27, Q77 and Q80 also moved from a proof chain
+or general SMT to a direct structural proof. Whole-query counts stayed
+the same because both Q14 results must prove together.
+
+| Per-table bound | Proved slots | Proved queries | Sum of case times | Median | 95th percentile |
+|---|---:|---:|---:|---:|---:|
+| 2 | 383 → 384 of 389 | 381 of 386 | 863 → 521 s | 0.815 → 0.917 s | 3.13 → 1.68 s |
+| 10¹⁸ | 365 → 366 of 389 | 364 of 386 | 372 → 393 s | 0.865 → 0.918 s | 1.58 → 1.60 s |
+
+These times compare the release with both changes applied, including
+the scheduling change above. At two rows Q14's first result took 1.73
+seconds, down from a 48-second timeout. At 10¹⁸ it took 2.03 seconds.
+To repeat both checks independently, run the Q20 command above using
+`--case tpcds-spilling-q14-s0` and a fresh output directory per bound.
+
 ## Additional analytical corpora
 
 `ClickBenchExploratory` runs the repository's 43 YQL adaptations of

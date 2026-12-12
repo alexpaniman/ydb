@@ -91,7 +91,7 @@ def _order_hidden_by_sort(context):
     return hidden
 
 
-def _private_union_prefixes(context):
+def private_union_prefixes(plan, nodes, *, terminal=None):
     """Local sorted prefixes hidden by the same global top K on an unordered union."""
     def logical_count(node):
         if isinstance(node, Sort) and node.phase == "undefined":
@@ -101,24 +101,23 @@ def _private_union_prefixes(context):
                 return cap.value
         return None
 
-    plan = context.snapshot.plan
-    if plan.subplans or context.lateral_closed_inputs:
+    if plan.subplans or any(isinstance(n, LateralApply) for n in plan.nodes):
         # A closed input can be sampled once and reused by several invocations.
         return set()
     uses = Counter(child for node in plan.nodes for child in plan_node_inputs(node))
     uses[plan.root] += 1
     redundant = set()
-    for top in plan.nodes:
+    for top in plan.nodes if terminal is None else (terminal,):
         count = logical_count(top)
         if count is None:
             continue
-        union = context.nodes[top.input]
+        union = nodes[top.input]
         if not isinstance(union, UnionAll) or union.ordered or uses[union.id] != 1:
             continue
         if not top.order or any(k.comparison not in (None, BINARY64_ORDER_COMPARISON) for k in top.order):
             continue
         for arm in union.inputs:
-            local = context.nodes[arm.node]
+            local = nodes[arm.node]
             local_count = logical_count(local)
             if local_count is None or local_count < count or uses[local.id] != 1:
                 continue
@@ -142,7 +141,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
     binding_ids = {}
     window_names = {}
     composite_joins = {}
-    private_prefixes = _private_union_prefixes(context) if expand_top_sort else set()
+    private_prefixes = private_union_prefixes(context.snapshot.plan, context.nodes) if expand_top_sort else set()
     # A direct one-to-one copy of a live field forwards the original input
     # demand. Keep a map that can fan one partial input out to several lanes.
     partial = set()
