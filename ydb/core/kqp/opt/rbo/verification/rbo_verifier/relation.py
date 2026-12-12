@@ -4475,17 +4475,24 @@ def _ordinal_constraints(
         for right_index in live_indices[position + 1 :]:
             right = rows[right_index]
             both = smt.and_(left.present, right.present)
-            i, j = ordinals[left_index], ordinals[right_index]
-            # A pair imposes no restrictions unless both rows are present.
-            # Keep that premise explicit for the optional single-row proof.
-            pair = smt.not_(smt.eq(i, j))
-            if order is not None:
-                pair = smt.and_(
-                    pair,
-                    smt.or_(smt.not_(_row_less(left, right, order)), smt.lt(i, j)),
-                    smt.or_(smt.not_(_row_less(right, left, order)), smt.lt(j, i)),
+            constraints.append(
+                smt.or_(
+                    smt.not_(both),
+                    smt.not_(smt.eq(ordinals[left_index], ordinals[right_index])),
                 )
-            constraints.append(smt.or_(smt.not_(both), pair))
+            )
+            if order is None:
+                continue
+            constraints.extend((
+                smt.or_(
+                    smt.not_(smt.and_(both, _row_less(left, right, order))),
+                    smt.lt(ordinals[left_index], ordinals[right_index]),
+                ),
+                smt.or_(
+                    smt.not_(smt.and_(both, _row_less(right, left, order))),
+                    smt.lt(ordinals[right_index], ordinals[left_index]),
+                ),
+            ))
     return smt.and_(*constraints)
 
 
