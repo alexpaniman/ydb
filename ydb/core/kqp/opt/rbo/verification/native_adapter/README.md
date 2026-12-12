@@ -1072,6 +1072,44 @@ time budget. With `--via`, a successful proof through the intermediate
 plans takes priority. Formula emission and output diagnostics still
 use the full verification path.
 
+### Reading a large AVG group without enumerating its rows
+
+For a split AVG over a full table scan, `verify` can report a
+`compact_rounding_example` for signed and unsigned 8-, 16- and 32-bit
+integers. For example, try aggregate expansion in ClickBench Q10.
+
+```bash
+pair="$corpus/cases/clickbench-q10-r0-s0-expand-aggregation"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
+python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000
+```
+
+The top-level verdict stays `UNKNOWN` at 10¹⁸ rows. Read the nested
+`smaller_bound_proof` for a proof through 274,877,906,945 rows per table.
+The `group_bound_proof` covers the requested table size if each RegionID
+occurs at most that many times. To repeat the second check, add
+`--max-key-rows /Root/hits:RegionID=274877906945` to the command.
+
+The example describes one input group. Repeat each value of `argument`
+according to the runs in `counts`. For every row, fill the fields in
+`constants` and assign its index starting at zero to each field in
+`zero_based_row_number`. This keeps the grouping keys fixed and the
+table keys unique. Replay the two possible means directly from the runs.
+
+```sh
+printf '%s\n' '[-32768,274877906944]' '[-32767,2]' | \
+  python3 -m native_adapter check-avg-group --type Int16 --compare-reductions
+```
+
+The group checker exits with code 2 for this unstable group. The two
+means explain why the proof needs a rounding condition. They
+do not establish that the plans allow different results. To check a
+specific table, use `verify-avg-inputs` or `verify-moment-inputs` with
+the same plans, row bound and `--source-utf8-csv /Root/hits FILE`.
+When the before plan already uses partial aggregation, check the full
+group across all partials for each reported key. A group can have a
+stable mean even when its size exceeds the general limit.
+
 ### Checking the integers reaching AVG
 
 `verify-avg-inputs` checks the entire Initial-to-Final buffered result under
