@@ -134,7 +134,10 @@ def check_moment_files(files, slots, pairs, catalog, bound, delimiter, timeout_m
         streams = defaultdict(list)
         for ordinal, requirement, plan in groups:
             columns = ", ".join(field.sql for field in [*plan.keys, plan.argument])
-            sql = f"SELECT {columns}, count(*)" + plan.from_sql(ids) + f" GROUP BY {columns} ORDER BY {columns}"
+            # Deduplicate the exact source integer, before binary64
+            # conversion. Ordinary AVG on the same field needs its own stream.
+            copies = "1" if requirement.get("distinct") else "count(*)"
+            sql = f"SELECT {columns}, {copies}" + plan.from_sql(ids) + f" GROUP BY {columns} ORDER BY {columns}"
             function = requirement.get("function", "avg")
             record = {"result_ordinal": ordinal, **requirement, "function": function, "sql": sql,
                       "parameters": [_display(v) for v in plan.params]}

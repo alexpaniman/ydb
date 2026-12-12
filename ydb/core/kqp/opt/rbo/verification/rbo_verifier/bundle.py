@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import smt
+from .aggregate_inputs import moment_requirements
 from .analysis import AnalysisError, ValidatedPlan, _project_effects, analyze_validated
 from .bounds import RowBound, TableRowBounds, table_rows
 from .ir import (
@@ -175,22 +176,6 @@ def verify_endpoint_congruence(pairs, row_bound):
 def _aggregate_groups(snapshot):
     return [{"node": n.id, "input": n.input, "keys": list(n.keys)}
             for n in snapshot.plan.nodes if isinstance(n, Aggregate)]
-
-
-def _moment_inputs(snapshot, include_deviation, *, include_partial=False):
-    from .integral_average import integral_average_input
-    from .integral_variance import integral_deviation_input
-    inputs = []
-    for n in snapshot.plan.nodes:
-        if isinstance(n, Aggregate) and (n.phase == "undefined" or include_partial and n.phase == "intermediate"):
-            lanes = {(t.input, t.state.source_type, t.function) for t in n.aggregates
-                     if integral_average_input(t) or include_deviation and integral_deviation_input(t)}
-            for arg, kind, function in sorted(lanes):
-                entry = {"node": n.id, "input": n.input, "keys": list(n.keys), "argument": arg, "type": kind}
-                if include_deviation:
-                    entry["function"] = function
-                inputs.append(entry)
-    return inputs
 
 
 def _visible_group_input(validated):
@@ -365,7 +350,7 @@ def verify_logical_reduction_schedules(before, after, observation, row_bound):
     if mode is not None and (terminal or not ordered):
         sites = []
         for side in (left, right):
-            inputs = _moment_inputs(side.snapshot, True)
+            inputs = moment_requirements(side.snapshot, True)
             ids = {i["node"] for i in inputs}
             if len(ids) != 1 or any(i["argument"] not in i["keys"] for i in inputs):
                 return [], kind, mode
@@ -404,7 +389,7 @@ def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, gr
         if not proved and split:
             proved = sufficient(split_aggregate_observation(left, right, row_bound))
         if not proved and before.semantic_mode is not None:
-            inputs = _moment_inputs(before, include_deviation)
+            inputs = moment_requirements(before, include_deviation)
             proved = bool(inputs) and prove(exact_avg_inputs=not include_deviation, exact_moment_inputs=include_deviation)
             if (not proved and (terminal or not ordered) and inputs
                     and all(t["argument"] in t["keys"] for t in inputs)):
@@ -412,7 +397,7 @@ def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, gr
             if not proved and split:
                 # Name the original inputs, not the synthetic merged node.
                 # Check all leaves with the same keys together, across partials.
-                inputs = _moment_inputs(before, include_deviation, include_partial=True)
+                inputs = moment_requirements(before, include_deviation, include_partial=True)
                 proved = bool(inputs) and sufficient(split_aggregate_observation(
                     left, right, row_bound, exact_avg_inputs=True))
     return proved, inputs, "sequence" if ordered else "bag", before.semantic_mode
@@ -452,7 +437,7 @@ def verify_average_inputs(pairs, row_bound, *, include_deviation=False):
         proved = proves_endpoint(left, right, row_bound)
         inputs = []
         if not proved and left.snapshot.semantic_mode is not None:
-            inputs = _moment_inputs(left.snapshot, include_deviation)
+            inputs = moment_requirements(left.snapshot, include_deviation)
             proved = bool(inputs) and proves_endpoint(left, right, row_bound, exact_avg_inputs=not include_deviation,
                                                       exact_moment_inputs=include_deviation)
         label = "initial_moment_inputs" if include_deviation else "initial_average_inputs"

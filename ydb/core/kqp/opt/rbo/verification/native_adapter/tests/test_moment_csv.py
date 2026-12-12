@@ -31,6 +31,28 @@ class SourceMomentTest(unittest.TestCase):
         return check_moment_files(files or [("events", self.path)], slots, [(snap, snap)] * 2, tables,
                                   TableRowBounds(bound, {}), "|", 5000, "initial_moment_inputs", marker)
 
+    def test_distinct_and_ordinary_histograms_keep_separate_multiplicities(self):
+        snap = Snapshot((self.table,), Plan((self.scan,), "s", ("k",), ()))
+        avg = {"input": "s", "keys": ["k"], "argument": "v", "type": "Uint64"}
+        slots = [{"result_ordinal": 0, "inputs": [avg, dict(avg, distinct=True)]}]
+
+        def check(values):
+            self.path.write_text("k|v\n" + "".join(f"x|{v}\n" for v in values))
+            report = check_moment_files([("events", self.path)], slots, [(snap, snap)], snap.tables,
+                                        TableRowBounds(100, {}), "|", 5000, "inputs", "\\N")
+            return report["checks"]
+
+        ordinary, distinct = check([1 << 53, 1, 1])
+        self.assertFalse(ordinary["satisfied"])
+        self.assertTrue(distinct["satisfied"])
+        self.assertEqual(distinct["joined_rows_checked"], 2)
+        _, distinct = check([1 << 53, 1, 5, 5])
+        self.assertFalse(distinct["satisfied"])
+        self.assertEqual(distinct["joined_rows_checked"], 3)
+        # Two different source integers round to the same binary64 value.
+        _, distinct = check([1 << 53, (1 << 53) + 1, 1])
+        self.assertEqual(distinct["joined_rows_checked"], 3)
+
     def test_exact_histogram_tolerates_only_unused_void_markers(self):
         fields = tuple(Projection(c, Expr("column", column=c)) for c in ("k", "v"))
         row = Projection("row", Expr("void", result_type="Void", nullable=False))

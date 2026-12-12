@@ -3,9 +3,10 @@
 from collections import defaultdict
 from dataclasses import replace
 
+from .aggregate_inputs import fold_argument_deduplication
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import Aggregate, Expr, Project, Projection, Scan, SnapshotError, UnionAll, plan_node_inputs
-from .logical_congruence import _before_deduplication, _padded_column, proven_observation
+from .logical_congruence import _padded_column, proven_observation
 from .types import INTEGER_TYPES
 
 
@@ -25,7 +26,7 @@ def _combined_trait(start, end, grouped):
         raise _OutsideSplit
     if start.function == "avg":
         if (not start.state or start.state.kind not in {"decimal", "integral_double_v1"}
-                or start.state != end.state or (start.distinct and start.state.kind != "decimal")):
+                or start.state != end.state):
             raise _OutsideSplit
     elif (start.function not in {"count", "min", "max", "sum"} or start.state or end.state
           or (count and start.output_type != "Uint64")
@@ -51,7 +52,7 @@ def _merge_arm(arm, union, final, nodes, take, merged, arm_input):
 
     # Fold deduplication only for a single reduction on that exact value.
     # Independent lanes must retain their own multiplicities.
-    folded = _before_deduplication(partial, nodes)
+    folded = fold_argument_deduplication(partial, nodes)
     if folded is not partial:
         take(partial.input, Aggregate)
     source, inputs = arm_input(folded.input)
@@ -98,22 +99,24 @@ def _collapse(validated):
 
     def arm_input(key):
         nonlocal primary
-        aliases = take(key, Project)
-        if aliases.logical_window or any(c.expression.kind not in {"column", "void"} or c.error_on_null
-                                         or c.require_total or c.require_at_most_one is not None for c in aliases.columns):
+        # A redundant copy can disappear independently on any arm.
+        aliases = None if isinstance(nodes[key], Scan) else take(key, Project)
+        if aliases is not None and (aliases.logical_window or any(
+                c.expression.kind not in {"column", "void"} or c.error_on_null or c.require_total
+                or c.require_at_most_one is not None for c in aliases.columns)):
             raise _OutsideSplit
-        scan = nodes[aliases.input]
+        scan = nodes[aliases.input] if aliases else nodes[key]
         if (isinstance(scan, Scan) and scan.pushed_limit is None and scan.predicate is None
                 and len(parents[scan.id]) == 1 and scan.id not in protected):
             # Expansion can replace a shared map with private full reads.
             # Retain one map, including its Void marker, and translate each
             # other branch through the stored fields of the same table.
             stored = {c.output: c.source for c in scan.columns}
-            fields = {c.output: None if c.expression.kind == "void" else stored[c.expression.column]
-                      for c in aliases.columns}
+            fields = stored if aliases is None else {
+                c.output: None if c.expression.kind == "void" else stored[c.expression.column] for c in aliases.columns}
             if primary is None:
                 primary = scan, key, {v: k for k, v in fields.items()}
-                removed.remove(key)
+                removed.discard(key)
             else:
                 take(scan.id, Scan)
             first, source, names = primary
@@ -121,6 +124,10 @@ def _collapse(validated):
                     or any(v not in names for v in fields.values())):
                 raise _OutsideSplit
             return source, {k: names[v] for k, v in fields.items()}
+        if aliases is None:
+            if scan.pushed_limit is not None or scan.predicate is not None:
+                raise _OutsideSplit
+            return key, {k: k for k in validated.schemas[key]}
         if any(c.expression.kind != "column" for c in aliases.columns):
             raise _OutsideSplit
         return aliases.input, {c.output: c.expression.column for c in aliases.columns}
@@ -190,8 +197,8 @@ def split_aggregate_observation(before, after, row_bound, *, exact_avg_inputs=Fa
     # of visitation order, even when both inputs are the very same scan.
     # For the optional stability premise, _merge_arm preserves the full
     # input group of each AVG, tracing keys and argument through aliases.
-    # A deduplicated Decimal AVG still needs independent sum and count
-    # bounds. Integral AVG cannot use that fold.
+    # Deduplication preserves the value set, but cannot preserve visitation
+    # order. Integral AVG therefore needs the full rounding stability check.
     return proven_observation(left.snapshot, right.snapshot, before_evaluation=True,
                               row_bound=row_bound, schemas=(left.schemas, right.schemas), preserve_scan_order=False,
                               exact_avg_inputs=exact_avg_inputs)
