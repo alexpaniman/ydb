@@ -1588,6 +1588,25 @@ input could itself be infinite or NaN. A group SUM may supply a known finite
 value to a later aggregate only when its input is finite and it has strict
 headroom before any group-key filters are moved.
 
+Decimal SUM also admits a proof when the non-NULL inputs in each group
+all have one sign, allowing zero and NaN. On either half of the Decimal
+domain, addition is closed, commutative and associative. A subtotal
+can saturate only toward the infinity of that sign. NaN absorbs every
+addition. Skipping NULLs preserves the empty-group result. A literal,
+a grouping key, a Decimal absolute value or a necessary comparison
+against a finite Decimal literal can establish the sign. This fact
+alone never establishes a finite subtotal or bounds an AVG count.
+
+After a logical pair exceeds the row budget, `decimal_probe.py` may
+propose smaller input domains. The estimates use the source precision,
+the accumulator precision and a two-table product. Actual joins may
+have different multiplicities. Every reported alternative requires a
+fresh structural proof of the original pair with its observation and
+all existing restrictions. A scalar lookup may suggest an additional
+functional dependency on fixed source columns. That dependency is an
+explicit premise of the reported alternative. No estimate or dependency
+discharges the original comparison.
+
 For Decimal SUM, disjoint groups partition the input's absolute finite
 contributions. In a one-to-one outer lookup, each matched subtotal can
 occur once and a missing match supplies NULL. The proof checks uniqueness

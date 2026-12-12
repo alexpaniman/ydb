@@ -943,6 +943,40 @@ order number away. This proof accepts arbitrary line counts per order.
 
 ### Bounding Decimal sums across joins
 
+Joins can multiply each amount many times. A mixed-sign SUM can reach
+infinity in one order of addition and stay finite in another. If a
+filter or an absolute value guarantees one sign per group, the verifier
+can prove order independence even when a subtotal overflows.
+
+For a logical pair that exceeds the row budget, `verify` with `--solver`
+can return `UNKNOWN` with `restricted_proofs`. Each entry is a separate
+proof on the original plans. Read the full entry, including
+`functional_dependencies` when present. The bounds are sufficient and
+the search makes no claim of maximality.
+
+| Entry | How to repeat the proof |
+|---|---|
+| `uniform_rows` | Use the entry's `row_bound` with `--rows`. |
+| `table_rows` | Keep `--rows` and set `--table-rows` for the named table. |
+| `decimal_abs_sums` | Keep `--rows` and pass every listed `--max-decimal-abs-sum`. |
+
+For example, the first command below reports three alternatives for the
+TPC-DS Q25 filter pushdown. The second verifies the one-table cap.
+
+```bash
+pair="$corpus/cases/tpcds-q25-r0-s0-push-filters-before-inlining"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
+python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000
+python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000 \
+  --table-rows /Root/test/ds/store_sales=10000001000
+```
+
+The first command exits with code 2 because the original bound remains
+open. For the Q54 scalar inlining and whole logical comparisons, repeat
+the reported `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq`
+along with whichever bounds you choose. This assumes one month sequence
+for each year and month. Preserve any original input restrictions too.
+
 `--max-decimal-abs-sum TABLE.COLUMN=N` requires each non-NULL input in
 that base column to be finite and the sum of its absolute scaled integers
 across the whole table to be at most N. For a Decimal with scale 2, N is
