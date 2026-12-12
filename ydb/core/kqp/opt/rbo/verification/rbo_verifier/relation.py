@@ -13,6 +13,7 @@ from . import decimal, floating, join as join_kernel, smt, sort_network, sort_st
 from . import window as window_kernel
 from .bounds import RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
 from .errors import RelationError, RowConstructionLimit
+from . import keys as key_facts
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import plan_node_inputs  # noqa: F401 - public traversal helper used by verifier callers
 from .ir import (
@@ -693,11 +694,11 @@ class Evaluator:
                 order=_retained_order(relation.order, output),
                 ordinals=relation.ordinals,
                 present_prefix=relation.present_prefix,
-                null_safe_unique_key=_retained_key(
+                null_safe_unique_key=key_facts.retained_key(
                     relation.null_safe_unique_key,
                     output,
                 ),
-                task_partition_key=_retained_key(
+                task_partition_key=key_facts.retained_key(
                     relation.task_partition_key,
                     output,
                 ),
@@ -828,9 +829,11 @@ class Evaluator:
             column = Column(node.local_column, node.type, node.nullable)
             return map_family(
                 source,
-                lambda relation: Relation(
-                    relation.columns + (column,),
-                    tuple(
+                # Binding one constant per invocation neither drops nor
+                # duplicates rows, so every existing key remains valid.
+                lambda relation: replace(
+                    relation, columns=relation.columns + (column,),
+                    rows=tuple(
                         Row(
                             row.present,
                             dict(row.values) | {node.local_column: value},
@@ -839,10 +842,6 @@ class Evaluator:
                         )
                         for row in relation.rows
                     ),
-                    sequence=relation.sequence,
-                    order=relation.order,
-                    ordinals=relation.ordinals,
-                    present_prefix=relation.present_prefix,
                 ),
             )
 
@@ -925,11 +924,11 @@ class Evaluator:
                     order=None if node.logical_window else _projected_order(relation.order, node),
                     ordinals=None if node.logical_window else relation.ordinals,
                     present_prefix=relation.present_prefix and not node.logical_window,
-                    null_safe_unique_key=_projected_key(
+                    null_safe_unique_key=key_facts.projected_key(
                         relation.null_safe_unique_key,
                         node,
                     ),
-                    task_partition_key=_projected_key(
+                    task_partition_key=key_facts.projected_key(
                         relation.task_partition_key,
                         node,
                     ),
@@ -1185,9 +1184,8 @@ class Evaluator:
             partitions = tuple(tuple(row.values[k] for k in rank.partition_by) for row in source.rows)
             # A null-safe unique key across partition and ordering columns rules
             # out peers. ROW_NUMBER then counts exactly the same predecessors as RANK.
-            unique = source.null_safe_unique_key
-            no_peers = (len(source.rows) <= 1 or unique is not None
-                        and unique <= set(rank.partition_by).union(k.column for k in order))
+            no_peers = len(source.rows) <= 1 or key_facts.covers_unique_key(
+                source, set(rank.partition_by).union(k.column for k in order))
             if rank.kind == "window_row_number" and not no_peers:
                 if numbers is None:
                     if not order and not rank.partition_by and source.sequence:
@@ -1421,8 +1419,8 @@ class Evaluator:
         return Relation(
             self._columns(node.id),
             tuple(rows),
-            null_safe_unique_key=_aggregate_unique_key(node),
-            task_partition_key=_aggregate_partition_key(
+            null_safe_unique_key=key_facts.aggregate_unique_key(node),
+            task_partition_key=key_facts.aggregate_partition_key(
                 node,
                 source.task_partition_key,
             ),
@@ -2418,6 +2416,7 @@ class Evaluator:
         for i, outcome in enumerate(left.outcomes):
             rows, errors, enabled = [], [outcome.error], [outcome.enabled]
             local_choices = []
+            bodies = []
             for j, outer in enumerate(outcome.relation.rows):
                 if outer.present == smt.FALSE:
                     continue
@@ -2428,14 +2427,21 @@ class Evaluator:
                 selections, possible, choices = invocation._invocation_choices(alternatives)
                 local_choices.extend(choices)
                 for selected, inner in zip(selections, alternatives):
+                    bodies.append(inner.relation)
                     demand = smt.and_(outer.present, selected)
                     errors.append(smt.and_(demand, inner.error))
                     _require_relation_rows(len(rows) + len(inner.relation.rows), "dependent join output")
                     rows.extend(Row(smt.and_(demand, row.present), row.values | outer.values)
                                 for row in inner.relation.rows)
                 enabled.append(smt.or_(smt.not_(outer.present), possible))
-            output.append(replace(outcome, enabled=smt.and_(*enabled), relation=Relation(columns, tuple(rows)),
-                                  choices=_merge_choices(outcome.choices, tuple(local_choices)), error=smt.or_(*errors)))
+            key = key_facts.lateral_key(outcome.relation, bodies)
+            output.append(replace(
+                outcome,
+                enabled=smt.and_(*enabled),
+                relation=Relation(columns, tuple(rows), null_safe_unique_key=key),
+                choices=_merge_choices(outcome.choices, tuple(local_choices)),
+                error=smt.or_(*errors),
+            ))
         return RelationFamily(tuple(output))
 
     def _invocation_choices(self, alternatives: tuple[Outcome, ...]):
@@ -2716,10 +2722,13 @@ class Evaluator:
             tuple(row.present for row in right.rows),
             self._join_conditions(node, left, right),
         )
-        return Relation(columns, tuple(
+        rows = tuple(
             self._join_emission(node, left, right, columns, emission)
             for emission in emissions
-        ))
+        )
+        key = key_facts.join_key(node.kind, left.null_safe_unique_key, right.null_safe_unique_key)
+        return Relation(columns, rows, null_safe_unique_key=key_facts.retained_key(
+            key, tuple(column.name for column in columns)))
 
     def _join_emission(
         self,
@@ -3019,72 +3028,6 @@ def _retained_order(
     return order if all(item.column in available for item in order) else None
 
 
-def _retained_key(
-    key: frozenset[str] | None,
-    output: tuple[str, ...],
-) -> frozenset[str] | None:
-    """Retain a certificate only when its complete key remains observable."""
-
-    if key is None:
-        return None
-    return key if key <= frozenset(output) else None
-
-
-def _projected_key(
-    key: frozenset[str] | None,
-    project: Project,
-) -> frozenset[str] | None:
-    """Map a certificate through exact, null-preserving column aliases."""
-
-    if key is None:
-        return None
-    aliases: dict[str, list[str]] = {}
-    for projection in project.columns:
-        expression = projection.expression
-        if (
-            expression.kind == "column"
-            and expression.column is not None
-            and not projection.error_on_null
-        ):
-            aliases.setdefault(expression.column, []).append(projection.output)
-
-    result: list[str] = []
-    for source in sorted(key):
-        outputs = aliases.get(source, ())
-        if not outputs:
-            return None
-        result.append(source if source in outputs else outputs[0])
-    projected = frozenset(result)
-    return projected if len(projected) == len(key) else None
-
-
-def _aggregate_unique_key(node: Aggregate) -> frozenset[str] | None:
-    """Mint the complete null-safe grouping key in the output schema."""
-
-    if not node.keys:
-        return None
-    if node.distinct_all:
-        return frozenset(trait.output for trait in node.aggregates)
-    return frozenset(node.keys)
-
-
-def _aggregate_partition_key(
-    node: Aggregate,
-    key: frozenset[str] | None,
-) -> frozenset[str] | None:
-    """Retain task disjointness only when grouping cannot combine its key."""
-
-    if key is None or not key <= frozenset(node.keys):
-        return None
-    if not node.distinct_all:
-        return key
-    aliases = {
-        trait.input: trait.output
-        for trait in node.aggregates
-    }
-    return frozenset(aliases[source] for source in key)
-
-
 def _projected_order(
     order: tuple[SortOrder, ...] | None,
     project: Project,
@@ -3292,7 +3235,7 @@ def _choose_sort_encoding(
         raise RelationError("sort order must not be empty")
     _require_order_columns(source.columns, order, "sort")
     unique_order = all(
-        _order_covers_unique_key(outcome.relation, order)
+        key_facts.order_covers_unique_key(outcome.relation, order)
         for outcome in source.outcomes
     )
     live_counts = tuple(_live_row_count(outcome.relation) for outcome in source.outcomes)
@@ -3402,14 +3345,6 @@ def _ordinal_sort_family(
     return RelationFamily(tuple(outcomes))
 
 
-def _order_covers_unique_key(
-    relation: Relation,
-    order: tuple[SortOrder, ...],
-) -> bool:
-    key = relation.null_safe_unique_key
-    return key is not None and key <= frozenset(item.column for item in order)
-
-
 def _unique_order_family(
     source: RelationFamily,
     order: tuple[SortOrder, ...],
@@ -3419,7 +3354,7 @@ def _unique_order_family(
     outcomes: list[Outcome] = []
     for source_outcome in source.outcomes:
         relation = source_outcome.relation
-        if not _order_covers_unique_key(relation, order):
+        if not key_facts.order_covers_unique_key(relation, order):
             raise RelationError("unique order does not cover its certified key")
         live_indices = _live_row_indices(relation.rows)
         ordinals = [smt.ZERO] * len(relation.rows)
@@ -3925,7 +3860,7 @@ def _sorting_network_family(
     if preserve_input_order and (not source.sequence or order or producer_groups is not None or deterministic_ties):
         raise RelationError("input-order materialization requires only one represented sequence")
     if deterministic_ties and any(
-        not _order_covers_unique_key(outcome.relation, order)
+        not key_facts.order_covers_unique_key(outcome.relation, order)
         for outcome in source.outcomes
     ):
         raise RelationError(
@@ -4273,7 +4208,7 @@ def merge_family(
     ):
         raise RelationError("merge outcomes have different row shapes")
     unique_order = all(
-        _order_covers_unique_key(outcome.relation, order)
+        key_facts.order_covers_unique_key(outcome.relation, order)
         for outcome in source.outcomes
     )
     pair_count = max(

@@ -15,6 +15,7 @@ except ImportError:
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
     decimal,
     floating,
+    keys,
     relation,
     smt,
     sort_network,
@@ -1076,6 +1077,47 @@ class SortIrTest(unittest.TestCase):
 
 class NullSafeUniqueOrderTest(unittest.TestCase):
     KEY = frozenset(("a.k1", "a.k2"))
+
+    def test_one_alias_must_carry_the_complete_value_in_every_row(self):
+        x = Value("Int64", smt.FALSE, smt.ZERO)
+        y = Value("Int64", smt.FALSE, smt.ONE)
+        null = Value("Int64", smt.TRUE, smt.ZERO)
+        columns = tuple(Column(name, "Int64", True) for name in ("k", "a", "b"))
+
+        def covers(*rows):
+            relation = Relation(columns, tuple(
+                Row(smt.TRUE, dict(zip(("k", "a", "b"), row))) for row in rows
+            ), null_safe_unique_key=frozenset({"k"}))
+            return keys.covers_unique_key(relation, {"a", "b"})
+
+        self.assertTrue(covers((x, x, x), (null, null, x)))
+        # Both rows sort as (0, 1). The matching alias changes from a to b.
+        self.assertFalse(covers((x, x, y), (y, x, y)))
+        self.assertFalse(covers((x, x, x), (null, x, x)))
+
+    def test_join_keys_require_the_identity_of_every_emitted_pair(self):
+        a, b = frozenset({"a"}), frozenset({"b"})
+        for kind in ("cross", "inner"):
+            self.assertEqual(keys.join_key(kind, a, b), a | b)
+            self.assertIsNone(keys.join_key(kind, a, None))
+            self.assertIsNone(keys.join_key(kind, None, b))
+        for kind in ("semi", "anti"):
+            self.assertEqual(keys.join_key("left_" + kind, a, None), a)
+            self.assertEqual(keys.join_key("right_" + kind, None, b), b)
+        for kind in ("full", "exclusion"):
+            self.assertIsNone(keys.join_key(kind, a, b))
+
+    def test_lateral_keys_cover_all_alternatives_and_exclude_shadowed_fields(self):
+        def body(key):
+            columns = tuple(Column(name, "Int64", True) for name in ("a", "b", "c"))
+            return Relation(columns, (), null_safe_unique_key=frozenset({key}))
+
+        outer = Relation((Column("a", "Int64", True), Column("b", "Int64", True)),
+                         (), null_safe_unique_key=frozenset({"a"}))
+        self.assertEqual(keys.lateral_key(outer, [body("c")]), frozenset({"a", "c"}))
+        self.assertIsNone(keys.lateral_key(outer, [body("c"), body("b")]))
+        self.assertIsNone(keys.lateral_key(outer, [body("c"), replace(body("c"), null_safe_unique_key=None)]))
+        self.assertIsNone(keys.lateral_key(replace(outer, null_safe_unique_key=None), [body("c")]))
 
     @staticmethod
     def _count_aggregate():

@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, TypeAlias
 
 from . import smt
+from . import keys as key_facts
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import (
     BINARY64_ORDER_COMPARISON,
@@ -176,11 +177,11 @@ class Evaluator:
                 ),
                 ordinals=relation.ordinals,
                 present_prefix=relation.present_prefix,
-                null_safe_unique_key=_retained_key(
+                null_safe_unique_key=key_facts.retained_key(
                     relation.null_safe_unique_key,
                     output,
                 ),
-                task_partition_key=_retained_key(
+                task_partition_key=key_facts.retained_key(
                     relation.task_partition_key,
                     output,
                 ),
@@ -475,15 +476,6 @@ def _pad_merge_alternatives(family: RelationFamily, scalar: ScalarEncoder) -> Re
 def _canonical(value: Value) -> smt.Term:
     default = smt.FALSE if value.value.sort == smt.BOOL else smt.ZERO
     return smt.ite(value.is_null, default, value.value)
-
-
-def _retained_key(
-    key: frozenset[str] | None,
-    output: tuple[str, ...],
-) -> frozenset[str] | None:
-    if key is None:
-        return None
-    return key if key <= frozenset(output) else None
 
 
 def _gathered_unique_key(
