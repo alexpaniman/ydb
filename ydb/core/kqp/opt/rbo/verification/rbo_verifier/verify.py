@@ -914,6 +914,10 @@ def _build_problem(
                 from .physical_congruence import logical_membership_observation
                 proof_order = logical_membership_observation(before_validated, after_validated, row_bound, originals)
                 logical_method = "logical_membership_scalar_congruence"
+                if proof_order is None and observed_order is False:
+                    from .subquery_congruence import checked_filter_observation
+                    proof_order = checked_filter_observation(before_validated, after_validated, row_bound, originals)
+                    logical_method = "logical_checked_filter_congruence"
             # A separate Initial can expose sequence differences between middle
             # plans. Bag congruence alone cannot establish that observation.
             if observed_order is True and proof_order == "bag":

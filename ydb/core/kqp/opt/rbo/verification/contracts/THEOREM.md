@@ -183,7 +183,12 @@ carried choices and is checked before result equality, even when a downstream
 operator discards that row. The value-only projection is sound on databases
 where this exclusion is false. A [guarded bag proof](../TRUSTED_CORE.md)
 can discharge the semantic part on that domain while leaving the original
-exclusion intact. The marker is not allowed inside a relational subplan
+exclusion intact. A separate logical proof, `logical_checked_filter_congruence`,
+keeps both checked producers and matches the rows reaching their only use.
+It can cover a reachable failure when the checked operation, its input and
+its demand are preserved. The proof also compares the ordinary returned
+bags independently of row visitation. It cannot remove a check or insert
+one on a previously unchecked path. The marker is not allowed inside a relational subplan
 or combined with another error marker. It adds no unbounded cardinality premise
 and does not model the general error behavior of `Ensure`.
 

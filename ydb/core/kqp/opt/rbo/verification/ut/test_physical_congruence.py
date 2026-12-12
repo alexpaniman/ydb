@@ -7,6 +7,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, physical_cong
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import checked_filter_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, EmptySource, Expr, Filter,
     InSubplan, Join, JoinKey, Limit, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot,
@@ -21,6 +22,46 @@ from .test_window_sum import _snapshot as window_sum_spec
 
 def stage(name, nodes, inputs=(), storage=None):
     return Stage(name, tuple(nodes), tuple(inputs), (StageOutput(0, nodes[-1]),), storage)
+
+
+def checked_filter_pair(membership, *, nullable=False, explicit_error=False):
+    """Keep the same partial scalar on the probe side of both logical filters."""
+    def col(name):
+        return Expr("column", column=name)
+
+    tables = tuple(Table(t, (Column("k", "Int64", False), Column("v", "Int64", True)), ())
+                   for t in ("values", "probe", "allowed"))
+    values = Scan("values", "values", (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+    probe = Scan("probe", "probe", (ScanColumn("k", "pk"), ScanColumn("v", "pv")), None, None)
+    allowed = Scan("allowed", "allowed", (ScanColumn("v" if nullable else "k", "key"),), None, None)
+    count = AggregateTrait("k", "count", "n", "Uint64", False, False, False)
+    minimum = AggregateTrait("v", "min", "m", "Int64", True, False, False)
+    prefix = [values]
+    if explicit_error:
+        prefix.append(Limit("checked_prefix", values.id, Expr("literal", result_type="Uint64", nullable=False, value=2),
+                            None, "undefined", True))
+    total = Aggregate("total", prefix[-1].id, (), (count, minimum), "undefined", False)
+    value = Projection("out", col("m"), require_at_most_one=None if explicit_error else "n")
+    checked = Project("checked", total.id, (value,), False)
+    alias = Project("copy", checked.id, (Projection("scalar", col("out")),), False)
+    true = Expr("literal", result_type="Bool", nullable=False, value=True)
+    cross = Join("cross", probe.id, alias.id, "cross", (), true)
+    prefix.extend((total, checked, alias, probe, allowed, cross))
+    equal = Expr("eq", (col("pv"), col("scalar")))
+    use = Filter("equal", cross.id, equal)
+    join = Join("join", cross.id, allowed.id, "left", (JoinKey("pk", "key"),), true)
+
+    def snapshot(*suffix, calls=()):
+        return Snapshot(tables, Plan((*prefix, *suffix), suffix[-1].id, ("pk",), calls), unordered_result=True)
+
+    if membership:
+        member = InSubplan("member", allowed.id, SubplanOutput("pk", "Int64", False),
+                           SubplanOutput("key", "Int64", nullable), (use.id,), nullable)
+        first = replace(use, predicate=Expr("and", (col("member"), equal)))
+        return snapshot(first, calls=(member,)), snapshot(replace(join, kind="left_semi"), replace(use, input=join.id))
+    keep = Expr("exists", (col("key"),))
+    both = Filter("both", join.id, Expr("and", (equal, keep)))
+    return snapshot(join, both), snapshot(use, replace(join, left=use.id), replace(both, predicate=keep))
 
 
 def joined(kind, routes, hash_functions=("HashV1", "HashV1")):
@@ -90,6 +131,55 @@ def split_scalar_pair(table):
 
 @unittest.skipUnless(SOLVER, "requires Z3")
 class EndpointCongruenceTest(unittest.TestCase):
+    def test_checked_filters_preserve_the_scalar_on_empty_and_duplicate_probes(self):
+        for membership in (False, True):
+            before, after = checked_filter_pair(membership)
+            problem = verify.build_transformation_pair_problem(before, after, 10**18, observation_snapshot=before)
+            self.assertEqual(problem.proof_method, "logical_checked_filter_congruence")
+            self.assertEqual(verify.solve(problem, "unused", 10**18, 1000).status, "VERIFIED_BOUNDED")
+            # Express a second scalar row as an actual error in the row
+            # model. Neither operand then relies on a guard exclusion.
+            a, b = checked_filter_pair(membership, explicit_error=True)
+            for bound in (2, TableRowBounds(2, {"probe": 0}), TableRowBounds(2, {"allowed": 0})):
+                raw = verify.build_logical_kernel_problem_for_tests(a, b, bound, 10000)
+                self.assertIsNone(raw.proof_method)
+                self.assertEqual(verify.solve(raw, SOLVER, bound, 10000).status, "VERIFIED_BOUNDED")
+
+    def test_checked_filters_keep_guard_placement_predicate_order_and_all_consumers(self):
+        def proof(a, b):
+            return checked_filter_observation(ValidatedPlan(a), ValidatedPlan(b), 2, (a, b))
+
+        def change(snapshot, node):
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(
+                node if n.id == node.id else n for n in snapshot.plan.nodes)))
+
+        self.assertIsNone(proof(*checked_filter_pair(True, nullable=True)))
+        for membership in (False, True):
+            a, b = checked_filter_pair(membership)
+            self.assertEqual(proof(a, b), "bag")
+            where = a.plan.node_map()[a.plan.root]
+            swapped = replace(where, predicate=replace(where.predicate, args=where.predicate.args[::-1]))
+            self.assertIsNone(proof(change(a, swapped), b))
+            right = b.plan.node_map()
+            check = right["checked"]
+            unguarded = replace(check, columns=(replace(check.columns[0], require_at_most_one=None),))
+            self.assertIsNone(proof(a, change(b, unguarded)))
+            wrong = replace(right["equal"], predicate=replace(right["equal"].predicate, kind="lt"))
+            self.assertIsNone(proof(a, change(b, wrong)))
+            # Passing the same checked value on to the result is an
+            # additional use even through the copy above the count check.
+            def expose(s):
+                return replace(s, plan=replace(s.plan, output=("pk", "scalar")))
+
+            self.assertIsNone(proof(expose(a), expose(b)))
+            limit = Limit("none", a.plan.root, Expr("literal", result_type="Uint64", nullable=False, value=0),
+                          None, "undefined")
+            capped = replace(a, plan=replace(a.plan, nodes=(*a.plan.nodes, limit), root=limit.id))
+            self.assertIsNone(checked_filter_observation(ValidatedPlan(a), ValidatedPlan(b), 2, (capped, b)))
+        a, b = checked_filter_pair(False)
+        inner = replace(a.plan.node_map()["join"], kind="inner")
+        self.assertIsNone(proof(change(a, inner), change(b, replace(inner, left="equal"))))
+
     def test_group_limit_is_anchored_on_the_initial_aggregate_input(self):
         bound = 10**18
         left = aggregate_stage_snapshot("avg", False, False, nullable_input=True)
