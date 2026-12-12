@@ -864,6 +864,7 @@ def _build_problem(
         script = smt.Script(timeout_ms)
         proof_order = None
         physical_proof = False
+        logical_method = "logical_bag_congruence"
         if allow_physical_congruence and all(observer is None for observer in (
                 before_node_observer, after_node_observer, after_edge_observer, boundary_observer, comparison_observer)):
             from .physical_congruence import proves_endpoint
@@ -882,6 +883,10 @@ def _build_problem(
                     from .projection_congruence import common_result_maps
                     if common_result_maps(before_validated, after_validated, row_bound, logical[0].limit if logical else None):
                         proof_order = "bag"
+            if proof_order is None and separate_stage_choices:
+                from .physical_congruence import logical_membership_observation
+                proof_order = logical_membership_observation(before_validated, after_validated, row_bound, originals)
+                logical_method = "logical_membership_scalar_congruence"
             # A separate Initial can expose sequence differences between middle
             # plans. Bag congruence alone cannot establish that observation.
             if observed_order is True and proof_order == "bag":
@@ -891,7 +896,7 @@ def _build_problem(
         scalar.register_parameters(query_parameters(before))
         scalar.register_parameters(query_parameters(after))
         if proof_order is not None or physical_proof:
-            proof_method = "physical_plan_congruence" if physical_proof else "logical_bag_congruence"
+            proof_method = "physical_plan_congruence" if physical_proof else logical_method
             problem = _certified_problem(before, row_bound, script, scalar, proof_method)
             if physical_proof:
                 return problem

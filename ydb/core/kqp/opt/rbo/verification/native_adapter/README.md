@@ -239,6 +239,13 @@ counts every matching date before emitting its checked join key. The verifier
 compares these error conditions and then proves equality of successful
 results using the zero-or-one scalar value.
 
+For the logical comparison, `logical_membership_scalar_congruence` checks
+this argument before and after scalar inlining, IN conversion and join
+extraction. It also proves Q58 directly from Initial to the last logical
+plan. The comparison needs no uniqueness assumption on the calendar.
+An independent or possibly empty probe can hide a failure, so this method
+requires evidence that a lookup row also reaches the equality test.
+
 The same method recognizes COUNT DISTINCT expanded into grouping and counting,
 modular integer sums, ANSI Rank and whole-partition Decimal SUM and AVG.
 Bounds on group size and input magnitude establish when accumulation stays
