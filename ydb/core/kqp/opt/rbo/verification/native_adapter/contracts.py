@@ -10,7 +10,7 @@ import re
 from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 from .archive import keys, load_json_artifact, require
-from .scalars import Scalar
+from .scalars import Scalar, _just
 
 
 @dataclass(frozen=True)
@@ -71,6 +71,42 @@ def total_call(identity, values, result):
     name, nullable = result.removesuffix("?"), result.endswith("?")
     return Scalar({"kind": "opaque", "fingerprint": NATIVE_UDF_FINGERPRINT_PREFIX + identity,
                    "args": [v.expression for v in values], "type": name, "nullable": nullable}, name, nullable)
+
+
+def _dynumber_literal(value: Scalar) -> tuple[bool, str, str] | None:
+    """Canonical identity of an admitted SafeCast, never of an opaque column.
+
+    For exponent-free decimals of at most 38 digits ParseDyNumberString
+    (yql/essentials/types/dynumber/dynumber.cpp) always succeeds. The power
+    lies within [-38, 38]. Its packed digits omit leading integer and trailing
+    fractional zeros, and zero has a single representation. Keep the decimal
+    point here so the power remains recoverable. No floating conversion.
+    """
+    call = value.expression
+    if (call["kind"] != "opaque"
+            or call["fingerprint"] != NATIVE_UDF_FINGERPRINT_PREFIX + "builtin:SafeCast.DyNumber"
+            or len(call["args"]) != 1):
+        return None
+    arg = call["args"][0]
+    if arg["kind"] != "literal" or arg["type"] != "String":
+        return None
+    match = re.fullmatch(r"([+-]?)([0-9]+)(?:\.([0-9]+))?", arg["value"])
+    if match is None:
+        return None
+    sign, whole, fraction = match.groups("")
+    if len(whole) + len(fraction) > 38:
+        return None
+    whole, fraction = whole.lstrip("0"), fraction.rstrip("0")
+    negative = sign == "-" and bool(whole or fraction)
+    return negative, whole, fraction
+
+
+def dynumber_equal(left: Scalar, right: Scalar) -> Scalar:
+    a, b = _dynumber_literal(left), _dynumber_literal(right)
+    if a is None or b is None:
+        return total_call("builtin:DyNumber.Equal", [left, right], "Bool?")
+    result = Scalar({"kind": "literal", "type": "Bool", "value": a == b}, "Bool", False)
+    return _just("Just", [result])
 
 
 def json_member(document, key, *, storage=False):
