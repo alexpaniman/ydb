@@ -106,7 +106,8 @@ since `aa961a36af2` at each bound. These runs allowed 60 seconds each
 for construction and solving, 240 seconds wall time and scalar witness
 search. At three rows, nine cases reached integral AVG rounding exclusions
 and four reached scalar cardinality guards. At ten rows there were fourteen
-AVG exclusions, three scalar guards and two unsupported model sizes.
+AVG exclusions and four scalar guards. Q35 filter pushdown exceeded the
+Boolean subplan construction limit of 16,384 candidate pairs.
 
 Q58 also proves from Initial to the last logical plan, without a calendar
 constraint or intermediate captures. Its proof covers the original
@@ -350,9 +351,9 @@ python3 -m offline run "$corpus" --solver "$solver" --output q28-ten-rows \
 The current two-row check requires `witness_error_side: before` on all
 three counterexamples. It also requires a proof of agreement on inputs
 outside all model exclusions for the four open scalar comparisons.
-Three use `logical_guarded_congruence`. Q6 scalar inlining uses SMT. The
-same restricted result holds for the three affected whole logical
-result slots. These checks leave the overall verdicts at `UNKNOWN`.
+All four use `logical_guarded_congruence`. The same restricted result
+holds for the three affected whole logical result slots. These checks
+leave the overall verdicts at `UNKNOWN`.
 The open question is which plans must evaluate a scalar when its lookup
 returns multiple rows. Q17 has a separate numerical obligation.
 
@@ -362,6 +363,27 @@ returns multiple rows. Q17 has a separate numerical obligation.
 | Q14, second result | Inline scalar subplans, Logical rewrites I |
 | Q54 | Inline scalar subplans |
 | Q17 | Push filters before inlining |
+
+In `9446e912208`, Q6 scalar inlining and its whole logical result have
+a structural proof on the admitted domain through 10¹⁸ rows per table.
+The count guard lets the verifier represent the calendar lookup by
+a global MIN. The price average uses the distinct outer category keys,
+including NULL, before either scalar comparison filters the rows.
+
+The verifier now reports a `guard_example` for all four stages at three,
+ten and one million rows. At 10¹⁸ it reports examples for the Q6 and
+Q14 stages and both corresponding whole logical results. Q54 still
+lacks a sufficient range bound for a Decimal sum at 10¹⁸. A separate
+replay fixed the original input rows in the evaluator with structural
+proofs disabled. All 17 examples reached a scalar guard. Ten checks
+that previously exceeded construction limits now report this condition.
+The unrestricted proof and counterexample counts stayed the same.
+
+At ten rows, Q6 scalar inlining took 1.89 seconds and 57 MiB peak process
+tree memory, down from 62.91 seconds and 562 MiB with `0fcb7ab6c1a`.
+The sum of elapsed times across the 47 directly checked pairs went
+from 217 to 148 seconds. These are individual runs with the same limits,
+including startup. The parallel batches can see different host loads.
 
 To reproduce the timing question on a frozen stage, use the same `corpus`
 and `solver` as in the [release command](#offline-stage-release).
