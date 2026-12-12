@@ -159,6 +159,39 @@ one complete proof must return UNSAT. The original language comparison
 remains available under the remaining deadline. Only an exact check can
 supply a counterexample.
 
+### When a sort can return at most one row
+
+The [single-row comparison](rbo_verifier/ordinal_proof.py) checks three
+facts before replacing a sequence comparison with an optional row.
+
+1. The error flag, slot presence, NULL flags and payloads have no
+   dependencies on execution choices. The family audit has already
+   registered every choice on both sides.
+2. Z3 rules out two or more present slots on each side for every input.
+   The count includes duplicates and counts rows even on failure.
+3. Assigning zero to every choice enables a legal execution on each side.
+   After step 2 a guard of the form `NOT (present_i AND present_j) OR P`
+   for distinct slots is true. The check can skip those conjuncts. It
+   substitutes zero into all remaining guards, including range constraints.
+
+Every execution now has the same observation on its side. A present row
+has no predecessor, wherever it sits. An exact mismatch is a difference
+in error status, or on joint success a difference in presence, or with
+both rows present a difference in their NULL-aware values. Only these
+exact branches can yield a witness. Failure of any prerequisite sends
+the comparison back to the full execution languages.
+
+The [arithmetic check](rbo_verifier/arithmetic_proof.py) can first try the
+disjunction of those branches with fresh functions for integer operators
+and Decimal division. Each function has a separate operator and arity or
+both Decimal operation types, including the divisor type. Both plans use
+the same function for each signature. An exact model extends to this
+formula by choosing the real operations as the functions. Thus UNSAT
+rules out an exact mismatch. SAT or UNKNOWN requires the exact branches.
+The [tests](ut/test_schedule_proofs.py) include a spurious mismatch when
+commutativity is forgotten and genuine differences from changing scale
+or the divisor type.
+
 ### Structural proofs and binary64
 
 A structural proof can use a bijection of choices. The [pair builder](rbo_verifier/verify.py)
