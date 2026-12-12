@@ -270,6 +270,25 @@ endpoint proof then compares the full result with these MINs. A streaming or
 zero limit, a conditional binding, and a filtered or independent probe table
 fall outside this rule.
 
+For logical pairs, `logical_membership_scalar_congruence` follows a
+checked value through column copies to an inner join key or an equality
+filter over a cross join. This must build the set of a positive IN filter
+or the right side of a left semijoin. The checker requires a deterministic
+lookup and a row that needs the comparison whenever the lookup is nonempty.
+For a filtered probe this requires a separate proof that its predicates
+preserve the lookup bag. A checked projection must use the MIN of the
+returned field and a count of a required field, with no Uint64 wraparound.
+The original plans must have only blocking, positive limits, even when
+the terminal sort has been removed for the bag proof.
+
+The proof matches the full bags behind all scalar calls and checks on the
+two sides. Thus a second row makes both sides fail, even for equal values
+or two NULLs. On success each lookup has at most one row, so the verifier
+can replace a scalar by keyless MIN and remove the matching count check.
+It validates both resulting plans and separately proves the complete
+successful result. A failure to establish either part leaves the original
+guard obligations in the row model.
+
 A checked concatenation may precede a task-local TopSort and a matching
 Merge into the result stage when every eligible argument tuple is demanded. The proof
 compares both the typed arguments and their input bag, preserving the
