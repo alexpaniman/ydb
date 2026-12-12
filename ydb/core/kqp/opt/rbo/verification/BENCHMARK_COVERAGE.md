@@ -27,20 +27,20 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`ab751eccc6a` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`fa05eb004d4` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`04bede7601bd1e9dcfb8a993bd94ce6e5f6373278bd80b1e78c08530c58baaf6`.
+`25ae7770f0163b1a2444a5664b248d60cbab0ae1668095ee5aa0b978ffa480ee`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table.
 
 | Captured logical comparisons | All proved at 2 rows (inputs) | Proofs at 2 rows | Changed proofs at 2 rows | Proofs at 10¹⁸ rows | Changed proofs at 10¹⁸ rows |
 |---|---:|---:|---:|---:|---:|
-| Subqueries, constant folding and JSON | 84 / 88 | 1,125 / 1,130 | 712 / 717 | 1,096 / 1,130 | 683 / 717 |
+| Subqueries, constant folding and JSON | 84 / 88 | 1,125 / 1,130 | 712 / 717 | 1,112 / 1,130 | 699 / 717 |
 | Aggregation | 71 / 71 | 553 / 553 | 198 / 198 | 549 / 553 | 194 / 198 |
 | Joins | 10 / 10 | 79 / 79 | 29 / 29 | 79 / 79 | 29 / 29 |
 | Generated digest calls | 44 / 44 | 330 / 330 | 83 / 83 | 330 / 330 | 83 / 83 |
-| **Combined** | **209 / 213** | **2,087 / 2,092** | **1,022 / 1,027** | **2,054 / 2,092** | **989 / 1,027** |
+| **Combined** | **209 / 213** | **2,087 / 2,092** | **1,022 / 1,027** | **2,070 / 2,092** | **1,005 / 1,027** |
 
 All 213 inputs reached the verifier. At two rows every captured logical
 comparison either proved or returned a scalar domain exclusion. These
@@ -54,16 +54,24 @@ Including post-logical events gives 3,315 proofs, six unknowns and
 Both bounds met the 95% target for changed logical comparisons. Both
 sweeps exited 1 because five first pruning events are missing a reliable
 before-plan on later roots of UdfConstantFold 01 and 05. These capture
-gaps are outside the table. Of the 38 open large-bound checks, 36 needed an unsupported
-encoding at this bound and two had scalar exclusions. Most of the gaps
-involve dependent joins. Structural proofs reason about whole operators
-without constructing 10¹⁸ rows. If their conditions fail, the explicit
-row model can exceed its construction limit.
+gaps are outside the table. At 10¹⁸ rows every captured logical comparison
+proved for 205 of the 213 inputs. Of the 22 remaining comparisons, 20 exceed
+the explicit row model's construction limit and two have scalar exclusions.
 
-The 28 additional large-bound proofs since `8bc356a3674` cover 14
-lookups with a redundant key domain, 11 grouped lateral invocations
-and three other checks where a single row number bounds a scalar group.
-See the [proof premises](TRUSTED_CORE.md#review-a-logical-proof).
+The 44 additional large-bound proofs since `8bc356a3674` cover 14
+lookups with a redundant key domain, 11 grouped lateral invocations,
+15 checks of existence, slices or row numbering, three outer joins
+and one dependent join over UNION ALL.
+The [structural proofs](TRUSTED_CORE.md#review-a-logical-proof) reason
+about whole operators without constructing 10¹⁸ rows.
+
+| Open logical inputs at 10¹⁸ rows | Event ordinals | What remains to check |
+|---|---|---|
+| Aggregation 10 and 62 | 2, 8 each | DISTINCT integral AVG across expansion and replication, including rounding order. |
+| Decorrelation 13 | 4, 7, 9, 10 | Pull a nested predicate out of a correlated lookup and move the dependent join through its body. |
+| Decorrelation 65 | 6, 8, 10, 11 | Move or remove a dependent join with a nested scalar check. |
+| Decorrelation 66 | 2, 7 | Both checks return UNKNOWN because of a possible scalar cardinality error. |
+| Decorrelation 67, 68 and 69 | 2 and 5 each, plus 7 for 68 and 69 | Prove scalar inlining and subsequent rewrites with a potentially failing group. |
 
 The [generated query set](#generated-query-checks) used 24 workers and
 a 10-second solver deadline at two rows. All 338 previous timeouts proved.
@@ -76,8 +84,10 @@ classified as optimizer bugs. The comparison command exits 1 on this set.
 
 The [stage release](#offline-stage-release) reproduced all 4,302 reference
 records across bounds. At two rows 878/886 intermediate comparisons
-proved, five remained unknown and the TPC-DS Q6, Q14 result 2 and Q54
-success-versus-error witnesses replayed. Whole logical results gave
+proved and the TPC-DS Q6, Q14 result 2 and Q54 success-versus-error
+witnesses replayed. Five checks remained unknown. Four involve scalar
+cardinality in those same three queries. Q17 reaches the integral AVG
+rounding exclusion. Whole logical results gave
 385/389 proofs at two rows and 372/389 at 10¹⁸. These counts cover the
 captured plans and the [stated model](contracts/THEOREM.md). Queries
 that stopped before new RBO are outside this workload.
@@ -92,9 +102,9 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.468 s | 0.623 s |
-| Adjacent, 10¹⁸ rows | 18 | 0.418 s | 0.586 s |
-| Generated, 2 rows | 24 | 0.475 s | 0.891 s |
+| Adjacent, 2 rows | 20 | 0.469 s | 0.639 s |
+| Adjacent, 10¹⁸ rows | 18 | 0.417 s | 0.625 s |
+| Generated, 2 rows | 24 | 0.525 s | 0.948 s |
 
 The process times include Python startup and exclude capture, one-time
 cache preparation and reporting. In a separate serial check of 15 join
