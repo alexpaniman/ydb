@@ -17,6 +17,7 @@ TEST_SRCS(
     test_key_only_aggregate.py
     test_logical_reductions.py
     test_decimal.py
+    test_dependent_domain.py
     test_distinct_aliases.py
     test_diagnostics.py
     test_encoding_strategies.py

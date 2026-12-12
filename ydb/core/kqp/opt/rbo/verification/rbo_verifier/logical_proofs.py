@@ -107,6 +107,11 @@ class LogicalComparison:
                 if common_result_maps(left, right, bound, limit):
                     return self._input_proof("logical_bag_congruence", "bag")
 
+        if self.input_order is not True and before.stage_graph is None and after.stage_graph is None:
+            from .dependent_domain import proves_domain_elimination
+            if proves_domain_elimination(left, right, bound):
+                return self._input_proof("logical_domain_congruence", "bag")
+
         # Scalar errors may be hidden by an enclosing LIMIT. Check demand
         # against the original plans even when proving the inputs as bags.
         from .physical_congruence import guarded_logical_bags, logical_membership_observation
