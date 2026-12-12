@@ -114,10 +114,11 @@ choice assignments preserving enabledness and complete observations.
 Both execution sets must be nonempty. An explicit candidate for
 nonemptiness must satisfy the original guards and bounds. See
 [checking a proposed ordering](../TRUSTED_CORE.md#checking-a-proposed-ordering).
-Only UNSAT on every required check establishes equivalence. SAT or UNKNOWN
-on this path resumes the exact checks, with no witness taken from the
-failed attempt. The attempt uses at most ten seconds and at most half
-the remaining solver budget when a deadline applies.
+Only UNSAT on every check of one complete proof establishes equivalence.
+If the proposed matching fails, independent pairs can still agree on
+every result. Failed proofs cannot supply a witness. All attempts share
+at most half the remaining solver budget, capped at 30 seconds, before
+the exact checks resume. Without a deadline the attempts share ten seconds.
 
 The canonical formula is retained as one grouped mismatch assertion. The
 ordinary solver schedule first gives that check at most three quarters of the

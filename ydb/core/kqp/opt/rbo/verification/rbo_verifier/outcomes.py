@@ -37,8 +37,19 @@ class MismatchBranch:
 
 
 @dataclass(frozen=True, slots=True)
+class ScheduleProof:
+    """Every check in one proof must be UNSAT. SAT never supplies a witness."""
+
+    checks: tuple[MismatchBranch, ...]
+
+    def __post_init__(self):
+        if not self.checks:
+            raise ValueError("schedule proof requires at least one check")
+
+
+@dataclass(frozen=True, slots=True)
 class FamilyMismatch:
-    """Canonical mismatch formula, exact branches and an optional stronger test."""
+    """Canonical mismatch formula, exact branches and optional stronger tests."""
 
     counterexample: smt.Term
     branches: tuple[MismatchBranch, ...]
@@ -46,8 +57,7 @@ class FamilyMismatch:
     # formula for the solver.  None deliberately means that ordinary
     # canonical-first scheduling remains in force.
     preferred_branches: tuple[MismatchBranch, ...] | None = None
-    # All must be UNSAT to prove equality. SAT alone never supplies a witness.
-    sufficient_proof: tuple[MismatchBranch, ...] = ()
+    sufficient_proofs: tuple[ScheduleProof, ...] = ()
 
 
 def possible(outcome: Outcome, condition: smt.Term = smt.TRUE) -> smt.Term:
@@ -85,31 +95,30 @@ def _candidate_failure(outcome: Outcome) -> MismatchBranch | None:
     return MismatchBranch("candidate_schedule_disabled", smt.not_(feasible))
 
 
-def _matched_schedules(left: Outcome, right: Outcome, equal: smt.Term) -> tuple[MismatchBranch, ...]:
+def _matched_schedules(
+    left: Outcome, right: Outcome, equal: smt.Term, failure: MismatchBranch,
+) -> ScheduleProof | None:
     """Prove equality by a bijection of choices and one legal execution.
 
     Both vectors have distinct, disjoint symbols with audited bounds. Rename
     the right vector to the left one. For every possible vector, enabledness
     must coincide and the complete observations must agree when enabled.
     This proves both inclusions, even if different vectors give different
-    results. Separately exhibit one enabled vector for every legal input.
+    results. The separate failure check rules out a disabled candidate.
 
     This is only sufficient. A different pairing or witness may work, so
-    SAT on either test must fall back to the original language comparison.
+    SAT on either test only rejects this pairing or candidate.
     """
     if tuple(c.bound for c in left.choices) != tuple(c.bound for c in right.choices):
-        return ()
-    failure = _candidate_failure(left)
-    if failure is None:
-        return ()
+        return None
     rename = {b.term: a.term for a, b in zip(left.choices, right.choices, strict=True)}
     differs = smt.instantiate_choices(smt.or_(
         smt.not_(smt.eq(left.enabled, right.enabled)),
         smt.and_(left.enabled, smt.not_(equal)),
     ), rename)
     if differs is None:
-        return ()
-    return MismatchBranch("matched_schedules_differ", differs), failure
+        return None
+    return ScheduleProof((MismatchBranch("matched_schedules_differ", differs), failure))
 
 
 def language_mismatch(
@@ -168,17 +177,27 @@ def language_mismatch(
     a, b = left[0], right[0]
     same = equality[0][0]
     differs = MismatchBranch("some_schedule_pair_differs", smt.and_(enabled, smt.not_(same)))
-    checks = (differs, *empty)
     if a.choices and b.choices:
-        matched = _matched_schedules(a, b, same if aligned_observation is None else aligned_observation)
-        if not matched and same != smt.TRUE:
-            matched = checks
-        return FamilyMismatch(counterexample, branches, sufficient_proof=matched)
+        proofs = []
+        left_failure = _candidate_failure(a)
+        if left_failure is not None:
+            agreement = same if aligned_observation is None else aligned_observation
+            matched = _matched_schedules(a, b, agreement, left_failure)
+            if matched is not None:
+                proofs.append(matched)
+
+        # A rewrite can move rows between slots while producing just one
+        # observable sequence. Test every pair independently of the renaming.
+        # This proof needs its own execution on each side.
+        right_failure = _candidate_failure(b)
+        if same != smt.TRUE or left_failure is not None or right_failure is not None:
+            proofs.append(ScheduleProof((differs, left_failure or empty[0], right_failure or empty[1])))
+        return FamilyMismatch(counterexample, branches, sufficient_proofs=tuple(proofs))
 
     # Keep the exact portfolio for fallback. In the stronger test only
     # the nondeterministic side needs a candidate execution.
     varying, fixed_empty = (a, empty[1]) if a.choices else (b, empty[0])
     failure = _candidate_failure(varying)
-    sufficient = (failure, fixed_empty, differs) if failure is not None else ()
-    preferred = checks if same != smt.TRUE else None
-    return FamilyMismatch(counterexample, branches, preferred_branches=preferred, sufficient_proof=sufficient)
+    sufficient = (ScheduleProof((failure, fixed_empty, differs)),) if failure is not None else ()
+    preferred = (differs, *empty) if same != smt.TRUE else None
+    return FamilyMismatch(counterexample, branches, preferred_branches=preferred, sufficient_proofs=sufficient)

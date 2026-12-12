@@ -33,6 +33,7 @@ from .ir import (
     plan_node_inputs,
     query_parameters,
 )
+from .outcomes import ScheduleProof
 from .relation import (
     Database,
     Evaluator,
@@ -138,7 +139,7 @@ class Problem:
     proof_method: str | None = None
     parameters: Mapping[str, Value] = field(default_factory=dict)
     list_parameters: Mapping[str, ListParameter] = field(default_factory=dict)
-    sufficient_proof: tuple[MismatchBranch, ...] = ()
+    sufficient_proofs: tuple[ScheduleProof, ...] = ()
     compared_terminal_inputs: bool = False
 
     @property
@@ -199,7 +200,7 @@ class Problem:
             ()
             if self.preferred_branches is None
             else self.preferred_branches
-        ) + self.sufficient_proof + self.soundness_exclusions + (
+        ) + tuple(b for proof in self.sufficient_proofs for b in proof.checks) + self.soundness_exclusions + (
             ()
             if self.semantic_mismatch is None
             else (self.semantic_mismatch,)
@@ -1116,7 +1117,7 @@ def _finish_problem(
         soundness_exclusion=soundness_exclusion,
         soundness_exclusions=tuple(soundness_exclusions),
         preferred_branches=mismatch.preferred_branches,
-        sufficient_proof=mismatch.sufficient_proof,
+        sufficient_proofs=mismatch.sufficient_proofs,
         semantic_mode=semantic_mode,
         abstract_integral_average=abstract_integral_average,
         abstract_udf=abstract_udf,
@@ -1186,22 +1187,23 @@ def _function_independent_witness(problem, solver, requested, budget):
 
 
 def _prove_all_schedules(problem: Problem, solver: str | Path, budget: _SolverBudget) -> bool:
-    """Try a stronger theorem after the domain checks, reserving time for exact fallback."""
-    if not problem.sufficient_proof:
+    """Share one allowance across proof attempts, reserving time for exact fallback."""
+    if not problem.sufficient_proofs:
         return False
     remaining = budget.remaining_ms()
-    allowance = 10000 if remaining is None else min(10000, remaining // 2)
+    # A caller requesting a long deadline may be checking a larger bound.
+    # Leave at least half the time for exact fallback even then.
+    allowance = 10000 if remaining is None else min(30000, remaining // 2)
     if allowance < 1:
         return False
     probe = _SolverBudget.start(allowance)
-    for branch in problem.sufficient_proof:
-        if branch.predicate == smt.FALSE:
-            continue
-        # A guessed execution or pairing can fail even on identical plans.
-        # Neither SAT nor UNKNOWN here can settle language equivalence.
-        if _query_obligation(problem, solver, (), probe, branch).status != "unsat":
-            return False
-    return True
+
+    def discharged(branch: MismatchBranch) -> bool:
+        return branch.predicate == smt.FALSE or _query_obligation(problem, solver, (), probe, branch).status == "unsat"
+
+    # A guessed execution or pairing can fail even on identical plans.
+    # Only a complete proof succeeds. Never combine partial proofs.
+    return any(all(discharged(b) for b in proof.checks) for proof in problem.sufficient_proofs)
 
 
 def query_solver(

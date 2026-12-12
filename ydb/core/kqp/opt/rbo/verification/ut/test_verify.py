@@ -3460,7 +3460,7 @@ class SolverProtocolTest(unittest.TestCase):
                 pair.reverse()
             mismatch = relation_model.family_mismatch(*pair, ScalarEncoder(script))
             self.assertTrue(mismatch.preferred_branches)
-            self.assertFalse(mismatch.sufficient_proof)
+            self.assertFalse(mismatch.sufficient_proofs)
             item = verifier._finish_problem(script, {}, mismatch, [])
             for candidate in (item, replace(item, preferred_branches=None)):
                 verdict = verifier.query_solver(candidate, SOLVER, timeout_ms=5000)
@@ -3482,7 +3482,7 @@ class SolverProtocolTest(unittest.TestCase):
 
             mismatch = relation_model.family_mismatch(
                 family("left", left), family("right", right), ScalarEncoder(script))
-            self.assertTrue(mismatch.sufficient_proof)
+            self.assertTrue(mismatch.sufficient_proofs)
             guards = [relation_model.MismatchBranch("excluded", smt.TRUE)] if excluded else []
             return verifier._finish_problem(script, {}, mismatch, guards)
 
@@ -3496,7 +3496,7 @@ class SolverProtocolTest(unittest.TestCase):
         ):
             with self.subTest(left=left, right=right):
                 item = problem(left, right)
-                exact = replace(item, sufficient_proof=())
+                exact = replace(item, sufficient_proofs=())
                 self.assertEqual(item.formula(), exact.formula())
                 self.assertEqual(verifier.query_solver(exact, SOLVER, timeout_ms=5000).status, expected)
                 result = verifier.query_solver(item, SOLVER, timeout_ms=5000)

@@ -149,10 +149,12 @@ removing gaps gives the same sequence. [Schedule tests](ut/test_schedule_proofs.
 check this implication with arbitrary symbolic ordinals and compare
 the fast and exact verdicts for all pairs of binary languages.
 
-All sufficient checks must return UNSAT. A failed guess, a different
-pairing or a solver timeout leaves the original language comparison
-available under the remaining deadline. Only an exact check can supply
-a counterexample.
+If matching fails, a rewrite may have moved rows between slots while
+leaving one possible result. The verifier can still check every pair
+independently and prove a legal execution on each side. All checks of
+one complete proof must return UNSAT. The original language comparison
+remains available under the remaining deadline. Only an exact check can
+supply a counterexample.
 
 ### Structural proofs and binary64
 
