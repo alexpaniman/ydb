@@ -3,7 +3,7 @@
 from rbo_verifier.ir import (
     Aggregate, EmptySource, Filter, Join, Project, Scan, Sort, UnionAll, _total_probe_expression, expression_columns,
 )
-from rbo_verifier.relation import _aggregate_unique_key, _projected_key
+from rbo_verifier import keys as key_facts
 from rbo_verifier.types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 
 from .archive import array, keys, require, string, uint
@@ -131,11 +131,11 @@ def _unique_keys(snapshot, schemas):
         elif isinstance(node, (Filter, Sort)):
             key = unique[node.input]
         elif isinstance(node, Project):
-            key = _projected_key(unique[node.input], node)
+            key = key_facts.projected_key(unique[node.input], node)
         elif isinstance(node, EmptySource):
             key = frozenset()
         elif isinstance(node, Aggregate):
-            key = _aggregate_unique_key(node) if node.keys else frozenset()
+            key = key_facts.aggregate_unique_key(node) if node.keys else frozenset()
         elif isinstance(node, Join):
             left, right = unique[node.left], unique[node.right]
             if node.kind in {"left_semi", "left_anti"}:

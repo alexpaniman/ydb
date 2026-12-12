@@ -8,10 +8,10 @@ import unittest
 from collections import Counter
 from itertools import product
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import keys as key_facts, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
-    Database, Evaluator, _aggregate_partition_key, _aggregate_unique_key,
+    Database, Evaluator,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 
@@ -172,10 +172,10 @@ class RepeatedDistinctAliasesTest(unittest.TestCase):
                 value["plan"]["nodes"][-1]["aggregates"].reverse()
             node = parse_snapshot(value).plan.nodes[-1]
             sources = {trait.output: trait.input for trait in node.aggregates}
-            self.assertEqual(_aggregate_unique_key(node), frozenset(("first", "second", "third")))
+            self.assertEqual(key_facts.aggregate_unique_key(node), frozenset(("first", "second", "third")))
             for key in (frozenset(("k",)), frozenset(("x",)), frozenset(("k", "x"))):
-                projected = _aggregate_partition_key(node, key)
+                projected = key_facts.aggregate_partition_key(node, key)
                 self.assertEqual({sources[output] for output in projected}, set(key))
                 self.assertEqual(len(projected), len(key))
-            self.assertIsNone(_aggregate_partition_key(node, frozenset(("missing",))))
-            self.assertIsNone(_aggregate_partition_key(node, None))
+            self.assertIsNone(key_facts.aggregate_partition_key(node, frozenset(("missing",))))
+            self.assertIsNone(key_facts.aggregate_partition_key(node, None))
