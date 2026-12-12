@@ -67,6 +67,9 @@ according to the comparison. For a literal IN tuple it checks the collection, th
 producing each point, and the length test controlling range widening. It also
 supports points and intervals on the first column of a required composite integer key when
 both captured endpoints span every remaining column in catalog key order.
+The adapter also recognizes a total Boolean test that chooses between
+the full first-key range and an empty range. It validates both branches
+even when the test has folded to a constant.
 It combines the resulting predicate with any pushed OLAP filter.
 Other marked range shapes require an offline handler before verification.
 
@@ -77,6 +80,13 @@ It binds a pruned primary-key column privately to the scan when the range
 needs it. A storage filter can contain a scalar kernel or typed comparisons
 with a Boolean coalesce. An archived original SQL predicate is provenance.
 The verifier evaluates the program the column source consumes.
+
+For [unstaged CBO joins](../TRUSTED_CORE.md#unstaged-cbo-joins), `verify`
+can use the requested row bound to prove that a scalar COUNT guard
+cannot fail. It checks the input per grouping key or, for a filter
+selecting one ROW_NUMBER, the capacity of the partition counter. Use
+`verify` directly on the native pair in this case. Standalone `lower`
+cannot export a plan whose interpretation still depends on the bound.
 
 For a bag comparison of two filters and projections over the same base table,
 the verifier can discharge a large bound using one arbitrary input row. Each

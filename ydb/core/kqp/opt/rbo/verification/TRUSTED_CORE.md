@@ -63,6 +63,18 @@ group, every input in the group must give the same answer. A global group
 can exist even on empty input, so it admits no such movement. At an outer
 join only the preserved side retains its original values on a miss.
 
+Two local simplifications matter when moving a filter into a scan.
+For integer operands, `NOT (a > b)` and `a <= b` both yield UNKNOWN
+on a NULL operand. The same holds for the other three order comparisons.
+The [complement rule](rbo_verifier/predicate_facts.py) checks the operand
+types before reversing the comparison. Floating-point NaNs would invalidate
+this step. A separate [scalar rule](rbo_verifier/logical_congruence.py)
+can replace `f(x) = f(x)` by TRUE for a required pure call returning
+an integer, string or supported temporal type. Both argument trees must
+pass evaluation checks and the typed calls and bindings must match.
+The rule needs no knowledge of the digest algorithm. A nullable call
+can return NULL on both sides, in which case equality yields UNKNOWN.
+
 For [correlated lookups](rbo_verifier/subquery_congruence.py), check that
 every TRUE branch fixes every parameter to the same inner column. Retain
 the substituted equality `k = k` to reject NULL keys. Grouping by the full
@@ -1695,6 +1707,29 @@ grouping key, and a join can preserve a key when every preserved occurrence
 has at most one partner. A nullable NULLS DISTINCT key alone cannot
 establish uniqueness in a sort tie.
 
+Packing a join tree can temporarily remove a logical SUM annotation.
+The [type rule](rbo_verifier/types.py) follows YQL `GetSumResultType`
+for integer and Decimal inputs. A scalar SUM can see empty input and
+therefore has an optional result. A grouped SUM retains input optionality.
+Inference requires the original unsplit phase without Unwrap. A final
+SUM may merge partial COUNTs and needs a separate empty-input rule.
+Across a change in join visitation, [the adapter](native_adapter/cbo.py)
+admits integer SUM because addition modulo 2⁶⁴ is associative and
+commutative. The input bag also determines duplicate elimination and
+whether any non-NULL input exists.
+
+An `Ensure` that tests scalar cardinality must name a COUNT from the
+immediate grouping operator. A null-safe input key covered by the group
+proves that the COUNT is at most one. Otherwise, the adapter records
+the bound it still needs on that group's input. For a [single selected
+ROW_NUMBER](rbo_verifier/group_cardinality.py) it instead needs a bound
+of 2⁶⁴−1 on the size of the original window partition. A counter that
+wraps could assign the selected position twice. The [pair checker](rbo_verifier/cli.py)
+checks every outstanding bound on both sides using the current table
+restrictions, even when a sweep reuses the loaded snapshots. A standalone
+export cannot discard these obligations. The row check stays unavailable
+if any obligation is unproved or a separate native restriction applies.
+
 When visitation, guarded evaluation or the unresolved block implementation
 matters, the verifier can still compare complete native programs by
 identity or substitute equal closed scalar values in the same native
@@ -1719,6 +1754,13 @@ typed equality and interval bounds through intersection and multiplication.
 A restricted suffix requires an equality prefix. Unbounded components must
 carry the physical key types and infinity markers. Each admitted expression
 produces at most one interval, which keeps it within the extractor's cap.
+
+For `If(test, full, RangeEmpty())`, the [range interpreter](native_adapter/storage.py)
+checks both endpoints of the full first-key domain, the zero-argument
+empty branch and the type of the test. The test must be a total, required,
+row-independent Boolean. These conditions justify using it for scan
+membership even though the range program may run on an empty table.
+The archived original SQL predicate cannot override this decision.
 
 Closed And/Or/Not compositions of compiled LIKE leaves preserve the existing
 leaf audit, including matching member types, constant patterns and reviewed

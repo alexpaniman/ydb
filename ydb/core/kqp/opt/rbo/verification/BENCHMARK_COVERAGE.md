@@ -27,9 +27,9 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`962c7cb109b` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`d24aa9c2561` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`fb97da8e4e5ea2a0eaf02904b87f4f88891dde4cf508d8987055267e023beea7`.
+`0cdf6883bea60045f2089cef403baf5965bc5d7bc038e5a5313ed1ec040da518`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -50,8 +50,9 @@ five exclusions are Decorrelation 66 events 2 and 7, 67 event 5, and
 68 and 69 event 7. A scalar cardinality check may run for an unused
 group. Each result includes an `in_domain_proof_method` and remains
 `UNKNOWN`. See [how to review a proof](TRUSTED_CORE.md#review-a-logical-proof).
-Including post-logical events gives 3,315 proofs, six unknowns and
-22 unsupported comparisons out of 3,343.
+Including post-logical events gives **3,330 / 3,343** proofs at two rows
+with six unknowns and seven unsupported comparisons. At 10¹⁸ rows the
+combined result is **3,325 / 3,343** with nine unknowns and nine unsupported.
 
 Both bounds met the 95% target for changed logical comparisons. Both
 sweeps exited 1 because five first pruning events are missing a reliable
@@ -84,6 +85,30 @@ Use `verify-avg-inputs` to see the required stable means, or add
 `--integer-range /Root/t1.a=0..100000000` and the same restriction on
 `/Root/t1.b` for query 10 or `/Root/t1.c` for query 62. These conditions
 are absent from the unrestricted totals.
+
+**After logical optimization.** Compared with `962c7cb109b`, fifteen
+additional comparisons proved at both bounds. Ten are full-or-empty
+column ranges in UdfConstantFold 01 and 05, events 8–12. Two cover
+packing and assigning a join beneath SUM in Aggregation 17, events
+8–9. Three check a scalar guard after selecting one ROW_NUMBER in
+Decorrelation 63 event 15 and 64 events 20–21.
+
+Another twelve comparisons moved from explicit SMT at two rows to
+a structural proof at both bounds. Eleven digest queries (variant 03,
+event 8) compare identical required calls. Decorrelation 49 event 10
+complements an integer comparison. All 27 new large-bound proofs passed
+`--explicit-rows` at two rows. In separate copies, flipping the range
+test, changing SUM to MIN, selecting zero positions or shifting a filter
+threshold gave 27 two-row counterexamples. These deliberate edits are
+separate from the mutation suite below.
+
+| Open post-logical comparison | Events | Remaining issue |
+|---|---|---|
+| Aggregation 67 | 11 | A limit can cut a tie on a partial sort key. |
+| SubqueryInProjection 02 | 17, 18, 21 | A sort tie can contain different visible rows after join assignment. |
+| Decorrelation 67, 68, 69 | 12, 14, 14 respectively | Multiple rows per key can trigger the scalar COUNT guard. All three prove at one row. |
+| JsonValueDistinct 01 | 8 | Storage and scalar JSON extraction have separate function identities. The abstract mismatch at two rows needs exact replay. |
+| SubqueryInProjection 06 | 42 | SMT proves the pruned plan at two rows. The large bound needs a structural proof. |
 
 The [generated query set](#generated-query-checks) used 20 workers at
 two rows. A separate pass with nine workers checked the same pairs at 10¹⁸ rows.
@@ -118,7 +143,7 @@ confirmed that result metadata can change even on an empty answer.
 The [stage release](#offline-stage-release) reproduced all 4,302 reference
 records across bounds. At two rows 878/886 intermediate comparisons
 proved and the TPC-DS Q6, Q14 result 2 and Q54 success-versus-error
-witnesses replayed. Five checks remained unknown. Four involve scalar
+witnesses matched the previous run. Five checks remained unknown. Four involve scalar
 cardinality in those same three queries. Q17 reaches the integral AVG
 rounding exclusion. Whole logical results gave
 385/389 proofs at two rows and 372/389 at 10¹⁸. These counts cover the
@@ -146,9 +171,9 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.645 s | 1.046 s |
-| Adjacent, 10¹⁸ rows | 20 | 0.651 s | 0.905 s |
-| Generated, 2 rows | 20 | 0.731 s | 0.990 s |
+| Adjacent, 2 rows | 20 | 0.416 s | 0.748 s |
+| Adjacent, 10¹⁸ rows | 20 | 0.415 s | 0.722 s |
+| Generated, 2 rows | 20 | 0.520 s | 0.728 s |
 
 The sweeps ran alongside other tests and compilation. The process times
 include Python startup and exclude capture, one-time cache preparation
