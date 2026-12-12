@@ -498,11 +498,21 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             # Structural certificates and reduced obligations name their method
             # at construction. The general path proves the bounded mismatch UNSAT.
             observation_metadata["proof_method"] = "smt"
-    except _ConstructionTimeout as error:
+    except (_ConstructionTimeout, MemoryError) as error:
+        if isinstance(error, MemoryError):
+            # Release the failed renderer's frames and the accumulated DAG
+            # before allocating the verdict under the same process limit.
+            error.__traceback__ = None
+            problem = formula = None
+            observation_metadata.pop("proof_method", None)
+            observation_metadata.pop("solver_row_bound", None)
+            failure = {"phase": "memory", "reason": "verifier ran out of memory"}
+        else:
+            failure = {"phase": "construction", "reason": str(error),
+                       "construction_timeout_ms": options.construction_timeout_ms}
         verdict = _scoped({
-            "status": "UNKNOWN", "reason": str(error), "phase": "construction",
+            "status": "UNKNOWN", **failure,
             "row_bound": options.rows, "task_bound": TASKS,
-            "construction_timeout_ms": options.construction_timeout_ms,
             **({"requested_table_rows": options.table_rows} if options.table_rows and "table_row_bounds" not in observation_metadata else {}),
             **({"requested_integer_ranges": options.integer_range} if options.integer_range and "integer_ranges" not in observation_metadata else {}),
             **({"requested_key_row_bounds": options.max_key_rows}

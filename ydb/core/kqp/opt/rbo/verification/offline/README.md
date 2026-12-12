@@ -119,9 +119,16 @@ The runner is Linux-only and strictly serial. Default per-case limits are:
 - 120 seconds construction, 10 seconds solver, 150 seconds total wall time;
 - 64 MiB per output file and 1 MiB for the JSON verdict protocol.
 
-Inherited tighter process limits are retained and recorded. The aggregate and
-host-memory cutoffs are sampled guards, not kernel cgroup limits. No memory
-setting may exceed 4 GiB. `--emit-smt` optionally retains the canonical formula;
+Inherited tighter process limits are retained and recorded. The runner also
+samples the verifier's Linux `VmData` every 50 ms. It stops with `UNKNOWN`
+and reason `verifier_data_limit` when the remaining data allowance reaches
+the smaller of 4 MiB and 1% of the effective limit. This leaves room for
+Python to handle allocation failures. A single allocation can still exceed
+the limit between samples. If the verifier catches a `MemoryError` during
+construction or solving, it returns `UNKNOWN` with `phase` set to `memory`.
+Unrecognized crashes remain infrastructure errors.
+
+No memory setting may exceed 4 GiB. `--emit-smt` optionally retains the canonical formula;
 it costs construction time and disk and is off by default. Use `--help` for
 individual limits. Raising row bounds is an explicit experiment, not the normal
 loop. Interruptions kill the owned process tree and leave no completion marker.
