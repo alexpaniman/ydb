@@ -1804,6 +1804,16 @@ class SmtTest(unittest.TestCase):
         self.assertIs(smt.forall((), body), body)
         self.assertIs(smt.exists((), body), body)
 
+    def test_binary_exists_expands_the_named_symbol_only_and_declines_shadowing(self):
+        x, y = smt.symbol("x", smt.INT), smt.symbol("y", smt.INT)
+        body = smt.eq(smt.symbol("x", smt.INT), y)
+        self.assertEqual(smt.binary_exists(x, body), smt.or_(smt.eq(smt.ZERO, y), smt.eq(smt.ONE, y)))
+        self.assertIsNone(smt.binary_exists(x, smt.exists((x,), body)))
+        self.assertIsNone(smt.binary_exists(x, smt.forall((y,), body)))
+        for _ in range(150):
+            body = smt.Term(smt.BOOL, "not", (body,))
+        self.assertIsNone(smt.binary_exists(x, body))
+
     def test_quantifier_rejects_invalid_or_duplicate_binders(self):
         value = smt.symbol("value", smt.INT)
         predicate = smt.Function("predicate", (smt.INT,), smt.BOOL)(value)

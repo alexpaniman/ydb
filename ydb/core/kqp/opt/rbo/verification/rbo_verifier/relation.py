@@ -13,6 +13,9 @@ from . import decimal, floating, join as join_kernel, smt, sort_network, sort_st
 from . import window as window_kernel
 from .bounds import RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
 from .errors import RelationError, RowConstructionLimit
+from .outcomes import (
+    MAX_OUTCOME_COMPARISONS, FamilyMismatch, MismatchBranch, language_mismatch, possible,
+)
 from . import keys as key_facts
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import plan_node_inputs  # noqa: F401 - public traversal helper used by verifier callers
@@ -299,32 +302,6 @@ class _BooleanSubplanPairBudget:
 
 
 @dataclass(frozen=True, slots=True)
-class MismatchBranch:
-    """One exact, independently solvable part of the mismatch predicate."""
-
-    name: str
-    predicate: smt.Term
-    domain_reason: str | None = None
-    scalar_guard_side: str | None = None
-    witness_error_side: str | None = None
-    logical_guard_node: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class FamilyMismatch:
-    """Canonical mismatch formula, exact branches and an optional stronger test."""
-
-    counterexample: smt.Term
-    branches: tuple[MismatchBranch, ...]
-    # Optional exact portfolio whose shape is preferable to the canonical
-    # formula for the solver.  None deliberately means that ordinary
-    # canonical-first scheduling remains in force.
-    preferred_branches: tuple[MismatchBranch, ...] | None = None
-    # All must be UNSAT to prove equality. SAT alone never supplies a witness.
-    sufficient_proof: tuple[MismatchBranch, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
 class FamilyComparison:
     """The exact normalized outcome pairs used by family equivalence."""
 
@@ -349,7 +326,6 @@ class WitnessRow:
 
 
 MAX_OUTCOME_ALTERNATIVES = 256
-MAX_OUTCOME_COMPARISONS = 4096
 MAX_ENUMERATED_SEQUENCE_ROWS = 3
 MAX_RELATION_ROWS = 4096
 MAX_RELATION_ROW_PAIRS = 16384
@@ -6148,14 +6124,8 @@ def _family_mismatch(
     left_to_right_equal: tuple[tuple[smt.Term, ...], ...],
 ) -> FamilyMismatch:
     universal = scalar.binary64 is not None
-    # Result equality is symmetric, including NULLs, order, and query errors.
-    # Reuse the exact terms before the language-inclusion quantifiers bind
-    # opposite choice vectors; rebuilding them doubles pairwise comparison work.
-    right_to_left_equal = () if universal else tuple(zip(*left_to_right_equal))
-    mismatch = _language_mismatch(
-        left.outcomes, right.outcomes, left_to_right_equal, right_to_left_equal, universal=universal,
-    )
-    if universal:
+    mismatch = language_mismatch(left.outcomes, right.outcomes, left_to_right_equal, universal=universal)
+    if universal or mismatch.preferred_branches:
         return mismatch
     preferred = _preferred_keyed_mismatch_branches(left, right, scalar, ordered)
     if preferred is None:
@@ -6184,131 +6154,6 @@ def _family_mismatch(
             for index in range(0, len(mismatch.branches), width)
         )
     return replace(mismatch, preferred_branches=preferred)
-
-
-def _language_mismatch(
-    left: tuple[Outcome | _FamilyProduct, ...],
-    right: tuple[Outcome | _FamilyProduct, ...],
-    left_to_right_equal: tuple[tuple[smt.Term, ...], ...],
-    right_to_left_equal: tuple[tuple[smt.Term, ...], ...],
-    *,
-    universal: bool,
-) -> FamilyMismatch:
-    """Choice quantifiers depend on joint executions, not their payload shape.
-
-    Callers audit complete choice flow and supply equality of the entire
-    observation (one relation or a buffered tuple), never equality of marginals.
-    """
-    if len(left) * len(right) > MAX_OUTCOME_COMPARISONS:
-        raise RelationError("outcome comparison exceeds the pair audit bound")
-
-    def choice_terms(outcome: Outcome | _FamilyProduct) -> tuple[smt.Term, ...]:
-        return tuple(choice.term for choice in outcome.choices)
-
-    def exists_enabled(outcomes: tuple[Outcome | _FamilyProduct, ...]) -> smt.Term:
-        return smt.or_(
-            *(
-                smt.exists(choice_terms(outcome), outcome.enabled)
-                for outcome in outcomes
-            )
-        )
-
-    if universal:
-        # Every actual execution instantiates the primitive UFs and one modeled
-        # schedule. Require equality for ALL enabled pairs, not equality of two
-        # independently enlarged outcome languages. SAT is only ambiguity.
-        branches = (
-            MismatchBranch("left_language_empty", smt.not_(exists_enabled(left))),
-            MismatchBranch("right_language_empty", smt.not_(exists_enabled(right))),
-            *(MismatchBranch(
-                f"schedule_pair_{i}_{j}_differs",
-                smt.and_(l.enabled, r.enabled, smt.not_(left_to_right_equal[i][j])),
-            ) for i, l in enumerate(left) for j, r in enumerate(right)),
-        )
-        return FamilyMismatch(smt.or_(*(branch.predicate for branch in branches)), branches)
-
-    def target_contains(
-        target: tuple[Outcome | _FamilyProduct, ...],
-        equalities: tuple[smt.Term, ...],
-    ) -> smt.Term:
-        return smt.or_(
-            *(
-                smt.exists(
-                    choice_terms(target_outcome),
-                    smt.and_(
-                        target_outcome.enabled,
-                        equalities[index],
-                    ),
-                )
-                for index, target_outcome in enumerate(target)
-            )
-        )
-
-    def unmatched(
-        source: tuple[Outcome | _FamilyProduct, ...],
-        target: tuple[Outcome | _FamilyProduct, ...],
-        equality: tuple[tuple[smt.Term, ...], ...],
-    ) -> tuple[smt.Term, ...]:
-        # Source choices stay globally existential and inspectable.  Target
-        # choices are shadowed by the existential membership test; negating it
-        # therefore proves that no legal target sequence matches this source.
-        return tuple(
-            smt.and_(
-                outcome.enabled,
-                smt.not_(target_contains(target, equality[index])),
-            )
-            for index, outcome in enumerate(source)
-        )
-
-    left_exists = exists_enabled(left)
-    right_exists = exists_enabled(right)
-    globally_enabled = smt.and_(
-        smt.or_(*(outcome.enabled for outcome in left)),
-        smt.or_(*(outcome.enabled for outcome in right)),
-    )
-    left_unmatched = unmatched(left, right, left_to_right_equal)
-    right_unmatched = unmatched(right, left, right_to_left_equal)
-    left_empty = smt.not_(left_exists)
-    right_empty = smt.not_(right_exists)
-    counterexample = smt.or_(
-        left_empty,
-        right_empty,
-        smt.and_(
-            globally_enabled,
-            smt.or_(*left_unmatched, *right_unmatched),
-        ),
-    )
-    branches = (
-        MismatchBranch("left_language_empty", left_empty),
-        MismatchBranch("right_language_empty", right_empty),
-        *(
-            MismatchBranch(
-                f"left_outcome_{index}_unmatched",
-                smt.and_(globally_enabled, predicate),
-            )
-            for index, predicate in enumerate(left_unmatched)
-        ),
-        *(
-            MismatchBranch(
-                f"right_outcome_{index}_unmatched",
-                smt.and_(globally_enabled, predicate),
-            )
-            for index, predicate in enumerate(right_unmatched)
-        ),
-    )
-    sufficient = ()
-    if len(left) == len(right) == 1 and left[0].choices and right[0].choices:
-        # If both languages are nonempty and every enabled pair agrees,
-        # they contain the same single observation. This stronger condition
-        # avoids quantifying over a matching schedule inside result equality.
-        # The choice audit guarantees independent left and right symbols.
-        differs = smt.and_(globally_enabled, smt.not_(left_to_right_equal[0][0]))
-        sufficient = (
-            MismatchBranch("some_schedule_pair_differs", differs),
-            MismatchBranch("left_language_empty", left_empty),
-            MismatchBranch("right_language_empty", right_empty),
-        )
-    return FamilyMismatch(counterexample, branches, sufficient_proof=sufficient)
 
 
 def compare_families(
@@ -6504,13 +6349,11 @@ def bundle_mismatch(
     if len(normalized) == 1:
         left, right, ordered = normalized[0]
         forward = _outcome_equal_matrix(left, right, scalar, ordered)
-        return _language_mismatch(left.outcomes, right.outcomes, forward, tuple(zip(*forward)),
+        return language_mismatch(left.outcomes, right.outcomes, forward,
                                   universal=scalar.binary64 is not None)
 
     def reachable(family, failure):
-        return smt.or_(*(smt.exists(tuple(c.term for c in o.choices),
-                                    smt.and_(o.enabled, o.error if failure else smt.not_(o.error)))
-                         for o in family.outcomes))
+        return smt.or_(*(possible(o, o.error if failure else smt.not_(o.error)) for o in family.outcomes))
 
     def statuses(side):
         successful = [reachable(pair[side], False) for pair in normalized]
@@ -6541,7 +6384,7 @@ def bundle_mismatch(
         for i, (left, right, ordered) in enumerate(normalized):
             a, b = successful(left), successful(right)
             equal = tuple(tuple(_relations_equal(lhs.relation, rhs.relation, scalar, ordered) for rhs in b) for lhs in a)
-            slot = _language_mismatch(a, b, equal, tuple(zip(*equal)), universal=universal)
+            slot = language_mismatch(a, b, equal, universal=universal)
             branches.append(MismatchBranch(f"successful_result_{i}", smt.and_(both_succeed, slot.counterexample)))
     return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), tuple(branches))
 

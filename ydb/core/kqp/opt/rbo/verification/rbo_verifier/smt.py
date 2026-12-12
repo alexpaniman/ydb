@@ -791,6 +791,40 @@ def exists(variables: Sequence[Term], body: Term) -> Term:
     return _quantifier("exists", variables, body)
 
 
+def binary_exists(variable: Term, body: Term) -> Term | None:
+    """Return body[0] OR body[1] for a tiny quantifier-free predicate.
+
+    The domain here is exactly {0, 1}. The caller decides when that domain
+    applies. Decline nested binders instead of substituting under a shadow.
+    """
+    _require(variable, INT)
+    _require(body, BOOL)
+    if variable.operation != "symbol":
+        raise SmtError("binary choice must be a named integer")
+    pending = [body]
+    instances = {id(variable): (ZERO, ONE)}
+    while pending:
+        term = pending[-1]
+        if id(term) in instances:
+            pending.pop()
+            continue
+        if len(pending) + len(instances) > 128 or term.operation in {"exists", "forall"}:
+            return None
+        if term == variable:
+            instances[id(term)] = ZERO, ONE
+            continue
+        missing = [a for a in term.arguments if id(a) not in instances]
+        if missing:
+            pending.extend(missing)
+            continue
+        pair = []
+        for i in (0, 1):
+            args = tuple(instances[id(a)][i] for a in term.arguments)
+            pair.append(term if args == term.arguments else Term(term.sort, term.operation, args, term.atom))
+        instances[id(term)] = tuple(pair)
+    return or_(*instances[id(body)])
+
+
 def _quantifier(operation: str, variables: Sequence[Term], body: Term) -> Term:
     """Bind hygienic named constants, including declared witness constants.
 
