@@ -8,6 +8,7 @@ import json
 import signal
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Sequence
@@ -401,6 +402,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
     restricted = (options.table_rows or options.integer_range or options.determines or options.max_text_bytes
                   or options.max_key_rows or options.max_decimal_abs_sum)
     observation_metadata: dict[str, object] = {}
+    solver_ms = options.timeout_ms
+    started = time.monotonic()
     try:
         with _construction_deadline(options.construction_timeout_ms):
             if options.capture is not None:
@@ -456,8 +459,41 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 inputs = pairs[0]
             if builder in (build_problem, build_bundle_problem) and observer is None and options.emit_smt is None:
                 observation_options["use_physical_congruence"] = True
-            problem = builder(*inputs, bound, options.timeout_ms, **observation_options)
+            problem = probe = None
+            if (native_loader is not None and options.diagnostic_transformation_pair and not options.via
+                    and observer is None and options.emit_smt is None and options.rows >= 2
+                    and solver_ms >= 1000 and "required_native_context" not in observation_options):
+                from . import average_probe
+                if average_probe.applicable(*inputs):
+                    problem = builder(*inputs, bound, solver_ms, structural_only=True, **observation_options)
+                    if problem is None:
+                        # A small input can already defeat the arithmetic
+                        # premise of the full row model.
+                        try:
+                            probe = average_probe.prepare(*inputs, observation_options["observation_snapshot"],
+                                                          bound, solver_ms)
+                        except ValueError:
+                            pass  # The general encoder handles unsupported prefixes.
+            if problem is None and probe is None:
+                problem = builder(*inputs, bound, solver_ms, **observation_options)
             formula = problem.formula() if options.emit_smt is not None else None
+        if probe is not None:
+            # Keep subprocesses outside the construction alarm. Charge a
+            # failed probe to the existing budgets before resuming the pair.
+            remaining = options.construction_timeout_ms
+            if remaining is not None:
+                remaining = max(1, remaining - int(1000 * (time.monotonic() - started)))
+            probe_start = time.monotonic()
+            try:
+                example = average_probe.check(probe, options.solver, bound, min(3000, solver_ms // 3))
+            except VerificationError:
+                example = None  # An unrepresentable model cannot serve as evidence.
+            if example is not None:
+                return 2, _scoped(example, comparison_scope, observation_metadata)
+            probe = None
+            solver_ms = max(1, solver_ms - int(1000 * (time.monotonic() - probe_start)))
+            with _construction_deadline(remaining):
+                problem = builder(*inputs, bound, solver_ms, **observation_options)
         if problem.observation_kind is not None:
             observation_metadata["observation_kind"] = problem.observation_kind
         if problem.proof_method is not None:
@@ -489,7 +525,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             if code == 0:
                 return code, chain
             chain_failure = chain["chain_stopped"]
-        result = solve(problem, options.solver, bound, options.timeout_ms)
+        result = solve(problem, options.solver, bound, solver_ms)
         if result.status == "UNKNOWN" and problem.proof_method == "logical_guarded_congruence":
             observation_metadata.pop("proof_method", None)
         if result.status == "UNKNOWN" and chain_failure is not None:

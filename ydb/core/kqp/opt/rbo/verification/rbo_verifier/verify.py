@@ -427,7 +427,8 @@ def build_transformation_pair_problem(
     boundary_observer: BoundaryObserver | None = None,
     native_context_prover: Callable[[], str | None] | None = None,
     required_native_context: str | None = None,
-) -> Problem:
+    structural_only: bool = False,
+) -> Problem | None:
     """Compare two boundaries under the original logical query's observation.
 
     Incidental intermediate ordering must not redefine query equivalence. Derive
@@ -435,6 +436,8 @@ def build_transformation_pair_problem(
     anchor-only axioms, errors or exclusions constrain the pair obligation.
     Physical row selection is retained, with independent execution choices and
     shared routing contracts. Normal Initial/Final admission is unchanged.
+    With structural_only, return None before allocating the symbolic database
+    if the caller needs to perform a separate check before row evaluation.
     """
     if required_native_context is not None and (boundary_observer is not None or native_context_prover is None):
         raise VerificationError(f"native boundary requires a contextual proof: {required_native_context}")
@@ -443,7 +446,7 @@ def build_transformation_pair_problem(
                               separate_stage_choices=True, observed_order=observation_snapshot.ordered,
                               result_observation=observation_snapshot,
                               native_context_prover=native_context_prover, required_native_context=required_native_context,
-                              allow_logical_terminal=True, allow_endpoint_bag_probe=True)
+                              allow_logical_terminal=True, allow_endpoint_bag_probe=True, structural_only=structural_only)
     if observation_snapshot.stage_graph is not None:
         raise VerificationError("transformation-pair observation requires a logical initial snapshot")
     if observation_snapshot is before or observation_snapshot == before:
@@ -452,7 +455,7 @@ def build_transformation_pair_problem(
         return _build_problem(before, after, row_bound, timeout_ms, None, None, None,
                               boundary_observer, None, separate_stage_choices=True, allow_endpoint_bag_probe=True,
                               native_context_prover=native_context_prover, required_native_context=required_native_context,
-                              allow_logical_terminal=True,
+                              allow_logical_terminal=True, structural_only=structural_only,
                               observed_order=False if before.unordered_result else None)
     left, right, observation_validated = _validate_transformation(before, after, observation_snapshot, row_bound)
     before, after = left.snapshot, right.snapshot
@@ -477,8 +480,11 @@ def build_transformation_pair_problem(
         before, after, row_bound, timeout_ms, None, None, None,
         boundary_observer, None, separate_stage_choices=True, observed_order=observed_order,
         native_context_prover=native_context_prover, required_native_context=required_native_context,
-        allow_logical_terminal=True, allow_endpoint_bag_probe=True,
+        allow_logical_terminal=True, allow_endpoint_bag_probe=True, structural_only=structural_only,
     )
+
+
+INTEGRAL_AVG_EXCLUSION = "integral AVG may round differently when partial sums are regrouped"
 
 
 def _inexact_integral_average(
@@ -573,7 +579,7 @@ def _integral_average_observer(
                         f"{scope}:{node_id}:{outputs}"
                     ),
                     predicate,
-                    "integral AVG may round differently when partial sums are regrouped",
+                    INTEGRAL_AVG_EXCLUSION,
                 )
             )
 
@@ -847,7 +853,8 @@ def _build_problem(
     allow_endpoint_bag_probe: bool = False,
     native_context_prover: Callable[[], str | None] | None = None,
     required_native_context: str | None = None,
-) -> Problem:
+    structural_only: bool = False,
+) -> Problem | None:
     before, after = _problem_snapshots((before, after), required_mode=result_observation.semantic_mode if result_observation else None)
     before_validated, after_validated = _validate_pair(before, after, row_bound)
     if result_observation is not None:
@@ -976,6 +983,8 @@ def _build_problem(
                         observation = "sequence"
                     problem = _certified_problem(originals[0], row_bound, script, scalar, "logical_split_aggregate_congruence")
                     return replace(problem, observation_kind=observation)
+        if structural_only:
+            return None
         database_bound = row_bound
         if (allow_logical_terminal and separate_stage_choices and logical is None and observed_order is not True
                 and boundary_observer is None and (row_bound if isinstance(row_bound, int) else row_bound.default) > 1):

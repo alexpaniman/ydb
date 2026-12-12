@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -155,6 +156,66 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         moments = self.check("verify-moment-inputs", *self.args)
         self.assertEqual([(i["input"], i["function"]) for i in moments["before_moment_inputs"]],
                          [("f", "avg"), ("f", "stddev_samp")])
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
+    def test_rounding_example_replays_with_duplicate_join_inputs(self):
+        from collections import Counter, defaultdict
+
+        for bound in (2, 10**18):
+            report = self.check("verify", *self.args, "--rows", str(bound), "--solver", os.environ["RBO_Z3"],
+                                status="UNKNOWN")
+            self.assertEqual(report["row_bound"], bound)
+            self.assertEqual(report["observation_kind"], "sequence")
+            self.assertNotIn("witness", report)
+            self.assertIn("integral AVG", report["reason"])
+            example = report["rounding_example"]
+            self.assertEqual(example["sample_bounds"]["row_bound"], min(bound, 3))
+            self.assertEqual((example["side"], example["group"]["node"]), ("before", "g"))
+            tables = example["witness"]
+            groups = defaultdict(Counter)
+            for sale in tables["sales"]:
+                for item in tables["items"]:
+                    if sale["k"] is not None and sale["k"] == item["k"] and sale["v"] is not None:
+                        groups[sale["k"]][sale["v"]] += 1
+            counts = dict(example["counts"])
+            self.assertIn(counts, groups.values())
+            if bound == 2:
+                self.assertEqual(counts, {2: 2, 1 << 53: 2})
+            values = sorted(x for x, copies in counts.items() for _ in range(copies))
+            means = []
+            for order in (values, reversed(values)):
+                total = 0.0
+                for number in order:
+                    total += number
+                means.append((total / len(values)).hex())
+            self.assertNotEqual(*means)
+            self.assertEqual([r["mean_hex"] for r in example["reductions"]], means)
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
+    def test_rounding_search_respects_caps_and_runs_after_structural_proofs(self):
+        from rbo_verifier.verify import Result
+
+        with patch("rbo_verifier.average_probe.prepare", side_effect=AssertionError("unnecessary probe")):
+            self.check("verify", *self.args, "--rows", "2", "--table-rows", "sales=1",
+                       "--solver", os.environ["RBO_Z3"], status="VERIFIED_BOUNDED")
+        with patch("rbo_verifier.cli.solve", return_value=Result("UNKNOWN", 2, reason="general solver")) as solve:
+            report = self.check("verify", *self.args, "--rows", "2", "--integer-range", "sales.v=1..4",
+                                "--solver", os.environ["RBO_Z3"], status="UNKNOWN")
+        solve.assert_called_once()
+        self.assertNotIn("rounding_example", report)
+        self.assertEqual(report["reason"], "general solver")
+
+    def test_rounding_search_cannot_supersede_a_different_join_or_emitted_formula(self):
+        from rbo_verifier.average_probe import prepare
+
+        changed = replace(self.join, keys=(JoinKey("v", "ik"),))
+        after = replace(self.after, plan=replace(self.after.plan, nodes=(*self.scans, changed, self.group, self.sort)))
+        self.assertIsNone(prepare(self.before, after, self.before, 2, 1000))
+        with tempfile.TemporaryDirectory() as work, patch("rbo_verifier.average_probe.prepare") as search:
+            path = Path(work) / "formula.smt2"
+            self.check("verify", *self.args, "--rows", "2", "--emit-smt", str(path), status="FORMULA_EMITTED")
+            search.assert_not_called()
+            self.assertIn("(check-sat)", path.read_text())
 
     def test_mismatched_join_order_and_limit_are_not_covered(self):
         for changed in (replace(self.join, keys=(JoinKey("v", "ik"),)),
