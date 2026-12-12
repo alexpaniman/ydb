@@ -3,9 +3,37 @@
 import math
 import struct
 
+from .bounds import rows_with_fixed_columns
 from .integral_average import rounded_integer
-from .ir import Filter, Join, Limit, Project, Scan, Sort, _conjuncts, _plan_descendants, plan_node_inputs
+from .ir import Aggregate, Filter, Join, Limit, Project, Scan, Sort, _conjuncts, _plan_descendants, plan_node_inputs
 from .types import DOUBLE, INTEGER_TYPES, integer_bounds
+
+
+def scan_group_bound(nodes, tables, limit, bound):
+    """Trace fixed group fields through a non-expanding logical pipeline.
+
+    Every surviving row has a distinct contributing scan occurrence.
+    Stop at a global aggregate (one result) or a possible fan-out.
+    """
+    fixed = set(limit.keys)
+    node = nodes[limit.input]
+    while isinstance(node, (Project, Filter, Sort, Aggregate)):
+        if isinstance(node, Project):
+            fixed = {p.expression.column for p in node.columns
+                     if p.output in fixed and p.expression.kind == "column"}
+        elif isinstance(node, Aggregate):
+            if node.phase != "undefined":
+                return None
+            if not node.keys:
+                return 1
+            fixed.intersection_update(node.keys)
+        node = nodes[node.input]
+    if not isinstance(node, Scan) or tables[node.table].derived_from is not None:
+        return None
+    table = tables[node.table]
+    columns = table.column_map()
+    stored = {c.source for c in node.columns if c.output in fixed and columns[c.source].type in INTEGER_TYPES}
+    return rows_with_fixed_columns(bound, table, stored)
 
 
 def _integer_constant(expr):

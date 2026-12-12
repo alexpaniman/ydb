@@ -62,6 +62,11 @@ RowBound = int | TableRowBounds
 
 
 def table_rows(bound: RowBound, table: Table) -> int:
+    return rows_with_fixed_columns(bound, table, frozenset())
+
+
+def rows_with_fixed_columns(bound: RowBound, table: Table, fixed: set[str] | frozenset[str]) -> int:
+    """Maximum occurrences agreeing on the named storage columns, including NULL."""
     maximum = bound.caps.get(table.derived_from or table.name, bound.default) if isinstance(bound, TableRowBounds) else bound
     if table.derived_from:
         return maximum
@@ -80,6 +85,10 @@ def table_rows(bound: RowBound, table: Table) -> int:
             column = columns[name]
             if nulls_distinct and column.nullable:
                 break
+            # A fixed field has just one possible value. Check the NULL
+            # policy first: a fixed NULL can still occur arbitrarily often.
+            if name in fixed:
+                continue
             interval = column_integer_range(bound, table, name)
             if interval is not None:
                 size = interval[1] - interval[0] + 1
@@ -93,7 +102,7 @@ def table_rows(bound: RowBound, table: Table) -> int:
             if capacity >= maximum:
                 break
         else:
-            maximum = capacity
+            maximum = min(maximum, capacity)
     return maximum
 
 

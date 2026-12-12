@@ -253,6 +253,32 @@ class AssignedWindowTest(unittest.TestCase):
 
 
 class PartitionExpansionTest(unittest.TestCase):
+    def test_partition_cap_applies_to_expansion_and_join_assignment(self):
+        from rbo_verifier.bounds import resolve_table_bounds
+
+        original, expanded = partition_pair(function="avg")
+        before, after = program(original), program(expanded)
+        boundary = Lowerer(assign_join(expanded)).run(parsed=True, allow_native_context=True)
+        for key, accepted in (("y=2", True), ("y=3", False), ("x=2", False), ("x,y=2", False)):
+            with self.subTest(key=key):
+                bound = resolve_table_bounds(10**18, [], before.tables, key_row_bounds=[f"T:{key}"])
+                self.assertEqual(native_context_requirement(boundary, bound) is None, accepted)
+                args = {"observation_snapshot": before.observation}
+                if accepted:
+                    proof = build_transformation_pair_problem(before, after, bound, **args)
+                    self.assertEqual(proof.proof_method, "native_partition_expansion")
+                else:
+                    with self.assertRaisesRegex(VerificationError, "may round differently"):
+                        build_transformation_pair_problem(before, after, bound, **args)
+
+    def test_per_key_limit_cannot_bound_a_global_reduction(self):
+        from rbo_verifier.bounds import resolve_table_bounds
+
+        a, b = map(program, partition_pair(grouped=False, function="avg"))
+        bound = resolve_table_bounds(10**18, [], a.tables, key_row_bounds=["T:y=1"])
+        with self.assertRaisesRegex(VerificationError, "may round differently"):
+            build_transformation_pair_problem(a, b, bound, observation_snapshot=a.observation)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_expanded_scalar_replay_only_after_the_row_budget_runs_out(self):
         # Both plans are ordinary joins. Reversing the scalar product
