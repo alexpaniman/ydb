@@ -25,7 +25,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, decimal, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, decimal, decimal_probe, smt, verify
 from .test_join import SOLVER, _snapshot
 from .test_subplans import (
     _bound_boolean_snapshot, _correlated_scalar_snapshot, _exists_snapshot, _in_snapshot, _lower_in_snapshot,
@@ -3007,6 +3007,55 @@ class LogicalCongruenceTest(unittest.TestCase):
         for expr, keys in ((Expr("decimal_abs", (amount,), result_type=kind, nullable=True), ()),
                            (literal(-decimal.INF + 1), ()), (amount, ("v",))):
             check(plan(any_sign, False, expr, keys), plan(any_sign, True, expr, keys), "bag")
+
+    def test_decimal_probe_rechecks_the_pair_and_keeps_user_restrictions(self):
+        fact = Table("fact", (Column("amount", "Decimal(7,2)", True),), ())
+        copies = Table("copies", (Column("id", "Int64", False),), ())
+        scan = Scan("f", fact.name, (ScanColumn("amount", "v"),), None, None)
+        other = Scan("c", copies.name, (ScanColumn("id", "id"),), None, None)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        join = Join("j", scan.id, other.id, "cross", (), truth)
+        alias = Project("p", join.id, (Projection("x", Expr("column", column="v")),), False)
+        trait = AggregateTrait("x", "sum", "s", "Decimal(35,2)", True, False, False)
+        total = Aggregate("total", alias.id, (), (trait,), "undefined", False)
+        before = Snapshot((fact, copies), Plan((scan, other, join, alias, total), total.id, ("s",), ()))
+        swapped = replace(join, left=other.id, right=scan.id)
+        after = replace(before, plan=replace(before.plan, nodes=(other, scan, swapped, alias, total)))
+        bound = TableRowBounds(10**18, {"copies": 10**17}, integer_ranges={("copies", "id"): (0, 3)})
+        report = decimal_probe.explain(before, after, before, bound, 5000, "unused")
+        self.assertEqual((report["status"], report["row_bound"]), ("UNKNOWN", bound.default))
+        self.assertNotIn("proof_method", report)
+        self.assertNotIn("witness", report)
+        proofs = report["restricted_proofs"]
+        self.assertEqual(set(proofs), {"table_rows", "uniform_rows", "decimal_abs_sums"})
+        for result in proofs.values():
+            self.assertEqual(result["status"], "VERIFIED_BOUNDED")
+            self.assertTrue(result["proof_method"])
+            self.assertEqual(result["integer_ranges"], report["integer_ranges"])
+            self.assertEqual(result["table_row_bounds"]["copies"], min(10**17, result["row_bound"]))
+        self.assertEqual(proofs["table_rows"]["table_row_bounds"]["fact"], 10000001000)
+        self.assertEqual(proofs["uniform_rows"]["row_bound"], 100000005000000)
+        self.assertEqual(proofs["decimal_abs_sums"]["max_decimal_abs_sum"],
+                         [{"table": "fact", "column": "amount", "max_scaled": 10**17 - 1}])
+        changed = replace(other, predicate=replace(truth, value=False))
+        wrong = replace(after, plan=replace(after.plan, nodes=(changed, scan, swapped, alias, total)))
+        self.assertIsNone(decimal_probe.explain(before, wrong, before, bound, 5000, "unused"))
+
+    def test_decimal_probe_only_suggests_dependencies_for_fixed_lookup_keys(self):
+        table = Table("t", tuple(Column(k, "Int64", True) for k in ("year", "seq")), ())
+        field = Expr("column", column="year")
+        literal = Expr("literal", result_type="Int64", value=2020, nullable=False)
+        scan = Scan("t", table.name, tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None)
+        distinct = Aggregate("d", scan.id, ("seq",), (), "undefined", False)
+        sub = ScalarSubplan("s", distinct.id, SubplanOutput("seq", "Int64", True), ("consumer",))
+        limits = TableRowBounds(10**18, {})
+        for op in ("eq", "gt"):
+            source = replace(scan, predicate=Expr(op, (field, literal)))
+            plan = Plan((source, distinct), distinct.id, ("seq",), (sub,))
+            restricted = decimal_probe._lookup_dependencies(Snapshot((table,), plan), limits)
+            self.assertEqual([(d.table, d.columns, d.dependent) for d in restricted.dependencies],
+                             [("t", ("year",), "seq")] if op == "eq" else [])
+            self.assertFalse(limits.dependencies)
 
     def test_decimal_subtotal_fanout_uses_only_joined_unique_keys(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
