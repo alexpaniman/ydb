@@ -105,13 +105,8 @@ three replayed two-row witnesses. The verifier checked the remaining
 since `aa961a36af2` at each bound. These runs allowed 60 seconds each
 for construction and solving, 240 seconds wall time and scalar witness
 search. At three rows, nine cases reached integral AVG rounding exclusions
-and four reached scalar cardinality guards. At ten rows there were ten
-AVG exclusions, three scalar guards, three resource limits and three
-unsupported model sizes. Two construction attempts timed out. The third,
-TPC-DS Q17 filter pushdown, reached the 60-second construction timeout
-in the earlier run and the 1 GiB data limit in both the batch and isolated
-reruns of `6a2e14656fe`. All three attempts returned `UNKNOWN`. At two rows
-Q17 reaches the integral AVG rounding exclusion within the budget.
+and four reached scalar cardinality guards. At ten rows there were fourteen
+AVG exclusions, three scalar guards and two unsupported model sizes.
 
 Q58 also proves from Initial to the last logical plan, without a calendar
 constraint or intermediate captures. Its proof covers the original
@@ -126,6 +121,43 @@ is the median of four fresh processes on one CPU, including startup.
 The sum of medians for seven controls changed by less than one percent
 at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
 with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
+
+### Small examples of integral AVG rounding
+
+The [rounding search](native_adapter/README.md#understanding-an-avg-rounding-example)
+in `0d4cba2e79e` produced examples for ten stages at each of the ten-row,
+million-row and 10¹⁸-row bounds. They cover TPC-DS filter pushdown in Q7,
+Q13, Q17, Q22, Q26, Q27, both Q39 results and Q85, plus shared subtree
+expansion in Q27. At 10¹⁸, eight whole logical result slots also have
+examples. These cases now report `UNKNOWN` with a concrete reason even
+when the full row model would exceed construction limits. The proof and
+counterexample counts stayed the same.
+
+The rerun yielded 48 examples across bounds and result slots, counting
+the same stage at different bounds separately. For each one, a separate
+offline check fixed the database to the reported rows, read the AVG
+inputs from both plans and grouped the values in Python. Both sides
+contained the reported histogram in every case. Adding its values in
+ascending and descending order of magnitude reproduced the two means.
+
+The following ten-row filter pushdown measurements include process
+startup. Peak memory covers the verifier and solver process tree. Each
+column is one offline run under the same budgets. Across all 47 pairs
+checked directly at ten rows, the sum of individual elapsed times fell
+from 410 to 217 seconds. The batches ran in parallel and host load can
+differ between runs.
+
+| TPC-DS case | `c21251a3430` | `0d4cba2e79e` | Earlier stopping point |
+|---|---:|---:|---|
+| Q17 | 59.44 s, 981 MiB | 3.53 s, 85 MiB | 1 GiB data limit |
+| Q39 first result | 70.20 s, 887 MiB | 1.89 s, 84 MiB | Construction timeout |
+| Q39 second result | 70.54 s, 886 MiB | 1.74 s, 79 MiB | Construction timeout |
+| Q13 | 1.28 s, 41 MiB | 4.15 s, 96 MiB | Join exceeded the row limit |
+
+Q13 takes longer because the verifier now finds and decodes a database
+where the arithmetic condition fails. At two rows, Q17 yields a four-member
+group with two copies of 2 and two copies of 2⁵³. The two example means
+differ by one. The plans' actual reduction schedules remain unresolved.
 
 ### Join bounds and shared inputs at 10¹⁸ rows
 

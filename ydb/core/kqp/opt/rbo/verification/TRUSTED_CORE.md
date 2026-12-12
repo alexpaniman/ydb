@@ -646,6 +646,19 @@ derived index, can use the maximum absolute endpoint when checking aggregate
 headroom. The verdict carries the range with the catalog identity. Uniform
 corpus and bisection runs reject verdicts containing these extra assumptions.
 
+The [integral AVG search](rbo_verifier/average_probe.py) can return early
+only with `UNKNOWN` in binary64 mode. It first requires a structural
+comparison conditional on stable integral AVG and sample deviation.
+It then chooses one present member as a group representative and counts all
+non-NULL contributors with null-safe equality on the grouping keys. The
+counts must describe exactly two ones and one 2⁵³, or two twos and two
+copies of 2⁵³. Each histogram exceeds the two-contributor exactness bound
+and admits different means under the two tested orders. The witness and
+histogram choice come from one model. Neither reduction is evidence about
+the schedule of a specific plan. Restricting the search to the first
+slot, one aggregate and three input rows per table is safe because a miss
+cannot establish a proof or a counterexample.
+
 A declared integer functional dependency maps a tuple of present integer
 keys to one nullable integer. One SMT function serves all slots of the same
 base table. Each present row with non-NULL keys constrains the function at
