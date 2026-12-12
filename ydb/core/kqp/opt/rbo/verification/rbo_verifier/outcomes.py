@@ -1,0 +1,121 @@
+"""Compare the sets of observations allowed by two plans on a shared database.
+
+The caller supplies complete outcome equality, including errors, and audits
+choice dependencies, ranges and disjointness. Each enabled outcome may have
+many executions. A successful check must establish that *both* plans admit at
+least one execution for every legal input, even if both would return no rows.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from . import smt
+from .errors import RelationError
+
+if TYPE_CHECKING:
+    from .relation import Outcome
+
+
+MAX_OUTCOME_COMPARISONS = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class MismatchBranch:
+    """One solver query. Its containing portfolio determines how to interpret SAT."""
+
+    name: str
+    predicate: smt.Term
+    domain_reason: str | None = None
+    scalar_guard_side: str | None = None
+    witness_error_side: str | None = None
+    logical_guard_node: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FamilyMismatch:
+    """Canonical mismatch formula, exact branches and an optional stronger test."""
+
+    counterexample: smt.Term
+    branches: tuple[MismatchBranch, ...]
+    # Optional exact portfolio whose shape is preferable to the canonical
+    # formula for the solver.  None deliberately means that ordinary
+    # canonical-first scheduling remains in force.
+    preferred_branches: tuple[MismatchBranch, ...] | None = None
+    # All must be UNSAT to prove equality. SAT alone never supplies a witness.
+    sufficient_proof: tuple[MismatchBranch, ...] = ()
+
+
+def possible(outcome: Outcome, condition: smt.Term = smt.TRUE) -> smt.Term:
+    """Existence of a legal execution satisfying a test on the complete observation."""
+    body = smt.and_(outcome.enabled, condition)
+    if len(outcome.choices) == 1 and outcome.choices[0].bound == 2:
+        # The choice audit conjoins 0 <= c < 2 with enabled. Enumerating
+        # tiny predicates avoids nested quantifiers in buffered result checks.
+        expanded = smt.binary_exists(outcome.choices[0].term, body)
+        if expanded is not None:
+            return expanded
+    return smt.exists(tuple(c.term for c in outcome.choices), body)
+
+
+def _unmatched(source, target, equality):
+    """Leave source choices free for a witness. Bind only the responding choices."""
+    for outcome, row in zip(source, equality, strict=True):
+        matches = smt.or_(*(possible(other, same) for other, same in zip(target, row, strict=True)))
+        yield smt.and_(outcome.enabled, smt.not_(matches))
+
+
+def language_mismatch(
+    left: tuple[Outcome, ...],
+    right: tuple[Outcome, ...],
+    equality: tuple[tuple[smt.Term, ...], ...],
+    *,
+    universal: bool,
+) -> FamilyMismatch:
+    """A mismatch is an empty execution language or failure of either inclusion."""
+    if len(left) * len(right) > MAX_OUTCOME_COMPARISONS:
+        raise RelationError("outcome comparison exceeds the pair audit bound")
+
+    empty = (
+        MismatchBranch("left_language_empty", smt.not_(smt.or_(*(possible(o) for o in left)))),
+        MismatchBranch("right_language_empty", smt.not_(smt.or_(*(possible(o) for o in right)))),
+    )
+    if universal:
+        # For abstract floating operations even matching sets can conceal
+        # schedule-dependent results. Require every enabled pair to agree.
+        branches = empty + tuple(
+            MismatchBranch(
+                f"schedule_pair_{i}_{j}_differs",
+                smt.and_(a.enabled, b.enabled, smt.not_(equality[i][j])),
+            )
+            for i, a in enumerate(left) for j, b in enumerate(right)
+        )
+        return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), branches)
+
+    enabled = smt.and_(
+        smt.or_(*(o.enabled for o in left)),
+        smt.or_(*(o.enabled for o in right)),
+    )
+    # Observation equality is symmetric. Reuse its terms in both directions.
+    unmatched = (
+        ("left", tuple(_unmatched(left, right, equality))),
+        ("right", tuple(_unmatched(right, left, tuple(zip(*equality, strict=True))))),
+    )
+    differences = smt.or_(*(p for _, side in unmatched for p in side))
+    counterexample = smt.or_(empty[0].predicate, empty[1].predicate, smt.and_(enabled, differences))
+    branches = empty + tuple(
+        MismatchBranch(f"{name}_outcome_{i}_unmatched", smt.and_(enabled, predicate))
+        for name, side in unmatched for i, predicate in enumerate(side)
+    )
+    if (len(left) == len(right) == 1 and equality[0][0] != smt.TRUE
+            and (left[0].choices or right[0].choices)):
+        # If both plans can execute and all pairs agree, both languages
+        # contain the same single observation. When one plan has no choices,
+        # equality also implies this property. Only then is SAT conclusive.
+        differs = smt.and_(enabled, smt.not_(equality[0][0]))
+        checks = (MismatchBranch("some_schedule_pair_differs", differs), *empty)
+        if left[0].choices and right[0].choices:
+            return FamilyMismatch(counterexample, branches, sufficient_proof=checks)
+        return FamilyMismatch(counterexample, branches, preferred_branches=checks)
+    return FamilyMismatch(counterexample, branches)

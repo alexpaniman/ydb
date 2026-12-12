@@ -3440,6 +3440,33 @@ def scalar_subplan_inline_snapshot(staged, aggregate_input="a.x"):
 
 class SolverProtocolTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_matching_a_deterministic_plan_is_exact_in_either_direction(self):
+        for reverse, enabled, expected in product((False, True), (False, True), (0, 1, None)):
+            script = smt.Script()
+            choice = script.fresh_constant("choice", smt.INT)
+            active = smt.bool_value(enabled)
+            if expected is not None:
+                active = smt.and_(active, smt.eq(choice, smt.int_value(expected)))
+
+            def family(value, guard=smt.TRUE, choices=()):
+                row = relation_model.Row(smt.TRUE, {"x": Value("Int64", smt.FALSE, value)})
+                relation = relation_model.Relation((Column("x", "Int64", False),), (row,))
+                return relation_model.RelationFamily((relation_model.Outcome(
+                    guard, relation, smt.FALSE, choices=choices,
+                ),))
+
+            pair = [family(smt.ZERO), family(choice, active, (relation_model.BoundedChoice(choice, 2),))]
+            if reverse:
+                pair.reverse()
+            mismatch = relation_model.family_mismatch(*pair, ScalarEncoder(script))
+            self.assertTrue(mismatch.preferred_branches)
+            self.assertFalse(mismatch.sufficient_proof)
+            item = verifier._finish_problem(script, {}, mismatch, [])
+            for candidate in (item, replace(item, preferred_branches=None)):
+                verdict = verifier.query_solver(candidate, SOLVER, timeout_ms=5000)
+                self.assertEqual(verdict.status, "unsat" if enabled and expected == 0 else "sat")
+
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
     def test_schedule_agreement_is_sufficient_and_needs_two_nonempty_languages(self):
         def problem(left, right, *, excluded=False):
             script = smt.Script()
