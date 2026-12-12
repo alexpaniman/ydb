@@ -3,7 +3,7 @@
 import os
 import unittest
 from dataclasses import replace
-from itertools import product
+from itertools import permutations, product
 
 try:
     import yatest.common as yatest_common
@@ -11,7 +11,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, ordinal_proof, relation, smt, verify
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, SortOrder
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SortOrder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 
 
@@ -161,3 +161,40 @@ class ScheduleProofTest(unittest.TestCase):
         self.assertEqual(item.sufficient_proofs[0].checks[0].name, "matched_schedules_differ")
         result = verify.query_solver(item, SOLVER, timeout_ms=5000)
         self.assertEqual((result.status, result.phase), ("unsat", "all_schedules"))
+
+    def test_limit_with_ties_against_independent_permutation_enumeration(self):
+        def language(data, offset):
+            # ORDER BY k ASC NULLS FIRST, with either order inside a tie.
+            def key(row):
+                return row[0] is not None, row[0]
+
+            keys = sorted(map(key, data))
+            return {order[offset:offset + 2] for order in permutations(data) if list(map(key, order)) == keys}
+
+        def literal(n):
+            return Expr("literal", result_type="Uint64", value=n, nullable=False)
+
+        def plan(script, name, data, offset):
+            rows = tuple(relation.Row(smt.TRUE, {
+                "k": Value("Int64", smt.bool_value(k is None), smt.int_value(k or 0)),
+                "v": Value("Int64", smt.FALSE, smt.int_value(v)),
+            }) for k, v in data)
+            source = relation.Relation((Column("k", "Int64", True), Column("v", "Int64", False)), rows)
+            family = relation.RelationFamily((relation.Outcome(smt.TRUE, source, smt.FALSE),))
+            ordered = relation.sort_family(family, (SortOrder("k", True, True),), script, name,
+                                           encoding="ordinals")
+            return relation.limit_family(ordered, literal(2), literal(offset), script, name)
+
+        left = ((None, 1), (0, 2), (0, 3))
+        for right, offset in product((
+            left,
+            tuple(reversed(left)),
+            ((None, 1), (0, 2), (0, 2)),  # Remove one possible tied result.
+            ((None, 9), (0, 2), (0, 3)),  # Visible only before skipping the first row.
+        ), (0, 1, 2)):
+            with self.subTest(right=right, offset=offset):
+                script = smt.Script()
+                item = _problem(script, plan(script, "left", left, offset), plan(script, "right", right, offset))
+                equal = language(left, offset) == language(right, offset)
+                result = verify.query_solver(item, SOLVER, timeout_ms=5000)
+                self.assertEqual(result.status, "unsat" if equal else "sat")

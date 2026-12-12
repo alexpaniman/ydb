@@ -132,6 +132,13 @@ a proof rule. Both paths share the adapter and scalar interpretation,
 and agreement at two rows only checks that bound. A solver timeout leaves
 the cross-check open.
 
+For ordered results, Z3 may first check a
+[proposed ordering](TRUSTED_CORE.md#checking-a-proposed-ordering). One
+legal ordering shows that the plan can execute. A separate check must
+cover every allowed ordering. The emitted file always contains the
+canonical comparison, including the original quantifiers, so running
+Z3 on the file alone can take longer than the verifier.
+
 For a separate obligation at each bound, omit `--emit-smt` and replace
 `--rows 2` with `--row-bounds 2 3`. Use a direct pair without `--via` or
 `--search-scalar-witness`. A boundary that requires native context alone
