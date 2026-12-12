@@ -8,7 +8,7 @@ from rbo_verifier.ir import (
     BINARY64_SEMANTIC_MODE, Column, NativeContextBoundary, ResultObservation, ValueType, parse_catalog, parse_snapshot_with_schemas,
 )
 from rbo_verifier.types import (
-    DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type, is_ordered_type,
+    DATE_TIME_BOUNDS, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, integer_bounds, is_decimal_type, is_ordered_type,
 )
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
@@ -21,7 +21,7 @@ from .udfs import UdfCalls
 
 
 SCOPE = "OPTIMIZER_TRANSFORMATION_PAIR"
-SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool", "Double", "JsonDocument"}
+SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | OPAQUE_INPUT_TYPES | {"Bool", "Double"}
 # Schema-v1 producer's EOperator IDs. Enum changes need an explicit adapter
 # review; a contradictory display name must not reinterpret another operator.
 NATIVE_KINDS = {
@@ -321,10 +321,10 @@ class Lowerer:
                 require(self.descriptor(children[1], require_annotation=True) == annotated,
                         f"{name} target differs from its result")
             source = operand(children[0])
-            if name == "SafeCast" and annotated == ("JsonDocument", True):
+            if name == "SafeCast" and annotated[0] in OPAQUE_INPUT_TYPES and annotated[1]:
                 require(source.signature == ("String", False) and source.expression["kind"] == "literal"
-                        and len(source.expression["value"]) <= 4096, "expected a short JSON source literal")
-                result = total_call("builtin:SafeCast.JsonDocument", [source], "JsonDocument?")
+                        and len(source.expression["value"].encode("utf-8")) <= 4096, "expected a short source literal")
+                result = total_call("builtin:SafeCast." + annotated[0], [source], annotated[0] + "?")
             else:
                 result = numeric_cast(name, source, annotated)
         elif name == "JsonValue":
@@ -388,7 +388,7 @@ class Lowerer:
             require(annotated[0] == f"Decimal({precision},{scale})", "Decimal literal parameters differ")
             result = Scalar({"kind": "literal", "type": annotated[0], "value": decimal_literal(text, annotated[0])},
                             *annotated)
-        elif name in SCALARS and name != "JsonDocument":
+        elif name in SCALARS and name not in OPAQUE_INPUT_TYPES:
             require(len(children) == 1 and annotated == (name, False), "literal type/arity mismatch")
             text = self.atom(children[0])
             if name == "Bool":
@@ -410,7 +410,12 @@ class Lowerer:
         else:
             require(name in self.handlers, f"unsupported callable {name!r}; add a reviewed Python handler")
             args = [operand(child) for child in children]
-            result = self.handlers[name](name, args)
+            if name == "==" and len(args) == 2 and all(a.signature == ("DyNumber", True) for a in args):
+                # The input token has no numeric or comparison semantics.
+                # Keep the optional result abstract even for constant casts.
+                result = total_call("builtin:DyNumber.Equal", args, "Bool?")
+            else:
+                result = self.handlers[name](name, args)
             require(isinstance(result, Scalar), "scalar handler must return a typed Scalar")
         require(annotated is None or result.signature == annotated, f"{name} result annotation disagrees with its semantics")
         if result.type == "Double":
@@ -509,8 +514,8 @@ class Lowerer:
             require(len(expression["children"]) in (1, 2), "Unwrap requires a value and optional literal message")
             value = self.scalar(expression["children"][0], argument["id"], scope)
             require(value.expression["kind"] == "column" and value.nullable
-                    and (value.type in STRING_TYPES or decimal.is_type(value.type)),
-                    "expected direct nullable text or Decimal for checked Unwrap")
+                    and (value.type in STRING_TYPES or value.type in INTEGER_TYPES or decimal.is_type(value.type)),
+                    "expected direct nullable text, integer or Decimal for checked Unwrap")
             if len(expression["children"]) == 2:
                 message = self.scalar(expression["children"][1], argument["id"], scope)
                 require(message.expression["kind"] == "literal" and message.signature == ("String", False),

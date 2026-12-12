@@ -139,6 +139,24 @@ class ContractTest(unittest.TestCase):
             lower(raw)
 
     @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
+    def test_dynumber_equality_remains_abstract(self):
+        def compare(value):
+            f = fixtures.Fixture()
+            u = Calls(f)
+            def predicate(row):
+                def cast(text):
+                    return f.call("SafeCast", [u.literal("String", text), u.desc("DyNumber?")],
+                                  u.annotation("DyNumber?"))
+                return f.call("==", [cast("1.23"), cast(value)], u.annotation("Bool?"))
+            f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(predicate, u.annotation("Bool?"))
+            return f.raw
+        initial = compare("1.23")
+        self.assertEqual(self.verify(initial, initial)["status"], "VERIFIED_BOUNDED")
+        self.assertEqual(self.verify(initial, compare("1.32"))["status"], "UNKNOWN")
+        with self.assertRaisesRegex(AdapterError, "short source literal"):
+            lower(compare("1" * 4097))
+
+    @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
     def test_opaque_catalog_column_blocks_a_nonconcrete_counterexample(self):
         fixture = fixtures.Fixture()
         table = fixture.raw["catalog"]["tables"][0]

@@ -297,3 +297,8 @@ JSON projection with an unfiltered input. The two extractors have distinct
 function identities. Path and document are both arguments. Stored documents
 use opaque values with separate presence bits. An abstract mismatch cannot
 be decoded as a concrete JSON counterexample.
+
+The same input and replay restrictions apply to DyNumber. A SafeCast from
+a String literal of at most 4096 bytes and equality of two optional
+DyNumbers are separate total deterministic functions. Their abstract
+interpretation supplies no facts about parsing, numeric equality or ordering.
