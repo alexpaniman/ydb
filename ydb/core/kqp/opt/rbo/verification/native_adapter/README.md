@@ -438,10 +438,40 @@ column-store names and the two-byte separator exceed the native unsigned
 
 ### Checking concatenated lengths on eligible rows
 
-`verify-concat-inputs` checks the complete buffered result under a byte-length
-condition on each row reaching the reported Initial projection. The verifier
-matches its joined and filtered input and its typed expression to the Final
-producer. Each JSON entry names the Initial node, input and output.
+For a logical transformation pair, the ordinary `verify` command can
+prove that every eligible name must be evaluated even if the result
+limit discards some rows. Try the Q84 filter rewrite.
+
+```bash
+pair="$corpus/cases/tpcds-q84-r0-s0-push-filters-before-inlining"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
+python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000 \
+  --table-rows /Root/test/ds/customer=10 --table-rows /Root/test/ds/store_returns=11
+```
+
+The other four tables can each contain up to 10¹⁸ rows. With the two
+caps above, the other nine customers contribute at most 99 rows. Every
+eligible customer's name therefore occurs in every valid prefix of 100,
+including ties. Exchanging the caps lets ten customers fill all 100
+positions. In that case the proof needs more information about the
+possible length error. If the row model exceeds its construction budget,
+`verify` can report `UNKNOWN` with a `conditional_proof` identifying the
+required byte limit.
+
+Use `verify-concat-inputs` to check a logical pair directly under this
+condition. The report lists the affected projections in
+`before_concat_inputs`. For a whole logical plan, supply the Initial
+archive as both the before plan and the observation.
+
+```bash
+python3 -m native_adapter verify-concat-inputs "${plans[@]}" --rows 1000000000000000000
+python3 -m native_adapter verify-concat-inputs "${plans[@]}" --rows 1000000000000000000 \
+  --source-utf8-csv /Root/test/ds/customer customer.csv
+```
+
+For a complete buffered result, use `--capture` instead. The verifier
+matches the joined and filtered input and the typed expression to the
+Final producer. Each JSON entry names the Initial node, input and output.
 Add `literal_bytes` to the byte lengths of the listed columns on that row,
 using the corresponding `if_null_bytes` for NULL. Repeated column entries
 each contribute to the sum. Use arithmetic wide enough to compare the sum to

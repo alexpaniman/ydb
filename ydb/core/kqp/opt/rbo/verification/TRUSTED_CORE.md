@@ -441,6 +441,18 @@ than the maximum number of joined rows contributed by *other* rows of this
 scan contains at least one copy. The count excludes only this scan
 occurrence and uses the same primary-key join bounds. Each copy of these
 arguments has the same value and failure predicate.
+The [logical pair check](rbo_verifier/physical_congruence.py) uses the
+original roots for this proof. Removing a terminal selector first would
+erase the demand obligation. It compares both complete result signatures,
+including order, limit, eligibility and the ordered typed operands of the
+concatenation. Only direct projections may forward the checked field,
+which must remain visible and cannot participate in the sort key.
+If coverage fails, the separate conditional proof can require a byte
+limit on every eligible before-side tuple. It transfers that premise only
+to the same expression on the same input bag. The ordinary verifier can
+report this condition when the row encoding exceeds its budget. The
+condition leaves the unrestricted comparison inconclusive.
+
 An intermediate full sort followed by a matching Merge also preserves
 every row when the final output has no selector. For a totality proof of
 nested concatenations, the verifier sums the byte bounds on their operands
