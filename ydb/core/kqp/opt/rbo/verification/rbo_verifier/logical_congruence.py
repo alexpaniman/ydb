@@ -659,6 +659,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
     literals = {}
     finite_bounds = {}
     finite_totals = {}
+    absolute_decimals = set()
     finite_decimals = set()
     sum_bound_terms = {}
     union_layouts = {}
@@ -998,6 +999,27 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
         constants = {name for name in ranges if source.columns[name] in group_constants}
         return bool(ranges) and coefficient_filter_rejects(snapshot.plan, nodes, group, ranges, count, constants)
 
+    def one_sided_sum(value, predicates, keys):
+        # A group constant has just one sign. Abs also permits NaN, which
+        # absorbs every addition. Once all other terms have the same sign,
+        # overflow can only saturate in that direction, in any merge tree.
+        if value in keys or value in literals or value in absolute_decimals:
+            return True
+        for predicate in predicates:
+            if predicate not in comparisons:
+                continue
+            op, (left, right) = comparisons[predicate]
+            if op.null_safe or value not in (left, right):
+                continue
+            other = literals.get(right if left == value else left)
+            if other is None or not isinstance(other.value, decimal.Literal) or other.value.kind != decimal.FINITE:
+                continue
+            lower = op.kind in {"gt", "gte"} if left == value else op.kind in {"lt", "lte"}
+            upper = op.kind in {"lt", "lte"} if left == value else op.kind in {"gt", "gte"}
+            if op.kind == "eq" or (lower and other.value.scaled >= 0) or (upper and other.value.scaled <= 0):
+                return True
+        return False
+
     def finite_sum_bound(source, node_id, name):
         bound = finite_bound(source, node_id, name)
         if bound is None:
@@ -1100,7 +1122,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
             equality_types[key] = expr.result_type
         kind = decimal.parse_type(expr.result_type) if expr.result_type is not None else None
         if kind is not None:
-            if expr.kind == "literal":
+            if expr.kind == "decimal_abs":
+                absolute_decimals.add(key)
+            elif expr.kind == "literal":
                 finite_bounds[key] = abs(expr.value.scaled) if expr.value.kind == decimal.FINITE else 0
                 if expr.value.kind == decimal.FINITE:
                     finite_decimals.add(key)
@@ -2014,6 +2038,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 group_constants = set(keys)
                 for t in node.aggregates:
                     value = source.columns[t.input]
+                    if (t.function == "sum" and t.state is None and not t.unwrap and decimal.is_type(t.output_type)
+                            and one_sided_sum(value, source.predicates, keys)):
+                        continue
                     if scheduled and (integral_average_input(t) or integral_deviation_input(t)):
                         continue
                     if (moment_inputs is not None and (integral_average_input(t) or include_deviation and integral_deviation_input(t))
