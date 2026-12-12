@@ -431,6 +431,22 @@ def _row_local_table(snapshot: Snapshot) -> str | None:
     return None
 
 
+def _logical_scan_cap(nodes, tables, producer, bound):
+    """Whole-input bound independent of a later aggregate's value semantics."""
+    node = nodes[producer]
+    while isinstance(node, (Project, Filter, Sort, Aggregate)):
+        if isinstance(node, Aggregate):
+            if node.phase != "undefined":
+                return None
+            if not node.keys:
+                return 1
+            # Every emitted group with a nonempty key has an input row.
+        node = nodes[node.input]
+    if isinstance(node, Scan) and not tables[node.table].derived_from:
+        return table_rows(bound, tables[node.table])
+    return None
+
+
 def native_context_requirement(boundary: NativeContextBoundary, row_bound: RowBound) -> str | None:
     """Check the adapter's remaining obligations afresh for this row domain."""
     from .logical_congruence import input_cardinality_bound
@@ -439,7 +455,12 @@ def native_context_requirement(boundary: NativeContextBoundary, row_bound: RowBo
         return boundary.reason
     snapshot = boundary.snapshot
     schemas = ValidatedPlan(snapshot).schemas
+    nodes, tables = snapshot.plan.node_map(), snapshot.table_map()
     for limit in boundary.group_bounds:
+        if snapshot.stage_graph is None and not snapshot.plan.subplans:
+            cap = _logical_scan_cap(nodes, tables, limit.input, row_bound)
+            if cap is not None and cap <= limit.maximum:
+                continue
         maximum = input_cardinality_bound(snapshot, limit.input, row_bound, schemas, group_columns=limit.keys)
         if maximum is None or maximum > limit.maximum:
             group = f" per key {limit.keys}" if limit.keys else ""

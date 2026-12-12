@@ -11,6 +11,49 @@ from rbo_verifier.types import INTEGER_TYPES, is_decimal_type, sum_result_type
 from .archive import require
 
 
+def _stored_integer(term):
+    return term[0] == "stored" and term[2][0] in INTEGER_TYPES
+
+
+def _identifies_row(table, terms):
+    """A tie must identify at most one stored occurrence, including NULLs."""
+    names = {t[1] for t in terms if _stored_integer(t)}
+    columns = table.column_map()
+    return any(all(c in names and (not key.nulls_distinct or not columns[c].nullable)
+                   for c in key.columns) for key in table.unique_keys)
+
+
+def check_count_order(steps, tables):
+    """A pre-stage join assignment may change the order of its output.
+
+    The checked join below returns one partner per row. Prove that each
+    subsequent frame counts the same occurrences in any visitation order.
+    """
+    def count_input(arg):
+        return arg == ("void",) or _stored_integer(arg)
+
+    scan, group, *windows, sort = steps
+    require(scan[0] == "scan" and isinstance(group, NativePartitionStep)
+            and group.window is None and group.partition and all(map(_stored_integer, group.partition))
+            and all(name == "count" and count_input(arg) for name, arg, _ in group.calls),
+            "expected one grouped count joined to its scan")
+    table = tables[scan[1]]
+    require(table.derived_from is None and _identifies_row(table, (k[0] for k in sort[1])),
+            "join assignment requires a unique result order")
+    for step in windows:
+        require(isinstance(step, tuple) and step[0] == "window", "expected a count window")
+        _, frame, partition, order, calls = step
+        keys = partition + tuple(k[0] for k in order)
+        require(all(map(_stored_integer, keys)) and all(
+            kind == "Aggregate" and name == "count" and count_input(args[0]) for kind, name, args, _ in calls),
+            "expected integer keys and count windows")
+        # RANGE includes or excludes whole peer groups. ROWS can split a
+        # tie, so its order within each partition must be unique.
+        mode = dict(frame)["type"]
+        require((mode == "Range" and len(order) == 1) or (mode == "Rows" and _identifies_row(table, keys)),
+                "count frame may depend on the join's visitation order")
+
+
 def result_type(name, source):
     """Output on a nonempty partition, before global aggregate widening."""
     dtype, nullable = source
@@ -63,16 +106,39 @@ def whole_window(node, source, values, steps, order):
     return step, {out: ("output", len(steps) + 1, i) for i, out in enumerate(calls)}
 
 
+def _pruned_scalars(steps, group_steps):
+    """Keep row correspondence through an unused scalar aggregate.
+
+    Both its original cross product and a product with EmptySource
+    contribute exactly one partner, even for an empty aggregate input.
+    Only repeatable, total reductions can disappear here. An input
+    reference to a discarded value cannot resolve on the pruned side.
+    """
+    require(len(steps) == len(group_steps) and _repeatable(steps), "non-repeatable partition input")
+    pruned = []
+    for i, (left, right) in enumerate(zip(steps, group_steps)):
+        if left == right:
+            continue
+        require(right == ("unit_product",) and isinstance(left, NativePartitionStep)
+                and left.window is None and not left.partition, "grouping and rows have different inputs")
+        pruned.append(i)
+    return tuple(pruned)
+
+
 def joined_partition(reader, join, pipelines):
     """Recognize rows joined back to their own complete grouping."""
     group = reader.nodes[join["right"]]
-    require(group["op"] == "aggregate" and group["phase"] == "undefined" and not group["distinct_all"],
-            "expected complete aggregation on the right")
     require(join["predicate"] == {"kind": "literal", "type": "Bool", "value": True}
             and not reader.archive.operators[join["id"]]["fields"]["predicates"], "unexpected join predicate")
     steps, left = pipelines[join["left"]]
+    if group["op"] == "empty_source":
+        require(join["kind"] == "cross" and not join["keys"] and not reader.schemas[join["right"]]
+                and reader.schemas[join["id"]] == reader.schemas[join["left"]], "expected a unit product")
+        return (*steps, ("unit_product",)), left
+    require(group["op"] == "aggregate" and group["phase"] == "undefined" and not group["distinct_all"],
+            "expected complete aggregation on the right")
     group_steps, right = pipelines[group["input"]]
-    require(steps == group_steps and _repeatable(steps), "grouping and rows need identical repeatable inputs")
+    pruned = _pruned_scalars(steps, group_steps)
     left_schema = reader.schemas[join["left"]]
     source = reader.schemas[group["input"]]
     result = reader.schemas[join["right"]]
@@ -105,4 +171,4 @@ def joined_partition(reader, join, pipelines):
     require(calls and outputs.keys() == result.keys() and left.keys().isdisjoint(outputs),
             "partition outputs must be fresh and complete")
     require(reader.schemas[join["id"]] == left_schema | result, "unexpected partition join schema")
-    return (*steps, NativePartitionStep(partition, tuple(calls), None)), left | outputs
+    return (*steps, NativePartitionStep(partition, tuple(calls), None, pruned)), left | outputs

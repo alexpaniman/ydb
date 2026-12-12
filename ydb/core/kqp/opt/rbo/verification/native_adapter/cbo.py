@@ -1,6 +1,6 @@
 """When an unstaged CBO join implements the observed logical result."""
 
-from rbo_verifier import keys as key_facts
+from rbo_verifier import decimal, keys as key_facts
 from rbo_verifier.group_cardinality import single_position_partition
 from rbo_verifier.ir import (
     Aggregate, EmptySource, Filter, Join, Project, RequiredGroupBound, Scan, Sort, UnionAll,
@@ -58,11 +58,14 @@ def check_join(node, left, right, join_settings):
 def observation_requirements(snapshot, schemas) -> tuple[RequiredGroupBound, ...]:
     """Check visit-order independence and collect bounds needed to rule out errors or ties."""
     require(not snapshot.plan.subplans, "unstaged join observation has subplan demand")
-    require(all(c.type in _EXACT_TYPES for schema in schemas.values() for c in schema.values()),
-            "unstaged join observation has an unreviewed scalar carrier")
     nodes = snapshot.plan.node_map()
+    payloads = {ident: {k for k, c in columns.items() if c.type not in _EXACT_TYPES}
+                for ident, columns in schemas.items()}
+    if any(payloads.values()):
+        for node in nodes.values():
+            _check_payloads(node, schemas, payloads)
     unique = _unique_keys(snapshot, schemas)
-    terminal, order_bound = _visible_order(snapshot.plan, nodes, unique)
+    terminal, order_bound = _visible_order(snapshot.plan, nodes, unique, schemas)
     required = []
     for node in nodes.values():
         if isinstance(node, Project) and node.logical_window:
@@ -72,14 +75,14 @@ def observation_requirements(snapshot, schemas) -> tuple[RequiredGroupBound, ...
             if limit is not None:
                 required.append(limit)
             admitted = all(
-                (p.expression.kind == "void" or _total_probe_expression(p.expression))
+                (p.expression.kind == "void" or _total_value(p.expression))
                 and not p.error_on_null and not p.require_total for p in node.columns)
         elif isinstance(node, (Join, Filter)):
             admitted = _total_probe_expression(node.predicate)
         elif isinstance(node, Scan):
             admitted = node.pushed_limit is None and (node.predicate is None or _total_probe_expression(node.predicate))
         elif isinstance(node, Aggregate):
-            admitted = _aggregate_bag(node, schemas[node.input])
+            admitted = _aggregate_bag(node, schemas[node.input], required)
         elif isinstance(node, Sort):
             admitted = node.phase == "undefined" and (
                 node.limit is None or
@@ -91,6 +94,47 @@ def observation_requirements(snapshot, schemas) -> tuple[RequiredGroupBound, ...
     if order_bound is not None:
         required.append(order_bound)
     return tuple(dict.fromkeys(required))
+
+
+def _total_value(expr):
+    # TIntegralDiv returns NULL on division by zero or signed overflow.
+    # Its two operands still need their own totality checks.
+    if expr.kind == "div" and expr.result_type in INTEGER_TYPES:
+        return all(_total_probe_expression(arg) for arg in expr.args)
+    return _total_probe_expression(expr)
+
+
+def _check_payloads(node, schemas, payloads):
+    """Keep widened numerical admission local to reductions and value transport."""
+    def forwarded(p):
+        return (p.expression.kind == "column" and not p.error_on_null and not p.require_total
+                and p.require_at_most_one is None)
+
+    error = "unstaged join observation has an unreviewed scalar carrier"
+    outputs = payloads[node.id]
+    require(all(schemas[node.id][k].type == "Double" or decimal.is_type(schemas[node.id][k].type)
+                for k in outputs), error)
+    if isinstance(node, Scan):
+        # A Double can only come from the reviewed integral AVG below.
+        require(not outputs or node.predicate is None and all(decimal.is_type(schemas[node.id][k].type)
+                                                              for k in outputs), error)
+    elif isinstance(node, Join):
+        a, b = payloads[node.left], payloads[node.right]
+        require(all(k.left not in a and k.right not in b for k in node.keys)
+                and not (expression_columns(node.predicate) & (a | b)), error)
+    elif isinstance(node, Project):
+        inputs = payloads[node.input]
+        for p in node.columns:
+            if p.output in outputs or expression_columns(p.expression) & inputs:
+                require(forwarded(p), error)
+    elif isinstance(node, Sort):
+        require(all(k.column not in outputs for k in node.order), error)
+    elif isinstance(node, Filter):
+        require(not (expression_columns(node.predicate) & outputs), error)
+    elif isinstance(node, Aggregate):
+        require(not (set(node.keys) & payloads[node.input]), error)
+    else:
+        require(not outputs, error)
 
 
 def _scalar_guard_requirement(node, nodes, unique):
@@ -117,7 +161,7 @@ def _project_inputs(node, outputs):
     return {name for p in node.columns if p.output in outputs for name in expression_columns(p.expression)}
 
 
-def _visible_order(plan, nodes, unique) -> tuple[Sort, RequiredGroupBound | None]:
+def _visible_order(plan, nodes, unique, schemas) -> tuple[Sort, RequiredGroupBound | None]:
     """Find the terminal sort and prove that its peer choices are unobservable."""
     visible = set(plan.output)
     selectors = set()
@@ -136,17 +180,42 @@ def _visible_order(plan, nodes, unique) -> tuple[Sort, RequiredGroupBound | None
     if node.limit is not None:
         visible.update(selectors)
     order = {k.column for k in node.order}
+    fixed = set(order)
+    source = nodes[node.input]
+    if (isinstance(source, Join) and source.kind == "inner"
+            and schemas[source.left].keys().isdisjoint(schemas[source.right])):
+        # In a matched pair, an integer equality fixes the partner value,
+        # including a pair of NULLs for a null-safe key. An outer miss
+        # would instead introduce a NULL unrelated to the preserved key.
+        for pair in source.keys:
+            if (schemas[source.left][pair.left].type in INTEGER_TYPES
+                    and schemas[source.left][pair.left].type == schemas[source.right][pair.right].type
+                    and (pair.left in order or pair.right in order)):
+                fixed.update((pair.left, pair.right))
+        # A tie need not identify the entire pair. Fixing a unique
+        # partner also fixes every projected payload from that input.
+        for side in (source.left, source.right):
+            if unique[side] is not None and unique[side] <= fixed:
+                fixed.update(schemas[side])
     key = unique[node.input]
-    if visible <= order or key is not None and key <= order:
+    if visible <= fixed or key is not None and key <= fixed:
         return node, None
     return node, RequiredGroupBound(node.input, tuple(sorted(order)), 1, _VISIBLE_ORDER)
 
 
-def _aggregate_bag(node, inputs):
+def _aggregate_bag(node, inputs, required):
     """Reordering the joined rows must preserve each group's result."""
     if node.phase != "undefined":
         return False
     for trait in node.aggregates:
+        dtype = inputs[trait.input].type
+        if dtype not in _EXACT_TYPES or trait.function == "avg":
+            maximum = _reduction_limit(trait, dtype)
+            if maximum is None:
+                return False
+            required.append(RequiredGroupBound(node.input, node.keys, maximum,
+                                              f"unstaged {trait.function} scalar carrier needs order independence"))
+            continue
         if trait.unwrap or trait.state is not None:
             return False
         if trait.function == "sum":
@@ -157,6 +226,30 @@ def _aggregate_bag(node, inputs):
         elif trait.function not in {"count", "min", "max", "distinct"}:
             return False
     return True
+
+
+def _reduction_limit(trait, dtype):
+    """Sufficient group size for a non-distinct logical SUM or AVG."""
+    if trait.unwrap or trait.distinct:
+        return None
+    if trait.function == "avg" and trait.state is not None:
+        if dtype in INTEGER_TYPES and trait.state.kind == "integral_double_v1":
+            return 2  # At most one addition of converted values.
+        if trait.state.kind != "decimal":
+            return None
+        accumulator = trait.state.sum_type
+    elif trait.function == "sum" and trait.state is None:
+        accumulator = trait.output_type
+    elif trait.function == "count" and trait.state is None and decimal.is_type(dtype):
+        return (1 << 64) - 1
+    else:
+        return None
+    source, target = decimal.parse_type(dtype), decimal.parse_type(accumulator)
+    if source is None or target is None or source.scale != target.scale:
+        return None
+    # Bound every finite partial sum in scaled integer units, including
+    # sums larger than the final result when signs cancel.
+    return min((10**target.precision - 1) // (10**source.precision - 1), (1 << 64) - 1)
 
 
 def _ranking_bag(node, inputs, unique):

@@ -10,10 +10,12 @@ import unittest
 
 from native_adapter import AdapterError, NativeArchive
 from native_adapter.cli import main
-from native_adapter.lower import lower
+from native_adapter.lower import Lowerer, lower
 from native_adapter.window_context import read_program
 from rbo_verifier.ir import parse_snapshot
-from rbo_verifier.verify import VerificationError, build_transformation_pair_problem, solve
+from rbo_verifier.verify import (
+    VerificationError, build_transformation_pair_problem, native_context_requirement, solve,
+)
 
 from .test_adapter import Fixture, SOLVER, data_type, hx, row_type
 
@@ -84,10 +86,10 @@ def partition_pair(grouped=True, function="sum"):
     return raw, after
 
 
-def decimal_pair():
+def decimal_pair(dtype="Decimal(9,3)"):
     before, after = partition_pair()
     for raw in (before, after):
-        raw["catalog"]["tables"][0]["columns"][1]["type"] = "Decimal(9,3)"
+        raw["catalog"]["tables"][0]["columns"][1]["type"] = dtype
         for node in raw["operators"]:
             if node["kind"] == "Window":
                 node["fields"]["order"] = []
@@ -100,10 +102,154 @@ def decimal_pair():
             fields[:] = [f for f in fields if f["name_hex"] != hx("5")]
             for field in fields:
                 if field["name_hex"] in (hx("1"), hx("7")):
-                    field["type"] = data_type("Decimal(9,3)", True)
+                    field["type"] = data_type(dtype, True)
                 elif field["name_hex"] == hx("2"):
                     field["type"] = data_type("Decimal(35,3)", True)
     return before, after
+
+
+def assign_join(raw):
+    raw["logical_complete"] = False
+    raw["join_settings"] = {"use_block_hash_join": True}
+    raw["catalog"]["tables"][0]["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
+    join = next(n for n in raw["operators"] if n["kind"] == "Join")
+    join.update(complete=False, physical_properties_present=True, unstaged_properties={"join_algo": 3})
+    return raw
+
+
+def count_pipeline(*, assigned=True):
+    _, raw = partition_pair()
+    root, _, _, _, group, join, sort = raw["operators"]
+    raw["registry"].append({"id": "9", "alias_hex": "", "column_hex": hx("count")})
+    first, second = group["fields"]["traits"]
+    first["function"] = second["function"] = "count"
+    for node in group, join, sort:
+        for field in node["type"]["item"]["items"]:
+            if field["name_hex"] in (hx("2"), hx("5")):
+                field["type"] = data_type("Uint64")
+    sort["type"]["item"]["items"].append({"name_hex": hx("9"), "type": data_type("Uint64")})
+    root["fields"]["columns"][1]["id"] = "9"
+    window = Fixture.op("w", "Window", [join["id"]], sort["type"], {
+        "partition": ["3"], "order": [{"column": "0", "ascending": True, "nulls_first": True}],
+        "frame": {"type": "Rows", "begin": "Preceding", "begin_value": 1, "end": "CurrentRow", "end_value": 0},
+        "functions": [{"output": "9", "kind": "Aggregate", "function": "count", "arguments": ["1"]}]}, [])
+    raw["operators"].insert(-1, window)
+    sort["children"] = ["w"]
+    raw["catalog"]["tables"][0]["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
+    return assign_join(raw) if assigned else raw
+
+
+class AssignedWindowTest(unittest.TestCase):
+    def test_count_frame_requires_identifiable_positions_only_for_rows(self):
+        for frame, key, expected in (("Rows", "0", True), ("Rows", "1", False),
+                                     ("Range", "1", True), ("Groups", "0", False)):
+            with self.subTest(frame=frame, key=key):
+                original, assigned = count_pipeline(assigned=False), count_pipeline()
+                for plan in original, assigned:
+                    window = plan["operators"][-2]["fields"]
+                    window["frame"]["type"] = frame
+                    window["order"][0]["column"] = key
+                left, right = program(original), program(assigned)
+                self.assertIsNotNone(left)
+                if expected:
+                    args = {"observation_snapshot": left.observation}
+                    proof = build_transformation_pair_problem(left, right, 2**64 - 1, **args)
+                    self.assertEqual(proof.proof_method, "native_window_count_order")
+                    with self.assertRaisesRegex(VerificationError, "count may overflow"):
+                        build_transformation_pair_problem(left, right, 2**64, **args)
+                else:
+                    self.assertIsNone(right)
+
+    def test_order_proof_cannot_ignore_routing_or_catalog_faults(self):
+        for fault in ("block", "algorithm", "shuffle", "missing", "nulls", "outer", "ties", "nullable",
+                      "catalog", "column", "function"):
+            with self.subTest(fault=fault):
+                raw = count_pipeline()
+                join, window, sort = raw["operators"][-3:]
+                table = raw["catalog"]["tables"][0]
+                if fault == "block":
+                    raw["join_settings"]["use_block_hash_join"] = False
+                elif fault == "algorithm":
+                    join["unstaged_properties"]["join_algo"] = 2
+                elif fault == "shuffle":
+                    join["unstaged_properties"].update(join_algo=4, right_shuffle_by=[])
+                elif fault == "missing":
+                    table["unique_keys"] = []
+                elif fault == "nulls":
+                    join["fields"]["keys"][0]["equal_nulls"] = False
+                elif fault == "outer":
+                    join["fields"]["join_kind"] = "Left"
+                elif fault in ("ties", "nullable"):
+                    sort["fields"]["order"][0]["column"] = "1"
+                    if fault == "nullable":
+                        table["unique_keys"].append({"columns": ["x"], "nulls_distinct": True})
+                elif fault == "catalog":
+                    table["unique_keys"].append({"columns": ["absent"], "nulls_distinct": False})
+                elif fault == "column":
+                    table["columns"].append(table["columns"][0])
+                else:
+                    window["fields"]["functions"][0].update(kind="Native", function="rownumber", arguments=[])
+                self.assertIsNone(program(raw))
+
+    def test_sort_ties_fix_only_matched_columns_and_unique_payloads(self):
+        # The sort fixes left.y. Its matched right.y must be identical.
+        # The right input has one group per y, so that fixes its SUM too.
+        raw = assign_join(partition_pair()[1])
+        root, *_, join, sort = raw["operators"]
+        sort["fields"]["order"][0]["column"] = "3"
+        root["fields"]["columns"][0]["id"] = "8"
+        lower(raw)
+        join["fields"]["join_kind"] = "Left"
+        with self.assertRaisesRegex(AdapterError, "visible result"):
+            lower(raw)
+        join["fields"]["join_kind"] = "Inner"
+        root["fields"]["columns"][0]["id"] = "1"
+        with self.assertRaisesRegex(AdapterError, "visible result"):
+            lower(raw)
+
+    def test_reduction_limits_and_payload_use_are_checked_independently(self):
+        for source, limit in ((partition_pair(function="avg")[1], 2), (decimal_pair()[1], 2**64 - 1),
+                              (decimal_pair("Decimal(22,3)")[1], 10**13)):
+            with self.subTest(limit=limit):
+                raw = assign_join(source)
+                boundary = Lowerer(raw).run(parsed=True, allow_native_context=True)
+                self.assertIsNone(native_context_requirement(boundary, limit))
+                self.assertIn("scalar carrier", native_context_requirement(boundary, limit + 1))
+                raw["operators"][-1]["fields"]["order"][0]["column"] = "2"
+                with self.assertRaisesRegex(AdapterError, "scalar carrier"):
+                    lower(raw)
+
+    def test_division_still_requires_total_operands(self):
+        from native_adapter.cbo import _total_value
+        from rbo_verifier.ir import Expr
+
+        x = Expr("column", column="x")
+        zero = Expr("literal", result_type="Int64", value=0)
+        self.assertTrue(_total_value(Expr("div", (x, zero), result_type="Int64")))
+        self.assertFalse(_total_value(Expr("div", (x, zero), result_type="Double")))
+        self.assertFalse(_total_value(Expr("div", (Expr("unwrap", (x,)), zero), result_type="Int64")))
+
+    def test_pruning_a_scalar_product_rechecks_the_downstream_reduction(self):
+        from native_adapter.window_partition import _pruned_scalars
+        from rbo_verifier.ir import NativePartitionStep, NativeWindowProgram
+
+        observed = program(partition_pair(grouped=False)[1])
+        scan, scalar, sort, result = observed.steps
+        unit = ("unit_product",)
+        self.assertEqual(_pruned_scalars((scan, scalar), (scan, unit)), (1,))
+        avg = NativePartitionStep((), (("avg", ("stored", "x", ("Int64", True)), ("Int64", True)),), None)
+        for step in (avg, program(partition_pair()[1]).steps[1], program(partition_pair(False)[0]).steps[1]):
+            with self.assertRaises(AdapterError):
+                _pruned_scalars((scan, step), (scan, unit))
+        with self.assertRaises(AdapterError):
+            _pruned_scalars((scan, scalar), (scan,))
+        pruned = NativePartitionStep((), avg.calls, None, (1,))
+        a, b = [NativeWindowProgram(observed.observation, (scan, scalar, s, sort, result)) for s in (avg, pruned)]
+        args = {"observation_snapshot": observed.observation}
+        self.assertEqual(build_transformation_pair_problem(a, b, 2, **args).proof_method,
+                         "native_scalar_product_pruning")
+        with self.assertRaisesRegex(VerificationError, "may round differently"):
+            build_transformation_pair_problem(a, b, 3, **args)
 
 
 class PartitionExpansionTest(unittest.TestCase):
