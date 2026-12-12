@@ -13,7 +13,8 @@ floating-point abstractions. Its `SAT` result is `UNKNOWN`, never a concrete
 counterexample. See the [theorem](contracts/THEOREM.md) and the single
 [assumptions card](contracts/EXTERNAL_ASSUMPTIONS.md) for the precise boundary.
 
-Start with [the semantic contract](PLAN.md), [the audit map](TRUSTED_CORE.md),
+For a code review, start with [how a verdict is justified](TRUSTED_CORE.md#review-a-logical-proof).
+For details, see [the semantic contract](PLAN.md), [the audit map](TRUSTED_CORE.md),
 [the findings and regression ledger](FINDINGS.md), or
 [the benchmark runbook](BENCHMARK_COVERAGE.md). The
 [historical archive](history/README.md) preserves the previous milestone journals;
@@ -27,7 +28,7 @@ operator inspection and counterexample traces, outside the proof-producing code.
 
 To find what changed between two optimizer builds, use the
 [revision comparison workflow](offline/README.md#compare-optimizer-revisions).
-It also runs on saved captures. See the [v2.1 results](BENCHMARK_COVERAGE.md#v21-verifier-results)
+It also runs on saved captures. See the [latest offline results](BENCHMARK_COVERAGE.md#current-offline-results)
 for the two-row coverage, remaining gaps and generated SQL cases.
 
 For a whole rule across many queries, follow the
@@ -53,16 +54,20 @@ The JSON verdict identifies the compared archives and the row cap per base
 table. `VERIFIED_BOUNDED` reports a `proof_method`. For `smt` the solver ruled
 out a mismatch in the bounded model. Other methods name the structural
 argument or reduction used. `COUNTEREXAMPLE` reports input rows in `witness`
-when the solver supplies a model. `UNKNOWN` and `UNSUPPORTED` give a reason
-and leave the rewrite open. Check the semantic mode and any input restrictions
+when the solver supplies a model. `SCHEMA_MISMATCH` identifies an incompatible
+output contract, including a change in nullability. It gives no row witness.
+`UNKNOWN` and `UNSUPPORTED` give a reason and leave the rewrite open.
+Check the semantic mode and any input restrictions
 before applying a result. A comparison covers the change between its two
 snapshots, which may contain several rule applications. A counterexample at
 one stage can disappear in a later rewrite. To check the whole logical
 result, pass the Initial archive as both the first input and the observation,
 and the last logical plan as the second input.
 
-If a scalar cardinality check leaves the verdict open, use
-[`find-scalar-input`](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
+An `UNKNOWN` with `in_domain_proof_method` proves agreement only on inputs
+where the reported model exclusions are unreachable. A scalar cardinality
+check can leave this gap even when every successful result agrees.
+Use [`find-scalar-input`](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
 on the same pair. It looks for a small input where the point of evaluation
 changes whether the two plans agree on success or error.
 Add `--paired` to look for two databases with identical scalar lookup

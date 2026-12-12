@@ -24,6 +24,79 @@ that necessarily pass through the verifier.
 Render the replacement table with `python3 benchmark_ut/render_policy.py` from
 this directory; use `--check` to check this document without writing it.
 
+## Current offline results
+
+The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
+`099dce9ab12` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+The verifier source SHA-256 was
+`e232fe1cf330fd2e1aa46184ded0c3e65b726961e5a0ec0ce0c52b4c27d44476`.
+Each adjacent comparison had a 45-second solver budget. These counts
+include unchanged stages. The changed subset counts different archive
+bytes, including metadata. Bounds apply per base table.
+
+| Captured logical comparisons | All proved at 2 rows (inputs) | Proofs at 2 rows | Changed proofs at 2 rows | Proofs at 10¹⁸ rows | Changed proofs at 10¹⁸ rows |
+|---|---:|---:|---:|---:|---:|
+| Subqueries, constant folding and JSON | 84 / 88 | 1,125 / 1,130 | 712 / 717 | 1,068 / 1,130 | 655 / 717 |
+| Aggregation | 71 / 71 | 553 / 553 | 198 / 198 | 549 / 553 | 194 / 198 |
+| Joins | 10 / 10 | 79 / 79 | 29 / 29 | 79 / 79 | 29 / 29 |
+| Generated digest calls | 44 / 44 | 330 / 330 | 83 / 83 | 330 / 330 | 83 / 83 |
+| **Combined** | **209 / 213** | **2,087 / 2,092** | **1,022 / 1,027** | **2,026 / 2,092** | **961 / 1,027** |
+
+All 213 inputs reached the verifier. At two rows every captured logical
+comparison either proved or returned a scalar domain exclusion. These
+five exclusions are Decorrelation 66 events 2 and 7, 67 event 5, and
+68 and 69 event 7. A scalar cardinality check may run for an unused
+group. Each result includes an `in_domain_proof_method` and remains
+`UNKNOWN`. See [how to review a proof](TRUSTED_CORE.md#review-a-logical-proof).
+Including post-logical events gives 3,315 proofs, six unknowns and
+22 unsupported comparisons out of 3,343.
+
+Both sweeps exited 1. Five first pruning events are missing a reliable
+before-plan on later roots of UdfConstantFold 01 and 05. These capture
+gaps are outside the table. The large bound also missed the 95% target
+for changed plans. Of the 66 open logical checks, 64 needed an unsupported
+encoding at this bound and two had scalar exclusions. Most of the gaps
+involve dependent joins. Structural proofs reason about whole operators
+without constructing 10¹⁸ rows. If their conditions fail, the explicit
+row model can exceed its construction limit.
+
+The [generated query set](#generated-query-checks) used 24 workers and
+a 10-second solver deadline at two rows. All 338 previous timeouts proved.
+Membership, grouped and correlated aggregates each gave 384/384 proofs.
+Scalar subqueries gave 288/384 proofs and 96 scalar exclusions. Outer
+joins and ordered limits each gave 352/384 proofs and 32 schema
+mismatches. In total 2,144/2,304 proved. The 64 mismatches narrow an
+optional ID to required. They need a client contract check before being
+classified as optimizer bugs. The comparison command exits 1 on this set.
+
+The [stage release](#offline-stage-release) reproduced all 4,302 reference
+records across bounds. At two rows 878/886 intermediate comparisons
+proved, five remained unknown and the TPC-DS Q6, Q14 result 2 and Q54
+success-versus-error witnesses replayed. Whole logical results gave
+385/389 proofs at two rows and 372/389 at 10¹⁸. These counts cover the
+captured plans and the [stated model](contracts/THEOREM.md). Queries
+that stopped before new RBO are outside this workload.
+
+The [mutation check](offline/README.md#test-the-verifier-with-deliberate-mistakes)
+ran separately on each adjacent suite with `--per-kind 5 --timeout-ms 30000`.
+All 26 known broken cases produced replayable witnesses and the four
+equivalent controls proved. On 56 deliberate edits to captured plans,
+37 witnesses replayed and 19 edits proved equivalent at two rows. The
+explicit row cross-check uses the same scalar encoder, so these checks
+cannot detect a scalar semantics error common to both paths.
+
+| Recorded time per logical comparison | Workers | Median | 95th percentile |
+|---|---:|---:|---:|
+| Adjacent, 2 rows | 20 | 0.470 s | 0.624 s |
+| Adjacent, 10¹⁸ rows | 18 | 0.418 s | 0.569 s |
+| Generated, 2 rows | 24 | 0.473 s | 0.892 s |
+
+The process times include Python startup and exclude capture, one-time
+cache preparation and reporting. In a separate serial check of 15 join
+comparisons on the same verifier, reusing checked bytecode lowered the
+median from 1.082 s to 0.315 s. All 15 verdicts matched. Timings depend
+on the machine and concurrent work.
+
 ## V2.1 verifier results
 
 The [revision comparison workflow](offline/README.md#compare-optimizer-revisions)
