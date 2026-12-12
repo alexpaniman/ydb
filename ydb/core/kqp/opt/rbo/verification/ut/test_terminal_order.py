@@ -3,13 +3,15 @@ import copy
 import contextlib
 import io
 import json
+from dataclasses import replace
 from itertools import permutations, product
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Project, SnapshotError, Sort, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Limit, Project, SnapshotError, Sort, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_proofs import LogicalComparison
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order import certify, logical_terminal
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, SortOrder
@@ -118,6 +120,44 @@ class OrderedSliceTest(unittest.TestCase):
         columns = tuple(Column(k, "Int64", False) for k in ("key", "payload"))
         with self.assertRaisesRegex(RelationError, "every output column"):
             ordered_slice_bag(single(Relation(columns, ())), (SortOrder("key", True, True),), 0, 1)
+
+
+class LogicalProofObservationTest(unittest.TestCase):
+    def setUp(self):
+        self.plan = _plans()[0]
+
+    def slice(self, skip=1, take=2):
+        def literal(n):
+            return Expr("literal", result_type="Uint64", nullable=False, value=n)
+
+        source = self.plan.snapshot
+        node = Limit("page", source.plan.root, literal(take), literal(skip), "undefined")
+        return ValidatedPlan(replace(source, plan=replace(
+            source.plan, nodes=(*source.plan.nodes, node), root=node.id,
+        )))
+
+    def test_only_matching_terminal_slices_lift_equal_bags(self):
+        left = self.slice()
+        for observed, expected in ((None, "sequence"), (True, "sequence"), (False, "bag")):
+            pair = LogicalComparison((left, left), 10**18, observed)
+            self.assertIsNotNone(pair.terminals)
+            self.assertIs(pair.input_order, False)
+            self.assertEqual(pair.prove_algebra().observation, expected)
+
+        for right in (self.slice(skip=2), self.slice(take=1)):
+            pair = LogicalComparison((left, right), 10**18, True)
+            self.assertIsNone(pair.prove_algebra())
+            self.assertIsNone(pair.prove_layout())
+
+    def test_bag_only_root_proof_cannot_inherit_a_terminal_order(self):
+        # Isolate the admission check from matching. The layout matcher
+        # claims only bag equality, even though its inputs have a sort.
+        with mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence.projected_observation",
+                        return_value="bag"):
+            roots = self.plan, self.plan
+            for observed in (None, True):
+                self.assertIsNone(LogicalComparison(roots, 2, observed).prove_layout())
+            self.assertEqual(LogicalComparison(roots, 2, False).prove_layout().observation, "bag")
 
 
 class TerminalOrderAdmissionTest(unittest.TestCase):

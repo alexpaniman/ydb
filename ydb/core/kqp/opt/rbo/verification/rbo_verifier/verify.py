@@ -447,7 +447,7 @@ def build_transformation_pair_problem(
                               separate_stage_choices=True, observed_order=observation_snapshot.ordered,
                               result_observation=observation_snapshot,
                               native_context_prover=native_context_prover, required_native_context=required_native_context,
-                              allow_logical_terminal=True, allow_endpoint_bag_probe=True, structural_only=structural_only)
+                              allow_logical_proofs=True, allow_endpoint_bag_probe=True, structural_only=structural_only)
     if observation_snapshot.stage_graph is not None:
         raise VerificationError("transformation-pair observation requires a logical initial snapshot")
     if observation_snapshot is before or observation_snapshot == before:
@@ -456,7 +456,7 @@ def build_transformation_pair_problem(
         return _build_problem(before, after, row_bound, timeout_ms, None, None, None,
                               boundary_observer, None, separate_stage_choices=True, allow_endpoint_bag_probe=True,
                               native_context_prover=native_context_prover, required_native_context=required_native_context,
-                              allow_logical_terminal=True, structural_only=structural_only,
+                              allow_logical_proofs=True, structural_only=structural_only,
                               observed_order=False if before.unordered_result else None)
     left, right, observation_validated = _validate_transformation(before, after, observation_snapshot, row_bound)
     before, after = left.snapshot, right.snapshot
@@ -481,7 +481,7 @@ def build_transformation_pair_problem(
         before, after, row_bound, timeout_ms, None, None, None,
         boundary_observer, None, separate_stage_choices=True, observed_order=observed_order,
         native_context_prover=native_context_prover, required_native_context=required_native_context,
-        allow_logical_terminal=True, allow_endpoint_bag_probe=True, structural_only=structural_only,
+        allow_logical_proofs=True, allow_endpoint_bag_probe=True, structural_only=structural_only,
     )
 
 
@@ -858,7 +858,7 @@ def _build_problem(
     result_observation: ResultObservation | None = None,
     allow_physical_congruence: bool = False,
     allow_terminal_order_certificate: bool = False,
-    allow_logical_terminal: bool = False,
+    allow_logical_proofs: bool = False,
     allow_endpoint_bag_probe: bool = False,
     native_context_prover: Callable[[], str | None] | None = None,
     required_native_context: str | None = None,
@@ -876,27 +876,24 @@ def _build_problem(
         if problem is None:
             raise VerificationError(f"native contexts differ: {required_native_context}")
         return problem
-    logical = None
     proof_method = None
     originals = before, after
-    original_validated = before_validated, after_validated
     if not separate_stage_choices and before.unordered_result:
         observed_order = False
     original_observed_order = observed_order
-    if allow_logical_terminal and boundary_observer is None:
-        from .terminal_order import logical_terminal
-        left, right = (logical_terminal(v, allow_offset=True) for v in original_validated)
-        if left is not None and right is not None and left.order == right.order and left.start == right.start:
-            logical = left, right
-            before_validated, after_validated = left.bag, right.bag
-            before, after = left.bag.snapshot, right.bag.snapshot
-            observed_order = False
+    no_observers = all(observer is None for observer in (
+        before_node_observer, after_node_observer, after_edge_observer, boundary_observer, comparison_observer,
+    ))
+    logical = None
+    if allow_logical_proofs and separate_stage_choices and no_observers:
+        from .logical_proofs import LogicalComparison
+        logical = LogicalComparison((before_validated, after_validated), row_bound, observed_order)
+        before_validated, after_validated = logical.inputs
+        before, after = before_validated.snapshot, after_validated.snapshot
+        observed_order = logical.input_order
+    terminals = logical.terminals if logical else None
     certificate = None
-    if (allow_terminal_order_certificate and observed_order is None
-            and all(observer is None for observer in (
-                before_node_observer, after_node_observer, after_edge_observer,
-                boundary_observer, comparison_observer,
-            ))):
+    if allow_terminal_order_certificate and observed_order is None and no_observers:
         from .terminal_order import certify
         certificate = certify(before_validated, after_validated)
         if certificate is not None:
@@ -905,114 +902,31 @@ def _build_problem(
             observed_order = False
     try:
         script = smt.Script(timeout_ms)
-        proof_order = None
-        physical_proof = False
-        logical_method = "logical_bag_congruence"
-        if allow_physical_congruence and all(observer is None for observer in (
-                before_node_observer, after_node_observer, after_edge_observer, boundary_observer, comparison_observer)):
-            from .physical_congruence import proves_endpoint
-            physical_proof = proves_endpoint(before_validated, after_validated, row_bound)
-        if (allow_logical_terminal and boundary_observer is None
-                and (logical is None or logical[0].limit == logical[1].limit)):
-            from .logical_congruence import proven_observation
-            proof_order = proven_observation(
-                before, after, before_evaluation=True, row_bound=row_bound,
-                schemas=(before_validated.schemas, after_validated.schemas), match_scalar_errors=True,
-            )
-            if proof_order is None and observed_order is False and before.stage_graph is None and after.stage_graph is None:
-                from .subquery_congruence import correlated_bag_observation
-                proof_order = correlated_bag_observation(before_validated, after_validated, row_bound)
-                if proof_order is None and (logical is None or not logical[0].start):
-                    from .projection_congruence import common_result_maps
-                    if common_result_maps(before_validated, after_validated, row_bound, logical[0].limit if logical else None):
-                        proof_order = "bag"
-            if proof_order is None and separate_stage_choices:
-                from .physical_congruence import logical_membership_observation
-                proof_order = logical_membership_observation(before_validated, after_validated, row_bound, originals)
-                logical_method = "logical_membership_scalar_congruence"
-                if proof_order is None and observed_order is False:
-                    from .subquery_congruence import checked_filter_observation
-                    proof_order = checked_filter_observation(before_validated, after_validated, row_bound, originals)
-                    logical_method = "logical_checked_filter_congruence"
-                if proof_order is None and observed_order is not True and before.semantic_mode is None:
-                    from .physical_congruence import guarded_logical_bags
-                    if (guarded_logical_bags(before_validated, after_validated, row_bound)
-                            and (observed_order is False or not analyze_validated(before_validated).logical_result_ordered())):
-                        proof_order = "bag"
-                        logical_method = "logical_bag_congruence"
-            # A separate Initial can expose sequence differences between middle
-            # plans. Bag congruence alone cannot establish that observation.
-            if observed_order is True and proof_order == "bag":
-                proof_order = None
         text_size_exclusions = {}
         scalar = ScalarEncoder(script, semantic_mode=before.semantic_mode, text_size_exclusions=text_size_exclusions)
         scalar.register_parameters(query_parameters(before))
         scalar.register_parameters(query_parameters(after))
-        if proof_order is not None or physical_proof:
-            proof_method = "physical_plan_congruence" if physical_proof else logical_method
-            problem = _certified_problem(before, row_bound, script, scalar, proof_method)
-            if physical_proof:
-                return problem
-            observation = "bag" if original_observed_order is False else ("sequence" if logical is not None else proof_order)
-            return replace(problem, observation_kind=observation, proof_method=proof_method)
+        if allow_physical_congruence and no_observers:
+            from .physical_congruence import proves_endpoint
+            if proves_endpoint(before_validated, after_validated, row_bound):
+                return _certified_problem(before, row_bound, script, scalar, "physical_plan_congruence")
+        if logical is not None and (proof := logical.prove_algebra()) is not None:
+            problem = _certified_problem(before, row_bound, script, scalar, proof.method)
+            return replace(problem, observation_kind=proof.observation)
         if native_context_prover is not None and boundary_observer is None:
             observation = ("bag" if original_observed_order is False else
-                           "sequence" if original_observed_order is True or logical is not None else "bag_and_sequence")
+                           "sequence" if original_observed_order is True or terminals is not None else "bag_and_sequence")
             problem = _native_context_problem(*originals, row_bound, timeout_ms, native_context_prover, observation)
             if problem is not None:
                 return problem
-        if (allow_logical_terminal and separate_stage_choices and boundary_observer is None
-                and comparison_observer is None and before_node_observer is None
-                and after_node_observer is None and after_edge_observer is None):
-            from .projection_congruence import projected_observation
-            method = "logical_projection_congruence"
-            observation = projected_observation(*original_validated)
-            if observation is None:
-                method = "logical_sort_limit_congruence"
-                observation = projected_observation(*original_validated, require_layout_change=False, expand_top_sort=True)
-            if observation is None:
-                from .shared_subtrees import shared_subtree_observation
-                method = "logical_shared_subtree_congruence"
-                observation = shared_subtree_observation(*original_validated, row_bound)
-            if observation is None:
-                from .subquery_congruence import grouped_boolean_observation
-                method = "logical_subquery_group_congruence"
-                observation = grouped_boolean_observation(*original_validated, row_bound)
-            if observation is None:
-                from .physical_congruence import logical_concat_observation
-                checked = logical_concat_observation(*original_validated, row_bound)
-                if checked is not None and (original_observed_order is not True or checked[0] == "sequence"):
-                    method = "logical_checked_concat_congruence"
-                    observation = checked[0]
-            if observation is None and logical is None and before.semantic_mode == BINARY64_SEMANTIC_MODE:
-                from .terminal_order import stable_average_union_observation
-                method = "logical_bag_congruence"
-                observation = stable_average_union_observation(*original_validated, row_bound)
-            if observation is not None:
-                # The certificate compares the original roots, including their
-                # ordering and LIMIT choices, even if a terminal was peeled above.
-                if original_observed_order is not None:
-                    observation = "sequence" if original_observed_order else "bag"
-                problem = _certified_problem(originals[0], row_bound, script, scalar, method)
-                return replace(problem, observation_kind=observation)
-            # Compare the bags below matching sorts only when both plans
-            # also take the same prefix. A separate anchor can require an
-            # ordered comparison of otherwise unordered middle plans.
-            if logical is None or logical[0].limit == logical[1].limit:
-                from .split_aggregate import split_aggregate_observation
-                observation = split_aggregate_observation(before_validated, after_validated, row_bound)
-                if observation is not None and (observed_order is not True or observation == "sequence"):
-                    if original_observed_order is False:
-                        observation = "bag"
-                    elif logical is not None:
-                        observation = "sequence"
-                    problem = _certified_problem(originals[0], row_bound, script, scalar, "logical_split_aggregate_congruence")
-                    return replace(problem, observation_kind=observation)
+        if logical is not None and (proof := logical.prove_layout()) is not None:
+            problem = _certified_problem(originals[0], row_bound, script, scalar, proof.method)
+            return replace(problem, observation_kind=proof.observation)
         if structural_only:
             return None
         database_bound = row_bound
-        if (allow_logical_terminal and separate_stage_choices and logical is None and observed_order is not True
-                and boundary_observer is None and (row_bound if isinstance(row_bound, int) else row_bound.default) > 1):
+        if (logical is not None and terminals is None and observed_order is not True
+                and (row_bound if isinstance(row_bound, int) else row_bound.default) > 1):
             table = _row_local_table(before)
             if table is not None and table == _row_local_table(after):
                 # Both plans distribute over bag union. A differing singleton
@@ -1049,48 +963,26 @@ def _build_problem(
             mismatch = comparison.mismatch
         else:
             mismatch = None
-            if (allow_logical_terminal and separate_stage_choices and boundary_observer is None
-                    and before.stage_graph is None and after.stage_graph is None and observed_order is False
-                    and (logical is None or logical[0].limit == logical[1].limit)
-                    and any(b.logical_guard_node is not None for b in soundness_exclusions)
-                    and not any(b.scalar_guard_side and b.logical_guard_node is None for b in soundness_exclusions)):
-                from .physical_congruence import guarded_logical_bags
-                checked = {(b.scalar_guard_side, b.logical_guard_node) for b in soundness_exclusions
-                           if b.logical_guard_node is not None}
-                if guarded_logical_bags(before_validated, after_validated, row_bound, checked):
-                    # Only the semantic disjunct on inputs outside every
-                    # exclusion is discharged. Retain the original exclusions.
-                    proof_method = "logical_guarded_congruence"
+            if logical is not None and proof_method is None and observed_order is not None:
+                proof_method = logical.in_domain_method(
+                    (before_family, after_family), soundness_exclusions, observed_order,
+                )
+                if proof_method is not None:
+                    # Discharge only the semantic disjunct. All domain
+                    # exclusions still go to the solver in _finish_problem.
                     branch = MismatchBranch(proof_method, smt.FALSE)
                     mismatch = FamilyMismatch(smt.FALSE, (branch,), (branch,))
-            if (allow_logical_terminal and separate_stage_choices and boundary_observer is None and proof_method is None and observed_order is not None
-                    and before.stage_graph is None and after.stage_graph is None
-                    and all(o.error == smt.FALSE for fam in (before_family, after_family) for o in fam.outcomes)):
-                from .logical_congruence import proven_observation
-                # Both complete evaluations above retain the type, aggregate
-                # headroom and resource checks. Domain exclusions still precede
-                # this sufficient algebraic proof in the solver protocol.
-                congruence = proven_observation(before, after)
-                if congruence == "sequence" or (congruence == "bag" and not observed_order):
-                    proof_method = "logical_bag_congruence"
-                    branch = MismatchBranch(proof_method, smt.FALSE)
-                    mismatch = FamilyMismatch(smt.FALSE, (branch,), (branch,))
-            if logical is not None and (mismatch is None or logical[0].limit != logical[1].limit):
+            if terminals is not None and mismatch is None:
                 from .terminal_order import observed_slices
-                sliced = observed_slices(logical, (before_family, after_family))
+                sliced = observed_slices(terminals, (before_family, after_family))
                 if sliced is None:
                     return _build_problem(*originals, row_bound, timeout_ms, None, None, None, None, None,
                                           separate_stage_choices=True, allow_endpoint_bag_probe=True,
                                           observed_order=original_observed_order)
                 before_family, after_family = sliced
-                # A proof about equal full bags cannot discharge different slices.
-                mismatch = proof_method = None
             if (mismatch is None and allow_endpoint_bag_probe and certificate is None
                     and (observed_order is None or (separate_stage_choices and observed_order is False))
-                    and all(observer is None for observer in (
-                        before_node_observer, after_node_observer, after_edge_observer,
-                        boundary_observer, comparison_observer,
-                    ))):
+                    and no_observers):
                 mismatch = _endpoint_bag_mismatch(before_family, after_family, scalar)
             if mismatch is None:
                 mismatch = family_mismatch(before_family, after_family, scalar, observed_order=observed_order)
@@ -1110,7 +1002,7 @@ def _build_problem(
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
     )
     if separate_stage_choices:
-        sequence = observed_order or (logical is not None and original_observed_order is not False)
+        sequence = observed_order or (terminals is not None and original_observed_order is not False)
         return replace(problem, observation_kind="sequence" if sequence else "bag",
                        proof_method=proof_method)
     return problem

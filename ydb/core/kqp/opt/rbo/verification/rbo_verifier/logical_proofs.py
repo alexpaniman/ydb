@@ -1,0 +1,193 @@
+"""Structural proofs for a pair of validated transformation snapshots.
+
+A rule may compare the actual roots, or the bags feeding a common terminal
+sort and slice. Only the latter kind of proof can use the terminal to lift
+bag equality to sequence equality. In either case check the observation of
+the original query before returning a certificate.
+
+Only prove_algebra and prove_layout can bypass row evaluation. The separate
+in_domain_method may rely on the evaluator's checks and exclusions. Its
+result can discharge only the semantic part of the SMT obligation.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from . import smt
+from .analysis import ValidatedPlan, analyze_validated
+from .bounds import RowBound
+from .ir import BINARY64_SEMANTIC_MODE
+from .terminal_order import LogicalTerminal, logical_terminal
+
+if TYPE_CHECKING:
+    from .relation import MismatchBranch, RelationFamily
+
+
+@dataclass(frozen=True, slots=True)
+class Proof:
+    method: str
+    observation: str
+
+
+@dataclass(frozen=True, slots=True)
+class LogicalComparison:
+    roots: tuple[ValidatedPlan, ValidatedPlan]
+    row_bound: RowBound
+    # None means the left root is Initial and supplies its own observation.
+    ordered: bool | None
+    terminals: tuple[LogicalTerminal, LogicalTerminal] | None = field(init=False, default=None)
+
+    def __post_init__(self):
+        left, right = (logical_terminal(v, allow_offset=True) for v in self.roots)
+        # Different upper bounds still allow an exact rank comparison in the
+        # row evaluator. They forbid lifting equality of the unsliced bags.
+        if (left is not None and right is not None
+                and left.order == right.order and left.start == right.start):
+            object.__setattr__(self, "terminals", (left, right))
+
+    @property
+    def inputs(self) -> tuple[ValidatedPlan, ValidatedPlan]:
+        if self.terminals is None:
+            return self.roots
+        left, right = self.terminals
+        return left.bag, right.bag
+
+    @property
+    def input_order(self) -> bool | None:
+        return self.ordered if self.terminals is None else False
+
+    @property
+    def same_slice(self) -> bool:
+        return self.terminals is None or self.terminals[0].limit == self.terminals[1].limit
+
+    def _root_proof(self, method: str, observation: str | None) -> Proof | None:
+        if observation not in ("bag", "sequence"):
+            return None
+        if observation == "bag":
+            if self.ordered is True:
+                return None
+            if self.ordered is None and analyze_validated(self.roots[0]).logical_result_ordered():
+                return None
+        return Proof(method, "bag" if self.ordered is False else observation)
+
+    def _input_proof(self, method: str, observation: str | None) -> Proof | None:
+        if self.terminals is None:
+            return self._root_proof(method, observation)
+        if not self.same_slice or observation not in ("bag", "sequence"):
+            return None
+        # The same bag permits exactly the same peer permutations. Applying
+        # the same interval preserves equality of the resulting languages.
+        return self._root_proof(method, "sequence")
+
+    def prove_algebra(self) -> Proof | None:
+        """Check equality of the inputs before attempting native identity."""
+        if not self.same_slice:
+            return None
+
+        from .logical_congruence import proven_observation
+        left, right = self.inputs
+        before, after = left.snapshot, right.snapshot
+        bound = self.row_bound
+        result = proven_observation(
+            before, after, before_evaluation=True, row_bound=bound,
+            schemas=(left.schemas, right.schemas), match_scalar_errors=True,
+        )
+        if result is not None:
+            return self._input_proof("logical_bag_congruence", result)
+
+        if self.input_order is False and before.stage_graph is None and after.stage_graph is None:
+            from .subquery_congruence import correlated_bag_observation
+            if correlated_bag_observation(left, right, bound) is not None:
+                return self._input_proof("logical_bag_congruence", "bag")
+            if self.terminals is None or not self.terminals[0].start:
+                from .projection_congruence import common_result_maps
+                limit = self.terminals[0].limit if self.terminals else None
+                if common_result_maps(left, right, bound, limit):
+                    return self._input_proof("logical_bag_congruence", "bag")
+
+        # Scalar errors may be hidden by an enclosing LIMIT. Check demand
+        # against the original plans even when proving the inputs as bags.
+        from .physical_congruence import guarded_logical_bags, logical_membership_observation
+        originals = self.roots[0].snapshot, self.roots[1].snapshot
+        result = logical_membership_observation(left, right, bound, originals)
+        if result is not None:
+            return self._input_proof("logical_membership_scalar_congruence", result)
+        if self.input_order is False:
+            from .subquery_congruence import checked_filter_observation
+            result = checked_filter_observation(left, right, bound, originals)
+            if result is not None:
+                return self._input_proof("logical_checked_filter_congruence", result)
+        if (self.input_order is not True and before.semantic_mode is None
+                and guarded_logical_bags(left, right, bound)):
+            return self._input_proof("logical_bag_congruence", "bag")
+        return None
+
+    def prove_layout(self) -> Proof | None:
+        """Check whole-plan transformations, then try independent aggregate arms."""
+        from .projection_congruence import projected_observation
+        roots, bound = self.roots, self.row_bound
+        result = projected_observation(*roots)
+        if result is not None:
+            return self._root_proof("logical_projection_congruence", result)
+        result = projected_observation(*roots, require_layout_change=False, expand_top_sort=True)
+        if result is not None:
+            return self._root_proof("logical_sort_limit_congruence", result)
+
+        from .shared_subtrees import shared_subtree_observation
+        result = shared_subtree_observation(*roots, bound)
+        if result is not None:
+            return self._root_proof("logical_shared_subtree_congruence", result)
+
+        from .subquery_congruence import grouped_boolean_observation
+        result = grouped_boolean_observation(*roots, bound)
+        if result is not None:
+            return self._root_proof("logical_subquery_group_congruence", result)
+
+        from .physical_congruence import logical_concat_observation
+        checked = logical_concat_observation(*roots, bound)
+        if checked is not None:
+            return self._root_proof("logical_checked_concat_congruence", checked[0])
+        if self.terminals is None and roots[0].snapshot.semantic_mode == BINARY64_SEMANTIC_MODE:
+            from .terminal_order import stable_average_union_observation
+            result = stable_average_union_observation(*roots, bound)
+            if result is not None:
+                return self._root_proof("logical_bag_congruence", result)
+
+        if not self.same_slice:
+            return None
+        from .split_aggregate import split_aggregate_observation
+        result = split_aggregate_observation(*self.inputs, bound)
+        return self._input_proof("logical_split_aggregate_congruence", result)
+
+    def in_domain_method(
+        self,
+        families: tuple[RelationFamily, RelationFamily],
+        exclusions: list[MismatchBranch],
+        ordered: bool,
+    ) -> str | None:
+        """Return a method only for the already evaluated, in-domain inputs.
+
+        A nested scalar guard depends on its invocation. A checked logical
+        producer can be used as a premise only if every scalar exclusion
+        still refers to the original unconditional check.
+        """
+        left, right = self.inputs
+        if not self.same_slice or left.snapshot.stage_graph is not None or right.snapshot.stage_graph is not None:
+            return None
+        checked = {(b.scalar_guard_side, b.logical_guard_node) for b in exclusions if b.logical_guard_node is not None}
+        if not ordered and checked and all(not b.scalar_guard_side or b.logical_guard_node is not None for b in exclusions):
+            from .physical_congruence import guarded_logical_bags
+            if guarded_logical_bags(left, right, self.row_bound, checked):
+                return "logical_guarded_congruence"
+
+        # The complete evaluations retain the type, aggregate headroom and
+        # resource checks. The algebra alone cannot discharge query errors.
+        if any(o.error != smt.FALSE for family in families for o in family.outcomes):
+            return None
+        from .logical_congruence import proven_observation
+        result = proven_observation(left.snapshot, right.snapshot)
+        if result == "sequence" or (result == "bag" and not ordered):
+            return "logical_bag_congruence"
+        return None
