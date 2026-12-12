@@ -10,13 +10,14 @@ from . import smt, verify
 from .bounds import bound_json
 from .bundle import verify_logical_aggregate_inputs
 from .integral_average import group_profile, integral_average_input
-from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Join, Project, Scan, plan_node_inputs, query_parameters
+from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Join, Project, Scan, Snapshot, plan_node_inputs, query_parameters
 from .relation import Database, Evaluator, MismatchBranch
 from .scalar import Encoder
 
 
 def applicable(before, after):
-    return (before.semantic_mode == BINARY64_SEMANTIC_MODE and before.stage_graph is None
+    return (isinstance(before, Snapshot) and isinstance(after, Snapshot)
+            and before.semantic_mode == BINARY64_SEMANTIC_MODE and before.stage_graph is None
             and after.stage_graph is None and not before.plan.subplans
             and any(integral_average_input(t) and t.state.source_type in {"Int64", "Uint64"}
                     for g in before.plan.nodes if isinstance(g, Aggregate) and g.phase == "undefined"

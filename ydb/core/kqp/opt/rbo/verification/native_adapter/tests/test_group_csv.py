@@ -217,6 +217,18 @@ class LogicalAggregateInputsTest(unittest.TestCase):
             search.assert_not_called()
             self.assertIn("(check-sat)", path.read_text())
 
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
+    def test_rounding_search_defers_to_a_proof_chain_and_survives_a_failed_link(self):
+        args = [*self.args, "--via", "anchor", "--rows", "10", "--solver", os.environ["RBO_Z3"]]
+        with patch("rbo_verifier.cli._chain_proof", return_value=(0, {"status": "VERIFIED_BOUNDED"})) as chain, \
+                patch("rbo_verifier.average_probe.check", side_effect=AssertionError("solver ran before chain")):
+            self.check("verify", *args, status="VERIFIED_BOUNDED")
+        chain.assert_called_once()
+        report = self.check("verify", *args, status="UNKNOWN")
+        self.assertEqual(report["chain_stopped"]["link"], 1)
+        self.assertEqual(report["rounding_example"]["side"], "before")
+        self.assertNotIn("proof_chain", report)
+
     def test_mismatched_join_order_and_limit_are_not_covered(self):
         for changed in (replace(self.join, keys=(JoinKey("v", "ik"),)),
                         replace(self.sort, limit=replace(self.sort.limit, value=1)),

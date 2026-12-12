@@ -460,7 +460,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             if builder in (build_problem, build_bundle_problem) and observer is None and options.emit_smt is None:
                 observation_options["use_physical_congruence"] = True
             problem = probe = None
-            if (native_loader is not None and options.diagnostic_transformation_pair and not options.via
+            if (native_loader is not None and options.diagnostic_transformation_pair
                     and observer is None and options.emit_smt is None and options.rows >= 2
                     and solver_ms >= 1000 and "required_native_context" not in observation_options):
                 from . import average_probe
@@ -483,12 +483,29 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             remaining = options.construction_timeout_ms
             if remaining is not None:
                 remaining = max(1, remaining - int(1000 * (time.monotonic() - started)))
+        # Try the supplied links before either solver query. A failed link
+        # need not distinguish the endpoints, so keep the direct problem.
+        chain_failure = None
+        if check_link is not None and (probe is not None or problem.proof_method is None):
+            mode = before.semantic_mode if probe is not None else problem.semantic_mode
+            kind = probe.observation if probe is not None else problem.observation_kind
+            domain = _scoped({**bound_json(bound), "task_bound": TASKS, "semantic_mode": mode},
+                             comparison_scope, observation_metadata)
+            if kind is not None:
+                domain["observation_kind"] = kind
+            code, chain = _chain_proof(options, domain, native_loader, check_link)
+            if code == 0:
+                return code, chain
+            chain_failure = chain["chain_stopped"]
+        if probe is not None:
             probe_start = time.monotonic()
             try:
                 example = average_probe.check(probe, options.solver, bound, min(3000, solver_ms // 3))
             except VerificationError:
                 example = None  # An unrepresentable model cannot serve as evidence.
             if example is not None:
+                if chain_failure is not None:
+                    example["chain_stopped"] = chain_failure
                 return 2, _scoped(example, comparison_scope, observation_metadata)
             probe = None
             solver_ms = max(1, solver_ms - int(1000 * (time.monotonic() - probe_start)))
@@ -513,18 +530,6 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 comparison_scope, observation_metadata,
             )
             return 0, verdict
-        # A general endpoint query can spend its entire budget rediscovering
-        # equalities already certified by a handful of local rewrites. Try
-        # those links outside the endpoint construction timer. Keep the built
-        # problem for a direct check if any link fails, even on a local witness.
-        chain_failure = None
-        if check_link is not None and problem.proof_method is None:
-            domain = _scoped({**bound_json(bound), "task_bound": TASKS,
-                              "semantic_mode": problem.semantic_mode}, comparison_scope, observation_metadata)
-            code, chain = _chain_proof(options, domain, native_loader, check_link)
-            if code == 0:
-                return code, chain
-            chain_failure = chain["chain_stopped"]
         result = solve(problem, options.solver, bound, solver_ms)
         if result.status == "UNKNOWN" and problem.proof_method == "logical_guarded_congruence":
             observation_metadata.pop("proof_method", None)
