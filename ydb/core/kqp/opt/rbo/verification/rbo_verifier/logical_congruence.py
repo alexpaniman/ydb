@@ -615,7 +615,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
                group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
                concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False,
-               formal_bindings=None, padding_filters=()):
+               formal_bindings=None, padding_filters=(), joint_reductions=None):
     if snapshot.stage_graph is not None:
         raise _OutsideAlgebra
     if fold_partition_joins:
@@ -1972,6 +1972,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 source = replace(source, max_rows=product_bound(source))
             keys = frozenset(source.columns[key] for key in node.keys)
             rejected = None
+            scheduled = joint_reductions is not None and any(
+                integral_average_input(t) or integral_deviation_input(t) for t in node.aggregates)
             if before_evaluation:
                 assumed_maximum = None
                 if group_limits is not None or moment_inputs is not None:
@@ -2012,6 +2014,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                 group_constants = set(keys)
                 for t in node.aggregates:
                     value = source.columns[t.input]
+                    if scheduled and (integral_average_input(t) or integral_deviation_input(t)):
+                        continue
                     if (moment_inputs is not None and (integral_average_input(t) or include_deviation and integral_deviation_input(t))
                             and (shape, value, t.function, t.state.source_type) in moment_inputs):
                         continue
@@ -2109,13 +2113,28 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                             if stable_variance_domain(allowed, copies, maximum):
                                 continue
                     raise _OutsideAlgebra
-            # A comparison on grouping keys accepts or discards the entire
-            # group, including its NULL members. A keyless aggregate always
-            # produces a row, so no input predicate moves across it.
-            domain, moved = separate_field_predicates(source.bag(), keys.intersection(equality_types))
-            # Only identify two uses of the relaxed aggregate when both
-            # endpoint paths independently established that every group fails HAVING.
-            group = intern(("filtered group" if rejected else "group", domain, keys))
+            if scheduled:
+                # All lanes see the same row at each visit. Keep the complete
+                # unlifted input bag, with every field bound to the same
+                # factor occurrences. Identical lanes share all state updates.
+                def field(name):
+                    info = schemas[node.input][name]
+                    return source.columns[name], info.type, info.nullable
+
+                domain, moved = source.bag(), ()
+                lanes = tuple((replace(t, input="", output=""), field(t.input)) for t in node.aggregates)
+                group = intern(("scheduled group", domain, tuple(map(field, node.keys)), frozenset(lanes)))
+                if group in joint_reductions:
+                    raise _OutsideAlgebra
+                joint_reductions[group] = node.id, lanes
+            else:
+                # A comparison on grouping keys accepts or discards the entire
+                # group, including its NULL members. A keyless aggregate always
+                # produces a row, so no input predicate moves across it.
+                domain, moved = separate_field_predicates(source.bag(), keys.intersection(equality_types))
+                # Only identify two uses of the relaxed aggregate when both
+                # endpoint paths independently established that every group fails HAVING.
+                group = intern(("filtered group" if rejected else "group", domain, keys))
 
             def group_key(name):
                 value = source.columns[name]
@@ -2260,6 +2279,69 @@ def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_colum
                           checked_columns=checked_columns, group_columns=group_columns)
     except _OutsideAlgebra:
         return None
+
+
+def joint_reduction_observation(left, right, row_bound):
+    """Conditional outcome equality under matching logical reduction schedules.
+
+    Map each occurrence of a complete key/argument tuple to its counterpart.
+    Either side's joint visits, flushes and merges then induce the same states
+    on the other. Compare all consumers under that one choice per site. This
+    does not establish agreement between independently selected schedules.
+    """
+    from .ir import BINARY64_SEMANTIC_MODE
+
+    sites = []
+    for side in (left, right):
+        snapshot = side.snapshot
+        if snapshot.semantic_mode != BINARY64_SEMANTIC_MODE or snapshot.plan.subplans:
+            return None
+        nodes = snapshot.plan.node_map()
+        if any(isinstance(n, Project) and n.logical_window for n in nodes.values()):
+            return None
+        groups = [n for n in nodes.values() if isinstance(n, Aggregate)]
+        if (not groups or any(n.phase != "undefined" or n.distinct_all
+                              or any(t.distinct or t.unwrap for t in n.aggregates)
+                              or not any(integral_average_input(t) or integral_deviation_input(t) for t in n.aggregates)
+                              for n in groups)):
+            return None
+        # A scheduled value must never feed another reduction. In particular
+        # a nested site cannot acquire an assumed deterministic input.
+        ids = {n.id for n in groups}
+        if any(ids.intersection(_plan_descendants(nodes, n.input)) for n in groups):
+            return None
+        sites.append(ids)
+
+    labels = _scan_labels(left.snapshot, right.snapshot)
+    for pair in ((labels, (None, None)) if labels[0] else ((None, None),)):
+        identifiers = {}
+
+        def intern(key):
+            return identifiers.setdefault(key, len(identifiers))
+
+        a, b = {}, {}
+        try:
+            first, second = (
+                _signature(side.snapshot, intern, before_evaluation=True, row_bound=row_bound,
+                           schemas=side.schemas, preserve_scan_order=False, scan_labels=names,
+                           joint_reductions=matched)
+                for side, names, matched in zip((left, right), pair, (a, b))
+            )
+        except _OutsideAlgebra:
+            continue
+        if first != second or a.keys() != b.keys():
+            continue
+        # A shared group feeding a self-join has one result for all uses.
+        # Check a bijection of sites, and the same lane alignment at each
+        # use. Only single-use sites may reorder or deduplicate traits.
+        uses = Counter((a[k][0], b[k][0]) for k in a)
+        if (len(uses) != len(sites[0]) or len(uses) != len(sites[1])
+                or {x for x, _ in uses} != sites[0] or {y for _, y in uses} != sites[1]
+                or any(uses[a[k][0], b[k][0]] > 1 and a[k][1] != b[k][1] for k in a)):
+            continue
+        return ("sequence" if first[-2] is not None else "bag",
+                [{"before": x, "after": y, "uses": n} for (x, y), n in uses.items()])
+    return None
 
 
 def proven_observation(before, after, *, before_evaluation=False, row_bound=decimal.INF,

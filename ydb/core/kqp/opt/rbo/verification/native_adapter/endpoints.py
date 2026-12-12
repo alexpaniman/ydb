@@ -64,10 +64,16 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
 
     group_rows = command == "verify-group-bound"
     moments = command in {"verify-avg-inputs", "verify-moment-inputs"}
-    parser = argparse.ArgumentParser(description="Check a rewrite subject to the reported input conditions")
-    parser.add_argument("--capture", type=Path, required=not (group_rows or moments), help="complete Final capture manifest")
+    schedules = command == "verify-reduction-schedules"
+    parser = argparse.ArgumentParser(description=(
+        "Compare possible logical results assuming the same joint reduction schedules on matched input tuples."
+        if schedules else "Check a rewrite subject to the reported input conditions"))
+    if schedules:
+        parser.set_defaults(capture=None)
+    else:
+        parser.add_argument("--capture", type=Path, required=not (group_rows or moments), help="complete Final capture manifest")
     parser.add_argument("--rows", type=int, default=2)
-    if group_rows or moments:
+    if group_rows or moments or schedules:
         parser.add_argument("before", nargs="?", type=Path, help="logical before archive defining the aggregate inputs")
         parser.add_argument("after", nargs="?", type=Path, help="logical after archive")
         parser.add_argument("--observation", type=Path, help="original logical Initial archive required for a pair")
@@ -97,6 +103,13 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
     elif command == "verify-moment-inputs":
         report = {"scope": scope + "moment_inputs", "input_conditions": {
             "avg": AVG_INPUT_CONDITION, "stddev_samp": DEVIATION_INPUT_CONDITION}}
+    elif schedules:
+        report = {"scope": "logical_pair_with_matching_reduction_schedules",
+                  "schedule_condition": "joint_reduction_schedules_v1",
+                  "assumption": "Both plans allow the same joint visits, flushes and merges on matched input tuples. "
+                                "All traits share each visit and use deterministic state transitions. "
+                                "All consumers share a site's result.",
+                  "claim": "Equality of possible results. Independent runs can round differently."}
     elif command == "verify-concat-inputs":
         report = {"scope": "buffered_results_with_initial_concat_inputs", "input_condition": "concat_row_bytes_v1"}
     else:
@@ -107,7 +120,8 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
         if logical:
             report["comparison_scope"] = "OPTIMIZER_TRANSFORMATION_PAIR"
             if not (options.before and options.after and options.observation):
-                raise ValueError("supply --capture or both logical archives and --observation INITIAL")
+                raise ValueError("supply both logical archives and --observation INITIAL" if schedules else
+                                 "supply --capture or both logical archives and --observation INITIAL")
         elif (group_rows or moments) and (options.before or options.after or options.observation):
             raise ValueError("--capture cannot be combined with logical archives or --observation")
         if command == "verify-concat-inputs" and options.csv_size_only and not options.source_utf8_csv:
@@ -139,7 +153,18 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                     caps[table] = min(caps.get(table, bound.default), sum(p.stat().st_size for p in paths))
                 bound = replace(bound, caps=caps)
             report.update(bound_json(bound))
-            if logical:
+            if schedules:
+                from rbo_verifier.bundle import verify_logical_reduction_schedules
+                sites, kind, mode = verify_logical_reduction_schedules(before, after, observation, bound)
+                if mode is not None:
+                    report["input_semantic_mode"] = mode
+                if sites:
+                    report["matched_reductions"] = sites
+                else:
+                    report["reason"] = f"could not match joint reduction inputs, sharing and {kind} observations"
+                slots = [{"proved": bool(sites)}]
+                premise = None
+            elif logical:
                 from rbo_verifier.bundle import verify_logical_aggregate_inputs
                 deviation = command == "verify-moment-inputs"
                 proved, inputs, kind, mode = verify_logical_aggregate_inputs(
@@ -215,7 +240,8 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
     except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
         report.update(status="UNKNOWN", reason=str(error))
     if logical and report["status"] != "UNKNOWN":
-        report.update(proof_method="logical_bag_congruence", observation_kind=kind)
+        report.update(proof_method="joint_reduction_congruence" if schedules else "logical_bag_congruence",
+                      observation_kind=kind)
     print(json.dumps(report, sort_keys=True))
     return 0 if report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL", "VERIFIED_BOUNDED_FOR_SOURCE_CSV",
                                      "VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS"} else 2
