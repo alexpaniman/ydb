@@ -148,6 +148,17 @@ compares the full signatures again under that bijection. If the optimizer
 inlines a shared subtree, surviving aliases in its first copy can suggest
 labels for subsequent copies. The verifier composes ordered column renames
 once and reuses their field mapping. Each visit still binds an independent row.
+
+The [shared subtree proof](rbo_verifier/shared_subtrees.py) follows
+each copy to its consumers and checks whether a different visitation
+order can affect a reduction. A scalar count check outside the copied
+nodes returns its direct input whenever it succeeds. To bound successful
+reductions, the verifier can use that value on every input, including
+inputs on which the check could fail. This calculation proves only
+arithmetic headroom and order independence. The expansion keeps the
+original checks, and projection congruence must independently match
+their inputs, evaluation sites and uses on the other plan.
+
 Ordinary equalities
 between integers or strings of the same type can share a spanning tree since
 every participating value must be present for the conjunction to be TRUE.
