@@ -34,6 +34,9 @@ as sequences. If both executions fail, their rows are immaterial.
 The [concrete comparison tests](ut/test_observation.py) check every
 pair of two-slot results over absent, NULL, 0 and 1 against Python
 counts and tuples, including reversed ordinals and packed prefixes.
+They also enumerate pairs of subsets of four successful results and
+one error. Each test checks the canonical mismatch and every available
+exact decomposition against the expected result sets.
 
 `language_mismatch` uses that matrix to ask whether an execution has
 no matching response, in either direction. It also checks that each

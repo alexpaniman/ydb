@@ -27,9 +27,9 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`dd74a11ee0a` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`5e060ad6b8b` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`be5340c3eabd9c0a783c3b60b2bc021e3b0bce11072256eaf09dc6bc85b4aed4`.
+`13e9be45027ec0076c76833f15a4cf56b86a16da3e12f63636a47ec360cec41a`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -48,8 +48,8 @@ All 213 inputs reached the verifier. At two rows every captured logical
 comparison either proved or returned a scalar domain exclusion. These
 four exclusions are Decorrelation 66 event 2, 67 event 5, and
 68 and 69 event 7. A scalar cardinality check may run for an unused
-group. Each result includes a `guard_example` and an `in_domain_proof_method` and remains
-`UNKNOWN`. See [how to review a proof](TRUSTED_CORE.md#review-a-logical-proof).
+group. Each `UNKNOWN` result includes a `guard_example` and an
+`in_domain_proof_method`. See [how to review a proof](TRUSTED_CORE.md#review-a-logical-proof).
 Including post-logical events gives **3,331 / 3,343** proofs at two rows
 with five unknowns and seven unsupported comparisons. At 10¹⁸ rows the
 combined result is **3,327 / 3,343** with eight unknowns and eight unsupported.
@@ -201,9 +201,9 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.416 s | 0.724 s |
-| Adjacent, 10¹⁸ rows | 20 | 0.415 s | 0.683 s |
-| Generated, 2 rows | 20 | 0.520 s | 0.705 s |
+| Adjacent, 2 rows | 20 | 0.415 s | 0.698 s |
+| Adjacent, 10¹⁸ rows | 20 | 0.414 s | 0.655 s |
+| Generated, 2 rows | 20 | 0.521 s | 0.701 s |
 
 The sweeps ran alongside other tests and compilation. The process times
 include Python startup and exclude capture, one-time cache preparation
@@ -216,6 +216,13 @@ joins. All 30 changed from SMT to structural proofs. Median time fell
 from 0.806 s to 0.613 s and total time from 26.03 s to 21.09 s.
 This sample measures cases affected by the new rules. Timings depend
 on the machine and concurrent work.
+
+To check the [separation of observation equality from solver shortcuts](TRUSTED_CORE.md#following-an-explicit-comparison),
+the same inputs ran at `dd74a11ee0a` and `5e060ad6b8b`. All 15,596 JSON
+verdicts matched field by field, including the examples and witnesses.
+This covers 4,302 release records, 3,343 adjacent comparisons at two
+bounds and 2,304 generated pairs at two bounds. The extra assumption
+checks and mutation runs also matched.
 
 ### Later roots without an adjacent capture
 
