@@ -109,6 +109,41 @@ class CardinalityProjectionValidationTest(unittest.TestCase):
 
 class CardinalityProjectionObligationTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_matched_lookup_fails_even_if_the_filter_drops_the_row(self):
+        def lookup(guarded, *, empty=False):
+            raw = _snapshot()
+            nodes = raw["plan"]["nodes"]
+            common = dict(distinct=False, unwrap=False, nullable=False)
+            nodes[1].update(input="grouped", ordered=False)
+            nodes[1]["columns"][0].update(expression=_column("minimum"))
+            if not guarded:
+                del nodes[1]["columns"][0]["require_at_most_one"]
+            nodes[1]["columns"].extend(dict(output=k, expression=_column(k)) for k in ("v", "n"))
+            nodes.insert(1, dict(id="grouped", op="aggregate", phase="undefined", distinct_all=False,
+                input="scan", keys=["v"], aggregates=[
+                    dict(common, function="count", input="w", output="n", type="Uint64"),
+                    dict(common, function="min", input="w", output="minimum", type="Int32")]))
+            nodes.append(dict(id="probe", op="scan", table="T", columns=[dict(source="v", output="x")]))
+            if empty:
+                nodes.append(dict(id="empty", op="filter", input="probe", predicate=_literal("Bool", False)))
+            nodes.append(dict(id="match", op="join", kind="left", left="empty" if empty else "probe",
+                              right="project", keys=[dict(left="x", right="v")], predicate=_literal("Bool", True)))
+            nodes.append(dict(id="consume", op="filter", input="match",
+                              predicate=dict(kind="gt", left=_column("x"), right=_column("result"))))
+            raw["plan"].update(root="consume", output=["x"])
+            return parse_snapshot(raw)
+
+        for empty, expected in ((False, "COUNTEREXAMPLE"), (True, "UNKNOWN")):
+            left, right = (lookup(g, empty=empty) for g in (False, True))
+            problem = verify.build_transformation_pair_problem(left, right, 2, observation_snapshot=left,
+                                                               boundary_observer=lambda *_: None)
+            result = verify.solve(problem, SOLVER, 2, 3000)
+            self.assertEqual(result.status, expected)
+            if not empty:
+                first, second = result.witness["T"]
+                self.assertEqual(first["v"], second["v"])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_search_requires_initial_success_and_excludes_other_domain_failures(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import build_scalar_guard_search
         left = _snapshot()
