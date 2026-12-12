@@ -145,7 +145,12 @@ def _copyable_nodes(context, bound, duplicates, work_limit):
                 continue  # A fresh sort admits every ordering of its peers.
             if isinstance(n, Aggregate) and not n.keys and stable_group(parent):
                 continue  # A single group has no output visitation to preserve.
-            if not (rowwise(n) or parent in inert or isinstance(n, UnionAll) and not n.ordered
+            # RANK counts strictly preceding occurrences in the partition.
+            # Reordering peers cannot change it. ROW_NUMBER or an ordered
+            # aggregate in the same window would invalidate this argument.
+            rank_only = (isinstance(n, Project) and n.logical_window
+                         and all(c.expression.kind in {"column", "window_rank"} for c in n.columns))
+            if not (rowwise(n) or rank_only or parent in inert or isinstance(n, UnionAll) and not n.ordered
                     or isinstance(n, Aggregate) and stable_group(parent)):
                 return False
             if not bag_observed(parent):
