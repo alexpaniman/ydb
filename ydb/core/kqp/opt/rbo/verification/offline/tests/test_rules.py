@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -18,6 +19,35 @@ PROVENANCE = {"export_kind": "synthetic", "description": "illustrative rule even
 
 
 class RuleTest(unittest.TestCase):
+    def test_sweep_cache_rechecks_source_even_when_size_and_time_match(self):
+        from offline.cached_native import command, sweep_cache
+
+        with sweep_cache(8) as cache:
+            # Run the same command against a tiny adapter. Prepare it in a
+            # separate prefix to exercise the real cache writer.
+            entry = self.root / "native_adapter"
+            entry.mkdir()
+            (entry / "__init__.py").write_text("")
+            module = entry / "cli.py"
+            module.write_text("def main(): print('old')\n")
+            stat = module.stat()
+            root = Path(__file__).resolve().parents[2]
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (self.root.resolve(), root)))}
+            prefix = cache / "fixture"
+
+            def invoke(*args):
+                return subprocess.check_output([*command(prefix), *args], cwd=self.root, env=env, text=True)
+
+            invoke("--prepare")
+            pyc, = [p for p in prefix.rglob("cli.*.pyc") if str(self.root.resolve()) in str(p)]
+            self.assertEqual(int.from_bytes(pyc.read_bytes()[4:8], "little"), 3)
+            self.assertEqual(invoke(), "old\n")
+            module.write_text("def main(): print('new')\n")
+            os.utime(module, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertEqual(invoke(), "new\n")
+        self.assertFalse(cache.exists())
+        self.assertEqual(invoke(), "new\n")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

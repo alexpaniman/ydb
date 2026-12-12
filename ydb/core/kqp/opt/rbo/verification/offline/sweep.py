@@ -5,16 +5,17 @@ from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
 
+from .cached_native import sweep_cache
 from .corpus import OfflineError, atomic_json, load_corpus, read_json
 from .rules import report
 from .runner import run_corpus
 
 
 def _run(job):
-    root, output, solver, limits, cpu, shard = job
+    root, output, solver, limits, cpu, shard, cache = job
     os.sched_setaffinity(0, {cpu})
     run_corpus(root, output, solver, limits=limits, verifier_root=Path(__file__).resolve().parents[1],
-               search_scalar_witness=True, shard=shard)
+               search_scalar_witness=True, shard=shard, _sweep_cache=cache)
 
 
 def _coverage(counts):
@@ -48,11 +49,11 @@ def sweep(corpora, output, solver, limits, workers, minimum):
     all_events, logical, changed = Counter(), Counter(), Counter()
     summaries = {}
     settings = None
-    with ProcessPoolExecutor(max_workers=workers) as pool:
+    with sweep_cache(len(seen)) as cache, ProcessPoolExecutor(max_workers=workers) as pool:
         for root, (n, info) in plans.items():
             folder = output / root.name
             runs = [folder / f"part-{i:03d}" for i in range(n)]
-            jobs = [(root, path, solver, limits, cpus[i], f"{i}/{n}") for i, path in enumerate(runs)]
+            jobs = [(root, path, solver, limits, cpus[i], f"{i}/{n}", cache) for i, path in enumerate(runs)]
             list(pool.map(_run, jobs))
             summary = report(root, runs)
             if summary["not_run"] or (settings is not None and settings != summary["settings"]):
