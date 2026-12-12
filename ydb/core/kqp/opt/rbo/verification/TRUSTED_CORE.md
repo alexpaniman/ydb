@@ -110,16 +110,51 @@ An unmatched result must be possible on one side and impossible on the other.
 
 For example, if both plans can return either `a` or `b` on tied inputs,
 comparing an execution that returns `a` to one that returns `b` finds a
-difference. Both sets are still equal. This distinction governs the two
+difference. Both sets are still equal. This distinction governs the
 solver paths in [outcomes.py](rbo_verifier/outcomes.py).
 
 * With a single symbolic outcome per side and a deterministic plan on at
   least one side, both sets agree exactly when both are nonempty and every
   enabled pair agrees. The verifier can split those three checks.
-* When both have choices, that test is sufficient. Every check must return
-  UNSAT. Otherwise the ordinary model falls back to exact containment under
-  the remaining deadline. The explicit binary64 row comparison retains
-  its stronger all-schedules requirement throughout.
+* When both have choices, that test is sufficient. The ordinary model
+  can also match choices as described below. The explicit binary64 row
+  comparison retains its stronger all-schedules requirement throughout.
+
+### Checking a proposed ordering
+
+The [ordinal proof](rbo_verifier/ordinal_proof.py) suggests breaking sort
+ties by input slot. This gives one candidate vector of ordinals. Z3 must
+prove that substituting it into the original enabled predicate satisfies
+every guard and range for every legal input. Simultaneous substitution
+matters. Assuming equations such as `rank = rank + 1` could make the
+premises inconsistent and hide an empty language.
+
+One possible ordering only proves existence. The remaining check must
+cover all choices, including ties that change a LIMIT result.
+
+* With a deterministic side, check that it can execute and that every
+  enabled pair agrees.
+* With two equal-length vectors of distinct, disjoint choice symbols
+  and matching bounds, rename each right symbol to the corresponding
+  left symbol. This is a bijection on assignments. Z3 must prove that
+  enabledness agrees on **every** assignment and that enabled pairs give
+  the same status and, on success, the same result. Both inclusions
+  follow. The left candidate supplies an execution on both sides.
+
+For two ordered outputs Z3 may prove equality slot by slot. Present
+slots must coincide and have equal ordinals and null-safe equal values.
+The check also requires distinct ordinals among present left slots.
+Every present slot then has the same predecessors on both sides, so
+removing gaps gives the same sequence. [Schedule tests](ut/test_schedule_proofs.py)
+check this implication with arbitrary symbolic ordinals and compare
+the fast and exact verdicts for all pairs of binary languages.
+
+All sufficient checks must return UNSAT. A failed guess, a different
+pairing or a solver timeout leaves the original language comparison
+available under the remaining deadline. Only an exact check can supply
+a counterexample.
+
+### Structural proofs and binary64
 
 A structural proof can use a bijection of choices. The [pair builder](rbo_verifier/verify.py)
 records when a proof method or a common terminal sort supplies this step.
@@ -234,6 +269,7 @@ unchanged; the proof still must rule them out. Counterexample output includes a
 | [aggregate.py](rbo_verifier/aggregate.py), [window.py](rbo_verifier/window.py) | Typed group reductions and task-local window values over admitted presences, values, and ordinals; grouping, routing, choices, and provenance stay with their callers. |
 | [value_transport.py](rbo_verifier/value_transport.py), [stages.py](rbo_verifier/stages.py) | Explicit scalar/physical-state/proof-hint transport, task execution, routing, locality, and occurrence/certificate propagation. |
 | [sort_strategy.py](rbo_verifier/sort_strategy.py) | Pure cost/certificate-based encoding selection; choosing an encoding still affects the trusted proof path. |
+| [ordinal_proof.py](rbo_verifier/ordinal_proof.py), [outcomes.py](rbo_verifier/outcomes.py) | Candidate execution checks, slot alignment, choice correspondence and comparison of outcome languages. |
 | [sort_network.py](rbo_verifier/sort_network.py), [smt.py](rbo_verifier/smt.py) | Exact network topology, typed owned terms, binder hygiene, structural sharing, and SMT serialization. |
 | [verify.py](rbo_verifier/verify.py), [bundle.py](rbo_verifier/bundle.py) | Shared database, joint buffered result slots, explicit comparison mode, model-domain observation, exact solver portfolio, one-deadline status interpretation, and witness extraction. |
 
