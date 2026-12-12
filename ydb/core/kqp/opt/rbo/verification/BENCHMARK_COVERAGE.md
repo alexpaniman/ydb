@@ -27,9 +27,9 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`a9300133629` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`962c7cb109b` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`d48559ccf6b00bcc371a64c39e9246619dd118a4498c4d0ff40d3b0574c33869`.
+`fb97da8e4e5ea2a0eaf02904b87f4f88891dde4cf508d8987055267e023beea7`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -85,7 +85,7 @@ Use `verify-avg-inputs` to see the required stable means, or add
 `/Root/t1.b` for query 10 or `/Root/t1.c` for query 62. These conditions
 are absent from the unrestricted totals.
 
-The [generated query set](#generated-query-checks) used 24 workers at
+The [generated query set](#generated-query-checks) used 20 workers at
 two rows. A separate pass with nine workers checked the same pairs at 10¹⁸ rows.
 Both used a 10-second solver deadline. Each family has 384 inputs.
 
@@ -125,6 +125,17 @@ rounding exclusion. Whole logical results gave
 captured plans and the [stated model](contracts/THEOREM.md). Queries
 that stopped before new RBO are outside this workload.
 
+The 886 comparisons cover 160 distinct query IDs. A query counts as
+fully proved here only when **every captured intermediate comparison**
+proved at two rows. A counterexample is a decision against equivalence.
+
+| Frozen workload | Queries fully proved | Comparisons proved | Counterexamples | Unknown |
+|---|---:|---:|---:|---:|
+| TPC-H | 22 / 22 | 120 / 120 | 0 | 0 |
+| TPC-DS | 95 / 99 | 641 / 649 | 3 | 5 |
+| ClickBench | 39 / 39 | 117 / 117 | 0 | 0 |
+| **Combined** | **156 / 160** | **878 / 886** | **3** | **5** |
+
 The [mutation check](offline/README.md#test-the-verifier-with-deliberate-mistakes)
 ran separately on each adjacent suite with `--per-kind 5 --timeout-ms 90000`.
 All 26 known broken cases produced replayable witnesses and the four
@@ -135,9 +146,9 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.467 s | 0.798 s |
-| Adjacent, 10¹⁸ rows | 18 | 0.417 s | 0.838 s |
-| Generated, 2 rows | 24 | 0.370 s | 0.522 s |
+| Adjacent, 2 rows | 20 | 0.645 s | 1.046 s |
+| Adjacent, 10¹⁸ rows | 20 | 0.651 s | 0.905 s |
+| Generated, 2 rows | 20 | 0.731 s | 0.990 s |
 
 The sweeps ran alongside other tests and compilation. The process times
 include Python startup and exclude capture, one-time cache preparation
@@ -153,7 +164,7 @@ on the machine and concurrent work.
 
 ### Checking the original plans with explicit rows
 
-At `a9300133629` the two-row audit compared every captured pair in
+At `962c7cb109b` the two-row audit compared every captured pair in
 the three sets below. It kept the original archive hashes and used
 a 10-second solver deadline. For comparison with `5ebbd6e5450` the
 table includes 60-second retries on adjacent and generated inputs.
@@ -164,29 +175,57 @@ frozen row reports the first pass.
 |---|---:|---:|---:|---:|
 | Adjacent logical | 2,087 | 2,031 | 56 | 0 |
 | Generated logical | 2,144 | 2,144 | 0 | 0 |
-| Frozen intermediate | 878 | 669 | 209 | 0 |
+| Frozen intermediate | 878 | 675 | 203 | 0 |
 
 Of the 56 adjacent cross-checks left open, 28 involve abstract
 binary64 operations in sample deviation, 21 involve scalar cardinality
 and seven involve a required unwrap. The structural proofs can compare
 identical operators or discharge a condition that the general encoding
-leaves open. On the frozen set 150 comparisons ran out of solver time
-and four hit the 30-second construction deadline. The other 55 reached
-model exclusions or abstractions. The audit also reproduced all three
-known counterexamples and all 64 generated schema mismatches.
+leaves open. Of the 203 open frozen cross-checks, 143 hit the solver
+deadline and five hit the 30-second construction deadline. The other
+55 reached model exclusions or abstractions. The audit reproduced all
+64 generated schema mismatches. Of the three known bugs, Q6 and Q54
+gave witnesses on the first pass. The explicit check of Q14 result 2
+timed out. At 60 seconds all three witnesses matched the earlier rows.
 
-The [schedule checks](TRUSTED_CORE.md#checking-a-proposed-ordering)
-helped close 85 previous timeouts, including 83 in TPC-DS. Nine
-previous proofs missed the first deadline on this run. All nine
-proved at 60 seconds. The net increase from 593 to 669 applies to
-the explicit audit. The fast path already proved all 878.
+Repeating every frozen solver timeout with a 60-second budget added
+69 proofs and the Q14 witness. Of the remaining 74 retries, 72 timed
+out and two reached a binary64 abstraction limit. The other 60 open
+cross-checks had already hit construction or model limits. Across the
+878 fast proofs there were no conflicting witnesses or solver errors.
 
-Repeating every frozen solver timeout with a 60-second solver budget
-added 48 proofs, including those nine, for **717 / 878**. Of the 150
-retries, 86 still timed out and Z3 reported a memory error on 16 under
-the audit's 1,900 MiB address-space limit per process. Those were
-TPC-DS Q2 (4), Q4 (7), Q31 (4) and Q64 (1). All 16 had 64 symbolic
-ordinals on at least one side. No error or timeout counts as a proof.
+| Frozen explicit checks of the same 878 proofs | 10 seconds | With 60-second solver retries | Memory errors after retries |
+|---|---:|---:|---:|
+| `a9300133629` | 669 | 717 | 16 |
+| `962c7cb109b` | 675 | **744** | **0** |
+
+Compared by case after retries, 29 checks gained a proof and two former
+proofs timed out. Both timeouts proved on a separate repeat with the
+same budget, TPC-DS Q14 first result constant folding in 30.0 seconds
+and TPC-H Q10 logical rewrites II in 45.6 seconds. These repeats are
+outside the table. The main verifier already proved all 878.
+
+The [single-row proof](TRUSTED_CORE.md#when-a-sort-can-return-at-most-one-row)
+closed all 16 previous memory errors under the same 1,900 MiB address
+space limit per process. TPC-DS Q2 (4), Q4 (7), Q31 (4) and Q64 (1)
+had 64 symbolic sort positions on at least one side. Z3 proved that at
+most one was present on each side and that a legal execution existed.
+On a separate focused run, the largest measured solver peak was about
+197 MiB of resident memory. That figure excludes Python and plan construction.
+
+The first pass also proved filter pushdown for Q11, Q59 and Q74 with
+16 positions and Decimal division, and three Q27 comparisons with
+independent binary64 schedules. These six and the 16 above had all
+remained open at 60 seconds. A serial timing check of the **normal**
+command on those 22 inputs alternated which revision went first. With
+warm Python processes, the elapsed totals for `5b1a06b522d` and
+`962c7cb109b` were 15.06 and 14.75 seconds. All 22 verdicts matched.
+The speed difference is small relative to timing variation.
+
+The totals use one retry per solver timeout. A separate experiment
+gave the five construction timeouts 120 seconds for construction and
+60 seconds for solving. Two more Q64 checks proved. Q5 and two Q14
+checks still ran out of solver time.
 
 The audit exposed a reporting problem. An identical AVG can have the
 same set of outcomes on both sides and still yield different rounded
@@ -218,10 +257,10 @@ to `UNKNOWN`.
 
 | Rows per table | Explicit proofs | Median seconds | Slowest seconds |
 |---|---:|---:|---:|
-| 3 | 5 / 5 | 2.03 | 2.86 |
-| 4 | 5 / 5 | 1.59 | 3.12 |
-| 5 | 5 / 5 | 2.74 | 4.64 |
-| 6 | 5 / 5 | 7.31 | 28.52 |
+| 3 | 5 / 5 | 2.03 | 2.95 |
+| 4 | 5 / 5 | 1.86 | 3.99 |
+| 5 | 5 / 5 | 2.85 | 4.64 |
+| 6 | 5 / 5 | 6.30 | 26.69 |
 
 The normal verifier proves all 14 through a common terminal sort and
 bag equality. The four AVG comparisons have the separate arithmetic
