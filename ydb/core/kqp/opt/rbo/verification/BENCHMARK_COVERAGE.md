@@ -72,7 +72,7 @@ is reachable on those inputs. The report includes all solver answers under
 `error_replays` and identifies the verifier used for replay. This works
 with either baseline and needs no running YDB.
 
-### Current results with scalar errors inside IN
+### Current results
 
 The two-row replay on the same 886 captures decided 878 cases. It retained
 all three counterexamples and added three structural proofs for TPC-DS Q58.
@@ -85,16 +85,26 @@ proof that accounts for integral AVG and sample deviation rounding.
 | Per-table bound | Stage proofs | Counterexamples | Inconclusive or unsupported |
 |---|---:|---:|---:|
 | 2 | 875 | 3 | 8 |
-| 3 | 858 | 3 | 25 |
-| 10 | 851 | 3 | 32 |
-| One million | 847 | 3 | 36 |
-| 10¹⁸ | 836 | 3 | 47 |
+| 3 | 865 | 3 | 18 |
+| 10 | 859 | 3 | 24 |
+| One million | 856 | 3 | 27 |
+| 10¹⁸ | 844 | 3 | 39 |
+
+For the intermediate bounds we reused the 844 proofs at 10¹⁸ and the
+three replayed two-row witnesses. The verifier checked the remaining
+39 pairs directly and cross-checked all eight new large-bound proofs
+at each bound. These runs allowed 60 seconds each for construction and
+solving, 240 seconds wall time and scalar witness search. At three rows,
+11 cases reached integral AVG rounding exclusions and seven reached
+scalar cardinality guards. At ten rows there were ten AVG exclusions,
+five scalar guards, three construction timeouts, two solver timeouts
+and four unsupported model sizes.
 
 Q58 also proves from Initial to the last logical plan, without a calendar
 constraint or intermediate captures. Its proof covers the original
 sequence observation. With the whole-plan inputs below, 385 of 389
-logical slots and 382 of 386 queries prove at two rows. At 10¹⁸, 367
-slots and 365 queries prove. The routed Final results are unchanged
+logical slots and 382 of 386 queries prove at two rows. At 10¹⁸, 372
+slots and 370 queries prove. The routed Final results are unchanged
 at both large bounds.
 
 In alternating runs against `178a9014c53`, Q58 went from 2.38 to 1.11
@@ -104,14 +114,42 @@ The sum of medians for seven controls changed by less than one percent
 at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
 with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
 
-### Three and ten rows per base table
+### Split aggregates on shared inputs
 
-The intermediate rows in the table use verifier `aa961a36af2`. Each
-proof at 10¹⁸ covers all smaller inputs. Each replayed two-row witness
-also fits both larger bounds. This settles 839 comparisons. We checked
-the other 47 pairs directly at each bound, with 60 seconds each for
-construction and solving, 240 seconds wall time and scalar witness
-search enabled. Case and native plan hashes matched the two-row replay.
+Verifier `609577ffbf6` adds [a logical proof for split aggregates](TRUSTED_CORE.md#logical-aggregates-split-across-union-all).
+It changed nine two-row proofs from SMT to `logical_split_aggregate_congruence`.
+All other proof methods and all 886 verdicts stayed the same. Six stages
+still need the general SMT model. All nine new proofs hold at one million
+rows per table. Eight hold at 10¹⁸. ClickBench Q10 needs a stronger bound
+on integral AVG rounding there.
+
+| Rewrite | Queries |
+|---|---|
+| Expand aggregation | TPC-DS Q16, Q28, Q94, Q95 and ClickBench Q10, Q23 |
+| Push filters before inlining | TPC-DS Q16, Q94, Q95 |
+
+At 10¹⁸ the existing intermediate captures now connect Initial to the last
+logical plan for TPC-DS Q16, Q28, Q94, Q95 and ClickBench Q23. These five
+new whole-query proofs use `native_pair_chain`. At that bound TPC-DS
+has 609 stage proofs, three counterexamples and 37 open stages. TPC-H
+proves 120 of 120 and ClickBench proves 115 of 117.
+
+At two rows, the sum of per-case median times on the nine stages fell
+from 19.60 seconds on `5cfa7aa49f1` to 8.87 seconds. Four fresh processes
+per revision ran in alternating order on the same CPU, including startup.
+The explicit SMT row model independently proved each original input bag
+comparison below matching terminal sorts and limits. Swapping two final
+aggregate inputs in each case blocked all nine structural proofs. The row
+model returned one counterexample on the altered Q28 plan and eight
+inconclusive results under string or binary64 abstraction. These mutations
+are negative controls.
+
+### Three and ten rows before the split aggregate proof
+
+Verifier `aa961a36af2` proved 858 stages at three rows and 851 at ten
+under the same budgets. Each proof at 10¹⁸ covers all smaller inputs.
+Each replayed two-row witness also fits both larger bounds. Case and
+native plan hashes matched the two-row replay.
 
 At three rows, 11 comparisons reached a possible integral AVG rounding
 change and seven reached a scalar cardinality guard. Seven hit solver
@@ -133,7 +171,8 @@ with machine load.
 | 10 | Q28 (106.73) | ClickBench Q10 aggregate expansion, TPC-DS Q10 decorrelation and IN/EXISTS inlining |
 
 To repeat the longer check for Q28, use the same corpus and solver as
-in the [release command](#offline-stage-release).
+in the [release command](#offline-stage-release). The current verifier
+uses the structural proof for this input.
 
 ```bash
 python3 -m offline run "$corpus" --solver "$solver" --output q28-ten-rows \
