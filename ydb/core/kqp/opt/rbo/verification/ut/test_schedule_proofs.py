@@ -1,0 +1,124 @@
+"""Cross-check sufficient schedule proofs against the exact outcome languages."""
+
+import os
+import unittest
+from dataclasses import replace
+from itertools import product
+
+try:
+    import yatest.common as yatest_common
+except ImportError:
+    yatest_common = None
+
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, relation, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, SortOrder
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
+
+
+SOLVER = (
+    yatest_common.binary_path("contrib/tools/z3/z3")
+    if yatest_common is not None
+    else os.environ.get("RBO_Z3")
+)
+
+
+def _family(value, *, enabled=smt.TRUE, error=smt.FALSE, choices=()):
+    row = relation.Row(smt.TRUE, {"x": Value("Int64", smt.FALSE, value)})
+    result = relation.Relation((Column("x", "Int64", False),), (row,))
+    return relation.RelationFamily((relation.Outcome(enabled, result, error, choices=choices),))
+
+
+def _choices(script, allowed, *, candidate=smt.ZERO, flip=False, error_on_one=False, bound=2):
+    key = script.fresh_constant("choice", smt.INT)
+    enabled = smt.or_(*(smt.eq(key, smt.int_value(i)) for i in allowed))
+    error = smt.eq(key, smt.ONE) if error_on_one else smt.FALSE
+    value = smt.ite(smt.eq(key, smt.ZERO), smt.ONE, smt.ZERO) if flip else key
+    choice = relation.BoundedChoice(key, bound, candidate)
+    return _family(value, enabled=enabled, error=error, choices=(choice,))
+
+
+def _problem(script, left, right, *, mode=None, excluded=False):
+    mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
+    guards = (relation.MismatchBranch("excluded", smt.TRUE),) if excluded else ()
+    return verify._finish_problem(script, {}, mismatch, guards)
+
+
+@unittest.skipUnless(SOLVER, "requires the pinned solver")
+class ScheduleProofTest(unittest.TestCase):
+    def compare_exact(self, problem, expected, *, proved):
+        canonical = replace(problem, sufficient_proof=(), preferred_branches=None)
+        self.assertEqual(problem.formula(), canonical.formula())
+        self.assertEqual(verify.query_solver(canonical, SOLVER, timeout_ms=5000).status, expected)
+        result = verify.query_solver(problem, SOLVER, timeout_ms=5000)
+        self.assertEqual(result.status, expected)
+        self.assertEqual(result.phase == "all_schedules", proved)
+
+    def test_all_binary_languages_including_empty_and_tied_results(self):
+        for left, right in product(((), (0,), (1,), (0, 1)), repeat=2):
+            with self.subTest(left=left, right=right):
+                script = smt.Script()
+                item = _problem(script, _choices(script, left), _choices(script, right))
+                self.assertEqual([b.name for b in item.sufficient_proof],
+                                 ["matched_schedules_differ", "candidate_schedule_disabled"])
+                equal = left == right and bool(left)
+                self.compare_exact(item, "unsat" if equal else "sat", proved=equal and 0 in left)
+
+    def test_bad_pairing_or_out_of_range_candidate_cannot_disprove_equivalence(self):
+        for flip, candidate in ((True, smt.ZERO), (False, smt.int_value(2))):
+            script = smt.Script()
+            left = _choices(script, (0, 1), candidate=candidate)
+            right = _choices(script, (0, 1), flip=flip)
+            self.compare_exact(_problem(script, left, right), "unsat", proved=False)
+
+    def test_a_passing_candidate_does_not_hide_an_error_on_another_choice(self):
+        script = smt.Script()
+        item = _problem(script, _choices(script, (0, 1)), _choices(script, (0, 1), error_on_one=True))
+        self.compare_exact(item, "sat", proved=False)
+
+    def test_a_self_referencing_candidate_cannot_assume_away_an_empty_language(self):
+        script = smt.Script()
+        key = script.fresh_constant("choice", smt.INT)
+        # Assuming key = key + 1 would prove feasibility vacuously.
+        choice = relation.BoundedChoice(key, 2, smt.add(key, smt.ONE))
+        empty = _family(key, enabled=smt.FALSE, choices=(choice,))
+        self.compare_exact(_problem(script, empty, _choices(script, ())), "sat", proved=False)
+
+    def test_deterministic_side_still_needs_an_execution_and_agreement_on_every_choice(self):
+        for reverse, fixed_enabled, allowed in product((True, False), (True, False), ((0,), (0, 1), ())):
+            script = smt.Script()
+            pair = [_family(smt.ZERO, enabled=smt.bool_value(fixed_enabled)), _choices(script, allowed)]
+            if reverse:
+                pair.reverse()
+            equal = fixed_enabled and allowed == (0,)
+            self.compare_exact(_problem(script, *pair), "unsat" if equal else "sat", proved=equal)
+
+    def test_range_mismatch_binary64_and_model_exclusions(self):
+        script = smt.Script()
+        different = _problem(script, _choices(script, (0, 1)), _choices(script, (0, 1, 2), bound=3))
+        self.assertNotIn("matched_schedules_differ", [b.name for b in different.sufficient_proof])
+        self.compare_exact(different, "sat", proved=False)
+        script = smt.Script()
+        binary = _problem(script, _choices(script, (0, 1)), _choices(script, (0, 1)),
+                          mode=floating.SEMANTIC_MODE)
+        self.assertFalse(binary.sufficient_proof)
+        self.assertIn("schedule_pair_0_0_differs", [b.name for b in binary.mismatch_branches])
+        script = smt.Script()
+        excluded = _problem(script, _choices(script, (0, 1)), _choices(script, (0, 1)), excluded=True)
+        result = verify.query_solver(excluded, SOLVER, timeout_ms=5000)
+        self.assertEqual((result.status, result.phase), ("unknown", "soundness"))
+
+    def test_sort_candidate_handles_ties_nulls_and_absent_slots(self):
+        script = smt.Script()
+        rows = tuple(relation.Row(
+            smt.FALSE if i == 1 else script.fresh_constant("present", smt.BOOL),
+            {"key": Value("Int64", script.fresh_constant("null", smt.BOOL), smt.int_value(i % 2)),
+             "x": Value("Int64", smt.FALSE, smt.int_value(i))},
+        ) for i in range(4))
+        source = relation.Relation((Column("key", "Int64", True), Column("x", "Int64", False)), rows)
+        family = relation.RelationFamily((relation.Outcome(smt.TRUE, source, smt.FALSE),))
+        pair = [relation.sort_family(family, (SortOrder("key", False, True),), script, name,
+                                     encoding="ordinals") for name in ("left", "right")]
+        item = _problem(script, *pair)
+        self.assertEqual(item.sufficient_proof[0].name, "matched_schedules_differ")
+        result = verify.query_solver(item, SOLVER, timeout_ms=5000)
+        self.assertEqual((result.status, result.phase), ("unsat", "all_schedules"))

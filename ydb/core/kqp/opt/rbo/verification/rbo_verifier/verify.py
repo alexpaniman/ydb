@@ -1197,8 +1197,8 @@ def _prove_all_schedules(problem: Problem, solver: str | Path, budget: _SolverBu
     for branch in problem.sufficient_proof:
         if branch.predicate == smt.FALSE:
             continue
-        # Even two identical nondeterministic plans can have a differing
-        # pair. Neither SAT nor UNKNOWN can settle language equivalence.
+        # A guessed execution or pairing can fail even on identical plans.
+        # Neither SAT nor UNKNOWN here can settle language equivalence.
         if _query_obligation(problem, solver, (), probe, branch).status != "unsat":
             return False
     return True

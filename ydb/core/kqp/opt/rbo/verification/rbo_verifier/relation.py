@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import ChainMap
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import combinations, permutations
 from math import factorial
 from typing import Callable, Iterator, Literal, Mapping, TypeAlias
@@ -174,12 +174,16 @@ class BoundedChoice:
 
     term: smt.Term
     bound: int
+    # Optional candidate for the nonemptiness check. Never a constraint.
+    candidate: smt.Term | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.term.operation != "symbol" or self.term.sort != smt.INT:
             raise ValueError("bounded choice must be a named SMT integer")
         if type(self.bound) is not int or self.bound <= 0:
             raise ValueError("bounded choice bound must be positive")
+        if self.candidate is not None and self.candidate.sort != smt.INT:
+            raise ValueError("bounded choice candidate must be an SMT integer")
 
 
 @dataclass(frozen=True, slots=True)
@@ -3278,6 +3282,33 @@ def sort_family(
     return _ordinal_sort_family(source, order, script, decision)
 
 
+def _sort_candidates(
+    rows: tuple[Row, ...],
+    order: tuple[SortOrder, ...],
+    choices: tuple[BoundedChoice, ...],
+) -> tuple[BoundedChoice, ...]:
+    """Suggest one tie-breaking order while all sort keys are still in scope.
+
+    Count present predecessors, breaking ties by input slot. Keep this
+    quadratic hint small. Even a bad guess must pass the full enabled
+    predicate before it can establish that an execution exists.
+    """
+    if not 3 <= len(choices) <= 16:
+        return choices
+    live = _live_row_indices(rows)
+    predecessors: dict[int, list[smt.Term]] = {i: [] for i in live}
+    for i, j in combinations(live, 2):
+        j_first = _row_less(rows[j], rows[i], order)
+        predecessors[i].append(smt.and_(rows[j].present, j_first))
+        predecessors[j].append(smt.and_(rows[i].present, smt.not_(j_first)))
+
+    def rank(i: int) -> smt.Term:
+        count = smt.add(*(smt.ite(p, smt.ONE, smt.ZERO) for p in predecessors[i]))
+        return smt.ite(rows[i].present, count, smt.ZERO)
+
+    return tuple(replace(choice, candidate=rank(i)) for i, choice in zip(live, choices, strict=True))
+
+
 def _ordinal_sort_family(
     source: RelationFamily,
     order: tuple[SortOrder, ...],
@@ -3298,6 +3329,7 @@ def _ordinal_sort_family(
             f"{decision}:ordinal",
             relation.rows,
         )
+        choices = _sort_candidates(relation.rows, order, choices)
         outcomes.append(
             Outcome(
                 smt.and_(
