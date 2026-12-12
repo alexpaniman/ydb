@@ -13,9 +13,11 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
+    comparison_proofs,
     decimal,
     floating,
     keys,
+    observation,
     relation,
     smt,
     sort_network,
@@ -1641,7 +1643,7 @@ class PreferredKeyedMismatchTest(unittest.TestCase):
         scalar = ScalarEncoder(script)
         comparison = compare_families(left, right, scalar)
         # Test the keyed gate independently of later exact portfolio choices.
-        self.assertIsNone(relation._preferred_keyed_mismatch_branches(
+        self.assertIsNone(comparison_proofs._preferred_keyed_mismatch_branches(
             comparison.left, comparison.right, scalar, comparison.ordered,
         ))
         mismatch = comparison.mismatch
@@ -2296,11 +2298,11 @@ class PreferredKeyedMismatchTest(unittest.TestCase):
         # 4 status/language + 10 key + 4 payload branches; 160 audited
         # NULL-safe cell comparisons for a 2x8, K2, payload2 shape.
         with patch.object(
-            relation,
+            comparison_proofs,
             "MAX_PREFERRED_KEYED_MISMATCH_BRANCHES",
             18,
         ), patch.object(
-            relation,
+            comparison_proofs,
             "MAX_PREFERRED_KEYED_MISMATCH_COMPARISONS",
             160,
         ):
@@ -2311,7 +2313,7 @@ class PreferredKeyedMismatchTest(unittest.TestCase):
             ("MAX_PREFERRED_KEYED_MISMATCH_BRANCHES", 17),
             ("MAX_PREFERRED_KEYED_MISMATCH_COMPARISONS", 159),
         ):
-            with self.subTest(cap=cap), patch.object(relation, cap, value):
+            with self.subTest(cap=cap), patch.object(comparison_proofs, cap, value):
                 self.assertIsNone(
                     self._mismatch(left, right, script).preferred_branches
                 )
@@ -3619,8 +3621,8 @@ class PresentPrefixSequenceEqualityTest(unittest.TestCase):
                     right_slots=right_slots,
                 ):
                     with patch.object(
-                        relation,
-                        "_compressed_rank",
+                        observation,
+                        "compressed_rank",
                         side_effect=AssertionError(
                             "prefix equality must not compress ranks"
                         ),
@@ -3675,9 +3677,9 @@ class PresentPrefixSequenceEqualityTest(unittest.TestCase):
         for left, right in ((prefix, sparse), (sparse, prefix)):
             with self.subTest(prefix_on_left=left is prefix):
                 with patch.object(
-                    relation,
-                    "_compressed_rank",
-                    wraps=relation._compressed_rank,
+                    observation,
+                    "compressed_rank",
+                    wraps=observation.compressed_rank,
                 ) as compressed_rank:
                     predicate = relation.sequence_equal(left, right, scalar)
 
@@ -3703,8 +3705,8 @@ class PresentPrefixSequenceEqualityTest(unittest.TestCase):
         ):
             with self.subTest(prefix_on_left=left is empty_prefix):
                 with patch.object(
-                    relation,
-                    "_compressed_rank",
+                    observation,
+                    "compressed_rank",
                     side_effect=AssertionError(
                         "an empty prefix cannot consume a sparse rank"
                     ),

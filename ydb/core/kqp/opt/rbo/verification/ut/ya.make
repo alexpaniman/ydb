@@ -27,6 +27,7 @@ TEST_SRCS(
     test_limit.py
     test_lateral_expansion.py
     test_logical_reference.py
+    test_observation.py
     test_olap_filter.py
     test_project_error.py
     test_sort.py
