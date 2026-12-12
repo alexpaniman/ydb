@@ -171,17 +171,22 @@ class RuleTest(unittest.TestCase):
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_sweep_counts_changed_logical_including_unsupported(self):
+        from offline.cli import main
         from offline.sweep import sweep
 
         self.record(2, final=filtered())
         self.ingest()
         output = self.root / "sweep"
-        result = sweep([self.corpus], output, Path(SOLVER), Limits(), 1, 50)
+        with patch("builtins.print"):
+            code = main(["sweep", str(self.corpus), "--output", str(output), "--solver", SOLVER,
+                         "--minimum-proof-percent", "50"])
+        self.assertEqual(code, 1)
+        result = read_json(output / "sweep.json")
         self.assertEqual(result["logical"]["proof_percent"], 50)
         self.assertEqual(result["changed_logical"]["proof_percent"], 0)
         self.assertEqual(result["counts"], {"UNSUPPORTED": 1, "VERIFIED_BOUNDED": 1})
         self.assertFalse(result["meets_coverage"])
-        self.assertEqual(read_json(output / "sweep.json"), result)
+        self.assertEqual(result["settings"]["limits"]["solver_ms"], 45000)
         with self.assertRaisesRegex(OfflineError, "distinct"):
             sweep([self.corpus, self.corpus], output, Path(SOLVER), Limits(), 1, 50)
 
