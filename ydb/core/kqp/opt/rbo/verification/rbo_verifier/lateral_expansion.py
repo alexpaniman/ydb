@@ -201,27 +201,56 @@ class _InvocationSlice:
         _carry_lateral_fields(steps, self.copies, carry, fresh)
 
 
-def ordered_scalar_lookup(validated, sub, consumer):
-    """Share a one-row slice only if ties cannot change the scalar value.
+def _orders_by_unique_key(selection, nodes, catalog):
+    """Trace integral sort columns back to one complete, NULL-safe scan key.
 
-    The caller checks the scalar site and parameter types. Require a
-    repeatable domain and an integral result copied from a sort key.
-    Then every occurrence of an outer tuple gets the same scalar, even
-    when different peers occupy the selected position.
+    Filters and column copies cannot duplicate a scan row. A binding is
+    constant for one invocation and cannot identify the inner row. Stop
+    at any operator that might turn one row into multiple output rows.
     """
-    snapshot, schemas = validated.snapshot, validated.schemas
-    nodes = snapshot.plan.node_map()
+    ordered = {k.column for k in selection.order}
+    node = nodes[selection.source]
+    while isinstance(node, (Project, Filter, OuterBind)):
+        if isinstance(node, Project):
+            ordered = {c.expression.column for c in node.columns
+                       if c.output in ordered and c.expression.kind == "column"}
+        elif isinstance(node, OuterBind):
+            ordered.discard(node.local_column)
+        node = nodes[node.input]
+    if not isinstance(node, Scan):
+        return False
+    table = catalog[node.table]
+    sources = {c.source for c in node.columns if c.output in ordered}
+    nullable = {c.name for c in table.columns if c.nullable}
+    return any(set(key.columns) <= sources and (not key.nulls_distinct or nullable.isdisjoint(key.columns))
+               for key in table.unique_keys)
+
+
+def ordered_scalar_slice(validated, sub, nodes):
+    """Admit one position only when repeating the lookup cannot change the value."""
     limit = nodes[sub.root]
-    selection = _InvocationSlice.parse(limit, nodes, schemas)
+    selection = _InvocationSlice.parse(limit, nodes, validated.schemas)
     if (selection is None or not selection.order or limit.count.value != 1
-            or not _closed_probe_input(consumer.input, nodes, {})):
+            or sub.output.type not in INTEGER_TYPES):
         return None
-    output = sub.output
-    field = output.column
+    field = sub.output.column
     for project in reversed(selection.copies):
         field = {c.output: c.expression.column for c in project.columns}[field]
-    if field not in {k.column for k in selection.order}:
+    # Peers agree on every sort key. A payload outside the order needs
+    # a proof that no two input occurrences can be peers.
+    if (field not in {k.column for k in selection.order}
+            and not _orders_by_unique_key(selection, nodes, validated.snapshot.table_map())):
         return None
+    return selection
+
+
+def ordered_scalar_lookup(validated, sub, consumer, selection):
+    """Share an admitted scalar slice over a repeatable outer domain."""
+    snapshot, schemas = validated.snapshot, validated.schemas
+    nodes = snapshot.plan.node_map()
+    if not _closed_probe_input(consumer.input, nodes, {}):
+        return None
+    limit, output = selection.limit, sub.output
 
     fresh = fresh_names(validated)
     names = {k: fresh("parameter") for k in sub.dependencies}
