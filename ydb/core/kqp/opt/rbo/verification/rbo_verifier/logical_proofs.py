@@ -31,6 +31,19 @@ class Proof:
     observation: str
 
 
+def guarded_inputs(left, right, bound, originals, exclusions):
+    """All exclusions must still be checked after this in-domain proof."""
+    checked = {(b.scalar_guard_side, b.logical_guard_node) for b in exclusions if b.logical_guard_node is not None}
+    if checked and all(not b.scalar_guard_side or b.logical_guard_node is not None for b in exclusions):
+        from .physical_congruence import guarded_logical_bags
+        if guarded_logical_bags(left, right, bound, checked):
+            return True
+    if any(b.scalar_guard_side for b in exclusions):
+        from .keyed_scalar import guarded_keyed_scalar
+        return guarded_keyed_scalar(left, right, bound, originals, exclusions)
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class LogicalComparison:
     roots: tuple[ValidatedPlan, ValidatedPlan]
@@ -184,18 +197,15 @@ class LogicalComparison:
     ) -> str | None:
         """Return a method only for the already evaluated, in-domain inputs.
 
-        A nested scalar guard depends on its invocation. A checked logical
-        producer can be used as a premise only if every scalar exclusion
-        still refers to the original unconditional check.
+        A nested scalar guard depends on its invocation. A matched guard
+        covers only unconsumed failures. Neither proves a producer total.
         """
         left, right = self.inputs
         if not self.same_slice or left.snapshot.stage_graph is not None or right.snapshot.stage_graph is not None:
             return None
-        checked = {(b.scalar_guard_side, b.logical_guard_node) for b in exclusions if b.logical_guard_node is not None}
-        if not ordered and checked and all(not b.scalar_guard_side or b.logical_guard_node is not None for b in exclusions):
-            from .physical_congruence import guarded_logical_bags
-            if guarded_logical_bags(left, right, self.row_bound, checked):
-                return "logical_guarded_congruence"
+        originals = self.roots[0].snapshot, self.roots[1].snapshot
+        if not ordered and guarded_inputs(left, right, self.row_bound, originals, exclusions):
+            return "logical_guarded_congruence"
 
         # The complete evaluations retain the type, aggregate headroom and
         # resource checks. The algebra alone cannot discharge query errors.

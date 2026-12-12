@@ -2,11 +2,11 @@
 
 from dataclasses import dataclass, replace
 
-from . import verify
+from . import smt, verify
 from .analysis import ValidatedPlan
 from .bounds import RowBound, bound_json
 from .ir import Project, Snapshot
-from .physical_congruence import guarded_logical_bags
+from .logical_proofs import guarded_inputs
 from .terminal_order import logical_terminal
 
 
@@ -26,9 +26,9 @@ class GuardProbe:
 
 
 def prepare(before, after, observation, bound, timeout_ms):
-    # Use the actual pair evaluator to identify unconditional logical
-    # producers. A guard inside a disabled nested invocation cannot justify
-    # a substitution. Preserve every smaller cap and input constraint.
+    # Use the actual evaluator to distinguish complete producer checks from
+    # checks of unused groups. A nested check cannot justify a substitution.
+    # Preserve every smaller cap and input constraint.
     if not applicable(before, after) or (bound if isinstance(bound, int) else bound.default) <= 2:
         return None
     sample = 2 if isinstance(bound, int) else replace(bound, default=2)
@@ -37,7 +37,7 @@ def prepare(before, after, observation, bound, timeout_ms):
     if (problem.proof_method != "logical_guarded_congruence" or problem.semantic_mode is not None
             or problem.abstract_udf or problem.abstract_text or problem.abstract_integral_average
             or not problem.soundness_exclusions
-            or any(b.logical_guard_node is None for b in problem.soundness_exclusions)):
+            or any(b.logical_guard_node is None and b.matched_guard_node is None for b in problem.soundness_exclusions)):
         return None
 
     # The small problem establishes the observation and the guard sites.
@@ -49,8 +49,7 @@ def prepare(before, after, observation, bound, timeout_ms):
         lhs, rhs = left.bag, right.bag
     elif problem.observation_kind != "bag":
         return None
-    checked = {(b.scalar_guard_side, b.logical_guard_node) for b in problem.soundness_exclusions}
-    if not guarded_logical_bags(lhs, rhs, bound, checked):
+    if not guarded_inputs(lhs, rhs, bound, (before, after), problem.soundness_exclusions):
         return None
     return GuardProbe(problem, problem.observation_kind, bound, bound_json(sample))
 
@@ -61,9 +60,18 @@ def check(probe, solver, bound, timeout_ms):
     if bound != probe.requested_bound:
         return None
     problem = probe.problem
-    answer, = verify.query_diagnostic_obligations(
-        problem, (problem.soundness_exclusion,), solver, timeout_ms, include_inputs=True)
-    if answer.status != "sat":
+    # Prefer the two lookup rows alone when they already trip the guard.
+    # A populated probe could mask a timing difference during replay.
+    guard = problem.soundness_exclusion
+    branches = [guard]
+    rows = [r for table in problem.witness.values() for r in table]
+    if len(rows) > 2:
+        size = smt.add(*(smt.ite(r.present, smt.ONE, smt.ZERO) for r in rows))
+        small = smt.and_(guard.predicate, smt.lt(size, smt.int_value(3)))
+        branches.insert(0, replace(guard, predicate=small))
+    answers = verify.query_diagnostic_obligations(problem, branches, solver, timeout_ms, include_inputs=True)
+    answer = next((q for q in answers if q.status == "sat"), None)
+    if answer is None:
         return None
     inputs = verify.decode_model_inputs(problem, answer.values)
     reason = problem.soundness_exclusions[0].domain_reason

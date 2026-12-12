@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from .analysis import ValidatedPlan
 from .dependent_domain import _domain_keys, proves_domain_elimination
 from .ir import (
-    Aggregate, AggregateTrait, Expr, Filter, Join, OuterBind, Project, Projection, ScalarSubplan, Scan,
+    Aggregate, AggregateTrait, Expr, Filter, Join, Limit, OuterBind, Project, Projection, ScalarSubplan, Scan, Sort,
     SnapshotError, _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .lateral_expansion import expand_lateral_joins, scalar_invocations
@@ -100,6 +100,17 @@ def _all_groups_probed(validated, join):
 class _Obligations:
     values: ValidatedPlan
     counts: ValidatedPlan
+
+    def counts_before_filter(self):
+        """Include discarded probes without changing the producing groups."""
+        snapshot = self.counts.snapshot
+        nodes = snapshot.plan.node_map()
+        join = nodes[snapshot.plan.root]
+        if not isinstance(join, Join) or not isinstance(source := nodes[join.left], Filter):
+            return None
+        nodes[join.id] = replace(join, left=source.input)
+        keep = _plan_descendants(nodes, join.id)
+        return ValidatedPlan(subquery_form(snapshot, nodes, keep, ()))
 
 
 def _obligations(form, join, group, count, bound, *, producer=False):
@@ -222,11 +233,15 @@ def _lookup(validated, checked, column, bound, timing):
     return _obligations(form, site.join, counted[0], site.count, bound, producer=timing == "producer")
 
 
+def _guards(plan):
+    return [(n, c) for n in plan.nodes if isinstance(n, Project)
+            for c in n.columns if c.require_at_most_one is not None]
+
+
 def _split(validated, bound, timing):
     validated = unordered_inputs(validated)
     plan = validated.snapshot.plan
-    guards = [(n, c) for n in plan.nodes if isinstance(n, Project)
-              for c in n.columns if c.require_at_most_one is not None]
+    guards = _guards(plan)
     if len(plan.subplans) == 1 and not guards:
         return _correlated(validated, plan.subplans[0], bound)
     if len(guards) == 1 and not plan.subplans:
@@ -244,8 +259,12 @@ def _same_bag(left, right, bound):
 
 def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None):
     """A timing hypothesis belongs exclusively to the conditional diagnostic."""
-    if not any(isinstance(n, Project) and any(c.require_at_most_one is not None for c in n.columns)
-               for s in originals for n in s.plan.nodes):
+    if not any(_guards(s.plan) for s in originals):
+        return False
+    # Even a blocking top sort may leave a projected scalar outside the
+    # returned prefix. Do not infer demand for every group through a slice.
+    if timing is None and any(isinstance(n, Limit) or (isinstance(n, Sort) and n.limit is not None)
+                              for s in originals for n in s.plan.nodes):
         return False
     if (timing not in (None, "producer", "consumer")
             or any(s.semantic_mode or s.stage_graph or not _has_only_blocking_limits(s) for s in originals)):
@@ -256,5 +275,51 @@ def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None):
             return False
         b = _split(right, bound, timing)
         return b is not None and _same_bag(a.counts, b.counts, bound) and _same_bag(a.values, b.values, bound)
+    except SnapshotError:
+        return False
+
+
+def guarded_keyed_scalar(left, right, bound, originals, exclusions):
+    """Prove only the semantic obligation on inputs admitted by the evaluator.
+
+    A raw exclusion rules out every failing group. A matched exclusion
+    instead turns a consumed failure into a query error and rules out any
+    failure with no failing probe. Thus on admitted inputs, for both kinds
+    of site, any error is exactly a count above one at a probe. No timing
+    assumption is needed. The solver must still check the exclusions.
+    """
+    if any(s.semantic_mode or s.stage_graph or not _has_only_blocking_limits(s) for s in originals):
+        return False
+    sites = {b.scalar_guard_side: b for b in exclusions}
+    if not sites or len(sites) != len(exclusions) or not sites.keys() <= {"before", "after"}:
+        return False
+    try:
+        obligations = []
+        for side, validated in (("before", left), ("after", right)):
+            plan = validated.snapshot.plan
+            guards = [n.id for n, _ in _guards(plan)]
+            site = sites.get(side)
+            if guards != ([site.logical_guard_node or site.matched_guard_node] if site else []):
+                return False
+            # Compare attached counts, as justified by the exclusions above.
+            split = _split(validated, bound, "consumer")
+            if split is None:
+                return False
+            obligations.append(split)
+        a, b = obligations
+        if not _same_bag(a.values, b.values, bound):
+            return False
+        if _same_bag(a.counts, b.counts, bound):
+            return True
+
+        # A filter may move ahead of the checked join and remove probes.
+        # A raw guard covers even these missing probes. Compare the earlier
+        # counts against that enlarged bag, keeping the real result intact.
+        for side, checked, other in (("after", b, a), ("before", a, b)):
+            if side in sites and sites[side].logical_guard_node is not None:
+                wider = checked.counts_before_filter()
+                if wider is not None and _same_bag(wider, other.counts, bound):
+                    return True
+        return False
     except SnapshotError:
         return False
