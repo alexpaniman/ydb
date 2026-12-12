@@ -61,6 +61,40 @@ class RevisionTest(unittest.TestCase):
             self.assertEqual(result["imported"], 1)
             self.assertEqual(load_corpus(self.root / ("out-" + version))["cases"][0]["id"], "stage.q.sql.r0")
 
+    def test_intermediate_change_is_caught_even_when_undone(self):
+        candidate = self.archive("b")
+
+        def trace(folder, middle):
+            root = folder / "captures/q.sql"
+            attempt = read_json(root / "attempt.json")
+            boundary = attempt["boundaries"][1]
+            first, = boundary["events"]
+            second = dict(first, ordinal=2, name="undo")
+            boundary.update(transformation_count=2, events=[first, second])
+            atomic_json(root / "attempt.json", attempt)
+            campaign = read_json(folder / "campaign.json")
+            files = campaign["files"]["q.sql"]
+            files["attempt.json"] = digest(root / "attempt.json")
+            atomic_json(folder / "campaign.json", campaign)
+            steps = {}
+            for event, previous, current in ((first, files["i.json"], middle), (second, middle, files["f.json"])):
+                steps["q.sql", 0, event["ordinal"]] = dict(provenance=dict(event=event, result_ordinal=0),
+                    inputs=dict(before=dict(sha256=previous), after=dict(sha256=current),
+                                observation=dict(sha256=files["i.json"])))
+            return steps
+
+        traces = dict(base=trace(self.base, "a" * 64), candidate=trace(candidate, "b" * 64))
+        normal = import_stages(self.inputs, candidate, self.base, self.root / "normal")
+        self.assertEqual(normal["unchanged"], ["q.sql"])
+        checked = import_stages(self.inputs, candidate, self.base, self.root / "checked", traces=traces)
+        change, = checked["selected"]["q.sql"]
+        self.assertFalse(change["plan_changed"])
+        self.assertNotEqual(change["base_steps"][0], change["candidate_steps"][0])
+        del traces["candidate"]["q.sql", 0, 1]
+        partial = import_stages(self.inputs, candidate, self.base, self.root / "partial", traces=traces)
+        self.assertIn("q.sql", partial["capture_gaps"])
+        self.assertEqual(partial["imported"], 2)
+
     def test_tampering_is_not_unchanged(self):
         altered = self.archive("b")
         atomic_json(altered / "captures/q.sql/f.json", {"node": 55})
