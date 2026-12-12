@@ -113,6 +113,11 @@ class _ProvenInputs(Mapping[str, tuple[WitnessRow, ...]]):
         return sum(t.derived_from is None for t in self.snapshot.tables)
 
 
+def outcome_equality_metadata(input_mode: str) -> dict[str, str]:
+    """Keep the input's scalar interpretation separate from the theorem proved."""
+    return {"proof_obligation": "outcome_language_equality", "input_semantic_mode": input_mode}
+
+
 @dataclass(frozen=True, slots=True)
 class Problem:
     script: smt.Script
@@ -134,6 +139,21 @@ class Problem:
     parameters: Mapping[str, Value] = field(default_factory=dict)
     list_parameters: Mapping[str, ListParameter] = field(default_factory=dict)
     sufficient_proof: tuple[MismatchBranch, ...] = ()
+    compared_terminal_inputs: bool = False
+
+    @property
+    def uses_structural_reduction(self) -> bool:
+        # A certificate can match choices on the two sides. In particular,
+        # identical programs can both have two different rounded results.
+        # Lifting bag equality through a common sort can also match peers.
+        return self.proof_method is not None or self.compared_terminal_inputs
+
+    def formula_metadata(self) -> dict[str, str]:
+        if self.semantic_mode is None:
+            return {}
+        if self.uses_structural_reduction:
+            return outcome_equality_metadata(self.semantic_mode)
+        return {"semantic_mode": self.semantic_mode}
 
     def witness_values(self, timeout_ms: int | None = None) -> tuple[smt.Term, ...]:
         values: list[smt.Term] = []
@@ -157,7 +177,11 @@ class Problem:
         timeout_ms: int | None = None,
     ) -> str:
         try:
-            return self.script.render(values, timeout_ms)
+            text = self.script.render(values, timeout_ms)
+            if self.semantic_mode is not None and self.uses_structural_reduction:
+                # The residual formula alone cannot audit the structural step.
+                return "; Structural reduction for outcome language equality.\n" + text
+            return text
         except smt.SmtError as error:
             raise VerificationError(str(error)) from error
 
@@ -208,6 +232,7 @@ class Result:
     parameter_types: Mapping[str, Mapping[str, Any]] | None = None
     witness_error_side: str | None = None
     in_domain_proof_method: str | None = None
+    input_semantic_mode: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -229,6 +254,8 @@ class Result:
             result["reason"] = self.reason
         if self.semantic_mode is not None:
             result["semantic_mode"] = self.semantic_mode
+        if self.input_semantic_mode is not None:
+            result.update(outcome_equality_metadata(self.input_semantic_mode))
         return result
 
 
@@ -1013,7 +1040,7 @@ def _build_problem(
     if separate_stage_choices:
         sequence = observed_order or (terminals is not None and original_observed_order is not False)
         return replace(problem, observation_kind="sequence" if sequence else "bag",
-                       proof_method=proof_method)
+                       proof_method=proof_method, compared_terminal_inputs=terminals is not None)
     return problem
 
 
@@ -1539,6 +1566,8 @@ def solve(
     requested = problem.witness_values if defer_witness else problem.witness_values()
     query = query_solver(problem, solver, requested, timeout_ms)
     if query.status == "unsat":
+        if problem.semantic_mode is not None and problem.uses_structural_reduction:
+            return Result("VERIFIED_BOUNDED", row_bound, input_semantic_mode=problem.semantic_mode)
         return Result("VERIFIED_BOUNDED", row_bound, semantic_mode=problem.semantic_mode)
     if query.status == "unknown":
         if (query.phase == "model" and problem.semantic_mode is None

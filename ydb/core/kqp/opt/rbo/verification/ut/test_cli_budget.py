@@ -41,6 +41,13 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
             self.assertNotIn("proof_method", verdict)
             code, verdict = check(2)
             self.assertEqual((code, verdict["status"]), (0, "VERIFIED_BOUNDED"))
+            self.assertEqual(verdict["proof_obligation"], "outcome_language_equality")
+            self.assertEqual(verdict["input_semantic_mode"], before.semantic_mode)
+            self.assertNotIn("semantic_mode", verdict)
+            code, verdict = check(2, "--emit-smt", str(formula))
+            self.assertEqual(verdict["proof_obligation"], "outcome_language_equality")
+            self.assertIn("outcome language equality", formula.read_text())
+            formula = Path(work) / "rows.smt2"
             code, verdict = check(10**18, "--emit-smt", str(formula))
             self.assertEqual((code, verdict["status"]), (2, "UNSUPPORTED"))
             self.assertNotIn("rounding_example", verdict)
@@ -50,6 +57,8 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
             self.assertNotIn("rounding_example", verdict)
             code, verdict = check(2, "--explicit-rows", "--emit-smt", str(formula))
             self.assertEqual((code, verdict["status"], verdict["proof_method"]), (0, "VERIFIED_BOUNDED", "smt"))
+            self.assertNotIn("proof_obligation", verdict)
+            self.assertEqual(verdict["semantic_mode"], before.semantic_mode)
             self.assertIn("declare-fun", formula.read_text())
 
 
@@ -111,13 +120,19 @@ class ConstructionDeadlineTest(unittest.TestCase):
         common = {"row_bound": 17, "task_bound": 2, "table_row_bounds": {"Scalar": 3},
                   "comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR"}
         expected = {"before": "a", "after": "c", "observation": "anchor"}
-        for mutation in ("none", "counterexample", "observation", "domain", "middle bytes", "anchor bytes", "mode"):
+        for mutation in ("none", "counterexample", "observation", "domain", "middle bytes", "anchor bytes", "mode",
+                         "first matches", "second matches"):
             def direct(settings, *unused):
                 a, b = str(settings.before), str(settings.after)
                 digests = {**expected, "before": a, "after": b}
                 if (a, b) == ("a", "c"):
                     return 2, {**common, "native_structure_sha256": digests, "status": "UNSUPPORTED", "reason": "too large"}
                 link = {**common, "native_structure_sha256": digests, "status": "VERIFIED_BOUNDED", "observation_kind": "sequence"}
+                if mutation in {"first matches", "second matches"}:
+                    if (a == "a") == (mutation == "first matches"):
+                        link.update(cli.outcome_equality_metadata("binary64"))
+                    else:
+                        link["semantic_mode"] = "binary64"
                 if a == "b":
                     if mutation == "counterexample":
                         return 1, {**link, "status": "COUNTEREXAMPLE", "witness": {"Scalar": []}}
@@ -136,8 +151,12 @@ class ConstructionDeadlineTest(unittest.TestCase):
                 code = cli.main(args, native_loader=lambda path: (snapshot, str(path)))
                 verdict = json.loads(stream.getvalue())
                 self.assertEqual(verdict["native_structure_sha256"], expected)
-                if mutation == "none":
+                if mutation in {"none", "first matches", "second matches"}:
                     self.assertEqual((code, verdict["status"], verdict["proof_method"]), (0, "VERIFIED_BOUNDED", "native_pair_chain"))
+                    if mutation != "none":
+                        self.assertEqual(verdict["input_semantic_mode"], "binary64")
+                        self.assertEqual(verdict["proof_obligation"], "outcome_language_equality")
+                        self.assertNotIn("semantic_mode", verdict)
                     self.assertEqual(verdict["table_row_bounds"], {"Scalar": 3})
                     self.assertEqual([(s["before"], s["after"]) for s in verdict["proof_chain"]], [("a", "b"), ("b", "c")])
                 else:

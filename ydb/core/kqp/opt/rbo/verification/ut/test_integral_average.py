@@ -310,7 +310,23 @@ class IntegralAverageTest(unittest.TestCase):
             same = build_transformation_pair_problem(before, before, 8, 2000, observation_snapshot=before)
             self.assertEqual(same.proof_method, "logical_bag_congruence")
             self.assertEqual(same.semantic_mode, before.semantic_mode)
-            self.assertEqual(solve(same, SOLVER, 8, 2000).status, "VERIFIED_BOUNDED")
+            result = solve(same, SOLVER, 8, 2000)
+            self.assertEqual(result.status, "VERIFIED_BOUNDED")
+            self.assertIsNone(result.semantic_mode)
+            self.assertNotIn("semantic_mode", result.to_json())
+            self.assertEqual(result.input_semantic_mode, before.semantic_mode)
+            if binary64:
+                # The same scan can support more than one mean. Matching
+                # visits establishes only equality of the possible outcomes.
+                self.assertEqual(result.to_json()["proof_obligation"], "outcome_language_equality")
+                self.assertEqual(same.formula_metadata()["input_semantic_mode"], before.semantic_mode)
+                self.assertIn("outcome language equality", same.formula())
+                independent = build_transformation_pair_problem(
+                    before, before, 3, 2000, observation_snapshot=before, explicit_rows=True)
+                audit = solve(independent, SOLVER, 3, 2000)
+                self.assertEqual(audit.status, "UNKNOWN")
+                self.assertEqual(audit.semantic_mode, before.semantic_mode)
+                self.assertNotIn("proof_obligation", audit.to_json())
             split = parse_snapshot(snapshot("Int64", True, split=True, binary64=binary64))
             reassociated = build_transformation_pair_problem(before, split, 3, 2000, observation_snapshot=before)
             self.assertEqual(solve(reassociated, SOLVER, 3, 2000).status, "UNKNOWN")
