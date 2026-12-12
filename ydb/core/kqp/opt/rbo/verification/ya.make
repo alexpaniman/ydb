@@ -5,6 +5,7 @@ PY_SRCS(
     rbo_verifier/__main__.py
     rbo_verifier/aggregate.py
     rbo_verifier/analysis.py
+    rbo_verifier/average_probe.py
     rbo_verifier/bounds.py
     rbo_verifier/bundle.py
     rbo_verifier/cli.py
@@ -16,6 +17,7 @@ PY_SRCS(
     rbo_verifier/integral_average.py
     rbo_verifier/integral_variance.py
     rbo_verifier/group_cardinality.py
+    rbo_verifier/guard_probe.py
     rbo_verifier/ir.py
     rbo_verifier/join.py
     rbo_verifier/logical_congruence.py

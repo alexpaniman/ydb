@@ -1,0 +1,75 @@
+"""Find a small failing scalar guard after proving the admitted domain at the requested bound."""
+
+from dataclasses import dataclass, replace
+
+from . import verify
+from .analysis import ValidatedPlan
+from .bounds import RowBound, bound_json
+from .ir import Project, Snapshot
+from .physical_congruence import guarded_logical_bags
+from .terminal_order import logical_terminal
+
+
+def applicable(before, after):
+    return (all(isinstance(s, Snapshot) and s.stage_graph is None and s.semantic_mode is None
+                for s in (before, after))
+            and any(c.require_at_most_one is not None
+                    for s in (before, after) for n in s.plan.nodes if isinstance(n, Project) for c in n.columns))
+
+
+@dataclass(frozen=True)
+class GuardProbe:
+    problem: verify.Problem
+    observation: str
+    requested_bound: RowBound
+    sample_bounds: dict
+
+
+def prepare(before, after, observation, bound, timeout_ms):
+    # Use the actual pair evaluator to identify unconditional logical
+    # producers. A guard inside a disabled nested invocation cannot justify
+    # a substitution. Preserve every smaller cap and input constraint.
+    if not applicable(before, after) or (bound if isinstance(bound, int) else bound.default) <= 2:
+        return None
+    sample = 2 if isinstance(bound, int) else replace(bound, default=2)
+    problem = verify.build_transformation_pair_problem(before, after, sample, timeout_ms,
+                                                       observation_snapshot=observation)
+    if (problem.proof_method != "logical_guarded_congruence" or problem.semantic_mode is not None
+            or problem.abstract_udf or problem.abstract_text or problem.abstract_integral_average
+            or not problem.soundness_exclusions
+            or any(b.logical_guard_node is None for b in problem.soundness_exclusions)):
+        return None
+
+    # The small problem establishes the observation and the guard sites.
+    # Its cardinality and arithmetic proofs do not extend to larger inputs.
+    # Recheck the entire conditional argument, including COUNT headroom.
+    lhs, rhs = ValidatedPlan(before), ValidatedPlan(after)
+    left, right = logical_terminal(lhs), logical_terminal(rhs)
+    if left is not None and right is not None and left.order == right.order and left.limit == right.limit:
+        lhs, rhs = left.bag, right.bag
+    elif problem.observation_kind != "bag":
+        return None
+    checked = {(b.scalar_guard_side, b.logical_guard_node) for b in problem.soundness_exclusions}
+    if not guarded_logical_bags(lhs, rhs, bound, checked):
+        return None
+    return GuardProbe(problem, problem.observation_kind, bound, bound_json(sample))
+
+
+def check(probe, solver, bound, timeout_ms):
+    # SAT supplies a database in the larger domain. UNSAT at two rows
+    # cannot discharge a larger guard, so fall back to the full check.
+    if bound != probe.requested_bound:
+        return None
+    problem = probe.problem
+    answer, = verify.query_diagnostic_obligations(
+        problem, (problem.soundness_exclusion,), solver, timeout_ms, include_inputs=True)
+    if answer.status != "sat":
+        return None
+    inputs = verify.decode_model_inputs(problem, answer.values)
+    reason = problem.soundness_exclusions[0].domain_reason
+    result = verify.Result("UNKNOWN", bound, in_domain_proof_method=problem.proof_method,
+                           reason=f"a model-domain exclusion is reachable within the bound ({reason})")
+    return {
+        **result.to_json(), "observation_kind": probe.observation,
+        "guard_example": {"sample_bounds": probe.sample_bounds, **inputs},
+    }
