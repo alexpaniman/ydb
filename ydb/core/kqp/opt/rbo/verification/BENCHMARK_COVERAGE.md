@@ -105,9 +105,9 @@ three replayed two-row witnesses. The verifier checked the remaining
 since `aa961a36af2` at each bound. These runs allowed 60 seconds each
 for construction and solving, 240 seconds wall time and scalar witness
 search. At three rows, nine cases reached integral AVG rounding exclusions
-and four reached scalar cardinality guards. At ten rows there were fourteen
-AVG exclusions and four scalar guards. Q35 filter pushdown exceeded the
-Boolean subplan construction limit of 16,384 candidate pairs.
+and four reached scalar cardinality guards. At ten rows there were fifteen
+AVG exclusions and four scalar guards. All 886 comparisons now fit within
+the construction limits at both bounds.
 
 Q58 also proves from Initial to the last logical plan, without a calendar
 constraint or intermediate captures. Its proof covers the original
@@ -159,6 +159,41 @@ Q13 takes longer because the verifier now finds and decodes a database
 where the arithmetic condition fails. At two rows, Q17 yields a four-member
 group with two copies of 2 and two copies of 2⁵³. The two example means
 differ by one. The plans' actual reduction schedules remain unresolved.
+
+### Five identical inputs to AVG in TPC-DS Q35
+
+Verifier `d319cf6b473` checks filter pushdown, IN/EXISTS inlining,
+decorrelation, logical rewrites I and the whole logical result. All five
+prove at four rows per table. At five rows a legal input can supply five
+copies of 3,602,879,701,896,399 to the same AVG. Merging partial sums of
+four and one gives a mean of 3,602,879,701,896,399. Merging three and two
+gives 3,602,879,701,896,398.5. This leaves an arithmetic premise open.
+It does not establish a difference between the two native plans.
+
+All five comparisons prove at 10¹⁸ rows under the reported AVG stability
+condition. They also prove at 10¹² rows with just the three integer ranges
+below. The [TPC-DS generator](../../../../../library/benchmarks/gen/tpcds-dbgen/w_customer_demographics.c)
+uses [modulus seven](../../../../../library/benchmarks/gen/tpcds-dbgen/w_customer_demographics.h)
+for each of these columns. The wider range is an explicit assumption for
+this run. The unrestricted schema admits the five-row example.
+
+```bash
+pair="$corpus/cases/tpcds-q35-r0-s0-push-filters-before-inlining"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
+python3 -m native_adapter verify-avg-inputs "${plans[@]}" --rows 1000000000000000000
+python3 -m native_adapter verify "${plans[@]}" --solver "$solver" --rows 1000000000000 \
+  --integer-range /Root/test/ds/customer_demographics.cd_dep_count=0..255 \
+  --integer-range /Root/test/ds/customer_demographics.cd_dep_employed_count=0..255 \
+  --integer-range /Root/test/ds/customer_demographics.cd_dep_college_count=0..255
+```
+
+The four Q35 stages took 14.55 seconds in total at ten rows, down from
+47.66 seconds at `5e04a9b2dc9`. These are sums of individual elapsed
+times for one parallel run per revision. Q35 filter pushdown previously
+hit the 16,384-pair construction limit. It now reports a rounding example.
+The rerun added 13 examples across bounds and slots. Replaying all 61 AVG
+examples on both original plans reproduced the reported histograms and
+the two distinct means in every case.
 
 ### Join bounds and shared inputs at 10¹⁸ rows
 

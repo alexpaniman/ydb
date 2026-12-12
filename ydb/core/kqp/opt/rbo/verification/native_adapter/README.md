@@ -943,6 +943,16 @@ printf '%s\n' '[2,2]' '[9007199254740992,2]' | \
   python3 -m native_adapter check-avg-group --type Int64 --compare-reductions
 ```
 
+When the AVG argument is a grouping key, Q35 can supply five copies
+of one integer. Its `four_plus_one` and `three_plus_two` examples differ
+in the sizes of the two partial sums. Rounding the three-member sum first
+changes the final mean by 0.5. To replay this case, run
+
+```sh
+printf '%s\n' '[3602879701896399,5]' | \
+  python3 -m native_adapter check-avg-group --type Int64 --compare-reductions
+```
+
 The two entries in `reductions` are arithmetic examples. Neither one is
 assigned to a particular plan. A difference leaves the all-schedules
 check open. Establishing an optimizer counterexample would require
@@ -950,9 +960,9 @@ showing that the plans can return different results.
 
 After structural proofs decline a logical pair in binary64 mode, the
 verifier can check whether stable AVG and sample deviation would suffice.
-If so, it searches the before plan for one of two small histograms on a
-simple input to an Int64 or Uint64 AVG. It uses at most three rows per
-table and preserves tighter caps and other restrictions. The requested
+If so, it searches the before plan for a small group feeding an Int64 or
+Uint64 AVG. It uses at most five rows per table for grouping keys and
+three otherwise. It preserves tighter caps and other restrictions. The requested
 bound stays at the top level and `sample_bounds` records the smaller
 search. A miss falls back to general verification with the remaining
 time budget. With `--via`, a successful proof through the intermediate
