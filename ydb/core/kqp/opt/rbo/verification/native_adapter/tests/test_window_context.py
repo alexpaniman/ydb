@@ -12,7 +12,8 @@ from native_adapter import AdapterError, NativeArchive
 from native_adapter.cli import main
 from native_adapter.lower import lower
 from native_adapter.window_context import read_program
-from rbo_verifier.verify import VerificationError, build_transformation_pair_problem
+from rbo_verifier.ir import parse_snapshot
+from rbo_verifier.verify import VerificationError, build_transformation_pair_problem, solve
 
 from .test_adapter import Fixture, SOLVER, data_type, hx, row_type
 
@@ -83,7 +84,44 @@ def partition_pair(grouped=True, function="sum"):
     return raw, after
 
 
+def decimal_pair():
+    before, after = partition_pair()
+    for raw in (before, after):
+        raw["catalog"]["tables"][0]["columns"][1]["type"] = "Decimal(9,3)"
+        for node in raw["operators"]:
+            if node["kind"] == "Window":
+                node["fields"]["order"] = []
+                node["fields"]["functions"].pop()
+            if node["kind"] == "Aggregate":
+                node["fields"]["traits"].pop()
+            if not node["type"]:
+                continue
+            fields = node["type"]["item"]["items"]
+            fields[:] = [f for f in fields if f["name_hex"] != hx("5")]
+            for field in fields:
+                if field["name_hex"] in (hx("1"), hx("7")):
+                    field["type"] = data_type("Decimal(9,3)", True)
+                elif field["name_hex"] == hx("2"):
+                    field["type"] = data_type("Decimal(35,3)", True)
+    return before, after
+
+
 class PartitionExpansionTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_compare_structural_replay_to_independent_explicit_decimal_rows(self):
+        # This subset has both a row interpreter and a replay proof.
+        original, expanded = decimal_pair()
+        left, right = program(original), program(expanded)
+        replay = build_transformation_pair_problem(left, right, 2, observation_snapshot=left.observation)
+        self.assertEqual(replay.proof_method, "native_partition_expansion")
+        for equal_nulls, expected in ((True, "VERIFIED_BOUNDED"), (False, "COUNTEREXAMPLE")):
+            expanded["operators"][-2]["fields"]["keys"][0]["equal_nulls"] = equal_nulls
+            self.assertEqual(program(expanded) is not None, equal_nulls)
+            a, b = (parse_snapshot(lower(raw)) for raw in (original, expanded))
+            rows = build_transformation_pair_problem(a, b, 2, 10000, observation_snapshot=a, explicit_rows=True)
+            self.assertIsNone(rows.proof_method)
+            self.assertEqual(solve(rows, SOLVER, 2, 10000).status, expected)
+
     def test_global_join_can_have_the_scalar_on_either_side(self):
         before, after = partition_pair(grouped=False)
         after["operators"][-2]["children"].reverse()
