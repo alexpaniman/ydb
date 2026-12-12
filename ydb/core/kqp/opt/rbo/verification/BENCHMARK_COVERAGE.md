@@ -85,8 +85,8 @@ proof that accounts for integral AVG and sample deviation rounding.
 | Per-table bound | Stage proofs | Counterexamples | Inconclusive or unsupported |
 |---|---:|---:|---:|
 | 2 | 875 | 3 | 8 |
-| One million | 828 | 3 | 55 |
-| 10¹⁸ | 817 | 3 | 66 |
+| One million | 847 | 3 | 36 |
+| 10¹⁸ | 836 | 3 | 47 |
 
 Q58 also proves from Initial to the last logical plan, without a calendar
 constraint or intermediate captures. Its proof covers the original
@@ -128,12 +128,49 @@ These are elapsed times from individual process receipts, including startup.
 The runs used the same captures, Python, Z3 and 60-second solver budget
 in twelve disjoint batches. Machine load can differ between runs.
 
+### Correlated aggregates and filtered outer joins
+
+Verifier `4f2e2598deb` proves 19 additional stages at both large bounds
+relative to `957b2ce5753`. All 120 TPC-H stages now prove at 10¹⁸ rows
+per table. ClickBench proves 114 of 117 stages. TPC-DS has 602 proofs,
+three counterexamples and 44 unsupported stages at that bound. The
+whole-query verdicts stayed the same.
+
+All 19 stages previously used general SMT at two rows. The new two-row
+replay reports 860 structural proofs and 15 SMT proofs, with unchanged
+verdicts and successful replay of the three error witnesses.
+
+| Additional structural proofs | Stages | Queries |
+|---|---:|---|
+| Inline scalar subplans | 8 | TPC-DS Q1, Q30, Q32, Q81, Q92 and TPC-H Q2, Q17, Q20 |
+| Inline IN/EXISTS subplans | 1 | TPC-H Q20 |
+| Decorrelation | 8 | TPC-DS Q1, Q30, Q32, Q41, Q81, Q92 and TPC-H Q17, Q20 |
+| Logical rewrites I | 2 | TPC-DS Q41 and TPC-H Q2 |
+
+The first 17 use grouped lookups. The last two use a filter that rejects
+every NULL-extended row of its outer join. The [proof rules](TRUSTED_CORE.md)
+retain each query's original bag or sequence observation. The explicit
+row model independently proved all 19 input bag comparisons at two rows,
+after peeling matching terminal sorts and limits where applicable.
+
+As a negative check, changing one correlation comparison to `<` in
+each of the first 17 cases and a strict filter comparison to `<` in
+each of the last two prevented every new proof. At one row per table
+the explicit model returned 13 counterexamples. Six comparisons with
+abstract byte-string functions stayed inconclusive. These tests used
+deliberately modified inputs and do not count as optimizer findings.
+
+At two rows, the first 17 stages took 47.55 seconds combined on
+`957b2ce5753` and 16.99 seconds on `0dac0554d89`. Each figure is the
+sum of per-case medians from four fresh processes per revision. The
+revisions alternated on the same CPU for each case, including startup.
+
 ### Conditional diagnostics for open logical comparisons
 
-Verifier `1a47736c173` reproduced every unrestricted stage and whole-plan
-verdict above. At 10¹⁸ rows per table, the [logical aggregate checks](native_adapter/README.md#diagnosing-aggregates-in-a-logical-rewrite)
-give the following additional **conditional** proofs among the 66 open
-stages and 22 open whole-plan result slots. The rows overlap. None of
+On verifier `1a47736c173`, 817 stages proved at 10¹⁸ rows per table.
+The [logical aggregate checks](native_adapter/README.md#diagnosing-aggregates-in-a-logical-rewrite)
+gave the following additional **conditional** proofs among the 66 open
+stages and 22 open whole-plan result slots on that revision. The rows overlap. None of
 these outcomes contributes to the unrestricted totals above.
 
 | Condition on the before plan | Stages | Logical result slots |
