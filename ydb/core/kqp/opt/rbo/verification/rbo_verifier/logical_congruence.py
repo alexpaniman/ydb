@@ -159,6 +159,14 @@ def _rejects_padding(join, predicate, schemas):
             and (join.kind == "right" or not required.isdisjoint(schemas[join.right])))
 
 
+def _padded_column(expr):
+    # A required value may have an explicit lift to an optional type.
+    if (expr.kind == "if" and expr.args[0] == Expr("literal", result_type="Bool", nullable=False, value=True)
+            and expr.args[2].kind == "null"):
+        expr = expr.args[1]
+    return expr if expr.kind in {"column", "null"} else None
+
+
 def _count_before_deduplication(node, nodes):
     if node.distinct_all or len(node.aggregates) != 1:
         return node

@@ -11,7 +11,7 @@ from .ir import (
     ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
     _closed_probe_input, _conjuncts, _plan_descendants, column_shard_routes, plan_node_inputs, snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
-from .logical_congruence import input_cardinality_bound, proven_observation
+from .logical_congruence import _padded_column, input_cardinality_bound, proven_observation
 from .types import INTEGER_TYPES, STRING_TYPES, is_ordered_type, shuffle_key_type
 
 
@@ -1132,14 +1132,6 @@ def _scalar_factors(plan, schemas):
         else:
             return {}
     return result
-
-
-def _padded_column(expr):
-    # A required COUNT lane may have an explicit lift to Optional<Uint64>.
-    if (expr.kind == "if" and expr.args[0] == Expr("literal", result_type="Bool", nullable=False, value=True)
-            and expr.args[2].kind == "null"):
-        expr = expr.args[1]
-    return expr if expr.kind in {"column", "null"} else None
 
 
 def _split_scalar_group(left, right, left_factor, right_factor, row_bound):
