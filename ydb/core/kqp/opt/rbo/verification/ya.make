@@ -29,6 +29,7 @@ PY_SRCS(
     rbo_verifier/logical_scalar.py
     rbo_verifier/outcomes.py
     rbo_verifier/physical_congruence.py
+    rbo_verifier/predicate_facts.py
     rbo_verifier/projection_congruence.py
     rbo_verifier/list_parameters.py
     rbo_verifier/relation.py

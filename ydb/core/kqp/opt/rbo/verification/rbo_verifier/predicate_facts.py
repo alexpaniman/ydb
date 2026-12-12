@@ -1,0 +1,177 @@
+"""Canonicalize SQL-TRUE conjunctions on a single bag of joined rows.
+
+Term identifiers describe expressions. A fact about rows selected by a
+predicate is valid only in a conjunction that requires that predicate.
+In particular, one join cannot make a nullable key present in a sibling.
+"""
+
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
+
+from .ir import Expr
+from .types import INTEGER_TYPES
+
+
+def _components(edges):
+    """Return one representative and the full set of peers of each value."""
+    parents = {}
+
+    def leader(x):
+        while parents[x] != x:
+            parents[x] = parents[parents[x]]
+            x = parents[x]
+        return x
+
+    for a, b in edges:
+        parents.setdefault(a, a)
+        parents.setdefault(b, b)
+        x, y = sorted((leader(a), leader(b)))
+        parents[y] = x
+    groups = defaultdict(list)
+    for value in parents:
+        parents[value] = leader(value)
+        groups[parents[value]].append(value)
+    return parents, groups
+
+
+@dataclass(frozen=True, slots=True)
+class _Coalesce:
+    op: Expr
+    source: int
+    bound: int
+    default: int
+
+
+@dataclass(frozen=True, slots=True)
+class _FieldPredicate:
+    """A test whose inputs are all available after a change of row identity."""
+
+    op: Expr
+    args: tuple[int | _Coalesce, ...]
+    negated: bool = False
+
+    def project(self, aliases, literals, call):
+        def project_arg(arg):
+            if isinstance(arg, _Coalesce):
+                # The bound variable and literal belong to IfPresent itself.
+                return call(arg.op, (aliases[arg.source], arg.bound, arg.default))
+            return arg if arg in literals else aliases[arg]
+
+        predicate = call(self.op, tuple(map(project_arg, self.args)))
+        return call(Expr("not"), (predicate,)) if self.negated else predicate
+
+
+@dataclass(slots=True)
+class PredicateFacts:
+    """Metadata for interned terms in one plan's algebraic signature."""
+
+    literals: dict[int, Expr] = field(default_factory=dict)
+    comparisons: dict[int, tuple[Expr, tuple[int, int]]] = field(default_factory=dict)
+    equalities: dict[int, tuple[int, int]] = field(default_factory=dict)
+    equality_types: dict[int, str] = field(default_factory=dict)
+    disjunctions: dict[int, frozenset[frozenset[int]]] = field(default_factory=dict)
+    integer_ranges: dict[int, tuple[int, int, int]] = field(default_factory=dict)
+    coalesced: dict[int, _Coalesce] = field(default_factory=dict)
+    null_tests: dict[int, _FieldPredicate] = field(default_factory=dict)
+
+    def record_test(self, key, op, args):
+        if (op.kind == "if_present" and len(op.args) == 3 and op.result_type in INTEGER_TYPES
+                and op.args[1] == Expr("bound", depth=0) and op.args[2].kind == "literal"):
+            self.coalesced[key] = _Coalesce(op, *args)
+        elif op.kind == "exists":
+            self.null_tests[key] = _FieldPredicate(op, args)
+        elif op.kind == "not" and args[0] in self.null_tests:
+            child = self.null_tests[args[0]]
+            self.null_tests[key] = replace(child, negated=not child.negated)
+
+    def separate(self, domain, fields):
+        """Move tests depending only on the designated fields and constants.
+
+        On the preserved input of a LEFT or RIGHT JOIN the values, including
+        NULLs, survive all matches and misses. A test on group keys keeps
+        or rejects the whole group. Never move a constant across a global
+        aggregate.
+        """
+        factors, predicates = domain
+        movable = {}
+        for p in predicates:
+            if p in self.comparisons:
+                op, args = self.comparisons[p]
+                operands = []
+                for value in args:
+                    if value in fields or value in self.literals:
+                        operands.append(value)
+                    elif value in self.coalesced and self.coalesced[value].source in fields:
+                        operands.append(self.coalesced[value])
+                    else:
+                        break
+                else:
+                    if any(isinstance(v, _Coalesce) or v in fields for v in operands):
+                        movable[p] = _FieldPredicate(op, tuple(operands))
+            elif p in self.null_tests:
+                test = self.null_tests[p]
+                if test.args[0] in fields:
+                    movable[p] = test
+        return (factors, predicates.difference(movable)), movable.values()
+
+    def normalize(self, predicates, call, *, propagate_ranges):
+        # A disjunction is implied when the conjunction requires one full arm.
+        redundant = {p for p in predicates & self.disjunctions.keys()
+                     if any(arm <= predicates for arm in self.disjunctions[p])}
+        predicates = predicates - redundant
+
+        # Only ordinary equality in a transitive type establishes presence.
+        # Keep NULL-safe and mixed-type equalities as independent predicates.
+        edges = {}
+        for p in predicates:
+            if p in self.equalities:
+                a, b = self.equalities[p]
+                if a in self.equality_types and self.equality_types[a] == self.equality_types.get(b):
+                    edges[p] = a, b
+        if not edges:
+            return predicates
+        leaders, groups = _components(edges.values())
+        terms = set()
+        fixed = {}
+        for root, group in groups.items():
+            # A common literal keeps each component of a composite key visible.
+            # A singleton still needs x = x to reject NULL.
+            root = min((x for x in group if x in self.literals), default=root)
+            terms.update(call(Expr("eq"), (root, x)) for x in group if x != root or len(group) == 1)
+            if root in self.literals and self.literals[root].result_type in INTEGER_TYPES:
+                fixed.update((x, self.literals[root].value) for x in group)
+        remaining = predicates.difference(edges)
+        if propagate_ranges:
+            remaining = self._ranges(remaining, leaders, groups, fixed, call)
+        return remaining | terms
+
+    def _ranges(self, predicates, leaders, groups, fixed, call):
+        """Keep the same integer intervals wherever a key was filtered."""
+        ranges = set()
+        removed = set()
+        added = set()
+        for predicate in predicates & self.comparisons.keys():
+            op, (value, literal) = self.comparisons[predicate]
+            if op.kind not in {"lt", "lte", "gt", "gte"}:
+                continue
+            if predicate in self.integer_ranges:
+                key, low, high = self.integer_ranges[predicate]
+                if key in fixed and low <= fixed[key] < high:
+                    removed.add(predicate)
+                    continue
+            if literal not in self.literals or self.literals[literal].result_type not in INTEGER_TYPES:
+                continue
+            # COALESCE(key, default) returns key on *these* matching rows.
+            # Preserve the range on key even if spreading it to peers is too costly.
+            if value in self.coalesced and self.coalesced[value].source in leaders:
+                value = self.coalesced[value].source
+                removed.add(predicate)
+                added.add(call(op, (value, literal)))
+            if value in leaders and self.equality_types[value] in INTEGER_TYPES:
+                ranges.add((leaders[value], replace(op, args=()), literal))
+
+        # Prevent quadratic expansion of a compact set of filters.
+        if sum(len(groups[root]) for root, _, _ in ranges) <= 256:
+            for root, op, literal in ranges:
+                added.update(call(op, (x, literal)) for x in groups[root] if x not in self.literals)
+        return (predicates - removed) | added
