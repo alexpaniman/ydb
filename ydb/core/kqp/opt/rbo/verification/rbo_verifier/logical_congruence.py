@@ -183,6 +183,35 @@ def _rejects_padding(join, predicate, schemas):
             and (join.kind == "right" or not required.isdisjoint(schemas[join.right])))
 
 
+def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors):
+    """Compare complete results after discarding provably rejected padding.
+
+    Moving a filter through a chain of outer joins can change which join
+    lies immediately below it. Each reduction is valid on its own side.
+    Try both together, then either alone. Never search subsets of sites.
+    """
+    filters = tuple(_padding_filters(s.plan, schema) for s, schema in zip(plans, schemas))
+    if not any(filters):
+        return None
+
+    def signature(side, sites):
+        try:
+            return _signature(plans[side], intern, before_evaluation=True, fold_distinct=True, row_bound=row_bound,
+                              schemas=schemas[side], preserve_scan_order=False, padding_filters=sites,
+                              match_scalar_errors=match_scalar_errors)
+        except _OutsideAlgebra:
+            return None
+
+    reduced = tuple(signature(i, sites) for i, sites in enumerate(filters))
+    if reduced[0] is not None and reduced[0] == reduced[1]:
+        return "sequence" if reduced[0][-2] is not None else "bag"
+    if all(filters):
+        for i, result in enumerate(reduced):
+            if result is not None and result == signature(1 - i, ()):
+                return "sequence" if result[-2] is not None else "bag"
+    return None
+
+
 def _padded_column(expr):
     # A required value may have an explicit lift to an optional type.
     if (expr.kind == "if" and expr.args[0] == Expr("literal", result_type="Bool", nullable=False, value=True)
@@ -2233,21 +2262,8 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                 return "sequence" if left[-2] is not None else "bag"
         except _OutsideAlgebra:
             pass
-    # A matching pair of outer joins may already have the same signature
-    # even if only one has a filter immediately above it. Keep that proof
-    # first, then try the equivalent products of matched rows.
     if before_evaluation and all(s is not None for s in schemas):
-        filters = tuple(_padding_filters(s.plan, schema) for s, schema in zip((before, after), schemas))
-        if any(filters):
-            try:
-                left, right = (_signature(snapshot, intern, before_evaluation=True, fold_distinct=True, row_bound=row_bound,
-                                          schemas=schema, preserve_scan_order=False, padding_filters=sites,
-                                          match_scalar_errors=match_scalar_errors)
-                               for snapshot, schema, sites in zip((before, after), schemas, filters))
-                if left == right:
-                    return "sequence" if left[-2] is not None else "bag"
-            except _OutsideAlgebra:
-                pass
+        return _match_filtered_joins((before, after), schemas, intern, row_bound, match_scalar_errors)
     return None
 
 

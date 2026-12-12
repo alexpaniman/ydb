@@ -1941,6 +1941,32 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assert_agrees_with_rows(base, after, expected)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_strict_filter_moves_one_level_through_nested_outer_joins(self):
+        tables = tuple(Table(t, (Column("k", "Int64", True),), ()) for t in ("a", "b", "c"))
+        scans = tuple(Scan(t.name, t.name, (ScanColumn("k", t.name),), None, None) for t in tables)
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        inside = Join("inside", "b", "c", "left", (JoinKey("b", "c", True),), true)
+        outside = Join("outside", "a", inside.id, "left", (JoinKey("a", "b", True),), true)
+        key = Expr("column", column="c")
+        one = Expr("literal", result_type="Int64", nullable=False, value=1)
+        strict = Expr("eq", (key, one))
+        allows_missing = Expr("not", (Expr("exists", (key,)),))
+        for predicate, expected in ((strict, "VERIFIED_BOUNDED"), (allows_missing, "COUNTEREXAMPLE")):
+            with self.subTest(predicate=predicate.kind):
+                selected = Filter("selected", outside.id, predicate)
+                early = replace(selected, input=inside.id)
+                pushed = replace(outside, right=early.id, kind="inner")
+                output = ("a", "b", "c")
+                before = Snapshot(tables, Plan((*scans, inside, outside, selected), selected.id, output, ()))
+                after = Snapshot(tables, Plan((*scans, inside, early, pushed), pushed.id, output, ()))
+                for source, target in ((before, after), (after, before)):
+                    proof = build_transformation_pair_problem(source, target, 10**18, observation_snapshot=source,
+                                                              structural_only=True)
+                    self.assertEqual(proof is not None, expected == "VERIFIED_BOUNDED")
+                explicit = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+                self.assertEqual(solve(explicit, SOLVER, 2, 5000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_outer_join_keeps_on_and_where_separate(self):
         base = _snapshot(kind="left")
         left, right, join = base.plan.nodes
