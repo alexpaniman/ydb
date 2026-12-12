@@ -14,7 +14,7 @@ from native_adapter.scalar_demand import find_demand_input
 from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection,
-    ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput, Table,
+    ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput, Table, UniqueKey,
 )
 from rbo_verifier.verify import SolverQuery
 
@@ -68,6 +68,19 @@ def search(before, after, bound=2):
     return find_demand_input(before, after, before, bound, SOLVER, 5000, 5000)
 
 
+def pushed_filter(gate_value=None):
+    """A probe can demand the raw scalar before the independent test rejects it."""
+    before, after = pair()
+    gate = Expr("eq", (col("p"), gate_value or Expr("literal", result_type="Int64", nullable=False, value=1)))
+    *prefix, test = before.plan.nodes
+    test = replace(test, predicate=Expr("and", (test.predicate, gate)))
+    before = replace(before, plan=replace(before.plan, nodes=(*prefix, test)))
+    *prefix, cross, test = after.plan.nodes
+    early = Filter("early", cross.left, gate)
+    after = replace(after, plan=replace(after.plan, nodes=(*prefix, early, replace(cross, left=early.id), test)))
+    return before, after
+
+
 class ScalarDemandTests(unittest.TestCase):
     def test_validate_anchor_even_without_guards(self):
         before, _ = pair()
@@ -116,6 +129,98 @@ class ScalarDemandTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
             main(["find-scalar-input", "a", "b", "--observation", "a", "--capture", "c", "--solver", "z3"])
         self.assertEqual(caught.exception.code, 2)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            main(["find-scalar-input", "--paired", "--capture", "c", "--solver", "z3"])
+        self.assertEqual(caught.exception.code, 2)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_paired_search_fixes_lookup_and_flips_only_the_unchecked_side(self):
+        before, after = pushed_filter()
+        bound = TableRowBounds(10**18, {"P": 1, "A": 0}, integer_ranges={("T", "v"): (7, 7), ("P", "p"): (0, 0)})
+        for left, right, side, other in ((before, after, "after", "before"), (after, before, "before", "after")):
+            result = find_demand_input(left, right, left, bound, SOLVER, 5000, 5000, paired=True)
+            self.assertEqual(result["status"], "CANDIDATE")
+            self.assertEqual(result["timing_sensitive_side"], side)
+            self.assertEqual(result["shared_lookup_tables"], ["T"])
+            self.assertEqual(result["attempts"][-1]["row_bound"], 2)
+            sparse = result["lookup_only"]
+            self.assertEqual(sparse["guards"], result["guards"])
+            for view, probe, outcome in ((sparse, [], "success"), (result, [{"p": 0}], "error")):
+                self.assertEqual(view["candidate"]["witness"], {"T": [{"v": 7}, {"v": 7}], "P": probe, "A": []})
+                self.assertEqual(view["outcomes"]["consumer"], {side: "success", other: outcome})
+                self.assertEqual(view["outcomes"]["producer"], {side: "error", other: outcome})
+                self.assertTrue(view["guards"][0]["count_exceeded"])
+                self.assertFalse(view["guards"][0]["has_consumer_input"])
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_single_timing_example_need_not_have_a_paired_conflict(self):
+        before, after = pair()
+        self.assertEqual(search(before, after)["status"], "CANDIDATE")
+        for a, b, bound in ((before, after, 2), (*pushed_filter(), TableRowBounds(2, {"P": 0})),
+                            (*pushed_filter(), TableRowBounds(2, {}, integer_ranges={("P", "p"): (1, 1)}))):
+            report = find_demand_input(a, b, a, bound, SOLVER, 5000, 5000, paired=True)
+            self.assertEqual(report["status"], "NO_CANDIDATE")
+            self.assertEqual(report["attempts"][-1]["status"], "UNSAT")
+            self.assertNotIn("lookup_only", report)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_paired_search_shares_parameters_and_tracks_indexes_by_base_table(self):
+        def indexed(snapshot):
+            tables = []
+            for table in snapshot.tables:
+                keys = (table.columns[0].name,)
+                base = replace(table, primary_key=keys, unique_keys=(UniqueKey(keys, False),))
+                tables.extend((base, replace(base, name="index_" + table.name, derived_from=table.name)))
+            nodes = snapshot.plan.node_map()
+            for key in ("lookup", "probe"):
+                scan = nodes[key]
+                nodes[key] = replace(scan, table="index_" + scan.table)
+            return replace(snapshot, tables=tuple(tables), plan=replace(snapshot.plan, nodes=tuple(nodes.values())))
+
+        parameter = Expr("parameter", parameter="$key", result_type="Int64", nullable=False)
+        before, after = map(indexed, pushed_filter(parameter))
+        report = find_demand_input(before, after, before, 2, SOLVER, 5000, 5000, paired=True)
+        self.assertEqual(report["status"], "CANDIDATE")
+        full = report["candidate"]
+        sparse = report["lookup_only"]["candidate"]
+        self.assertEqual(report["shared_lookup_tables"], ["T"])
+        self.assertEqual(full["parameters"], sparse["parameters"])
+        self.assertEqual(full["witness"]["T"], sparse["witness"]["T"])
+        self.assertTrue(full["witness"]["P"])
+        self.assertFalse(sparse["witness"]["P"])
+        self.assertEqual(set(sparse["witness"]), {"T", "P", "A"})
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_paired_search_keeps_membership_input_used_by_the_lookup(self):
+        before, after = pushed_filter()
+        nodes = after.plan.node_map()
+        allowed = Scan("allowed", "A", (ScanColumn("k", "k"),), None, None)
+        keep = Filter("keep", "lookup", col("member"))
+        member = InSubplan("member", allowed.id, SubplanOutput("v", "Int64", False),
+                           SubplanOutput("k", "Int64", False), (keep.id,))
+        nodes.update({allowed.id: allowed, keep.id: keep, "group": replace(nodes["group"], input=keep.id)})
+        after = replace(after, plan=replace(after.plan, nodes=tuple(nodes.values()), subplans=(member,)))
+        report = find_demand_input(before, after, before, 2, SOLVER, 5000, 5000, paired=True)
+        self.assertEqual(report["status"], "CANDIDATE")
+        self.assertEqual(report["shared_lookup_tables"], ["A", "T"])
+        sparse = report["lookup_only"]["candidate"]["witness"]
+        self.assertTrue(sparse["A"])
+        self.assertEqual(sparse["A"], report["candidate"]["witness"]["A"])
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_paired_cli_includes_both_databases_and_archive_identities(self):
+        before, after = pushed_filter()
+        with mock.patch("native_adapter.cli.load_for_verification", side_effect=[(before, "a"), (after, "b")]):
+            with redirect_stdout(io.StringIO()) as out:
+                status = main(["find-scalar-input", "left", "right", "--observation", "left",
+                               "--solver", SOLVER, "--paired"])
+        self.assertEqual(status, 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["scope"], "logical_scalar_demand_pair")
+        self.assertEqual(report["native_structure_sha256"], {"before": "a", "after": "b", "observation": "a"})
+        for view in (report, report["lookup_only"]):
+            self.assertEqual(len(view["candidate"]["witness"]["T"]), 2)
+        self.assertNotEqual(report["candidate"]["witness"]["P"], report["lookup_only"]["candidate"]["witness"]["P"])
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_two_identical_rows_and_an_empty_probe(self):
