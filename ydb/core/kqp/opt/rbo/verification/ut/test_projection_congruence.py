@@ -8,7 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_aggregate_inputs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit,
-    OuterBind, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table,
+    EmptySource, OuterBind, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table,
     UnionAll, UnionInput, VarianceStateType, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import common_result_maps, projected_observation
@@ -46,6 +46,51 @@ class ProjectionCongruenceTest(unittest.TestCase):
 
     def plan(self, nodes, output):
         return Snapshot((self.table,), Plan(tuple(nodes), nodes[-1].id, tuple(output), ()))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_only_a_total_unobserved_global_count_can_become_a_single_empty_row(self):
+        source = Scan("source", "t", (ScanColumn("n", "k"),), None, None)
+        total = AggregateTrait("k", "count", "c", "Uint64", False, False, False)
+        group = Aggregate("counts", source.id, (), (total, replace(total, output="other")), "undefined", False)
+        true = literal("Bool", True)
+        join = Join("join", group.id, self.scan.id, "cross", (), true)
+        unit = EmptySource(group.id)
+        after = self.plan((unit, self.scan, join), ("v",))
+
+        def check(nodes, equivalent):
+            before = self.plan(nodes, ("v",))
+            self.assertEqual(proof(before, after), "bag" if equivalent else None)
+            raw = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+            self.assertEqual(solve(raw, SOLVER, 2, 5000).status,
+                             "VERIFIED_BOUNDED" if equivalent else "COUNTEREXAMPLE")
+
+        check((source, group, self.scan, join), True)
+        # A filtered-out count input still gives one occurrence for every right row.
+        check((replace(source, predicate=literal("Bool", False)), group, self.scan, join), True)
+        # Grouping can duplicate the right side. A predicate can read a count
+        # even though the count does not appear in the final schema.
+        check((source, replace(group, keys=("k",)), self.scan, join), False)
+        read_count = Filter("selected", join.id, Expr("gt", (col("other"), literal("Uint64", 1))))
+        check((source, group, self.scan, join, read_count), False)
+
+    def test_unused_global_count_keeps_an_input_guard_and_shared_consumers(self):
+        guard = Project("g", self.scan.id, (Projection("k", col("v"), require_at_most_one="n"),), False)
+        count = AggregateTrait("k", "count", "c", "Uint64", False, False, False)
+        group = Aggregate("counts", guard.id, (), (count,), "undefined", False)
+        join = Join("join", group.id, self.scan.id, "cross", (), literal("Bool", True))
+        before = self.plan((self.scan, guard, group, join), ("v",))
+        after = self.plan((self.scan, EmptySource(group.id), join), ("v",))
+        self.assertIsNone(proof(before, after))
+
+        # One use observes only multiplicity, another reads the value.
+        alias = project("alias", group.id, ("second", "c"))
+        both = Join("both", join.id, alias.id, "cross", (), literal("Bool", True))
+        group = replace(group, input=self.scan.id, aggregates=(replace(count, input="n"),))
+        changed = replace(group, input="filtered")
+        drop = Filter("filtered", self.scan.id, literal("Bool", False))
+        first = self.plan((self.scan, group, join, alias, both), ("v", "second"))
+        second = self.plan((self.scan, drop, changed, join, alias, both), ("v", "second"))
+        self.assertIsNone(proof(first, second))
 
     def test_duplicate_reductions_share_one_group_visitation(self):
         table = Table("t", tuple(Column(k, "Int64", True) for k in ("v", "m")), ())

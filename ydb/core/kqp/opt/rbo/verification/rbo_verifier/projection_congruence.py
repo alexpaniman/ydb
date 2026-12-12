@@ -67,6 +67,14 @@ def _live_fields(context, *, skip_predicates=()):
     return needed
 
 
+def _plain_global_count(node):
+    """Such a group emits exactly one row, including when its input is empty."""
+    return (isinstance(node, Aggregate) and node.phase == "undefined" and not node.keys
+            and not node.distinct_all and bool(node.aggregates)
+            and all(t.function == "count" and not t.distinct and not t.unwrap and t.state is None
+                    for t in node.aggregates))
+
+
 def _order_hidden_by_sort(context):
     """Find streams whose every use observes only the bag until a fresh full sort."""
     hidden = set()
@@ -148,6 +156,15 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
     needed = None
     constants = set()
     join_sources = {}
+
+    def live_fields(key):
+        nonlocal needed
+        if needed is None:
+            # Captures have additional demand edges. Keep all their fields.
+            captured = (context.snapshot.plan.subplans or context.lateral_closed_inputs
+                        or any(isinstance(n, LateralApply) for n in context.nodes.values()))
+            needed = context.schemas if captured else _live_fields(context)
+        return needed[key]
 
     def field(key, can_fail=False):
         ident = intern(key)
@@ -258,7 +275,6 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
         raise _OutsideProjectionProof
 
     def visit(key):
-        nonlocal needed
         if key in seen:
             return seen[key]
         if abstract_input == key:
@@ -270,6 +286,14 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
             seen[key] = site, {k: field(("input field", site, c)) for k, c in schema.items()}
             return seen[key]
         node = context.nodes[key]
+        if (abstract_body is None and abstract_input is None and _plain_global_count(node)
+                and not live_fields(key)
+                and _closed_probe_input(node.input, context.nodes, context.subplans_by_consumer)):
+            # No consumer uses a count, and evaluating its closed input cannot
+            # fail. Preserve multiplicity with the single empty tuple. Keep
+            # this producer's site and any other uses of its input separate.
+            layouts.append((Aggregate, node.aggregates))
+            node = EmptySource(key)
         if key in private_prefixes:
             seen[key] = visit(node.input)
             return seen[key]
@@ -301,11 +325,6 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
             columns, definitions, aliases, evaluation = {}, [], [], []
             computed = {}
             input_can_fail = not partial.isdisjoint(scope.values())
-            if needed is None and input_can_fail:
-                # Descriptor roots and correlated inputs are additional demand
-                # edges. Conservatively keep every partial lane in such plans.
-                has_captures = context.snapshot.plan.subplans or context.lateral_closed_inputs
-                needed = context.schemas if has_captures else _live_fields(context)
             for p in node.columns:
                 expr = p.expression
                 if node.logical_window and expr.kind in _WINDOWS:
@@ -317,7 +336,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
                 if expr.kind == "column" and not checked and expr.column not in virtual:
                     columns[p.output] = value
                     aliases.append((p.output, expr.column))
-                    if value in partial and p.output in needed[key]:
+                    if value in partial and p.output in live_fields(key):
                         evaluation.append(("forward", value))
                 elif not checked and not input_can_fail and _total_at_site(expr):
                     # The same expression on the same row has the same value.
