@@ -24,7 +24,7 @@ def resolve_carriers(archive, scalar_type):
     operators = archive.operators
     resolved = {}
     pads = {}
-    integral_sources = {}
+    sources = {}
 
     def field(node, name):
         annotation = node["type"]
@@ -43,7 +43,10 @@ def resolve_carriers(archive, scalar_type):
                 continue
             output = trait["output"]
             annotation = field(final, output)
-            if not tuple_item(annotation) and scalar_type(annotation)[0] != "Double":
+            # Even a scalar-annotated Decimal result can be fed by a padded
+            # union containing physical tuple pads for the other AVG lanes.
+            if (not tuple_item(annotation) and scalar_type(annotation)[0] != "Double"
+                    and not any(operators[c]["kind"] == "UnionAll" for c in final["children"])):
                 continue
             require(len(final["children"]) == 1, "Final AVG needs one input")
             pending = [(final["children"][0], trait["input"])]
@@ -93,8 +96,8 @@ def resolve_carriers(archive, scalar_type):
                     producers.append(scalar_type(field(operators[args[0]], matches[0]["input"])))
             require(len(producers) == 1, "expected one AVG producer")
             logical, _ = producers[0]
+            sources[final["id"], output] = producers[0]
             if logical in INTEGER_TYPES:
-                integral_sources[final["id"], output] = producers[0]
                 logical = "Double"
             else:
                 require(decimal.is_type(logical), "expected an integral or Decimal AVG producer")
@@ -106,6 +109,7 @@ def resolve_carriers(archive, scalar_type):
                     require(resolved.setdefault(node_id, {}).setdefault(name, logical) == logical, "conflicting AVG tuple types")
                 else:
                     name, nullable = scalar_type(annotation)
-                    require(name == logical and (logical == "Double" or nullable), "inconsistent logical AVG state")
+                    require(name == logical and (logical == "Double" or nullable or not producers[0][1]),
+                            "inconsistent logical AVG state")
             pads.update((key, logical) for key in padding)
-    return resolved, pads, integral_sources
+    return resolved, pads, sources
