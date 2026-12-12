@@ -58,6 +58,23 @@ python3 -m native_adapter verify before.json after.json --observation initial.js
   --rows 2 --solver /path/to/z3 --search-scalar-witness
 ```
 
+The standalone verifier accepts the same native captures. Build once
+from the repository root, then run the binary wherever the plans and Z3
+are available on a compatible host.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+balance ./ya make --build relwithdebinfo "$v/bin"
+"$v/bin/kqp_rbo_verify" --native before.json after.json --observation initial.json \
+  --rows 2 --solver /path/to/z3 --search-scalar-witness
+```
+
+Put `--native` first for a rewrite, or use `--native-endpoint --capture
+attempt.json` for [physical endpoints](native_adapter/README.md).
+The default mode still reads semantic snapshots. The source command
+above picks up Python edits immediately. Rebuild the binary to include
+those edits.
+
 The JSON verdict identifies the compared archives and the row cap per base
 table. `VERIFIED_BOUNDED` reports a `proof_method`. For `smt` the solver ruled
 out a mismatch in the bounded model. Other methods name the structural

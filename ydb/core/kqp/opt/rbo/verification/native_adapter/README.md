@@ -305,6 +305,18 @@ python3 -m native_adapter verify initial.native.json candidate.native.json \
   --timeout-ms 10000 --construction-timeout-ms 120000
 ```
 
+For the [standalone build](../README.md#check-a-captured-rule-change),
+replace `python3 -m native_adapter verify` with `kqp_rbo_verify --native`
+or `python3 -m native_adapter verify-endpoint` with
+`kqp_rbo_verify --native-endpoint`. The binary packages the same loader
+and proof code. Z3 remains an external executable. To check a built
+binary from the verifier directory, run
+
+```bash
+RBO_VERIFY_BINARY="$PWD/bin/kqp_rbo_verify" python3 dev.py --suite workflow \
+  --solver /existing/z3 --require-solver --filter '*StandaloneTest*'
+```
+
 The verdict records the archive hashes and uses the
 `OPTIMIZER_TRANSFORMATION_PAIR` scope. When the initial archive is the left
 input, the verifier reuses its parsed plan and ordering observation. The same
