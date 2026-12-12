@@ -117,12 +117,72 @@ logical slots and 382 of 386 queries prove at two rows. At 10¹⁸, 372
 slots and 370 queries prove. The routed Final results are unchanged
 at both large bounds.
 
+On `dfe2227b2bc`, the two-row stage replay took a median of 1.28 seconds
+per case including startup. The 95th percentile was 2.40 seconds and
+the slowest case took 5.46 seconds. The run used twelve parallel
+single-CPU workers. At one million rows only TPC-DS Q84 filter pushdown
+exceeded the row model. At 10¹⁸, nine stages exceeded it. The other
+open stages reached a scalar guard or an arithmetic exclusion.
+
 In alternating runs against `178a9014c53`, Q58 went from 2.38 to 1.11
 seconds at two rows and from 1.77 to 1.11 seconds at 10¹⁸. Each figure
 is the median of four fresh processes on one CPU, including startup.
 The sum of medians for seven controls changed by less than one percent
 at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
 with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
+
+### Sufficient conditions for the open logical comparisons
+
+The verifier can isolate a sufficient condition for every open logical
+comparison in the two-row and 10¹⁸-row runs. These are separate checks
+on the same plan hashes. They leave the unrestricted results above and
+the three replayed counterexamples unchanged.
+
+| Per-table bound | Comparison | With explicit input constraints | With stable AVG and sample deviation |
+|---|---|---:|---:|
+| 2 | Stage | 4 | 1 |
+| 2 | Whole logical result slot | 3 | 1 |
+| 10¹⁸ | Stage | 12 | 15 |
+| 10¹⁸ | Whole logical result slot | 7 | 10 |
+
+Use the following options with `verify` for the first group. Each listed
+query has one open logical result slot at 10¹⁸. The extra constraints
+apply only to the corresponding query.
+
+| Query | Stages at 10¹⁸ | Sufficient options |
+|---|---:|---|
+| ClickBench Q10 | 2 | `--max-key-rows /Root/hits:RegionID=274877906945` |
+| TPC-DS Q6 | 1 | `--determines /Root/test/ds/date_dim:d_year,d_moy=d_month_seq` |
+| TPC-DS Q14 second result | 2 | `--determines /Root/test/ds/date_dim:d_year,d_moy,d_dom=d_date_sk` |
+| TPC-DS Q25 | 1 | `--integer-range /Root/test/ds/item.i_item_sk=1..502000` <br> `--integer-range /Root/test/ds/store_sales.ss_ticket_number=1..24000000000` <br> `--integer-range /Root/test/ds/catalog_sales.cs_order_number=1..16000000000` |
+| TPC-DS Q54 | 2 | `--determines /Root/test/ds/date_dim:d_year,d_moy=d_month_seq` <br> `--table-rows /Root/test/ds/store=10000001000` |
+| TPC-DS Q77 | 3 | `--integer-range /Root/test/ds/catalog_sales.cs_call_center_sk=1..60` <br> `--integer-range /Root/test/ds/catalog_returns.cr_call_center_sk=1..60` |
+| TPC-DS Q84 | 1 | `--max-text-bytes /Root/test/ds/customer.c_first_name=2147483646` |
+
+Q6 scalar inlining and its whole logical result now prove through 10¹⁸
+with the calendar constraint. The independent two-row SMT model confirmed
+both comparisons with structural shortcuts disabled. If the month sequence
+may differ from day to day, both large-bound proofs decline. In Q84,
+increasing the byte cap by one leaves both comparisons open.
+
+```bash
+pair="$corpus/cases/tpcds-q6-r0-s0-inline-scalar-subplans"
+python3 -m native_adapter verify "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --rows 1000000000000000000 --solver "$solver" \
+  --determines /Root/test/ds/date_dim:d_year,d_moy=d_month_seq
+```
+
+For the second group, `verify-moment-inputs` reports which before-plan
+groups must have stable results across reduction orders. This covers
+TPC-DS Q7, Q13, Q17, Q22, Q26, Q27, Q35, both Q39 results and Q85.
+At two rows only Q17 needs this check. A `VERIFIED_BOUNDED_CONDITIONAL`
+verdict leaves the arithmetic premise to be established separately.
+
+```bash
+pair="$corpus/cases/tpcds-q17-r0-s0-push-filters-before-inlining"
+python3 -m native_adapter verify-moment-inputs "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --rows 2
+```
 
 ### Small examples of integral AVG rounding
 

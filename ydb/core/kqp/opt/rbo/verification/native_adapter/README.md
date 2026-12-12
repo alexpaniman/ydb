@@ -389,6 +389,11 @@ lookups. The `reason` describes what remains open. In particular, when a
 scalar can return two rows, the verifier may still need to establish
 whether both plans evaluate it. Count this comparison as inconclusive.
 
+If the lookup is guaranteed to return at most one row, the verifier can
+prove that its COUNT guard always passes. For example, a calendar dependency
+can bound the DISTINCT month lookup in [TPC-DS Q6](../BENCHMARK_COVERAGE.md#sufficient-conditions-for-the-open-logical-comparisons).
+Use `--determines` only when the data satisfies the stated dependency.
+
 For logical pairs above two rows, `guard_example` can show an input on
 which a scalar cardinality check can fail. The nested `sample_bounds`
 and `witness` describe that input. The conditional proof still covers

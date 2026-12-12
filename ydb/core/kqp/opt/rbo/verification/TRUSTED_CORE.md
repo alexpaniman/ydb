@@ -382,6 +382,15 @@ Any peeled terminal ordering and limit must match. This argument discharges
 only the semantic mismatch outside the exclusions. Every original exclusion
 still has to be unreachable for an unrestricted bounded proof.
 
+The structural proof can also discharge a guard before constructing rows.
+For each projected value it checks the COUNT and MIN traits and bounds
+the cardinality of the closed lookup feeding that global group. At most
+one input row suffices, even if a consumer can skip the scalar. A bound on
+the consumer alone says nothing about the lookup. The deduction applies
+only to the checked output. The verifier retains other checks and compares
+the complete normalized plans under the original result observation.
+Explicit table bounds and functional dependencies remain part of the verdict.
+
 When a filter uses both a correlated scalar and an independent global
 aggregate, the verifier can attach the latter by a cross join before
 collecting distinct correlation keys. The aggregate must be repeatable
