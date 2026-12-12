@@ -60,6 +60,10 @@ For an integral AVG, `UNKNOWN` can include a
 [`rounding_example`](native_adapter/README.md#understanding-an-avg-rounding-example).
 It gives the input rows and two ways to sum one group's values that
 produce different means.
+For a Decimal SUM, check
+[`restricted_proofs`](native_adapter/README.md#bounding-decimal-sums-across-joins).
+Each entry proves the same comparison under its own row or value bounds
+and any listed functional dependencies. The original verdict stays open.
 
 To try several caps on one pair, replace `--rows 2` with
 `--row-bounds 2 3 10`. A proof at a larger cap covers every smaller cap.

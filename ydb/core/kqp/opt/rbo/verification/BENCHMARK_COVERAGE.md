@@ -85,7 +85,7 @@ fail and separately checks successful results. The four remaining scalar
 obligations are in Q6, Q14's second result and Q54. Q17 still needs a
 proof that accounts for integral AVG and sample deviation rounding.
 
-| Per-table bound | Stage proofs | Counterexamples | Inconclusive or unsupported |
+| Per-table bound | Stage proofs | Counterexamples | Inconclusive |
 |---|---:|---:|---:|
 | 2 | 878 | 3 | 5 |
 | 3 | 870 | 3 | 13 |
@@ -124,11 +124,39 @@ single-CPU workers. At one million rows only TPC-DS Q84 filter pushdown
 exceeded the row model. At 10¹⁸, nine stages exceeded it. The other
 open stages reached a scalar guard or an arithmetic exclusion.
 
-On `0b747b0c8df`, all 886 stages at one million rows have a proof, a
-counterexample or an explicit reason for an inconclusive result. At
-10¹⁸ the row construction limit still blocks six stages and three whole
-logical slots in TPC-DS Q25, Q54 and Q77. The 21 other inconclusive
-stages at this bound have a scalar, arithmetic or text condition.
+On `2e1090887ed`, every stage at the five bounds above and every whole
+logical slot at two and 10¹⁸ rows has a proof, a counterexample or an
+explicit reason for an inconclusive result. The two-row stage replay
+took a median of 1.38 seconds per case with startup, a 95th percentile
+of 2.50 seconds and a maximum of 5.88 seconds on twelve single-CPU workers.
+
+At 10¹⁸, six stages and three whole logical slots previously stopped at
+the row construction limit. The verifier now returns `UNKNOWN` and
+three [restricted proofs](native_adapter/README.md#bounding-decimal-sums-across-joins)
+for each. Each row below gives two alternative row bounds. The single-table
+cap leaves the other tables at 10¹⁸. The third option limits the total
+absolute amounts in the input columns.
+
+| TPC-DS comparison | Uniform rows per table | Single-table cap |
+|---|---:|---|
+| Q25 filter pushdown and whole logical plan | 100,000,005,000,000 | `store_sales` ≤ 10,000,001,000 |
+| Q54 logical rewrites I | 100,000,005,000,000 | `store_sales` ≤ 10,000,001,000 |
+| Q54 scalar inlining and whole logical plan, with the calendar dependency below | 100,000,005,000,000 | `store_sales` ≤ 10,000,001,000 |
+| Q77 shared subtree expansion, logical rewrites I, filter pushdown and whole logical plan | 50,000,002,500,000 | `catalog_sales` ≤ 2,500,000,250 |
+
+Q54 scalar inlining and its whole logical result require
+`--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq` for all
+three alternatives. Replaying all 27 alternatives with explicit flags
+reproduced the proof methods and original plan hashes. The separately
+captured Q54 filter pushdown still has a two-row counterexample.
+
+As a separate check, we measured seven Decimal columns across local
+TPC-DS exports of store and catalog sales and returns. Each column's
+absolute total fit its proposed cap. The largest was 526,247,064,652
+cents for `ss_ext_sales_price`. All 73,049 date rows satisfied the
+calendar dependency. Using the measured totals as explicit bounds
+reproduced all nine proofs offline. These measurements apply only to
+those exports. The proofs cover any inputs satisfying the stated bounds.
 
 In alternating runs against `178a9014c53`, Q58 went from 2.38 to 1.11
 seconds at two rows and from 1.77 to 1.11 seconds at 10¹⁸. Each figure
