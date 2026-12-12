@@ -4,6 +4,7 @@ PY_SRCS(
     rbo_verifier/__init__.py
     rbo_verifier/__main__.py
     rbo_verifier/aggregate.py
+    rbo_verifier/aggregate_stability.py
     rbo_verifier/analysis.py
     rbo_verifier/average_probe.py
     rbo_verifier/bounds.py
@@ -33,6 +34,7 @@ PY_SRCS(
     rbo_verifier/relation.py
     rbo_verifier/scalar.py
     rbo_verifier/scalar_lookup.py
+    rbo_verifier/scan_matching.py
     rbo_verifier/shared_subtrees.py
     rbo_verifier/smt.py
     rbo_verifier/stable_pickle.py
