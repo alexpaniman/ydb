@@ -1,0 +1,118 @@
+"""Check row bounds against all small bags, without using the SMT evaluator."""
+
+import unittest
+from collections import Counter
+from itertools import combinations_with_replacement, product
+
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    Aggregate, Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UniqueKey,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import input_cardinality_bound
+
+
+def small_bags():
+    rows = tuple(product((None, 0, 1), repeat=2))
+    return [bag for size in range(3) for bag in combinations_with_replacement(rows, size)]
+
+
+def multiplicity(keys):
+    return max(Counter(keys).values(), default=0)
+
+
+def maxima(left_bags, right_bags, equal_nulls, keep):
+    """Count matching occurrences, then count distinct (left key, right payload) tuples."""
+    total = per_key = groups_per_key = 0
+    for lhs, rhs in product(left_bags, right_bags):
+        matches = [(a, d) for a, _ in lhs for c, d in rhs if a == c and (a is not None or equal_nulls) and keep(d)]
+        total = max(total, len(matches))
+        per_key = max(per_key, multiplicity(a for a, _ in matches))
+        groups_per_key = max(groups_per_key, multiplicity(a for a, _ in set(matches)))
+    return total, per_key, groups_per_key
+
+
+class RowCardinalityTest(unittest.TestCase):
+    def test_bounds_cover_every_two_row_bag_including_nulls_and_duplicates(self):
+        bags = small_bags()
+        columns = (Column("k", "Int32", True), Column("v", "Int32", True))
+        left = Scan("left", "t", (ScanColumn("k", "a"), ScanColumn("v", "b")), None, None)
+        right = Scan("right", "u", (ScanColumn("k", "c"), ScanColumn("v", "d")), None, None)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        present = Expr("exists", (Expr("column", column="d"),))
+        missing = Expr("not", (present,))
+        restrictions = (
+            ((), (), lambda rows: True),
+            ((UniqueKey(("k",), True),), (), lambda rows: multiplicity(k for k, _ in rows if k is not None) <= 1),
+            ((UniqueKey(("v",), True),), (), lambda rows: multiplicity(v for _, v in rows if v is not None) <= 1),
+            ((), ("u:k=1",), lambda rows: multiplicity(k for k, _ in rows) <= 1),
+            ((), ("u:v=1",), lambda rows: multiplicity(v for _, v in rows) <= 1),
+            ((), ("u:k,v=1",), lambda rows: len(set(rows)) == len(rows)),
+        )
+        filters = ((truth, lambda v: True), (present, lambda v: v is not None), (missing, lambda v: v is None))
+        for equal_nulls, (unique, caps, allowed), (predicate, keep) in product((False, True), restrictions, filters):
+            tables = (Table("t", columns, ()), Table("u", columns, unique))
+            selected = Filter("selected", right.id, predicate)
+            join = Join("pairs", left.id, selected.id, "inner", (JoinKey("a", "c", equal_nulls),), truth)
+            group = Aggregate("groups", join.id, ("a", "d"), (), "undefined", False)
+            snapshot = Snapshot(tables, Plan((left, right, selected, join, group), group.id, group.keys, ()))
+            bound = resolve_table_bounds(2, [], tables, key_row_bounds=caps)
+            schemas = ValidatedPlan(snapshot).schemas
+            actual = maxima(bags, [bag for bag in bags if allowed(bag)], equal_nulls, keep)
+            for (node, keys), observed in zip(((join, ()), (join, ("a",)), (group, ("a",))), actual):
+                with self.subTest(nulls=equal_nulls, key=unique, cap=caps, predicate=predicate.kind,
+                                  node=node.id, grouped=keys):
+                    maximum = input_cardinality_bound(snapshot, node.id, bound, schemas, group_columns=keys)
+                    self.assertIsNotNone(maximum)
+                    self.assertGreaterEqual(maximum, observed)
+
+    def test_groups_per_partial_key_require_all_remaining_fields_fixed(self):
+        columns = (Column("k", "Int32", True), Column("v", "Int32", True))
+        left = Scan("left", "t", (ScanColumn("k", "a"), ScanColumn("v", "b")), None, None)
+        right = Scan("right", "u", (ScanColumn("k", "c"), ScanColumn("v", "d")), None, None)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        for equal_nulls, restriction, payload, singleton in (
+            (False, "u:k=1", "d", True),   # repeated left rows collapse into one group
+            (True, "u:k=1", "d", True),    # the explicit cap includes NULL
+            (False, "u:k=2", "d", False),
+            (False, "t:k=1", "d", False),  # uniqueness on the wrong side
+            (False, "u:k=1", "b", False),  # fields from a fanout are not fixed
+            (False, None, "d", True),      # matching excludes NULL in a SQL unique key
+            (True, None, "d", False),
+        ):
+            unique = () if restriction else (UniqueKey(("k",), True),)
+            tables = (Table("t", columns, ()), Table("u", columns, unique))
+            join = Join("pairs", left.id, right.id, "inner", (JoinKey("a", "c", equal_nulls),), truth)
+            group = Aggregate("groups", join.id, ("a", payload), (), "undefined", False)
+            snap = Snapshot(tables, Plan((left, right, join, group), group.id, group.keys, ()))
+            bound = resolve_table_bounds(100, [], tables, key_row_bounds=[restriction] if restriction else [])
+            schemas = ValidatedPlan(snap).schemas
+            with self.subTest(nulls=equal_nulls, cap=restriction, payload=payload):
+                maximum = input_cardinality_bound(snap, group.id, bound, schemas, group_columns=("a",))
+                self.assertIsNotNone(maximum)
+                self.assertEqual(maximum == 1, singleton)
+                self.assertGreater(input_cardinality_bound(snap, group.id, bound, schemas), 1)
+                self.assertGreater(input_cardinality_bound(snap, join.id, bound, schemas, group_columns=("a",)), 1)
+
+    def test_null_filter_fixes_a_key_without_proving_presence(self):
+        columns = (Column("k", "Int32", False), Column("v", "Int32", True))
+        scan = Scan("read", "t", (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        present = Expr("exists", (Expr("column", column="v"),))
+        missing = Expr("not", (present,))
+        either = Expr("or", (missing, present))
+        for predicate, nulls_distinct, cap, total, per_key in (
+            (missing, False, None, 1, 1),
+            (missing, True, None, 100, 100),
+            (missing, True, "t:v=2", 2, 2),
+            (missing, True, "t:k,v=1", 100, 1),
+            (present, True, "t:v=1", 100, 100),
+            (either, True, "t:v=1", 100, 100),
+        ):
+            table = Table("t", columns, (UniqueKey(("v",), nulls_distinct),))
+            filt = Filter("selected", scan.id, predicate)
+            snapshot = Snapshot((table,), Plan((scan, filt), filt.id, ("k",), ()))
+            bound = resolve_table_bounds(100, [], (table,), key_row_bounds=[cap] if cap else [])
+            schemas = ValidatedPlan(snapshot).schemas
+            with self.subTest(predicate=predicate.kind, distinct=nulls_distinct, cap=cap):
+                self.assertEqual(input_cardinality_bound(snapshot, filt.id, bound, schemas), total)
+                self.assertEqual(input_cardinality_bound(snapshot, filt.id, bound, schemas, group_columns=("k",)), per_key)
