@@ -192,6 +192,17 @@ The signature keeps outer-join matches separate from filters on the result.
 Comparisons on available fields can follow the preserved side through a left or
 right outer join. A comparison on integer or string grouping keys can follow
 the entire group. Keyless aggregates keep their empty-input result.
+
+If ordinary comparison fails, the bag proof can check an outer join's
+matched rows alone for a filter directly above that join. A strict
+comparison in a top-level conjunct must use a column from each side
+that can be filled with NULLs. A left join needs such a column from
+the right, a right join from the left and a full join from both. The
+complete filter must be total and free of subquery bindings at this
+site. A scalar binding could raise an error even on a discarded row.
+The proof keeps all predicates, multiplicities and any other use of
+the same outer join, then compares the full result again.
+
 For a keyless aggregation split over UNION ALL, the verifier checks which
 branch supplies each COUNT, SUM or Decimal AVG and that every other branch
 supplies typed NULL. The AVG carrier retains its sum and count through the
