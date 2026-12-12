@@ -28,6 +28,7 @@ from .verify import (
     build_problem,
     build_transformation_pair_problem,
     build_transformation_prefix_problem,
+    native_context_requirement,
     outcome_equality_metadata,
     solve,
 )
@@ -506,17 +507,17 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                     observation_options["observation_snapshot"] = parse_snapshot(json.loads(source.decode("utf-8")))
                 except (OSError, UnicodeError, ValueError, RecursionError) as error:
                     raise SnapshotError(f"cannot load observation snapshot: {error}") from error
+            boundaries = ()
             if bundled:
                 if options.bundle is not None:
                     pairs = load_bundle(options.bundle)
             else:
                 if native_loader is None:
                     before, after = load_snapshot(options.before), load_snapshot(options.after)
-                if isinstance(before, NativeContextBoundary) or isinstance(after, NativeContextBoundary):
+                boundaries = tuple(plan for plan in (before, after) if isinstance(plan, NativeContextBoundary))
+                if boundaries:
                     if not options.diagnostic_transformation_pair:
                         raise VerificationError("a context-only boundary requires a native transformation pair")
-                    boundary = before if isinstance(before, NativeContextBoundary) else after
-                    observation_options["required_native_context"] = boundary.reason
                     before = before.snapshot if isinstance(before, NativeContextBoundary) else before
                     after = after.snapshot if isinstance(after, NativeContextBoundary) else after
                 pairs = ((before, after),)
@@ -528,6 +529,11 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 except ValueError as error:
                     return 2, _scoped({"status": "INVALID_ARGUMENT", "reason": str(error)}, comparison_scope)
                 observation_metadata.update(bound_json(bound))
+            for boundary in boundaries:
+                reason = native_context_requirement(boundary, bound)
+                if reason is not None:
+                    observation_options["required_native_context"] = reason
+                    break
             if bundled and (options.capture is None or len(pairs) != 1):
                 builder, inputs = build_bundle_problem, (pairs,)
             else:

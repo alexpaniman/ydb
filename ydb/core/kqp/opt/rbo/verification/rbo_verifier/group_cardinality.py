@@ -50,10 +50,11 @@ def _one_position(predicate, position):
     return high <= low
 
 
-def singleton_numbered_group(group, nodes):
-    """A filtered ROW_NUMBER can leave at most one row in each group.
+def single_position_partition(group, nodes):
+    """Return the ROW_NUMBER input and partition for a single-position filter.
 
-    Called only after checking rank capacity. Projected group keys must
+    The caller must prove Uint64 capacity for that partition before
+    inferring a singleton group. Projected group keys must
     fix the complete partition. No join or other expanding operator may
     intervene between selection of the row and its aggregate.
     """
@@ -63,14 +64,22 @@ def singleton_numbered_group(group, nodes):
         keys = {c.expression.column for c in node.columns if c.output in keys and c.expression.kind == "column"}
         node = nodes[node.input]
     if not isinstance(node, Filter):
-        return False
+        return None
     window = nodes[node.input]
     if not isinstance(window, Project) or not window.logical_window:
-        return False
+        return None
     fixed = {c.expression.column for c in window.columns if c.output in keys and c.expression.kind == "column"}
-    return any(c.expression.kind == "window_row_number"
-               and set(c.expression.partition_by or ()) <= fixed
-               and _one_position(node.predicate, c.output) for c in window.columns)
+    for column in window.columns:
+        expr = column.expression
+        if (expr.kind == "window_row_number" and set(expr.partition_by or ()) <= fixed
+                and _one_position(node.predicate, column.output)):
+            return window.input, expr.partition_by or ()
+    return None
+
+
+def singleton_numbered_group(group, nodes):
+    """Use only after the cardinality walk has checked every rank's capacity."""
+    return single_position_partition(group, nodes) is not None
 
 
 def _float_constant(expr):

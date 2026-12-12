@@ -2429,7 +2429,8 @@ class SolverTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "incomplete native Join"):
             Lowerer(f.raw, endpoint=True).run()
 
-    def test_unstaged_join_checks_the_count_named_by_a_scalar_guard(self):
+    @staticmethod
+    def guarded_join(*, position=None, function="rownumber", partition="1"):
         f = Fixture(nullable=True)
         f.raw = f.drop_filter()
         f.expressions = f.raw["expressions"]
@@ -2437,9 +2438,21 @@ class SolverTest(unittest.TestCase):
         f.scope["0"] = ("Uint64", False)
         table["columns"][0]["type"] = "Uint64"
         f.raw["operators"][1]["type"] = row_type(f.scope)
-        table["unique_keys"] = [{"columns": ["x"], "nulls_distinct": False}]
+        if position is None:
+            table["unique_keys"] = [{"columns": ["x"], "nulls_distinct": False}]
         join = f.wrap("Join", f.scope, {"join_kind": "LeftSemi", "preserve_input_order": False, "predicates": [],
                       "keys": [{"left": "0", "right": "0", "equal_nulls": False}]}, extra_inputs=["o2"])
+        if position is not None:
+            f.raw["registry"].append({"id": "4", "alias_hex": "", "column_hex": hx("rn")})
+            f.scope["4"] = ("Uint64", False)
+            f.wrap("Window", f.scope, {"frame": {"type": "Rows", "begin": "UnboundedPreceding",
+                   "begin_value": 0, "end": "CurrentRow", "end_value": 0}, "partition": [partition],
+                   "order": [{"column": name, "ascending": True, "nulls_first": True}
+                             for name in ("0", "1") if name != partition],
+                   "functions": [{"kind": "Native", "function": function, "output": "4", "arguments": []}]})
+            cap = f.call("Uint64", [f.expr("Atom", str(position))], data_type("Uint64"))
+            keep = f.lambda_(lambda row: f.call("<=", [f.member(row, "4"), cap], data_type("Bool")), data_type("Bool"))
+            f.wrap("Filter", f.scope, {"partially_pushed_down": False}, [{"role": "predicate", "root": keep}])
         f.scope = {"1": f.scope["1"], "2": ("Uint64", False)}
         group = f.wrap("Aggregate", f.scope, {"phase": "Undefined", "keys": ["1"], "pushed_to_olap": False,
                        "distinct_all": False, "traits": [{"input": "0", "output": "2", "function": "count",
@@ -2459,6 +2472,10 @@ class SolverTest(unittest.TestCase):
         before = copy.deepcopy(f.raw)
         join.update(complete=False, physical_properties_present=True, unstaged_properties={"join_algo": 3})
         f.raw["logical_complete"] = False
+        return before, f, table, group
+
+    def test_unstaged_join_checks_the_count_named_by_a_scalar_guard(self):
+        before, f, table, group = self.guarded_join()
         self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
         # A nullable SQL-unique key can admit two NULLs in the same group.
         table["unique_keys"][0]["nulls_distinct"] = True
@@ -2469,6 +2486,38 @@ class SolverTest(unittest.TestCase):
         group["fields"]["traits"][0]["function"] = "min"
         with self.assertRaisesRegex(AdapterError, "unreviewed evaluation"):
             lower(f.raw)
+
+    def test_unstaged_join_rechecks_single_position_and_capacity_per_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            left, right, anchor = (Path(directory) / n for n in ("left", "right", "anchor"))
+            before, after, _, _ = self.guarded_join(position=1)
+            anchor.write_text(json.dumps(before))
+            with self.assertRaisesRegex(AdapterError, "scalar COUNT guard"):
+                lower(after.raw)
+
+            def check(first, second, *extra):
+                left.write_text(json.dumps(first))
+                right.write_text(json.dumps(second))
+                with redirect_stdout(io.StringIO()) as out, redirect_stderr(out):
+                    main(["verify", str(left), str(right), "--observation", str(anchor), "--solver", SOLVER, *extra])
+                return json.loads(out.getvalue())
+
+            receipt = check(before, after.raw, "--row-bounds", "2", str(2**64 - 1), str(2**64))
+            self.assertEqual({r["row_bound"]: r["status"] for r in receipt["results"]},
+                             {2: "VERIFIED_BOUNDED", 2**64 - 1: "VERIFIED_BOUNDED", 2**64: "UNSUPPORTED"})
+            overflow, = (r for r in receipt["results"] if r["row_bound"] == 2**64)
+            self.assertIn(str(2**64 - 1), overflow["reason"])
+            explicit = ("--rows", "2", "--explicit-rows")
+            self.assertEqual(check(before, after.raw, *explicit)["status"], "VERIFIED_BOUNDED")
+            for change in ({"position": 2}, {"position": 1, "function": "rank"}, {"position": 1, "partition": "0"}):
+                with self.subTest(change=change):
+                    _, other, _, _ = self.guarded_join(**change)
+                    for pair in ((after.raw, other.raw), (other.raw, after.raw)):
+                        blocked = check(*pair, *explicit)
+                        self.assertEqual(blocked["status"], "UNSUPPORTED")
+                        self.assertIn("scalar COUNT guard", blocked["reason"])
+                    self.assertEqual(check(before, other.raw, "--rows", "1", "--explicit-rows")["status"],
+                                     "VERIFIED_BOUNDED")
 
     def test_unstaged_join_checks_which_rows_can_exchange_numbers(self):
         f = Fixture(nullable=True)
