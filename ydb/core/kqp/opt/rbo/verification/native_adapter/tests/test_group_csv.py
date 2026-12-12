@@ -16,7 +16,7 @@ from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
     Join, JoinKey, Plan, Project, Projection, ResultObservation, Scan, ScanColumn, Snapshot, Sort, SortOrder,
-    StageGraph, Table, VarianceStateType,
+    StageGraph, Table, UnionAll, UnionInput, VarianceStateType,
 )
 
 
@@ -256,12 +256,88 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         # comparison, since it is outside the inner-join algebra for moments.
         self.plans.update(before=after, after=before, anchor=before)
         report = self.check("verify-avg-inputs", *args)
+        self.check("verify-reduction-schedules", *args)
         self.assertEqual(report["before_average_inputs"], [
             {"node": "g", "input": "columns", "keys": ["k"], "argument": "k", "type": "Int64"}])
         for change in ({"match": "v"}, {"average": "v"}, {"counted": "v"}, {"join_kind": "inner"}):
             with self.subTest(change=change):
                 self.plans["before"] = self._key_average(True, **change)
                 self.check("verify-avg-inputs", *args, status="UNKNOWN")
+                self.check("verify-reduction-schedules", *args, status="UNKNOWN")
+
+    def test_schedule_equality_stays_conditional_and_allows_duplicate_traits(self):
+        mean, dev = self.group.aggregates
+        duplicate = replace(self.group, aggregates=(dev, mean, replace(mean, output="other")))
+        project = Project("p", "g", (Projection("k", col("k")), Projection("mean", col("other")),
+                                     Projection("dev", col("dev"))), False)
+        nodes = (*self.scans, self.join, duplicate, project, replace(self.sort, input="p"))
+        self.plans["after"] = replace(self.after, plan=replace(self.after.plan, nodes=nodes))
+        for bound in (1, 2, 10**18):
+            report = self.check("verify-reduction-schedules", *self.args, "--rows", str(bound))
+            self.assertEqual(report["matched_reductions"], [{"before": "g", "after": "g", "uses": 1}])
+            self.assertEqual(report["schedule_condition"], "joint_reduction_schedules_v1")
+            self.assertEqual(report["input_semantic_mode"], BINARY64_SEMANTIC_MODE)
+            self.assertEqual(report["proof_method"], "joint_reduction_congruence")
+            self.assertEqual(report["observation_kind"], "sequence")
+            self.assertEqual(report["row_bound"], bound)
+            self.assertNotIn("input_conditions", report)
+        # Same typed lanes and tuples but different consumer mapping.
+        bad = replace(project, columns=(project.columns[0], Projection("mean", col("dev")), Projection("dev", col("mean"))))
+        self.plans["after"] = replace(self.after, plan=replace(self.after.plan, nodes=(*nodes[:-2], bad, nodes[-1])))
+        self.check("verify-reduction-schedules", *self.args, status="UNKNOWN")
+
+    def test_schedule_equality_requires_joint_tuples_not_equal_marginals(self):
+        from math import sqrt
+
+        # On sales x sales, both columns have the very same histogram.
+        # The pairs (x.v, x.v) and (x.v, y.v) need not have the same bag.
+        # Two copies of STDDEV(x.v) always agree within one group. For
+        # sales = {7, 9}, one shared visitation separates the two lanes
+        # of STDDEV(x.v), STDDEV(y.v) without even merging partial states.
+        def deviation(values):
+            mean, m2 = float(values[0]), 0.0
+            for count, value in enumerate(values[1:], 1):
+                delta = value - mean
+                mean += delta / (count + 1)
+                m2 += delta * delta * count / (count + 1)
+            return sqrt(m2 / (len(values) - 1)).hex()
+
+        first, second = zip((7, 7), (7, 9), (9, 9), (9, 7))
+        self.assertCountEqual(first, second)
+        self.assertEqual((deviation(first), deviation(second)), ("0x1.279a74590331cp+0", "0x1.279a74590331dp+0"))
+        x = self.scans[0]
+        y = replace(x, id="i", columns=(ScanColumn("v", "w"),))
+        cross = replace(self.join, kind="cross", keys=())
+        dev = self.group.aggregates[1]
+
+        def grouped(field):
+            g = replace(self.group, keys=(), aggregates=(dev, replace(dev, input=field, output="other")))
+            return replace(self.before, plan=Plan((x, y, cross, g), g.id, ("dev", "other"), ()))
+
+        same = grouped("v")
+        self.plans.update(before=same, after=same, anchor=same)
+        self.check("verify-reduction-schedules", *self.args)
+        self.plans["after"] = grouped("w")
+        self.check("verify-reduction-schedules", *self.args, status="UNKNOWN")
+
+    def test_schedule_equality_preserves_sharing_between_consumers(self):
+        def union(shared):
+            g = self.group
+            nodes = [*self.scans, self.join, g]
+            if not shared:
+                nodes.append(replace(g, id="other"))
+            names = ("k", "mean", "dev")
+            inputs = (UnionInput(g.id, names), UnionInput(nodes[-1].id, names))
+            nodes.append(UnionAll("u", inputs, names, False))
+            return replace(self.after, plan=Plan(tuple(nodes), "u", names, ()))
+
+        shared, split = union(True), union(False)
+        for a, b in ((shared, split), (split, shared)):
+            self.plans.update(before=a, after=a, anchor=a)
+            report = self.check("verify-reduction-schedules", *self.args)
+            self.assertEqual([s["uses"] for s in report["matched_reductions"]], [2] if a is shared else [1, 1])
+            self.plans["after"] = b
+            self.check("verify-reduction-schedules", *self.args, status="UNKNOWN")
 
     @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
     def test_repeated_key_example_honors_real_exists_and_sample_bounds(self):
@@ -292,6 +368,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                 self.plans["after"] = replace(self.after, plan=replace(
                     plan, nodes=tuple(changed if n.id == changed.id else n for n in plan.nodes)))
                 self.check("verify-moment-inputs", *self.args, status="UNKNOWN")
+                self.check("verify-reduction-schedules", *self.args, status="UNKNOWN")
                 self.check("verify-group-bound", *self.args, "--max-group-rows", "2", status="UNKNOWN")
 
     def test_ordered_anchor_requires_sequence_and_compatible_schema(self):
@@ -303,8 +380,10 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         anchor = ResultObservation(self.before.tables, output, True, {}, BINARY64_SEMANTIC_MODE)
         self.plans["anchor"] = anchor
         self.check("verify-moment-inputs", *self.args, status="UNKNOWN")
+        self.check("verify-reduction-schedules", *self.args, status="UNKNOWN")
         self.plans["anchor"] = replace(anchor, ordered=False)
         self.assertEqual(self.check("verify-moment-inputs", *self.args)["observation_kind"], "bag")
+        self.assertEqual(self.check("verify-reduction-schedules", *self.args)["observation_kind"], "bag")
         self.plans["anchor"] = replace(anchor, ordered=False, output=output[:-1])
         self.assertIn("incompatible", self.check("verify-moment-inputs", *self.args, status="UNKNOWN")["reason"])
 
@@ -319,6 +398,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                 with patch.dict(self.plans, {role: routed}):
                     result = self.check("verify-moment-inputs", *self.args, status="UNKNOWN")
                     self.assertIn("logical", result["reason"])
+                    self.check("verify-reduction-schedules", *self.args, status="UNKNOWN")
 
     def test_pair_requires_anchor_and_cannot_mix_capture(self):
         for args in (["before", "after"], ["--capture", "unused", *self.args], []):

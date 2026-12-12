@@ -269,13 +269,9 @@ def _same_visible_group_inputs(left, right, row_bound):
             or correlated_bag_observation(a, b, row_bound) is not None)
 
 
-def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, group_limit=None, include_deviation=False):
-    """Check a logical pair under premises on the before plan, independent of the observation anchor."""
-    from .logical_congruence import proven_observation
+def _logical_aggregate_pair(before, after, observation, row_bound, *, stable_avg_union):
     from .terminal_order import logical_terminal
 
-    if group_limit is not None and (type(group_limit) is not int or group_limit < 0):
-        raise VerificationError("a group row limit must be a nonnegative integer")
     if before.stage_graph is not None or after.stage_graph is not None:
         raise VerificationError("aggregate conditions on a transformation pair require logical plans")
     if isinstance(observation, ResultObservation):
@@ -295,10 +291,47 @@ def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, gr
 
     # Equal input bags suffice below a shared terminal order and top K.
     # Otherwise an ordered anchor requires a sequence proof for the pair.
-    a, b = (logical_terminal(side, stable_avg_union=group_limit is None) for side in (left, right))
+    a, b = (logical_terminal(side, stable_avg_union=stable_avg_union) for side in (left, right))
     terminal = a is not None and b is not None and a.order == b.order and a.limit == b.limit
     if terminal:
         left, right = a.bag, b.bag
+    return before, left, right, ordered, terminal
+
+
+def verify_logical_reduction_schedules(before, after, observation, row_bound):
+    """Compare possible logical results under a common domain of joint schedules."""
+    from .logical_congruence import joint_reduction_observation
+
+    _, left, right, ordered, terminal = _logical_aggregate_pair(
+        before, after, observation, row_bound, stable_avg_union=True)
+    kind = "sequence" if ordered else "bag"
+    mode = left.snapshot.semantic_mode
+    proof = joint_reduction_observation(left, right, row_bound)
+    if proof is not None and (proof[0] == "sequence" or terminal or not ordered):
+        return proof[1], kind, mode
+    # A final, fully visible group can instead expose all its arguments
+    # together as one projected relation. This also covers EXISTS rewrites.
+    if mode is not None and (terminal or not ordered):
+        sites = []
+        for side in (left, right):
+            inputs = _moment_inputs(side.snapshot, True)
+            ids = {i["node"] for i in inputs}
+            if len(ids) != 1 or any(i["argument"] not in i["keys"] for i in inputs):
+                return [], kind, mode
+            sites.append(ids.pop())
+        if _same_visible_group_inputs(left, right, row_bound):
+            return [{"before": sites[0], "after": sites[1], "uses": 1}], kind, mode
+    return [], kind, mode
+
+
+def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, group_limit=None, include_deviation=False):
+    """Check a logical pair under premises on the before plan, independent of the observation anchor."""
+    from .logical_congruence import proven_observation
+
+    if group_limit is not None and (type(group_limit) is not int or group_limit < 0):
+        raise VerificationError("a group row limit must be a nonnegative integer")
+    before, left, right, ordered, terminal = _logical_aggregate_pair(
+        before, after, observation, row_bound, stable_avg_union=group_limit is None)
 
     def prove(**conditions):
         kind = proven_observation(

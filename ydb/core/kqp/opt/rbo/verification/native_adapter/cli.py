@@ -47,7 +47,8 @@ def archive_digest(path):
 
 def main(arguments=None):
     arguments = list(sys.argv[1:] if arguments is None else arguments)
-    if arguments and arguments[0] in {"verify-group-bound", "verify-scalar-lookups", "verify-avg-inputs", "verify-moment-inputs", "verify-concat-inputs"}:
+    if arguments and arguments[0] in {"verify-group-bound", "verify-scalar-lookups", "verify-avg-inputs",
+                                     "verify-moment-inputs", "verify-concat-inputs", "verify-reduction-schedules"}:
         from functools import partial
         from .endpoints import check_input_condition
         return check_input_condition(arguments[1:], partial(load_for_verification, endpoint=True), arguments[0], load_for_verification)
@@ -87,6 +88,7 @@ def main(arguments=None):
     commands.add_parser("verify-group-bound", help="prove a logical pair or endpoints with a row limit per input group")
     commands.add_parser("verify-scalar-lookups", help="prove endpoints when each reported Initial scalar lookup returns at most one row")
     commands.add_parser("verify-avg-inputs", help="prove a logical pair or endpoints subject to integral AVG inputs")
+    commands.add_parser("verify-reduction-schedules", help="compare possible logical results under matching reduction schedules")
     commands.add_parser("verify-concat-inputs", help="prove endpoints subject to the byte lengths on each Initial Concat input row")
     commands.add_parser("verify-moment-inputs", help="prove a logical pair or endpoints subject to integral AVG and STDDEV_SAMPLE inputs")
     avg = commands.add_parser("check-avg-group", help="check the input condition for one integral AVG group")
