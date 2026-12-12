@@ -5,11 +5,12 @@ expansion and preserve the original fields through fresh aliases. The
 complete resulting bags still require an independent algebraic proof.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from .analysis import ValidatedPlan
 from .ir import (
-    Aggregate, Expr, Filter, Join, JoinKey, LateralApply, OuterBind, Project, SnapshotError, Sort,
+    Aggregate, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection, Scan,
+    SnapshotError, Sort, SortOrder, WINDOW_RANK_FRAME,
     _closed_probe_input, _plan_descendants, _total_probe_expression,
 )
 from .subquery_rules import (
@@ -28,7 +29,7 @@ def expand_lateral_joins(validated):
     if snapshot.stage_graph or snapshot.semantic_mode or plan.subplans or not any(isinstance(n, LateralApply) for n in plan.nodes):
         return validated
     nodes = plan.node_map()
-    safe = bag_observed_nodes(validated, nodes, checked_counts=True)
+    safe = bag_observed_nodes(validated, nodes, checked_counts=True, allow_row_number=True)
     fresh = fresh_names(validated)
     rewritten = {}
     for node in plan.nodes:
@@ -113,6 +114,59 @@ def _distinct_outer(node, nodes, schemas):
             and all(c.type in INTEGER_TYPES | STRING_TYPES for c in schemas[node.id].values()))
 
 
+@dataclass(frozen=True)
+class _InvocationSlice:
+    """A literal slice of a bag or a full sort, once per distinct invocation."""
+
+    limit: Limit
+    source: str
+    order: tuple[SortOrder, ...]
+    copies: tuple[Project, ...]
+
+    @classmethod
+    def parse(cls, limit, nodes, schemas):
+        bounds = (limit.count,) if limit.offset is None else (limit.count, limit.offset)
+        if (limit.phase != "undefined" or limit.ensure_at_most_one
+                or any(x.kind != "literal" or x.result_type != "Uint64" for x in bounds)):
+            return None
+        copies, source = projection_chain(nodes, nodes[limit.input])
+        copies = tuple(copies)
+        if any(c.expression.kind != "column" for p in copies for c in p.columns):
+            return None
+        if isinstance(source, Sort):
+            if (source.phase != "undefined" or source.limit is not None or not source.order
+                    or any(k.comparison is not None or schemas[source.input][k.column].type not in INTEGER_TYPES
+                           for k in source.order)):
+                return None
+            return cls(limit, source.input, source.order, copies)
+        # The caller also checks that the unsorted source is a bag scan
+        # followed only by bindings, filters and total projections.
+        return cls(limit, limit.input, (), ())
+
+    def append_to(self, steps, schemas, carry, fresh):
+        # One permutation per partition corresponds to one order of the
+        # original invocation, including every legal tie permutation. The
+        # signature proof checks Uint64 capacity and shared window choices.
+        position = fresh("position")
+        rank = Expr("window_row_number", result_type="Uint64", nullable=False,
+                    partition_by=tuple(c.output for c in carry), order_by=self.order,
+                    window_name=fresh("rank"), execution_order=0, window_frame=WINDOW_RANK_FRAME)
+        fields = tuple(copy_column(k, k) for k in schemas[self.source])
+        steps.append(Project(fresh("numbered"), steps[-1].id, fields + carry + (Projection(position, rank),),
+                             False, logical_window=True))
+        index = Expr("column", column=position)
+        count, offset = self.limit.count, self.limit.offset
+        if offset is None:
+            selected = Expr("lte", (index, count))
+        else:
+            # Subtract only on the accepted range. Adding offset to count
+            # instead could wrap and discard legitimate rows.
+            relative = Expr("sub", (index, offset), result_type="Uint64", nullable=False)
+            selected = Expr("and", (Expr("gt", (index, offset)), Expr("lte", (relative, count))))
+        steps.append(Filter(fresh("slice"), steps[-1].id, selected))
+        _carry_lateral_fields(steps, self.copies, carry, fresh)
+
+
 def _lateral_row_lookup(apply, nodes, schemas, fresh):
     """Distribute a total lookup over the actual outer bag.
 
@@ -121,10 +175,22 @@ def _lateral_row_lookup(apply, nodes, schemas, fresh):
     under private names even if the body shadows their original names.
     """
     distinct = _distinct_outer(nodes[apply.left], nodes, schemas)
-    parsed = lateral_body(apply, nodes[apply.right], nodes, drop_sorts=True, distinct_outer=distinct)
+    right = nodes[apply.right]
+    selection = None
+    if isinstance(right, Limit):
+        if not distinct:
+            return ()
+        selection = _InvocationSlice.parse(right, nodes, schemas)
+        if selection is None:
+            return ()
+        parsed = lateral_body(apply, nodes[selection.source], nodes)
+    else:
+        parsed = lateral_body(apply, right, nodes, drop_sorts=True, distinct_outer=distinct)
     if parsed is None:
         return ()
     inner, local, body = parsed
+    if selection and not selection.order and not isinstance(inner, Scan):
+        return ()
     outer = {name: fresh("outer") for name in schemas[apply.left]}
     saved = Project(fresh("left_rows"), apply.left, tuple(copy_column(a, d) for d, a in outer.items()), False)
     product = Join(fresh("pairs"), saved.id, inner.id, "cross", (), _TRUE)
@@ -133,6 +199,8 @@ def _lateral_row_lookup(apply, nodes, schemas, fresh):
     bound = tuple(copy_column(name, outer[d]) for name, d in local.items())
     steps = [saved, product, Project(fresh("bindings"), product.id, fields + bound + carry, False)]
     _carry_lateral_fields(steps, body, carry, fresh)
+    if selection:
+        selection.append_to(steps, schemas, carry, fresh)
     result = tuple(copy_column(d, outer.get(d, d)) for d in schemas[apply.id])
     steps.append(Project(apply.id, steps[-1].id, result, False))
     return steps

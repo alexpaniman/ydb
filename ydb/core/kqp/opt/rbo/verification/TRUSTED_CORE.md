@@ -1367,7 +1367,8 @@ expressions run. If both sides expose the same field name, the right
 projections see their own value and the dependent join exposes the left
 value. The expansion requires repeatable input bags, total row-local
 expressions and bag-insensitive consumers on every path from the join.
-A LIMIT, window, or unresolved checked projection on a shared path prevents it.
+A LIMIT, a window that can see input order, or an unresolved checked
+projection on a shared path prevents it.
 The comparison of the resulting bags separately checks aggregate arithmetic
 at the requested bound.
 
@@ -1389,6 +1390,24 @@ selection semantics. See [lateral expansion](rbo_verifier/lateral_expansion.py)
 for the transformations, [shared premises](rbo_verifier/subquery_rules.py)
 for the consumer and alias checks and [subquery congruence](rbo_verifier/subquery_congruence.py)
 for the final comparison.
+
+For a literal LIMIT with optional OFFSET inside a dependent join, a
+complete outer key lets the verifier number rows separately for each
+invocation. A full integral sort supplies the same keys, directions and
+NULL placement. An unsorted scan permits every order. Each invocation's
+legal ordering of peers extends to an ordering of the combined input by
+interleaving partitions. Restricting that order to a partition recovers
+one legal order for the invocation. No keys may merge two invocations.
+
+The selected rows satisfy `n > offset AND n - offset <= count`, with
+one-based row numbers. The lower bound excludes unsigned subtraction
+wrap on selected rows. The algebra separately checks that each partition
+fits in Uint64 and rejects repeated visits to a shared window. A keyed
+ROW_NUMBER above the join can choose its own peer order. With neither
+partition nor order keys it may depend on the input sequence, so the
+expansion stops. [Tests against the explicit model](ut/test_lateral_expansion.py)
+cover ties, missing partition keys, reversed order, an offset and a
+count whose sum with that offset would overflow.
 
 ### Unstaged CBO joins
 

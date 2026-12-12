@@ -1,12 +1,13 @@
-"""Check the per-invocation meaning of GROUP BY and global aggregation."""
+"""Check per-invocation aggregation, ordering and row selection."""
 
 import unittest
 from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, LateralApply, Limit, OuterBind, Plan,
-    Project, Projection, Scan, ScanColumn, Snapshot, Table,
+    Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, WINDOW_RANK_FRAME,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import expand_lateral_joins
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -23,7 +24,7 @@ def number(n):
     return Expr("literal", result_type="Uint64", value=n, nullable=False)
 
 
-def correlated_count(*, grouped=True, distinct=True, drop_key=False, limit=False):
+def lookup_inputs(distinct, drop_key):
     """Two left rows can bind the same value of a but still differ on b."""
     tables = tuple(Table(name, tuple(Column(k, "Int64", True) for k in fields), ())
                    for name, fields in (("L", ("a", "b")), ("S", ("x", "y"))))
@@ -36,8 +37,14 @@ def correlated_count(*, grouped=True, distinct=True, drop_key=False, limit=False
     names = ("a",) if drop_key else ("a", "b")
     nodes.append(Project("params", outer, tuple(Projection(k, col(k)) for k in names), False))
     binding = OuterBind("bound", "S", "a", "Int64", True, "local")
+    nodes.append(binding)
+    return tables, nodes, names
+
+
+def correlated_count(*, grouped=True, distinct=True, drop_key=False, limit=False):
+    tables, nodes, names = lookup_inputs(distinct, drop_key)
     match = Expr("eq", (col("x"), col("local")), null_safe=True)
-    nodes.extend((binding, Filter("match", binding.id, match)))
+    nodes.append(Filter("match", "bound", match))
     if limit:
         nodes.append(Limit("first", "match", number(1), None, "undefined"))
     row = Projection("row", Expr("void", result_type="Void", nullable=False))
@@ -52,17 +59,89 @@ def correlated_count(*, grouped=True, distinct=True, drop_key=False, limit=False
             Projection("a", col("y")), Projection("v", col("y")), Projection("n", col("n")),
         ), False))
         output = (*output, "v")
-    nodes.append(LateralApply("lookup", "params", nodes[-1].id, ((binding.id, "a"),)))
+    nodes.append(LateralApply("lookup", "params", nodes[-1].id, (("bound", "a"),)))
     return Snapshot(tables, Plan(tuple(nodes), "lookup", output, ()), unordered_result=True)
 
 
-def explicit(before, after):
-    problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
+def sliced_lookup(*, window=False, partition=("a", "b"), ordered=True, ascending=True, offset=None,
+                  distinct=True, drop_key=False, checked=False, count=1):
+    """Two rows can have equal y but different visible x. Every tie matters."""
+    tables, nodes, names = lookup_inputs(distinct, drop_key)
+    nodes.append(Filter("match", "bound", Expr("gte", (col("x"), col("local")))))
+    order = (SortOrder("y", ascending, ascending),) if ordered else ()
+    if order and not window:
+        nodes.append(Sort("sort", "match", order, None, "undefined"))
+    nodes.append(Project("copy", nodes[-1].id, (Projection("v", col("x")), Projection("y", col("y"))), False))
+    if not window:
+        skip = number(offset) if offset is not None else None
+        nodes.append(Limit("take", "copy", number(count), skip, "undefined", ensure_at_most_one=checked))
+    nodes.append(LateralApply("lookup", "params", nodes[-1].id, (("bound", "a"),)))
+    output = (*names, "v", "y")
+    if window:
+        rank = Expr("window_row_number", result_type="Uint64", nullable=False, partition_by=partition,
+                    order_by=order, window_name="w", execution_order=0, window_frame=WINDOW_RANK_FRAME)
+        copies = tuple(Projection(k, col(k)) for k in output)
+        nodes.append(Project("window", "lookup", (*copies, Projection("n", rank)), False, logical_window=True))
+        where = Expr("lte", (col("n"), number(count)))
+        if offset is not None:
+            relative = Expr("sub", (col("n"), number(offset)), result_type="Uint64", nullable=False)
+            where = Expr("and", (Expr("gt", (col("n"), number(offset))), Expr("lte", (relative, number(count)))))
+        nodes.append(Filter("selected", "window", where))
+    return Snapshot(tables, Plan(tuple(nodes), nodes[-1].id, output, ()), unordered_result=True)
+
+
+def explicit(before, after, bound=2):
+    problem = build_logical_kernel_problem_for_tests(before, after, bound, 10000)
     assert problem.proof_method is None
-    return solve(problem, SOLVER, 2, 10000).status
+    return solve(problem, SOLVER, bound, 10000).status
 
 
 class LateralExpansionTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_limit_with_ties_keeps_one_choice_per_invocation(self):
+        for options in ({}, dict(ordered=False), dict(offset=1), dict(count=(1 << 64) - 1, offset=1)):
+            with self.subTest(**options):
+                before, after = sliced_lookup(**options), sliced_lookup(window=True, **options)
+                problem = build_transformation_pair_problem(before, after, 10**18, observation_snapshot=before,
+                                                            structural_only=True)
+                self.assertEqual(problem.proof_method, "logical_bag_congruence")
+                # One invocation and two right rows expose all peer orders.
+                self.assertEqual(explicit(before, after, TableRowBounds(2, {"L": 1})), "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_changed_selection_exposes_a_difference(self):
+        before = sliced_lookup()
+        for options in (dict(partition=("a",)), dict(offset=1), dict(ascending=False), dict(ordered=False)):
+            with self.subTest(**options):
+                wrong = sliced_lookup(window=True, **options)
+                self.assertIsNone(build_transformation_pair_problem(before, wrong, 10**18, observation_snapshot=before,
+                                                                     structural_only=True))
+                # A missing partition key needs two left rows. A different
+                # order or slice needs two candidates in one invocation.
+                cap = {"S": 1} if "partition" in options else {"L": 1}
+                self.assertEqual(explicit(before, wrong, TableRowBounds(2, cap)), "COUNTEREXAMPLE")
+
+    def test_decline_incomplete_keys_checked_limits_and_sequence_numbers(self):
+        for options in (dict(drop_key=True), dict(distinct=False), dict(checked=True, count=2),
+                        dict(window=True, partition=(), ordered=False)):
+            with self.subTest(**options):
+                validated = ValidatedPlan(sliced_lookup(**options))
+                self.assertIs(expand_lateral_joins(validated), validated)
+
+    def test_second_consumer_must_also_permit_bag_expansion(self):
+        source = sliced_lookup(window=True)
+        first = Limit("first", "lookup", number(1), None, "undefined")
+        arms = tuple(UnionInput(root, source.plan.output) for root in ("selected", "first"))
+        union = UnionAll("both", arms, source.plan.output, False)
+        plan = Plan((*source.plan.nodes, first, union), union.id, union.output, ())
+        original = ValidatedPlan(replace(source, plan=plan))
+        self.assertIs(expand_lateral_joins(original), original)
+
+    def test_numbering_must_fit_the_partition(self):
+        before, after = sliced_lookup(), sliced_lookup(window=True)
+        self.assertIsNone(build_transformation_pair_problem(before, after, 1 << 64, observation_snapshot=before,
+                                                             structural_only=True))
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_count_and_having_keep_invocations_separate(self):
         before = correlated_count()
