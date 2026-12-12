@@ -55,6 +55,14 @@ INTEGER_TYPES = frozenset(
 
 STRING_TYPES = frozenset({"String", "Utf8"})
 
+
+def sum_result_type(input_type: str) -> str | None:
+    """Modeled subset of YQL GetSumResultType, before applying optionality."""
+    if input_type in INTEGER_TYPES:
+        return "Uint64" if input_type.startswith("Uint") else "Int64"
+    return decimal.sum_type(input_type)
+
+
 # StablePickle's reviewed injective, total scalar encodings. Floating point,
 # Decimal and nested optionals need separate runtime audits.
 # Timestamp64 packing is deliberately excluded until independently audited.

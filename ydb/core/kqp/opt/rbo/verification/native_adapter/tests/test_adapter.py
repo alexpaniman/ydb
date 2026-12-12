@@ -222,6 +222,69 @@ class ConditionalRangeTest(unittest.TestCase):
                     self.assertEqual(solve(problem, SOLVER, 1, 5000).status, expected)
 
 
+class LogicalSumTest(unittest.TestCase):
+    @staticmethod
+    def grouped_sum(source, nullable, *, keyed=True):
+        f = Fixture(nullable)
+        f.raw = f.drop_filter()
+        root, scan = f.raw["operators"]
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = source
+        f.scope["1"] = (source, nullable)
+        scan["type"] = row_type(f.scope)
+        join = f.wrap("Join", f.scope, {"join_kind": "LeftSemi", "preserve_input_order": False, "predicates": [],
+                      "keys": [{"left": "0", "right": "0", "equal_nulls": False}]}, extra_inputs=[scan["id"]])
+        group = f.wrap("Aggregate", {}, {"phase": "Undefined", "keys": ["0"] if keyed else [],
+                       "pushed_to_olap": False, "distinct_all": False, "traits": [
+                           {"input": "1", "output": "2", "function": "sum", "distinct": False, "unwrap": False}]})
+        group["type"] = None
+        root["fields"]["columns"] = [{"id": "2", "label_hex": hx("total")}]
+        return f, join, group
+
+    def test_inference_preserves_widening_and_empty_groups(self):
+        for source, target in (("Int16", "Int64"), ("Uint32", "Uint64"), ("Decimal(9,3)", "Decimal(35,3)")):
+            for keyed in (False, True):
+                for nullable in (False, True):
+                    with self.subTest(source=source, keyed=keyed, nullable=nullable):
+                        f, _, group = self.grouped_sum(source, nullable, keyed=keyed)
+                        inferred = lower(f.raw)
+                        columns = {"0": f.scope["0"]} if keyed else {}
+                        group["type"] = row_type(columns | {"2": (target, nullable or not keyed)})
+                        self.assertEqual(inferred, lower(f.raw))
+                        group["type"] = row_type(columns | {"2": (target, not (nullable or not keyed))})
+                        with self.assertRaisesRegex(ValueError, "nullability"):
+                            lower(f.raw)
+
+    def test_inference_excludes_unknown_states_and_carriers(self):
+        for source, phase, unwrap in (("Bool", "Undefined", False), ("Int64", "Final", False),
+                                      ("Int64", "Intermediate", False), ("Int64", "Undefined", True)):
+            with self.subTest(source=source, phase=phase, unwrap=unwrap):
+                f, _, group = self.grouped_sum(source, False)
+                group["fields"]["phase"] = phase
+                group["fields"]["traits"][0]["unwrap"] = unwrap
+                with self.assertRaisesRegex(AdapterError, "untyped sum"):
+                    lower(f.raw)
+
+    def test_only_integer_totals_are_admitted_across_a_join_assignment(self):
+        for source in ("Int64", "Uint8", "Decimal(9,3)"):
+            f, join, group = self.grouped_sum(source, True)
+            sort = f.wrap("Sort", {}, {"phase": "Undefined", "order": [
+                {"column": "0", "ascending": True, "nulls_first": True}]}, [{"role": "limit", "root": None}])
+            sort["type"] = None
+            before = lower(f.raw)
+            f.raw["logical_complete"] = False
+            join.update(complete=False, physical_properties_present=True, unstaged_properties={"join_algo": 3})
+            if source == "Decimal(9,3)":
+                with self.assertRaisesRegex(AdapterError, "scalar carrier"):
+                    lower(f.raw)
+                continue
+            self.assertEqual(before, lower(f.raw))
+            # SOME on the same bag can depend on which row was visited first.
+            group["fields"]["traits"][0]["function"] = "some"
+            group["type"] = row_type({"0": f.scope["0"], "2": f.scope["1"]})
+            with self.assertRaisesRegex(AdapterError, "unreviewed evaluation"):
+                lower(f.raw)
+
+
 class AdapterTest(unittest.TestCase):
     def test_explicit_rows_cannot_erase_a_required_native_context(self):
         snapshot = parse_snapshot(lower(Fixture().raw))

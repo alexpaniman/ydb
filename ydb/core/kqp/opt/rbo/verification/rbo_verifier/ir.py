@@ -30,6 +30,7 @@ from .types import (
     is_scalar_type,
     ordering_comparison_compatible,
     static_in_comparison_compatible,
+    sum_result_type,
     temporal_arithmetic,
 )
 
@@ -2578,14 +2579,6 @@ def _validate_order_column(
         )
 
 
-def _sum_type(input_type: str) -> str | None:
-    if input_type in {"Int8", "Int16", "Int32", "Int64"}:
-        return "Int64"
-    if input_type in {"Uint8", "Uint16", "Uint32", "Uint64"}:
-        return "Uint64"
-    return decimal.sum_type(input_type)
-
-
 def _is_final_count_sum(node: Aggregate, nodes: Mapping[str, PlanNode], input_name: str) -> bool:
     child = nodes.get(node.input)
     return (
@@ -4705,7 +4698,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     if trait.output_type != "Uint64" or trait.output_nullable:
                         _fail(trait_path, "count output must be non-nullable Uint64")
                 elif trait.function == "sum":
-                    expected_type = _sum_type(input_column.type)
+                    expected_type = sum_result_type(input_column.type)
                     if expected_type is None:
                         _fail(trait_path, f"sum does not support {input_column.type!r}")
                     if trait.output_type != expected_type:
