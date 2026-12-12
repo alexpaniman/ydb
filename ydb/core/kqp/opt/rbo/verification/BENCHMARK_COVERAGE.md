@@ -27,9 +27,9 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`099dce9ab12` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`8bc356a3674` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`e232fe1cf330fd2e1aa46184ded0c3e65b726961e5a0ec0ce0c52b4c27d44476`.
+`a06f88c457575d7b7db3b7804baec05dfde075ef450248fbde2a9c3b92c1045e`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table.
@@ -87,15 +87,37 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.470 s | 0.624 s |
-| Adjacent, 10¹⁸ rows | 18 | 0.418 s | 0.569 s |
-| Generated, 2 rows | 24 | 0.473 s | 0.892 s |
+| Adjacent, 2 rows | 20 | 0.469 s | 0.594 s |
+| Adjacent, 10¹⁸ rows | 18 | 0.419 s | 0.572 s |
+| Generated, 2 rows | 24 | 0.474 s | 0.906 s |
 
 The process times include Python startup and exclude capture, one-time
 cache preparation and reporting. In a separate serial check of 15 join
 comparisons on the same verifier, reusing checked bytecode lowered the
 median from 1.082 s to 0.315 s. All 15 verdicts matched. Timings depend
 on the machine and concurrent work.
+
+### Diagnosing scalar cardinality gaps
+
+The five open adjacent comparisons and 96 generated scalar cases all
+proved at two rows when the scalar lookup could return at most one row.
+To reproduce these **conditional** results, add the indicated argument
+to the [single-pair command](README.md#check-a-captured-rule-change).
+Use these results only where the data or schema guarantees the restriction.
+The unrestricted verdicts above remain unchanged.
+
+| Case | Additional argument | Proofs at 2 rows | Proofs at 10¹⁸ rows |
+|---|---|---:|---:|
+| Decorrelation 66 events 2 and 7, uncorrelated scalar | `--table-rows /Root/t2=1` | 2 / 2 | 2 / 2 |
+| Decorrelation 67, 68 and 69, lookup on `b` | `--max-key-rows /Root/t2:b=1` | 3 / 3 | 0 / 3 |
+| Generated scalars, lookup on `k` | `--max-key-rows /Root/rhs:k=1` | 96 / 96 | 96 / 96 |
+
+The three remaining large-bound cases need an explicit row model that
+exceeds the construction limit. As a control, restricting `t2.c` instead
+of `t2.b` left all three unknown at two rows. Restricting `rhs.v` instead
+of `rhs.k` left 72 unknown. The other 24 filtered on `r.v IS NULL`.
+The [per-key bound](native_adapter/README.md) counts NULL as a single
+key, so it admits at most one row through that filter.
 
 ## V2.1 verifier results
 
