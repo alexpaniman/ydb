@@ -19,9 +19,24 @@ its premise cannot be established.
 |---|---|---|
 | Interpret the capture | [native adapter](native_adapter/lower.py), [IR validator](rbo_verifier/ir.py) | Bind each column to its source. Preserve its type, optionality, evaluation scope and error behavior. Unknown callables need a reviewed interpretation. |
 | Choose the observation | [pair builder](rbo_verifier/verify.py), [terminal ordering](rbo_verifier/terminal_order.py) | Initial determines whether order matters. Intermediate plans must preserve the same result schema. |
-| Try a structural proof | [logical congruence](rbo_verifier/logical_congruence.py), [projection congruence](rbo_verifier/projection_congruence.py) | Check the side conditions for the whole matched expression or operator. A successful certificate can avoid allocating rows even at a very large bound. A failed match alone establishes nothing. |
+| Try a structural proof | [proof selection](rbo_verifier/logical_proofs.py), [logical congruence](rbo_verifier/logical_congruence.py), [projection congruence](rbo_verifier/projection_congruence.py) | Check the side conditions for the whole matched expression or operator. A successful certificate can avoid allocating rows even at a very large bound. A failed match alone establishes nothing. |
 | Construct the bounded comparison | [rows](rbo_verifier/relation.py), [scalars](rbo_verifier/scalar.py) | Both plans read the same symbolic database. Track row presence, duplicate counts, NULL flags, values, possible errors and execution choices. |
 | Compare observations | [outcomes](rbo_verifier/outcomes.py), [solver protocol](rbo_verifier/verify.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
+
+### Where to add a structural proof
+
+[LogicalComparison](rbo_verifier/logical_proofs.py) keeps the original
+roots separate from the inputs below a pair of matching terminal sorts.
+For a rule about the complete plans, return the actual observation through
+`_root_proof`. For a rule about the inputs, use `_input_proof`. Only the
+latter can lift bag equality through a common sort and the same slice.
+Different upper bounds still allow an explicit rank comparison.
+
+An unconditional rule must establish its own error and domain conditions.
+If the rule needs checks performed by the row evaluator, add it to
+`in_domain_method`. That method can discharge the semantic mismatch only.
+The [solver protocol](rbo_verifier/verify.py) must still rule out every
+domain exclusion before reporting a bounded proof.
 
 ### Why two different executions can still be equivalent
 
