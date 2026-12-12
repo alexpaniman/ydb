@@ -936,9 +936,23 @@ literal, an upper bound on the byte count, and a NULL branch with an explicit
 fallback. A byte substring also fits its requested length. For disjunctions
 the checker can consider up to eight combinations and must establish that
 every admitted combination fits before moving a checked concatenation.
-Float/Double/Bool AVG, distinct AVG and indirect integral
-state transport remain unsupported. A counterexample involving the abstract
+Logical integer and Decimal AVG(DISTINCT) reuse the first non-null occurrence
+mask per group and argument. Deduplication precedes reduction. DISTINCT on
+a partial or final AVG remains unsupported. A padded unordered UnionAll
+may carry one matching producer per AVG lane and typed NULL pads on all
+other branches. A literal-true optional lift preserves the private state.
+The producer determines its source nullability even when the carrier is
+optional. The validator checks the complete producer and consumer paths.
+The original accumulator headroom and binary64 conditions still apply.
+Float/Double/Bool AVG remains unsupported. A counterexample involving the abstract
 non-binary64 result carrier still requires runtime replay.
+
+Logical integer SOME uses a shared arbitrary row order for all SOME
+arguments in the group. Each argument takes the first non-null member
+and returns NULL if there is none, following the Coalesce reduction in
+`yql/essentials/mount/lib/yql/aggregate.yqls`. The evaluator enumerates
+small permutations and uses bounded symbolic ordinals for larger bags.
+Mixed aggregate functions and physical SOME states are outside this model.
 
 For integer `STDDEV_SAMP`, the physical congruence proof admits at most two
 contributing rows per group. With two present inputs, the sequential and
@@ -965,6 +979,15 @@ selection. This argument tightens the contributor bound only while proving
 the final observation. [Implementation](rbo_verifier/group_cardinality.py)
 
 ### Scalar timing and complete results
+
+For logical pairs, [the ordinary verifier](rbo_verifier/verify.py)
+recognizes a checked COUNT/MIN lookup on the right of a left join when
+an immediate filter compares its value to a required left column.
+If every successful join outcome probes a failing group, the query
+fails under both producer and consumer timing. A failure confined to
+unmatched groups still blocks a proof. A plain unlimited integer sort
+feeding only count or extrema through private copies or a lateral lookup
+can be omitted because those reductions observe only the bag.
 
 [The timing checker](native_adapter/scalar_timing.py) compares two logical
 plans under one fixed assumption about checked COUNT/MIN projections.

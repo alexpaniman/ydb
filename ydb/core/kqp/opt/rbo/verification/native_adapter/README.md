@@ -580,6 +580,10 @@ Every verdict records the supplied entries and file SHA-256 in
 uninterpreted function gives equal results on equal typed arguments, including
 input presence. Neither injectivity nor a particular distribution follows.
 If a mismatch could depend on an abstract value the result is `UNKNOWN`.
+The verifier can recover a witness when it proves the same input forces
+a mismatch for every implementation satisfying the contract. For example,
+dropping a filter can add a row regardless of the digest in its output.
+Changing a hash argument may have no effect if the two inputs collide.
 Unrecognized calls still produce `UNSUPPORTED` without a matching contract.
 
 ## Adding an API in Python

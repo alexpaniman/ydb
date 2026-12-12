@@ -1,8 +1,8 @@
 # Offline verifier development
 
-Use saved snapshots with the current Python source. These commands do not run
-`ya`, start YDB, capture an optimizer plan, install dependencies, or download a
-solver. An existing Z3 executable is required for proof runs.
+Use saved snapshots with the current Python source. Offline replay needs
+an existing Z3 executable and runs without starting YDB. Preparing new
+captures uses the native exporter as described below.
 
 From the repository root:
 
@@ -92,6 +92,85 @@ both denominators. CBO and physical events after the logical boundary are
 reported separately. The command exits 1 on a coverage miss, any capture
 gap, a mismatch or an infrastructure error. Check `meets_coverage` separately
 from `passed`. The latter requires a complete capture with no such failures.
+
+## Compare optimizer revisions
+
+Run from the verifier directory with `PYTHONPATH=$PWD`, a fresh workspace
+in `$work` and an existing Z3 executable in `$solver`. Use a new directory
+for every output. Inputs are
+`schema.sql` and a flat `queries/` directory of read-only SQL or YQL files.
+Supply two native exporters built from the stated commits. In each clean
+checkout build once from its repository root with the following command.
+
+```bash
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes \
+  ydb/core/kqp/opt/rbo/verification/prefix_capture/bin
+```
+
+Set `base` and `candidate` to the absolute checkout paths. The exporter
+must support the same stage and capture protocol in both checkouts. The
+first command below is optional and creates the 2,304 generated inputs.
+
+```bash
+python3 -m tools.generate_rules "$work/inputs"
+exporter=ydb/core/kqp/opt/rbo/verification/prefix_capture/bin/kqp_rbo_prefix_capture
+python3 -m tools.compare_revisions --input "$work/inputs" --output "$work/diff" \
+  --base-exporter "$base/$exporter" --base-revision "$(git -C "$base" rev-parse HEAD)" \
+  --candidate-exporter "$candidate/$exporter" --candidate-revision "$(git -C "$candidate" rev-parse HEAD)" \
+  --capture-workers 4 --workers 8 --solver "$solver" --rows 2
+```
+
+The exporter prepares each query once per revision for the initial scan.
+Default mode is `generic` through `Inline duplicated definitions`. Set
+`--mode` and `--stage` explicitly for another logical boundary. Each stage
+campaign pins the SQL, schema, binary, revision, attempts and structure
+bytes. The revision is supplied by the caller. A changed root, result
+mapping, event history or final plan selects the query. A different
+Initial or incompatible result mapping leaves a gap in the cross-revision
+comparison. The candidate can still be checked against its own Initial.
+
+By default the command then captures adjacent events only for selected
+queries on the candidate. A temporary change can leave identical event
+names and final bytes. Add **`--all-events`** to detect this. It captures
+every prefix on both revisions, validates each chain against its stage
+and compares intermediate hashes. This costs a preparation per ordinal
+for each active query. Missing prefixes remain visible in the import
+reports. The command checks all selected candidate rewrites through the
+stage in this mode.
+
+* `stages/import.json` lists selected and unchanged queries, both histories,
+  capture gaps and exporter failures. Unchanged queries add no proofs.
+* `verified/stages/report.json` separates candidate Initial versus candidate
+  stage (`stage`) from base stage versus candidate stage (`revision`).
+* `verified/rules/report.json` records adjacent checks by rule and phase.
+  Each non-proof links to a receipt. The two-row default uses a 10-second
+  solver budget per comparison. The sweep requires every logical check to
+  prove, including a nonempty changed subset. Check the stage import for
+  missing inputs even if the sweep passes. When no case is selected there
+  is no sweep.
+
+### Replay saved revisions or check one query set
+
+Use `--base-archive "$work/diff/base"` and
+`--candidate-archive "$work/diff/candidate"` in place of each exporter
+and its revision to repeat stage selection and verification offline. For
+a full offline trace comparison add `--all-events`,
+`--base-events "$work/diff/base-events"` and
+`--candidate-events "$work/diff/candidate-events"` from an earlier
+full capture. The default stage replay uses no adjacent exports. Recheck
+an existing candidate rule corpus with `python3 -m offline sweep`.
+
+Omit the base to check every candidate Initial against the logical stage.
+For example, after generating the inputs above, capture once and then
+repeat only the second command on verifier changes.
+
+```bash
+python3 -m tools.capture_stage --capture "$candidate/$exporter" \
+  --source-revision "$(git -C "$candidate" rev-parse HEAD)" --workers 8 \
+  --input "$work/inputs" --output "$work/stage"
+python3 -m tools.compare_revisions --input "$work/inputs" \
+  --candidate-archive "$work/stage" --output "$work/replay" --workers 8 --solver "$solver"
+```
 
 ## Test the verifier with deliberate mistakes
 
