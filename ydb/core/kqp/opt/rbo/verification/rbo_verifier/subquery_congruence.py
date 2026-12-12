@@ -65,6 +65,16 @@ def correlated_bag_observation(before, after, row_bound):
                 return "bag"
         elif target is not None and subquery_observation(before, target.snapshot, target.schemas, row_bound) is not None:
             return "bag"
+    # EXISTS under OR can leave several correlated TRUE markers. Unlike
+    # scalar probes, each one only needs the set of keys with a match.
+    source = _distinct_lateral_probes(before, row_bound)
+    target = _distinct_lateral_probes(after, row_bound)
+    if source is not None or target is not None:
+        lhs, rhs = source or before, target or after
+        result = proven_observation(lhs.snapshot, rhs.snapshot, before_evaluation=True, row_bound=row_bound,
+                                    schemas=(lhs.schemas, rhs.schemas), preserve_scan_order=False)
+        if result is not None:
+            return result
     left = _expand_lateral_joins(before)
     right = _expand_lateral_joins(after)
     if left is not before or right is not after:
@@ -636,6 +646,92 @@ def _grouped_lateral_lookups(validated, row_bound):
         safe = _bag_observed_nodes(form, normalized.nodes, stable_group=stable, total=_total_at_site,
                                    bag_roots=(s.root for s in members))
         if all(safe.get(key) and g in form.schemas and stable(g) for key, g in groups.items()):
+            return form
+    except (AnalysisError, SnapshotError):
+        pass
+    return None
+
+
+def _distinct_lateral_probe(join, nodes, schemas, fresh):
+    """Derive the hit set for a left join that probes its own DISTINCT domain."""
+    if join.kind != "left" or join.predicate != _TRUE or not join.keys or any(k.equal_nulls for k in join.keys):
+        return ()
+    marked = nodes[join.right]
+    if not isinstance(marked, Project) or not _bag_consumer(marked):
+        return ()
+    aliases = {c.output: c.expression.column for c in marked.columns if c.expression.kind == "column"}
+    if any(c.output not in aliases and c.expression != _TRUE for c in marked.columns):
+        return ()
+    hits = nodes[marked.input]
+    if not isinstance(hits, Aggregate) or not isinstance(apply := nodes[hits.input], LateralApply):
+        return ()
+    domain = nodes[apply.left]
+    if any(not isinstance(g, Aggregate) or g.phase != "undefined" or g.aggregates or g.distinct_all
+           for g in (hits, domain)):
+        return ()
+    params = tuple(aliases.get(k.right) for k in join.keys)
+    if len(set(params)) != len(params) or set(params) != set(domain.keys) or set(params) != set(hits.keys):
+        return ()
+    # The same producer must supply the entire tuple. Independent projections
+    # of the same table can have different filters, limits or row choices.
+    base, probes = _copy_origins(nodes[join.left], nodes, schemas)
+    producer, inputs = _copy_origins(nodes[domain.input], nodes, schemas)
+    if base != producer or any(probes[k.left] != inputs[d] for k, d in zip(join.keys, params)):
+        return ()
+    where = nodes[apply.right]
+    if not isinstance(where, Filter) or not isinstance(nodes[where.input], OuterBind):
+        return ()
+    parsed = _lateral_body(apply, where, nodes)
+    if parsed is None:
+        return ()
+    inner, local, _ = parsed
+    if len(local) != len(params) or set(local.values()) != set(params):
+        return ()
+    keys = {}
+    for name, d in local.items():
+        field = schemas[domain.id][d]
+        if field.type not in INTEGER_TYPES | STRING_TYPES or field.integral_avg_rank:
+            return ()
+        keys[name] = _inner_group_key(where.predicate, name, schemas[inner.id], field.type)
+        if keys[name] is None:
+            return ()
+    # Each successful invocation fixes every parameter to an inner key.
+    # Keep the entire predicate, including k = k to reject NULL. Keys not
+    # requested by the domain cannot match the left side of this join.
+    matches = Filter(fresh("matches"), inner.id, _bind_inner(where.predicate, keys))
+    values = Project(fresh("keys"), matches.id, tuple(_projection(d, keys[k]) for k, d in local.items()), False)
+    distinct = replace(hits, id=fresh("hits"), input=values.id)
+    flags = replace(marked, id=fresh("marked"), input=distinct.id)
+    return matches, values, distinct, flags, replace(join, right=flags.id)
+
+
+def _distinct_lateral_probes(validated, row_bound):
+    from .projection_congruence import _total_at_site
+    snapshot = validated.snapshot
+    plan = snapshot.plan
+    if snapshot.stage_graph or plan.subplans or not any(isinstance(n, LateralApply) for n in plan.nodes):
+        return None
+    nodes = plan.node_map()
+    fresh = _fresh_names(validated)
+    rewritten = dict(nodes)
+    changed = set()
+    for node in plan.nodes:
+        if isinstance(node, Join):
+            steps = _distinct_lateral_probe(node, nodes, validated.schemas, fresh)
+            if steps:
+                rewritten.update((n.id, n) for n in steps)
+                changed.add(node.id)
+    if not changed:
+        return None
+    keep = _plan_descendants(rewritten, plan.root)
+    if any(isinstance(rewritten[key], LateralApply) for key in keep):
+        return None
+    try:
+        form = ValidatedPlan(_form(snapshot, rewritten, keep, ()))
+        context = analyze_validated(form)
+        stable = order_independent_groups(context, row_bound, 4 * len(keep))
+        safe = _bag_observed_nodes(form, context.nodes, stable_group=stable, total=_total_at_site)
+        if all(safe.get(key) and form.schemas[key] == validated.schemas[key] for key in changed):
             return form
     except (AnalysisError, SnapshotError):
         pass

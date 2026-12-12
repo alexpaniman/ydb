@@ -8,7 +8,8 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
-    _expand_lateral_joins, _grouped_lateral_lookups, _inline_sibling_probes, membership_values, correlated_bag_observation,
+    _distinct_lateral_probes, _expand_lateral_joins, _grouped_lateral_lookups, _inline_sibling_probes, membership_values,
+    correlated_bag_observation,
     domain_exists_probes, grouped_boolean_observation, grouped_scalar_lookups, restricted_membership,
     scalar_domain_lookups, singleton_scalar_lookups,
 )
@@ -53,6 +54,31 @@ def scalar_apply_pair(raw):
     plan = replace(before.plan, nodes=(*nodes.values(), project, group, apply, join),
                    subplans=tuple(s for s in before.plan.subplans if s is not sub))
     return before, replace(before, plan=plan)
+
+
+def lateral_exists_pair():
+    raw = _exists_snapshot()
+    raw["schema"]["tables"][0]["columns"].append({"name": "z", "type": "Int64", "nullable": True})
+    before = parse_snapshot(raw)
+    outer, inner, selected = before.plan.nodes
+    outer = replace(outer, columns=outer.columns + (ScanColumn("z", "outer.z"),))
+    before = replace(before, unordered_result=True, plan=replace(before.plan, nodes=(outer, inner, selected)))
+    true = Expr("literal", result_type="Bool", nullable=False, value=True)
+    names = Project("names", outer.id, (Projection("d", Expr("column", column="outer.x")),), False)
+    domain = Aggregate("domain", names.id, ("d",), (), "undefined", False)
+    bind = OuterBind("bind", inner.id, "d", "Int64", True, "local")
+    match = Expr("eq", (Expr("column", column="local"), Expr("column", column="inner.x")))
+    where = Filter("where", bind.id, match)
+    apply = LateralApply("apply", domain.id, where.id, ((bind.id, "d"),))
+    hits = replace(domain, id="hits", input=apply.id)
+    marked = Project("marked", hits.id, (
+        Projection("key", Expr("column", column="d")), Projection("seen", true)), False)
+    lookup = Join("lookup", outer.id, marked.id, "left", (JoinKey("outer.x", "key"),), true)
+    flag = Expr("if_present", (Expr("column", column="seen"), Expr("bound", depth=0), replace(true, value=False)),
+                result_type="Bool", nullable=False)
+    nodes = (outer, inner, names, domain, bind, where, apply, hits, marked, lookup,
+             replace(selected, input=lookup.id, predicate=flag))
+    return before, replace(before, plan=replace(before.plan, nodes=nodes, subplans=()))
 
 
 def sum_requiring_headroom(nodes):
@@ -1241,6 +1267,90 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(proven_observation(initial, other, before_evaluation=True, row_bound=10**18,
                                                     initial_group_limit=cap, schemas=schemas, preserve_scan_order=False),
                                  expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_lateral_exists_marker_preserves_duplicates_and_nulls(self):
+        before, middle = lateral_exists_pair()
+        nodes = middle.plan.node_map()
+        hits = replace(nodes["hits"], input="inner_scan", keys=("inner.x",))
+        marked = replace(nodes["marked"], columns=(
+            Projection("key", Expr("column", column="inner.x")), nodes["marked"].columns[1]))
+        after = replace(middle, plan=replace(middle.plan, nodes=(
+            nodes["outer_scan"], nodes["inner_scan"], hits, marked, nodes["lookup"], nodes["main_filter"])))
+        for a, b in ((before, middle), (middle, after)):
+            with mock.patch.object(verify, "Database", side_effect=AssertionError("allocated input rows")):
+                problem = build_transformation_pair_problem(a, b, 10**18, 1000, observation_snapshot=before)
+            self.assertEqual(problem.proof_method, "logical_bag_congruence")
+            for bound in (0, 3):
+                direct = build_logical_kernel_problem_for_tests(a, b, bound, 10000)
+                self.assertIsNone(direct.proof_method)
+                self.assertEqual(solve(direct, SOLVER, bound, 10000).status, "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_lateral_exists_marker_checks_the_entire_parameter_tuple(self):
+        _, middle = lateral_exists_pair()
+        nodes = middle.plan.node_map()
+        inner = nodes["inner_scan"]
+        nodes[inner.id] = replace(inner, columns=inner.columns + (ScanColumn("x", "inner.z"),))
+        names, marked = nodes["names"], nodes["marked"]
+        nodes[names.id] = replace(names, columns=names.columns + (Projection("e", Expr("column", column="outer.z")),))
+        nodes[marked.id] = replace(marked, columns=marked.columns + (Projection("key2", Expr("column", column="e")),))
+        for key in ("domain", "hits"):
+            nodes[key] = replace(nodes[key], keys=("d", "e"))
+        nodes["bind2"] = OuterBind("bind2", "bind", "e", "Int64", True, "local2")
+        second = Expr("eq", (Expr("column", column="inner.z"), Expr("column", column="local2")))
+        nodes["where"] = Filter("where", "bind2", Expr("and", (nodes["where"].predicate, second)))
+        nodes["apply"] = replace(nodes["apply"], bindings=(("bind", "d"), ("bind2", "e")))
+        lookup = nodes["lookup"]
+        nodes["lookup"] = replace(lookup, keys=(JoinKey("outer.z", "key2"), *lookup.keys))
+        pair = replace(middle, plan=replace(middle.plan, nodes=tuple(nodes.values())))
+        normalized = _distinct_lateral_probes(ValidatedPlan(pair), 2)
+        self.assertIsNotNone(normalized)
+        direct = build_logical_kernel_problem_for_tests(pair, normalized.snapshot, 2, 10000)
+        self.assertIsNone(direct.proof_method)
+        self.assertEqual(solve(direct, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+        nodes["lookup"] = lookup
+        partial = replace(middle, plan=replace(middle.plan, nodes=tuple(nodes.values())))
+        self.assertIsNone(_distinct_lateral_probes(ValidatedPlan(partial), 2))
+        direct = build_logical_kernel_problem_for_tests(partial, normalized.snapshot, 2, 10000)
+        self.assertEqual(solve(direct, SOLVER, 2, 10000).status, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_lateral_exists_marker_checks_domain_keys_and_residuals(self):
+        before, middle = lateral_exists_pair()
+        nodes = middle.plan.node_map()
+        where, names = nodes["where"], nodes["names"]
+        positive = Expr("gt", (Expr("column", column="inner.x"),
+                               Expr("literal", result_type="Int64", nullable=False, value=0)))
+        empty = Filter("empty", names.input, Expr("literal", result_type="Bool", nullable=False, value=False))
+        for change, extra in (
+            (replace(names, columns=(Projection("d", Expr("column", column="outer.z")),)), ()),
+            (replace(names, input=empty.id), (empty,)),
+            (replace(where, predicate=replace(where.predicate, kind="lt")), ()),
+            (replace(where, predicate=Expr("and", (where.predicate, positive))), ()),
+        ):
+            changed = tuple(change if n.id == change.id else n for n in middle.plan.nodes)
+            other = replace(middle, plan=replace(middle.plan, nodes=changed + extra))
+            with self.subTest(change=change):
+                problem = build_transformation_pair_problem(before, other, 2, 5000, observation_snapshot=before)
+                self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
+
+    def test_lateral_exists_marker_requires_ordinary_equality_and_bag_consumers(self):
+        _, middle = lateral_exists_pair()
+        nodes = middle.plan.node_map()
+        self.assertIsNotNone(_distinct_lateral_probes(ValidatedPlan(middle), 2))
+        for change in (
+            replace(nodes["where"], predicate=replace(nodes["where"].predicate, null_safe=True)),
+            replace(nodes["lookup"], keys=(JoinKey("outer.x", "key", True),)),
+            replace(nodes["hits"], keys=("d", "inner.x")),
+        ):
+            other = replace(middle, plan=replace(middle.plan, nodes=tuple(
+                change if n.id == change.id else n for n in middle.plan.nodes)))
+            self.assertIsNone(_distinct_lateral_probes(ValidatedPlan(other), 2))
+        limit = Limit("first", middle.plan.root, Expr("literal", result_type="Uint64", nullable=False, value=1),
+                      None, "undefined")
+        capped = replace(middle, plan=replace(middle.plan, nodes=(*middle.plan.nodes, limit), root=limit.id))
+        self.assertIsNone(_distinct_lateral_probes(ValidatedPlan(capped), 2))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_outer_join_to_distinct_keys_preserves_exists_marker(self):
