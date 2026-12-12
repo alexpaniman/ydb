@@ -10,7 +10,8 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import logical_scalar, relation, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     SnapshotError,
     parse_snapshot,
@@ -1639,6 +1640,18 @@ class LateralChoiceTest(unittest.TestCase):
         take = Limit("take", matching.id, Expr("literal", result_type="Uint64", nullable=False, value=1), None, "undefined")
         apply = LateralApply("apply", domain.id, take.id, ((bind.id, "outer"),))
 
+        def optimized_sort(with_limit):
+            body = [domain, probe, bind, matching, order]
+            if with_limit:
+                body.append(replace(take, input=order.id))
+            body.append(replace(apply, right=body[-1].id))
+            snap = Snapshot((left, right), Plan(tuple(body), apply.id, ("value",), ()))
+            optimized = logical_scalar.unordered_inputs(ValidatedPlan(snap))
+            return optimized.snapshot.plan.node_map()[order.id]
+
+        self.assertNotIsInstance(optimized_sort(False), Sort)
+        self.assertEqual(optimized_sort(True), order)
+
         def evaluate(nodes):
             snap = Snapshot((left, right), Plan(tuple(nodes), apply.id, ("value",), ()))
             script = smt.Script()
@@ -1701,6 +1714,37 @@ class LateralChoiceTest(unittest.TestCase):
 
 
 class ScalarSubplanEvaluationTest(unittest.TestCase):
+    def test_strip_complete_sort_only_at_an_unordered_scalar_boundary(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Limit, Sort, SortOrder
+
+        def with_sort(top=False, limit=False):
+            snap = parse_snapshot(_scan_scalar_snapshot())
+            desc = snap.plan.subplans[0]
+            count = Expr("literal", result_type="Uint64", nullable=False, value=1)
+            order = Sort("sorted", desc.root, (SortOrder("sub.value", True, True),),
+                         count if top else None, "undefined")
+            nodes = snap.plan.nodes + (order,)
+            if limit:
+                nodes += (Limit("first", order.id, count, None, "undefined"),)
+            plan = replace(snap.plan, nodes=nodes, subplans=(replace(desc, root=nodes[-1].id),))
+            return ValidatedPlan(replace(snap, plan=plan))
+
+        original = with_sort()
+        reduced = logical_scalar.unordered_inputs(original)
+        self.assertNotIsInstance(reduced.snapshot.plan.node_map()["sorted"], Sort)
+        for item in (with_sort(top=True), with_sort(limit=True)):
+            self.assertIs(logical_scalar.unordered_inputs(item), item)
+        script = smt.Script()
+        database = Database(original.snapshot, 2, script)
+        scalar = ScalarEncoder(script)
+        left = Evaluator(original.snapshot, database, scalar, choice_scope="full").root()
+        right = Evaluator(reduced.snapshot, database, scalar, choice_scope="bag").root()
+        mismatch = relation.family_mismatch(left, right, scalar)
+        script.assert_obligation(mismatch.counterexample)
+        if SOLVER:
+            from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import Problem, query_solver
+            self.assertEqual(query_solver(Problem(script, database.witness), SOLVER, timeout_ms=5000).status, "unsat")
+
     def test_present_scalar_value_is_injected_only_into_expression_scope(self):
         evaluator, relation = _evaluate(_base_snapshot())
         self.assertEqual(tuple(column.name for column in relation.columns), ("result",))
