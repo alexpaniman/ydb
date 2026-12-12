@@ -7351,6 +7351,31 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                     expected,
                 )
 
+    def test_grouped_integer_distinct_reductions_ignore_nulls_and_only_their_own_duplicates(self):
+        seed = grouped_count_distinct_snapshot(input_type="Int64", nullable_input=True)
+        node = seed.plan.nodes[-1]
+        for function, operation in (("sum", sum), ("min", min), ("max", max)):
+            trait = replace(node.aggregates[0], function=function, output_type="Int64", output_nullable=True)
+            ordinary = replace(trait, function="sum", distinct=False, output="ordinary")
+            group = replace(node, aggregates=(trait, ordinary))
+            plan = replace(seed.plan, nodes=(*seed.plan.nodes[:-1], group), output=(*seed.plan.output, "ordinary"))
+            snapshot = replace(seed, plan=plan)
+            script = smt.Script()
+            database = Database(snapshot, 3, script)
+            rows = RelationEvaluator(snapshot, database, ScalarEncoder(script)).root().certain()
+            states = (None, *product((None, 0), (None, -1, 2)))
+            for input_rows in product(states, repeat=3):
+                groups = {}
+                for row in input_rows:
+                    if row is not None:
+                        values = groups.setdefault(row[0], [])
+                        if row[1] is not None:
+                            values.append(row[1])
+                expected = Counter((k, operation(set(v)) if v else None, sum(v) if v else None)
+                                   for k, v in groups.items())
+                actual = self._symbolic_bag(rows, self._constants(database, input_rows))
+                self.assertEqual(actual, expected, (function, input_rows))
+
     def test_grouped_count_distinct_matches_distinct_all_then_count(self):
         # The reviewed q16 boundary groups on a nullable key and counts
         # distinct values from a direct non-null Int32 column.

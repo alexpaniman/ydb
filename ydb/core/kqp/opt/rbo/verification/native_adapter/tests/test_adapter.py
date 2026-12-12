@@ -533,6 +533,30 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "result descriptor"):
             lower(f.raw)
 
+    def test_storage_null_checks_use_the_physical_operator_and_column(self):
+        f = Fixture(nullable=True)
+        read = f.raw["operators"][2]
+        read.update(complete=False)
+        read["fields"]["storage_type"] = 2
+        f.raw["logical_complete"] = False
+        roles = {r["role"]: r for r in read["expressions"]}
+        roles["original_predicate"]["root"] = f.raw["operators"][1]["expressions"][0]["root"]
+        row = f.expr("Argument", "row")
+        args = f.expr("Arguments", children=[row])
+        op, column = f.expr("Atom", "exists"), f.expr("Atom", "1")
+        body = f.call("KqpOlapFilter", [row, f.expr("List", children=[op, column])], None)
+        roles["olap_filter"]["root"] = f.expr("Lambda", children=[args, body])
+        exists = {"kind": "exists", "arg": {"kind": "column", "column": "1"}}
+        def predicate():
+            return next(n for n in lower(f.raw)["plan"]["nodes"] if n["op"] == "scan")["predicate"]
+        self.assertEqual(predicate(), exists)
+        expressions = {n["id"]: n for n in f.expressions}
+        expressions[op]["content_hex"] = hx("empty")
+        self.assertEqual(predicate(), {"kind": "not", "arg": exists})
+        expressions[column]["content_hex"] = hx("missing")
+        with self.assertRaisesRegex(AdapterError, "OLAP unary"):
+            predicate()
+
     def test_native_column_range_interpreter_uses_the_captured_key_and_every_arm(self):
         from native_adapter.lower import Lowerer
         from native_adapter.storage import column_range
@@ -741,7 +765,7 @@ class AdapterTest(unittest.TestCase):
             column_range(reader, read, scan, table)
 
     def test_nullable_unwrap_checks_its_message_and_retains_totality(self):
-        for kind in ("Utf8", "Decimal(9,3)"):
+        for kind in ("Utf8", "Int64", "Uint32", "Decimal(9,3)"):
             f = Fixture(nullable=True)
             f.scope["1"] = kind, True
             f.raw["catalog"]["tables"][0]["columns"][1]["type"] = kind

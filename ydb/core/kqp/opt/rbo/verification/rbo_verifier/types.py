@@ -61,7 +61,7 @@ STRING_TYPES = frozenset({"String", "Utf8"})
 STABLE_PICKLE_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "Timestamp"}
 # Opaque input tokens support identity and transport only. Their arbitrary
 # SMT representatives cannot be decoded into concrete database witnesses.
-OPAQUE_INPUT_TYPES = frozenset({"JsonDocument"})
+OPAQUE_INPUT_TYPES = frozenset({"JsonDocument", "DyNumber"})
 FIXED_SCALAR_TYPES = frozenset({BOOL, DOUBLE, *DATE_TIME_BOUNDS}) | INTEGER_TYPES | STRING_TYPES | OPAQUE_INPUT_TYPES
 
 

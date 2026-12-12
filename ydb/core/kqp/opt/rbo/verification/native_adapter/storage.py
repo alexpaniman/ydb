@@ -410,6 +410,15 @@ def olap_filter(reader, node, schema):
         remaining -= 1
         require(remaining >= 0 and depth <= 16, "OLAP kernel exceeds the condition budget")
         if nodes[root]["kind"] == "List":
+            if len(nodes[root]["children"]) == 2:
+                # CompileExists emits IS_NULL for "empty" and inverts it
+                # for "exists". The operand must name a real read column.
+                op, ref = children(root, "List", arity=2)
+                name, column = reader.atom(op), reader.atom(ref)
+                require(name in {"exists", "empty"} and column in schema and schema[column][0] in kernel_types,
+                        "unsupported OLAP unary predicate or column")
+                present = {"kind": "exists", "arg": {"kind": "column", "column": column}}
+                return present if name == "exists" else {"kind": "not", "arg": present}
             return binary(root).expression
         name = unhex(nodes[root]["content_hex"])
         if name in {"KqpOlapAnd", "KqpOlapOr"}:

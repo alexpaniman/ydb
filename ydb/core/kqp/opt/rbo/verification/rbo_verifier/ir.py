@@ -4646,24 +4646,26 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         "unwrap is modeled only for a keyless final "
                         "sum(Optional<Uint64>) with a raw Optional<Uint64> output",
                     )
-                exact_count_distinct = (
-                    _is_exact_count_distinct(
-                        node,
-                        trait,
-                        input_column,
-                    )
+                # The row evaluator masks repeated non-NULL (group, value)
+                # occurrences per argument. This is exact for integer values.
+                # A partial reduction would need a cross-task set union.
+                integer_distinct = (
+                    node.phase == "undefined" and input_column.type in INTEGER_TYPES
+                    and trait.function in {"sum", "min", "max"} and not trait.unwrap
+                    and trait.state is None
                 )
                 if (
                     trait.distinct
                     and not node.distinct_all
-                    and not exact_count_distinct
+                    and not integer_distinct
+                    and not _is_exact_count_distinct(node, trait, input_column)
                 ):
                     _fail(
                         trait_path,
                         "direct distinct is modeled only for a "
                         "phase-undefined count of a fixed-width "
                         "integer, String/Utf8 or nullable canonical Decimal with non-null "
-                        "Uint64 output",
+                        "Uint64 output, or a phase-undefined sum, min or max of fixed-width integers",
                     )
 
                 if node.distinct_all:

@@ -2780,10 +2780,16 @@ class SnapshotTest(unittest.TestCase):
         final["plan"]["nodes"][-1]["phase"] = "final"
         mutations.append(("phase", final))
 
-        wrong_function = copy.deepcopy(value)
-        wrong_function["plan"]["nodes"][-1]["aggregates"][0]["function"] = "sum"
-        wrong_function["plan"]["nodes"][-1]["aggregates"][0]["type"] = "Int64"
-        mutations.append(("function", wrong_function))
+        integer_sum = copy.deepcopy(value)
+        integer_sum["plan"]["nodes"][-1]["aggregates"][0].update(function="sum", type="Int64")
+        parse_snapshot(integer_sum)
+        for phase in ("intermediate", "final"):
+            partial = copy.deepcopy(integer_sum)
+            partial["plan"]["nodes"][-1]["phase"] = phase
+            mutations.append((phase, partial))
+        non_integer = copy.deepcopy(integer_sum)
+        non_integer["schema"]["tables"][0]["columns"][0]["type"] = "String"
+        mutations.append(("noninteger sum", non_integer))
 
         unwrapped = copy.deepcopy(value)
         unwrapped["plan"]["nodes"][-1]["aggregates"][0]["unwrap"] = True

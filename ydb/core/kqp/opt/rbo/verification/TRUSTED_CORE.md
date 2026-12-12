@@ -17,6 +17,21 @@ before relying on a conditional result. The adjacent-event importer checks
 prefix histories and Initial bytes. Mutation checks exercise the implementation
 and never grant a proof of the original optimizer event.
 
+The logical evaluator admits direct DISTINCT on integer SUM, MIN and MAX.
+For each group and argument column it selects only the first present,
+non-NULL occurrence of each value. The mask belongs to that argument.
+Ordinary reductions in the same group still see duplicates, and a group
+with only NULL arguments survives. The signed or unsigned SUM uses the
+same fixed-width addition as the ordinary reduction. This rule excludes
+split or partially evaluated DISTINCT reductions. The typed validation
+tests and `test_grouped_integer_distinct_reductions_ignore_nulls_and_only_their_own_duplicates`
+cover this boundary.
+
+The native adapter retains a totality obligation for integer Unwrap on a
+direct optional member. The storage interpreter checks the column named
+by the captured unary predicate. In `kqp_olap_compiler.cpp`, CompileExists
+emits IS_NULL for `empty` and inverts the result for `exists`.
+
 DQ HashV2 uses the same partition function for equal mathematical integers
 across supported widths on the 64-bit YDB runtime built with bundled libc++.
 Both row and block paths hash the unwrapped DataType. Integer hashing converts
