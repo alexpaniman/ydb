@@ -1218,6 +1218,22 @@ class SmtTest(unittest.TestCase):
             self.assertEqual(term.render_shared(), expected)
             self.assertEqual(term.render_shared(), expected)
 
+    def test_oversized_scope_orders_shared_terms_by_dependency_then_discovery(self):
+        x = smt.symbol("rbo_let_0", smt.INT)
+        first = smt.add(x, smt.ONE)
+        second = smt.mul(x, x)
+        parent = smt.add(first, second)
+        # The second child repeats first. Each compound is bound once and
+        # both children must be visible to the parallel let's next level.
+        term = smt.Term(smt.BOOL, "predicate", (parent, second, first, parent))
+        with mock.patch.object(smt, "_MAX_STRUCTURAL_CSE_SCOPE_NODES", 0):
+            self.assertEqual(
+                term.render_shared(),
+                "(let ((rbo_let_1 (+ rbo_let_0 1)) (rbo_let_2 (* rbo_let_0 rbo_let_0))) "
+                "(let ((rbo_let_3 (+ rbo_let_1 rbo_let_2))) "
+                "(predicate rbo_let_3 rbo_let_2 rbo_let_1 rbo_let_3)))",
+            )
+
     def test_oversized_scope_does_not_disable_nested_structural_cse(self):
         first = smt.add(
             smt.symbol("rbo_let_0", smt.INT),
