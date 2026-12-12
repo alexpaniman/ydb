@@ -1,7 +1,7 @@
 """Find a logical rewrite whose error behavior depends on scalar check timing."""
 
 from copy import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from rbo_verifier import smt, verify
 from rbo_verifier.analysis import ValidatedPlan, analyze_validated
@@ -10,7 +10,9 @@ from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
 from rbo_verifier.ir import (
     Aggregate, Expr, Filter, InSubplan, Join, PointLookup, Project, Scan, expression_columns, plan_node_inputs, query_parameters,
 )
+from rbo_verifier.keyed_scalar import GroupedProbe, grouped_probe, keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound
+from rbo_verifier.logical_scalar import matched_failure
 from rbo_verifier.physical_congruence import _counted_scalar, _has_only_blocking_limits
 from rbo_verifier.relation import Database, MismatchBranch
 from rbo_verifier.scalar import Encoder
@@ -29,11 +31,11 @@ def _bounded(validated, guards, bound):
     snapshot = validated.snapshot
     nodes = snapshot.plan.node_map()
     for node, column in guards:
-        counted = _counted_scalar(nodes, node, column, validated.schemas)
+        counted = _counted_scalar(nodes, node, column, validated.schemas, allow_group_keys=True)
         if counted is None:
             return False
         group, _ = counted
-        maximum = input_cardinality_bound(snapshot, group.input, bound, validated.schemas)
+        maximum = input_cardinality_bound(snapshot, group.input, bound, validated.schemas, group_columns=group.keys)
         if maximum is None or maximum > 1:
             return False
     return True
@@ -101,14 +103,27 @@ def _uses(plan, guard, field):
     return sites
 
 
+@dataclass(frozen=True)
+class _Site:
+    field: str
+    uses: dict[str, tuple[str, ...]]
+    grouped: GroupedProbe | None = None
+
+
 def _sites(validated):
     context = analyze_validated(validated)
     sites = {}
     for node, c in guarded_columns(validated.snapshot.plan):
-        counted = _counted_scalar(context.nodes, node, c, context.schemas)
+        counted = _counted_scalar(context.nodes, node, c, context.schemas, allow_group_keys=True)
         if counted is None or node.id in sites:
             raise ValueError(f"expected a single COUNT/MIN lookup at {node.id}")
-        sites[node.id] = (c.output, _uses(context, node.id, c.output))
+        if counted[0].keys:
+            probe = grouped_probe(validated, node, c)
+            if probe is None:
+                raise ValueError(f"cannot trace the checked group to a single left join at {node.id}")
+            sites[node.id] = _Site(c.output, {probe.consumer: (probe.join.id,)}, probe)
+        else:
+            sites[node.id] = _Site(c.output, _uses(context, node.id, c.output))
     return sites
 
 
@@ -156,7 +171,7 @@ def _evaluate(plans, sites, database, scalar):
     router = Router(scalar.script)
 
     def observe(side):
-        needed = {i for _, uses in sites[side].values() for port in uses.values() for i in port}
+        needed = {i for site in sites[side].values() for port in site.uses.values() for i in port}
 
         def record(scope, key, family):
             if scope != f"{side}:logical":
@@ -164,7 +179,7 @@ def _evaluate(plans, sites, database, scalar):
             if key in sites[side]:
                 _outcome(family)  # A producer's check must have a single error bit.
             if key in needed:
-                inputs[side, key] = smt.or_(*(r.present for r in _outcome(family).relation.rows))
+                inputs[side, key] = _outcome(family).relation
         return record
 
     for side, plan in plans.items():
@@ -186,16 +201,28 @@ def _evaluate(plans, sites, database, scalar):
     for side in sites:
         root = _outcome(roots[side])
         producer, consumer = [root.error], [root.error]
-        for node, (_, uses) in sites[side].items():
+        for node, site in sites[side].items():
+            uses = site.uses
             if (side, node) not in failures or any((side, i) not in inputs for port in uses.values() for i in port):
                 raise ValueError(f"unobserved scalar producer or consumer at {side} {node}")
             failed = report((side, node, "failed"), failures[side, node])
-            # At operator entry, every filter input or candidate join
-            # pair demands its operands. Dead copies have no such input.
-            reached = smt.or_(*(smt.and_(*(inputs[side, i] for i in port)) for port in uses.values()))
-            demanded = report((side, node, "demanded"), reached)
             producer.append(failed)
-            consumer.append(smt.and_(failed, demanded))
+            if site.grouped:
+                # Existence of a probe and a failure on a different key
+                # does not mean that any failing group was consumed.
+                joined = inputs[side, site.grouped.join.id]
+                count = site.grouped.count
+                reached = smt.or_(*(smt.and_(r.present, smt.not_(r.values[count].is_null)) for r in joined.rows))
+                consumed = report((side, node, "matched_failure"), matched_failure(joined, count))
+            else:
+                # A global scalar is demanded by any filter input or join pair.
+                def populated(i):
+                    return smt.or_(*(r.present for r in inputs[side, i].rows))
+
+                reached = smt.or_(*(smt.and_(*(populated(i) for i in port)) for port in uses.values()))
+                consumed = smt.and_(failed, reached)
+            report((side, node, "demanded"), reached)
+            consumer.append(consumed)
         report((side, "producer"), smt.or_(*producer))
         report((side, "consumer"), smt.or_(*consumer))
     return symbols, {side: _outcome(family) for side, family in roots.items()}
@@ -298,9 +325,10 @@ def _search(left, right, bound, timeout_ms, *, paired=False):
 def _example(sites, values, candidate):
     outcomes = {mode: {s: "error" if values[s, mode] else "success" for s in sites}
                 for mode in ("producer", "consumer")}
-    checks = [{"side": s, "node": n, "column": field, "consumers": sorted(uses),
-               "count_exceeded": values[s, n, "failed"], "has_consumer_input": values[s, n, "demanded"]}
-              for s, group in sites.items() for n, (field, uses) in group.items()]
+    checks = [{"side": s, "node": n, "column": site.field, "consumers": sorted(site.uses),
+               "count_exceeded": values[s, n, "failed"], "has_consumer_input": values[s, n, "demanded"],
+               **({"failing_group_consumed": values[s, n, "matched_failure"]} if site.grouped else {})}
+              for s, group in sites.items() for n, site in group.items()]
     return {"candidate": candidate, "outcomes": outcomes, "guards": checks}
 
 
@@ -324,6 +352,11 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
             return {**report, "status": "NO_CANDIDATE", "proof_method": "scalar_guard_cardinality"}
         if not all(_has_only_blocking_limits(v) for v in (before, after)):
             raise ValueError("streaming limits can suppress scalar evaluation")
+        # If both plans must consume every failing group, neither timing
+        # hypothesis can change their agreement, even on the paired search.
+        inputs = [term.bag if (term := logical_terminal(v)) else v for v in (left, right)]
+        if keyed_scalar_equivalent(*inputs, bound, (before, after)):
+            return {**report, "status": "NO_CANDIDATE", "proof_method": "logical_keyed_scalar_congruence"}
         searches = [bound]
         if any(table_rows(bound, t) > 2 for t in before.tables if not t.derived_from):
             searches.insert(0, replace(bound, default=2))

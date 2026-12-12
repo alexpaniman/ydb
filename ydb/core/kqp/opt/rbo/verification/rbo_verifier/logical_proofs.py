@@ -131,6 +131,9 @@ class LogicalComparison:
             result = checked_filter_observation(left, right, bound, originals)
             if result is not None:
                 return self._input_proof("logical_checked_filter_congruence", result)
+            from .keyed_scalar import keyed_scalar_equivalent
+            if keyed_scalar_equivalent(left, right, bound, originals):
+                return self._input_proof("logical_keyed_scalar_congruence", "bag")
         if (self.input_order is not True and before.semantic_mode is None
                 and guarded_logical_bags(left, right, bound)):
             return self._input_proof("logical_bag_congruence", "bag")

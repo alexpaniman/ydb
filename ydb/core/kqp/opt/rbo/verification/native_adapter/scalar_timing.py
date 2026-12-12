@@ -9,6 +9,7 @@ from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
 from rbo_verifier.ir import (
     Aggregate, Expr, Filter, Join, Project, ScalarSubplan, _plan_descendants, query_parameters,
 )
+from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound, proven_observation
 from rbo_verifier.physical_congruence import (
     _closed_lookup, _counted_scalar, _has_only_blocking_limits, _subtree, guarded_logical_bags,
@@ -24,23 +25,34 @@ from .scalar_demand import _bounded, _consumer_inputs, _evaluate, _example, _loo
 _ASSUMPTIONS = {
     "producer": "Every checked COUNT/MIN projection checks cardinality at its producer, even without probe rows.",
     "consumer": "A checked COUNT/MIN projection checks cardinality only on input to a filter or inner join "
-                "testing the value, after any recognized leading two-valued membership test.",
+                "testing the value, after any recognized leading two-valued membership test. "
+                "Grouped lookups check only groups matched at the comparison or output projection.",
 }
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
 
 def _probe(snapshot, nodes, site):
-    """Keep enough of a filter's input to decide whether it has any rows."""
-    if not isinstance(nodes[site], Filter):
-        return None
-
+    """Keep enough input to decide whether a filter or join sees any candidate."""
     def singleton(node):
         while isinstance(node, Project):
             node = nodes[node.input]
         return (isinstance(node, Aggregate) and node.phase == "undefined" and not node.keys
                 and not node.distinct_all and node.aggregates)
 
-    node = nodes[nodes[site].input]
+    consumer = nodes[site]
+    if isinstance(consumer, Filter):
+        node = nodes[consumer.input]
+    elif isinstance(consumer, Join) and consumer.kind == "inner" and not consumer.keys:
+        # A predicate moved from a filter into a cross product still sees
+        # one candidate per probe when the other input is a global scalar.
+        if singleton(nodes[consumer.right]):
+            node = nodes[consumer.left]
+        elif singleton(nodes[consumer.left]):
+            node = nodes[consumer.right]
+        else:
+            return None
+    else:
+        return None
     while True:
         # A map emits one row per input. A left join emits at least one.
         # A keyless aggregate emits one row even on empty input.
@@ -72,12 +84,12 @@ def _demands(plan, sites, timing, bound):
     filters = set()
     lookups = []
     for node, column in guarded_columns(snapshot.plan):
-        if node.id not in main:
+        if node.id not in main or sites[node.id].grouped:
             return None
         group, value = _counted_scalar(nodes, node, column, plan.schemas)
         lookups.append((group.input, value.input))
         if timing == "consumer":
-            uses = sites[node.id][1]
+            uses = sites[node.id].uses
             if not uses:
                 return None
             filters.update(uses)
@@ -182,7 +194,8 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         strict = verify.build_transformation_pair_problem(
             before, after, bound, timeout_ms, observation_snapshot=observation, structural_only=True)
         if (strict is not None and strict.proof_method and not strict.soundness_exclusions
-                and (strict.proof_method in {"logical_membership_scalar_congruence", "logical_checked_filter_congruence"}
+                and (strict.proof_method in {"logical_membership_scalar_congruence", "logical_checked_filter_congruence",
+                                             "logical_keyed_scalar_congruence"}
                      or all(_bounded(v, columns, bound) for v, columns in checks))):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": strict.proof_method}
         a, b = logical_terminal(left), logical_terminal(right)
@@ -196,6 +209,8 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         if timing == "consumer":
             plans = {k: _consumer_inputs(v) for k, v in plans.items()}
         sites = {k: _sites(v) for k, v in plans.items()}
+        if keyed_scalar_equivalent(*plans.values(), bound, (before, after), timing=timing):
+            return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "keyed_scalar_demand_congruence"}
         if _structural(plans, sites, timing, bound):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "scalar_demand_congruence"}
     searches = [bound]

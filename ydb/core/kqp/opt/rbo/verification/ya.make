@@ -23,6 +23,7 @@ PY_SRCS(
     rbo_verifier/guard_probe.py
     rbo_verifier/ir.py
     rbo_verifier/join.py
+    rbo_verifier/keyed_scalar.py
     rbo_verifier/keys.py
     rbo_verifier/lateral_expansion.py
     rbo_verifier/logical_congruence.py

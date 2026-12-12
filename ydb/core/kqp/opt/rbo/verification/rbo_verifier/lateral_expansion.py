@@ -244,15 +244,14 @@ def ordered_scalar_slice(validated, sub, nodes):
     return selection
 
 
-def ordered_scalar_lookup(validated, sub, consumer, selection):
-    """Share an admitted scalar slice over a repeatable outer domain."""
-    snapshot, schemas = validated.snapshot, validated.schemas
-    nodes = snapshot.plan.node_map()
+def scalar_invocations(validated, sub, consumer, nodes, fresh):
+    """Run a repeatable body once per DISTINCT parameter tuple.
+
+    The attachment compares nullable parameters with NULL-safe equality.
+    Callers must justify scalarization and retain any cardinality error.
+    """
     if not _closed_probe_input(consumer.input, nodes, {}):
         return None
-    limit, output = selection.limit, sub.output
-
-    fresh = fresh_names(validated)
     names = {k: fresh("parameter") for k in sub.dependencies}
     keys = tuple(names.values())
     params = Project(fresh("parameters"), consumer.input, tuple(copy_column(v, k) for k, v in names.items()), False)
@@ -268,12 +267,24 @@ def ordered_scalar_lookup(validated, sub, consumer, selection):
             name = names[node.dependency]
             nodes[ident] = replace(node, dependency=name, output=node.local_column)
             bindings.append((ident, name))
-    apply = LateralApply(fresh("lookup"), domain.id, limit.id, tuple(sorted(bindings)))
+    apply = LateralApply(fresh("lookup"), domain.id, sub.root, tuple(sorted(bindings)))
+    match = tuple(JoinKey(k, v, validated.schemas[consumer.input][k].nullable) for k, v in names.items())
+    return params, domain, apply, match
+
+
+def ordered_scalar_lookup(validated, sub, consumer, selection):
+    """Share an admitted scalar slice over a repeatable outer domain."""
+    snapshot, output = validated.snapshot, sub.output
+    nodes = snapshot.plan.node_map()
+    fresh = fresh_names(validated)
+    invocation = scalar_invocations(validated, sub, consumer, nodes, fresh)
+    if invocation is None or selection.limit.id != sub.root:
+        return None
+    params, domain, apply, match = invocation
     # MIN of a nonempty singleton returns its value, including NULL.
     # A missing group gives the scalar's empty result through the left join.
     value = AggregateTrait(output.column, "min", sub.binding, output.type, output.nullable, False, False)
-    grouped = Aggregate(fresh("scalar"), apply.id, keys, (value,), "undefined", False)
-    match = tuple(JoinKey(k, v, schemas[consumer.input][k].nullable) for k, v in names.items())
+    grouped = Aggregate(fresh("scalar"), apply.id, domain.keys, (value,), "undefined", False)
     attach = Join(fresh("attach"), consumer.input, grouped.id, "left", match, _TRUE)
     steps = (params, domain, apply, grouped, attach, replace(consumer, input=attach.id))
     nodes.update((n.id, n) for n in steps)
