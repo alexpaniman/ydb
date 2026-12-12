@@ -107,6 +107,18 @@ requires separate justification for a particular runtime. To check
 independent schedules on a captured binary64 pair, use
 [`verify --explicit-rows`](../README.md#cross-check-a-structural-proof-with-z3).
 
+After ruling out model-domain exclusions, the ordinary row model may
+first try a sufficient proof for one symbolic outcome on each side.
+It can require agreement of every enabled pair or prove a bijection of
+choice assignments preserving enabledness and complete observations.
+Both execution sets must be nonempty. An explicit candidate for
+nonemptiness must satisfy the original guards and bounds. See
+[checking a proposed ordering](../TRUSTED_CORE.md#checking-a-proposed-ordering).
+Only UNSAT on every required check establishes equivalence. SAT or UNKNOWN
+on this path resumes the exact checks, with no witness taken from the
+failed attempt. The attempt uses at most ten seconds and at most half
+the remaining solver budget when a deadline applies.
+
 The canonical formula is retained as one grouped mismatch assertion. The
 ordinary solver schedule first gives that check at most three quarters of the
 one global deadline. If it returns `UNKNOWN`, the verifier replaces only that
@@ -137,9 +149,9 @@ counts and any observable order. Two errors agree. For one logical outcome
 against many physical schedules, the solver can instead check small
 disjunctions covering all original branches, including both absence checks.
 
-In either schedule, `VERIFIED_BOUNDED` requires the canonical assertion to be
+On either exact path, `VERIFIED_BOUNDED` requires the canonical assertion to be
 `UNSAT` or every selected exact branch to be `UNSAT` before the same deadline.
-Any branch `SAT` settles satisfiability immediately; the mode-specific rules
+Any exact branch returning `SAT` settles satisfiability immediately. The mode-specific rules
 still determine whether it is a candidate or `UNKNOWN`. An unresolved or
 untried branch prevents a proof. Where model extraction is allowed, it reruns
 the exact winning assertion without resetting the deadline. Mandatory
