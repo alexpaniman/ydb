@@ -925,6 +925,12 @@ def _build_problem(
                     from .subquery_congruence import checked_filter_observation
                     proof_order = checked_filter_observation(before_validated, after_validated, row_bound, originals)
                     logical_method = "logical_checked_filter_congruence"
+                if proof_order is None and observed_order is not True and before.semantic_mode is None:
+                    from .physical_congruence import guarded_logical_bags
+                    if (guarded_logical_bags(before_validated, after_validated, row_bound)
+                            and (observed_order is False or not analyze_validated(before_validated).logical_result_ordered())):
+                        proof_order = "bag"
+                        logical_method = "logical_bag_congruence"
             # A separate Initial can expose sequence differences between middle
             # plans. Bag congruence alone cannot establish that observation.
             if observed_order is True and proof_order == "bag":
