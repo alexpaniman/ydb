@@ -108,6 +108,40 @@ class ScheduleProofTest(unittest.TestCase):
         result = verify.query_solver(excluded, SOLVER, timeout_ms=5000)
         self.assertEqual((result.status, result.phase), ("unknown", "soundness"))
 
+    def test_binary64_candidates_only_prove_both_languages_nonempty(self):
+        for change in ("same", "tied", "disabled", "bad_guess"):
+            with self.subTest(change=change):
+                script = smt.Script()
+                rows = tuple(relation.Row(smt.TRUE, {
+                    "k": Value("Int64", smt.FALSE, smt.ZERO if change == "tied" else smt.int_value(i)),
+                    "x": Value("Int64", smt.FALSE, smt.int_value(i)),
+                }) for i in range(3))
+                source = relation.Relation((Column("k", "Int64", False), Column("x", "Int64", False)), rows)
+                family = relation.RelationFamily((relation.Outcome(smt.TRUE, source, smt.FALSE),))
+                left, right = (relation.sort_family(
+                    family, (SortOrder("k", True, True),), script, name, encoding="ordinals",
+                ) for name in ("left", "right"))
+                outcome, = right.outcomes
+                if change == "disabled":
+                    outcome = replace(outcome, enabled=smt.FALSE)
+                if change == "bad_guess":
+                    outcome = replace(outcome, choices=tuple(replace(c, candidate=smt.ZERO) for c in outcome.choices))
+                mode = floating.SEMANTIC_MODE
+                mismatch = relation.family_mismatch(left, replace(right, outcomes=(outcome,)),
+                                                    Encoder(script, semantic_mode=mode))
+                item = verify._finish_problem(script, {}, mismatch, [], semantic_mode=mode)
+                proof, = item.sufficient_proofs
+                self.assertEqual(len(proof.checks), 2)
+                self.assertIs(proof.residual[0], item.mismatch_branches[2])
+                selected = verify._schedule_residual(item, SOLVER, verify._SolverBudget.start(5000))
+                self.assertEqual(selected, None if change in {"disabled", "bad_guess"} else proof.residual)
+                for problem in (item, replace(item, sufficient_proofs=())):
+                    result = verify.query_solver(problem, SOLVER, timeout_ms=5000)
+                    if change in {"tied", "disabled"}:
+                        self.assertEqual((result.status, result.phase, result.values), ("unknown", "abstract", {}))
+                    else:
+                        self.assertEqual(result.status, "unsat")
+
     def test_alignment_implies_sequence_equality_for_arbitrary_ordinals(self):
         script = smt.Script()
         scalar = Encoder(script)
@@ -265,6 +299,21 @@ class SingleRowScheduleProofTest(unittest.TestCase):
                 item = replace(item, sufficient_proofs=item.sufficient_proofs[:1])
                 self.assertIsNone(verify._schedule_residual(item, SOLVER, verify._SolverBudget.start(5000)))
                 self._compare(item, "sat" if change == "no_execution" else "unsat")
+
+    def test_medium_sort_tries_the_single_row_proof_for_decimal_division(self):
+        for divide in (False, True):
+            script = smt.Script()
+            scalar = Encoder(script)
+            flag = script.fresh_constant("which", smt.BOOL)
+            x = script.fresh_constant("x", smt.INT)
+            dtype = "Decimal(7,2)"
+            value = scalar.arithmetic_proof.divide(x, smt.int_value(3), dtype, "Int32") if divide else x
+            payloads = (Value(dtype, smt.FALSE, value),) * 16
+            present = (flag, smt.not_(flag), *(smt.FALSE for _ in range(14)))
+            left, right = (self._sorted(script, present, payloads, reverse=flip) for flip in (False, True))
+            item = verify._finish_problem(script, {}, relation.family_mismatch(left, right, scalar), [])
+            self.assertEqual(any(p.residual for p in item.sufficient_proofs), divide)
+            self._compare(item, "unsat")
 
     def test_production_threshold_choice_dependencies_and_domain_gates(self):
         for change in ("none", "present", "error", "value", "null", "float", "excluded"):

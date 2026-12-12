@@ -135,7 +135,9 @@ the cross-check open.
 For ordered results, Z3 may first check a
 [proposed ordering](TRUSTED_CORE.md#checking-a-proposed-ordering). One
 legal ordering shows that the plan can execute. A separate check must
-cover every allowed ordering. The emitted file always contains the
+cover every allowed ordering. For a large sort, Z3 can also prove
+that [at most one row is present](TRUSTED_CORE.md#when-a-sort-can-return-at-most-one-row)
+on each side and compare that row directly. The emitted file always contains the
 canonical comparison, including the original quantifiers, so running
 Z3 on the file alone can take longer than the verifier.
 

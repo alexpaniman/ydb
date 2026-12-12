@@ -156,14 +156,24 @@ def language_mismatch(
     if universal:
         # For abstract floating operations even matching sets can conceal
         # schedule-dependent results. Require every enabled pair to agree.
-        branches = empty + tuple(
+        differences = tuple(
             MismatchBranch(
                 f"schedule_pair_{i}_{j}_differs",
                 smt.and_(a.enabled, b.enabled, smt.not_(equality[i][j])),
             )
             for i, a in enumerate(left) for j, b in enumerate(right)
         )
-        return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), branches)
+        branches = empty + differences
+        proofs = ()
+        if len(left) == len(right) == 1 and len(left[0].choices) >= 3 and len(right[0].choices) >= 3:
+            # A legal candidate on each side rules out only the two empty
+            # languages. Retain the original independent choices in every
+            # difference check, even for syntactically identical plans.
+            a_failure = _candidate_failure(left[0])
+            b_failure = _candidate_failure(right[0])
+            if a_failure is not None and b_failure is not None:
+                proofs = (ScheduleProof((a_failure, b_failure), differences),)
+        return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), branches, sufficient_proofs=proofs)
 
     enabled = smt.and_(
         smt.or_(*(o.enabled for o in left)),

@@ -169,7 +169,12 @@ def single_row_comparison(left: Outcome, right: Outcome, scalar: Encoder) -> Sch
     a, b = left.relation, right.relation
     if not a.rows or not b.rows or not (left.choices or right.choices):
         return None
-    if not _MAX_ORDINALS < max(len(a.rows), len(b.rows)) <= 128:
+    slots = max(len(a.rows), len(b.rows))
+    # Rank matching is usually cheaper on smaller sorts. Expanded Decimal
+    # quotients can already dominate the comparison at sixteen slots.
+    if slots > 128:
+        return None
+    if slots <= _MAX_ORDINALS and (slots < 16 or not scalar.arithmetic_proof.has_divisions):
         return None
     if not _choice_independent_rows(left, right, scalar.script):
         return None

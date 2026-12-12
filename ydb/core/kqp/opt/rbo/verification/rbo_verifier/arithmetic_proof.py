@@ -26,6 +26,10 @@ class ArithmeticProof:
     def __init__(self) -> None:
         self._divisions: dict[int, _Division] = {}
 
+    @property
+    def has_divisions(self) -> bool:
+        return bool(self._divisions)
+
     def divide(
         self, left: smt.Term, right: smt.Term, result_type: str, right_type: str,
     ) -> smt.Term:
