@@ -81,7 +81,10 @@ def correlated_bag_observation(before, after, row_bound):
         if result is not None:
             return result
     left = expand_lateral_joins(before)
-    right = expand_lateral_joins(after)
+    # An EXISTS subplan has no visible row position. In comparisons
+    # between two relational forms keep the slice to match ROW_NUMBER.
+    compares_exists = any(isinstance(s, ExistsSubplan) for s in left.snapshot.plan.subplans)
+    right = expand_lateral_joins(after, reduce_exists=compares_exists)
     if left is not before or right is not after:
         result = proven_observation(left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
                                     schemas=(left.schemas, right.schemas), preserve_scan_order=False)

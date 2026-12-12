@@ -1414,6 +1414,13 @@ expansion stops. [Tests against the explicit model](ut/test_lateral_expansion.py
 cover ties, missing partition keys, reversed order, an offset and a
 count whose sum with that offset would overflow.
 
+When comparing with EXISTS, the right side of a semi or anti join can
+discard a positive prefix without OFFSET if it has no other consumer.
+Every match must depend solely on the invocation's outer fields. Any
+nonempty prefix retains those fields. A predicate on a selected row's
+payload, a zero limit or a checked limit blocks this step. Both the
+remaining body and the reattachment still require independent proofs.
+
 ### Unstaged CBO joins
 
 The native archive records the assigned properties and preserves the

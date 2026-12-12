@@ -92,10 +92,14 @@ def bag_consumer(node, *, checked_counts=False, total=_total_probe_expression):
     return isinstance(node, UnionAll)
 
 
+def positive_prefix(limit):
+    return (isinstance(limit, Limit) and limit.phase == "undefined" and not limit.ensure_at_most_one
+            and limit.offset is None and limit.count.kind == "literal" and limit.count.value > 0)
+
+
 def _singleton_prefix(limit, nodes):
     """A positive prefix cannot select between rows of a global aggregate."""
-    if (limit.phase != "undefined" or limit.offset is not None or limit.ensure_at_most_one
-            or limit.count.kind != "literal" or limit.count.value <= 0):
+    if not positive_prefix(limit):
         return False
     _, group = projection_chain(nodes, nodes[limit.input])
     return is_scalar_group(group)
