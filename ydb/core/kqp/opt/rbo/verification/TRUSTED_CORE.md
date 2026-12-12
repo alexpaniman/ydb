@@ -1526,7 +1526,14 @@ Keep a remaining rank operation and its ordering in the comparison.
   numeric checks below (`native_scalar_product_pruning`).
 * Compare each call, argument origin, result slot and downstream use.
   Neither grouping by a nonempty key nor the checked join increases
-  cardinality. The scan bound limits partition size. COUNT must fit
+  cardinality. Each surviving row has a distinct contributing scan
+  occurrence. A partition field copied directly from storage fixes that
+  field on all contributors. The [common capacity check](rbo_verifier/bounds.py)
+  also applies after join assignment, tracing direct copies and grouping
+  keys back through [non-expanding operators](rbo_verifier/group_cardinality.py).
+  A fixed nullable field can still be NULL, so nullable NULLS DISTINCT
+  keys provide no bound. Explicit `--max-key-rows` includes the NULL
+  group. A global reduction fixes no fields. COUNT must fit
   Uint64. Integer MIN, MAX and modular SUM are independent of visitation.
   Integer AVG uses Double and needs at most two inputs here. Decimal
   partial sums must fit the widened accumulator under any order.

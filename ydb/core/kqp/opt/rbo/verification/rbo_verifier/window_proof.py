@@ -1,7 +1,7 @@
 """Small independent side conditions for native window replay."""
 
 from . import decimal
-from .bounds import table_rows
+from .bounds import rows_with_fixed_columns, table_rows
 from .ir import NativePartitionStep, NativeWindowProgram
 from .types import DATE_TIME_BOUNDS, INTEGER_TYPES
 
@@ -46,10 +46,9 @@ def proof_method(before, after, observation, row_bound):
         raise ValueError("changed window pipeline requires an independent proof")
     if before.observation != observation or after.observation != observation or not observation.ordered:
         raise ValueError("window pipeline differs from the original result interface")
-    table = before.steps[0][1]
-    bound = table_rows(row_bound, next(t for t in before.tables if t.name == table))
+    table = next(t for t in before.tables if t.name == before.steps[0][1])
     assigned = before.assigned_count_join or after.assigned_count_join
-    if assigned and bound >= 1 << 64:
+    if assigned and table_rows(row_bound, table) >= 1 << 64:
         raise ValueError("assigned window count may overflow Uint64")
     if before.steps == after.steps:
         return "native_window_count_order" if assigned else "native_window_congruence"
@@ -64,6 +63,11 @@ def proof_method(before, after, observation, row_bound):
                 and left.partition == right.partition and left.calls == right.calls):
             raise ValueError("window inputs, kernels or observations differ after resolving aliases")
         expanded |= left.window != right.window
+        # Every surviving row comes from a distinct stored occurrence.
+        # Directly copied partition fields fix those storage columns even
+        # through a previous nonempty grouping or a one-match join.
+        fixed = {term[1] for term in left.partition if term[0] == "stored"}
+        bound = rows_with_fixed_columns(row_bound, table, fixed)
         for name, argument, signature in left.calls:
             _check_reduction(name, argument, signature, bound)
     return "native_partition_expansion" if expanded else "native_scalar_product_pruning"

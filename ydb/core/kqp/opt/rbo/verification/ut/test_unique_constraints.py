@@ -198,6 +198,25 @@ class UniqueConstraintTest(unittest.TestCase):
                 self.assertEqual(table_rows(bound, snap.tables[0]), expected)
                 self.assertEqual(len(Database(snap, bound, smt.Script()).witness["T"]), expected)
 
+    def test_fixed_columns_do_not_turn_nullable_unique_into_a_null_safe_key(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds, rows_with_fixed_columns
+
+        raw = document()
+        table = raw["schema"]["tables"][0]
+        table["columns"][1]["type"] = "Int32"
+        for nulls_distinct in True, False:
+            table["unique_keys"][1]["nulls_distinct"] = nulls_distinct
+            snap = parse_snapshot(raw)
+            source, = snap.tables
+            bound = resolve_table_bounds(40, [], snap.tables, ["T.v=1..3"])
+            self.assertEqual(rows_with_fixed_columns(bound, source, {"u", "v"}), 40 if nulls_distinct else 1)
+            self.assertEqual(rows_with_fixed_columns(bound, source, {"u"}), 40 if nulls_distinct else 4)
+            self.assertEqual(rows_with_fixed_columns(bound, source, {"pk"}), 1)
+            for cap in (0, 3, 80):
+                restricted = resolve_table_bounds(40, [], snap.tables, key_row_bounds=[f"T:u,v={cap}"])
+                self.assertEqual(rows_with_fixed_columns(restricted, source, {"u", "v"}),
+                                 min(40 if nulls_distinct else 1, cap))
+
     def test_base_row_caps_apply_to_index_rows_and_witness_slots(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import column_integer_range, resolve_table_bounds
 
