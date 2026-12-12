@@ -1293,6 +1293,15 @@ A full sort in a lookup with at most one row has no effect on the
 returned scalar. A checked COUNT in the captured plan can use a bound
 on its own grouping input to discharge its cardinality check.
 
+An ordered LIMIT 1 with a literal offset also supplies at most one row.
+To share it across equal parameter tuples, the scalar must copy an
+integral ORDER BY key. Every peer then supplies the same value, including
+NULL. The [lookup](rbo_verifier/lateral_expansion.py) computes one slice per
+distinct parameter tuple and reattaches the result to all original rows.
+For a different payload, two invocations on identical outer rows could
+legally choose different values. The [row evaluator](ut/test_lateral_expansion.py)
+finds a counterexample to sharing that lookup.
+
 When every disjunct requires the same ordinary equality for a parameter,
 the prover can group by the corresponding inner column. For a general
 total predicate it can form the distinct tuples of outer parameters,

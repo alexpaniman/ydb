@@ -12,7 +12,7 @@ from .ir import (
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .shared_subtrees import order_independent_groups
-from .lateral_expansion import expand_lateral_joins, lateral_body, restore_lateral_groups
+from .lateral_expansion import expand_lateral_joins, lateral_body, ordered_scalar_lookup, restore_lateral_groups
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names,
     grouped_aggregate, is_scalar_group, projection_chain, subquery_form,
@@ -1224,6 +1224,11 @@ def singleton_scalar_lookups(validated, row_bound):
         return
     body = []
     current = nodes[sub.root]
+    if isinstance(current, Limit):
+        sliced = ordered_scalar_lookup(validated, sub, consumer)
+        if sliced is not None:
+            yield sliced
+        return
     while isinstance(current, (Project, Sort)) and bag_consumer(current):
         # A full sort has no observable effect on a zero- or one-row lookup.
         if isinstance(current, Project):

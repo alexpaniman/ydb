@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 
 from .analysis import ValidatedPlan
 from .ir import (
-    Aggregate, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection, Scan,
+    Aggregate, AggregateTrait, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection, Scan,
     SnapshotError, Sort, SortOrder, WINDOW_RANK_FRAME,
     _closed_probe_input, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
@@ -191,6 +191,63 @@ class _InvocationSlice:
             selected = Expr("and", (Expr("gt", (index, offset)), Expr("lte", (relative, count))))
         steps.append(Filter(fresh("slice"), steps[-1].id, selected))
         _carry_lateral_fields(steps, self.copies, carry, fresh)
+
+
+def ordered_scalar_lookup(validated, sub, consumer):
+    """Share a one-row slice only if ties cannot change the scalar value.
+
+    The caller checks the scalar site and parameter types. Require a
+    repeatable domain and an integral result copied from a sort key.
+    Then every occurrence of an outer tuple gets the same scalar, even
+    when different peers occupy the selected position.
+    """
+    snapshot, schemas = validated.snapshot, validated.schemas
+    nodes = snapshot.plan.node_map()
+    limit = nodes[sub.root]
+    selection = _InvocationSlice.parse(limit, nodes, schemas)
+    if (selection is None or not selection.order or limit.count.value != 1
+            or not _closed_probe_input(consumer.input, nodes, {})):
+        return None
+    output = sub.output
+    field = output.column
+    for project in reversed(selection.copies):
+        field = {c.output: c.expression.column for c in project.columns}[field]
+    if field not in {k.column for k in selection.order}:
+        return None
+
+    fresh = fresh_names(validated)
+    names = {k: fresh("parameter") for k in sub.dependencies}
+    keys = tuple(names.values())
+    params = Project(fresh("parameters"), consumer.input, tuple(copy_column(v, k) for k, v in names.items()), False)
+    domain = Aggregate(fresh("domain"), params.id, keys, (), "undefined", False)
+    bindings = []
+    for ident in _plan_descendants(nodes, sub.root):
+        node = nodes[ident]
+        if isinstance(node, LateralApply):
+            return None
+        if isinstance(node, OuterBind):
+            if node.dependency not in names:
+                return None
+            name = names[node.dependency]
+            nodes[ident] = replace(node, dependency=name, output=node.local_column)
+            bindings.append((ident, name))
+    apply = LateralApply(fresh("lookup"), domain.id, limit.id, tuple(sorted(bindings)))
+    # MIN of a nonempty singleton returns its value, including NULL.
+    # A missing group gives the scalar's empty result through the left join.
+    value = AggregateTrait(output.column, "min", sub.binding, output.type, output.nullable, False, False)
+    grouped = Aggregate(fresh("scalar"), apply.id, keys, (value,), "undefined", False)
+    match = tuple(JoinKey(k, v, schemas[consumer.input][k].nullable) for k, v in names.items())
+    attach = Join(fresh("attach"), consumer.input, grouped.id, "left", match, _TRUE)
+    steps = (params, domain, apply, grouped, attach, replace(consumer, input=attach.id))
+    nodes.update((n.id, n) for n in steps)
+    try:
+        form = ValidatedPlan(subquery_form(snapshot, nodes, _plan_descendants(nodes, snapshot.plan.root), ()))
+    except SnapshotError:
+        return None
+    expanded = expand_lateral_joins(form)
+    if any(isinstance(n, LateralApply) for n in expanded.snapshot.plan.nodes):
+        return None
+    return expanded
 
 
 def _lateral_row_lookup(apply, nodes, schemas, fresh):

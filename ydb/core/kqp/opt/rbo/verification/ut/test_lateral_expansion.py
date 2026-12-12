@@ -7,9 +7,11 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, ExistsSubplan, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan,
-    Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, WINDOW_RANK_FRAME,
+    Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput,
+    Table, UnionAll, UnionInput, WINDOW_RANK_FRAME,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import expand_lateral_joins
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import singleton_scalar_lookups
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
@@ -90,6 +92,20 @@ def sliced_lookup(*, window=False, partition=("a", "b"), ordered=True, ascending
     return Snapshot(tables, Plan(tuple(nodes), nodes[-1].id, output, ()), unordered_result=True)
 
 
+def scalar_slice(*, payload=False, **options):
+    source = sliced_lookup(distinct=False, **options)
+    body = []
+    for node in source.plan.nodes:
+        if isinstance(node, LateralApply) or node.id == "params":
+            continue
+        if node.id == "copy":
+            node = replace(node, columns=(Projection("result", col("x" if payload else "y")),))
+        body.append(node)
+    site = Project("site", "L", (Projection("b", col("b")), Projection("value", col("sub"))), False)
+    sub = ScalarSubplan("sub", "take", SubplanOutput("result", "Int64", True), ("site",), ("a",))
+    return replace(source, plan=Plan((*body, site), site.id, ("b", "value"), (sub,)))
+
+
 def explicit(before, after, bound=2):
     problem = build_logical_kernel_problem_for_tests(before, after, bound, 10000)
     assert problem.proof_method is None
@@ -97,6 +113,53 @@ def explicit(before, after, bound=2):
 
 
 class LateralExpansionTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_share_only_an_ordered_singleton_with_a_repeatable_result(self):
+        bound = TableRowBounds(2, {"L": 1})
+        for offset in (None, 1):
+            with self.subTest(offset=offset):
+                before = scalar_slice(offset=offset)
+                form, = singleton_scalar_lookups(ValidatedPlan(before), 10**18)
+                proof = build_transformation_pair_problem(before, form.snapshot, 10**18, observation_snapshot=before,
+                                                          structural_only=True)
+                self.assertEqual(proof.proof_method, "logical_bag_congruence")
+                self.assertEqual(explicit(before, form.snapshot, bound), "VERIFIED_BOUNDED")
+                wrong = scalar_slice(offset=offset, ascending=False)
+                self.assertIsNone(build_transformation_pair_problem(wrong, form.snapshot, 10**18,
+                                                                     observation_snapshot=wrong, structural_only=True))
+                self.assertEqual(explicit(wrong, form.snapshot, bound), "COUNTEREXAMPLE")
+
+    def test_never_share_arbitrary_peer_payloads_or_cardinality_errors(self):
+        # Two invocations with the same a can choose different x among
+        # peers of y. A shared lookup would couple those two choices.
+        for options in (dict(payload=True), dict(ordered=False), dict(count=2), dict(checked=True)):
+            with self.subTest(**options):
+                before = ValidatedPlan(scalar_slice(**options))
+                self.assertEqual(list(singleton_scalar_lookups(before, 10**18)), [])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_equal_keys_can_choose_different_tied_payloads(self):
+        source = scalar_slice(payload=True)
+        form, = singleton_scalar_lookups(ValidatedPlan(scalar_slice()), 10**18)
+        shared = form.snapshot
+
+        def choose_payload(node):
+            if not isinstance(node, Project):
+                return node
+            # Keep ORDER BY y but return x from the selected peer, once
+            # for the entire group of outer occurrences with equal a.
+            columns = tuple(Projection("result", col("x")) if c == Projection("result", col("y")) else c
+                            for c in node.columns)
+            return replace(node, columns=columns)
+
+        nodes = tuple(map(choose_payload, shared.plan.nodes))
+        wrong = replace(shared, plan=replace(shared.plan, nodes=nodes))
+        self.assertNotEqual(wrong, shared)
+        self.assertIsNone(build_transformation_pair_problem(source, wrong, 10**18, observation_snapshot=source,
+                                                             structural_only=True))
+        bound = TableRowBounds(2, {}, {("L", "a"): (0, 0), ("S", "y"): (1, 1), ("S", "x"): (0, 1)})
+        self.assertEqual(explicit(source, wrong, bound), "COUNTEREXAMPLE")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_only_a_positive_prefix_preserves_existence_on_the_outer_key(self):
         source = sliced_lookup(ordered=False, drop_key=True)
