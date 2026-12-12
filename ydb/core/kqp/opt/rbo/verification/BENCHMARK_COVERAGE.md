@@ -26,10 +26,19 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The rerun at `ba61ba7fba8` reproduced every verdict from the four suites
+The rerun at `3484f426da0` reproduced every verdict from the four suites
 below, the 2,304 generated comparisons at both bounds and all 4,302 frozen
 v1 checks. The [additional window suite](#window-rewrites) is tracked
 separately so the existing denominators stay fixed.
+
+The [standalone program](README.md#check-a-captured-rule-change) built at
+`65e11987419` reproduced the JSON verdicts for all 886 frozen two-row
+comparisons, all 2,082 window comparisons across both bounds and all 44
+conditional window checks below. The frozen run used a copy of the
+executable outside the source tree, with `PYTHONPATH` unset. Its 18
+workers finished in 58 seconds. The semantic snapshot interface also
+reproduced 32 explicit row results, and `--native-endpoint` matched the
+source command on the ClickBench 39 physical capture.
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
 `5e060ad6b8b` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
@@ -235,22 +244,34 @@ The [window workflow](offline/README.md#check-window-expansion) selects the
 81 SQL examples from `RunWindowFunctionsTest`. All 81 reached new RBO.
 The same native exporter as the [rule corpus](#offline-rule-coverage)
 captured all 1,041 adjacent events. The offline source digest at
-`ba61ba7fba8` was
-`16451e1c673f5c9e429d9f812e97472bcd85c18a8c0b0050e563c0862b7d63e1`.
+`3484f426da0` was
+`3ce6c3f9653306f1120a752d3aba3dc3da4411ea36b97786f74a29d0cb5356d7`.
 These runs used Z3 4.16.0 and 45 seconds per solver check, with no added
 input assumptions.
 
 | Version and rows per table | Queries with all logical steps proved | Logical proofs | Changed logical proofs | Later proofs |
 |---|---:|---:|---:|---:|
 | Before window replay, 2 | 9 / 81 | 194 / 655 | 90 / 263 | 107 / 386 |
-| Current, 2 | 81 / 81 | 655 / 655 | 263 / 263 | 366 / 386 |
-| Current, 10¹⁸ | 71 / 81 | 645 / 655 | 253 / 263 | 362 / 386 |
+| Current, 2 | 81 / 81 | 655 / 655 | 263 / 263 | 386 / 386 |
+| Current, 10¹⁸ | 71 / 81 | 645 / 655 | 253 / 263 | 374 / 386 |
 
 At two rows, 438 logical proofs replayed a common window pipeline and
 23 proved [whole-partition expansion](TRUSTED_CORE.md#whole-partition-expansion).
-The remaining 194 used existing methods. All 20 later gaps were unsupported.
-Thirteen involved unstaged joins, five involved Window 45 after join planning
-and two involved the checked `Unwrap` in Window 74.
+The remaining 194 used existing methods. All 1,041 comparisons proved.
+The 20 additional proofs after logical optimization include 13 checks of
+join assignment, five count windows in 45 and two unused scalar product
+rewrites in 74. At 10¹⁸ rows the window proof also covered four products
+in 29 and 79 that exceeded the explicit row budget. An independent
+mutation pass changed storage, frame, join kind, NULL matching or DISTINCT.
+The verifier declined all 129 mutations.
+
+On this host the standalone binary checked all 1,041 comparisons in
+35 seconds at two rows and 35 seconds at 10¹⁸, with 18 workers. To measure
+the single-command cost, a separate serial run selected every 45th
+two-row receipt in sorted path order (24 pairs) and alternated which
+command ran first. Median wall time including startup and Z3 was
+0.515 seconds with `kqp_rbo_verify --native` and 0.671 seconds with
+`python3 -m native_adapter verify`. All 24 verdicts were identical.
 
 Both bounds meet the 95% target on all logical comparisons and on changed
 plans. At 10¹⁸ rows the [shared subtree proof](rbo_verifier/shared_subtrees.py)
@@ -264,7 +285,22 @@ headroom limits 19 and 80. The constant Interval sum in 75 can overflow.
 Rechecking these pairs proved the expansions in 19 and 80 through 10¹³
 rows and the expansion in 75 through 4,291,747,199 rows.
 One additional row exceeded the respective arithmetic checks.
-These are sufficient bounds. The unresolved cases remain inconclusive.
+The 12 later gaps concern the same AVG and Decimal restrictions.
+All 22 gaps at 10¹⁸ remain inconclusive without added assumptions.
+
+The following [conditional checks](offline/README.md#check-window-expansion)
+proved all 22 separately. Increasing each listed limit by one caused the
+verifier to decline the proof. These are sufficient conditions. A larger
+input needs a separate check.
+
+| Window inputs | Extra condition | Comparisons proved |
+|---|---|---:|
+| 03, 58, 59, 72, 73 | `--max-key-rows /Root/t1:b=2` | 11 |
+| 53 | `--max-key-rows /Root/t1:b,d=2` | 2 |
+| 19 | `--max-key-rows /Root/t1:b=10000000000000` | 3 |
+| 80 | `--max-key-rows /Root/t1:b,d=10000000000000` | 3 |
+| 74 | `--rows 2` for the whole table | 2 |
+| 75 | `--rows 4291747199` for the whole table | 1 |
 
 ### Later roots without an adjacent capture
 
