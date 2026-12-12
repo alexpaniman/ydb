@@ -69,6 +69,10 @@ class SchemaMismatch(VerificationError):
     """The two plans have observably different root result schemas."""
 
 
+class ObservationSchemaMismatch(VerificationError):
+    """The pair agrees on its schema but an earlier event changed it."""
+
+
 class SolverError(RuntimeError):
     pass
 
@@ -414,7 +418,7 @@ def _validate_transformation(before, after, observation_snapshot, row_bound):
     except SchemaMismatch as error:
         # An earlier boundary may already have drifted from the query schema;
         # that is not a new schema defect in this adjacent transformation.
-        raise VerificationError(f"observation snapshot is incompatible with pair output: {error}") from error
+        raise ObservationSchemaMismatch(f"observation snapshot is incompatible with pair output: {error}") from error
     return left, right, observation_validated
 
 
@@ -835,7 +839,7 @@ def _validate_result_observation(before_validated, after_validated, result_obser
         raise VerificationError("observation and transformation pair have different ordered table schemas")
     if tuple((c.name, c.value_type) for c in before_validated.output_schema) != tuple(
             (c.name, c.value_type) for c in result_observation.output):
-        raise VerificationError("observation snapshot is incompatible with pair output names or types")
+        raise ObservationSchemaMismatch("observation snapshot is incompatible with pair output names or types")
     for side in (before, after):
         for name, declaration in query_parameters(side).items():
             if name in result_observation.parameters and result_observation.parameters[name] != declaration:

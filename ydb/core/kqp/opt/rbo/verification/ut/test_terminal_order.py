@@ -136,6 +136,23 @@ class LogicalProofObservationTest(unittest.TestCase):
             source.plan, nodes=(*source.plan.nodes, node), root=node.id,
         )))
 
+    def test_only_a_value_preserving_optional_lift_keeps_the_visible_order(self):
+        for flag, admitted in ((True, True), (False, False)):
+            raw = _raw(nullable=False)
+            projection = raw["plan"]["nodes"][-1]["columns"][0]
+            projection["expression"] = {
+                "kind": "if", "condition": {"kind": "literal", "type": "Bool", "value": flag},
+                "then": projection["expression"], "else": {"kind": "null", "type": "Int32"},
+                "type": "Int32", "nullable": True,
+            }
+            plan = ValidatedPlan(parse_snapshot(raw))
+            terminal = logical_terminal(plan)
+            self.assertEqual(terminal is not None, admitted)
+            if admitted:
+                self.assertEqual(terminal.bag.output_schema, plan.output_schema)
+                self.assertTrue(terminal.bag.output_schema[0].nullable)
+                self.assertEqual(terminal.order, ((0, True, True),))
+
     def test_only_matching_terminal_slices_lift_equal_bags(self):
         left = self.slice()
         for observed, expected in ((None, "sequence"), (True, "sequence"), (False, "bag")):

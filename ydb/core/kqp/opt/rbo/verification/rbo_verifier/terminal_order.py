@@ -17,6 +17,7 @@ from .ir import (
     Expr, Join, Project, Projection, Scan, Snapshot, SnapshotError, Sort,
     StageEdge, StageOutput,
 )
+from .output_contract import without_optional_lift
 from .types import DOUBLE, is_ordered_type
 
 
@@ -252,8 +253,9 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False, allow_
     A bag determines all its tie-respecting sequences and their top-K prefixes.
     When bag equality has not been proved, the caller checks both limits before
     using bag inequality as evidence of a sequence mismatch.
-    All pre-sort effects remain in the model. Only direct projections may
-    follow the sort, and no subplan may observe a replaced node.
+    All pre-sort effects remain in the model. Projections after the sort
+    may copy columns and lift them to optional. No subplan may observe a
+    replaced node.
     """
     from .ir import BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Limit, UnionAll, plan_node_inputs
 
@@ -270,12 +272,17 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False, allow_
     while isinstance(current, (Project, Limit)):
         suffix.add(current.id)
         if isinstance(current, Project):
-            if current.logical_window or not all(
-                p.expression.kind == "column" and not p.error_on_null and not p.require_total
-                and p.require_at_most_one is None for p in current.columns
-            ):
+            if current.logical_window:
                 return None
-            aliases = {p.output: p.expression.column for p in current.columns}
+            aliases = {}
+            for p in current.columns:
+                # Just(x) preserves x's position and equality with every peer.
+                # Keep the projection in the bag model, including its type.
+                value = without_optional_lift(p.expression)
+                if (value.kind != "column" or p.error_on_null or p.require_total
+                        or p.require_at_most_one is not None):
+                    return None
+                aliases[p.output] = value.column
             visible = [aliases[name] for name in visible]
             if not set(visible) <= validated.schemas[current.input].keys():
                 # A column supplied by a subplan is local to its consumer.

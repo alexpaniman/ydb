@@ -14,6 +14,7 @@ from functools import cache
 from math import prod
 
 from . import decimal, smt
+from .output_contract import without_optional_lift
 from .predicate_facts import PredicateFacts
 from .aggregate_stability import (
     AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, power_of_two_divisor, stable_aggregate,
@@ -214,10 +215,7 @@ def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors
 
 
 def _padded_column(expr):
-    # A required value may have an explicit lift to an optional type.
-    if (expr.kind == "if" and expr.args[0] == Expr("literal", result_type="Bool", nullable=False, value=True)
-            and expr.args[2].kind == "null"):
-        expr = expr.args[1]
+    expr = without_optional_lift(expr)
     return expr if expr.kind in {"column", "null"} else None
 
 
