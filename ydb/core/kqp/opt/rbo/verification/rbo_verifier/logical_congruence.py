@@ -168,18 +168,33 @@ def _padded_column(expr):
     return expr if expr.kind in {"column", "null"} else None
 
 
-def _count_before_deduplication(node, nodes):
+def _before_deduplication(node, nodes):
+    """Recognize a single reduction over exactly (group keys, argument).
+
+    The inner group emits one representative per value, including NULL.
+    Each admitted reduction ignores that NULL but retains the enclosing
+    group. SUM uses the same fixed-width addition on both sides.
+    """
     if node.distinct_all or len(node.aggregates) != 1:
         return node
-    count, = node.aggregates
-    if count.function != "count" or count.distinct or count.unwrap or count.state is not None:
+    trait, = node.aggregates
+    if trait.distinct or trait.unwrap:
+        return node
+    if trait.function == "avg":
+        # Only the split proof can consume this state. It rechecks the
+        # accumulator and count bounds on the full pre-deduplication bag.
+        if node.phase != "intermediate" or trait.state is None or trait.state.kind != "decimal":
+            return node
+    elif trait.state is not None:
+        return node
+    elif trait.function != "count" and (
+        trait.function not in {"sum", "min", "max"} or trait.output_type not in INTEGER_TYPES
+    ):
         return node
     inner = nodes[node.input]
     if (isinstance(inner, Aggregate) and inner.phase == "undefined" and not inner.distinct_all
-            and not inner.aggregates and set(inner.keys) == set(node.keys) | {count.input}):
-        # The inner group emits one representative per (group, value).
-        # Ordinary COUNT drops the NULL representative, including in an all-NULL group.
-        return replace(node, input=inner.input, aggregates=(replace(count, distinct=True),))
+            and not inner.aggregates and set(inner.keys) == set(node.keys) | {trait.input}):
+        return replace(node, input=inner.input, aggregates=(replace(trait, distinct=True),))
     return node
 
 
@@ -266,7 +281,7 @@ def _single_scan_aggregate(nodes):
     aggregates = [node for node in nodes.values() if isinstance(node, Aggregate)]
     return len(aggregates) == 1 or (
         len(aggregates) == 2
-        and any(_count_before_deduplication(node, nodes) is not node for node in aggregates)
+        and any(_before_deduplication(node, nodes) is not node for node in aggregates)
     )
 
 
@@ -324,7 +339,7 @@ def _total_aggregate(trait, single_scan, max_rows, finite_sum_bound, units, cons
     if trait.unwrap:
         return False
     if trait.function in {"min", "max", "distinct"} and trait.state is None:
-        return not trait.distinct and trait.output_type != DOUBLE
+        return trait.output_type != DOUBLE and (not trait.distinct or trait.output_type in INTEGER_TYPES)
     if trait.function == "count":
         # MiniKQL accumulates non-NULL indicators and combines partial counts
         # with Uint64 addition. Both compute the same residue modulo 2**64.
@@ -606,12 +621,12 @@ def _correlated_scalar_body(snapshot, nodes, subplan, sites, intern, bound, sche
     formal = {field: i for i, field in enumerate(subplan.dependencies)}
     # Isolate all row, equality and numeric facts from the calling relation.
     # In particular, a filter in the body places no condition on an outer row.
-    result, singleton = _signature(body, intern, before_evaluation=True, fold_counts=True, row_bound=bound, schemas=schemas,
+    result, singleton = _signature(body, intern, before_evaluation=True, fold_distinct=True, row_bound=bound, schemas=schemas,
                         preserve_scan_order=False, formal_bindings=formal)
     return intern(("scalar body", result, subplan.output.type)), singleton
 
 
-def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, row_bound=decimal.INF,
+def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False, row_bound=decimal.INF,
                schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
                group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
                concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False,
@@ -1965,8 +1980,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_counts=False, 
                     owners.update({value: (join, schemas[node.id][name].type) for name, value in projected.items()
                                    if schemas[node.id][name].type in INTEGER_TYPES})
         elif isinstance(node, Aggregate) and node.phase in {"undefined", "final"}:
-            if fold_counts and node.phase == "undefined":
-                node = _count_before_deduplication(node, nodes)
+            if fold_distinct and node.phase == "undefined":
+                node = _before_deduplication(node, nodes)
             counts_rows = (before_evaluation and schemas is not None and not node.keys and not node.distinct_all
                            and node.aggregates and all(t.function == "count" and not t.distinct and not t.unwrap and t.state is None
                                                        and not schemas[node.input][t.input].nullable for t in node.aggregates))
@@ -2385,13 +2400,13 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
     labels = _scan_labels(before, after)
     strategies = (labels, (None, None)) if labels[0] else ((None, None),)
     try:
-        for fold_counts in ((True,) if before_evaluation else (False, True)):
+        for fold_distinct in ((True,) if before_evaluation else (False, True)):
             for label_pair in strategies:
                 group_limits = {} if initial_group_limit is not None else None
                 moment_inputs = set() if exact_avg_inputs or exact_moment_inputs else None
                 concat_inputs = set() if bounded_concat_inputs else None
                 left, right = (
-                    _signature(snapshot, intern, before_evaluation=before_evaluation, fold_counts=fold_counts,
+                    _signature(snapshot, intern, before_evaluation=before_evaluation, fold_distinct=fold_distinct,
                                row_bound=row_bound, schemas=schema, preserve_scan_order=preserve_scan_order,
                                scan_labels=scan_labels, group_limits=group_limits,
                                initial_group_limit=initial_group_limit if side == 0 else None,
@@ -2408,7 +2423,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
         if before_evaluation and not preserve_scan_order and any(
                 k[0] == "scan" and k[2][1] > 0 for k in identifiers):
             def signature(side, symbols):
-                return _signature((before, after)[side], symbols, before_evaluation=True, fold_counts=True,
+                return _signature((before, after)[side], symbols, before_evaluation=True, fold_distinct=True,
                                   row_bound=row_bound, schemas=schemas[side], preserve_scan_order=False,
                                   match_scalar_errors=match_scalar_errors)
 
@@ -2427,7 +2442,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
         # A grouped lookup and a Window have different operator trees. Try
         # their shared bag interpretation only after the ordinary proof.
         try:
-            left, right = (_signature(snapshot, intern, before_evaluation=True, fold_counts=True, row_bound=row_bound,
+            left, right = (_signature(snapshot, intern, before_evaluation=True, fold_distinct=True, row_bound=row_bound,
                                       schemas=schema, preserve_scan_order=False, fold_partition_joins=True,
                                       match_scalar_errors=match_scalar_errors)
                            for snapshot, schema in zip((before, after), schemas))
@@ -2442,7 +2457,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
         filters = tuple(_padding_filters(s.plan, schema) for s, schema in zip((before, after), schemas))
         if any(filters):
             try:
-                left, right = (_signature(snapshot, intern, before_evaluation=True, fold_counts=True, row_bound=row_bound,
+                left, right = (_signature(snapshot, intern, before_evaluation=True, fold_distinct=True, row_bound=row_bound,
                                           schemas=schema, preserve_scan_order=False, padding_filters=sites,
                                           match_scalar_errors=match_scalar_errors)
                                for snapshot, schema, sites in zip((before, after), schemas, filters))
