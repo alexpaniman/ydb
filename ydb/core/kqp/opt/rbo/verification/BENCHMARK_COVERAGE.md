@@ -47,17 +47,52 @@ solver=/path/to/z3
 python3 -m offline run "$corpus" --output stage-run --solver "$solver" \
   --rows 2 --solver-ms 60000 --construction-ms 60000 --wall-seconds 240 \
   --search-scalar-witness
-python3 "$PYTHONPATH/benchmark_ut/check_stage_release.py" "$corpus" stage-run
+python3 "$PYTHONPATH/benchmark_ut/check_stage_release.py" --baseline current "$corpus" stage-run
 ```
 
 The expected exit code from `offline run` is 1 because three cases differ
-and eleven are inconclusive. The checker returns 0 for an exact match.
+and some are inconclusive. The checker returns 0 for an exact match.
+Use `--baseline current` for the latest verifier. For historical replay,
+the default `--baseline v1` requires all eleven original gaps to stay
+inconclusive. It reports the three newly proved Q58 stages as differences.
 It accepts one complete run or disjoint runs covering the full set with
 the same settings, verifier, Python and solver. It checks case identities,
 the original observation and both plan hashes, bounds and verdicts. Every
 proof needs a method, every counterexample needs decoded rows, and every
-known inconclusive result needs its recorded reason. A timeout on one of
-the eleven open cases counts as a difference.
+known inconclusive result needs its recorded reason. A timeout in place
+of a known model limitation counts as a difference.
+
+### Current results with scalar errors inside IN
+
+The two-row replay on the same 886 captures decided 878 cases. It retained
+all three counterexamples and added three structural proofs for TPC-DS Q58.
+Its scalar lookups are demanded inside the IN sets even on empty sales
+tables. The [membership proof](TRUSTED_CORE.md) compares when both plans
+fail and separately checks successful results. The seven remaining scalar
+obligations are in Q6, Q14's second result and Q54. Q17 still needs an
+argument about integral AVG rounding.
+
+| Per-table bound | Stage proofs | Counterexamples | Inconclusive or unsupported |
+|---|---:|---:|---:|
+| 2 | 875 | 3 | 8 |
+| One million | 828 | 3 | 55 |
+| 10¹⁸ | 817 | 3 | 66 |
+
+Q58 also proves from Initial to the last logical plan, without a calendar
+constraint or intermediate captures. Its proof covers the original
+sequence observation. With the whole-plan inputs below, 385 of 389
+logical slots and 382 of 386 queries prove at two rows. At 10¹⁸, 367
+slots and 365 queries prove. The routed Final results are unchanged
+at both large bounds.
+
+In alternating runs against `178a9014c53`, Q58 went from 2.38 to 1.11
+seconds at two rows and from 1.77 to 1.11 seconds at 10¹⁸. Each figure
+is the median of four fresh processes on one CPU, including startup.
+The sum of medians for seven controls changed by less than one percent
+at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
+with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
+
+### Frozen v1 stage results
 
 The two-row release on verifier `0dd62fea517` and Z3 4.16.0 reproduced all
 886 verdicts. Of 872 proofs, 838 used structural methods and 34 used
@@ -113,7 +148,7 @@ hashes. Each link uses the same original observation and input domain.
 The checker reports a counterexample for the complete comparison only
 when the endpoints themselves differ.
 
-At two rows, six logical slots in five TPC-DS queries remain inconclusive.
+In v1, six logical slots in five TPC-DS queries were inconclusive at two rows.
 Q6, Q54, Q58 and the second result of Q14 with spilling reach a scalar
 cardinality guard. The first result of that Q14 capture reached the solver
 deadline. Q17 still needs an argument about integral AVG rounding.
