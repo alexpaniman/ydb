@@ -442,8 +442,9 @@ def native_context_requirement(boundary: NativeContextBoundary, row_bound: RowBo
         maximum = input_cardinality_bound(snapshot, limit.input, row_bound, schemas, group_columns=limit.keys)
         if maximum is None or maximum > limit.maximum:
             group = f" per key {limit.keys}" if limit.keys else ""
-            return (f"{boundary.reason} (cannot establish a maximum of {limit.maximum} "
-                    f"rows{group} at {limit.input})")
+            unit = "row" if limit.maximum == 1 else "rows"
+            return (f"{limit.reason} (cannot establish a maximum of {limit.maximum} "
+                    f"{unit}{group} at {limit.input})")
     return None
 
 

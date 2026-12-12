@@ -2487,37 +2487,96 @@ class SolverTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "unreviewed evaluation"):
             lower(f.raw)
 
-    def test_unstaged_join_rechecks_single_position_and_capacity_per_bound(self):
+    @staticmethod
+    def check_native_pair(observation, first, second, *extra):
         with tempfile.TemporaryDirectory() as directory:
             left, right, anchor = (Path(directory) / n for n in ("left", "right", "anchor"))
-            before, after, _, _ = self.guarded_join(position=1)
-            anchor.write_text(json.dumps(before))
-            with self.assertRaisesRegex(AdapterError, "scalar COUNT guard"):
-                lower(after.raw)
+            anchor.write_text(json.dumps(observation))
+            left.write_text(json.dumps(first))
+            right.write_text(json.dumps(second))
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(out):
+                main(["verify", str(left), str(right), "--observation", str(anchor), "--solver", SOLVER, *extra])
+            return json.loads(out.getvalue())
 
-            def check(first, second, *extra):
-                left.write_text(json.dumps(first))
-                right.write_text(json.dumps(second))
-                with redirect_stdout(io.StringIO()) as out, redirect_stderr(out):
-                    main(["verify", str(left), str(right), "--observation", str(anchor), "--solver", SOLVER, *extra])
-                return json.loads(out.getvalue())
+    def test_unstaged_join_rechecks_single_position_and_capacity_per_bound(self):
+        before, after, _, _ = self.guarded_join(position=1)
+        with self.assertRaisesRegex(AdapterError, "scalar COUNT guard"):
+            lower(after.raw)
 
-            receipt = check(before, after.raw, "--row-bounds", "2", str(2**64 - 1), str(2**64))
-            self.assertEqual({r["row_bound"]: r["status"] for r in receipt["results"]},
-                             {2: "VERIFIED_BOUNDED", 2**64 - 1: "VERIFIED_BOUNDED", 2**64: "UNSUPPORTED"})
-            overflow, = (r for r in receipt["results"] if r["row_bound"] == 2**64)
-            self.assertIn(str(2**64 - 1), overflow["reason"])
-            explicit = ("--rows", "2", "--explicit-rows")
-            self.assertEqual(check(before, after.raw, *explicit)["status"], "VERIFIED_BOUNDED")
-            for change in ({"position": 2}, {"position": 1, "function": "rank"}, {"position": 1, "partition": "0"}):
-                with self.subTest(change=change):
-                    _, other, _, _ = self.guarded_join(**change)
-                    for pair in ((after.raw, other.raw), (other.raw, after.raw)):
-                        blocked = check(*pair, *explicit)
-                        self.assertEqual(blocked["status"], "UNSUPPORTED")
-                        self.assertIn("scalar COUNT guard", blocked["reason"])
-                    self.assertEqual(check(before, other.raw, "--rows", "1", "--explicit-rows")["status"],
-                                     "VERIFIED_BOUNDED")
+        def check(first, second, *extra):
+            return self.check_native_pair(before, first, second, *extra)
+
+        receipt = check(before, after.raw, "--row-bounds", "2", str(2**64 - 1), str(2**64))
+        self.assertEqual({r["row_bound"]: r["status"] for r in receipt["results"]},
+                         {2: "VERIFIED_BOUNDED", 2**64 - 1: "VERIFIED_BOUNDED", 2**64: "UNSUPPORTED"})
+        overflow, = (r for r in receipt["results"] if r["row_bound"] == 2**64)
+        self.assertIn(str(2**64 - 1), overflow["reason"])
+        explicit = ("--rows", "2", "--explicit-rows")
+        self.assertEqual(check(before, after.raw, *explicit)["status"], "VERIFIED_BOUNDED")
+        for change in ({"position": 2}, {"position": 1, "function": "rank"}, {"position": 1, "partition": "0"}):
+            with self.subTest(change=change):
+                _, other, _, _ = self.guarded_join(**change)
+                for pair in ((after.raw, other.raw), (other.raw, after.raw)):
+                    blocked = check(*pair, *explicit)
+                    self.assertEqual(blocked["status"], "UNSUPPORTED")
+                    self.assertIn("scalar COUNT guard", blocked["reason"])
+                self.assertEqual(check(before, other.raw, "--rows", "1", "--explicit-rows")["status"],
+                                 "VERIFIED_BOUNDED")
+
+    @staticmethod
+    def sorted_join(*, limited):
+        f = Fixture()
+        join = f.wrap("Join", f.scope, {"join_kind": "LeftSemi", "preserve_input_order": False, "predicates": [],
+                      "keys": [{"left": "0", "right": "0", "equal_nulls": False}]}, extra_inputs=["o2"])
+        order = [{"column": "0", "ascending": True, "nulls_first": True}]
+        count = f.lambda_(lambda _: f.call("Uint64", [f.expr("Atom", "1")], None), None) if limited else None
+        f.wrap("TopSort" if limited else "Sort", f.scope, {"phase": "Undefined", "order": order},
+               [{"role": "limit", "root": count}])
+        before = copy.deepcopy(f.raw)
+        f.raw["logical_complete"] = False
+        join.update(complete=False, physical_properties_present=True, unstaged_properties={"join_algo": 3})
+        return before, f, order
+
+    def test_unstaged_join_rechecks_ties_at_each_bound_and_each_endpoint(self):
+        for limited in (False, True):
+            with self.subTest(limited=limited):
+                before, after, order = self.sorted_join(limited=limited)
+
+                def check(*extra):
+                    return self.check_native_pair(before, before, after.raw, *extra)
+
+                with self.assertRaisesRegex(AdapterError, "visible result"):
+                    lower(after.raw)
+                runs = check("--row-bounds", "1", "2")["results"]
+                self.assertEqual({r["row_bound"]: r["status"] for r in runs},
+                                 {1: "VERIFIED_BOUNDED", 2: "UNSUPPORTED"})
+                blocked = self.check_native_pair(before, after.raw, before, "--rows", "2", "--explicit-rows")
+                self.assertEqual(blocked["status"], "UNSUPPORTED")
+                self.assertIn("visible result", blocked["reason"])
+                self.assertIn("per key", blocked["reason"])
+                explicit = ("--rows", "2", "--explicit-rows", "--max-key-rows")
+                self.assertEqual(check(*explicit, "T:x=1")["status"], "UNSUPPORTED")
+                self.assertEqual(check(*explicit, "T:k=1")["status"], "VERIFIED_BOUNDED")
+                order[0].update(ascending=False, nulls_first=False)
+                self.assertEqual(check(*explicit, "T:k=1")["status"], "COUNTEREXAMPLE")
+
+    def test_unstaged_top_sort_cannot_hide_a_later_filter_or_an_earlier_slice(self):
+        for limited in (False, True):
+            _, f, _ = self.sorted_join(limited=limited)
+            f.raw["operators"][0]["fields"]["columns"].pop()  # only k is visible
+            lower(f.raw)
+            predicate = f.lambda_(lambda row: f.call(">", [f.member(row, "1"), f.literal(50)], data_type("Bool")),
+                                  data_type("Bool"))
+            f.wrap("Filter", f.scope, {"partially_pushed_down": False}, [{"role": "predicate", "root": predicate}])
+            if not limited:
+                lower(f.raw)  # all peers reach the filter
+                continue
+            with self.assertRaisesRegex(AdapterError, "visible result"):
+                lower(f.raw)
+            f.wrap("Sort", f.scope, {"phase": "Undefined", "order": [
+                {"column": k, "ascending": True, "nulls_first": True} for k in f.scope]}, [{"role": "limit", "root": None}])
+            with self.assertRaisesRegex(AdapterError, "unreviewed evaluation"):
+                lower(f.raw)
 
     def test_unstaged_join_checks_which_rows_can_exchange_numbers(self):
         f = Fixture(nullable=True)

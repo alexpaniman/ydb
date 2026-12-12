@@ -88,6 +88,15 @@ selecting one ROW_NUMBER, the capacity of the partition counter. Use
 `verify` directly on the native pair in this case. Standalone `lower`
 cannot export a plan whose interpretation still depends on the bound.
 
+The same check applies when an assigned join could change the order
+of visible rows with equal sort keys. A terminal TopSort must also
+preserve the outcome of filters above its limit. If the verdict says
+that a sort needs one row per key, try `--rows 1` to check the smallest
+input first. A known uniqueness constraint such as
+`--max-key-rows /Root/t1:c=1` may let the checker prove larger bounds.
+This option includes rows with NULL keys. The resulting proof is
+conditional on the declared constraint.
+
 For a bag comparison of two filters and projections over the same base table,
 the verifier can discharge a large bound using one arbitrary input row. Each
 admitted operator acts independently on each row and each scalar is total.

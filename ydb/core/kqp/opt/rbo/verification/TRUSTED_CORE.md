@@ -1715,6 +1715,26 @@ grouping key, and a join can preserve a key when every preserved occurrence
 has at most one partner. A nullable NULLS DISTINCT key alone cannot
 establish uniqueness in a sort tie.
 
+The [terminal sort check](native_adapter/cbo.py) follows direct and
+computed outputs back through projections. A full sort includes every
+peer, so a filter above it keeps the same number of peers regardless
+of their order. A literal TopSort can cut through a tie. Its peers
+must agree on the inputs to every later filter as well as the visible
+outputs. Otherwise the choice of a peer could change the row count.
+The rule excludes a limited sort below another sort or join.
+
+If a tie could matter, the checker must bound the input at one row
+per complete sort tuple, including NULLs. For example, suppose an
+inner join on `s.b = t.b` groups by `(s.b, t.c)` and orders by `s.b`.
+When each `t.b` admits one row at most, fixing `s.b` fixes `t.c`.
+Duplicate rows from `s` contribute to the same group. Uniqueness of
+`s.b` alone would still allow several different values of `t.c`.
+The [cardinality check](rbo_verifier/logical_congruence.py) uses only
+fields fixed before any join introduces multiple choices. A dependency
+derived from the predicates of this input applies only to the requested
+grouping operator. [Tests](ut/test_logical_congruence.py) cover both
+join directions, nullable keys and null-safe comparisons.
+
 Packing a join tree can temporarily remove a logical SUM annotation.
 The [type rule](rbo_verifier/types.py) follows YQL `GetSumResultType`
 for integer and Decimal inputs. A scalar SUM can see empty input and
