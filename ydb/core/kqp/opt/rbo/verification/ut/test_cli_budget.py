@@ -10,6 +10,41 @@ from types import SimpleNamespace
 from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
+from .test_join import SOLVER
+
+
+class LoweredPlanDiagnosticsTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_rounding_example_for_saved_pair_respects_bound_and_formula_request(self):
+        from .test_logical_congruence import split_distinct_pair
+
+        before, after = split_distinct_pair(False, distinct="avg")
+        with tempfile.TemporaryDirectory() as work:
+            observation = Path(work) / "observation.json"
+            observation.write_text("{}")
+            formula = Path(work) / "proof.smt2"
+
+            def check(rows, *extra):
+                args = ["before", "after", "--diagnostic-transformation-pair", "--solver", str(SOLVER),
+                        "--diagnostic-observation-snapshot", str(observation), "--rows", str(rows), *extra]
+                stream = io.StringIO()
+                with (mock.patch.object(cli, "load_snapshot", side_effect=[before, after]),
+                      mock.patch.object(cli, "parse_snapshot", return_value=before),
+                      redirect_stdout(stream), redirect_stderr(stream)):
+                    code = cli.main(args)
+                return code, json.loads(stream.getvalue())
+
+            code, verdict = check(10**18)
+            self.assertEqual((code, verdict["status"], verdict["row_bound"]), (2, "UNKNOWN", 10**18))
+            self.assertIn("observation_snapshot_sha256", verdict)
+            self.assertEqual(verdict["rounding_example"]["sample_bounds"]["row_bound"], 3)
+            self.assertNotIn("proof_method", verdict)
+            code, verdict = check(2)
+            self.assertEqual((code, verdict["status"]), (0, "VERIFIED_BOUNDED"))
+            code, verdict = check(10**18, "--emit-smt", str(formula))
+            self.assertEqual((code, verdict["status"]), (2, "UNSUPPORTED"))
+            self.assertNotIn("rounding_example", verdict)
+            self.assertFalse(formula.exists())
 
 
 @unittest.skipUnless(hasattr(signal, "setitimer"), "requires POSIX timers")
