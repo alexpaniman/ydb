@@ -1686,6 +1686,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                                     # equijoin can use it to identify a row.
                                     owners[values[k]] = (next(iter(kept.factors)), conditions.equality_types[v])
                         return replace(kept, columns=kept.columns | values)
+                if before_evaluation and node.kind == "full" and len(matches) > 1:
+                    # The accepted pairs determine which rows need padding.
+                    # Equality facts in ON apply only while choosing pairs.
+                    matches = conditions.normalize(matches, call, propagate_ranges=True)
                 join, projected = _outer_join_fields(intern, node.kind, left, right, left_domain, right_domain, matches)
                 lmax, rmax = product_bound(left), product_bound(right)
                 bound = lmax * rmax + lmax + rmax

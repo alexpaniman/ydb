@@ -98,6 +98,13 @@ class LogicalComparison:
             return self._input_proof("logical_bag_congruence", result)
 
         if self.input_order is False and before.stage_graph is None and after.stage_graph is None:
+            from .full_join import restore_full_join
+            restored = restore_full_join(right)
+            if restored is not None and proven_observation(
+                    before, restored.snapshot, before_evaluation=True, row_bound=bound,
+                    schemas=(left.schemas, restored.schemas), preserve_scan_order=False) == "bag":
+                return self._input_proof("logical_bag_congruence", "bag")
+
             from .subquery_congruence import correlated_bag_observation
             if correlated_bag_observation(left, right, bound) is not None:
                 return self._input_proof("logical_bag_congruence", "bag")
