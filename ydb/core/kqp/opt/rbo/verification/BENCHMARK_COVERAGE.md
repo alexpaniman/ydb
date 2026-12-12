@@ -91,17 +91,17 @@ proof that accounts for integral AVG and sample deviation rounding.
 | 3 | 870 | 3 | 13 |
 | 10 | 864 | 3 | 19 |
 | One million | 863 | 3 | 20 |
-| 10¹⁸ | 849 | 3 | 34 |
+| 10¹⁸ | 856 | 3 | 27 |
 
 | Suite | Captured stages | Proved at two rows | Proved at one million | Proved at 10¹⁸ |
 |---|---:|---:|---:|---:|
 | TPC-H | 120 | 120 | 120 | 120 |
 | ClickBench | 117 | 117 | 117 | 115 |
-| TPC-DS | 649 | 641 | 626 | 614 |
+| TPC-DS | 649 | 641 | 626 | 621 |
 
-For the intermediate bounds we reused the 849 proofs at 10¹⁸ and the
+For the intermediate bounds we reused the 856 proofs at 10¹⁸ and the
 three replayed two-row witnesses. The verifier checked the remaining
-34 pairs directly and cross-checked the thirteen large-bound proofs added
+27 pairs directly and cross-checked the twenty large-bound proofs added
 since `aa961a36af2` at each bound. These runs allowed 60 seconds each
 for construction and solving, 240 seconds wall time and scalar witness
 search. At three rows, nine cases reached integral AVG rounding exclusions
@@ -122,6 +122,29 @@ is the median of four fresh processes on one CPU, including startup.
 The sum of medians for seven controls changed by less than one percent
 at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
 with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
+
+### Join bounds and shared inputs at 10¹⁸ rows
+
+Verifier `25c932504ef` proves three stages each for TPC-DS Q47 and Q57
+at 10¹⁸ rows per table. These are filter pushdown before inlining,
+logical rewrites I and shared subtree expansion. A join to one summary
+per grouping key matches at most one row, even when both keys are NULL.
+The [rank proof](TRUSTED_CORE.md#native-ansi-rank) can therefore bound
+the number of positions without multiplying the two input sizes. Both
+whole logical queries already proved on the previous revision.
+
+Verifier `9e88fc76e6c` also proves shared subtree expansion for Q14's
+second result. The copied inputs can change the order of the rows
+feeding a Decimal SUM. The verifier bounds the sum on successful
+inputs and matches the original scalar checks independently. At two
+rows, the SMT row model confirmed this rewrite both with the checks at
+their producers and with the checks at the comparisons. Removing the
+producer checks on the rewritten side yielded a counterexample.
+
+The seven newly proved stages took 1.07 to 1.99 seconds each. The sum
+of medians changed from 10.02 seconds at `92ca98a51e7` (unsupported)
+to 9.77 seconds (proved). Each median used four alternating fresh
+processes per revision on one CPU, including startup.
 
 ### Checked scalar filters
 
@@ -303,6 +326,17 @@ returns multiple rows. Q17 has a separate numerical obligation.
 | Q14, second result | Inline scalar subplans, Logical rewrites I |
 | Q54 | Inline scalar subplans |
 | Q17 | Push filters before inlining |
+
+For Q14 logical rewrites I, checking at the producer and checking at
+the comparison give different answers in two-row SMT experiments. A
+small example uses one item with key 0, one store sale for item 0 and
+date key 0, and two date rows with keys −1 and 0, both for December 16,
+1999 with week sequence 0. The catalog and web sales tables are empty.
+The semijoin rejects the sale. With evaluation at the comparison, the
+original plan skips the scalar, while the rewrite can encounter two
+lookup rows before the semijoin. With evaluation at the producer,
+both fail. This example depends on evaluation timing and is excluded
+from the three confirmed counterexamples.
 
 The verifier now checks for an error on just one side before comparing
 successful results on eligible singleton plans. A restricted proof also
