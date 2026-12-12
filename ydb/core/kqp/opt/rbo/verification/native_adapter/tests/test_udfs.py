@@ -131,18 +131,20 @@ class UdfTest(unittest.TestCase):
         strict["content_hex"] = fixtures.hx("other")
         self.assertFalse(proves_constant_context(fixtures.NativeArchive(before.raw), fixtures.NativeArchive(after.raw)))
 
-    def test_shared_hash_and_unreplayed_abstract_mismatch(self):
+    def test_function_independent_witness_and_possible_hash_collision(self):
         f = fixtures.Fixture()
         u = Calls(f)
         def digest(value):
             return u.apply("Digest.IntHash64", ("Uint64",), "Uint64", [u.literal("Uint64", value)])
-        self.assert_filter(f, lambda _: digest(7), lambda _: digest(7), mutation_status="UNKNOWN")
+        # Removing the filter admits x <= 10 independently of all hash values.
+        self.assert_filter(f, lambda _: digest(7), lambda _: digest(7))
         before = fixtures.Fixture().raw
         def changed(row):
             equality = f.call("==", [digest(7), digest(8)], u.annotation("Bool"))
             guard = f.call(">", [f.member(row, "1"), f.literal(10)], u.annotation("Bool"))
             return f.call("And", [guard, equality], u.annotation("Bool"))
         f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(changed, u.annotation("Bool"))
+        # The second mutation depends on whether two hash values collide.
         self.assertEqual(fixtures.SolverTest.verdict(self, before, f.raw), "UNKNOWN")
         for n in f.expressions:
             if n["content_hex"] == fixtures.hx("Digest.IntHash64"):
