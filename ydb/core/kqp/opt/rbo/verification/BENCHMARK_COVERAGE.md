@@ -27,9 +27,9 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`1fcaaec517e` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`a9300133629` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`bcd3af0e205ed6e82a85f1b6ba701126bf5a99f4365e1e9ae73700f60305c298`.
+`d48559ccf6b00bcc371a64c39e9246619dd118a4498c4d0ff40d3b0574c33869`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -153,26 +153,40 @@ on the machine and concurrent work.
 
 ### Checking the original plans with explicit rows
 
-At `5ebbd6e5450` the two-row audit also compared every captured pair
-in the three sets below. It kept the original archive hashes and used
-a 10-second solver deadline. For adjacent and generated inputs, all
-22 comparisons that exhausted the solver deadline proved on a repeat
-with 60 seconds. The table includes those repeats.
+At `a9300133629` the two-row audit compared every captured pair in
+the three sets below. It kept the original archive hashes and used
+a 10-second solver deadline. For comparison with `5ebbd6e5450` the
+table includes 60-second retries on adjacent and generated inputs.
+Only two adjacent checks needed that retry, and both proved. The
+frozen row reports the first pass.
 
 | Corpus | Fast proofs | Also proved with explicit rows | Inconclusive cross-checks of fast proofs | Conflicting witnesses |
 |---|---:|---:|---:|---:|
 | Adjacent logical | 2,087 | 2,031 | 56 | 0 |
 | Generated logical | 2,144 | 2,144 | 0 | 0 |
-| Frozen intermediate | 878 | 593 | 285 | 0 |
+| Frozen intermediate | 878 | 669 | 209 | 0 |
 
 Of the 56 adjacent cross-checks left open, 28 involve abstract
 binary64 operations in sample deviation, 21 involve scalar cardinality
 and seven involve a required unwrap. The structural proofs can compare
 identical operators or discharge a condition that the general encoding
-leaves open. On the frozen set 228 comparisons ran out of solver time
-and two hit the 30-second construction deadline. The other 55 reached
+leaves open. On the frozen set 150 comparisons ran out of solver time
+and four hit the 30-second construction deadline. The other 55 reached
 model exclusions or abstractions. The audit also reproduced all three
 known counterexamples and all 64 generated schema mismatches.
+
+The [schedule checks](TRUSTED_CORE.md#checking-a-proposed-ordering)
+helped close 85 previous timeouts, including 83 in TPC-DS. Nine
+previous proofs missed the first deadline on this run. All nine
+proved at 60 seconds. The net increase from 593 to 669 applies to
+the explicit audit. The fast path already proved all 878.
+
+Repeating every frozen solver timeout with a 60-second solver budget
+added 48 proofs, including those nine, for **717 / 878**. Of the 150
+retries, 86 still timed out and Z3 reported a memory error on 16 under
+the audit's 1,900 MiB address-space limit per process. Those were
+TPC-DS Q2 (4), Q4 (7), Q31 (4) and Q64 (1). All 16 had 64 symbolic
+ordinals on at least one side. No error or timeout counts as a proof.
 
 The audit exposed a reporting problem. An identical AVG can have the
 same set of outcomes on both sides and still yield different rounded
@@ -194,12 +208,24 @@ check rediscovered the success-versus-error witnesses. Fixing those rows
 and querying each outcome separately confirmed that only the before
 plan could error and only the after plan could succeed.
 
-At three rows this check verified nine of the 14 Decorrelation
-comparisons. Events 3–7 of Decorrelation 13 stayed `UNKNOWN` even with
-`--timeout-ms 180000`. The row obligations include quantified choices
-for ordering peers. The normal verifier proves all 14 through a common
-terminal sort and bag equality. The four AVG comparisons have the
-separate arithmetic limitation described above.
+At three rows the packaged verifier now proves all 14 Decorrelation
+comparisons with `--explicit-rows`. Events 3–7 of Decorrelation 13
+previously stayed `UNKNOWN` at three rows even with a 180-second
+solver deadline. The table shows wall time per pair on those five
+events, run serially with `--timeout-ms 60000`. Other work was running
+on the host. A short deadline or high load can still change a verdict
+to `UNKNOWN`.
+
+| Rows per table | Explicit proofs | Median seconds | Slowest seconds |
+|---|---:|---:|---:|
+| 3 | 5 / 5 | 2.03 | 2.86 |
+| 4 | 5 / 5 | 1.59 | 3.12 |
+| 5 | 5 / 5 | 2.74 | 4.64 |
+| 6 | 5 / 5 | 7.31 | 28.52 |
+
+The normal verifier proves all 14 through a common terminal sort and
+bag equality. The four AVG comparisons have the separate arithmetic
+limitation described above.
 
 ### Diagnosing scalar cardinality gaps
 

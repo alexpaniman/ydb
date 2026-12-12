@@ -147,7 +147,10 @@ The check also requires distinct ordinals among present left slots.
 Every present slot then has the same predecessors on both sides, so
 removing gaps gives the same sequence. [Schedule tests](ut/test_schedule_proofs.py)
 check this implication with arbitrary symbolic ordinals and compare
-the fast and exact verdicts for all pairs of binary languages.
+the fast and exact verdicts for all pairs of binary languages. They
+also enumerate every tie ordering for three rows in Python and compare
+the sets of possible LIMIT results at different offsets with the
+verifier's verdicts.
 
 If matching fails, a rewrite may have moved rows between slots while
 leaving one possible result. The verifier can still check every pair
