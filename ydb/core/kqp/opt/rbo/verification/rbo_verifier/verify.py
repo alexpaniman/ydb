@@ -433,6 +433,7 @@ def build_transformation_pair_problem(
     native_context_prover: Callable[[], str | None] | None = None,
     required_native_context: str | None = None,
     structural_only: bool = False,
+    explicit_rows: bool = False,
 ) -> Problem | None:
     """Compare two boundaries under the original logical query's observation.
 
@@ -443,25 +444,34 @@ def build_transformation_pair_problem(
     shared routing contracts. Normal Initial/Final admission is unchanged.
     With structural_only, return None before allocating the symbolic database
     if the caller needs to perform a separate check before row evaluation.
+    With explicit_rows, keep the same observation and admission checks and
+    evaluate both original plans without plan-level proof shortcuts.
     """
+    if explicit_rows:
+        if structural_only:
+            raise VerificationError("a structural-only check cannot evaluate explicit rows")
+        # A context-only boundary cannot be interpreted as a complete plan.
+        native_context_prover = None
     if required_native_context is not None and (boundary_observer is not None or native_context_prover is None):
         raise VerificationError(f"native boundary requires a contextual proof: {required_native_context}")
+
+    def compare(left, right, order, result_observation=None):
+        return _build_problem(
+            left, right, row_bound, timeout_ms, None, None, None, boundary_observer, None,
+            separate_stage_choices=True, observed_order=order, result_observation=result_observation,
+            native_context_prover=native_context_prover, required_native_context=required_native_context,
+            allow_logical_proofs=not explicit_rows, allow_endpoint_bag_probe=not explicit_rows,
+            structural_only=structural_only,
+        )
+
     if isinstance(observation_snapshot, ResultObservation):
-        return _build_problem(before, after, row_bound, timeout_ms, None, None, None, boundary_observer, None,
-                              separate_stage_choices=True, observed_order=observation_snapshot.ordered,
-                              result_observation=observation_snapshot,
-                              native_context_prover=native_context_prover, required_native_context=required_native_context,
-                              allow_logical_proofs=True, allow_endpoint_bag_probe=True, structural_only=structural_only)
+        return compare(before, after, observation_snapshot.ordered, observation_snapshot)
     if observation_snapshot.stage_graph is not None:
         raise VerificationError("transformation-pair observation requires a logical initial snapshot")
     if observation_snapshot is before or observation_snapshot == before:
         # The normal pair evaluation already constructs this complete boundary.
         # Reuse its observation kind without sharing choices between the two runs.
-        return _build_problem(before, after, row_bound, timeout_ms, None, None, None,
-                              boundary_observer, None, separate_stage_choices=True, allow_endpoint_bag_probe=True,
-                              native_context_prover=native_context_prover, required_native_context=required_native_context,
-                              allow_logical_proofs=True, structural_only=structural_only,
-                              observed_order=False if before.unordered_result else None)
+        return compare(before, after, False if before.unordered_result else None)
     left, right, observation_validated = _validate_transformation(before, after, observation_snapshot, row_bound)
     before, after = left.snapshot, right.snapshot
     observed_order = False
@@ -481,12 +491,7 @@ def build_transformation_pair_problem(
             observed_order = analyze_validated(observation_validated).logical_result_ordered()
         except AnalysisError as error:
             raise VerificationError(str(error)) from error
-    return _build_problem(
-        before, after, row_bound, timeout_ms, None, None, None,
-        boundary_observer, None, separate_stage_choices=True, observed_order=observed_order,
-        native_context_prover=native_context_prover, required_native_context=required_native_context,
-        allow_logical_proofs=True, allow_endpoint_bag_probe=True, structural_only=structural_only,
-    )
+    return compare(before, after, observed_order)
 
 
 INTEGRAL_AVG_EXCLUSION = "integral AVG may round differently when partial sums are regrouped"

@@ -108,6 +108,11 @@ def parser(*, native=False, native_endpoints=False, contracts=False) -> argparse
     else:
         result.set_defaults(search_scalar_witness=False, via=[])
     result.add_argument("--timeout-ms", type=int, default=10_000)
+    if not native_endpoints:
+        result.add_argument("--explicit-rows", action="store_true",
+                            help="cross-check a transformation pair with the full row model at a small bound")
+    else:
+        result.set_defaults(explicit_rows=False)
     result.add_argument(
         "--construction-timeout-ms", type=int,
         help="POSIX deadline for loading, model construction and --emit-smt rendering; expiry is UNKNOWN",
@@ -148,7 +153,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
     native_endpoints = native_capture_loader is not None
     options = parser(native=native_loader is not None, native_endpoints=native_endpoints,
                      contracts=native_contract_loader is not None).parse_args(arguments)
-    assumptions = {}
+    verdict_metadata = {}
     if native_contract_loader is not None and options.assume_total_udfs is not None:
         from functools import partial
         try:
@@ -157,7 +162,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
             return _error("INVALID_ARGUMENT", f"invalid UDF assumptions: {error}")
         native_loader = partial(native_loader, assumed_udfs=contracts)
         native_observation_loader = partial(native_observation_loader, assumed_udfs=contracts)
-        assumptions["assumed_total_udfs"] = report
+        verdict_metadata["assumed_total_udfs"] = report
     bundled = options.bundle is not None or options.capture is not None
     comparison_scope = (
         "OPTIMIZER_TRANSFORMATION_PAIR" if options.diagnostic_transformation_pair else
@@ -170,6 +175,11 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         return _error("INVALID_ARGUMENT", "verify-endpoint requires two native endpoint archives or --capture")
     if options.diagnostic_transformation_pair != (options.diagnostic_observation_snapshot is not None):
         return _error("INVALID_ARGUMENT", "--diagnostic-transformation-pair requires --diagnostic-observation-snapshot, which is only valid with pair", comparison_scope)
+    if options.explicit_rows:
+        if not options.diagnostic_transformation_pair or options.via or options.search_scalar_witness:
+            return _error("INVALID_ARGUMENT", "--explicit-rows requires a direct pair without --via or --search-scalar-witness",
+                          comparison_scope)
+        verdict_metadata["explicit_rows"] = True
     if bundled:
         if options.before is not None or options.after is not None or options.diagnostic_transformation_prefix or options.diagnostic_transformation_pair:
             return _error("INVALID_ARGUMENT", "bundle input excludes positional snapshots and transformation diagnostic modes", comparison_scope)
@@ -237,7 +247,8 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         proof = None
         codes = {}
         for bound in sorted(set(requested), reverse=True):
-            if proof is not None:
+            # An audit must build the actual obligation at each requested bound.
+            if proof is not None and not options.explicit_rows:
                 implied = {**proof, "row_bound": bound, "implied_by_row_bound": proof["row_bound"]}
                 if "table_row_bounds" in proof:
                     implied["table_row_bounds"] = {name: min(bound, cap) for name, cap in proof["table_row_bounds"].items()}
@@ -253,7 +264,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         # larger maximum. Preserve the domain requested for the larger check.
         witness = _scalar_witness(options, results, pair_once, check) if options.search_scalar_witness else None
         for bound, verdict in sorted(results.items()):
-            if verdict["status"] == "COUNTEREXAMPLE" and "witness" in verdict:
+            if not options.explicit_rows and verdict["status"] == "COUNTEREXAMPLE" and "witness" in verdict:
                 witness = verdict
             elif (witness is not None and bound >= witness["row_bound"] and verdict["status"] in {"UNKNOWN", "UNSUPPORTED"}
                   and (not options.diagnostic_transformation_pair or
@@ -271,7 +282,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
                 codes[bound] = 1
         if options.row_bounds is not None:
             print(json.dumps({"comparison_scope": comparison_scope,
-                              "results": [{**results[n], **assumptions} for n in dict.fromkeys(requested)]}, sort_keys=True))
+                              "results": [{**results[n], **verdict_metadata} for n in dict.fromkeys(requested)]}, sort_keys=True))
             return max(codes.values())
         code, verdict = codes[options.rows], results[options.rows]
     else:
@@ -282,7 +293,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
             # solving failed before a bounded result could be constructed.
             verdict["row_bound"] = options.rows
     stream = sys.stderr if verdict["status"] in {"INVALID_ARGUMENT", "UNSUPPORTED", "SOLVER_ERROR"} else sys.stdout
-    print(json.dumps({**verdict, **assumptions}, sort_keys=True), file=stream)
+    print(json.dumps({**verdict, **verdict_metadata}, sort_keys=True), file=stream)
     return code
 
 
@@ -513,9 +524,12 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 inputs = pairs[0]
             if builder in (build_problem, build_bundle_problem) and observer is None and options.emit_smt is None:
                 observation_options["use_physical_congruence"] = True
+            if options.explicit_rows:
+                observation_options["explicit_rows"] = True
             # These explanations depend only on the admitted IR and the
             # original observation. A context-only boundary cannot use them.
-            pair_diagnostics = (options.diagnostic_transformation_pair and "observation_snapshot" in observation_options
+            pair_diagnostics = (options.diagnostic_transformation_pair and not options.explicit_rows
+                                and "observation_snapshot" in observation_options
                                 and "required_native_context" not in observation_options and observer is None
                                 and options.emit_smt is None and options.solver is not None)
             problem = probe = None
@@ -614,7 +628,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             observation_metadata.pop("proof_method", None)
         if result.status == "UNKNOWN" and chain_failure is not None:
             observation_metadata["chain_stopped"] = chain_failure
-        if native_loader is not None and result.status == "VERIFIED_BOUNDED" and problem.proof_method is None:
+        if ((native_loader is not None or options.explicit_rows)
+                and result.status == "VERIFIED_BOUNDED" and problem.proof_method is None):
             # Structural certificates and reduced obligations name their method
             # at construction. The general path proves the bounded mismatch UNSAT.
             observation_metadata["proof_method"] = "smt"
