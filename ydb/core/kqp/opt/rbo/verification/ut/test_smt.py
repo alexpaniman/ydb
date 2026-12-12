@@ -1810,9 +1810,33 @@ class SmtTest(unittest.TestCase):
         self.assertEqual(smt.binary_exists(x, body), smt.or_(smt.eq(smt.ZERO, y), smt.eq(smt.ONE, y)))
         self.assertIsNone(smt.binary_exists(x, smt.exists((x,), body)))
         self.assertIsNone(smt.binary_exists(x, smt.forall((y,), body)))
-        for _ in range(150):
+        for _ in range(600):
             body = smt.Term(smt.BOOL, "not", (body,))
         self.assertIsNone(smt.binary_exists(x, body))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_paired_choices_match_bounded_quantification_with_free_inputs(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import possible
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import BoundedChoice, Outcome, Relation
+
+        script = smt.Script()
+        x, y, a, b = (script.fresh_constant(k, smt.INT) for k in ("x", "y", "a", "b"))
+        binary = tuple(BoundedChoice(c, 2) for c in (x, y))
+        bounds = smt.and_(*(smt.and_(smt.not_(smt.lt(c, smt.ZERO)), smt.lt(c, smt.int_value(2))) for c in (x, y)))
+        # Both free inputs must stay free, and the two responses must
+        # satisfy a joint predicate under the same assignment.
+        enabled = smt.and_(bounds, smt.not_(smt.eq(x, y)))
+        outcome = Outcome(enabled, Relation((), ()), smt.FALSE, choices=binary)
+        condition = smt.and_(smt.eq(x, a), smt.eq(y, b))
+        expanded = possible(outcome, condition)
+        self.assertNotIn("(exists ", expanded.render())
+        quantified = smt.exists((x, y), smt.and_(enabled, condition))
+        script.assert_obligation(smt.not_(smt.eq(expanded, quantified)))
+        solved = subprocess.run((SOLVER, "-in"), input=script.render(), text=True,
+                                capture_output=True, check=True, timeout=10)
+        self.assertEqual(solved.stdout.strip(), "unsat")
+        nested = smt.exists((x,), condition)
+        self.assertEqual(possible(outcome, nested), smt.exists((x, y), smt.and_(enabled, nested)))
 
     def test_quantifier_rejects_invalid_or_duplicate_binders(self):
         value = smt.symbol("value", smt.INT)

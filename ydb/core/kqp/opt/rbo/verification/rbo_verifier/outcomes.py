@@ -50,11 +50,16 @@ class FamilyMismatch:
 def possible(outcome: Outcome, condition: smt.Term = smt.TRUE) -> smt.Term:
     """Existence of a legal execution satisfying a test on the complete observation."""
     body = smt.and_(outcome.enabled, condition)
-    if len(outcome.choices) == 1 and outcome.choices[0].bound == 2:
-        # The choice audit conjoins 0 <= c < 2 with enabled. Enumerating
-        # tiny predicates avoids nested quantifiers in buffered result checks.
-        expanded = smt.binary_exists(outcome.choices[0].term, body)
-        if expanded is not None:
+    if 1 <= len(outcome.choices) <= 2 and all(c.bound == 2 for c in outcome.choices):
+        # The audit conjoins 0 <= c < 2 for each choice. Enumerate at most
+        # four assignments, including any dependencies between the choices.
+        # If either substitution declines, bind the entire original body.
+        expanded = body
+        for choice in outcome.choices:
+            expanded = smt.binary_exists(choice.term, expanded)
+            if expanded is None:
+                break
+        else:
             return expanded
     return smt.exists(tuple(c.term for c in outcome.choices), body)
 

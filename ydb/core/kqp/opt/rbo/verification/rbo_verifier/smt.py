@@ -31,6 +31,8 @@ _MAX_RENDERED_BODY_BYTES = 128 * 1024 * 1024
 _MAX_RENDERED_SCOPE_BYTES = 128 * 1024 * 1024
 _MAX_RENDERED_SCOPE_ENTRIES = 4096
 _MIN_SCOPE_CACHE_DAG_NODES = 65_536
+# One substitution makes at most two copies of each dependent node.
+_MAX_BINARY_SUBSTITUTION_NODES = 512
 
 
 class SmtError(ValueError):
@@ -808,7 +810,7 @@ def binary_exists(variable: Term, body: Term) -> Term | None:
         if id(term) in instances:
             pending.pop()
             continue
-        if len(pending) + len(instances) > 128 or term.operation in {"exists", "forall"}:
+        if len(pending) + len(instances) > _MAX_BINARY_SUBSTITUTION_NODES or term.operation in {"exists", "forall"}:
             return None
         if term == variable:
             instances[id(term)] = ZERO, ONE
