@@ -928,6 +928,46 @@ checks the source for row-local operations, and uses predicates below row
 selection. This argument tightens the contributor bound only while proving
 the final observation. [Implementation](rbo_verifier/group_cardinality.py)
 
+### Scalar timing and complete results
+
+[The timing checker](native_adapter/scalar_timing.py) compares two logical
+plans under one fixed assumption about checked COUNT/MIN projections.
+The [demand analysis](native_adapter/scalar_demand.py) traces aliases and
+retains the original scalar subplans. Under producer timing, each checked
+projection checks its count when produced. Under consumer timing, a check
+is required by any row reaching a filter that tests its value, or a pair
+of input rows reaching an inner join that tests it. A leading independent
+two-valued IN may gate the comparison. A dead copy does not demand its
+value. The checker declines streaming limits. An ordered observation
+requires matching terminal order and limit for the bag proof.
+
+The structural proof compares the bags of closed lookup values in both
+directions. Each COUNT must include NULL rows and stay below 2⁶⁴.
+Duplicating the same check at one site preserves the disjunction of
+failures. With consumer timing the lookups on each side must share a
+filter. Compare the two input bags projected onto zero fields to prove
+equal demand. Maps and cross products with a single global aggregate row
+preserve nonemptiness. A left join has a result row exactly when its left
+side has one. Only the demand proof discards these operations. The
+successful result proof still compares the complete plans. A demanded
+successful lookup has at most one row, so MIN supplies the scalar value,
+including NULL on empty input. Without demand the filter has no input
+and cannot inspect a substituted value.
+
+An existing structural certificate also suffices when every guard is
+statically safe, the membership proof forces every failing lookup to
+reach its comparison, or the checked filter proof preserves both the
+producers and the demand at their comparisons.
+
+The SMT fallback requires one unconditionally enabled outcome per side.
+On the shared database, check for different error bits and then for
+unequal bags when both sides succeed. Both obligations must be UNSAT at
+the requested bound to prove equivalence. Smaller searches can only
+supply witnesses. An error mismatch survives a positive prefix over a
+blocking sort. Unequal successful bags below a prefix can still give
+equal prefixes, so this case stays inconclusive. The checker withholds
+witnesses that depend on abstract functions.
+
 ### Matching logical reduction schedules
 
 `verify-reduction-schedules` makes the premise `joint_reduction_schedules_v1`
