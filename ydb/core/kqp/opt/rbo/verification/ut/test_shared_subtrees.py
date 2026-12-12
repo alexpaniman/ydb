@@ -6,7 +6,7 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection, Scan,
-    ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, VarianceStateType, BINARY64_SEMANTIC_MODE,
+    ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType, BINARY64_SEMANTIC_MODE,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.shared_subtrees import shared_subtree_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -130,6 +130,41 @@ class SharedSubtreeTests(unittest.TestCase):
         self.assertProof(before, after, True, 10)
         self.assertProof(before, after, False, 11)
         self.assertKernel(before, after, "VERIFIED_BOUNDED")
+
+    def test_retained_scalar_check_before_sum_of_copied_join(self):
+        source = table("t", ("k", "Uint64", False), ("x", "Decimal(34,2)", True))
+        source = replace(source, unique_keys=(UniqueKey(("k",), False),))
+        values = table("values", ("v", "Uint64", False))
+        first = scan(source, "first", "")
+        other = replace(first, id="other")
+        lookup = scan(values, "lookup", "")
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+        def case(copy, *, checked=True, explicit=False):
+            nodes = [first, other] if copy else [first]
+            alias = Project("alias", nodes[-1].id, (Projection("other_k", column("k")),), False)
+            match = Join("match", first.id, alias.id, "inner", (JoinKey("k", "other_k"),), true)
+            nodes.extend((alias, match, lookup))
+            if explicit and checked:
+                nodes.append(Limit("check", lookup.id, literal(2), None, "undefined", True))
+            count = AggregateTrait("v", "count", "n", "Uint64", False, False, False)
+            minimum = AggregateTrait("v", "min", "m", "Uint64", True, False, False)
+            group = Aggregate("scalar", nodes[-1].id, (), (count, minimum), "undefined", False)
+            value = Projection("key", column("m"), require_at_most_one="n" if checked and not explicit else None)
+            select = Project("value", group.id, (value,), False)
+            attach = Join("attach", match.id, select.id, "inner", (), Expr("gte", (column("k"), column("key"))))
+            total = AggregateTrait("x", "sum", "out", "Decimal(35,2)", True, False, False)
+            result = Aggregate("result", attach.id, (), (total,), "undefined", False)
+            return snapshot((source, values), *nodes, group, select, attach, result)
+
+        # A unique match contributes at most one amount per source row.
+        # The proof needs the same check and headroom on successful inputs.
+        a, b = case(False), case(True)
+        self.assertProof(a, b, True, 10)
+        self.assertProof(a, b, False, 11)
+        self.assertProof(a, case(True, checked=False), False, 10)
+        self.assertKernel(case(False, explicit=True), case(True, explicit=True), "VERIFIED_BOUNDED")
+        self.assertKernel(case(False, explicit=True), case(True, checked=False), "COUNTEREXAMPLE")
 
     def test_observer_can_see_a_copied_bags_encounter_order(self):
         t = table("t", ("v", "Uint64", False))

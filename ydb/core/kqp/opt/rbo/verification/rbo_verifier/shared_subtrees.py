@@ -112,7 +112,20 @@ def _copyable_nodes(context, bound, duplicates, work_limit):
     """Check both the produced values and every path that could observe a different visitation."""
     snapshot, nodes = context.snapshot, context.nodes
     inert = _order_insensitive_limits(snapshot, nodes)
-    stable_group = order_independent_groups(context, bound, work_limit)
+    # A retained COUNT check either fails or returns its direct input.
+    # For arithmetic bounds on successful reductions use that input, even
+    # when the count can exceed one. The expansion and the final projection
+    # comparison still use the original checks at their original sites.
+    checks = {n.id for n in nodes.values() if isinstance(n, Project)
+              and any(c.require_at_most_one is not None for c in n.columns)}
+    checks.difference_update(duplicates)
+    reductions = context
+    if checks:
+        values = tuple(replace(n, columns=tuple(replace(c, require_at_most_one=None) for c in n.columns))
+                       if n.id in checks else n for n in snapshot.plan.nodes)
+        plan = replace(snapshot.plan, nodes=values)
+        reductions = analyze_validated(ValidatedPlan(replace(snapshot, plan=plan)))
+    stable_group = order_independent_groups(reductions, bound, work_limit)
 
     def rowwise(n):
         # The separate congruence check must still match each typed expression,
