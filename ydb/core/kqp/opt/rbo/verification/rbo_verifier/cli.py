@@ -98,7 +98,7 @@ def parser(*, native=False, native_endpoints=False) -> argparse.ArgumentParser:
         result.add_argument("--search-scalar-witness", action="store_true",
                             help="on an inconclusive pair, try one smaller database with room for a scalar subquery error")
         result.add_argument("--via", action="append", type=Path, default=[], metavar="PLAN",
-                            help="on an inconclusive native pair, prove through these logical plans in order (repeatable)")
+                            help="try a proof through these logical plans before general endpoint SMT (repeatable)")
     else:
         result.set_defaults(search_scalar_witness=False, via=[])
     result.add_argument("--timeout-ms", type=int, default=10_000)
@@ -205,14 +205,14 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         def context_once(before, after, digests):
             return context_proof(before, after, tuple(sorted(digests.items())))
 
-        def direct(settings):
+        def direct(settings, check_link=None):
             return _check(settings, pair_once, capture_once, bundled, comparison_scope, observation_once,
-                          context_once if native_context_prover is not None else None)
+                          context_once if native_context_prover is not None else None, check_link)
 
         def check(settings):
-            code, result = direct(settings)
+            code, result = direct(settings, direct if settings.via else None)
             if (settings.via and result["status"] in {"UNKNOWN", "UNSUPPORTED"}
-                    and "native_structure_sha256" in result):
+                    and "native_structure_sha256" in result and "chain_stopped" not in result):
                 return _chain_proof(settings, result, pair_once, direct)
             return code, result
 
@@ -316,6 +316,7 @@ def _chain_proof(options, original, load, direct):
         if domain is None:
             domain = common
         if (common != domain or any(k in original and v != original[k] for k, v in common.items())
+                or "semantic_mode" in original and original["semantic_mode"] != common.get("semantic_mode")
                 or any(original.get(k) != common.get(k) for k in restrictions)):
             return stopped(index, "UNKNOWN", "links use different proof domains")
         kind = link.get("observation_kind")
@@ -375,7 +376,7 @@ def _scalar_witness(options, results, load, check):
 
 
 def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None,
-           native_context_prover=None):
+           native_context_prover=None, check_link=None):
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
     observation_options = {} if observer is None else {"boundary_observer": observer}
     bound = options.rows
@@ -469,7 +470,21 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 comparison_scope, observation_metadata,
             )
             return 0, verdict
+        # A general endpoint query can spend its entire budget rediscovering
+        # equalities already certified by a handful of local rewrites. Try
+        # those links outside the endpoint construction timer. Keep the built
+        # problem for a direct check if any link fails, even on a local witness.
+        chain_failure = None
+        if check_link is not None and problem.proof_method is None:
+            domain = _scoped({**bound_json(bound), "task_bound": TASKS,
+                              "semantic_mode": problem.semantic_mode}, comparison_scope, observation_metadata)
+            code, chain = _chain_proof(options, domain, native_loader, check_link)
+            if code == 0:
+                return code, chain
+            chain_failure = chain["chain_stopped"]
         result = solve(problem, options.solver, bound, options.timeout_ms)
+        if result.status == "UNKNOWN" and chain_failure is not None:
+            observation_metadata["chain_stopped"] = chain_failure
         if native_loader is not None and result.status == "VERIFIED_BOUNDED" and problem.proof_method is None:
             # Structural certificates and reduced obligations name their method
             # at construction. The general path proves the bounded mismatch UNSAT.
