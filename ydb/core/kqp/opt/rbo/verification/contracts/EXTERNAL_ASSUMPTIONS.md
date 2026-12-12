@@ -278,7 +278,14 @@ bytes to optional bytes. The native wrapper returns NULL on invalid input and
 the decoded byte length cannot exceed its input length. UTF-8-representable
 decoded literals lower exactly; the remaining applications use a shared typed
 function. Optional AutoMap stays in the captured lambda. SAT on an evaluated
-uninterpreted UDF returns UNKNOWN until exact replay. See
+uninterpreted UDF supplies a candidate. For ordinary scalar inputs the
+verifier can confirm it by ruling out agreement under every interpretation
+of the functions. The second SMT query fixes row presence, null flags and
+present non-string values. It leaves string ranks and all functions free.
+The first model establishes feasibility and supplies the concrete strings.
+If agreement is possible or the check is inconclusive, the result stays
+UNKNOWN. The check excludes opaque storage inputs, parameters, abstract
+text operations and approximate numeric modes. See
 `yql/essentials/udfs/common/digest/digest_udf.cpp`,
 `yql/essentials/udfs/common/string/string_udf.cpp` and `util/string/hex.cpp`.
 

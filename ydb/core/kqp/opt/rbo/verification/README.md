@@ -25,6 +25,11 @@ operator inspection and counterexample traces, outside the proof-producing code.
 
 ## Check a captured rule change
 
+To find what changed between two optimizer builds, use the
+[revision comparison workflow](offline/README.md#compare-optimizer-revisions).
+It also runs on saved captures. See the [v2.1 results](BENCHMARK_COVERAGE.md#v21-verifier-results)
+for the two-row coverage, remaining gaps and generated SQL cases.
+
 For a whole rule across many queries, follow the
 [offline rule workflow](offline/README.md#check-a-rule-across-queries).
 It imports adjacent optimizer events, selects by rule or stage and lists

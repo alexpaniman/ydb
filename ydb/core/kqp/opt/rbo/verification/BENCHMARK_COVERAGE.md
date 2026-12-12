@@ -24,6 +24,95 @@ that necessarily pass through the verifier.
 Render the replacement table with `python3 benchmark_ut/render_policy.py` from
 this directory; use `--check` to check this document without writing it.
 
+## V2.1 verifier results
+
+The [revision comparison workflow](offline/README.md#compare-optimizer-revisions)
+can check stage endpoints, adjacent candidate rules or every intermediate
+plan on two revisions. Its selection tests used independent captures of the
+same build and deliberately changed archives. In the transient-change test
+only the second intermediate plan differed. The history and both endpoints
+were identical. Full comparison selected the query and all 11 logical
+checks passed on the unmodified candidate.
+
+### Adjacent logical rewrites
+
+The same 213 inputs and 2,092 captured logical comparisons as v2 were
+replayed with Z3 4.16.0 and verifier commit `cb380d13493`. The offline
+source SHA-256 was
+`81c0086dbf5ebbbf581c2da81e23ac69fb6410ebee094db3c34ec236f2401ec3`.
+The two-row run used 20 workers and the large run used 26. Each comparison
+had a 45-second solver budget. No extra UDF or input assumptions were supplied.
+
+| Suite | Inputs with every captured logical comparison proved at 2 rows | Logical proofs at 2 rows | Changed logical proofs at 2 rows | Logical proofs at 10¹⁸ rows |
+|---|---:|---:|---:|---:|
+| Subqueries, constant folding and JSON | 79 / 88 | 1,114 / 1,130 | 701 / 717 | 1,066 / 1,130 |
+| Aggregation | 71 / 71 | 553 / 553 | 198 / 198 | 538 / 553 |
+| Joins | 10 / 10 | 79 / 79 | 29 / 29 | 79 / 79 |
+| Generated digest calls | 44 / 44 | 330 / 330 | 83 / 83 | 330 / 330 |
+| **Combined** | **204 / 213** | **2,076 / 2,092** | **1,011 / 1,027** | **2,013 / 2,092** |
+
+All 213 inputs reached the verifier with zero unsupported logical checks at
+two rows. This counts only captured comparisons. Five initial pruning
+events on later roots still lack reliable before-plans, as detailed below.
+The two-row sweep met the 95% proof targets and exited 1 for these gaps.
+Including post-logical events, 3,304 of 3,343 comparisons proved, with
+17 unknowns and 22 unsupported. At 10¹⁸ rows, 948 of 1,027 changed logical
+comparisons proved, below the 95% target. The remaining 79 logical checks
+at that bound comprised 77 unsupported and two unknowns.
+
+| Open logical inputs at 2 rows | Comparisons | Reason |
+|---|---:|---|
+| Decorrelation 62, 63 and 64 | 9 | Solver deadline on correlated sorts and limits. A separate 90-second retry closed 62 event 4 and 63 event 2. |
+| Decorrelation 66 through 69 | 5 | A scalar producer can check a group even when no outer row needs it. Five other scalar checks now prove by modeling mandatory errors. |
+| UdfConstantFold 01 and 05 | 2 | Abstract DyNumber equality can disagree with the folded Boolean. |
+
+All 29 previous logical rejections in Aggregation 07, 10, 11 and 62
+proved at two rows. Integer SOME uses shared visitation order. Distinct
+integer and Decimal averages preserve the individual deduplication
+masks, state producers and typed null pads.
+
+The mutation run repeated the v2 settings on each suite. All 26 negative
+controls produced replayable witnesses and all four equivalent controls
+proved. Of 56 edits to captured plans, 37 produced replayed witnesses,
+17 proved equivalent and two remained inconclusive in the explicit row
+cross-check. This includes all ten digest mutations that were inconclusive
+in v2. The verifier established that no choice of the function results
+could prevent the mismatch on those inputs. These are deliberate edits.
+
+The v1 audit reproduced all 4,302 current reference records. At two rows,
+the 886 intermediate comparisons gave 878 proofs, five unknowns and the
+three known success-versus-error witnesses for TPC-DS Q6, Q14 result 2
+and Q54. All three witnesses replayed. Of 389 whole logical results,
+385 proved. Q6, Q14 result 2 with spilling, Q17 and Q54 remain unknown
+at the whole-plan boundary.
+
+### Generated query checks
+
+`tools.generate_rules` produced 2,304 distinct read-only queries from 64
+combinations of link key and left and right predicates. Each was captured
+once in generic mode through `Inline duplicated definitions`. Each
+comparison checks Initial against the last logical plan with two rows
+per table and a 10-second solver deadline. The run used 40 workers.
+These cases are additional to the 213 regression inputs.
+
+| Family | Proofs | Unknown | Output type mismatch |
+|---|---:|---:|---:|
+| Outer join | 352 | 0 | 32 |
+| Membership | 384 | 0 | 0 |
+| Scalar subquery | 138 | 246 | 0 |
+| Grouped aggregate | 384 | 0 | 0 |
+| Correlated aggregate | 384 | 0 | 0 |
+| Ordered limit | 164 | 188 | 32 |
+| **Total** | **1,806** | **434** | **64** |
+
+The 434 unknowns include 96 scalar domain exclusions and 338 solver
+timeouts. Timing affects this split. No generated query yielded a concrete
+data counterexample. Every schema mismatch narrowed an optional ID to
+a required ID after a filter rejected NULL on the padded side. Replaying
+adjacent events localized the first difference to `Push filter into join`
+on `02-outer_join-01.sql` at event 2, `08-outer_join-02.sql` at event 3 and
+`10-top-34.sql` at event 3. Client-visible behavior remains unconfirmed.
+
 ## Offline rule coverage
 
 The [v2 rule workflow](offline/README.md#check-a-rule-across-queries) checks
