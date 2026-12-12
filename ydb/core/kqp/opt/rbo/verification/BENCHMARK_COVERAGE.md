@@ -27,9 +27,9 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`d24aa9c2561` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`c61318e6c3a` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`0cdf6883bea60045f2089cef403baf5965bc5d7bc038e5a5313ed1ec040da518`.
+`7c1ca80edd339ac82f95bda5932c4f9c7e28283c5810203febddb6f23fd7269e`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -52,7 +52,7 @@ group. Each result includes an `in_domain_proof_method` and remains
 `UNKNOWN`. See [how to review a proof](TRUSTED_CORE.md#review-a-logical-proof).
 Including post-logical events gives **3,330 / 3,343** proofs at two rows
 with six unknowns and seven unsupported comparisons. At 10¹⁸ rows the
-combined result is **3,325 / 3,343** with nine unknowns and nine unsupported.
+combined result is **3,326 / 3,343** with nine unknowns and eight unsupported.
 
 Both bounds met the 95% target for changed logical comparisons. Both
 sweeps exited 1 because five first pruning events are missing a reliable
@@ -93,13 +93,15 @@ packing and assigning a join beneath SUM in Aggregation 17, events
 8–9. Three check a scalar guard after selecting one ROW_NUMBER in
 Decorrelation 63 event 15 and 64 events 20–21.
 
-Another twelve comparisons moved from explicit SMT at two rows to
+Another thirteen comparisons moved from explicit SMT at two rows to
 a structural proof at both bounds. Eleven digest queries (variant 03,
 event 8) compare identical required calls. Decorrelation 49 event 10
-complements an integer comparison. All 27 new large-bound proofs passed
+complements an integer comparison. SubqueryInProjection 06 event 42
+prunes a global count whose outputs are unused. This case also passed
+explicit three-row SMT. All 28 new large-bound proofs passed
 `--explicit-rows` at two rows. In separate copies, flipping the range
-test, changing SUM to MIN, selecting zero positions or shifting a filter
-threshold gave 27 two-row counterexamples. These deliberate edits are
+test, changing SUM to MIN, selecting zero positions, grouping the count
+or shifting a filter threshold gave 28 two-row counterexamples. These deliberate edits are
 separate from the mutation suite below.
 
 | Open post-logical comparison | Events | Remaining issue |
@@ -108,7 +110,10 @@ separate from the mutation suite below.
 | SubqueryInProjection 02 | 17, 18, 21 | A sort tie can contain different visible rows after join assignment. |
 | Decorrelation 67, 68, 69 | 12, 14, 14 respectively | Multiple rows per key can trigger the scalar COUNT guard. All three prove at one row. |
 | JsonValueDistinct 01 | 8 | Storage and scalar JSON extraction have separate function identities. The abstract mismatch at two rows needs exact replay. |
-| SubqueryInProjection 06 | 42 | SMT proves the pruned plan at two rows. The large bound needs a structural proof. |
+
+The three post-logical Decorrelation cases also proved at both bounds
+with `--max-key-rows /Root/t2:b=1`. Explicit two-row SMT confirmed all
+three. Restricting `t2.c` instead left them unsupported in all three runs.
 
 The [generated query set](#generated-query-checks) used 20 workers at
 two rows. A separate pass with nine workers checked the same pairs at 10¹⁸ rows.
@@ -171,9 +176,9 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.416 s | 0.748 s |
-| Adjacent, 10¹⁸ rows | 20 | 0.415 s | 0.722 s |
-| Generated, 2 rows | 20 | 0.520 s | 0.728 s |
+| Adjacent, 2 rows | 20 | 0.415 s | 0.744 s |
+| Adjacent, 10¹⁸ rows | 20 | 0.415 s | 0.701 s |
+| Generated, 2 rows | 20 | 0.523 s | 0.736 s |
 
 The sweeps ran alongside other tests and compilation. The process times
 include Python startup and exclude capture, one-time cache preparation
