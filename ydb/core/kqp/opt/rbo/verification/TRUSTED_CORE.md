@@ -650,6 +650,18 @@ and MIN. The verifier checks every consumer for additional uses of the
 checked fields. For an ordinary equality it traces the checked field
 through copies to its comparison with a probe column.
 
+* A single direct comparison above a private cross join can become
+  the predicate of that same inner join. The right input is a global
+  checked COUNT/MIN. It emits one candidate per left row even when
+  the lookup is empty. The probe must be a required integer and the
+  comparison its only use of the checked value, possibly through
+  direct aliases. With no left rows neither form tests a pair. With
+  left rows both forms test the same pairs. The right producer and
+  its check remain in position on both sides. The verifier checks
+  the COUNT capacity and retains the guard when comparing the entire
+  modified plan. [Tests](native_adapter/tests/test_scalar_demand.py)
+  also compare explicit error bits and successful bags separately
+  under both timing rules.
 * If the equality is the first conjunct above a left join, it can move
   into the left input. Each left row contributes at least one joined
   row, even on a miss. Multiple matches repeat the same test. A NULL
