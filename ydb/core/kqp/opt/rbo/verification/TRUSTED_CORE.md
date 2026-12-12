@@ -8,6 +8,68 @@ The [archive](history/README.md) is evidence history, not the current contract.
 The [findings ledger](FINDINGS.md) separates current runtime reproductions,
 fixed regressions, bounded routing findings, and model false positives.
 
+## Review a logical proof
+
+For a captured rewrite, start with its Initial plan, before-plan, after-plan,
+row cap and any additional assumptions. Follow one result slot all the way
+to the verdict. The main question at each shortcut is what happens when
+its premise cannot be established.
+
+| Review step | Where to look | What must hold |
+|---|---|---|
+| Interpret the capture | [native adapter](native_adapter/lower.py), [IR validator](rbo_verifier/ir.py) | Bind each column to its source. Preserve its type, optionality, evaluation scope and error behavior. Unknown callables need a reviewed interpretation. |
+| Choose the observation | [pair builder](rbo_verifier/verify.py), [terminal ordering](rbo_verifier/terminal_order.py) | Initial determines whether order matters. Intermediate plans must preserve the same result schema. |
+| Try a structural proof | [logical congruence](rbo_verifier/logical_congruence.py), [projection congruence](rbo_verifier/projection_congruence.py) | Check the side conditions for the whole matched expression or operator. A successful certificate can avoid allocating rows even at a very large bound. A failed match alone establishes nothing. |
+| Construct the bounded comparison | [rows](rbo_verifier/relation.py), [scalars](rbo_verifier/scalar.py) | Both plans read the same symbolic database. Track row presence, duplicate counts, NULL flags, values, possible errors and execution choices. |
+| Compare observations | [outcomes](rbo_verifier/outcomes.py), [solver protocol](rbo_verifier/verify.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
+
+### Why two different executions can still be equivalent
+
+For a fixed database let each plan produce a set of possible observations.
+One observation is an error, a result bag or an ordered sequence. An empty
+bag is a valid result. An empty **set of observations** means the model
+could not give the plan a legal execution and cannot establish equality.
+The exact check requires nonempty sets and containment in both directions.
+An unmatched result must be possible on one side and impossible on the other.
+
+For example, if both plans can return either `a` or `b` on tied inputs,
+comparing an execution that returns `a` to one that returns `b` finds a
+difference. Both sets are still equal. This distinction governs the two
+solver paths in [outcomes.py](rbo_verifier/outcomes.py).
+
+* With a single symbolic outcome per side and a deterministic plan on at
+  least one side, both sets agree exactly when both are nonempty and every
+  enabled pair agrees. The verifier can split those three checks.
+* When both have choices, that test is sufficient. Every check must return
+  UNSAT. Otherwise the ordinary model falls back to exact containment under
+  the remaining deadline. The separate binary64 abstraction retains its
+  stronger all-schedules requirement throughout.
+
+The evaluator checks choice ranges and disjointness between sides before
+comparison. A tiny predicate over one choice in `{0, 1}` can be checked at
+both values explicitly. [The SMT helper](rbo_verifier/smt.py) declines
+substitution under a nested binder. The ordinary quantifier is the fallback.
+
+### Review a new shortcut
+
+| Shortcut | Evidence required | Negative test to keep |
+|---|---|---|
+| Eliminate sort peers | [Key rules](rbo_verifier/keys.py) require a null-safe key. An alias must name the same complete value in every row. A lateral join also needs an unshadowed key in every possible body. | [Switch aliases between rows or shadow an inner key](ut/test_sort.py). |
+| Count predecessors for a visible slice | [Terminal ordering](rbo_verifier/terminal_order.py) traces aliases and composes half-open intervals. Under a binding slice, every result column must be an order key. Then swapping ties preserves the observed rows. | [Vary duplicates, NULLs, holes, direction and offsets](ut/test_terminal_order.py). A hidden payload must keep the original tie choices. |
+| Discard an inner sort | [Scalar rules](rbo_verifier/logical_scalar.py) require a complete integer sort on a private path to an order-insensitive consumer. Scalarization observes zero, one or too many rows. | [Insert a LIMIT or a TopSort](ut/test_subplans.py). |
+| Reconstruct DISTINCT | [Split aggregates](#logical-aggregates-split-across-union-all) require exactly the group keys and argument in the deduplication. Retain groups with only NULL arguments. Other arms keep their own multiplicities. | [Add a grouping key, unwrap an optional result or exceed the Decimal accumulator bound](ut/test_logical_congruence.py). |
+| Report a mandatory scalar error | A checked lookup must fail in every successful execution of the demanded probe. An unused failing group can remain timing-dependent. | [Remove the probe or change its filter](native_adapter/tests/test_scalar_demand.py). |
+| Evaluate literal DyNumber equality | [Native contracts](native_adapter/contracts.py) admit only two direct casts of signed or unsigned decimal text with at most 38 digits and no exponent. | [Change sign or scale, exceed precision, or supply malformed text](native_adapter/tests/test_contracts.py). Outside the rule equality remains abstract. |
+
+For a new optimization, compare the result with explicit evaluation on
+small inputs, include a mutation that must change the answer, and check
+the case just outside its admission rule. [Solver protocol tests](ut/test_verify.py)
+also compare the optimized and canonical formulas with actual solver runs.
+Passing these checks gives regression evidence. The semantic argument for
+each new rule still needs review against the runtime.
+
+## Native contracts
+
 For native rule comparisons, [contracts.py](native_adapter/contracts.py)
 defines permitted pure signatures. [udfs.py](native_adapter/udfs.py) checks
 the application and its cached type. [storage.py](native_adapter/storage.py)
@@ -1469,10 +1531,18 @@ projection back to stored column names. A Void marker for COUNT(*) must
 match a Void marker. A filter, a scan limit or a missing field prevents
 this substitution.
 
-A COUNT arm may first group by exactly the grouping
-keys and the counted argument. Each distinct argument then contributes
-once, with COUNT ignoring the NULL representative. This preserves even
-a group whose arguments are all NULL.
+A single COUNT, integer SUM, MIN or MAX can follow a grouping by exactly
+the original keys and the argument. Each distinct non-NULL value then
+contributes once. Retaining the NULL representative keeps a group alive
+even when all its arguments are NULL. COUNT returns zero there and
+SUM, MIN and MAX return NULL. Integer SUM uses the same fixed-width
+addition. Only the arm with this grouping becomes DISTINCT, so a separate
+ordinary COUNT still counts every input occurrence.
+
+The split proof also admits Decimal AVG in this shape when intermediate
+and final states match. It checks the sum and count bounds on the full
+input before deduplication. The rule excludes integral AVG because
+changing the reduction order can change its binary64 result.
 
 For each final output, exactly one arm supplies a partial and the others
 supply NULL. Every partial must be consumed exactly once. SUM of partial
@@ -1495,8 +1565,8 @@ The optional AVG input proof names groups at the original before-side
 aggregate, including the input to an intermediate aggregate. It requires
 a stable final mean for the entire multiset of leaves with each key.
 The matching arm preserves those keys and the argument through direct
-aliases. Only COUNT can remove a preceding deduplication. Consequently
-the premise applies to the reconstructed AVG, and it transfers to the
+aliases. An integral AVG must keep the original argument multiplicities.
+Consequently the premise applies to the reconstructed AVG and transfers to the
 other plan only on a matching input bag, keys, argument and type. CSV
 checks ignore unused Void markers while requiring every key, predicate
 and AVG argument to be accounted for.
