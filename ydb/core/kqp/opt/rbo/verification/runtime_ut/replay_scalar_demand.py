@@ -80,6 +80,17 @@ def clickbench_q4_inputs(count):
 
 
 def inputs(case, count):
+    if case == "outer_join_schema":
+        schema = "\n".join(f"CREATE TABLE {name} (id Int64 NOT NULL, k Int64, PRIMARY KEY (id)) "
+                           "WITH (STORE=COLUMN);" for name in ("lhs", "rhs"))
+        query = ("SELECT l.id AS a, r.id AS b FROM lhs AS l LEFT JOIN rhs AS r ON l.id = r.k "
+                 "WHERE r.id > 0 ORDER BY l.id;")
+        # A miss must never reach the output. With one inner row even the
+        # entire result is empty, so the client sees only the column types.
+        right = ", ".join(("(-1l,1l)", "(2l,1l)")[:count])
+        seed = ("UPSERT INTO lhs (id,k) VALUES (0l,0l),(1l,1l);\n"
+                f"UPSERT INTO rhs (id,k) VALUES {right};")
+        return schema, query, seed
     if case == "filtered_correlated_lookup":
         schema = "\n".join(f"CREATE TABLE {name} (id Int64 NOT NULL, k Int64, v Int64, "
                            "amount Decimal(9,3), PRIMARY KEY (id)) WITH (STORE=COLUMN);"
@@ -203,7 +214,7 @@ def replay(work, case, count, new_rbo):
             "--node-count", "1", "--stats-mode", "none", "--stats-mode", "profile", "--plan-format", "json",
             "--script-plan-file", "/dev/null", "--script-plan-file", "plan.json",
             "--script-ast-file", "/dev/null", "--script-ast-file", "program.yql",
-            "--result-file", "rows.txt", "--result-format", "full-proto",
+            "--result-file", "rows.txt", "--result-format", "full-json" if case == "outer_join_schema" else "full-proto",
         ], cwd=out, stdout=log, stderr=subprocess.STDOUT)
     log = (out / "run.log").read_text()
     if proc.returncode:
@@ -222,6 +233,9 @@ def replay(work, case, count, new_rbo):
             raise RuntimeError(f"unclassified execution failure in {out / 'run.log'}")
         return {"error": "scalar_cardinality", "status": status[1]}
     rows = (out / "rows.txt").read_text()
+    if case == "outer_join_schema":
+        response = json.loads(rows)
+        return {"columns": response["columns"], "rows": response.get("rows", [])}
     sets = re.split(r"^Result set \d+:\n", rows, flags=re.MULTILINE)
     bodies = sets[1:] if len(sets) > 1 else sets
     expected_sets = 2 if case == "q14" or case in VARIANCE_CASES else 1
@@ -242,7 +256,8 @@ def replay(work, case, count, new_rbo):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=(*DATES, *GENERATED, *SIGNED_ZERO, *COLUMN_LIMITS, "top_payload", "q58_filtered",
-                                         "membership_limit_zero", "filtered_correlated_lookup", "clickbench_q4", *VARIANCE_CASES))
+                                         "membership_limit_zero", "filtered_correlated_lookup", "outer_join_schema",
+                                         "clickbench_q4", *VARIANCE_CASES))
     parser.add_argument("--work", type=Path, required=True, help="directory for fresh run subdirectories")
     args = parser.parse_args()
     counts = (3, 4) if args.case in VARIANCE_CASES else (1, 2)
