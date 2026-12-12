@@ -260,6 +260,10 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
     else:
         code, verdict = _check(options, native_loader, native_capture_loader, bundled, comparison_scope,
                                native_observation_loader, native_context_prover)
+        if native_loader is not None and verdict["status"] in {"UNSUPPORTED", "SOLVER_ERROR"}:
+            # As in a sweep, retain the requested bound even if loading or
+            # solving failed before a bounded result could be constructed.
+            verdict["row_bound"] = options.rows
     stream = sys.stderr if verdict["status"] in {"INVALID_ARGUMENT", "UNSUPPORTED", "SOLVER_ERROR"} else sys.stdout
     print(json.dumps(verdict, sort_keys=True), file=stream)
     return code

@@ -1225,7 +1225,8 @@ class SolverTest(unittest.TestCase):
             self.assertEqual(difference["observation_source"], "native_terminal_sort")
             self.assertIn("witness", difference)
             self.assertEqual(compare(before, before, 10**18)["status"], "VERIFIED_BOUNDED")
-            self.assertEqual(compare(original.raw, before, 2)["status"], "UNSUPPORTED")
+            unsupported = compare(original.raw, before, 17)
+            self.assertEqual((unsupported["status"], unsupported["row_bound"]), ("UNSUPPORTED", 17))
             original.raw["unordered_result"] = True
             bag = compare(before, after, 2)
             self.assertEqual((bag["status"], bag["observation_kind"]), ("VERIFIED_BOUNDED", "bag"))
