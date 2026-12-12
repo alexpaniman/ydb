@@ -1,6 +1,6 @@
 """Prove expansion of a shared logical producer against its actual consumer ports."""
 
-from collections import Counter
+from collections import defaultdict
 from dataclasses import replace
 from functools import cache
 
@@ -106,7 +106,7 @@ def order_independent_groups(context, bound, work_limit):
     return stable_group
 
 
-def _copyable_nodes(context, bound, duplicates, work_limit):
+def _copyable_nodes(context, bound, families, work_limit):
     """Check both the produced values and every path that could observe a different visitation."""
     snapshot, nodes = context.snapshot, context.nodes
     inert = _order_insensitive_limits(snapshot, nodes)
@@ -116,7 +116,8 @@ def _copyable_nodes(context, bound, duplicates, work_limit):
     # comparison still use the original checks at their original sites.
     checks = {n.id for n in nodes.values() if isinstance(n, Project)
               and any(c.require_at_most_one is not None for c in n.columns)}
-    checks.difference_update(duplicates)
+    for copies in families:
+        checks.difference_update(copies)
     reductions = context
     if checks:
         values = tuple(replace(n, columns=tuple(replace(c, require_at_most_one=None) for c in n.columns))
@@ -157,14 +158,23 @@ def _copyable_nodes(context, bound, duplicates, work_limit):
                 return False
         return True
 
-    return all(repeatable(nodes[k]) and bag_observed(k) for k in duplicates)
+    # From a shared execution, replay the producer at every copy. In the
+    # reverse direction keep the exact execution of the one copy whose
+    # visitation can matter. Every other copy must produce the same bag
+    # and have only bag consumers. The parent walk propagates this choice
+    # to its inputs, so a shared dependency cannot get two different orders.
+    for copies in families:
+        if not all(repeatable(nodes[k]) for k in copies):
+            return False
+        if sum(not bag_observed(k) for k in copies) > 1:
+            return False
+    return True
 
 
 def _expanded(source, template, bound):
     """Copy source occurrences only where the other native graph has distinct uses."""
-    context = analyze_validated(source)
-    nodes, targets = context.nodes, template.snapshot.plan.node_map()
-    copies, matched, rebuilt = Counter(), {}, []
+    nodes, targets = source.snapshot.plan.node_map(), template.snapshot.plan.node_map()
+    copies, matched, rebuilt = defaultdict(list), {}, []
     # Each non-alias template operator must correspond to one source operator.
     # Limit extra matches through chains of aliases to linear work in the two DAGs.
     remaining = work_limit = 4 * (len(nodes) + len(targets) + sum(len(plan_node_inputs(n)) for n in targets.values()))
@@ -181,7 +191,7 @@ def _expanded(source, template, bound):
             new = replace(node, id=ident, input=inputs[0])
         else:
             raise _OutsideExpansion
-        copies[node.id] += 1
+        copies[node.id].append(ident)
         rebuilt.append(new)
         return ident
 
@@ -202,10 +212,13 @@ def _expanded(source, template, bound):
         return emit(node, tuple(align(a, b) for a, b in zip(left, right)))
 
     root = align(source.snapshot.plan.root, template.snapshot.plan.root)
-    duplicates = [k for k, count in copies.items() if count > 1]
-    if not duplicates or not _copyable_nodes(context, bound, duplicates, work_limit):
+    families = [ids for ids in copies.values() if len(ids) > 1]
+    if not families:
         return None
-    return ValidatedPlan(replace(source.snapshot, plan=replace(source.snapshot.plan, nodes=tuple(rebuilt), root=root)))
+    expanded = ValidatedPlan(replace(source.snapshot, plan=replace(source.snapshot.plan, nodes=tuple(rebuilt), root=root)))
+    if not _copyable_nodes(analyze_validated(expanded), bound, families, work_limit):
+        return None
+    return expanded
 
 
 def shared_subtree_observation(left, right, bound):
