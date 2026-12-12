@@ -795,6 +795,52 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertNotEqual(problem.proof_method, "single_row_bag_smt")
         self.assertEqual(solve(problem, SOLVER, 2, 3000).status, "COUNTEREXAMPLE")
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_integer_complement_preserves_unknown_and_strictness(self):
+        table = Table("items", (Column("x", "Int32", True),), ())
+        scan = Scan("s", table.name, (ScanColumn("x", "x"),), None, None)
+        args = (Expr("column", column="x"), Expr("literal", result_type="Int64", value=7, nullable=False))
+
+        def selected(test):
+            return Snapshot((table,), Plan((Filter("f", "s", test), scan), "f", ("x",), ()))
+
+        for op, inverse, wrong in (("gt", "lte", "lt"), ("gte", "lt", "lte"),
+                                   ("lt", "gte", "gt"), ("lte", "gt", "gte")):
+            before = selected(Expr("not", (Expr(op, args),)))
+            after = selected(Expr(inverse, args))
+            self.assert_agrees_with_rows(before, after, "VERIFIED_BOUNDED")
+            self.assert_agrees_with_rows(before, selected(Expr(wrong, args)), "COUNTEREXAMPLE")
+        # A default of false under NOT admits NULL rows.
+        coalesced = Expr("if_present", (Expr("gt", args), Expr("bound", depth=0),
+                         Expr("literal", result_type="Bool", value=False, nullable=False)),
+                         result_type="Bool", nullable=False)
+        self.assert_agrees_with_rows(selected(Expr("not", (coalesced,))), selected(Expr("lte", args)), "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_pure_call_self_comparison_needs_required_reflexive_results(self):
+        table = Table("items", (Column("x", "Int32", False), Column("y", "Int32", False)), ())
+        scan = Scan("s", table.name, (ScanColumn("x", "x"), ScanColumn("y", "y")), None, None)
+        after = Snapshot((table,), Plan((scan,), "s", ("x",), ()))
+        x, y = Expr("column", column="x"), Expr("column", column="y")
+
+        def check(a, b, expected):
+            keep = Filter("f", scan.id, Expr("eq", (a, b)))
+            before = replace(after, plan=replace(after.plan, nodes=(scan, keep), root=keep.id))
+            schemas = ValidatedPlan(before).schemas, ValidatedPlan(after).schemas
+            proof = proven_observation(before, after, before_evaluation=True, row_bound=10**18,
+                                       preserve_scan_order=False, schemas=schemas)
+            self.assertEqual(proof, "bag" if expected else None)
+            raw = build_logical_kernel_problem_for_tests(before, after, 2, 3000)
+            self.assertEqual(solve(raw, SOLVER, 2, 3000).status, "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
+
+        for output in ("Uint64", "String"):
+            fn = Expr("opaque", (x,), result_type=output, nullable=False, fingerprint="f")
+            check(fn, fn, True)
+            check(fn, replace(fn, fingerprint="g"), False)
+            check(fn, replace(fn, args=(y,)), False)
+            optional = replace(fn, nullable=True)
+            check(optional, optional, False)
+
     def test_integer_ranges_pushed_to_an_equal_join_column(self):
         def endpoints(kind, cutoff):
             snap = _snapshot(kind)

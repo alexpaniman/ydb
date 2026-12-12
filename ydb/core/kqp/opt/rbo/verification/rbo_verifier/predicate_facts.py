@@ -74,6 +74,16 @@ class PredicateFacts:
     coalesced: dict[int, _Coalesce] = field(default_factory=dict)
     null_tests: dict[int, _FieldPredicate] = field(default_factory=dict)
 
+    def integer_complement(self, key):
+        """SQL NOT reverses an integer comparison and preserves UNKNOWN."""
+        if key not in self.comparisons:
+            return None
+        op, args = self.comparisons[key]
+        inverse = {"lt": "gte", "lte": "gt", "gt": "lte", "gte": "lt"}.get(op.kind)
+        if inverse is None or op.null_safe or any(self.equality_types.get(a) not in INTEGER_TYPES for a in args):
+            return None
+        return replace(op, kind=inverse), args
+
     def record_test(self, key, op, args):
         if (op.kind == "if_present" and len(op.args) == 3 and op.result_type in INTEGER_TYPES
                 and op.args[1] == Expr("bound", depth=0) and op.args[2].kind == "literal"):
