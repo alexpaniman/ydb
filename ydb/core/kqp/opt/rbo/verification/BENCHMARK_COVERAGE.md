@@ -26,7 +26,7 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The rerun at `64ed1646e4a` reproduced every verdict from the four suites
+The rerun at `ba61ba7fba8` reproduced every verdict from the four suites
 below, the 2,304 generated comparisons at both bounds and all 4,302 frozen
 v1 checks. The [additional window suite](#window-rewrites) is tracked
 separately so the existing denominators stay fixed.
@@ -235,8 +235,8 @@ The [window workflow](offline/README.md#check-window-expansion) selects the
 81 SQL examples from `RunWindowFunctionsTest`. All 81 reached new RBO.
 The same native exporter as the [rule corpus](#offline-rule-coverage)
 captured all 1,041 adjacent events. The offline source digest at
-`64ed1646e4a` was
-`07aec0ebea1b32539158e64337f9e3ddd66c844feacf52826054bee3510d0d02`.
+`ba61ba7fba8` was
+`16451e1c673f5c9e429d9f812e97472bcd85c18a8c0b0050e563c0862b7d63e1`.
 These runs used Z3 4.16.0 and 45 seconds per solver check, with no added
 input assumptions.
 
@@ -244,7 +244,7 @@ input assumptions.
 |---|---:|---:|---:|---:|
 | Before window replay, 2 | 9 / 81 | 194 / 655 | 90 / 263 | 107 / 386 |
 | Current, 2 | 81 / 81 | 655 / 655 | 263 / 263 | 366 / 386 |
-| Current, 10¹⁸ | 71 / 81 | 637 / 655 | 245 / 263 | 362 / 386 |
+| Current, 10¹⁸ | 71 / 81 | 645 / 655 | 253 / 263 | 362 / 386 |
 
 At two rows, 438 logical proofs replayed a common window pipeline and
 23 proved [whole-partition expansion](TRUSTED_CORE.md#whole-partition-expansion).
@@ -252,14 +252,18 @@ The remaining 194 used existing methods. All 20 later gaps were unsupported.
 Thirteen involved unstaged joins, five involved Window 45 after join planning
 and two involved the checked `Unwrap` in Window 74.
 
-At 10¹⁸ rows the changed subset missed the 95% target. The 18 logical
-gaps cover ten queries. Integer AVG can round differently in 03, 53, 58,
-59, 72, 73 and 74. Decimal headroom limits 19 and 80. The constant
-Interval sum in 75 can overflow. In eight of those queries the separate
-replication rewrite also required more explicit rows than the budget
-allowed. Rechecking those 18 pairs proved both logical gaps in each of
-19 and 80 through 10¹³ rows and the expansion in 75 through 4,291,747,199
-rows. One additional row exceeded the respective arithmetic checks.
+Both bounds meet the 95% target on all logical comparisons and on changed
+plans. At 10¹⁸ rows the [shared subtree proof](rbo_verifier/shared_subtrees.py)
+preserves the input order seen by one reduction when the other copy feeds
+only bag consumers. This resolves eight replication rewrites even though
+the preceding expansions still have arithmetic limits.
+
+The ten remaining logical gaps are whole-partition expansions. Integer
+AVG can round differently in 03, 53, 58, 59, 72, 73 and 74. Decimal
+headroom limits 19 and 80. The constant Interval sum in 75 can overflow.
+Rechecking these pairs proved the expansions in 19 and 80 through 10¹³
+rows and the expansion in 75 through 4,291,747,199 rows.
+One additional row exceeded the respective arithmetic checks.
 These are sufficient bounds. The unresolved cases remain inconclusive.
 
 ### Later roots without an adjacent capture
