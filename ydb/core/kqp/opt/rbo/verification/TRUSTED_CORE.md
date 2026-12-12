@@ -118,8 +118,15 @@ solver paths in [outcomes.py](rbo_verifier/outcomes.py).
   enabled pair agrees. The verifier can split those three checks.
 * When both have choices, that test is sufficient. Every check must return
   UNSAT. Otherwise the ordinary model falls back to exact containment under
-  the remaining deadline. The separate binary64 abstraction retains its
-  stronger all-schedules requirement throughout.
+  the remaining deadline. The explicit binary64 row comparison retains
+  its stronger all-schedules requirement throughout.
+
+A structural proof can use a bijection of choices. The [pair builder](rbo_verifier/verify.py)
+records when a proof method or a common terminal sort supplies this step.
+For binary64 inputs, the [reported obligation](contracts/THEOREM.md#reading-a-binary64-verdict)
+then promises outcome equality. Even when the residual formula is UNSAT,
+the independent-schedule claim would require a separate check on the
+original roots. The same restriction applies when composing proof chains.
 
 The evaluator checks choice ranges and disjointness between sides before
 comparison. For up to two binary choices, the verifier can check the joint

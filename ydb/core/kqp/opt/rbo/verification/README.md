@@ -6,11 +6,17 @@ logical plan, or check Initial against the routed Final StageGraph. A proof
 covers every input within the stated bounds and model assumptions. The
 exporter and every encoding strategy are part of the trusted path.
 
-The default checks exact equality of modeled outcome languages. The explicit
-`binary64_uf_universal_v1` mode instead proves the stronger sufficient condition
-that every enabled initial/final schedule pair agrees under shared primitive
-floating-point abstractions. Its `SAT` result is `UNKNOWN`, never a concrete
-counterexample. See the [theorem](contracts/THEOREM.md) and the single
+The default checks equality of the sets of possible outcomes. For binary64
+arithmetic, look at the fields in a successful verdict.
+
+| Verdict field | What the proof establishes |
+|---|---|
+| `proof_obligation: "outcome_language_equality"` | Both plans allow the same outcomes. A structural proof may match visit orders or sort peers. `input_semantic_mode` records the arithmetic model. |
+| `semantic_mode: "binary64_uf_universal_v1"` | Every enabled pair of independent schedules agrees under the shared primitive floating-point abstractions. |
+
+Use [explicit rows](#cross-check-a-structural-proof-with-z3) to request
+the second check on a binary64 pair. A satisfiable abstract mismatch
+returns `UNKNOWN`. See the [theorem](contracts/THEOREM.md) and the
 [assumptions card](contracts/EXTERNAL_ASSUMPTIONS.md) for the precise boundary.
 
 For a code review, start with [how a verdict is justified](TRUSTED_CORE.md#review-a-logical-proof).

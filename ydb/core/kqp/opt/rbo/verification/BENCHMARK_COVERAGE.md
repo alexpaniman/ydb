@@ -27,12 +27,14 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`5ebbd6e5450` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`1fcaaec517e` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`a8fb00706e0eff524efa0ce8d5fbc2a3e4570637c9347b66fcf5c7d919287085`.
+`bcd3af0e205ed6e82a85f1b6ba701126bf5a99f4365e1e9ae73700f60305c298`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
-bytes, including metadata. Bounds apply per base table.
+bytes, including metadata. Bounds apply per base table. Proof counts
+refer to equivalence of possible observations. For binary64 inputs,
+see [which obligation a verdict establishes](contracts/THEOREM.md#reading-a-binary64-verdict).
 
 | Captured logical comparisons | All proved at 2 rows (inputs) | Proofs at 2 rows | Changed proofs at 2 rows | Proofs at 10¹⁸ rows | Changed proofs at 10¹⁸ rows |
 |---|---:|---:|---:|---:|---:|
@@ -133,9 +135,9 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.519 s | 0.895 s |
-| Adjacent, 10¹⁸ rows | 18 | 0.467 s | 0.887 s |
-| Generated, 2 rows | 24 | 0.421 s | 0.577 s |
+| Adjacent, 2 rows | 20 | 0.467 s | 0.798 s |
+| Adjacent, 10¹⁸ rows | 18 | 0.417 s | 0.838 s |
+| Generated, 2 rows | 24 | 0.370 s | 0.522 s |
 
 The sweeps ran alongside other tests and compilation. The process times
 include Python startup and exclude capture, one-time cache preparation
@@ -150,6 +152,36 @@ This sample measures cases affected by the new rules. Timings depend
 on the machine and concurrent work.
 
 ### Checking the original plans with explicit rows
+
+At `5ebbd6e5450` the two-row audit also compared every captured pair
+in the three sets below. It kept the original archive hashes and used
+a 10-second solver deadline. For adjacent and generated inputs, all
+22 comparisons that exhausted the solver deadline proved on a repeat
+with 60 seconds. The table includes those repeats.
+
+| Corpus | Fast proofs | Also proved with explicit rows | Inconclusive cross-checks of fast proofs | Conflicting witnesses |
+|---|---:|---:|---:|---:|
+| Adjacent logical | 2,087 | 2,031 | 56 | 0 |
+| Generated logical | 2,144 | 2,144 | 0 | 0 |
+| Frozen intermediate | 878 | 593 | 285 | 0 |
+
+Of the 56 adjacent cross-checks left open, 28 involve abstract
+binary64 operations in sample deviation, 21 involve scalar cardinality
+and seven involve a required unwrap. The structural proofs can compare
+identical operators or discharge a condition that the general encoding
+leaves open. On the frozen set 228 comparisons ran out of solver time
+and two hit the 30-second construction deadline. The other 55 reached
+model exclusions or abstractions. The audit also reproduced all three
+known counterexamples and all 64 generated schema mismatches.
+
+The audit exposed a reporting problem. An identical AVG can have the
+same set of outcomes on both sides and still yield different rounded
+means on independently chosen schedules. Since `1fcaaec517e`, a
+structural proof on binary64 inputs names its outcome equality
+obligation. Read older receipts with that distinction in mind. The
+rerun updated the explanation on 318 of the 4,302 release records
+and six proofs under additional input restrictions. All other verdict
+fields, including the witnesses and proof methods, matched.
 
 The [explicit row check](README.md#cross-check-a-structural-proof-with-z3)
 retains the original terminal sorts. It verified all 18 comparisons
