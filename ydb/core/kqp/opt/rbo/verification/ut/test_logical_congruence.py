@@ -138,7 +138,13 @@ def split_distinct_pair(grouped, average=False, required_value=False, source_typ
     scan = Scan("scan", "t", tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None)
     counting = distinct == "count"
     first_type = "Uint64" if counting else argument_type
-    state = AverageStateType(decimal.sum_type(argument_type), "Uint64", True) if distinct == "avg" else None
+    state = None
+    integral_distinct = distinct == "avg" and argument_type == "Int64"
+    if integral_distinct:
+        first_type = "Double"
+        state = AverageStateType("Double", "Uint64", True, "integral_double_v1", argument_type, 2)
+    elif distinct == "avg":
+        state = AverageStateType(decimal.sum_type(argument_type), "Uint64", True)
     first = AggregateTrait("x", distinct, "n", first_type, not counting, True, False, state)
     stat = AggregateTrait("v", "sum", "m", "Int64", not grouped, False, False)
     if average:
@@ -146,7 +152,7 @@ def split_distinct_pair(grouped, average=False, required_value=False, source_typ
         stat = replace(stat, function="avg", output_type="Double", state=state)
     group = Aggregate("group", scan.id, keys, (first, stat), "undefined", False)
     before = Snapshot((table,), Plan((scan, group), group.id, keys + ("n", "m"), ()),
-                      semantic_mode=BINARY64_SEMANTIC_MODE if average else None)
+                      semantic_mode=BINARY64_SEMANTIC_MODE if average or integral_distinct else None)
 
     def alias(field, output=None):
         return Projection(output or field, Expr("column", column=field))
@@ -186,6 +192,56 @@ def split_distinct_pair(grouped, average=False, required_value=False, source_typ
 
 
 class LogicalCongruenceTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_split_distinct_integral_average_requires_order_independent_mean(self):
+        for grouped in (False, True):
+            before, after = split_distinct_pair(grouped, distinct="avg")
+            pair = ValidatedPlan(before), ValidatedPlan(after)
+            self.assertEqual(split_aggregate_observation(*pair, 2), "bag")
+            explicit = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
+            self.assertEqual(solve(explicit, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+            self.assertIsNone(split_aggregate_observation(*pair, 3))
+            # One copy per distinct source integer gives a triangular sum
+            # below 2**53 even when the table contains many duplicates.
+            limited = TableRowBounds(10**18, {}, integer_ranges={("t", "x"): (0, 100_000_000)})
+            self.assertEqual(split_aggregate_observation(*pair, limited), "bag")
+            for a, b, node, source in ((before, after, "group", "scan"), (after, before, "left", "a")):
+                self.assertTrue(average_probe.applicable(a, b, 3))
+                expected = {"node": node, "input": source, "keys": ["k"] if grouped else [],
+                            "argument": "x", "type": "Int64", "distinct": True}
+                self.assertEqual(verify_logical_aggregate_inputs(a, b, before, 10**18)[:2], (True, [expected]))
+                probe = average_probe.prepare(a, b, before, 3, 5000)
+                report = average_probe.check(probe, SOLVER, 3, 5000)
+                self.assertEqual(report["status"], "UNKNOWN")
+                example = report["rounding_example"]
+                self.assertEqual(example["group"], dict(expected, function="avg"))
+                self.assertEqual(example["counts"], [[1, 1], [5, 1], [1 << 53, 1]])
+                self.assertEqual(len({r["mean_hex"] for r in example["reductions"]}), 2)
+
+    def test_split_distinct_average_needs_the_same_multiplicity_and_full_read(self):
+        before, after = split_distinct_pair(True, distinct="avg")
+        nodes = after.plan.node_map()
+        del nodes["a"]
+        nodes["pairs"] = replace(nodes["pairs"], input="scan")
+
+        def proof(initial):
+            split = replace(after, plan=replace(after.plan, nodes=tuple(nodes.values())))
+            return verify_logical_aggregate_inputs(initial, split, initial, 10**18)[0]
+
+        self.assertTrue(proof(before))
+        group = before.plan.node_map()["group"]
+        first, second = group.aggregates
+        ordinary = replace(group, aggregates=(replace(first, distinct=False), second))
+        self.assertFalse(proof(replace(before, plan=replace(before.plan, nodes=(nodes["scan"], ordinary)))))
+        nodes["pairs"] = replace(nodes["pairs"], input="copy")
+        nodes["copy"] = replace(nodes["scan"], id="copy")
+        self.assertTrue(proof(before))
+        # A private scan that calls another stored column "x" changes the
+        # values. Checking only the aliases would accept this rewrite.
+        columns = (ScanColumn("k", "x"), ScanColumn("x", "k"), ScanColumn("v", "v"))
+        nodes["copy"] = replace(nodes["copy"], columns=columns)
+        self.assertFalse(proof(before))
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_split_distinct_decimal_average_requires_sum_and_count_headroom(self):
         before, after = split_distinct_pair(False, distinct="avg", argument_type="Decimal(12,2)")

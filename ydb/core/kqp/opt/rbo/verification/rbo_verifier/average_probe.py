@@ -7,6 +7,7 @@ nor two different arithmetic reductions establish plan inequivalence.
 from dataclasses import dataclass, replace
 
 from . import smt, verify
+from .aggregate_inputs import fold_argument_deduplication
 from .bounds import KeyRowBound, RowBound, TableRowBounds, bound_json, table_rows
 from .bundle import verify_logical_aggregate_inputs
 from .integral_average import group_profile, integral_average_input
@@ -22,17 +23,22 @@ from .types import INTEGER_TYPES, STRING_TYPES, integer_bounds
 # The first positive integer whose five-copy sums can round to
 # different means under (4 + 1) and (3 + 2) partial reductions.
 _REPEATED_VALUE = (1 << 54) // 5 + 3
+# At 2**53, adding 5 then 1 rounds both additions down to the
+# same even significand. Adding 1 + 5 first preserves all six units.
+_DISTINCT_VALUES = (1, 5, 1 << 53)
 
 
 def applicable(before, after, bound):
     rows = bound if isinstance(bound, int) else bound.default
 
     def candidate(group, trait):
-        if not integral_average_input(trait):
+        if not integral_average_input(trait, allow_distinct=True):
             return False
         block = _block_size(trait.state.source_type)
         if not block:  # Int64 and Uint64 use the small SMT probe.
-            return group.phase == "undefined"
+            if group.phase == "undefined":
+                return True
+            return fold_argument_deduplication(group, before.plan.node_map()) is not group
         return rows >= block + 2
 
     return (isinstance(before, Snapshot) and isinstance(after, Snapshot)
@@ -290,7 +296,13 @@ def prepare(before, after, observation, bound, timeout_ms):
             matching = [smt.and_(m, smt.eq(cell.value, literal)) for m, cell in zip(members, cells)]
         return smt.add(*(smt.ite(m, smt.ONE, smt.ZERO) for m in matching))
 
-    if repeated:
+    if target.get("distinct"):
+        # Require exactly these three non-NULL input rows. The reported
+        # histogram then also describes the leaves after deduplication.
+        four = None
+        histogram = smt.and_(smt.eq(copies(), smt.int_value(len(_DISTINCT_VALUES))),
+                             *(smt.eq(copies(value), smt.ONE) for value in _DISTINCT_VALUES))
+    elif repeated:
         # Every member shares the representative's value by group equality.
         four = None
         histogram = smt.and_(smt.eq(cells[0].value, smt.int_value(_REPEATED_VALUE)),
@@ -330,7 +342,9 @@ def check(probe, solver, bound, timeout_ms):
         extra_values=() if probe.four is None else (probe.four,))
     if answer.status != "sat":
         return None
-    if probe.four is None:
+    if probe.group.get("distinct"):
+        runs = [[value, 1] for value in _DISTINCT_VALUES]
+    elif probe.four is None:
         runs = [[_REPEATED_VALUE, 5]]
     else:
         four = verify.term_value(probe.four, answer.values)

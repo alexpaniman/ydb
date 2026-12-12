@@ -16,6 +16,7 @@ from math import prod
 from . import decimal, smt
 from .output_contract import without_optional_lift
 from .predicate_facts import PredicateFacts
+from .aggregate_inputs import fold_argument_deduplication, moment_kind
 from .aggregate_stability import (
     AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, power_of_two_divisor, stable_aggregate,
 )
@@ -219,36 +220,6 @@ def _padded_column(expr):
     return expr if expr.kind in {"column", "null"} else None
 
 
-def _before_deduplication(node, nodes):
-    """Recognize a single reduction over exactly (group keys, argument).
-
-    The inner group emits one representative per value, including NULL.
-    Each admitted reduction ignores that NULL but retains the enclosing
-    group. SUM uses the same fixed-width addition on both sides.
-    """
-    if node.distinct_all or len(node.aggregates) != 1:
-        return node
-    trait, = node.aggregates
-    if trait.distinct or trait.unwrap:
-        return node
-    if trait.function == "avg":
-        # Only the split proof can consume this state. It rechecks the
-        # accumulator and count bounds on the full pre-deduplication bag.
-        if node.phase != "intermediate" or trait.state is None or trait.state.kind != "decimal":
-            return node
-    elif trait.state is not None:
-        return node
-    elif trait.function != "count" and (
-        trait.function not in {"sum", "min", "max"} or trait.output_type not in INTEGER_TYPES
-    ):
-        return node
-    inner = nodes[node.input]
-    if (isinstance(inner, Aggregate) and inner.phase == "undefined" and not inner.distinct_all
-            and not inner.aggregates and set(inner.keys) == set(node.keys) | {trait.input}):
-        return replace(node, input=inner.input, aggregates=(replace(trait, distinct=True),))
-    return node
-
-
 def _share_full_scans(snapshot, schemas):
     """Expose the underlying row of independently pruned reads to the partition lookup."""
     reads = defaultdict(list)
@@ -332,7 +303,7 @@ def _single_scan_aggregate(nodes):
     aggregates = [node for node in nodes.values() if isinstance(node, Aggregate)]
     return len(aggregates) == 1 or (
         len(aggregates) == 2
-        and any(_before_deduplication(node, nodes) is not node for node in aggregates)
+        and any(fold_argument_deduplication(node, nodes) is not node for node in aggregates)
     )
 
 
@@ -1718,7 +1689,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                                    if schemas[node.id][name].type in INTEGER_TYPES})
         elif isinstance(node, Aggregate) and node.phase in {"undefined", "final"}:
             if fold_distinct and node.phase == "undefined":
-                node = _before_deduplication(node, nodes)
+                node = fold_argument_deduplication(node, nodes)
             counts_rows = (before_evaluation and schemas is not None and not node.keys and not node.distinct_all
                            and node.aggregates and all(t.function == "count" and not t.distinct and not t.unwrap and t.state is None
                                                        and not schemas[node.input][t.input].nullable for t in node.aggregates))
@@ -1773,9 +1744,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             if initial_group_limit is not None:
                                 group_limits[shape] = initial_group_limit
                             if record_moment_inputs and snapshot.semantic_mode is not None:
-                                moment_inputs.update((shape, source.columns[t.input], t.function, t.state.source_type)
-                                                     for t in node.aggregates if integral_average_input(t)
-                                                     or include_deviation and integral_deviation_input(t))
+                                for trait in node.aggregates:
+                                    kind = moment_kind(trait, include_deviation)
+                                    if kind is not None:
+                                        moment_inputs.add((shape, source.columns[trait.input], kind))
                     # The other endpoint needs the identical bag *and* keys,
                     # including predicates, aliases and repeated occurrences.
                     assumed_maximum = group_limits.get(shape) if group_limits is not None else None
@@ -1795,8 +1767,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         continue
                     if scheduled and (integral_average_input(t) or integral_deviation_input(t)):
                         continue
-                    if (moment_inputs is not None and (integral_average_input(t) or include_deviation and integral_deviation_input(t))
-                            and (shape, value, t.function, t.state.source_type) in moment_inputs):
+                    if moment_inputs is not None and (shape, value, moment_kind(t, include_deviation)) in moment_inputs:
                         continue
                     magnitude = integral_magnitudes.get(value)
                     divisor = max(integral_divisors.get(value, 1), divisors.get(value, 1))
@@ -1843,10 +1814,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             {"binary64_variance_v1", "integral_double_v1"}):
                         raise _OutsideAlgebra
                     if (t.function == "avg" and t.state.kind == "integral_double_v1" and not t.unwrap
-                            and not t.distinct and units is not None and converted is None):
-                        # Fix the group keys and argument together. A key on a
-                        # joined table can still be duplicated by the other side.
-                        per_value = joined_row_bound(source, keys | {value}, nonnull=(value,))
+                            and units is not None and converted is None):
+                        # DISTINCT keeps one occurrence of each source integer
+                        # before conversion. Different integers can still round
+                        # to the same Double and must contribute separately.
+                        per_value = 1 if t.distinct else joined_row_bound(source, keys | {value}, nonnull=(value,))
                         maximum = source.max_rows if group_maximum is None else group_maximum
                         choices = integer_choices(value, source.predicates)
                         if choices is not None and snapshot.semantic_mode is not None:

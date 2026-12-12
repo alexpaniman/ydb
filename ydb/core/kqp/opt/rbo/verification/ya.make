@@ -4,6 +4,7 @@ PY_SRCS(
     rbo_verifier/__init__.py
     rbo_verifier/__main__.py
     rbo_verifier/aggregate.py
+    rbo_verifier/aggregate_inputs.py
     rbo_verifier/aggregate_stability.py
     rbo_verifier/analysis.py
     rbo_verifier/average_probe.py
