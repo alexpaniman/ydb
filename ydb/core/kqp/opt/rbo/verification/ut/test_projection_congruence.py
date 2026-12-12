@@ -11,6 +11,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     UnionAll, UnionInput, VarianceStateType, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import common_result_maps, projected_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order import logical_terminal
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
@@ -135,22 +136,27 @@ class ProjectionCongruenceTest(unittest.TestCase):
         check(replace(late, plan=replace(late.plan, subplans=(sub,))),
               replace(early, plan=replace(early.plan, subplans=(sub,))), False)
 
-    def test_global_prefix_covers_private_union_arm_prefixes(self):
+    def _union_prefix_plans(self, output):
         key, value = Column("key", "Uint64", True), Column("value", "Uint64", False)
         tables = tuple(Table(name, (key, value), ()) for name in ("left", "right"))
         left, right = tuple(Scan(name, name, (ScanColumn("value", name + ".v"), ScanColumn("key", name + ".k")), None, None)
                             for name in ("left", "right"))
         union = UnionAll("u", (UnionInput(left.id, ("left.v", "left.k")), UnionInput(right.id, ("right.v", "right.k"))),
                          ("v", "k"), False)
-        full = Sort("sorted", union.id, (SortOrder("k", True, True),), None, "undefined")
         one = literal("Uint64", 1)
-        take = Limit("take", full.id, one, None, "undefined")
-        top = replace(full, id="top", limit=one)
+        top = Sort("top", union.id, (SortOrder("k", True, True),), one, "undefined")
         local = Sort("local", right.id, (SortOrder("right.k", True, True),), one, "undefined")
         limited = replace(union, inputs=(union.inputs[0], replace(union.inputs[1], node=local.id)))
 
         def snapshot(*tail):
-            return Snapshot(tables, Plan((left, right, *tail), tail[-1].id, ("v",), ()))
+            return Snapshot(tables, Plan((left, right, *tail), tail[-1].id, output, ()))
+
+        return snapshot, union, top, local, limited
+
+    def test_global_prefix_covers_private_union_arm_prefixes(self):
+        snapshot, union, top, local, limited = self._union_prefix_plans(("v",))
+        full = replace(top, id="sorted", limit=None)
+        take = Limit("take", full.id, top.limit, None, "undefined")
 
         def check(before, after, matches, *, raw=True):
             observation = projected_observation(ValidatedPlan(before), ValidatedPlan(after),
@@ -176,7 +182,7 @@ class ProjectionCongruenceTest(unittest.TestCase):
             return UnionAll("both", (UnionInput(root, ("v",)), UnionInput(source, (field,))), ("v",), False)
 
         # A second consumer can observe the discarded rows of the local top or union.
-        check(snapshot(union, full, take, extra(take.id, right.id, "right.v")),
+        check(snapshot(union, full, take, extra(take.id, local.input, "right.v")),
               snapshot(local, limited, top, extra(top.id, local.id, "right.v")), False)
         check(snapshot(union, full, take, extra(take.id, union.id, "v")),
               snapshot(local, limited, top, extra(top.id, union.id, "v")), False)
@@ -185,6 +191,35 @@ class ProjectionCongruenceTest(unittest.TestCase):
         both_right = replace(union, inputs=(*union.inputs, union.inputs[1]))
         reused = replace(limited, inputs=(*limited.inputs, limited.inputs[1]))
         check(snapshot(both_right, full, take), snapshot(local, reused, top), False, raw=False)
+
+    def test_terminal_bag_proof_removes_only_matching_private_arm_prefixes(self):
+        snapshot, union, top, local, limited = self._union_prefix_plans(("v", "k"))
+        original = snapshot(union, top)
+        bound = TableRowBounds(2, {"left": 0})
+        for arm in (local, replace(local, limit=literal("Uint64", 3))):
+            candidate = snapshot(arm, limited, top)
+            problem = build_transformation_pair_problem(original, candidate, 10**18, observation_snapshot=original)
+            self.assertEqual((problem.proof_method, problem.observation_kind), ("logical_bag_congruence", "sequence"))
+            if SOLVER:
+                raw = build_logical_kernel_problem_for_tests(original, candidate, bound, 20000)
+                self.assertEqual(solve(raw, SOLVER, bound, 20000).status, "VERIFIED_BOUNDED")
+
+        for arm in (replace(local, limit=literal("Uint64", 0)),
+                    replace(local, order=(SortOrder("right.k", False, True),)),
+                    replace(local, order=(SortOrder("right.k", True, False),))):
+            with self.subTest(arm=arm):
+                candidate = snapshot(arm, limited, top)
+                problem = build_transformation_pair_problem(original, candidate, bound, 20000, observation_snapshot=original)
+                self.assertIsNone(problem.proof_method)
+                if SOLVER:
+                    self.assertEqual(solve(problem, SOLVER, bound, 20000).status, "COUNTEREXAMPLE")
+
+        # A second port reads the same choice. A nested top has its own cutoff.
+        reused = replace(limited, inputs=(*limited.inputs, limited.inputs[1]))
+        for plan in (snapshot(local, reused, top),
+                     snapshot(local, limited, top, replace(top, id="outer", input=top.id))):
+            bag = logical_terminal(ValidatedPlan(plan)).bag
+            self.assertIsInstance(bag.snapshot.plan.node_map()[local.id], Sort)
 
     def test_checked_field_demand_is_paired_at_the_original_site(self):
         s = self.scan

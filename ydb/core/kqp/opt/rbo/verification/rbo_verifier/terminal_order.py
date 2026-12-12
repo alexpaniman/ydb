@@ -252,7 +252,7 @@ def logical_terminal(validated: ValidatedPlan) -> LogicalTerminal | None:
     All pre-sort effects remain in the model. Only direct projections may
     follow the sort, and no subplan may observe a replaced node.
     """
-    from .ir import Limit, plan_node_inputs
+    from .ir import Limit, UnionAll, plan_node_inputs
 
     snap = validated.snapshot
     if snap.stage_graph is not None:
@@ -321,6 +321,13 @@ def logical_terminal(validated: ValidatedPlan) -> LogicalTerminal | None:
                 or not is_ordered_type(info.type) or name not in sources):
             return None
         signature.append((sources.index(name), key.ascending, key.nulls_first))
+    if current.limit is not None and isinstance(nodes[current.input], UnionAll):
+        # Compare the full input bags under this terminal top K. A private
+        # arm sorted on the same keys can supply every eligible global prefix.
+        # Keep nested top K operators, whose discarded rows can still matter
+        # to a different sort or filter between them and the terminal.
+        from .projection_congruence import private_union_prefixes
+        replaced.extend(nodes[key] for key in private_union_prefixes(snap.plan, nodes, terminal=current))
     updates = {n.id: Project(n.id, n.input, tuple(
         Projection(name, Expr("column", column=name)) for name in validated.schemas[n.input]
     ), ordered=False) for n in replaced}
