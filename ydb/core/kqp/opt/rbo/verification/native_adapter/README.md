@@ -395,7 +395,8 @@ can bound the DISTINCT month lookup in [TPC-DS Q6](../BENCHMARK_COVERAGE.md#suff
 Use `--determines` only when the data satisfies the stated dependency.
 
 For logical pairs above two rows, `guard_example` can show an input on
-which a scalar cardinality check can fail. The nested `sample_bounds`
+which a scalar cardinality check can fail. The search first tries at most
+two rows across all tables together. The nested `sample_bounds`
 and `witness` describe that input. The conditional proof still covers
 the requested `row_bound`. The example does not establish that the plans
 behave differently. To investigate when the plans demand the value, use
@@ -670,13 +671,23 @@ python3 -m native_adapter find-scalar-input before.json after.json \
 
 The diagnostic searches for one database where changing **when** to check
 a scalar changes **whether the plans agree** on success versus error.
-It models two ways to evaluate a checked, ungrouped COUNT/MIN lookup.
+It models two ways to evaluate a checked COUNT/MIN lookup.
 
 * `producer` checks the count when the lookup produces its result.
 * `consumer` checks it when an input row reaches a filter that uses the
   value, or both inputs to an inner join that tests it have rows. A leading
   two-valued, independent `IN` can filter rows before the comparison. A
   copied value that nobody reads never triggers the check under this model.
+
+For a grouped lookup, the checker follows the count through a left join
+to a comparison or a direct output projection. Producer timing checks
+all groups. Consumer timing checks only the groups matched at that site.
+For example, if the probe requests key 1 once and key 2 has two lookup
+rows, checking key 1 cannot raise the error for key 2. A grouped guard
+reports `has_consumer_input` for any matched group and
+`failing_group_consumed` for a matched group with an excessive count.
+The [replay cases](../runtime_ut/README.md#correlated-lookup-for-a-discarded-key)
+include both empty and filtered probes.
 
 Both hypotheses retain other modeled errors and the original scalar
 subplans. The diagnostic only considers error behavior. It makes no claim
@@ -689,8 +700,9 @@ about the values or order of successful results.
   from the same SMT model. The candidate can guide a replay. Establishing
   the engine's behavior requires evidence of which checks it executes.
 * `NO_GUARD` means neither logical plan contains a checked scalar projection.
-* `NO_CANDIDATE` means either cardinality bounds prevent every check from
-  failing or the complete bounded search ruled out a change in agreement.
+* `NO_CANDIDATE` means cardinality bounds prevent every failure, a
+  structural proof shows every failing group must be used, or a complete
+  bounded search ruled out a change in agreement.
   Both plans could still disagree under **both** hypotheses.
 * `UNKNOWN` gives the reason the search could not decide. For example, a
   streaming limit, a computed use of the checked value, or a solver timeout
@@ -721,6 +733,22 @@ The first command proves equivalence under consumer timing. The second
 finds two qualifying dates and no sales. The old filter has no input and
 the new producer raises an error. For a whole logical result, use the
 Initial archive as both the first argument and `--observation`.
+
+For a generated example, use the directory for `stage.00-scalar-13.sql.r0`
+under `stages/cases` as `pair`. The first file is also the Initial plan.
+
+```bash
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/before.json")
+python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000
+python3 -m native_adapter find-scalar-input "${plans[@]}" --solver "$z3" --rows 2
+python3 -m native_adapter verify-scalar-timing "${plans[@]}" --solver "$z3" --rows 2 --timing producer
+python3 -m native_adapter verify-scalar-timing "${plans[@]}" --solver "$z3" --rows 2 --timing consumer
+```
+
+The ordinary check stays `UNKNOWN` and includes a small guard example.
+The diagnostic finds an empty outer table and two inner rows with one
+key. Producer timing gives a conditional counterexample. Consumer timing
+proves this projection equivalent within the bound.
 
 | Exit | Status | What to inspect |
 |---:|---|---|
