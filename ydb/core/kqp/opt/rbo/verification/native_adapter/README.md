@@ -122,6 +122,13 @@ to each arm gives local choices that retain the entire global prefix. This
 deduction requires a single use of the union and each truncated arm and
 currently applies to plans without subquery or lateral invocations.
 
+For a union sorted on all visible fields, `logical_bag_congruence` can
+also check completed integral AVG values in binary64 order. It checks
+the full bags under matching top K operations, including the stability
+of each mean. When stability is the remaining obligation,
+`verify-avg-inputs` lists the groups that need it. See the
+[TPC-DS Q22 example](../BENCHMARK_COVERAGE.md#ordered-averages-in-tpc-ds-q22).
+
 The `logical_subquery_group_congruence` proof compares the full typed bag
 returned by an IN/EXISTS filter with a semijoin or antijoin. It follows
 every use of that bag through rowwise operations and grouping. Each path

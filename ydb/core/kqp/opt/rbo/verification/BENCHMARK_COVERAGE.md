@@ -106,8 +106,9 @@ since `aa961a36af2` at each bound. These runs allowed 60 seconds each
 for construction and solving, 240 seconds wall time and scalar witness
 search. At three rows, nine cases reached integral AVG rounding exclusions
 and four reached scalar cardinality guards. At ten rows there were fifteen
-AVG exclusions and four scalar guards. All 886 comparisons now fit within
-the construction limits at both bounds.
+AVG exclusions and four scalar guards. Each inconclusive case at these
+two bounds has a replayed example of the arithmetic or scalar condition.
+All 886 comparisons now fit within the construction limits at both bounds.
 
 Q58 also proves from Initial to the last logical plan, without a calendar
 constraint or intermediate captures. Its proof covers the original
@@ -194,6 +195,36 @@ hit the 16,384-pair construction limit. It now reports a rounding example.
 The rerun added 13 examples across bounds and slots. Replaying all 61 AVG
 examples on both original plans reproduced the reported histograms and
 the two distinct means in every case.
+
+### Ordered averages in TPC-DS Q22
+
+Verifier `1bac68be300` proves Initial against the last logical plan at
+two rows without intermediate captures. It compares all five UNION ALL
+arms below the ordered top 100. At three rows the values 1, 1 and 2⁵³
+already allow two different rounded sums. The verdict is `UNKNOWN`.
+The example shows why the arithmetic argument stops there. It leaves
+open which reduction orders the two plans can choose.
+
+Filter pushdown, shared subtree expansion and the whole logical result
+prove at 10¹⁸ rows conditional on the five reported AVG inputs. All
+three also prove at 10¹² rows under the explicit quantity range below.
+The unrestricted benchmark totals above exclude these conditional runs.
+
+```bash
+pair="$corpus/cases/tpcds-q22-r0-s0-expand-shared-subtrees"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
+python3 -m native_adapter verify-avg-inputs "${plans[@]}" --rows 1000000000000000000
+python3 -m native_adapter verify "${plans[@]}" --solver "$solver" --rows 1000000000000 \
+  --integer-range /Root/test/ds/inventory.inv_quantity_on_hand=0..1000
+```
+
+In one run per revision, shared subtree expansion at ten rows went
+from 14.26 seconds and 199 MiB at `4faf72773d9` to 1.64 seconds and
+72 MiB. The rerun added five rounding examples across bounds and slots.
+All 66 examples reproduced the recorded histograms on both plans and
+the two distinct means. Both structural checks declined all 72 mutations
+of the final logical plan that reversed a key, changed NULL placement,
+removed the leading key or lowered a limit from 100 to 99.
 
 ### Join bounds and shared inputs at 10¹⁸ rows
 
