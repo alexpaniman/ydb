@@ -126,6 +126,7 @@ checks that both forms agree even when choices constrain each other.
 | Remove a dependent join domain | [The lookup proof](rbo_verifier/dependent_domain.py) traces every probe field to the same input row that supplies the distinct keys. Each right-hand group or window must retain those keys. The full algebra must discharge guards even for extra keys. | [Drop DISTINCT, change the probe, mix groups or expose another consumer](ut/test_dependent_domain.py). |
 | Reconstruct DISTINCT | [Split aggregates](#logical-aggregates-split-across-union-all) require exactly the group keys and argument in the deduplication. Retain groups with only NULL arguments. Other arms keep their own multiplicities. | [Add a grouping key, unwrap an optional result or exceed the Decimal accumulator bound](ut/test_logical_congruence.py). |
 | Report a mandatory scalar error | A checked lookup must fail in every successful execution of the demanded probe. An unused failing group can remain timing-dependent. | [Remove the probe or change its filter](native_adapter/tests/test_scalar_demand.py). |
+| Inline a scalar by key | [Compare both bags](rbo_verifier/keyed_scalar.py) of successful results and of counts before any consumer filter. An unconditional proof must cover every produced group. | [Remove the domain, skip a NULL key or count the nullable payload](native_adapter/tests/test_keyed_scalar.py). |
 | Evaluate literal DyNumber equality | [Native contracts](native_adapter/contracts.py) admit only two direct casts of signed or unsigned decimal text with at most 38 digits and no exponent. | [Change sign or scale, exceed precision, or supply malformed text](native_adapter/tests/test_contracts.py). Outside the rule equality remains abstract. |
 
 For a new optimization, compare the result with explicit evaluation on
@@ -1134,6 +1135,37 @@ unmatched groups still blocks a proof. A plain unlimited integer sort
 feeding only count or extrema through private copies or a lateral lookup
 can be omitted because those reductions observe only the bag.
 
+For `logical_keyed_scalar_congruence`, review the two obligations in
+[keyed_scalar.py](rbo_verifier/keyed_scalar.py) separately.
+
+1. **Successful values.** Use DISTINCT parameter tuples from a repeatable
+   probe and expand the correlated body over those tuples. COUNT must
+   include a row with a NULL payload and fit in Uint64 for each group.
+   MIN returns the sole value on success. A left join restores the NULL
+   for an empty invocation and each original probe occurrence. Compare
+   the complete result bags with the cardinality check removed.
+2. **Errors.** Compare counts attached to each probe before any filter
+   testing the value. Equal bags agree on the existence of a count above
+   one. A strict proof also traces each attachment key through copies,
+   filters and grouping keys to the same probe domain. It checks NULL
+   matching, rejects slices and requires a comparison with a nonnullable
+   probe or a value returned directly to the caller. This rules out a
+   failing producer with no consumer. An independent filter may move
+   before the invocation only when any body row implies it. The skipped
+   invocations are then empty.
+
+For `logical_guarded_congruence`, retain the exclusions. A
+`logical_guard_node` excludes every failing group. A
+`matched_guard_node` records a mandatory probe error separately and
+excludes failures that no probe demands. On admitted inputs both rules
+therefore agree with testing the attached counts. Only the first rule
+can justify widening the count comparison to include probes that a
+filter discarded. That comparison leaves the result query unchanged.
+The [large-bound diagnostic](rbo_verifier/guard_probe.py) repeats the
+algebra at the requested bound, including capacity checks. A small SAT
+example establishes a reachable exclusion. An unsuccessful search at
+two rows cannot prove safety above two rows.
+
 [The timing checker](native_adapter/scalar_timing.py) compares two logical
 plans under one fixed assumption about checked COUNT/MIN projections.
 The [demand analysis](native_adapter/scalar_demand.py) traces aliases and
@@ -1145,12 +1177,19 @@ two-valued IN may gate the comparison. A dead copy does not demand its
 value. The checker declines streaming limits. An ordered observation
 requires matching terminal order and limit for the bag proof.
 
-The structural proof compares the bags of closed lookup values in both
-directions. Each COUNT must include NULL rows and stay below 2⁶⁴.
+For a keyed lookup, consumer timing considers exactly the matched groups.
+The solver tests presence, a non-NULL count and a count above one on the
+**same joined row**. A probe that matched a good group cannot trigger the
+error for an unrequested key. Producer timing tests every group.
+
+For a global scalar, the structural proof compares the bags of closed
+lookup values in both directions. Each COUNT must include NULL rows
+and stay below 2⁶⁴.
 Duplicating the same check at one site preserves the disjunction of
 failures. With consumer timing the lookups on each side must share a
-filter. Compare the two input bags projected onto zero fields to prove
-equal demand. Maps and cross products with a single global aggregate row
+filter or a join predicate with a singleton input. Compare the two input
+bags projected onto zero fields to prove equal demand. Maps and cross
+products with a single global aggregate row
 preserve nonemptiness. A left join has a result row exactly when its left
 side has one. Only the demand proof discards these operations. The
 successful result proof still compares the complete plans. A demanded

@@ -3231,3 +3231,22 @@ endpoints prove at 10¹⁸ rows per table and the scalar diagnostic proves
 the Final count guard total. The bound applies per key. The comparison
 also checks the returned value and NULL matching on the actual inputs
 to the join. The unrestricted guard diagnostic finds replay candidates.
+
+The [generated logical corpus](BENCHMARK_COVERAGE.md#diagnosing-scalar-cardinality-gaps)
+extends this pattern to 48 scalar projections and 48 scalar filters.
+For each query the large-bound verifier returned `UNKNOWN` and supplied
+a two-row example. All 96 examples matched the producer-timing witnesses
+exactly. Each had an empty `lhs` and two `rhs` rows with a common key.
+Replaying the SQL and those rows with the same forced YQL frontend gave
+an empty legacy result and a scalar-cardinality failure under new RBO
+for every query.
+
+For 43 of the filters, the consumer-timing hypothesis also predicted
+a difference on a second database. An outer row matched the duplicate
+key but failed an independent conjunct. The logical model invokes the
+original scalar at filter entry, before applying that conjunct. Under
+consumer timing it predicted an error before the rewrite and success
+after it. All 43 native replays gave the opposite direction. These
+results compare whole optimizer modes, so they cannot settle the timing
+of each intermediate plan. The [small replays](runtime_ut/README.md#correlated-lookup-for-a-discarded-key)
+include both input shapes and one-row controls.
