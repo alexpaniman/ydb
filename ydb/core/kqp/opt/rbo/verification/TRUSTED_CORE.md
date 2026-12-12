@@ -1432,6 +1432,27 @@ for integral AVG. The single-scan visitation shortcut is disabled because
 partial aggregation can change the reduction order. A common terminal sort
 and LIMIT lift equality of the underlying bags to the original observation.
 
+The optional AVG input proof names groups at the original before-side
+aggregate, including the input to an intermediate aggregate. It requires
+a stable final mean for the entire multiset of leaves with each key.
+The matching arm preserves those keys and the argument through direct
+aliases. Only COUNT can remove a preceding deduplication. Consequently
+the premise applies to the reconstructed AVG, and it transfers to the
+other plan only on a matching input bag, keys, argument and type. CSV
+checks ignore unused Void markers while requiring every key, predicate
+and AVG argument to be accounted for.
+
+For a narrow integer type with maximum magnitude M, let B = ⌊2⁵³ / M⌋.
+Every proper subtree of an addition tree on B + 1 leaves sums exactly.
+Only the root can round. The [AVG probe](rbo_verifier/average_probe.py)
+tries B + 2 leaves and checks that two compressed reductions actually
+give different binary64 means. It requires matching full scans through
+aliases and an input recipe satisfying all unique keys and table caps.
+It declines extra input restrictions. Each smaller or key-limited proof
+reruns the structural verifier on the original pair and observation with
+its own bound. The arithmetic example never supplies a proof or a plan
+counterexample.
+
 ### Routed native aggregate endpoints
 
 The optional execution payload reuses the C++ scan and StageGraph audits.

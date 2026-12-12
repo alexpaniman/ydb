@@ -184,11 +184,33 @@ python3 -m native_adapter verify-moment-inputs "$pair/before.json" "$pair/after.
   --observation "$pair/observation.json" --rows 2
 ```
 
+### ClickBench Q10 at the rounding boundary
+
+At 10¹⁸ rows the ordinary check now explains three inconclusive comparisons
+that previously stopped at the explicit row construction limit. They are
+aggregate expansion, shared subtree expansion and the whole logical result.
+For each pair, `14d4caf1a66` proved equality up to 274,877,906,945 rows per
+table. It also proved the requested 10¹⁸ bound with the RegionID limit
+above. Both proofs replayed independently with the original observation.
+
+At the next group size, the [compressed input](native_adapter/README.md#reading-a-large-avg-group-without-enumerating-its-rows)
+keeps RegionID constant and assigns a different UserID to each row.
+The ResolutionWidth runs give two possible means, −32,768 and
+−32,767.999999999993. Which reductions the two plans can realize remains
+open. The verifier also proved all three pairs conditional on a stable
+AVG for each region. Checking that condition on a synthetic six-row
+CSV covered two groups, including the case where the before plan
+already used partial aggregation.
+
+Across 4,302 regression checks, only these three verdicts changed from
+`UNSUPPORTED` to `UNKNOWN`. The 886 two-row stage comparisons matched the
+current baseline, including the three error witnesses.
+
 ### Possible results under matching reduction schedules
 
 [The schedule check](native_adapter/README.md#comparing-possible-rounded-results)
-in `357a04d4b6e` covered all 66 logical comparisons with a rounding
-example across the measured bounds. At 10¹⁸ this includes 15 stages and
+in `357a04d4b6e` covered all 66 logical comparisons with an explicit
+row example across the measured bounds. At 10¹⁸ this includes 15 stages and
 10 whole logical result slots. At two rows it covers Q17's filter
 pushdown and its whole logical result. All 66 outcomes are conditional
 on the plans admitting the same joint schedules over matched input
