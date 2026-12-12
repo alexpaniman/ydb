@@ -40,6 +40,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, bundle, cli, decimal, floating, ir
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import analysis as plan_analysis
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import comparison_proofs, observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation as relation_model
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import stages as stage_model
@@ -3963,7 +3964,7 @@ class SolverProtocolTest(unittest.TestCase):
         duplicate = smt.not_(smt.symbol("selector_a", smt.BOOL))
         self.assertIsNot(original, duplicate)
         exact = mismatch(original, duplicate)
-        self.assertEqual(relation_model._preferred_singleton_mismatch_branches(exact), (exact.branches[2],))
+        self.assertEqual(comparison_proofs._preferred_singleton_mismatch_branches(exact), (exact.branches[2],))
         for left, right, empty in (
             (a, b, smt.FALSE),
             (a, a, b),
@@ -3972,9 +3973,9 @@ class SolverProtocolTest(unittest.TestCase):
             (smt.exists((x,), smt.eq(x, y)), smt.forall((x,), smt.eq(x, y)), smt.FALSE),
         ):
             with self.subTest(left=left, right=right, empty=empty):
-                self.assertIsNone(relation_model._preferred_singleton_mismatch_branches(mismatch(left, right, empty)))
+                self.assertIsNone(comparison_proofs._preferred_singleton_mismatch_branches(mismatch(left, right, empty)))
         exact = mismatch(a, a)
-        self.assertIsNone(relation_model._preferred_singleton_mismatch_branches(
+        self.assertIsNone(comparison_proofs._preferred_singleton_mismatch_branches(
             replace(exact, branches=exact.branches + (relation_model.MismatchBranch("extra", b),)),
         ))
 
@@ -4694,7 +4695,7 @@ class BundleContractTest(unittest.TestCase):
             outcome, relation=replace(outcome.relation, present_prefix=True),
         ),))
         scalar = ScalarEncoder(smt.Script())
-        with mock.patch.object(relation_model, "_compressed_rank", side_effect=AssertionError("already a prefix")):
+        with mock.patch.object(observation, "compressed_rank", side_effect=AssertionError("already a prefix")):
             mismatch = relation_model.bundle_mismatch(((prefix, prefix), (prefix, prefix)), scalar)
         self.assertEqual(mismatch.counterexample, smt.FALSE)
 

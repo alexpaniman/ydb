@@ -12,6 +12,7 @@ PY_SRCS(
     rbo_verifier/bounds.py
     rbo_verifier/bundle.py
     rbo_verifier/cli.py
+    rbo_verifier/comparison_proofs.py
     rbo_verifier/decimal.py
     rbo_verifier/decimal_probe.py
     rbo_verifier/dependent_domain.py
@@ -31,6 +32,7 @@ PY_SRCS(
     rbo_verifier/logical_congruence.py
     rbo_verifier/logical_proofs.py
     rbo_verifier/logical_scalar.py
+    rbo_verifier/observation.py
     rbo_verifier/ordinal_proof.py
     rbo_verifier/outcomes.py
     rbo_verifier/output_contract.py

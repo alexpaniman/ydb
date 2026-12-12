@@ -10,7 +10,7 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, decimal, relation, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, decimal, observation, relation, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column, Expr, Filter, Join, Plan, Scan, ScanColumn, Snapshot, SortOrder, Table, UniqueKey,
 )
@@ -217,7 +217,7 @@ class EncodingStrategiesTest(unittest.TestCase):
                     comparison = relation.compare_families(family("left", 2), family("right", 3), scalar)
                     # Independent construction of the old reverse comparison:
                     # retain its row order and swapped operand expressions.
-                    reverse = relation._outcome_equal_matrix(
+                    reverse = observation.outcome_equal_matrix(
                         comparison.right, comparison.left, scalar, ordered,
                     )
                     # Prove equality pointwise for all valuations, before

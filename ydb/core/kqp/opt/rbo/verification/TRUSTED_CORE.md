@@ -21,7 +21,28 @@ its premise cannot be established.
 | Choose the observation | [pair builder](rbo_verifier/verify.py), [terminal ordering](rbo_verifier/terminal_order.py) | Initial determines whether order matters. Intermediate plans must preserve the same result schema. |
 | Try a structural proof | [proof selection](rbo_verifier/logical_proofs.py), [logical congruence](rbo_verifier/logical_congruence.py), [projection congruence](rbo_verifier/projection_congruence.py) | Check the side conditions for the whole matched expression or operator. A successful certificate can avoid allocating rows even at a very large bound. A failed match alone establishes nothing. |
 | Construct the bounded comparison | [rows](rbo_verifier/relation.py), [scalars](rbo_verifier/scalar.py) | Both plans read the same symbolic database. Track row presence, duplicate counts, NULL flags, values, possible errors and execution choices. |
-| Compare observations | [outcomes](rbo_verifier/outcomes.py), [solver protocol](rbo_verifier/verify.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
+| Compare two executions | [observation](rbo_verifier/observation.py) | Errors agree with errors. Successful observations require identical multiplicities or identical ordered rows, as chosen above. |
+| Compare all possible executions | [outcomes](rbo_verifier/outcomes.py), [comparison proofs](rbo_verifier/comparison_proofs.py), [solver protocol](rbo_verifier/verify.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
+
+### Following an explicit comparison
+
+Start at `compare_normalized` once the evaluator has checked the scope
+and range of every execution choice. Its `pair_equal` matrix has one
+entry for each pair of executions. For example, two copies of NULL and
+one zero agree as a bag with zero followed by two NULLs. They differ
+as sequences. If both executions fail, their rows are immaterial.
+The [concrete comparison tests](ut/test_observation.py) check every
+pair of two-slot results over absent, NULL, 0 and 1 against Python
+counts and tuples, including reversed ordinals and packed prefixes.
+
+`language_mismatch` uses that matrix to ask whether an execution has
+no matching response, in either direction. It also checks that each
+side admits an execution. The binary64 sufficient check instead
+requires every pair of enabled executions to agree. A solver shortcut
+in `comparison_proofs.py` must specify which contract it meets.
+Preferred branches together must find exactly the same differences.
+Sufficient checks may fail on equivalent plans, so a failed check
+cannot justify a counterexample.
 
 ### Cross-check a proof
 
@@ -343,7 +364,8 @@ unchanged; the proof still must rule them out. Counterexample output includes a
 | [types.py](rbo_verifier/types.py), [scalar.py](rbo_verifier/scalar.py), [decimal.py](rbo_verifier/decimal.py), [string_order.py](rbo_verifier/string_order.py) | Domains, NULLs, scalar semantics, closed opaque identities, and certified aggregate/value metadata. |
 | [stable_pickle.py](rbo_verifier/stable_pickle.py) | Reviewed scalar serialization equality; linear left-inverse axioms preserve NULL and value identity under every bounded choice. Byte contents and cross-type identity remain abstract. |
 | [floating.py](rbo_verifier/floating.py) | Explicit binary64 primitive identities, bit comparisons, and literal Welford state transitions; requires the sufficient-proof mode, not default language equality. |
-| [join.py](rbo_verifier/join.py), [relation.py](rbo_verifier/relation.py) | Operator semantics, baseline and optimized encodings, family composition, and equality of bags/sequences/result languages. |
+| [join.py](rbo_verifier/join.py), [relation.py](rbo_verifier/relation.py) | Operator semantics, baseline and optimized encodings, family composition and validation of execution choices. |
+| [observation.py](rbo_verifier/observation.py), [comparison_proofs.py](rbo_verifier/comparison_proofs.py) | Bag, sequence and error equality for fixed executions, then solver obligations for the full outcome matrix. |
 | [aggregate.py](rbo_verifier/aggregate.py), [window.py](rbo_verifier/window.py) | Typed group reductions and task-local window values over admitted presences, values, and ordinals; grouping, routing, choices, and provenance stay with their callers. |
 | [value_transport.py](rbo_verifier/value_transport.py), [stages.py](rbo_verifier/stages.py) | Explicit scalar/physical-state/proof-hint transport, task execution, routing, locality, and occurrence/certificate propagation. |
 | [sort_strategy.py](rbo_verifier/sort_strategy.py) | Pure cost/certificate-based encoding selection; choosing an encoding still affects the trusted proof path. |

@@ -12,7 +12,16 @@ from . import aggregate as aggregate_kernel
 from . import decimal, floating, join as join_kernel, ordinal_proof, smt, sort_network, sort_strategy
 from . import window as window_kernel
 from .bounds import RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
+from .comparison_proofs import FamilyComparison, compare_normalized
 from .errors import RelationError, RowConstructionLimit
+from .observation import (
+    bag_equal as bag_equal,
+    compressed_rank,
+    live_row_indices,
+    outcome_equal_matrix,
+    relations_equal,
+    sequence_equal as sequence_equal,
+)
 from .outcomes import (
     MAX_OUTCOME_COMPARISONS, FamilyMismatch, MismatchBranch, language_mismatch, possible,
 )
@@ -306,17 +315,6 @@ class _BooleanSubplanPairBudget:
 
 
 @dataclass(frozen=True, slots=True)
-class FamilyComparison:
-    """The exact normalized outcome pairs used by family equivalence."""
-
-    left: RelationFamily
-    right: RelationFamily
-    ordered: bool
-    pair_equal: tuple[tuple[smt.Term, ...], ...]
-    mismatch: FamilyMismatch
-
-
-@dataclass(frozen=True, slots=True)
 class WitnessCell:
     type: str
     is_null: smt.Term
@@ -344,15 +342,6 @@ MAX_SORT_NETWORK_PAYLOAD_CELLS = 131072
 # The exact lexicographic comparator is emitted once as a define-fun. Keeping
 # its key width bounded makes that shared definition easy to audit.
 MAX_SORT_NETWORK_KEY_COLUMNS = 64
-# Preferred keyed comparison is a solver-shape optimization, so keep both its
-# branch fan-out and the row-pair cell work independently auditable.  Falling
-# back to the ordinary exact decomposition preserves semantics at either cap.
-MAX_PREFERRED_KEYED_MISMATCH_BRANCHES = 64
-MAX_PREFERRED_KEYED_MISMATCH_COMPARISONS = 256
-MIN_GROUPED_PHYSICAL_OUTCOMES = 16
-GROUPED_MISMATCH_BRANCH_WIDTH = 4
-
-
 def _require_relation_rows(count: int, operation: str) -> None:
     if count > MAX_RELATION_ROWS:
         raise RowConstructionLimit(
@@ -373,24 +362,14 @@ def _unordered_row_pairs(count: int) -> int:
     return count * (count - 1) // 2
 
 
-def _live_row_indices(rows: tuple[Row, ...]) -> tuple[int, ...]:
-    """Return slots whose guards are not syntactically false."""
-
-    return tuple(
-        index
-        for index, row in enumerate(rows)
-        if row.present != smt.FALSE
-    )
-
-
 def _live_row_count(relation: Relation) -> int:
-    return len(_live_row_indices(relation.rows))
+    return len(live_row_indices(relation.rows))
 
 
 def _live_join_input(relation: Relation) -> Relation:
     """Erase join input slots whose presence guard is literally false."""
 
-    indices = _live_row_indices(relation.rows)
+    indices = live_row_indices(relation.rows)
     return (
         relation
         if len(indices) == len(relation.rows)
@@ -1122,7 +1101,7 @@ class Evaluator:
                             )
                         )
                         ordinal_items.extend(
-                            smt.add(offset, _compressed_rank(source, index))
+                            smt.add(offset, compressed_rank(source, index))
                             for index in range(len(source.rows))
                         )
                         prior_rows.extend(source.rows)
@@ -3341,7 +3320,7 @@ def _unique_order_family(
         relation = source_outcome.relation
         if not key_facts.order_covers_unique_key(relation, order):
             raise RelationError("unique order does not cover its certified key")
-        live_indices = _live_row_indices(relation.rows)
+        live_indices = live_row_indices(relation.rows)
         ordinals = [smt.ZERO] * len(relation.rows)
         for index in live_indices:
             row = relation.rows[index]
@@ -3625,7 +3604,7 @@ def _sorting_network_payload_cells(relation: Relation) -> int:
 def _sorting_network_layout(relation: Relation) -> _SortingNetworkLayout:
     rows = tuple(
         relation.rows[index]
-        for index in _live_row_indices(relation.rows)
+        for index in live_row_indices(relation.rows)
     )
     if not rows:
         raise RelationError("sorting network row layout requires a live row")
@@ -3859,7 +3838,7 @@ def _sorting_network_family(
         if missing:
             raise RelationError(f"sort columns are absent: {', '.join(missing)}")
 
-        live_indices = _live_row_indices(relation.rows)
+        live_indices = live_row_indices(relation.rows)
         rows = tuple(relation.rows[index] for index in live_indices)
         if not rows:
             outcomes.append(
@@ -4438,7 +4417,7 @@ def _fresh_ordinals(
     hint: str,
     rows: tuple[Row, ...],
 ) -> tuple[tuple[smt.Term, ...], tuple[BoundedChoice, ...]]:
-    live_indices = _live_row_indices(rows)
+    live_indices = live_row_indices(rows)
     live_count = len(live_indices)
     ordinals = [smt.ZERO] * len(rows)
     choices: list[BoundedChoice] = []
@@ -4459,7 +4438,7 @@ def _ordinal_constraints(
 
     if len(rows) != len(ordinals):
         raise RelationError("sequence ordinals do not align with rows")
-    live_indices = _live_row_indices(rows)
+    live_indices = live_row_indices(rows)
     bound = smt.int_value(len(live_indices))
     constraints: list[smt.Term] = []
     for row, ordinal in zip(rows, ordinals):
@@ -4507,7 +4486,7 @@ def _window_rows_ordinal_constraints(
 
     if len(rows) != len(ordinals):
         raise RelationError("q51 ROWS window ordinals do not align with rows")
-    live_indices = _live_row_indices(rows)
+    live_indices = live_row_indices(rows)
     bound = smt.int_value(len(live_indices))
     constraints: list[smt.Term] = []
     for row, ordinal in zip(rows, ordinals):
@@ -4824,7 +4803,7 @@ def _ordered_limit_family(
             if count == 0 or offset >= len(relation.rows):
                 selected = smt.FALSE
             else:
-                prefix = _compressed_rank(relation, index)
+                prefix = compressed_rank(relation, index)
                 lower = smt.TRUE if offset == 0 else smt.not_(
                     smt.lt(prefix, smt.int_value(offset))
                 )
@@ -4869,7 +4848,7 @@ def _can_compact_ordered_singleton(
         return False
     live_rows = tuple(
         relation.rows[index]
-        for index in _live_row_indices(relation.rows)
+        for index in live_row_indices(relation.rows)
     )
     return (
         len(relation.rows) > 1
@@ -4887,7 +4866,7 @@ def _compact_ordered_singleton(relation: Relation) -> Relation:
 
     live_rows = tuple(
         relation.rows[index]
-        for index in _live_row_indices(relation.rows)
+        for index in live_row_indices(relation.rows)
     )
     values = {
         column.name: _select_ordered_singleton_value(
@@ -4996,7 +4975,7 @@ def _unordered_limit_family(
     outcomes: list[Outcome] = []
     for source_outcome in source.outcomes:
         rows = source_outcome.relation.rows
-        live_indices = _live_row_indices(rows)
+        live_indices = live_row_indices(rows)
         live_count = len(live_indices)
         if decision in dict(source_outcome.decisions):
             raise RelationError(f"duplicate unordered-limit decision {decision!r}")
@@ -5145,7 +5124,7 @@ def _symbolic_singleton_limit_family(
     for outcome_index, source_outcome in enumerate(source.outcomes):
         relation = source_outcome.relation
         rows = relation.rows
-        live_rows = tuple(rows[index] for index in _live_row_indices(rows))
+        live_rows = tuple(rows[index] for index in live_row_indices(rows))
         if decision in dict(source_outcome.decisions):
             raise RelationError(f"duplicate unordered-limit decision {decision!r}")
 
@@ -5337,231 +5316,6 @@ def _merge_choices(
             raise RelationError("shared bounded choice has inconsistent bounds")
         merged[choice.term] = choice
     return tuple(merged.values())
-
-
-def bag_equal(left: Relation, right: Relation, scalar: ScalarEncoder) -> smt.Term:
-    if len(left.columns) != len(right.columns):
-        return smt.FALSE
-    if any(a.type != b.type for a, b in zip(left.columns, right.columns)):
-        return smt.FALSE
-
-    left_names = tuple(column.name for column in left.columns)
-    right_names = tuple(column.name for column in right.columns)
-    # A statically absent slot contributes zero to every multiplicity, and its
-    # candidate obligation is true. Avoid constructing its payload comparisons;
-    # symbolic presences must still participate in both counts and candidates.
-    left_rows = tuple(row for row in left.rows if row.present != smt.FALSE)
-    right_rows = tuple(row for row in right.rows if row.present != smt.FALSE)
-
-    def row_equal(
-        first: Row,
-        first_names: tuple[str, ...],
-        second: Row,
-        second_names: tuple[str, ...],
-    ) -> smt.Term:
-        return smt.and_(
-            *(
-                scalar.not_distinct(first.values[first_name], second.values[second_name])
-                for first_name, second_name in zip(first_names, second_names)
-            )
-        )
-
-    def multiplicity(
-        rows: tuple[Row, ...],
-        names: tuple[str, ...],
-        candidate: Row,
-        candidate_names: tuple[str, ...],
-    ) -> smt.Term:
-        return smt.add(
-            *(
-                smt.ite(
-                    smt.and_(row.present, row_equal(row, names, candidate, candidate_names)),
-                    smt.ONE,
-                    smt.ZERO,
-                )
-                for row in rows
-            )
-        )
-
-    # Matching every value represented on one side accounts for all of that
-    # side's rows. Equal total cardinality then excludes any extra value on the
-    # other side. Multiplicities are nonnegative and not_distinct is an exact
-    # equivalence relation, including NULL and raw Decimal/Double payloads.
-    # Choose the smaller slot set without assuming any symbolic row is present.
-    candidates, candidate_names = (
-        (left_rows, left_names) if len(left_rows) <= len(right_rows)
-        else (right_rows, right_names)
-    )
-    equalities = [smt.eq(
-        smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in left_rows)),
-        smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in right_rows)),
-    )]
-    for candidate in candidates:
-        counts_equal = smt.eq(
-            multiplicity(left_rows, left_names, candidate, candidate_names),
-            multiplicity(right_rows, right_names, candidate, candidate_names),
-        )
-        equalities.append(smt.or_(smt.not_(candidate.present), counts_equal))
-    return smt.and_(*equalities)
-
-
-def sequence_equal(left: Relation, right: Relation, scalar: ScalarEncoder) -> smt.Term:
-    """Compare compressed present-row sequences, ignoring guarded-out slots."""
-
-    if not left.sequence or not right.sequence:
-        return smt.FALSE
-    if len(left.columns) != len(right.columns):
-        return smt.FALSE
-    if any(a.type != b.type for a, b in zip(left.columns, right.columns)):
-        return smt.FALSE
-
-    left_names = tuple(column.name for column in left.columns)
-    right_names = tuple(column.name for column in right.columns)
-
-    def values_equal(left_row: Row, right_row: Row) -> smt.Term:
-        return smt.and_(
-            *(
-                scalar.not_distinct(
-                    left_row.values[left_name],
-                    right_row.values[right_name],
-                )
-                for left_name, right_name in zip(left_names, right_names)
-            )
-        )
-
-    if left.present_prefix and right.present_prefix:
-        aligned = min(len(left.rows), len(right.rows))
-        return smt.and_(
-            *(
-                smt.and_(
-                    smt.eq(
-                        left.rows[index].present,
-                        right.rows[index].present,
-                    ),
-                    smt.or_(
-                        smt.not_(left.rows[index].present),
-                        values_equal(
-                            left.rows[index],
-                            right.rows[index],
-                        ),
-                    ),
-                )
-                for index in range(aligned)
-            ),
-            *(
-                smt.not_(row.present)
-                for row in left.rows[aligned:]
-            ),
-            *(
-                smt.not_(row.present)
-                for row in right.rows[aligned:]
-            ),
-        )
-
-    if left.present_prefix != right.present_prefix:
-        prefix_on_left = left.present_prefix
-        prefix = left if prefix_on_left else right
-        sparse = right if prefix_on_left else left
-        sparse_indices = _live_row_indices(sparse.rows)
-        aligned = min(len(prefix.rows), len(sparse_indices))
-        sparse_ranks = (
-            tuple(
-                (index, _compressed_rank(sparse, index))
-                for index in sparse_indices
-            )
-            if aligned
-            else ()
-        )
-        prefix_count = smt.add(
-            *(smt.ite(row.present, smt.ONE, smt.ZERO) for row in prefix.rows)
-        )
-        sparse_count = smt.add(
-            *(smt.ite(row.present, smt.ONE, smt.ZERO) for row in sparse.rows)
-        )
-
-        def mixed_values_equal(prefix_row: Row, sparse_row: Row) -> smt.Term:
-            return (
-                values_equal(prefix_row, sparse_row)
-                if prefix_on_left
-                else values_equal(sparse_row, prefix_row)
-            )
-
-        # A present-prefix slot's compressed rank is its slot index.  Sparse
-        # slots that are syntactically absent need no rank, and no prefix slot
-        # beyond the number of live sparse candidates can be present.
-        return smt.and_(
-            smt.eq(prefix_count, sparse_count),
-            *(smt.not_(row.present) for row in prefix.rows[aligned:]),
-            *(
-                smt.or_(
-                    smt.not_(
-                        smt.and_(
-                            sparse.rows[sparse_index].present,
-                            prefix_row.present,
-                            smt.eq(
-                                sparse_rank,
-                                smt.int_value(prefix_index),
-                            ),
-                        )
-                    ),
-                    mixed_values_equal(
-                        prefix_row,
-                        sparse.rows[sparse_index],
-                    ),
-                )
-                for sparse_index, sparse_rank in sparse_ranks
-                for prefix_index, prefix_row in enumerate(prefix.rows[:aligned])
-            ),
-        )
-
-    left_ranks = tuple(
-        _compressed_rank(left, index) for index in range(len(left.rows))
-    )
-    right_ranks = tuple(
-        _compressed_rank(right, index) for index in range(len(right.rows))
-    )
-    left_count = smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in left.rows))
-    right_count = smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in right.rows))
-    return smt.and_(
-        smt.eq(left_count, right_count),
-        *(
-            smt.or_(
-                smt.not_(
-                    smt.and_(
-                        left_row.present,
-                        right_row.present,
-                        smt.eq(left_ranks[left_index], right_ranks[right_index]),
-                    )
-                ),
-                values_equal(left_row, right_row),
-            )
-            for left_index, left_row in enumerate(left.rows)
-            for right_index, right_row in enumerate(right.rows)
-        ),
-    )
-
-
-def _compressed_rank(relation: Relation, index: int) -> smt.Term:
-    """Zero-based position among present rows in the represented sequence."""
-
-    if relation.ordinals is None:
-        return smt.add(
-            *(
-                smt.ite(row.present, smt.ONE, smt.ZERO)
-                for row in relation.rows[:index]
-            )
-        )
-    ordinal = relation.ordinals[index]
-    return smt.add(
-        *(
-            smt.ite(
-                smt.and_(row.present, smt.lt(other, ordinal)),
-                smt.ONE,
-                smt.ZERO,
-            )
-            for row, other in zip(relation.rows, relation.ordinals)
-        )
-    )
 
 
 def _as_sequence_family(
@@ -5804,382 +5558,6 @@ def successful_family_reachable(
     )
 
 
-def _relations_equal(
-    left: Relation,
-    right: Relation,
-    scalar: ScalarEncoder,
-    ordered: bool,
-) -> smt.Term:
-    return (
-        sequence_equal(left, right, scalar)
-        if ordered
-        else bag_equal(left, right, scalar)
-    )
-
-
-def _same_observation(left: Outcome, right: Outcome, same_rows: smt.Term) -> smt.Term:
-    """Compare the one observable status and, on success, the result relation."""
-
-    return smt.or_(
-        smt.and_(left.error, right.error),
-        smt.and_(
-            smt.not_(left.error),
-            smt.not_(right.error),
-            same_rows,
-        ),
-    )
-
-
-def _outcomes_equal(
-    left: Outcome,
-    right: Outcome,
-    scalar: ScalarEncoder,
-    ordered: bool,
-) -> smt.Term:
-    return _same_observation(left, right, _relations_equal(left.relation, right.relation, scalar, ordered))
-
-
-def _outcome_equal_matrix(
-    left: RelationFamily,
-    right: RelationFamily,
-    scalar: ScalarEncoder,
-    ordered: bool,
-) -> tuple[tuple[smt.Term, ...], ...]:
-    return tuple(
-        tuple(
-            _outcomes_equal(left_outcome, right_outcome, scalar, ordered)
-            for right_outcome in right.outcomes
-        )
-        for left_outcome in left.outcomes
-    )
-
-
-def _error_only_branches(left: Outcome, right: Outcome) -> tuple[MismatchBranch, ...]:
-    """Directional failures for two singleton languages without execution choices."""
-    enabled = smt.and_(left.enabled, right.enabled)
-    branches = (
-        MismatchBranch("preferred_left_error_only", smt.and_(enabled, left.error, smt.not_(right.error)),
-                       witness_error_side="before"),
-        MismatchBranch("preferred_right_error_only", smt.and_(enabled, smt.not_(left.error), right.error),
-                       witness_error_side="after"),
-    )
-    return tuple(b for b in branches if b.predicate != smt.FALSE)
-
-
-def _preferred_keyed_mismatch_branches(
-    left: RelationFamily,
-    right: RelationFamily,
-    scalar: ScalarEncoder,
-    ordered: bool,
-) -> tuple[MismatchBranch, ...] | None:
-    """Return an exact small portfolio for two certified total sequences.
-
-    A shared positional NULL-safe key contained in an identical positional
-    order makes each side's sequence tie-free.  Equality then reduces to
-    bidirectional key inclusion and equality of the non-key payload at each
-    matching key.  Every other shape deliberately retains the general family
-    comparison.
-    """
-
-    if not ordered or len(left.outcomes) != 1 or len(right.outcomes) != 1:
-        return None
-    left_outcome = left.outcomes[0]
-    right_outcome = right.outcomes[0]
-    if (
-        left_outcome.choices
-        or right_outcome.choices
-        or left_outcome.decisions
-        or right_outcome.decisions
-    ):
-        return None
-    left_relation = left_outcome.relation
-    right_relation = right_outcome.relation
-    if not left_relation.sequence or not right_relation.sequence:
-        return None
-    if len(left_relation.columns) != len(right_relation.columns):
-        return None
-    if any(
-        (
-            left_column.type,
-            left_column.nullable,
-            left_column.integral_avg_rank,
-        )
-        != (
-            right_column.type,
-            right_column.nullable,
-            right_column.integral_avg_rank,
-        )
-        for left_column, right_column in zip(
-            left_relation.columns,
-            right_relation.columns,
-        )
-    ):
-        return None
-
-    def column_positions(relation: Relation) -> dict[str, int] | None:
-        positions = {
-            column.name: index
-            for index, column in enumerate(relation.columns)
-        }
-        return positions if len(positions) == len(relation.columns) else None
-
-    left_positions = column_positions(left_relation)
-    right_positions = column_positions(right_relation)
-    if left_positions is None or right_positions is None:
-        return None
-    left_key = left_relation.null_safe_unique_key
-    right_key = right_relation.null_safe_unique_key
-    if left_key is None or right_key is None:
-        return None
-    if any(name not in left_positions for name in left_key) or any(
-        name not in right_positions for name in right_key
-    ):
-        return None
-    left_key_positions = frozenset(left_positions[name] for name in left_key)
-    right_key_positions = frozenset(right_positions[name] for name in right_key)
-    if not left_key_positions or left_key_positions != right_key_positions:
-        return None
-
-    def order_signature(
-        relation: Relation,
-        positions: Mapping[str, int],
-    ) -> tuple[tuple[int, bool, bool, str | None], ...] | None:
-        if relation.order is None:
-            return None
-        if any(item.column not in positions for item in relation.order):
-            return None
-        return tuple(
-            (
-                positions[item.column],
-                item.ascending,
-                item.nulls_first,
-                item.comparison,
-            )
-            for item in relation.order
-        )
-
-    left_order = order_signature(left_relation, left_positions)
-    right_order = order_signature(right_relation, right_positions)
-    if left_order is None or left_order != right_order:
-        return None
-    ordered_positions = frozenset(item[0] for item in left_order)
-    if not left_key_positions <= ordered_positions:
-        return None
-
-    left_live = _live_row_indices(left_relation.rows)
-    right_live = _live_row_indices(right_relation.rows)
-    payload_positions = tuple(
-        index
-        for index in range(len(left_relation.columns))
-        if index not in left_key_positions
-    )
-    smaller_count = min(len(left_live), len(right_live))
-    branch_count = (
-        4
-        + len(left_live)
-        + len(right_live)
-        + smaller_count * len(payload_positions)
-    )
-    comparison_count = len(left_live) * len(right_live) * (
-        2 * len(left_key_positions)
-        + len(payload_positions) * (len(left_key_positions) + 1)
-    )
-    if (
-        branch_count > MAX_PREFERRED_KEYED_MISMATCH_BRANCHES
-        or comparison_count > MAX_PREFERRED_KEYED_MISMATCH_COMPARISONS
-    ):
-        return None
-
-    key_positions = tuple(sorted(left_key_positions))
-
-    def key_equal(left_index: int, right_index: int) -> smt.Term:
-        left_row = left_relation.rows[left_index]
-        right_row = right_relation.rows[right_index]
-        return smt.and_(
-            *(
-                scalar.not_distinct(
-                    left_row.values[left_relation.columns[position].name],
-                    right_row.values[right_relation.columns[position].name],
-                )
-                for position in key_positions
-            )
-        )
-
-    key_equalities = {
-        (left_index, right_index): key_equal(left_index, right_index)
-        for left_index in left_live
-        for right_index in right_live
-    }
-    both_enabled = smt.and_(left_outcome.enabled, right_outcome.enabled)
-    both_successful = smt.and_(
-        both_enabled,
-        smt.not_(left_outcome.error),
-        smt.not_(right_outcome.error),
-    )
-    branches: list[MismatchBranch] = []
-
-    def append(name: str, predicate: smt.Term) -> None:
-        if predicate != smt.FALSE:
-            branches.append(MismatchBranch(name, predicate))
-
-    append(
-        "preferred_left_language_empty",
-        smt.not_(left_outcome.enabled),
-    )
-    append(
-        "preferred_right_language_empty",
-        smt.not_(right_outcome.enabled),
-    )
-    branches.extend(_error_only_branches(left_outcome, right_outcome))
-    for left_index in left_live:
-        left_row = left_relation.rows[left_index]
-        append(
-            f"preferred_left_row_{left_index}_key_missing",
-            smt.and_(
-                both_successful,
-                left_row.present,
-                smt.not_(smt.or_(
-                    *(
-                        smt.and_(
-                            right_relation.rows[right_index].present,
-                            key_equalities[left_index, right_index],
-                        )
-                        for right_index in right_live
-                    )
-                )),
-            ),
-        )
-    for right_index in right_live:
-        right_row = right_relation.rows[right_index]
-        append(
-            f"preferred_right_row_{right_index}_key_missing",
-            smt.and_(
-                both_successful,
-                right_row.present,
-                smt.not_(smt.or_(
-                    *(
-                        smt.and_(
-                            left_relation.rows[left_index].present,
-                            key_equalities[left_index, right_index],
-                        )
-                        for left_index in left_live
-                    )
-                )),
-            ),
-        )
-
-    payload_on_left = len(left_live) <= len(right_live)
-    source_relation = left_relation if payload_on_left else right_relation
-    target_relation = right_relation if payload_on_left else left_relation
-    source_live = left_live if payload_on_left else right_live
-    target_live = right_live if payload_on_left else left_live
-    side = "left" if payload_on_left else "right"
-    for source_index in source_live:
-        source_row = source_relation.rows[source_index]
-        for position in payload_positions:
-            source_name = source_relation.columns[position].name
-            target_name = target_relation.columns[position].name
-
-            def matching_payload_differs(target_index: int) -> smt.Term:
-                pair = (
-                    (source_index, target_index)
-                    if payload_on_left
-                    else (target_index, source_index)
-                )
-                return smt.and_(
-                    target_relation.rows[target_index].present,
-                    key_equalities[pair],
-                    smt.not_(scalar.not_distinct(
-                        source_row.values[source_name],
-                        target_relation.rows[target_index].values[target_name],
-                    )),
-                )
-
-            append(
-                f"preferred_{side}_row_{source_index}_column_{position}_payload_mismatch",
-                smt.and_(
-                    both_successful,
-                    source_row.present,
-                    smt.or_(
-                        *(matching_payload_differs(index) for index in target_live)
-                    ),
-                ),
-            )
-    return tuple(branches) or None
-
-
-def _preferred_singleton_mismatch_branches(
-    mismatch: FamilyMismatch,
-) -> tuple[MismatchBranch, ...] | None:
-    """Keep one exact obligation for two total singleton languages.
-
-    Compare complete predicates, including guards and quantifier binders. Equal
-    payloads alone do not establish equality of the two inclusion directions.
-    The caller retains the canonical formula and all model-domain exclusions.
-    """
-    if len(mismatch.branches) != 4:
-        return None
-    left_empty, right_empty, left_unmatched, right_unmatched = mismatch.branches
-    if left_empty.predicate != smt.FALSE or right_empty.predicate != smt.FALSE:
-        return None
-    if left_unmatched.predicate != right_unmatched.predicate:
-        return None
-    return (left_unmatched,)
-
-
-def _family_mismatch(
-    left: RelationFamily,
-    right: RelationFamily,
-    scalar: ScalarEncoder,
-    ordered: bool,
-    left_to_right_equal: tuple[tuple[smt.Term, ...], ...],
-) -> FamilyMismatch:
-    universal = scalar.binary64 is not None
-    aligned = None
-    single = None
-    if ordered and not universal and len(left.outcomes) == len(right.outcomes) == 1:
-        a, b = left.outcomes[0], right.outcomes[0]
-        single = ordinal_proof.single_row_comparison(a, b, scalar)
-        if a.choices and b.choices and all(c.candidate is not None for c in a.choices):
-            same_rows = ordinal_proof.aligned_sequences(a.relation, b.relation, scalar)
-            if same_rows is not None:
-                aligned = _same_observation(a, b, same_rows)
-    mismatch = language_mismatch(
-        left.outcomes, right.outcomes, left_to_right_equal, universal=universal, aligned_observation=aligned,
-    )
-    if single is not None:
-        mismatch = replace(mismatch, sufficient_proofs=(single, *mismatch.sufficient_proofs))
-    if universal or mismatch.preferred_branches:
-        return mismatch
-    preferred = _preferred_keyed_mismatch_branches(left, right, scalar, ordered)
-    if preferred is None:
-        # A canonical P-or-P probe followed by P restarts the same proof with
-        # less time. Select the one complete predicate before solver timing.
-        preferred = _preferred_singleton_mismatch_branches(mismatch)
-        if preferred is not None:
-            a, b = left.outcomes[0], right.outcomes[0]
-            if (a.error != b.error and a.enabled == b.enabled == smt.TRUE
-                    and not (a.choices or b.choices or a.decisions or b.decisions)):
-                # A status difference needs no comparison of result payloads.
-                # Both errors agree. On joint success retain the full original
-                # mismatch, including duplicate counts and observable ordering.
-                success = smt.and_(smt.not_(a.error), smt.not_(b.error), preferred[0].predicate)
-                preferred = _error_only_branches(a, b) + (MismatchBranch("successful_results_differ", success),)
-    if preferred is None and len(left.outcomes) == 1 and len(right.outcomes) >= MIN_GROUPED_PHYSICAL_OUTCOMES:
-        # One logical outcome against many physical schedules benefits from
-        # small exact disjunctions. Every original branch, including the two
-        # language-nonemptiness checks and the final short group, is retained.
-        # Multiple logical outcomes keep the canonical-first strategy.
-        width = GROUPED_MISMATCH_BRANCH_WIDTH
-        preferred = tuple(
-            MismatchBranch(f"outcome_group_{index // width}", smt.or_(
-                *(branch.predicate for branch in mismatch.branches[index:index + width])
-            ))
-            for index in range(0, len(mismatch.branches), width)
-        )
-    return replace(mismatch, preferred_branches=preferred)
-
-
 def compare_families(
     left: RelationFamily,
     right: RelationFamily,
@@ -6196,26 +5574,7 @@ def compare_families(
         "compare_families",
         observed_order,
     )
-    pair_equal = _outcome_equal_matrix(
-        left,
-        right,
-        scalar,
-        ordered,
-    )
-    mismatch = _family_mismatch(
-        left,
-        right,
-        scalar,
-        ordered,
-        pair_equal,
-    )
-    return FamilyComparison(
-        left,
-        right,
-        ordered,
-        pair_equal,
-        mismatch,
-    )
+    return compare_normalized(left, right, scalar, ordered)
 
 
 def _endpoint_bag_mismatch(
@@ -6307,19 +5666,7 @@ def family_mismatch(
         "family_mismatch",
         observed_order,
     )
-    left_to_right_equal = _outcome_equal_matrix(
-        left,
-        right,
-        scalar,
-        ordered,
-    )
-    return _family_mismatch(
-        left,
-        right,
-        scalar,
-        ordered,
-        left_to_right_equal,
-    )
+    return compare_normalized(left, right, scalar, ordered).mismatch
 
 
 def check_bundle_choices(pairs, script):
@@ -6372,7 +5719,7 @@ def bundle_mismatch(
 
     if len(normalized) == 1:
         left, right, ordered = normalized[0]
-        forward = _outcome_equal_matrix(left, right, scalar, ordered)
+        forward = outcome_equal_matrix(left, right, scalar, ordered)
         return language_mismatch(left.outcomes, right.outcomes, forward,
                                   universal=scalar.binary64 is not None)
 
@@ -6407,7 +5754,7 @@ def bundle_mismatch(
     if both_succeed != smt.FALSE:
         for i, (left, right, ordered) in enumerate(normalized):
             a, b = successful(left), successful(right)
-            equal = tuple(tuple(_relations_equal(lhs.relation, rhs.relation, scalar, ordered) for rhs in b) for lhs in a)
+            equal = tuple(tuple(relations_equal(lhs.relation, rhs.relation, scalar, ordered) for rhs in b) for lhs in a)
             slot = language_mismatch(a, b, equal, universal=universal)
             branches.append(MismatchBranch(f"successful_result_{i}", smt.and_(both_succeed, slot.counterexample)))
     return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), tuple(branches))
