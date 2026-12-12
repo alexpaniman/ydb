@@ -14,6 +14,7 @@ from functools import cache
 from math import prod
 
 from . import decimal, smt
+from .predicate_facts import PredicateFacts
 from .aggregate_stability import (
     AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, power_of_two_divisor, stable_aggregate,
 )
@@ -463,7 +464,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             raise _OutsideAlgebra
         single_scan = single_scan and _only_integral_average_produces_double(snapshot, nodes)
     literal_encoder = Encoder(smt.Script())
-    literals = {}
+    conditions = PredicateFacts()
     finite_bounds = {}
     finite_totals = {}
     absolute_decimals = set()
@@ -478,10 +479,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     factor_key_limits = {}
     field_domain_sizes = {}
     unique_keys = {}
-    equalities = {}
     null_safe_equalities = {}
-    comparisons = {}
-    equality_types = {}
     deduplications = {}
     markers = {}
     count_presence = {}
@@ -495,7 +493,6 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     stored_integer_intervals = {}
     integral_divisors = {}
     converted_constants = {}
-    disjunctions = {}
     # A true predicate restricts this value to at most this many distinct
     # non-NULL keys. Keep the restriction on the predicate, not the column:
     # another use of the same column can see rows outside this filter.
@@ -503,21 +500,20 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     determining_fields = defaultdict(list)
     integer_images = {}
     null_conditions = {}
-    integer_ranges = {}
     predicate_divisors = {}
     group_key_choices = {}
 
     def integer_choices(field, predicates):
         choices = group_key_choices.get(field)
-        for predicate in disjunctions.keys() & predicates:
-            arms = disjunctions[predicate]
+        for predicate in conditions.disjunctions.keys() & predicates:
+            arms = conditions.disjunctions[predicate]
             if len(arms) > 128:
                 continue
             values = set()
             for arm in arms:
                 if len(arm) != 1:
                     break
-                interval = integer_ranges.get(next(iter(arm)))
+                interval = conditions.integer_ranges.get(next(iter(arm)))
                 if interval is None or interval[0] != field or interval[2] != interval[1] + 1:
                     break
                 values.add(interval[1])
@@ -527,8 +523,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
 
     def filtered_intervals(predicates):
         intervals = {}
-        for predicate in integer_ranges.keys() & predicates:
-            field, low, high = integer_ranges[predicate]
+        for predicate in conditions.integer_ranges.keys() & predicates:
+            field, low, high = conditions.integer_ranges[predicate]
             if field in intervals:
                 old_low, old_high = intervals[field]
                 low, high = max(low, old_low), min(high, old_high)
@@ -541,11 +537,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             if size in measured_text:
                 field = measured_text[size]
                 limits[field] = min(limits.get(field, 2**32 - 1), max(0, high - 1))
-        for predicate in equalities.keys() & predicates:
-            a, b = equalities[predicate]
+        for predicate in conditions.equalities.keys() & predicates:
+            a, b = conditions.equalities[predicate]
             for field, literal in ((a, b), (b, a)):
-                value = literals.get(literal)
-                if value is not None and value.result_type in STRING_TYPES and equality_types.get(field) in STRING_TYPES:
+                value = conditions.literals.get(literal)
+                if (value is not None and value.result_type in STRING_TYPES
+                        and conditions.equality_types.get(field) in STRING_TYPES):
                     size = len(value.value.encode("utf-8"))
                     limits[field] = min(limits.get(field, size), size)
         return limits
@@ -555,8 +552,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         # constraints together when two different operands can be shortened.
         # Dropping a disjunction beyond the budget only weakens the bound.
         cases = [filtered_text_bounds(predicates)]
-        for predicate in disjunctions.keys() & predicates:
-            alternatives = disjunctions[predicate]
+        for predicate in conditions.disjunctions.keys() & predicates:
+            alternatives = conditions.disjunctions[predicate]
             if len(cases) * len(alternatives) > 8:
                 continue
             bounds = [filtered_text_bounds(part) for part in alternatives]
@@ -586,7 +583,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 # GROUP BY gives all NULLs a single additional group. A
                 # SQL-TRUE finite filter already excludes that group.
                 size = min(size, field_domain_sizes[field] + (field not in required_values and field not in nonnull))
-            if field in null_only or field in literals:
+            if field in null_only or field in conditions.literals:
                 size = min(size, 1)
             for columns in determining_fields.get(field, ()):
                 # The dependency covers NULL on its right side. A NULL in
@@ -628,7 +625,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     def product_bound(rows):
         if not before_evaluation:
             return rows.max_rows
-        maximum = _product_row_bound(rows, unique_keys, owners, equalities, factor_bounds)
+        maximum = _product_row_bound(rows, unique_keys, owners, conditions.equalities, factor_bounds)
         if len(rows.factors) == 1:
             factor, = rows.factors
             if unique_keys.get(factor) or factor_key_limits.get(factor):
@@ -657,7 +654,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             eligible = min(eligible, joined_row_bound(rows, count_factor=factor))
         remaining = {**factor_bounds, factor: max(0, eligible - 1)}
         others = min(rows.max_rows, prod(remaining[f] for f in rows.factors))
-        others = _product_row_bound(replace(rows, max_rows=others), unique_keys, owners, equalities, remaining)
+        others = _product_row_bound(replace(rows, max_rows=others), unique_keys, owners, conditions.equalities, remaining)
         if others and len(rows.factors) > 1 and rows.predicates:
             copies = joined_row_bound(rows, fixed_factor=factor)
             others = min(others, remaining[factor] * copies)
@@ -705,17 +702,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         present = required_values.union(domains, nonnull)
         seeds = set(keys) | {k for k, count in domains.items() if count <= 1}
         for predicate in source.predicates:
-            ordinary = predicate in equalities
-            pair = equalities.get(predicate) if ordinary else null_safe_equalities.get(predicate)
+            ordinary = predicate in conditions.equalities
+            pair = conditions.equalities.get(predicate) if ordinary else null_safe_equalities.get(predicate)
             if pair is None:
                 continue
             a, b = pair
-            if a in equality_types and equality_types[a] == equality_types.get(b):
+            if a in conditions.equality_types and conditions.equality_types[a] == conditions.equality_types.get(b):
                 links[a].add(b)
                 links[b].add(a)
                 if ordinary:
                     present.update((a, b))
-                if a in literals or b in literals:
+                if a in conditions.literals or b in conditions.literals:
                     seeds.update((a, b))
 
         fixed = set()
@@ -817,15 +814,15 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         # A group constant has just one sign. Abs also permits NaN, which
         # absorbs every addition. Once all other terms have the same sign,
         # overflow can only saturate in that direction, in any merge tree.
-        if value in keys or value in literals or value in absolute_decimals:
+        if value in keys or value in conditions.literals or value in absolute_decimals:
             return True
         for predicate in predicates:
-            if predicate not in comparisons:
+            if predicate not in conditions.comparisons:
                 continue
-            op, (left, right) = comparisons[predicate]
+            op, (left, right) = conditions.comparisons[predicate]
             if op.null_safe or value not in (left, right):
                 continue
-            other = literals.get(right if left == value else left)
+            other = conditions.literals.get(right if left == value else left)
             if other is None or not isinstance(other.value, decimal.Literal) or other.value.kind != decimal.FINITE:
                 continue
             lower = op.kind in {"gt", "gte"} if left == value else op.kind in {"lt", "lte"}
@@ -864,7 +861,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             return empty_count_tests[args[0]]
         if count_presence and expr.kind in {"eq", "gt", "lt"} and not expr.null_safe:
             value, zero = args if args[0] in count_presence else args[::-1]
-            literal = literals.get(zero)
+            literal = conditions.literals.get(zero)
             if value in count_presence and literal and literal.result_type in INTEGER_TYPES and literal.value == 0:
                 present = count_presence[value]
                 if expr.kind == "eq":
@@ -875,14 +872,15 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     return present
         if before_evaluation and expr.kind in {"eq", "lt", "lte", "gt", "gte"} and not expr.null_safe:
             left, right = args
-            if left in literals and right not in literals:
+            if left in conditions.literals and right not in conditions.literals:
                 reverse = {"eq": "eq", "lt": "gt", "lte": "gte", "gt": "lt", "gte": "lte"}
-                if literals[left].result_type in INTEGER_TYPES and equality_types.get(right) in INTEGER_TYPES:
+                if (conditions.literals[left].result_type in INTEGER_TYPES
+                        and conditions.equality_types.get(right) in INTEGER_TYPES):
                     expr, args = replace(expr, kind=reverse[expr.kind]), (right, left)
             field, literal = args
-            key_type = equality_types.get(field)
-            value = literals.get(literal)
-            if (field not in literals and key_type in INTEGER_TYPES and value is not None
+            key_type = conditions.equality_types.get(field)
+            value = conditions.literals.get(literal)
+            if (field not in conditions.literals and key_type in INTEGER_TYPES and value is not None
                     and value.result_type in INTEGER_TYPES and value.result_type != key_type):
                 low, end = integer_bounds(key_type)
                 if low <= value.value < end:
@@ -897,6 +895,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         if expr.kind == "eq":
             args = tuple(sorted(args))
         key = intern(("call", replace(expr, args=()), args))
+        conditions.record_test(key, expr, args)
         if expr.kind in {"add", "sub", "mul"} and expr.result_type in INTEGER_TYPES:
             left, right = (integral_divisors.get(a, 1) for a in args)
             # Wrapping to the result width preserves these factors of two.
@@ -905,7 +904,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 integral_divisors[key] = divisor
         if expr.kind in {"add", "sub"} and expr.result_type in INTEGER_TYPES:
             for source, constant in (args, args[::-1]):
-                if constant in literals and literals[constant].result_type in INTEGER_TYPES:
+                if constant in conditions.literals and conditions.literals[constant].result_type in INTEGER_TYPES:
                     # Including overflow and NULL, a deterministic image of one
                     # column cannot contain more distinct values than its input.
                     integer_images[key] = integer_images.get(source, source)
@@ -917,23 +916,25 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             if field in stored_text:
                 integral_magnitudes[key] = stored_text[field]
         if expr.kind in {"eq", "lt", "lte", "gt", "gte"}:
-            comparisons[key] = (expr, args)
-            if all(equality_types.get(a) in INTEGER_TYPES and (a in required_values or a in literals) for a in args):
+            conditions.comparisons[key] = (expr, args)
+            if all(conditions.equality_types.get(a) in INTEGER_TYPES
+                   and (a in required_values or a in conditions.literals) for a in args):
                 required_values.add(key)
             if before_evaluation and expr.kind != "eq":
                 for field, literal, reverse in ((*args, False), (*args[::-1], True)):
-                    if (field not in literals and equality_types.get(field) in INTEGER_TYPES
-                            and literal in literals and literals[literal].result_type in INTEGER_TYPES):
-                        low, high = integer_bounds(equality_types[field])
-                        cutoff = literals[literal].value
+                    if (field not in conditions.literals and conditions.equality_types.get(field) in INTEGER_TYPES
+                            and literal in conditions.literals
+                            and conditions.literals[literal].result_type in INTEGER_TYPES):
+                        low, high = integer_bounds(conditions.equality_types[field])
+                        cutoff = conditions.literals[literal].value
                         lower = (expr.kind in {"gt", "gte"}) != reverse
                         if lower:
                             low = max(low, cutoff + (expr.kind in {"gt", "lt"}))
                         else:
                             high = min(high, cutoff + (expr.kind in {"gte", "lte"}))
-                        integer_ranges[key] = field, low, high
+                        conditions.integer_ranges[key] = field, low, high
         if expr.result_type in _TRANSITIVE_TYPES:
-            equality_types[key] = expr.result_type
+            conditions.equality_types[key] = expr.result_type
         kind = decimal.parse_type(expr.result_type) if expr.result_type is not None else None
         if kind is not None:
             if expr.kind == "decimal_abs":
@@ -969,7 +970,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     elif finite_bounds[present] == 0:
                         sum_bound_terms[key] = (args[2],)
         if expr.kind == "literal":
-            literals[key] = expr
+            conditions.literals[key] = expr
             if expr.result_type in INTEGER_TYPES:
                 integral_magnitudes[key] = abs(expr.value)
                 integral_divisors[key] = power_of_two_divisor(expr.value)
@@ -977,19 +978,19 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         elif expr.kind == "eq" and expr.null_safe:
             null_safe_equalities[key] = args
         elif expr.kind == "eq":
-            equalities[key] = args
+            conditions.equalities[key] = args
             if before_evaluation:
                 for field, literal in (args, args[::-1]):
-                    if literal not in literals:
+                    if literal not in conditions.literals:
                         continue
-                    kind = equality_types.get(field)
-                    literal_type = literals[literal].result_type
+                    kind = conditions.equality_types.get(field)
+                    literal_type = conditions.literals[literal].result_type
                     if (kind in INTEGER_TYPES and literal_type in INTEGER_TYPES
                             or kind in _TRANSITIVE_TYPES and literal_type == kind):
                         finite_key_domains[key] = (field, 1)
-                        if kind in INTEGER_TYPES and field not in literals:
-                            value = literals[literal].value
-                            integer_ranges[key] = field, value, value + 1
+                        if kind in INTEGER_TYPES and field not in conditions.literals:
+                            value = conditions.literals[literal].value
+                            conditions.integer_ranges[key] = field, value, value + 1
                             predicate_divisors[key] = field, power_of_two_divisor(value)
         return key
 
@@ -1065,8 +1066,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         if (expr.kind in {"add", "sub", "mul", "div", "widen_integral", "cast_integral", "cast_decimal"}
                 and (expr.result_type in INTEGER_TYPES or expr.result_type in DATE_TIME_BOUNDS
                      or (expr.result_type is not None and decimal.is_type(expr.result_type)))
-                and all(a in literals for a in args)):
-            value = literal_encoder.evaluate(replace(expr, args=tuple(literals[a] for a in args)), {})
+                and all(a in conditions.literals for a in args)):
+            value = literal_encoder.evaluate(replace(expr, args=tuple(conditions.literals[a] for a in args)), {})
             if value.is_null == smt.FALSE and value.value.operation == "int":
                 literal = value.value.atom
                 kind = decimal.parse_type(expr.result_type)
@@ -1075,7 +1076,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         return call(expr, args)
                     literal = decimal.Literal(decimal.FINITE, literal)
                 return call(Expr("literal", value=literal, result_type=expr.result_type, nullable=False), ())
-        if expr.kind == "if" and literals.get(args[0]) == _TRUE:
+        if expr.kind == "if" and conditions.literals.get(args[0]) == _TRUE:
             return args[1]
         return call(expr, args, input_schema)
 
@@ -1101,7 +1102,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     expr = replace(test, args=(original, *test.args[1:]))
         if expr.kind == "in":
             lookup, *items = expr.args
-            folded = [literals.get(scalar(item, columns)) for item in items]
+            folded = [conditions.literals.get(scalar(item, columns)) for item in items]
             if all(x is not None and x.result_type in INTEGER_TYPES | {"String", "Utf8"} for x in folded):
                 expr = Expr("or", args=tuple(Expr("eq", args=(lookup, item)) for item in folded))
         if expr.kind in {"and", "or"}:
@@ -1115,7 +1116,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             for part in parts:
                 if not part:
                     return frozenset()
-                nested = disjunctions.get(next(iter(part))) if len(part) == 1 else None
+                nested = conditions.disjunctions.get(next(iter(part))) if len(part) == 1 else None
                 alternatives.update(nested if nested is not None else (part,))
             if not alternatives:
                 return frozenset((call(_FALSE, ()),))
@@ -1124,17 +1125,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             if frozenset() in terms:
                 return common
             terms = frozenset(nested for part in terms for nested in (
-                disjunctions.get(next(iter(part)), (part,)) if len(part) == 1 else (part,)
+                conditions.disjunctions.get(next(iter(part)), (part,)) if len(part) == 1 else (part,)
             ))
             union = intern(("any condition", terms))
-            disjunctions[union] = terms
+            conditions.disjunctions[union] = terms
             if before_evaluation and all(len(part) == 1 for part in terms):
                 choices = [finite_key_domains[p] for part in terms for p in part if p in finite_key_domains]
                 if len(choices) == len(terms) and len({field for field, _ in choices}) == 1:
                     finite_key_domains[union] = (choices[0][0], sum(size for _, size in choices))
-                intervals = [integer_ranges[p] for part in terms for p in part if p in integer_ranges]
+                intervals = [conditions.integer_ranges[p] for part in terms for p in part if p in conditions.integer_ranges]
                 if len(intervals) == len(terms) and len({field for field, _, _ in intervals}) == 1:
-                    integer_ranges[union] = (intervals[0][0], min(low for _, low, _ in intervals),
+                    conditions.integer_ranges[union] = (intervals[0][0], min(low for _, low, _ in intervals),
                                              max(high for _, _, high in intervals))
                     divisor = min(predicate_divisors.get(p, (None, 1))[1] for part in terms for p in part)
                     if divisor > 1:
@@ -1150,7 +1151,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         value = scalar(expr, columns)
         if positive and value in markers:
             return frozenset((markers[value],))
-        if positive and literals.get(value) == _TRUE:
+        if positive and conditions.literals.get(value) == _TRUE:
             return frozenset()
         predicate = value if positive else call(Expr("not"), (value,))
         if before_evaluation:
@@ -1164,86 +1165,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         return frozenset((predicate,))
 
     def normalize_equalities(rows):
-        # SQL-TRUE equalities connect present values of one transitive type.
-        # A spanning tree imposes the same values and excludes the same NULLs.
-        # A disjunction is already true if a complete arm is required by
-        # the surrounding conjunction, even when other arms admit NULL.
-        implied = {p for p in rows.predicates & disjunctions.keys()
-                   if any(arm <= rows.predicates for arm in disjunctions[p])}
-        if implied:
-            rows = replace(rows, predicates=rows.predicates - implied)
-        components = {}
-        ordinary = set()
-
-        def leader(x):
-            while components.get(x, x) != x:
-                components[x] = components[components[x]]
-                x = components[x]
-            return x
-
-        for p in rows.predicates:
-            if p not in equalities:
-                continue
-            a, b = equalities[p]
-            if a not in equality_types or equality_types[a] != equality_types.get(b):
-                continue
-            ordinary.add(p)
-            components.setdefault(a, a)
-            components.setdefault(b, b)
-            x, y = sorted((leader(a), leader(b)))
-            components[y] = x
-        if not ordinary:
-            return rows
-        groups = defaultdict(list)
-        for x in components:
-            groups[leader(x)].append(x)
-        terms = set()
-        fixed_integers = {}
-        for root, group in groups.items():
-            # Keep restrictions on each component of a composite key visible
-            # when several columns equal the same literal.
-            root = min((x for x in group if x in literals), default=root)
-            terms.update(call(Expr("eq"), (root, x)) for x in group if x != root or len(group) == 1)
-            if before_evaluation and root in literals and literals[root].result_type in INTEGER_TYPES:
-                fixed_integers.update((x, literals[root].value) for x in group)
-        if before_evaluation:
-            # A SQL-TRUE equality makes every member present and equal.
-            # RBO can push one interval into several scans. Retain the
-            # same range on each member for both equality and row bounds.
-            ranges = set()
-            for predicate in rows.predicates & comparisons.keys():
-                op, args = comparisons[predicate]
-                if op.kind not in {"lt", "lte", "gt", "gte"}:
-                    continue
-                if predicate in integer_ranges:
-                    field, low, high = integer_ranges[predicate]
-                    if field in fixed_integers and low <= fixed_integers[field] < high:
-                        ordinary.add(predicate)
-                        continue
-                field, literal = args
-                if (field in components and equality_types[field] in INTEGER_TYPES
-                        and literal in literals and literals[literal].result_type in INTEGER_TYPES):
-                    ranges.add((leader(field), replace(op, args=()), literal))
-            # Keep all original predicates when a large equality class
-            # would expand a compact set of filters quadratically.
-            if sum(len(groups[root]) for root, _, _ in ranges) <= 256:
-                for root, op, literal in ranges:
-                    terms.update(call(op, (field, literal)) for field in groups[root] if field not in literals)
-        return replace(rows, predicates=(rows.predicates - ordinary) | terms)
-
-    def separate_field_predicates(domain, fields):
-        factors, predicates = domain
-        movable = {}
-        for p in predicates:
-            if p in comparisons:
-                op, args = comparisons[p]
-                if all(a in fields or a in literals for a in args) and any(a in fields for a in args):
-                    movable[p] = (op, args)
-        return (factors, predicates.difference(movable)), movable.values()
+        normalized = conditions.normalize(rows.predicates, call, propagate_ranges=before_evaluation)
+        return replace(rows, predicates=normalized)
 
     def projected_predicates(predicates, aliases):
-        return frozenset(call(op, tuple(a if a in literals else aliases[a] for a in args))
-                         for op, args in predicates)
+        return frozenset(test.project(aliases, conditions.literals, call) for test in predicates)
 
     def exists(inner, matches):
         rows = normalize_equalities(replace(inner, predicates=inner.predicates | matches))
@@ -1272,12 +1198,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             if key in links and links[key] != probe:
                 return None
             links[key] = probe
-        if links.keys() != grouped.keys() or any(v not in grouped and literals.get(v) != _TRUE for v in right.columns.values()):
+        if links.keys() != grouped.keys() or any(
+                v not in grouped and conditions.literals.get(v) != _TRUE for v in right.columns.values()):
             return None
         matches = frozenset(call(Expr("eq"), (key, grouped[g])) for g, key in links.items())
         # A filter on the distinct keys also constrains the existence probe.
         # Translate it back to the original row's fields before binding them.
-        (_, residual), moved = separate_field_predicates(right.bag(), grouped)
+        (_, residual), moved = conditions.separate(right.bag(), grouped)
         if residual:
             return None
         hit = exists(source, matches | projected_predicates(moved, grouped))
@@ -1474,7 +1401,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         converted_constants[value] = converted
                     if interval[0] == interval[1]:
                         integral_divisors[value] = power_of_two_divisor(interval[0])
-            equality_types.update({field: declared[name].type for name, field in fields.items()})
+            conditions.equality_types.update({field: declared[name].type for name, field in fields.items()})
             factor_fields[factor] = tuple(fields.values())
             factor_key_limits[factor] = [
                 (frozenset(fields[k] for k in key.columns), key.nulls_distinct, 1)
@@ -1514,7 +1441,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             value = intern(("formal scalar argument", formal_bindings[node.dependency], node.type, node.nullable))
             formal_values.add(value)
             if node.type in _TRANSITIVE_TYPES:
-                equality_types[value] = node.type
+                conditions.equality_types[value] = node.type
             if not node.nullable:
                 required_values.add(value)
             rows = replace(rows, columns=rows.columns | {node.local_column: value})
@@ -1679,8 +1606,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             present = set()
             if before_evaluation and schemas is not None and any(k.equal_nulls for k in node.keys):
                 for side in (left, right):
-                    for predicate in comparisons.keys() & side.predicates:
-                        op, args = comparisons[predicate]
+                    for predicate in conditions.comparisons.keys() & side.predicates:
+                        op, args = conditions.comparisons[predicate]
                         if op.kind in {"eq", "lt", "lte", "gt", "gte"} and not op.null_safe:
                             present.update(args)
 
@@ -1727,11 +1654,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 if node.kind == "left":
                     right_domain, matches = (rvars, frozenset()), matches | rp
                     preserved_columns = left.columns
-                    left_domain, moved = separate_field_predicates(left_domain, set(preserved_columns.values()))
+                    left_domain, moved = conditions.separate(left_domain, set(preserved_columns.values()))
                 elif node.kind == "right":
                     left_domain, matches = (lvars, frozenset()), matches | lp
                     preserved_columns = right.columns
-                    right_domain, moved = separate_field_predicates(right_domain, set(preserved_columns.values()))
+                    right_domain, moved = conditions.separate(right_domain, set(preserved_columns.values()))
                 if node.kind in {"left", "right"}:
                     lookup_left = node.kind == "right"
                     kept, probe = (right, left) if lookup_left else (left, right)
@@ -1753,13 +1680,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                                     factor, = kept.factors
                                     probe_id = node.left if lookup_left else node.right
                                     finite_totals[factor, values[k]] = finite_sum_bound(probe, probe_id, k)
-                            if v in equality_types:
-                                equality_types[values[k]] = equality_types[v]
+                            if v in conditions.equality_types:
+                                conditions.equality_types[values[k]] = conditions.equality_types[v]
                                 if len(kept.factors) == 1:
                                     # Fixing this row fixes the lookup result,
                                     # including a NULL on a miss. A later
                                     # equijoin can use it to identify a row.
-                                    owners[values[k]] = (next(iter(kept.factors)), equality_types[v])
+                                    owners[values[k]] = (next(iter(kept.factors)), conditions.equality_types[v])
                         return replace(kept, columns=kept.columns | values)
                 join, projected = _outer_join_fields(intern, node.kind, left, right, left_domain, right_domain, matches)
                 lmax, rmax = product_bound(left), product_bound(right)
@@ -1885,7 +1812,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         if converted is None:
                             converted = common_rounded_integer(low, high - 1)
                     units = aggregate_units(t, magnitude, divisor, converted)
-                    constant = value in group_constants or value in literals or converted is not None
+                    constant = value in group_constants or value in conditions.literals or converted is not None
                     three_point_span = domain_size is not None and domain_size - 1 <= 2 * divisor
                     facts = AggregateFacts(
                         finite_sum_bound=finite_sum_bound(source, node.input, t.input), units=units,
@@ -1985,7 +1912,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 # A comparison on grouping keys accepts or discards the entire
                 # group, including its NULL members. A keyless aggregate always
                 # produces a row, so no input predicate moves across it.
-                domain, moved = separate_field_predicates(source.bag(), keys.intersection(equality_types))
+                domain, moved = conditions.separate(source.bag(), keys.intersection(conditions.equality_types))
                 # Only identify two uses of the relaxed aggregate when both
                 # endpoint paths independently established that every group fails HAVING.
                 group = intern(("filtered group" if rejected else "group", domain, keys))
@@ -1997,8 +1924,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     finite_decimals.add(key)
                 if value in stored_text:
                     stored_text[key] = stored_text[value]
-                if value in equality_types:
-                    equality_types[key] = equality_types[value]
+                if value in conditions.equality_types:
+                    conditions.equality_types[key] = conditions.equality_types[value]
                 if value in required_values:
                     required_values.add(key)
                 if value in stored_integer_intervals:
@@ -2006,7 +1933,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     integral_magnitudes[key] = integral_magnitudes[value]
                 if value in field_domain_sizes:
                     field_domain_sizes[key] = field_domain_sizes[value]
-                if before_evaluation and equality_types.get(value) in INTEGER_TYPES:
+                if before_evaluation and conditions.equality_types.get(value) in INTEGER_TYPES:
                     # Only predicates retained in this group's interned input
                     # apply to every occurrence of its key. Moved filters
                     # constrain their individual consumer bags instead.
@@ -2083,7 +2010,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             if source.limit is not None:
                 # An outer client prefix at least as large as the SQL slice
                 # retains it in full, including any earlier offset.
-                prior = literals[source.limit[0]]
+                prior = conditions.literals[source.limit[0]]
                 if node.offset is None and count.value >= prior.value:
                     return source
                 inner = nodes[node.input]
@@ -2108,7 +2035,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 owners.update({value: (factor, schemas[node.id][name].type) for name, value in rows.columns.items()
                                if schemas[node.id][name].type in INTEGER_TYPES})
         if schemas is not None and isinstance(node, (UnionAll, Aggregate, Join)):
-            equality_types.update({value: schemas[node.id][name].type for name, value in rows.columns.items()
+            conditions.equality_types.update({value: schemas[node.id][name].type for name, value in rows.columns.items()
                                    if schemas[node.id][name].type in _TRANSITIVE_TYPES})
         return normalize_equalities(rows) if len(rows.predicates) >= 2 else rows
 

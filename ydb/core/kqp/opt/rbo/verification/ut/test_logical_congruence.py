@@ -1967,6 +1967,64 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(solve(explicit, SOLVER, 2, 5000).status, expected)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_only_a_preserved_outer_join_filter_moves_past_null_padding(self):
+        tables = tuple(Table(name, (Column("k", "Int64", True), Column("v", "Int64", True)), ())
+                       for name in ("a", "b"))
+        scans = tuple(Scan(t.name, t.name, (ScanColumn("k", t.name), ScanColumn("v", t.name + ".v")),
+                           None, None) for t in tables)
+        join = Join("j", "a", "b", "left", (JoinKey("a", "b"),),
+                    Expr("literal", result_type="Bool", nullable=False, value=True))
+        value = Expr("column", column="a.v")
+        zero = Expr("literal", result_type="Int64", value=0, nullable=False)
+        coalesce = Expr("if_present", (value, Expr("bound", depth=0), zero), result_type="Int64", nullable=False)
+        exists = Expr("exists", (value,))
+        for test in (exists, Expr("not", (exists,)), Expr("lte", (coalesce, zero))):
+            for kind in ("left", "right", "full"):
+                with self.subTest(condition=test.kind, kind=kind):
+                    target = replace(join, kind=kind)
+                    late = Filter("selected", target.id, test)
+                    early = replace(late, input=target.left)
+                    output = ("a", "a.v", "b", "b.v")
+                    before = Snapshot(tables, Plan((*scans, target, late), late.id, output, ()))
+                    after = Snapshot(tables, Plan((*scans, early, replace(target, left=early.id)), target.id, output, ()))
+                    proof = build_transformation_pair_problem(before, after, 10**18, observation_snapshot=before,
+                                                              structural_only=True)
+                    self.assertEqual(proof is not None, kind == "left")
+                    explicit = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+                    expected = "VERIFIED_BOUNDED" if kind == "left" else "COUNTEREXAMPLE"
+                    self.assertEqual(solve(explicit, SOLVER, 2, 5000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_coalesce_follows_only_a_present_join_key(self):
+        # COALESCE(a, -1) < 0 and COALESCE(b, 1) < 0 agree when a = b.
+        # Two matching NULLs would select opposite defaults.
+        tables = tuple(Table(name, (Column("k", "Int64", True), Column("v", "Int64", True)), ())
+                       for name in ("a", "b"))
+        scans = tuple(Scan(t.name, t.name, (ScanColumn("k", t.name), ScanColumn("v", t.name + ".v")),
+                           None, None) for t in tables)
+
+        def below_zero(column, default):
+            fallback = Expr("literal", result_type="Int64", nullable=False, value=default)
+            coalesce = Expr("if_present", (Expr("column", column=column), Expr("bound", depth=0), fallback),
+                            result_type="Int64", nullable=False)
+            return Expr("lt", (coalesce, replace(fallback, value=0)))
+
+        for null_safe, field, expected in ((False, "b", "VERIFIED_BOUNDED"),
+                                           (True, "b", "COUNTEREXAMPLE"),
+                                           (False, "b.v", "COUNTEREXAMPLE")):
+            with self.subTest(null_safe=null_safe, field=field):
+                join = Join("j", "a", "b", "inner", (JoinKey("a", "b", null_safe),), below_zero("a", -1))
+                pushed = Filter("early", "b", below_zero(field, 1))
+                before = Snapshot(tables, Plan((*scans, join), "j", ("a", "b"), ()))
+                after = Snapshot(tables, Plan((*scans, pushed, replace(join, right=pushed.id)), "j", ("a", "b"), ()))
+                for source, target in ((before, after), (after, before)):
+                    proof = build_transformation_pair_problem(source, target, 10**18, observation_snapshot=source,
+                                                              structural_only=True)
+                    self.assertEqual(proof is not None, expected == "VERIFIED_BOUNDED")
+                explicit = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+                self.assertEqual(solve(explicit, SOLVER, 2, 5000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_outer_join_keeps_on_and_where_separate(self):
         base = _snapshot(kind="left")
         left, right, join = base.plan.nodes
