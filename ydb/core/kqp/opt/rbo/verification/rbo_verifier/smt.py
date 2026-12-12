@@ -367,31 +367,27 @@ def _render_scope(root: Term, context: _RenderContext) -> str:
 def _render_identity_scope(root: Term, context: _RenderContext) -> str:
     """Render one oversized scope with the original identity-only sharing."""
 
-    terms: dict[int, Term] = {}
-    references: dict[int, int] = {}
-    discovery: list[int] = []
-
+    # Only repeated compound terms need aliases. Keep first-visit order for
+    # deterministic names, marking repeats in place without counting edges.
+    seen: dict[int, Term | None] = {}
     pending = [root]
     while pending:
         term = pending.pop()
-        identity = id(term)
-        references[identity] = references.get(identity, 0) + 1
-        if identity in terms:
+        if not term.arguments:
             continue
-        terms[identity] = term
-        discovery.append(identity)
+        identity = id(term)
+        if identity in seen:
+            seen[identity] = term
+            continue
+        seen[identity] = None
         if term.operation in {"forall", "exists"}:
             continue
         pending.extend(reversed(term.arguments))
-    candidates = {
-        identity
-        for identity in discovery
-        if references[identity] > 1 and terms[identity].arguments
-    }
-    if not candidates:
+    shared = {identity: term for identity, term in seen.items() if term is not None}
+    del seen
+    if not shared:
         return _render_unshared(root, context)
 
-    levels: dict[int, int] = {}
     maximum_below: dict[int, int] = {}
     pending_levels = [(root, False)]
     while pending_levels:
@@ -405,7 +401,7 @@ def _render_identity_scope(root: Term, context: _RenderContext) -> str:
                 pending_levels.extend(
                     (argument, False)
                     for argument in reversed(term.arguments)
-                    if id(argument) not in maximum_below
+                    if argument.arguments and id(argument) not in maximum_below
                 )
             continue
         child_level = 0
@@ -414,30 +410,31 @@ def _render_identity_scope(root: Term, context: _RenderContext) -> str:
                 (
                     maximum_below[id(argument)]
                     for argument in term.arguments
+                    if argument.arguments
                 ),
                 default=0,
             )
-        if identity in candidates:
-            levels[identity] = child_level + 1
+        if identity in shared:
             child_level += 1
         maximum_below[identity] = child_level
 
-    by_level: dict[int, list[int]] = {}
-    for identity in discovery:
-        if identity in candidates:
-            by_level.setdefault(levels[identity], []).append(identity)
+    by_level: dict[int, list[Term]] = {}
+    for identity, term in shared.items():
+        by_level.setdefault(maximum_below[identity], []).append(term)
+    del maximum_below, shared
     aliases = {
-        identity: context.fresh_alias()
+        id(term): context.fresh_alias()
         for level in sorted(by_level)
-        for identity in by_level[level]
+        for term in by_level[level]
     }
     body = _render_term(root, context, aliases)
     prefixes = []
     for level in sorted(by_level, reverse=True):
         rendered_bindings = []
-        for identity in by_level[level]:
+        for term in by_level[level]:
+            identity = id(term)
             definition = _render_term(
-                terms[identity],
+                term,
                 context,
                 aliases,
                 defining=identity,
