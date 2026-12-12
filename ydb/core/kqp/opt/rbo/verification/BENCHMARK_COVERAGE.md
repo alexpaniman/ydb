@@ -109,7 +109,7 @@ separate from the mutation suite below.
 | Aggregation 67 | 11 | A limit can cut a tie on a partial sort key. |
 | SubqueryInProjection 02 | 17, 18, 21 | A sort tie can contain different visible rows after join assignment. |
 | Decorrelation 67, 68, 69 | 12, 14, 14 respectively | Multiple rows per key can trigger the scalar COUNT guard. All three prove at one row. |
-| JsonValueDistinct 01 | 8 | Storage and scalar JSON extraction have separate function identities. The abstract mismatch at two rows needs exact replay. |
+| JsonValueDistinct 01 | 8 | The [native replay](FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns) finds different strings on subcolumns. The capture leaves the storage accessor unspecified. |
 
 The three post-logical Decorrelation cases also proved at both bounds
 with `--max-key-rows /Root/t2:b=1`. Explicit two-row SMT confirmed all
