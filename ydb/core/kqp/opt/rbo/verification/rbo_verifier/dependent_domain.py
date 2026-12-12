@@ -24,7 +24,7 @@ from .ir import (
     _conjuncts, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .logical_congruence import proven_observation
-from .subquery_congruence import _bag_observed_nodes, _copy_origins
+from .subquery_rules import bag_observed_nodes, copy_origins
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 
 
@@ -34,7 +34,7 @@ _EXACT_KEYS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL}
 
 def _domain_keys(probe, cross, nodes, schemas):
     """Match each cross-product field to its origin on the probe side."""
-    domain_id, keys = _copy_origins(nodes[cross.left], nodes, schemas)
+    domain_id, keys = copy_origins(nodes[cross.left], nodes, schemas)
     domain = nodes[domain_id]
     if (not isinstance(domain, Aggregate) or domain.phase != "undefined" or not domain.keys
             or domain.distinct_all or domain.aggregates or set(keys.values()) != set(domain.keys)):
@@ -42,10 +42,10 @@ def _domain_keys(probe, cross, nodes, schemas):
 
     # L can probe its own distinct values, or itself be a copy of D (as
     # when a left join restores the result of an empty scalar aggregate).
-    left, fields = _copy_origins(nodes[probe.left], nodes, schemas)
+    left, fields = copy_origins(nodes[probe.left], nodes, schemas)
     if left == domain.id:
         return keys, fields
-    base, origins = _copy_origins(nodes[domain.input], nodes, schemas)
+    base, origins = copy_origins(nodes[domain.input], nodes, schemas)
     if left == base:
         return {name: origins[key] for name, key in keys.items()}, fields
     return None
@@ -152,7 +152,7 @@ def proves_domain_elimination(before, after, row_bound):
         return False
 
     nodes = a.plan.node_map()
-    safe = _bag_observed_nodes(before, nodes)
+    safe = bag_observed_nodes(before, nodes)
     uses = Counter(child for n in nodes.values() for child in plan_node_inputs(n))
     for probe in nodes.values():
         if (not isinstance(probe, Join) or probe.kind not in {"inner", "left", "left_semi", "left_anti"}

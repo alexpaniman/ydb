@@ -9,8 +9,9 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_aggregate_inputs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import expand_lateral_joins
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
-    _distinct_lateral_probes, _expand_lateral_joins, _grouped_lateral_lookups, _inline_sibling_probes, membership_values,
+    _distinct_lateral_probes, _grouped_lateral_lookups, _inline_sibling_probes, membership_values,
     correlated_bag_observation,
     domain_exists_probes, grouped_boolean_observation, grouped_scalar_lookups, restricted_membership,
     scalar_domain_lookups, singleton_scalar_lookups,
@@ -2488,7 +2489,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         apply = LateralApply("apply", "outer_scan", order.id, (("outer_bind", "outer.k"),))
         before = replace(source, plan=Plan((*body, project, order, apply), apply.id, ("outer.k", "v"), ()))
         validated = ValidatedPlan(before)
-        after = _expand_lateral_joins(validated).snapshot
+        after = expand_lateral_joins(validated).snapshot
         self.assertIsNot(before, after)
         problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
         self.assertIsNone(problem.proof_method)
@@ -2501,7 +2502,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         top = replace(order, limit=Expr("literal", result_type="Uint64", nullable=False, value=1))
         chosen = replace(before, plan=replace(before.plan, nodes=(*body, project, top, apply)))
         checked = ValidatedPlan(chosen)
-        self.assertIs(_expand_lateral_joins(checked), checked)
+        self.assertIs(expand_lateral_joins(checked), checked)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_lateral_aggregate_preserves_duplicates_empty_groups_and_shadowed_fields(self):
@@ -2528,7 +2529,7 @@ class LogicalCongruenceTest(unittest.TestCase):
             output = ("outer.k", "sub.value")
             before = replace(before, plan=Plan((*nodes.values(), result, apply), apply.id, output, ()))
             validated = ValidatedPlan(before)
-            after = _expand_lateral_joins(validated).snapshot
+            after = expand_lateral_joins(validated).snapshot
             self.assertFalse(any(isinstance(n, LateralApply) for n in after.plan.nodes))
             check(before, after, "VERIFIED_BOUNDED")
             if function == "count":
@@ -2553,7 +2554,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         both = UnionAll("both", (UnionInput(apply.id, output), UnionInput(limited.id, output)), output, False)
         shared = replace(before, plan=replace(before.plan, root=both.id, nodes=(*before.plan.nodes, limited, both)))
         shared = ValidatedPlan(shared)
-        self.assertIs(_expand_lateral_joins(shared), shared)
+        self.assertIs(expand_lateral_joins(shared), shared)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_inner_lookup_matches_lateral_aggregate_on_each_parameter_tuple(self):

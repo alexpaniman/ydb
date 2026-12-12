@@ -1373,8 +1373,10 @@ verifier can evaluate the body over the product of the original outer bag
 and a repeatable inner bag. Each matching inner occurrence contributes a
 row to that outer occurrence. A full inner sort can be dropped when every
 consumer observes only the bag. A sort with a row limit must retain its
-selection semantics.
-[Subquery proof rules](rbo_verifier/subquery_congruence.py)
+selection semantics. See [lateral expansion](rbo_verifier/lateral_expansion.py)
+for the transformations, [shared premises](rbo_verifier/subquery_rules.py)
+for the consumer and alias checks and [subquery congruence](rbo_verifier/subquery_congruence.py)
+for the final comparison.
 
 ### Unstaged CBO joins
 

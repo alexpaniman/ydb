@@ -15,7 +15,7 @@ from rbo_verifier.physical_congruence import _counted_scalar, _has_only_blocking
 from rbo_verifier.relation import Database, MismatchBranch
 from rbo_verifier.scalar import Encoder
 from rbo_verifier.stages import Router, TASKS
-from rbo_verifier.subquery_congruence import _fresh_names
+from rbo_verifier.subquery_rules import fresh_names
 from rbo_verifier.terminal_order import logical_terminal
 
 
@@ -116,7 +116,7 @@ def _consumer_inputs(validated):
     """Expose the input to a second conjunct after a two-valued membership test."""
     plan = validated.snapshot.plan
     nodes = plan.node_map()
-    fresh = _fresh_names(validated)
+    fresh = fresh_names(validated)
     calls = {}
     for sub in plan.subplans:
         for site in sub.consumers:
