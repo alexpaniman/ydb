@@ -13,10 +13,10 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import smt
-from .analysis import AnalysisError, _project_effects
+from .analysis import AnalysisError, _project_effects, analyze_validated
 from .bounds import RowBound, TableRowBounds, table_rows
 from .ir import (
-    Aggregate, Column, EmptySource, Filter, Join, Limit, Project, Scan, Snapshot, Sort, Table, UnionAll,
+    Aggregate, Column, EmptySource, Filter, Join, Limit, Project, ResultObservation, Scan, Snapshot, Sort, Table, UnionAll,
     load_snapshot, query_parameters, snapshot_expressions,
 )
 from .relation import Database, MismatchBranch, RelationError, bundle_mismatch, check_bundle_choices, successful_family_reachable
@@ -32,6 +32,8 @@ from .verify import (
     _finish_problem,
     _problem_snapshots,
     _validate_pair,
+    _validate_result_observation,
+    _validate_transformation,
 )
 
 
@@ -170,6 +172,76 @@ def verify_endpoint_congruence(pairs, row_bound):
             for index, (left, right) in enumerate(validated)]
 
 
+def _aggregate_groups(snapshot):
+    return [{"node": n.id, "input": n.input, "keys": list(n.keys)}
+            for n in snapshot.plan.nodes if isinstance(n, Aggregate)]
+
+
+def _moment_inputs(snapshot, include_deviation):
+    from .integral_average import integral_average_input
+    from .integral_variance import integral_deviation_input
+    inputs = []
+    for n in snapshot.plan.nodes:
+        if isinstance(n, Aggregate) and n.phase == "undefined":
+            lanes = {(t.input, t.state.source_type, t.function) for t in n.aggregates
+                     if integral_average_input(t) or include_deviation and integral_deviation_input(t)}
+            for arg, kind, function in sorted(lanes):
+                entry = {"node": n.id, "input": n.input, "keys": list(n.keys), "argument": arg, "type": kind}
+                if include_deviation:
+                    entry["function"] = function
+                inputs.append(entry)
+    return inputs
+
+
+def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, group_limit=None, include_deviation=False):
+    """Check a logical pair under premises on the before plan, independent of the observation anchor."""
+    from .logical_congruence import proven_observation
+    from .terminal_order import logical_terminal
+
+    if group_limit is not None and (type(group_limit) is not int or group_limit < 0):
+        raise VerificationError("a group row limit must be a nonnegative integer")
+    if before.stage_graph is not None or after.stage_graph is not None:
+        raise VerificationError("aggregate conditions on a transformation pair require logical plans")
+    if isinstance(observation, ResultObservation):
+        before, after = _problem_snapshots((before, after), required_mode=observation.semantic_mode)
+        left, right = _validate_pair(before, after, row_bound)
+        _validate_result_observation(left, right, observation)
+        ordered = observation.ordered
+    else:
+        if observation.stage_graph is not None:
+            raise VerificationError("transformation-pair observation requires a logical initial snapshot")
+        left, right, anchor = _validate_transformation(before, after, observation, row_bound)
+        ordered = analyze_validated(anchor).logical_result_ordered()
+        before, after = left.snapshot, right.snapshot
+    scalar = ScalarEncoder(smt.Script(), semantic_mode=before.semantic_mode)
+    scalar.register_parameters(query_parameters(before))
+    scalar.register_parameters(query_parameters(after))
+
+    # Equal input bags suffice below a shared terminal order and top K.
+    # Otherwise an ordered anchor requires a sequence proof for the pair.
+    a, b = logical_terminal(left), logical_terminal(right)
+    terminal = a is not None and b is not None and a.order == b.order and a.limit == b.limit
+    if terminal:
+        left, right = a.bag, b.bag
+
+    def prove(**conditions):
+        kind = proven_observation(
+            left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
+            schemas=(left.schemas, right.schemas), match_scalar_errors=True, **conditions)
+        return kind == "sequence" or kind == "bag" and (terminal or not ordered)
+
+    if group_limit is not None:
+        inputs = _aggregate_groups(before)
+        proved = prove(initial_group_limit=group_limit)
+    else:
+        inputs = []
+        proved = prove()
+        if not proved and before.semantic_mode is not None:
+            inputs = _moment_inputs(before, include_deviation)
+            proved = bool(inputs) and prove(exact_avg_inputs=not include_deviation, exact_moment_inputs=include_deviation)
+    return proved, inputs, "sequence" if ordered else "bag", before.semantic_mode
+
+
 def verify_group_bound(pairs, row_bound, group_limit):
     """Prove buffered endpoint equality conditional on the Initial group sizes."""
     from .physical_congruence import proves_endpoint
@@ -178,7 +250,7 @@ def verify_group_bound(pairs, row_bound, group_limit):
     _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
     slots = []
     for index, (left, right) in enumerate(validated):
-        groups = [{"node": n.id, "input": n.input, "keys": list(n.keys)} for n in left.snapshot.plan.nodes if isinstance(n, Aggregate)]
+        groups = _aggregate_groups(left.snapshot)
         proved = proves_endpoint(left, right, row_bound, initial_group_limit=group_limit)
         slots.append({"result_ordinal": index, "initial_aggregates": groups, "proved": proved})
     return slots
@@ -197,8 +269,6 @@ def verify_scalar_lookup_bound(pairs, row_bound):
 
 def verify_average_inputs(pairs, row_bound, *, include_deviation=False):
     """Prove endpoints on the reported Initial integral aggregate input groups."""
-    from .integral_average import integral_average_input
-    from .integral_variance import integral_deviation_input
     from .physical_congruence import proves_endpoint
     _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
     slots = []
@@ -206,15 +276,7 @@ def verify_average_inputs(pairs, row_bound, *, include_deviation=False):
         proved = proves_endpoint(left, right, row_bound)
         inputs = []
         if not proved and left.snapshot.semantic_mode is not None:
-            for n in left.snapshot.plan.nodes:
-                if isinstance(n, Aggregate) and n.phase == "undefined":
-                    lanes = {(t.input, t.state.source_type, t.function) for t in n.aggregates
-                             if integral_average_input(t) or include_deviation and integral_deviation_input(t)}
-                    for arg, kind, function in sorted(lanes):
-                        entry = {"node": n.id, "input": n.input, "keys": list(n.keys), "argument": arg, "type": kind}
-                        if include_deviation:
-                            entry["function"] = function
-                        inputs.append(entry)
+            inputs = _moment_inputs(left.snapshot, include_deviation)
             proved = bool(inputs) and proves_endpoint(left, right, row_bound, exact_avg_inputs=not include_deviation,
                                                       exact_moment_inputs=include_deviation)
         label = "initial_moment_inputs" if include_deviation else "initial_average_inputs"

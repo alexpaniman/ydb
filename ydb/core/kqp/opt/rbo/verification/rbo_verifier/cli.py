@@ -375,6 +375,23 @@ def _scalar_witness(options, results, load, check):
     return None
 
 
+def load_native_pair(before, after, observation, native_loader, observation_loader=None):
+    """Read each path once, retaining the full before plan for a matching anchor."""
+    snapshots = {}
+    digests = {}
+    for role, path in (("before", before), ("after", after), ("observation", observation)):
+        if path is None:
+            continue
+        if path not in snapshots:
+            loader = observation_loader if role == "observation" and observation_loader else native_loader
+            snapshots[path] = loader(path)
+        digests[role] = snapshots[path][1]
+    definition = None
+    if observation is not None:
+        definition = snapshots[before if digests["before"] == digests["observation"] else observation][0]
+    return snapshots[before][0], snapshots[after][0], definition, digests
+
+
 def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None,
            native_context_prover=None, check_link=None):
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
@@ -389,20 +406,9 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 pairs, observation_metadata = native_capture_loader(options.capture)
                 observation_metadata = dict(observation_metadata)
             elif native_loader is not None:
-                snapshots = {}
-                digests = {}
-                for role, path in (("before", options.before), ("after", options.after),
-                                   ("observation", options.diagnostic_observation_snapshot)):
-                    if path is None:
-                        continue
-                    if path not in snapshots:
-                        loader = native_observation_loader if role == "observation" and native_observation_loader else native_loader
-                        snapshots[path] = loader(path)
-                    digests[role] = snapshots[path][1]
-                if options.diagnostic_observation_snapshot is not None:
-                    definition = snapshots[options.diagnostic_observation_snapshot][0]
-                    if digests["before"] == digests["observation"]:
-                        definition = snapshots[options.before][0]
+                before, after, definition, digests = load_native_pair(
+                    options.before, options.after, options.diagnostic_observation_snapshot, native_loader, native_observation_loader)
+                if definition is not None:
                     if isinstance(definition, NativeContextBoundary):
                         raise VerificationError("a context-only boundary cannot establish the original observation")
                     if isinstance(definition, ResultObservation):
@@ -423,8 +429,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 if options.bundle is not None:
                     pairs = load_bundle(options.bundle)
             else:
-                before = load_snapshot(options.before) if native_loader is None else snapshots[options.before][0]
-                after = load_snapshot(options.after) if native_loader is None else snapshots[options.after][0]
+                if native_loader is None:
+                    before, after = load_snapshot(options.before), load_snapshot(options.after)
                 if isinstance(before, NativeContextBoundary) or isinstance(after, NativeContextBoundary):
                     if not options.diagnostic_transformation_pair:
                         raise VerificationError("a context-only boundary requires a native transformation pair")

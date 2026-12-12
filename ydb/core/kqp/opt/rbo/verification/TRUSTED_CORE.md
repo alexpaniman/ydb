@@ -617,6 +617,17 @@ in that identity. The cap bounds rows in each group, including those
 with NULL aggregate arguments. The ordinary endpoint check supplies no
 such premise. Each buffered result must pass the conditional check.
 
+For a logical transformation pair, the left boundary defines all group
+size and histogram premises. The original Initial observation supplies
+only the result interface and order requirement. The checker validates
+parameters, table schemas and outputs under a common scalar mode before
+comparing the pair. Identical terminal order keys and top-K limits permit
+a bag proof below the sort. Otherwise an ordered observation requires a
+sequence proof. A histogram premise transfers only for the same input
+bag, grouping keys, argument expression, function and integer type.
+Source checks evaluate these conditions against the left boundary.
+The ordinary transformation check introduces no aggregate premises.
+
 When the lookup side can match at most one row, a left or right outer join
 preserves each occurrence of the other side. Lookup columns depend on the
 complete lookup relation and match predicate. Fixing a single preserved row
