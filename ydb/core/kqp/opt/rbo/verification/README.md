@@ -55,7 +55,7 @@ table. `VERIFIED_BOUNDED` reports a `proof_method`. For `smt` the solver ruled
 out a mismatch in the bounded model. Other methods name the structural
 argument or reduction used. `COUNTEREXAMPLE` reports input rows in `witness`
 when the solver supplies a model. `SCHEMA_MISMATCH` identifies an incompatible
-output contract, including a change in nullability. It gives no row witness.
+output contract, including a change in nullability.
 `UNKNOWN` and `UNSUPPORTED` give a reason and leave the rewrite open.
 Check the semantic mode and any input restrictions
 before applying a result. A comparison covers the change between its two
@@ -63,6 +63,15 @@ snapshots, which may contain several rule applications. A counterexample at
 one stage can disappear in a later rewrite. To check the whole logical
 result, pass the Initial archive as both the first input and the observation,
 and the last logical plan as the second input.
+
+If an output changed from optional to required, inspect
+`after_optional_lift` when present. This second check wraps the required
+values in `Just` and compares rows, errors and ordering against the original
+observation. It reports the adapted columns and its own verdict. The main
+verdict and exit code still report the schema problem. A later pair may
+agree with each other and disagree with Initial. That pair stays
+`UNSUPPORTED` even if the second check proves row equivalence. See the
+[outer join example](FINDINGS.md#outer-join-output-nullability).
 
 An `UNKNOWN` with `in_domain_proof_method` proves agreement only on inputs
 where the reported model exclusions are unreachable. A scalar cardinality

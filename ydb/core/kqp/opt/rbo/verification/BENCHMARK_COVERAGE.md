@@ -27,9 +27,9 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`fa05eb004d4` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`189bd1c75f8` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`25ae7770f0163b1a2444a5664b248d60cbab0ae1668095ee5aa0b978ffa480ee`.
+`2dbc370b1f1ba45d8dbab9756d44c5f3d0259ea053125111174e7fda71dc63ec`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table.
@@ -73,14 +73,35 @@ about whole operators without constructing 10¹⁸ rows.
 | Decorrelation 66 | 2, 7 | Both checks return UNKNOWN because of a possible scalar cardinality error. |
 | Decorrelation 67, 68 and 69 | 2 and 5 each, plus 7 for 68 and 69 | Prove scalar inlining and subsequent rewrites with a potentially failing group. |
 
-The [generated query set](#generated-query-checks) used 24 workers and
-a 10-second solver deadline at two rows. All 338 previous timeouts proved.
-Membership, grouped and correlated aggregates each gave 384/384 proofs.
-Scalar subqueries gave 288/384 proofs and 96 scalar exclusions. Outer
-joins and ordered limits each gave 352/384 proofs and 32 schema
-mismatches. In total 2,144/2,304 proved. The 64 mismatches narrow an
-optional ID to required. They need a client contract check before being
-classified as optimizer bugs. The comparison command exits 1 on this set.
+The [generated query set](#generated-query-checks) used 24 workers at
+two rows. A separate serial pass checked the same pairs at 10¹⁸ rows.
+Both used a 10-second solver deadline. Each family has 384 inputs.
+
+| Generated logical results | Proofs at 2 rows | Proofs at 10¹⁸ rows | New large-bound proofs since `734fa37c5fd` |
+|---|---:|---:|---:|
+| Correlated aggregate | 384 | 384 | 0 |
+| Grouped aggregate | 384 | 384 | 216 |
+| Membership | 384 | 384 | 120 |
+| Outer join | 352 | 352 | 200 |
+| Scalar subquery | 288 | 288 | 256 |
+| Ordered limit | 352 | 352 | 100 |
+| **Combined** | **2,144** | **2,144** | **892** |
+
+Each of the 892 new structural proofs also passed the explicit two-row
+SMT comparison with structural proofs disabled. The two checks share
+the native adapter and scalar model. A small-bound cross-check can
+expose an incorrect rewrite but cannot establish the large-bound result.
+See the [proof obligations](TRUSTED_CORE.md#auditing-predicate-and-lookup-proofs).
+
+The other 160 pairs retain their original contract. The 96 scalar
+lookups have a possible cardinality error at two rows and exceed the
+construction limit at 10¹⁸. The [conditional checks](#diagnosing-scalar-cardinality-gaps)
+describe how to test the missing uniqueness premise. The remaining 64
+pairs narrow an optional ID to required, 32 in outer joins and 32 in
+ordered limits. The primary verdict stays `SCHEMA_MISMATCH`, so the
+comparison command exits 1. All 64 have a separate proof at both bounds
+after restoring the optional wrapper. A [native replay](FINDINGS.md#outer-join-output-nullability)
+confirmed that result metadata can change even on an empty answer.
 
 The [stage release](#offline-stage-release) reproduced all 4,302 reference
 records across bounds. At two rows 878/886 intermediate comparisons
@@ -93,7 +114,7 @@ captured plans and the [stated model](contracts/THEOREM.md). Queries
 that stopped before new RBO are outside this workload.
 
 The [mutation check](offline/README.md#test-the-verifier-with-deliberate-mistakes)
-ran separately on each adjacent suite with `--per-kind 5 --timeout-ms 30000`.
+ran separately on each adjacent suite with `--per-kind 5 --timeout-ms 90000`.
 All 26 known broken cases produced replayable witnesses and the four
 equivalent controls proved. On 56 deliberate edits to captured plans,
 37 witnesses replayed and 19 edits proved equivalent at two rows. The
@@ -102,14 +123,20 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.469 s | 0.639 s |
-| Adjacent, 10¹⁸ rows | 18 | 0.417 s | 0.625 s |
-| Generated, 2 rows | 24 | 0.525 s | 0.948 s |
+| Adjacent, 2 rows | 20 | 0.808 s | 1.599 s |
+| Adjacent, 10¹⁸ rows | 18 | 0.757 s | 1.600 s |
+| Generated, 2 rows | 24 | 0.474 s | 0.910 s |
 
-The process times include Python startup and exclude capture, one-time
-cache preparation and reporting. In a separate serial check of 15 join
-comparisons on `8bc356a3674`, reusing checked bytecode lowered the
-median from 1.082 s to 0.315 s. All 15 verdicts matched. Timings depend
+The sweeps ran alongside other tests and compilation. The process times
+include Python startup and exclude capture, one-time cache preparation
+and reporting. A separate serial check alternated
+`734fa37c5fd` and `189bd1c75f8` on 30 of the newly proved large-bound
+pairs, measuring both at **two rows**. It took five evenly spaced cases
+from each of six groups sorted by capture ID. The groups were grouped
+aggregate, scalar, membership, ordered limit, FULL JOIN and other outer
+joins. All 30 changed from SMT to structural proofs. Median time fell
+from 0.806 s to 0.613 s and total time from 26.03 s to 21.09 s.
+This sample measures cases affected by the new rules. Timings depend
 on the machine and concurrent work.
 
 ### Diagnosing scalar cardinality gaps
@@ -220,7 +247,7 @@ data counterexample. Every schema mismatch narrowed an optional ID to
 a required ID after a filter rejected NULL on the padded side. Replaying
 adjacent events localized the first difference to `Push filter into join`
 on `02-outer_join-01.sql` at event 2, `08-outer_join-02.sql` at event 3 and
-`10-top-34.sql` at event 3. Client-visible behavior remains unconfirmed.
+`10-top-34.sql` at event 3. See the [subsequent native check](FINDINGS.md#outer-join-output-nullability).
 
 ## Offline rule coverage
 

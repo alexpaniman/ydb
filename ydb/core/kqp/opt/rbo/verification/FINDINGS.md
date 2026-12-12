@@ -25,8 +25,18 @@ even for the empty result. The filter rejects every NULL-padded row,
 so changing the join to an inner join preserves the values. Clients
 that inspect the schema can still distinguish the results.
 
-The generated corpus has 64 such schema changes. The first changed
-event in each of three inspected traces was `Push filter into join`
+For `02-outer_join-01.sql`, the first rewrite that changes the result
+schema has the following shape. Column names replace capture IDs and
+copy projections are combined. Both joins use `l.id = r.k AND l.v IS NOT NULL`.
+
+| Before event 2 | After event 2 |
+|---|---|
+| Left join lhs and rhs | Filter rhs on `r.id > 0` |
+| Filter the joined rows on `r.id > 0` | Inner join lhs and the filtered rhs |
+| Return `l.id` and optional `r.id` | Return `l.id` and required `r.id` |
+
+The generated corpus has 64 such schema changes. The first event to
+narrow a column in each of three inspected traces was `Push filter into join`
 (`02-outer_join-01` event 2, `08-outer_join-02` and `10-top-34` event 3).
 Legacy translation rejects the extra single-table predicate in the
 original `ON` clause. For the paired controls we moved that predicate
