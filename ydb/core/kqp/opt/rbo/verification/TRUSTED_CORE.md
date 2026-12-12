@@ -53,6 +53,16 @@ domain exclusion before reporting a bounded proof.
 
 ### Auditing predicate and lookup proofs
 
+The [row bounds](rbo_verifier/row_cardinality.py) are local to one pass
+over one plan. Start with `record_scan` for the table keys and caps.
+Check which quantity the caller needs. `product_bound` counts all rows,
+`joined_row_bound` counts rows that can share a given tuple, and
+`group_bound` counts the distinct groups that can survive. For example,
+a thousand rows with the same key can form one group with a thousand
+contributors. The [small-bag tests](ut/test_row_cardinality.py) compute
+these counts independently by enumerating tables of up to two rows over
+NULL, 0 and 1, with and without duplicates.
+
 The [predicate facts](rbo_verifier/predicate_facts.py) describe expressions
 in a single signature. An equality becomes a constraint only within the
 conjunction that requires it to be TRUE. An ordinary equality on like
@@ -1734,10 +1744,10 @@ inner join on `s.b = t.b` groups by `(s.b, t.c)` and orders by `s.b`.
 When each `t.b` admits one row at most, fixing `s.b` fixes `t.c`.
 Duplicate rows from `s` contribute to the same group. Uniqueness of
 `s.b` alone would still allow several different values of `t.c`.
-The [cardinality check](rbo_verifier/logical_congruence.py) uses only
+The [cardinality check](rbo_verifier/row_cardinality.py) uses only
 fields fixed before any join introduces multiple choices. A dependency
 derived from the predicates of this input applies only to the requested
-grouping operator. [Tests](ut/test_logical_congruence.py) cover both
+grouping operator. [Tests](ut/test_row_cardinality.py) cover both
 join directions, nullable keys and null-safe comparisons.
 
 Packing a join tree can temporarily remove a logical SUM annotation.
