@@ -340,12 +340,16 @@ python3 -m native_adapter verify before.json after.json --observation initial.js
 ```
 
 To prove through saved logical intermediates, add one `--via PLAN` per
-intermediate in order. The command tries the direct pair first. If it is
-inconclusive, each link gets the same row bound, input restrictions,
-original observation and per-comparison timeouts. A composed result has
+intermediate in order. The command first tries a direct structural proof
+or a single-row reduction. Before spending the general SMT budget on the
+endpoints, it tries to prove each adjacent pair. If a link fails, the
+checker can still solve the original endpoint problem with its full budget.
+Each link gets the same row bound, input restrictions, original observation
+and per-comparison timeouts. A composed result has
 `proof_method: native_pair_chain`. Its `proof_chain` lists the actual plan
 digests and the method and observation proved for each link. A failed
-link is recorded in `chain_stopped` alongside the direct verdict. Only
+link is recorded in `chain_stopped` if the direct comparison also remains
+inconclusive. Only
 the direct comparison can establish that the two endpoints differ.
 
 The command pins the admitted inputs and checks the largest bound first.

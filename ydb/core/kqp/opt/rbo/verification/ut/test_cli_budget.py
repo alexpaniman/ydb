@@ -14,6 +14,53 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
 
 @unittest.skipUnless(hasattr(signal, "setitimer"), "requires POSIX timers")
 class ConstructionDeadlineTest(unittest.TestCase):
+    def test_native_chain_precedes_general_smt_and_falls_back_to_the_endpoints_once(self):
+        from .test_subplans import _scan_scalar_snapshot
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import Result
+
+        snapshots = {name: cli.parse_snapshot(_scan_scalar_snapshot()) for name in "abc"}
+        names = {id(snapshot): name for name, snapshot in snapshots.items()}
+        args = ["a", "c", "--via", "b", "--observation", "a", "--diagnostic-transformation-pair",
+                "--rows", "2", "--solver", "z3", "--timeout-ms", "1234", "--construction-timeout-ms", "1000"]
+
+        def loaded(path):
+            return snapshots[str(path)], str(path)
+
+        def build(before, after, *args, **kwargs):
+            pair = names[id(before)] + names[id(after)]
+            method = "logical_bag_congruence" if pair == "ab" else None
+            return SimpleNamespace(pair=pair, observation_kind="bag", proof_method=method, semantic_mode=None)
+
+        for last_link, endpoint in (("VERIFIED_BOUNDED", None), ("COUNTEREXAMPLE", "VERIFIED_BOUNDED"),
+                                    ("COUNTEREXAMPLE", "UNKNOWN"), ("UNKNOWN", "COUNTEREXAMPLE")):
+            calls = []
+
+            def solve(problem, solver, bound, timeout):
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0, 0))
+                self.assertEqual((bound, timeout), (2, 1234))
+                calls.append(problem.pair)
+                status = {"ab": "VERIFIED_BOUNDED", "bc": last_link, "ac": endpoint}[problem.pair]
+                if status == "COUNTEREXAMPLE":
+                    return Result(status, bound, witness={problem.pair: []})
+                return Result(status, bound, reason="timeout" if status == "UNKNOWN" else None)
+
+            with self.subTest(link=last_link, endpoint=endpoint), \
+                    mock.patch.object(cli, "build_transformation_pair_problem", side_effect=build), \
+                    mock.patch.object(cli, "solve", side_effect=solve), redirect_stdout(io.StringIO()) as out:
+                cli.main(args, native_loader=loaded)
+                verdict = json.loads(out.getvalue())
+                self.assertEqual(calls, ["ab", "bc"] if endpoint is None else ["ab", "bc", "ac"])
+                self.assertEqual(verdict["status"], endpoint or "VERIFIED_BOUNDED")
+                if endpoint is None:
+                    self.assertEqual(verdict["proof_method"], "native_pair_chain")
+                elif endpoint == "COUNTEREXAMPLE":
+                    self.assertEqual(verdict["witness"], {"ac": []})
+                elif endpoint == "UNKNOWN":
+                    self.assertEqual(verdict["chain_stopped"]["link"], 2)
+                    self.assertNotIn("witness", verdict)
+                else:
+                    self.assertEqual(verdict["proof_method"], "smt")
+
     def test_native_chain_composes_only_the_same_domain_observation_and_plan_bytes(self):
         from .test_subplans import _scan_scalar_snapshot
 
