@@ -202,6 +202,14 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
     if status not in EXITS or process["exit_code"] != EXITS[status]:
         raise OfflineError("verifier status and exit code disagree")
     bounded = status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE", "SCHEMA_MISMATCH", "UNKNOWN"}
+    if "witness_error_side" in verdict and (
+            status != "COUNTEREXAMPLE" or not isinstance(verdict.get("witness"), dict)
+            or verdict["witness_error_side"] not in ("before", "after")):
+        raise OfflineError("invalid error side for a counterexample")
+    if "in_domain_proof_method" in verdict and (
+            status != "UNKNOWN" or verdict["in_domain_proof_method"] not in ("logical_guarded_congruence", "smt")
+            or not verdict.get("reason")):
+        raise OfflineError("invalid proof restricted to inputs outside model exclusions")
     if "table_row_bounds" in verdict:
         raise OfflineError("unexpected table_row_bounds in a uniform-bound run")
     if "witness_row_bound" in verdict or "witness_table_row_bounds" in verdict:

@@ -378,6 +378,29 @@ class OfflineWorkflowTest(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(OfflineError, "witness search"):
                 decode(verdict | change)
 
+    def test_partial_proof_and_error_direction_cannot_change_the_verdict(self):
+        hashes = {role: digest(self.before) for role in ("before", "after", "observation")}
+        case = {"scope": "native-pair", "inputs": {role: {"sha256": value} for role, value in hashes.items()}}
+        common = {"comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR", "native_structure_sha256": hashes,
+                  "row_bound": 2, "task_bound": 2, "observation_kind": "bag"}
+        (self.root / "stderr.txt").write_text("")
+
+        def decode(code, **fields):
+            atomic_json(self.root / "stdout.txt", common | fields)
+            return _decode_verdict(self.root, {"exit_code": code, "stop_reason": None}, case, self.limits())
+
+        for method in ("smt", "logical_guarded_congruence"):
+            fields = {"reason": "reachable guard", "in_domain_proof_method": method}
+            self.assertEqual(decode(2, status="UNKNOWN", **fields)["in_domain_proof_method"], method)
+            with self.assertRaisesRegex(OfflineError, "model exclusions"):
+                decode(0, status="VERIFIED_BOUNDED", **fields)
+        fields = {"status": "COUNTEREXAMPLE", "witness_error_side": "before"}
+        self.assertEqual(decode(1, witness={"T": [{}]}, **fields)["witness_error_side"], "before")
+        with self.assertRaisesRegex(OfflineError, "error side"):
+            decode(1, **fields)
+        with self.assertRaisesRegex(OfflineError, "error side"):
+            decode(1, status="COUNTEREXAMPLE", witness={"T": [{}]}, witness_error_side="both")
+
     def test_native_congruence_can_prove_both_observations(self):
         hashes = {role: digest(self.before) for role in ("before", "after", "observation")}
         case = {"scope": "native-pair", "inputs": {role: {"sha256": value} for role, value in hashes.items()}}

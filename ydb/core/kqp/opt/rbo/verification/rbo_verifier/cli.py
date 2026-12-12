@@ -341,6 +341,7 @@ def _scalar_witness(options, results, load, check):
     direct = min((n for n, r in results.items() if r["status"] == "COUNTEREXAMPLE" and "witness" in r),
                  default=None)
     unresolved = [n for n, r in results.items() if r["status"] in {"UNKNOWN", "UNSUPPORTED"}
+                  and not r.get("in_domain_proof_method")
                   and r.get("native_structure_sha256") and (direct is None or n < direct)
                   and (not options.table_rows or "table_row_bounds" in r)]
     if not unresolved:
@@ -489,6 +490,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 return code, chain
             chain_failure = chain["chain_stopped"]
         result = solve(problem, options.solver, bound, options.timeout_ms)
+        if result.status == "UNKNOWN" and problem.proof_method == "logical_guarded_congruence":
+            observation_metadata.pop("proof_method", None)
         if result.status == "UNKNOWN" and chain_failure is not None:
             observation_metadata["chain_stopped"] = chain_failure
         if native_loader is not None and result.status == "VERIFIED_BOUNDED" and problem.proof_method is None:

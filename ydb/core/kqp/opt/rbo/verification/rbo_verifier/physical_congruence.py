@@ -558,6 +558,75 @@ def _closed_lookup(snapshot, nodes, root, column):
     return fragment
 
 
+def guarded_logical_bags(before, after, row_bound, checked):
+    """Prove bag equality only where the row evaluator's count exclusions all hold."""
+    lookups = []
+    for side, validated in (("before", before), ("after", after)):
+        snapshot = validated.snapshot
+        if snapshot.stage_graph is not None:
+            return False
+        nodes = snapshot.plan.node_map()
+        for n in snapshot.plan.nodes:
+            if not isinstance(n, Project) or (side, n.id) not in checked:
+                continue
+            for c in n.columns:
+                if c.require_at_most_one is None:
+                    continue
+                counted = _counted_scalar(nodes, n, c, validated.schemas)
+                if counted is None:
+                    continue
+                group, sole = counted
+                lookup = _closed_lookup(snapshot, nodes, group.input, sole.input)
+                if lookup is None:
+                    continue
+                maximum = input_cardinality_bound(lookup, group.input, row_bound, validated.schemas)
+                if maximum is not None and maximum < 1 << 64:
+                    lookups.append((lookup, sole.output_type, validated.schemas))
+
+    def normalize(side, validated):
+        snapshot = validated.snapshot
+        original = snapshot.plan.node_map()
+        nodes = dict(original)
+        for node in snapshot.plan.nodes:
+            if isinstance(node, Project) and (side, node.id) in checked:
+                nodes[node.id] = replace(node, columns=tuple(replace(c, require_at_most_one=None) for c in node.columns))
+        descriptors = []
+        for sub in snapshot.plan.subplans:
+            if isinstance(sub, ScalarSubplan) and not sub.dependencies:
+                # The independent COUNT covers NULL rows and the entire
+                # closed lookup. Its global group exists even on empty input.
+                # On this domain MIN is NULL or the scalar's only value.
+                value = sub.output.column
+                source = _closed_lookup(snapshot, original, sub.root, value)
+                if source is not None and any(
+                    sub.output.type == kind and proven_observation(
+                        source, target, before_evaluation=True, row_bound=row_bound,
+                        schemas=(validated.schemas, schemas), preserve_scan_order=False) == "bag"
+                    for target, kind, schemas in lookups
+                ):
+                    name = "$lookup_min." + sub.binding
+                    if name in nodes:
+                        return None
+                    trait = AggregateTrait(value, "min", value, sub.output.type, True, False, False)
+                    nodes[name] = Aggregate(name, sub.root, (), (trait,), "undefined", False)
+                    sub = replace(sub, root=name, output=replace(sub.output, nullable=True))
+            descriptors.append(sub)
+        return ValidatedPlan(replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes.values()),
+                                                            subplans=tuple(descriptors))))
+
+    try:
+        lhs, rhs = normalize("before", before), normalize("after", after)
+    except SnapshotError:
+        return False
+    if lhs is None or rhs is None:
+        return False
+    if proven_observation(lhs.snapshot, rhs.snapshot, before_evaluation=True, row_bound=row_bound,
+                          schemas=(lhs.schemas, rhs.schemas)) is not None:
+        return True
+    from .subquery_congruence import correlated_bag_observation
+    return correlated_bag_observation(lhs, rhs, row_bound) is not None
+
+
 def prove_scalar_lookup_bound(before, after, row_bound):
     """Return the Initial scalar lookups required to have at most one row, or None if unproved."""
     if proves_endpoint(before, after, row_bound):

@@ -288,6 +288,54 @@ class EndpointCongruenceTest(unittest.TestCase):
             plan = replace(left.plan, nodes=(*left.plan.nodes, ordered, take, client), root=client.id)
             self.assertEqual(physical_congruence._has_only_blocking_limits(replace(left, plan=plan)), expected)
 
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_guarded_bag_proof_keeps_exclusions_and_checks_the_counted_rows(self):
+        def col(name):
+            return Expr("column", column=name)
+
+        tables = tuple(Table(t, (Column("k", "Int64", False), Column("v", "Int64", True)), ()) for t in ("A", "B"))
+        values = Scan("values", "A", (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        probe = Scan("probe", "B", (ScanColumn("k", "pk"),), None, None)
+        use = Filter("equal", probe.id, Expr("eq", (col("pk"), col("scalar"))))
+        scalar = ScalarSubplan("scalar", values.id, SubplanOutput("v", "Int64", True), (use.id,))
+        initial = Snapshot(tables, Plan((values, probe, use), use.id, ("pk",), (scalar,)))
+        count = AggregateTrait("k", "count", "n", "Uint64", False, False, False)
+        minimum = AggregateTrait("v", "min", "m", "Int64", True, False, False)
+        checked = Project("checked", "total", (Projection("scalar", col("m"), require_at_most_one="n"),), False)
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        cross = Join("cross", probe.id, checked.id, "cross", (), true)
+
+        def inlined(source=values, counter=count, condition=use.predicate):
+            total = Aggregate("total", source.id, (), (counter, minimum), "undefined", False)
+            root = replace(use, input=cross.id, predicate=condition)
+            return Snapshot(tables, Plan((source, total, checked, probe, cross, root), root.id, ("pk",), ()))
+
+        for a, b in ((initial, inlined()), (inlined(), initial)):
+            problem = verify.build_transformation_pair_problem(a, b, 2, observation_snapshot=initial)
+            self.assertEqual(problem.proof_method, "logical_guarded_congruence")
+            self.assertEqual(problem.semantic_mismatch.predicate, smt.FALSE)
+            self.assertNotEqual(problem.soundness_exclusion.predicate, smt.FALSE)
+            verdict = verify.solve(problem, SOLVER, 2, 5000)
+            self.assertEqual(verdict.status, "UNKNOWN")
+            self.assertIn("cardinality guard", verdict.reason)
+            self.assertEqual(verdict.to_json()["in_domain_proof_method"], "logical_guarded_congruence")
+        lhs, rhs = ValidatedPlan(initial), ValidatedPlan(inlined())
+        checked_nodes = {("after", checked.id)}
+        self.assertFalse(physical_congruence.guarded_logical_bags(lhs, rhs, 2, set()))
+        self.assertFalse(physical_congruence.guarded_logical_bags(lhs, rhs, 2**64, checked_nodes))
+        self.assertTrue(physical_congruence.guarded_logical_bags(lhs, rhs, 2**64 - 1, checked_nodes))
+        # COUNT(v) can be zero on two rows. A different lookup or filter
+        # can also disagree on a database satisfying every guard.
+        for change in (inlined(counter=replace(count, input="v")),
+                       inlined(source=replace(values, predicate=Expr("exists", (col("v"),)))),
+                       inlined(condition=true)):
+            self.assertFalse(physical_congruence.guarded_logical_bags(lhs, ValidatedPlan(change), 2, checked_nodes))
+            problem = verify.build_transformation_pair_problem(initial, change, 2, observation_snapshot=initial)
+            self.assertIsNone(problem.proof_method)
+            result = verify.solve(problem, SOLVER, 2, 5000)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+            self.assertNotIn("in_domain_proof_method", result.to_json())
+
     def test_logical_membership_requires_the_same_scalar_error_and_success_domains(self):
         def col(name):
             return Expr("column", column=name)

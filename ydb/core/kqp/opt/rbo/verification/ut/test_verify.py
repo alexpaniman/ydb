@@ -3816,22 +3816,22 @@ class SolverProtocolTest(unittest.TestCase):
         self.assertIn("(get-value (v_0))", formulas[2])
 
     @staticmethod
-    def _singleton_problem(*, changed=False, enabled=smt.TRUE):
+    def _singleton_problem(*, changed=False, enabled=smt.TRUE, errors=(smt.FALSE, smt.FALSE)):
         script = smt.Script()
         value = script.fresh_constant("singleton_value", smt.INT)
         columns = (Column("x", "Int64", False),)
 
-        def family(payload):
+        def family(payload, error):
             return relation_model.RelationFamily((relation_model.Outcome(
                 enabled,
                 relation_model.Relation(columns, (relation_model.Row(
                     smt.TRUE, {"x": Value("Int64", smt.FALSE, payload)},
                 ),)),
-                smt.FALSE,
+                error,
             ),))
 
         mismatch = relation_model.family_mismatch(
-            family(value), family(smt.add(value, smt.ONE) if changed else value),
+            family(value, errors[0]), family(smt.add(value, smt.ONE) if changed else value, errors[1]),
             ScalarEncoder(script),
         )
         script.assert_obligation(mismatch.counterexample)
@@ -3840,6 +3840,48 @@ class SolverProtocolTest(unittest.TestCase):
             semantic_mismatch=relation_model.MismatchBranch("semantic_mismatch", mismatch.counterexample),
             preferred_branches=mismatch.preferred_branches,
         ), value
+
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_singleton_errors_are_directional_and_payloads_remain_observable(self):
+        for errors, side in (((smt.TRUE, smt.FALSE), "before"), ((smt.FALSE, smt.TRUE), "after")):
+            problem, _ = self._singleton_problem(errors=errors)
+            self.assertEqual(problem.preferred_branches[0].witness_error_side, side)
+            result = verifier.solve(problem, SOLVER, 2, 5000)
+            self.assertEqual(result.status, "COUNTEREXAMPLE")
+            self.assertEqual(result.to_json()["witness_error_side"], side)
+            disabled, _ = self._singleton_problem(errors=errors, enabled=smt.FALSE)
+            self.assertIsNone(disabled.preferred_branches)
+        both, _ = self._singleton_problem(changed=True, errors=(smt.TRUE, smt.TRUE))
+        self.assertEqual(verifier.solve(both, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_symbolic_error_split_matches_the_original_obligation(self):
+        for changed in (False, True):
+            script = smt.Script()
+            x = script.fresh_constant("x", smt.INT)
+            left_error, right_error = smt.eq(x, smt.ZERO), smt.eq(x, smt.ONE)
+
+            def endpoint(error, value):
+                row = relation_model.Row(smt.TRUE, {"x": Value("Int64", smt.FALSE, value)})
+                relation = relation_model.Relation((Column("x", "Int64", False),), (row,))
+                return relation_model.RelationFamily((relation_model.Outcome(smt.TRUE, relation, error),))
+
+            m = relation_model.family_mismatch(endpoint(left_error, smt.ZERO),
+                                               endpoint(right_error, smt.ONE if changed else smt.ZERO),
+                                               ScalarEncoder(script))
+            self.assertEqual([b.witness_error_side for b in m.preferred_branches], ["before", "after", None])
+            parts = smt.or_(*(b.predicate for b in m.preferred_branches))
+            script.assert_obligation(smt.not_(smt.eq(m.counterexample, parts)))
+            self.assertEqual(verifier.query_solver(Problem(script, {}), SOLVER, timeout_ms=5000).status, "unsat")
+            # With neither error possible the third branch alone decides.
+            script = smt.Script()
+            self.assertEqual(script.fresh_constant("x", smt.INT), x)
+            script.assert_term(smt.eq(x, smt.int_value(2)))
+            script.assert_obligation(m.counterexample)
+            problem = Problem(script, {}, mismatch_branches=m.branches, preferred_branches=m.preferred_branches)
+            result = verifier.solve(problem, SOLVER, 2, 5000)
+            self.assertEqual(result.status, "COUNTEREXAMPLE" if changed else "VERIFIED_BOUNDED")
+            self.assertNotIn("witness_error_side", result.to_json())
 
     def test_singleton_duplicate_comparison_keeps_complete_predicates(self):
         a, b = smt.symbol("selector_a", smt.BOOL), smt.symbol("selector_b", smt.BOOL)
@@ -3905,6 +3947,19 @@ class SolverProtocolTest(unittest.TestCase):
             result = verifier.query_solver(problem, "solver")
         self.assertEqual(result.status, "unknown")
         run.assert_called_once()
+
+    def test_partial_proof_requires_an_unsat_in_domain_query(self):
+        problem, _ = self._singleton_problem(changed=True)
+        predicate = problem.script.fresh_constant("guard_fails", smt.BOOL)
+        exclusion = relation_model.MismatchBranch("model_domain", predicate)
+        problem = replace(problem, soundness_exclusion=exclusion, soundness_exclusions=(exclusion,))
+        for status in ("unknown", "unsat"):
+            responses = [subprocess.CompletedProcess(["solver"], 0, v + "\n", "") for v in ("sat", status)]
+            with mock.patch.object(verifier, "_run_solver", side_effect=responses) as run:
+                result = verifier.solve(problem, "solver", 2)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(result.status, "UNKNOWN")
+            self.assertEqual(result.to_json().get("in_domain_proof_method"), "smt" if status == "unsat" else None)
 
     def test_singleton_portfolio_reuses_branch_for_counterexample_model(self):
         problem, value = self._singleton_problem(changed=True)

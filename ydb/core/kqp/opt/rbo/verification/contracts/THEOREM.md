@@ -84,7 +84,7 @@ predicate for each normalized left and right outcome. The explicit binary64
 mode instead uses the two language-absence branches and one differing enabled
 schedule-pair branch per normalized pair.
 
-In default mode there is one exact branch-first exception. When both result families are
+Default mode can start with an exact cover. When both result families are
 ordered singletons with no decisions or choices, have position-compatible
 schemas, carry the same nonempty positional null-safe unique key, and publish
 the same positional order covering that key, `relation.py` may attach a
@@ -93,8 +93,17 @@ asymmetric-error cases, bidirectional per-live-row key absence, and non-key
 payload mismatch from the side with fewer live slots. Under the trusted
 uniqueness certificate, bidirectional key inclusion gives the same set with
 one row per key; one complete payload direction and the shared total order therefore
-give exact sequence equality. The solver skips the canonical probe only for
-this cover. Ineligible or over-budget shapes retain the ordinary schedule.
+give exact sequence equality.
+
+Two singleton families also admit a simpler cover when both absence
+predicates reduce to false and the two unmatched predicates are identical.
+The verifier can check one copy of the complete predicate. When both
+outcomes are always enabled, carry no choices or decisions and have distinct
+error terms, it checks each direction of asymmetric failure first. On joint
+success it checks the original unmatched predicate, including duplicate
+counts and any observable order. Two errors agree. For one logical outcome
+against many physical schedules, the solver can instead check small
+disjunctions covering all original branches, including both absence checks.
 
 In either schedule, `VERIFIED_BOUNDED` requires the canonical assertion to be
 `UNSAT` or every selected exact branch to be `UNSAT` before the same deadline.
@@ -147,10 +156,14 @@ semantic mismatch
 or any reachable model-domain exclusion
 ```
 
-The solver checks the exclusion disjunct first. It must be `UNSAT`; `SAT` or
-`UNKNOWN` returns `UNKNOWN` before classifying a semantic mismatch. No database
-constraint assumes an exclusion away. Standalone `SAT` of the raw disjunction
-is not a counterexample: it does not identify which disjunct fired.
+The solver checks the exclusion disjunct first. A bounded proof requires
+this disjunct to be `UNSAT`. A timeout leaves the comparison `UNKNOWN`.
+If an exclusion is reachable, the exact model can still search for a
+semantic mismatch on a database outside **all** exclusions. A witness
+there establishes a counterexample. An `UNSAT` result for that restricted
+search establishes agreement only on those inputs. The overall verdict
+remains `UNKNOWN`. Standalone `SAT` of the raw disjunction does not identify
+which disjunct fired and cannot establish a counterexample.
 
 For a checked String `Unwrap` projection marked `require_total`, the exclusion
 is an enabled, successful input execution containing a present row whose source
@@ -167,9 +180,10 @@ The exporter admits only the exact native shape
 and result types. The separate exclusion asks whether any enabled, successful,
 routed input contains a present row with count greater than one. It binds all
 carried choices and is checked before result equality, even when a downstream
-operator discards that row. Only a discharged exclusion permits the value-only
-projection; reachable failure or a solver timeout yields `UNKNOWN`, never a
-proof or counterexample. The marker is not allowed inside a relational subplan
+operator discards that row. The value-only projection is sound on databases
+where this exclusion is false. A [guarded bag proof](../TRUSTED_CORE.md)
+can discharge the semantic part on that domain while leaving the original
+exclusion intact. The marker is not allowed inside a relational subplan
 or combined with another error marker. It adds no unbounded cardinality premise
 and does not model the general error behavior of `Ensure`.
 
