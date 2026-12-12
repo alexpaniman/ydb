@@ -627,6 +627,38 @@ four rows in total before searching all sizes. The `attempts` list records
 the caps and solver results. All input restrictions apply throughout.
 This command never changes the verdict from `verify`.
 
+#### Comparing complete results under a timing assumption
+
+`verify-scalar-timing` checks both successful results and errors under
+one of the two rules above. Use the same rule for all checked COUNT/MIN
+projections on both sides. Original scalar subplans keep their usual
+consumer demand. For example, try TPC-DS Q6 from the
+[stage corpus](../BENCHMARK_COVERAGE.md#offline-stage-release).
+
+```bash
+pair="$corpus/cases/tpcds-q6-r0-s0-inline-scalar-subplans"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
+python3 -m native_adapter verify-scalar-timing "${plans[@]}" --solver "$z3" --rows 2 --timing consumer
+python3 -m native_adapter verify-scalar-timing "${plans[@]}" --solver "$z3" --rows 2 --timing producer
+```
+
+The first command proves equivalence under consumer timing. The second
+finds two qualifying dates and no sales. The old filter has no input and
+the new producer raises an error. For a whole logical result, use the
+Initial archive as both the first argument and `--observation`.
+
+| Exit | Status | What to inspect |
+|---:|---|---|
+| 0 | `VERIFIED_BOUNDED_CONDITIONAL` | `proof_method`, `assumption`, the reported bounds and observation |
+| 1 | `COUNTEREXAMPLE_CONDITIONAL` | `witness`, `outcomes`, `guards` and `witness_error_side` (null for two different successful bags) |
+| 2 | `UNKNOWN` | `reason`, including unmatched ordering or a limit that might hide a bag difference |
+
+These are [conditional comparisons](../TRUSTED_CORE.md#scalar-timing-and-complete-results).
+They cannot establish when a particular YDB execution evaluates a check.
+Keep the ordinary `verify` verdict for regression baselines. The
+[benchmark results](../BENCHMARK_COVERAGE.md#scalar-timing-comparisons)
+show how changing timing affects the four open scalar stages.
+
 #### Testing whether any fixed choice of check timing works
 
 Pass `--paired` to search two databases together. This can rule out a

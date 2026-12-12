@@ -576,6 +576,50 @@ These are elapsed times from individual process receipts, including startup.
 The runs used the same captures, Python, Z3 and 60-second solver budget
 in twelve disjoint batches. Machine load can differ between runs.
 
+### Scalar timing comparisons
+
+On `fea7a9e25e9` the [complete timing check](native_adapter/README.md#comparing-complete-results-under-a-timing-assumption)
+ran under both hypotheses on all 36 guarded stages and five guarded
+whole logical result slots. At two rows per table, producer timing gave
+35 conditional proofs and six conditional counterexamples. Consumer
+timing gave 36 conditional proofs and five conditional counterexamples.
+The 34 comparisons already proved by the ordinary verifier agreed under
+both assumptions.
+
+The other seven comparisons are below. “Error before” and “error after”
+mean the opposite side succeeded on the same input. The two columns
+can use different inputs.
+
+| TPC-DS comparison | Check at producer | Check at consumer |
+|---|---|---|
+| Q6 scalar inlining | Error after | Equivalent |
+| Q14 second result, scalar inlining | Error after | Error before |
+| Q14 second result, logical rewrites I | Equivalent | Error after |
+| Q54 scalar inlining | Error after | Equivalent |
+| Q6 whole logical result | Error after | Error before |
+| Q14 second whole logical result | Error after | Error before |
+| Q54 whole logical result | Error after | Error before |
+
+Every producer witness needed only two calendar rows. At 10¹⁸ the same
+11 conditional counterexamples reproduced using at most two rows per
+table. An independent replay encoded eager checks with a checked LIMIT
+and delayed checks with scalar subplans at their uses. All 22 replays
+confirmed both outcomes. These results leave the engine's choice of
+timing open. The ordinary counterexample count stays at three.
+
+The Q6 and Q14 proofs in the table hold through 10¹⁸. Q54 proves at
+one million. At 10¹⁸ its Decimal sum needs more information. Either
+`--table-rows /Root/test/ds/store=10000001000` or
+`--max-decimal-abs-sum /Root/test/ds/store_sales.ss_ext_sales_price=100000000000000000`
+suffices under consumer timing.
+
+At two rows, direct SMT confirmed the Q6 and Q14 proofs with structural
+shortcuts disabled. Direct Q54 comparison exceeded 130 seconds. Checking
+its error bits and then the presence, NULL flags and values of the key
+and SUM argument on all 16 candidate input rows took under one second
+of solver time. The 18 operators from that aggregate through the output
+matched exactly after renaming node IDs.
+
 ### Paired scalar inputs
 
 On `7345eae1f7d`, the [paired search](native_adapter/README.md#testing-whether-any-fixed-choice-of-check-timing-works)
