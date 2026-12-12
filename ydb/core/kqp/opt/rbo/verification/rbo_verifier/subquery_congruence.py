@@ -7,7 +7,7 @@ from .analysis import AnalysisError, ValidatedPlan, _project_effects, analyze_va
 from .ir import (
     Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
-    _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs, query_parameters,
+    _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs, query_parameters, snapshot_expressions,
 )
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 from .logical_congruence import input_cardinality_bound, proven_observation
@@ -348,6 +348,152 @@ def _copy_origins(node, nodes, schemas):
         fields = {k: aliases[v] for k, v in fields.items()}
         node = nodes[node.input]
     return node.id, fields
+
+
+def _checked_comparison(context, source, term, guards, *, needle=None):
+    """Trace a probe field and a checked scalar through a cross product."""
+    nodes, schemas = context.nodes, context.schemas
+    if term.kind != "eq" or term.null_safe or len(term.args) != 2 or any(a.kind != "column" for a in term.args):
+        return None
+    root, fields = _copy_origins(nodes[source], nodes, schemas)
+    cross = nodes[root]
+    if not isinstance(cross, Join) or cross.kind != "cross" or cross.keys or cross.predicate != _TRUE:
+        return None
+    guard, right = _copy_origins(nodes[cross.right], nodes, schemas)
+    if guard not in guards or not _closed_probe_input(cross.left, nodes, {}):
+        return None
+    checked = {k for k, v in fields.items() if right.get(v) == guards[guard]}
+    probe = {k for k, v in fields.items() if v in schemas[cross.left]}
+    a, b = (arg.column for arg in term.args)
+    if needle is not None and needle not in probe:
+        return None
+    if (a in probe and b in checked) or (b in probe and a in checked):
+        return guard
+    return None
+
+
+def _checked_filter_form(validated, guards):
+    """Split only at a leading test, retaining the checked Project at its original site."""
+    from .projection_congruence import _live_fields
+    context = analyze_validated(validated)
+    nodes = context.nodes
+    plan = validated.snapshot.plan
+    calls = {}
+    for sub in plan.subplans:
+        if (not isinstance(sub, InSubplan) or sub.dependencies or sub.predicate or sub.element or sub.bound_body
+                or sub.nullable or sub.lookup.nullable or sub.output.nullable or len(sub.consumers) != 1
+                or sub.lookup.type != sub.output.type or sub.lookup.type not in INTEGER_TYPES | STRING_TYPES):
+            return None
+        site, = sub.consumers
+        if site in calls or not guards.keys().isdisjoint(_plan_descendants(nodes, sub.root)):
+            return None
+        calls[site] = sub
+    fresh = _fresh_names(validated)
+    rewritten = dict(nodes)
+    uses = {}
+    for node in plan.nodes:
+        if (not isinstance(node, Filter) or node.predicate.kind != "and" or len(node.predicate.args) != 2):
+            continue
+        first, second = node.predicate.args
+        if node.id in calls:
+            # A total, two-valued IN as the first conjunct admits exactly
+            # the rows on which the checked equality must be evaluated.
+            sub = calls[node.id]
+            if first != Expr("column", column=sub.binding):
+                return None
+            guard = _checked_comparison(context, node.input, second, guards, needle=sub.lookup.column)
+            if guard is None:
+                return None
+            test = node.id
+            key = JoinKey(sub.lookup.column, sub.output.column)
+            semi = Join(fresh("members"), node.input, sub.root, "left_semi", (key,), _TRUE)
+            rewritten[semi.id] = semi
+            rewritten[node.id] = replace(node, input=semi.id, predicate=second)
+        else:
+            # Every left row contributes at least one result, even on a
+            # miss. Moving its first comparison before the join preserves
+            # demand. A NULL comparison can skip only a total residual.
+            join = nodes[node.input]
+            if (len(guards) != 1 or not isinstance(join, Join) or join.kind != "left" or join.predicate != _TRUE
+                    or context.parents[join.id] != {node.id}
+                    or not expression_columns(first) <= context.schemas[join.left].keys()):
+                continue
+            guard = _checked_comparison(context, join.left, first, guards)
+            if guard is None:
+                continue
+            early = Filter(fresh("left_test"), join.left, first)
+            test = early.id
+            rewritten[early.id] = early
+            rewritten[join.id] = replace(join, left=early.id)
+            rewritten[node.id] = replace(node, predicate=second)
+        if guard in uses:
+            return None
+        uses[guard] = test
+    if uses.keys() != guards.keys() or any(rewritten[k] is nodes[k] for k in calls):
+        return None
+    form = ValidatedPlan(_form(validated.snapshot, rewritten, rewritten, ()))
+    # The equality must be the only use of this partial field. In
+    # particular, no join key, residual or second consumer of a shared
+    # producer may depend on it, even through a chain of aliases.
+    live = _live_fields(analyze_validated(form), skip_predicates=set(uses.values()))
+    if any(field in live[k] for k, field in guards.items()):
+        return None
+    return form
+
+
+def checked_filter_observation(before, after, row_bound, originals):
+    """Compare the guarded sites as well as the complete successful bags."""
+    from .physical_congruence import _counted_scalar, _has_only_blocking_limits
+    from .projection_congruence import _total_at_site, projected_observation
+    if (after.snapshot.plan.subplans or before.snapshot.semantic_mode or after.snapshot.semantic_mode
+            or not any(isinstance(n, Project) and any(c.require_at_most_one is not None for c in n.columns)
+                       for n in before.snapshot.plan.nodes)
+            or any(s.stage_graph or not _has_only_blocking_limits(s) for s in originals)):
+        return None
+    forms = []
+    checks = []
+    try:
+        for side in (before, after):
+            snapshot = side.snapshot
+            if any(not _total_at_site(replace(e, args=())) and not (
+                    e.kind == "stable_pickle" and e.source_type in INTEGER_TYPES)
+                   for e in snapshot_expressions(snapshot)):
+                return None
+            nodes = snapshot.plan.node_map()
+            guards = {}
+            for node in snapshot.plan.nodes:
+                if not isinstance(node, (EmptySource, Scan, Filter, Project, Aggregate, Join, UnionAll)):
+                    return None
+                if isinstance(node, Scan) and node.pushed_limit is not None:
+                    return None
+                if isinstance(node, Aggregate) and (node.phase != "undefined" or any(t.unwrap for t in node.aggregates)):
+                    return None
+                if not isinstance(node, Project):
+                    continue
+                if node.logical_window or any(c.require_total or c.error_on_null for c in node.columns):
+                    return None
+                for c in node.columns:
+                    if c.require_at_most_one is not None:
+                        if node.id in guards or _counted_scalar(nodes, node, c, side.schemas) is None:
+                            return None
+                        guards[node.id] = c.output
+                        nodes[node.id] = replace(node, columns=tuple(
+                            replace(item, require_at_most_one=None) for item in node.columns))
+            checks.append(guards)
+            forms.append(ValidatedPlan(_form(snapshot, nodes, nodes, snapshot.plan.subplans)))
+        if len(checks[0]) != len(checks[1]) or len(checks[0]) > 16:
+            return None
+        transformed = _checked_filter_form(before, checks[0])
+        if transformed is None or projected_observation(transformed, after, require_layout_change=False) != "bag":
+            return None
+    except (AnalysisError, SnapshotError):
+        return None
+    # Reordering the rows of a join can affect reductions. Require a
+    # separate proof with no scan-order assumption for all ordinary
+    # expressions, sets, residuals and aggregates on both sides.
+    left, right = forms
+    return proven_observation(left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
+                              schemas=(left.schemas, right.schemas), preserve_scan_order=False)
 
 
 def _repeatable_body_node(node):

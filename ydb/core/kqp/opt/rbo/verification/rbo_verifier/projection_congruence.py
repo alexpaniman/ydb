@@ -26,7 +26,7 @@ def _total_at_site(expr):
     return expr.kind == "void" or _total_probe_expression(expr, decimal_arithmetic=True)
 
 
-def _live_fields(context):
+def _live_fields(context, *, skip_predicates=()):
     """Bound demand at forwarding maps, including every consumer of a shared stream."""
     plan = context.snapshot.plan
     needed = {key: set() for key in context.nodes}
@@ -46,7 +46,7 @@ def _live_fields(context):
         elif isinstance(node, (Filter, Sort, Limit)):
             source = needed[node.input]
             source.update(live)
-            if isinstance(node, Filter):
+            if isinstance(node, Filter) and key not in skip_predicates:
                 source.update(expression_columns(node.predicate))
             elif isinstance(node, Sort):
                 source.update(k.column for k in node.order)

@@ -300,6 +300,34 @@ It validates both resulting plans and separately proves the complete
 successful result. A failure to establish either part leaves the original
 guard obligations in the row model.
 
+The [checked filter proof](rbo_verifier/subquery_congruence.py) reports
+`logical_checked_filter_congruence`. Here both plans already contain the
+same checked scalar producer. A cross join attaches its one row to a
+closed probe. The verifier traces the checked field through copies to an
+ordinary equality with a probe column. It checks every consumer, including
+other uses of a shared stream, for any additional use of the checked field.
+Two local changes can preserve this evaluation site.
+
+* If the equality is the first conjunct above a left join, it can move
+  into the left input. Each left row contributes at least one joined
+  row, even on a miss. Multiple matches repeat the same test. A NULL
+  test can skip only a total residual. The join must be private to the
+  filter and the plan can have only one checked scalar for this change.
+* If the first conjunct is a closed, non-null IN and the second is the
+  checked equality, a left semijoin on the same probe column selects
+  exactly the rows that reach the equality. The set cannot contain
+  another check. A nullable IN could return UNKNOWN, in which case AND
+  can evaluate its second operand even though a semijoin discards the row.
+
+The verifier constructs the local change with every count check intact
+and compares the complete result to the other plan by projection
+congruence. This preserves the checked producers even for an empty
+probe. It separately compares the bags with the checked outputs replaced
+by their values, to verify ordinary computations and order-independent
+reductions. This second check alone cannot establish equivalence.
+The proof applies to logical pairs with a bag observation, including
+bags below matching terminal sorts with positive blocking limits.
+
 For `logical_guarded_congruence`, the row evaluator first records the actual
 inputs to checked logical projections on both sides. A successful input row
 with a missing count or a count above one would trigger a model exclusion.
