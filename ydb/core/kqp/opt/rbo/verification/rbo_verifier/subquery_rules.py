@@ -101,8 +101,20 @@ def _singleton_prefix(limit, nodes):
     return is_scalar_group(group)
 
 
+def _numbered_bag(project):
+    """A keyed ROW_NUMBER chooses its own order among peers.
+
+    With neither partition nor order keys it can observe the incoming
+    sequence. Refuse mixed windows and projections with other effects.
+    """
+    ranks = [c.expression for c in project.columns if c.expression.kind == "window_row_number"]
+    return (len(ranks) == 1 and bool(ranks[0].partition_by or ranks[0].order_by)
+            and all(c.expression.kind in {"column", "window_row_number"} and not c.require_total
+                    and not c.error_on_null and c.require_at_most_one is None for c in project.columns))
+
+
 def bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=None, total=_total_probe_expression,
-                        bag_roots=()):
+                        bag_roots=(), allow_row_number=False):
     # Every consumer of a replaced relation must tolerate a change in row
     # visitation. A single LIMIT, window or checked projection on any path
     # can expose it, including on a second use of a shared relation.
@@ -118,6 +130,8 @@ def bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=N
                 carries_bag = node.phase == "undefined" and stable_group(ident)
             elif isinstance(node, Limit) and stable_group is not None:
                 carries_bag = _singleton_prefix(node, nodes)
+            elif allow_row_number and isinstance(node, Project) and node.logical_window:
+                carries_bag = _numbered_bag(node)
             else:
                 carries_bag = bag_consumer(node, checked_counts=checked_counts, total=total)
         for child in plan_node_inputs(node):
