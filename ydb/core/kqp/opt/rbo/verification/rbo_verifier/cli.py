@@ -15,7 +15,7 @@ from typing import Sequence
 
 from .analysis import source_table_sets
 from .ir import (
-    NativeContextBoundary, NativeWindowProgram, ResultObservation, ScalarSubplan, SnapshotError,
+    Aggregate, Join, NativeContextBoundary, NativeWindowProgram, ResultObservation, ScalarSubplan, SnapshotError,
     load_snapshot, parse_snapshot, query_parameters,
 )
 from .bounds import bound_json, resolve_table_bounds
@@ -420,8 +420,15 @@ def _scalar_witness(options, results, load, check):
     return None
 
 
+def _pinned_window(path, native_loader, expected_digest):
+    program, digest = native_loader(path, window_program=True)
+    if digest != expected_digest:
+        raise SnapshotError("native plan bytes changed while reading window pipeline")
+    return program
+
+
 def load_native_pair(before, after, observation, native_loader, observation_loader=None):
-    """Read each path once, retaining the full before plan for a matching anchor."""
+    """Keep the original byte identity even if a proof needs a second decoding."""
     snapshots = {}
     digests = {}
     for role, path in (("before", before), ("after", after), ("observation", observation)):
@@ -437,15 +444,38 @@ def load_native_pair(before, after, observation, native_loader, observation_load
     if isinstance(snapshots[before][0], NativeWindowProgram) != isinstance(snapshots[after][0], NativeWindowProgram):
         other = after if isinstance(snapshots[before][0], NativeWindowProgram) else before
         if not isinstance(snapshots[other][0], NativeContextBoundary):
-            program, digest = native_loader(other, window_program=True)
-            if digest != snapshots[other][1]:
-                raise SnapshotError("native plan bytes changed while reading window pipeline")
+            digest = snapshots[other][1]
+            program = _pinned_window(other, native_loader, digest)
             if program is not None:
                 snapshots[other] = program, digest
     definition = None
     if observation is not None:
         definition = snapshots[before if digests["before"] == digests["observation"] else observation][0]
     return snapshots[before][0], snapshots[after][0], definition, digests
+
+
+def _replay_scalar_products(options, native_loader, digests, inputs, observation, bound, solver_ms):
+    """Retry a row allocation failure after global windows have become joins.
+
+    Both sides now lower as ordinary plans. Reuse the window proof only
+    with a checked terminal observation and two complete native programs.
+    """
+    if not isinstance(observation, ResultObservation) or getattr(options, "assume_total_udfs", None) is not None:
+        return None
+    for snapshot in inputs:
+        if not (any(isinstance(n, Join) and n.kind == "cross" for n in snapshot.plan.nodes)
+                and any(isinstance(n, Aggregate) and not n.keys for n in snapshot.plan.nodes)):
+            return None
+    left = _pinned_window(options.before, native_loader, digests["before"])
+    if left is None:
+        return None
+    right = _pinned_window(options.after, native_loader, digests["after"])
+    if right is None:
+        return None
+    try:
+        return build_transformation_pair_problem(left, right, bound, solver_ms, observation_snapshot=observation)
+    except VerificationError:
+        return None  # Keep the original row diagnostic when the proof does not apply.
 
 
 def _optional_output_comparison(options, pair, observation, bound, started):
@@ -586,9 +616,12 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 try:
                     problem = builder(*inputs, bound, solver_ms, **observation_options)
                 except VerificationError as error:
-                    # Preserve the ordinary row check whenever it fits. A failed
-                    # allocation budget alone says nothing about text totality.
-                    if pair_diagnostics and isinstance(error.__cause__, RowConstructionLimit):
+                    if not pair_diagnostics or not isinstance(error.__cause__, RowConstructionLimit):
+                        raise
+                    if native_loader is not None and not boundaries:
+                        problem = _replay_scalar_products(options, native_loader, digests, inputs,
+                                                          observation_options["observation_snapshot"], bound, solver_ms)
+                    if problem is None:
                         from .bundle import concat_limit_diagnostic
                         report = concat_limit_diagnostic(*inputs, observation_options["observation_snapshot"], bound)
                         if report is None:
@@ -601,7 +634,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                         if report is not None:
                             report["construction_limit"] = str(error)
                             return 2, _scoped(report, comparison_scope, observation_metadata)
-                    raise
+                        raise
             if try_example and options.rows == 2 and probe is None:
                 # The small model is also the full model. Reuse it if the
                 # diagnostic has no example and the normal solver must run.

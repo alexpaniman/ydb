@@ -254,6 +254,43 @@ class AssignedWindowTest(unittest.TestCase):
 
 class PartitionExpansionTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_expanded_scalar_replay_only_after_the_row_budget_runs_out(self):
+        # Both plans are ordinary joins. Reversing the scalar product
+        # preserves one partner and every projected value.
+        original, left = partition_pair(grouped=False)
+        right = copy.deepcopy(left)
+        right["operators"][-2]["children"].reverse()
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, observation = (Path(tmp) / s for s in ("before", "after", "original"))
+            observation.write_text(json.dumps(original))
+            a.write_text(json.dumps(left))
+
+            def check(bound, *flags):
+                b.write_text(json.dumps(right))
+                stream = io.StringIO()
+                with redirect_stdout(stream), redirect_stderr(stream):
+                    main(["verify", str(a), str(b), "--observation", str(observation), "--solver", SOLVER,
+                          "--rows", str(bound), *flags])
+                return json.loads(stream.getvalue())
+
+            self.assertEqual(check(2)["proof_method"], "smt")
+            self.assertEqual(check(10**18)["proof_method"], "native_window_congruence")
+            self.assertIn("candidate rows", check(10**18, "--explicit-rows")["reason"])
+            right["operators"][-3]["fields"]["traits"][0]["function"] = "min"
+            self.assertIn("candidate rows", check(10**18)["reason"])
+            self.assertEqual(check(2)["status"], "COUNTEREXAMPLE")
+
+    def test_second_decoding_cannot_use_different_bytes(self):
+        from rbo_verifier.cli import _pinned_window
+        from rbo_verifier.ir import SnapshotError
+
+        def changed(path, *, window_program):
+            return program(pipeline()), "modified"
+
+        with self.assertRaisesRegex(SnapshotError, "bytes changed"):
+            _pinned_window("plan", changed, "original")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_compare_structural_replay_to_independent_explicit_decimal_rows(self):
         # This subset has both a row interpreter and a replay proof.
         original, expanded = decimal_pair()
