@@ -563,6 +563,51 @@ schemas also allow the larger integer fixtures in the findings ledger.
 [inventory quantities](../../../../../../library/benchmarks/gen/tpcds-dbgen/w_inventory.c),
 [demographics](../../../../../../library/benchmarks/gen/tpcds-dbgen/w_customer_demographics.c).
 
+### Checking when a logical rewrite demands a scalar
+
+When `verify` leaves a scalar cardinality check open, try the same archives
+with the following command. For a whole logical result, use its Initial
+archive for both `before.json` and `--observation`.
+
+```sh
+python3 -m native_adapter find-scalar-input before.json after.json \
+  --observation initial.json --solver "$z3" --rows 2
+```
+
+The diagnostic searches for one database where changing **when** to check
+a scalar changes **whether the plans agree** on success versus error.
+It models two ways to evaluate a checked, ungrouped COUNT/MIN lookup.
+
+* `producer` checks the count when the lookup produces its result.
+* `consumer` checks it when an input row reaches a filter that uses the
+  value, or both inputs to an inner join that tests it have rows. A leading
+  two-valued, independent `IN` can filter rows before the comparison. A
+  copied value that nobody reads never triggers the check under this model.
+
+Both hypotheses retain other modeled errors and the original scalar
+subplans. The diagnostic only considers error behavior. It makes no claim
+about the values or order of successful results.
+
+* `CANDIDATE` includes the shared input under `candidate.witness`, parameter
+  values when present, and `outcomes` for both plans under both hypotheses.
+  The `guards` entries identify the checked column and consumers, whether the
+  count exceeded one, and whether a consumer had input. These facts come
+  from the same SMT model. The candidate can guide a replay. Establishing
+  the engine's behavior requires evidence of which checks it executes.
+* `NO_GUARD` means neither logical plan contains a checked scalar projection.
+* `NO_CANDIDATE` means either cardinality bounds prevent every check from
+  failing or the complete bounded search ruled out a change in agreement.
+  Both plans could still disagree under **both** hypotheses.
+* `UNKNOWN` gives the reason the search could not decide. For example, a
+  streaming limit, a computed use of the checked value, or a solver timeout
+  can leave the question open.
+
+The search tries at most two rows per table first, then the requested
+bound if needed. Within each bound, it prefers inputs of at most two or
+four rows in total before searching all sizes. The `attempts` list records
+the caps and solver results. All input restrictions apply throughout.
+This command never changes the verdict from `verify`.
+
 ### Finding inputs for a scalar cardinality error
 
 ```sh

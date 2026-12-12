@@ -327,6 +327,25 @@ returns multiple rows. Q17 has a separate numerical obligation.
 | Q54 | Inline scalar subplans |
 | Q17 | Push filters before inlining |
 
+To reproduce the timing question on a frozen stage, use the same `corpus`
+and `solver` as in the [release command](#offline-stage-release).
+
+```bash
+pair="$corpus/cases/tpcds-q14-r1-s1-logical-rewrites-i"
+python3 -m native_adapter find-scalar-input "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --rows 2 --solver "$solver"
+```
+
+The [timing diagnostic](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
+found a checked scalar projection in 36 of the 886 stages and five of
+the 389 whole logical result slots. At two rows per table, only the four
+open scalar stages and their three whole result slots gave candidates.
+For each inlining stage and each whole result, two lookup rows suffice
+when the probe is empty. Checking at the producer gives success before
+and error after. Checking at the consumer gives success on both sides.
+These are outcomes under explicit evaluation hypotheses. All seven
+comparisons remain open.
+
 For Q14 logical rewrites I, checking at the producer and checking at
 the comparison give different answers in two-row SMT experiments. A
 small example uses one item with key 0, one store sale for item 0 and
