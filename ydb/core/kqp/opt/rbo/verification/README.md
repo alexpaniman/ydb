@@ -52,6 +52,10 @@ If a scalar cardinality check leaves the verdict open, use
 [`find-scalar-input`](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
 on the same pair. It looks for a small input where the point of evaluation
 changes whether the two plans agree on success or error.
+Add `--paired` to look for two databases with identical scalar lookup
+rows where no fixed choice of checking each COUNT at its producer or
+consumer preserves success and error on both. See the
+[four-row Q14 example](BENCHMARK_COVERAGE.md#paired-scalar-inputs).
 For an integral AVG, `UNKNOWN` can include a
 [`rounding_example`](native_adapter/README.md#understanding-an-avg-rounding-example).
 It gives the input rows and two ways to sum one group's values that
