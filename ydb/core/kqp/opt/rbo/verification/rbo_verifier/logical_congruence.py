@@ -1985,6 +1985,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                                 unique_keys[group].setdefault(tuple(projected[k] for k in key), nulls_distinct)
                 factor_key_limits[group] = [(frozenset(key), nulls_distinct, 1)
                                             for key, nulls_distinct in unique_keys[group].items()]
+                if (node.id == bound_root and group_columns and not node.distinct_all
+                        and set(group_columns) < set(node.keys)):
+                    # In this specific output bag, fixing part of the grouping
+                    # tuple may fix the rest even when a join repeats the row.
+                    # Use the actual input predicates only here. They need not
+                    # hold for another use of the same unfiltered group factor.
+                    fixed_inputs = {source.columns[name] for name in group_columns}
+                    _, fixed = joined_row_facts(source, fixed_inputs, infer_constants=True)
+                    if keys <= fixed:
+                        fixed_outputs = frozenset(columns[name] for name in group_columns)
+                        factor_key_limits[group].append((fixed_outputs, False, 1))
         elif isinstance(node, Sort) and node.phase == "undefined":
             source = visit(node.input)
             source.bag()

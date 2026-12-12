@@ -1331,6 +1331,36 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(input_cardinality_bound(snap, filt.id, bound, schemas), expected_rows)
                 self.assertEqual(input_cardinality_bound(snap, group.id, bound, schemas), expected_groups)
 
+    def test_groups_per_partial_key_require_all_remaining_fields_fixed(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        columns = (Column("k", "Int32", True), Column("v", "Int32", True))
+        left = Scan("left", "t", (ScanColumn("k", "a"), ScanColumn("v", "b")), None, None)
+        right = Scan("right", "u", (ScanColumn("k", "c"), ScanColumn("v", "d")), None, None)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        for equal_nulls, restriction, payload, singleton in (
+            (False, "u:k=1", "d", True),   # repeated left rows collapse into one group
+            (True, "u:k=1", "d", True),    # the explicit cap includes NULL
+            (False, "u:k=2", "d", False),
+            (False, "t:k=1", "d", False),  # uniqueness on the wrong side
+            (False, "u:k=1", "b", False),  # fields from a fanout are not fixed
+            (False, None, "d", True),      # matching excludes NULL in a SQL unique key
+            (True, None, "d", False),
+        ):
+            unique = () if restriction else (UniqueKey(("k",), True),)
+            tables = (Table("t", columns, ()), Table("u", columns, unique))
+            join = Join("pairs", left.id, right.id, "inner", (JoinKey("a", "c", equal_nulls),), truth)
+            group = Aggregate("groups", join.id, ("a", payload), (), "undefined", False)
+            snap = Snapshot(tables, Plan((left, right, join, group), group.id, group.keys, ()))
+            bound = resolve_table_bounds(100, [], tables, key_row_bounds=[restriction] if restriction else [])
+            schemas = ValidatedPlan(snap).schemas
+            with self.subTest(nulls=equal_nulls, cap=restriction, payload=payload):
+                maximum = input_cardinality_bound(snap, group.id, bound, schemas, group_columns=("a",))
+                self.assertIsNotNone(maximum)
+                self.assertEqual(maximum == 1, singleton)
+                self.assertGreater(input_cardinality_bound(snap, group.id, bound, schemas), 1)
+                self.assertGreater(input_cardinality_bound(snap, join.id, bound, schemas, group_columns=("a",)), 1)
+
     def test_grouped_lookup_keeps_source_key_only_for_fields_of_one_occurrence(self):
         table = Table("items", (Column("id", "Int32", True), Column("v", "Int32", True)),
                       (UniqueKey(("id",), True),))
