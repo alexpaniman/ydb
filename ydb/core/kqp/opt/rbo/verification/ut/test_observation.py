@@ -4,9 +4,9 @@ from collections import Counter
 from itertools import product
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import observation, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, observation, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Outcome, Relation, RelationFamily, Row
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Outcome, Relation, RelationFamily, Row, family_mismatch
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 
 
@@ -29,6 +29,25 @@ def sequences(column, hidden):
             yield Relation(columns, tuple(rows), sequence=True, present_prefix=True), present
 
 
+def languages(column, ordered):
+    """All subsets of four successful results and a query error."""
+    values = ((), (0, 0), (0, None), (None, 0))
+    examples = {result: relation for relation, result in sequences(column, -1)}
+    for selected in product((False, True), repeat=len(values) + 1):
+        answers, outcomes = set(), []
+        for result, enabled in zip(values, selected[:-1], strict=True):
+            if enabled:
+                answers.add(result if ordered else frozenset(Counter(result).items()))
+                outcomes.append(Outcome(smt.TRUE, examples[result], smt.FALSE))
+        if selected[-1]:
+            answers.add("error")
+            outcomes.append(Outcome(smt.TRUE, examples[()], smt.TRUE))
+        if not outcomes:
+            # A disabled execution and a successful empty answer are distinct.
+            outcomes.append(Outcome(smt.FALSE, examples[()], smt.FALSE))
+        yield answers, RelationFamily(tuple(outcomes))
+
+
 class ObservationTest(unittest.TestCase):
     def test_duplicates_nulls_and_guarded_slots(self):
         scalar = Encoder(smt.Script())
@@ -49,3 +68,18 @@ class ObservationTest(unittest.TestCase):
                 (smt.bool_value(not ordered), smt.FALSE),
                 (smt.FALSE, smt.TRUE),
             ))
+
+    def test_execution_languages_match_concrete_sets(self):
+        for ordered, universal in product((False, True), repeat=2):
+            scalar = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE if universal else None)
+            for (a, left), (b, right) in product(languages("x", ordered), languages("y", ordered)):
+                # Both languages must be nonempty. Universal agreement also
+                # requires a single common answer across every schedule.
+                agree = bool(a) and a == b and (not universal or len(a) == 1)
+                expected = smt.bool_value(not agree)
+                mismatch = family_mismatch(left, right, scalar, observed_order=ordered)
+                case = (ordered, universal, a, b)
+                self.assertEqual(mismatch.counterexample, expected, case)
+                for branches in (mismatch.branches, mismatch.preferred_branches):
+                    if branches is not None:
+                        self.assertEqual(smt.or_(*(branch.predicate for branch in branches)), expected, case)
