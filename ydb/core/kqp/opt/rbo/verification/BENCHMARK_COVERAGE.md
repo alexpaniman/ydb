@@ -87,19 +87,18 @@ proof that accounts for integral AVG and sample deviation rounding.
 | 2 | 875 | 3 | 8 |
 | 3 | 867 | 3 | 16 |
 | 10 | 861 | 3 | 22 |
-| One million | 858 | 3 | 25 |
-| 10¹⁸ | 846 | 3 | 37 |
+| One million | 860 | 3 | 23 |
+| 10¹⁸ | 847 | 3 | 36 |
 
-For the intermediate bounds we reused the 846 proofs at 10¹⁸ and the
+For the intermediate bounds we reused the 847 proofs at 10¹⁸ and the
 three replayed two-row witnesses. The verifier checked the remaining
-37 pairs directly and cross-checked the ten large-bound proofs added
+36 pairs directly and cross-checked the eleven large-bound proofs added
 since `aa961a36af2` at each bound. These runs allowed 60 seconds each
 for construction and solving, 240 seconds wall time and scalar witness
-search. At three rows,
-nine cases reached integral AVG rounding exclusions and seven reached
-scalar cardinality guards. At ten rows there were ten AVG exclusions,
-five scalar guards, three construction timeouts and four unsupported
-model sizes.
+search. At three rows, nine cases reached integral AVG rounding exclusions
+and seven reached scalar cardinality guards. At ten rows there were ten
+AVG exclusions, five scalar guards, three construction timeouts and four
+unsupported model sizes.
 
 Q58 also proves from Initial to the last logical plan, without a calendar
 constraint or intermediate captures. Its proof covers the original
@@ -115,20 +114,56 @@ The sum of medians for seven controls changed by less than one percent
 at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
 with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
 
+### Shared inputs and repeated scans
+
+At `60909b51ac7` all 875 two-row stage proofs use structural methods.
+The frozen v1 run used the general SMT row model for 34 of its 872
+proofs. Z3 still checks the three error witnesses and the verifier can
+fall back to the row model for new rewrites.
+
+| Suite | Captured stages | Proved at two rows | Proved at one million | Proved at 10¹⁸ |
+|---|---:|---:|---:|---:|
+| TPC-H | 120 | 120 | 120 | 120 |
+| ClickBench | 117 | 117 | 117 | 115 |
+| TPC-DS | 649 | 638 | 623 | 612 |
+
+ClickBench Q10 expands a shared input into two scans with different
+column names. The [split aggregate proof](TRUSTED_CORE.md#logical-aggregates-split-across-union-all)
+in `fd1090bdc95` maps both back to stored fields. This also proves the
+two-row whole logical plan directly. At 10¹⁸, expansion of the aggregate
+and expansion of the shared subtree still need a stronger AVG bound.
+
+TPC-DS Q14's first result has 107 operators before logical rewrites I.
+Following each use of a shared branch produces 899 visits before alias
+shortcuts. The old budget allowed 856. The new budget counts explicit
+input references too, allowing 920 visits here. It still limits expansion
+of nested shared branches to a linear number of visits. This comparison
+now proves through 10¹⁸ rows per table. Q14's second result still has the
+filter pushdown counterexample.
+
+At two rows the median fell from 1.02 to 0.89 seconds for ClickBench
+Q10 and from 3.21 to 2.04 seconds for TPC-DS Q14. Each comparison
+alternated four fresh processes per revision on one CPU, including
+startup. The independent row model
+verified both original comparisons at two rows below matching terminal
+sorts. It found counterexamples on Q14 after repeating or omitting a
+UNION ALL arm or changing a filter. Filtering or limiting either Q10
+scan blocked the structural proof and left the row model inconclusive.
+
 ### Correlated EXISTS under OR
 
 Verifier `818a38129a0` proves IN/EXISTS inlining and decorrelation in
 TPC-DS Q10 and Q35 by comparing the [distinct lookup keys](TRUSTED_CORE.md)
 that supply a TRUE marker. All four stages moved from SMT to
-`logical_bag_congruence` at two rows. Only ClickBench Q10 shared subtree
-expansion and TPC-DS Q14's first result in logical rewrites I still
-use the general SMT row model for a two-row proof.
+`logical_bag_congruence` at two rows. At that revision only ClickBench
+Q10 shared subtree expansion and TPC-DS Q14's first result in logical
+rewrites I still used the general SMT row model for a two-row proof.
 
 Both Q10 proofs cover 10¹⁸ rows per table. Q35 now proves both stages
 at three rows. The joins preserve the customer row bound and every AVG
 input is itself a grouping key. At most three copies of the same value
 have one possible rounded sum. At ten rows the verifier still cannot
-rule out different sums. At 10¹⁸ TPC-DS has 611 stage proofs, three
+rule out different sums. At 10¹⁸ TPC-DS then had 611 stage proofs, three
 counterexamples and 35 open stages. Whole-plan outcomes did not change.
 
 Across the four stages the sum of median times fell from 11.60 seconds
@@ -146,8 +181,8 @@ Verifier `609577ffbf6` adds [a logical proof for split aggregates](TRUSTED_CORE.
 It changed nine two-row proofs from SMT to `logical_split_aggregate_congruence`.
 All other proof methods and all 886 verdicts stayed the same. Six stages
 still needed the general SMT model at that revision. All nine new proofs
-hold at one million rows per table. Eight hold at 10¹⁸. ClickBench Q10 needs a stronger bound
-on integral AVG rounding there.
+hold at one million rows per table. Eight hold at 10¹⁸. ClickBench Q10
+needs a stronger bound on integral AVG rounding there.
 
 | Rewrite | Queries |
 |---|---|
