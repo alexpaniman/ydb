@@ -295,7 +295,7 @@ def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, gr
 
     # Equal input bags suffice below a shared terminal order and top K.
     # Otherwise an ordered anchor requires a sequence proof for the pair.
-    a, b = logical_terminal(left), logical_terminal(right)
+    a, b = (logical_terminal(side, stable_avg_union=group_limit is None) for side in (left, right))
     terminal = a is not None and b is not None and a.order == b.order and a.limit == b.limit
     if terminal:
         left, right = a.bag, b.bag

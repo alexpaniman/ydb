@@ -963,6 +963,10 @@ def _build_problem(
                 from .subquery_congruence import grouped_boolean_observation
                 method = "logical_subquery_group_congruence"
                 observation = grouped_boolean_observation(*original_validated, row_bound)
+            if observation is None and logical is None and before.semantic_mode == BINARY64_SEMANTIC_MODE:
+                from .terminal_order import stable_average_union_observation
+                method = "logical_bag_congruence"
+                observation = stable_average_union_observation(*original_validated, row_bound)
             if observation is not None:
                 # The certificate compares the original roots, including their
                 # ordering and LIMIT choices, even if a terminal was peeled above.
