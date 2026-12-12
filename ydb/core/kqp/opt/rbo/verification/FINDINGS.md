@@ -6,6 +6,48 @@ are different evidence. The [archived finding inventory](history/pre-audit-refac
 retains the original observations and fix commits; do not read its milestone
 statuses as fresh results.
 
+## JSON_VALUE can change DISTINCT results on ColumnShard subcolumns
+
+The [offline replay](json_replay/main.cpp) calls the production
+`JsonDocumentSqlValueConvertToUtf8` UDF and reads the same binary JSON
+documents through the ColumnShard subcolumn accessor. It uses the quoted
+member path `$."a.b.c"` from JsonValueDistinct 01, event 8. The key
+`a.b.c` is a single object member. The scalar extraction maps two
+different numbers to the same Utf8 string.
+
+| Input document | Scalar UDF | BinaryJson subcolumn | Double subcolumn |
+|---|---|---|---|
+| `{"a.b.c":1}` | `1` | `1` | `1` |
+| `{"a.b.c":2.5}` | `2.5` | `2.5` | `2.5` |
+| `{"a.b.c":10000000000}` | `1e+10` | `10000000000` | `10000000000` |
+| `{"a.b.c":10000000001}` | `1e+10` | `10000000001` | `10000000001` |
+| `{"a.b.c":9007199254740991}` | `9.007199255e+15` | `9007199254740991` | `9007199254740991` |
+| **Distinct strings** | **4** | **5** | **5** |
+
+Both colliding integers are exactly representable in binary64.
+[Json2](../../../../../../yql/essentials/udfs/common/json2/sql_value.h)
+formats a Double with [`ToString(double)`](../../../../../../util/string/cast.cpp).
+[TJsonValueView](../../../../formats/arrow/accessor/common/json_value_view.cpp)
+converts integral numbers in the signed 64-bit range to integers before
+formatting them. The replay verifies both storage types and checks the
+preconditions for the `VisitValues` branch in
+[TGetJsonPath](../../../../formats/arrow/program/kernel_logic.cpp).
+
+Run the standalone replay from the repository root.
+
+```bash
+balance ./ya make --build relwithdebinfo ydb/core/kqp/opt/rbo/verification/json_replay
+ydb/core/kqp/opt/rbo/verification/json_replay/kqp_rbo_json_replay
+```
+
+The replay counts the distinct output strings locally. It does not run
+a database or establish that a specific table uses subcolumns. The
+[ordinary Arrow kernel](../../../../../../yql/essentials/core/arrow_kernels/request/request.cpp)
+can use the same Json2 conversion as the scalar path. The captured
+catalog records column storage without selecting the accessor. Keep
+the two [function identities](native_adapter/contracts.py) separate.
+The two-row SMT mismatch remains `UNKNOWN` for the unrestricted capture.
+
 ## Outer join output nullability
 
 New RBO changes the type of `b` from `Optional<Int64>` to `Int64` in
