@@ -1452,7 +1452,8 @@ snapshot JSON or used by the row evaluator. Explicit row checks decline it.
 Read the proof from the scan upward. Pair each row with the same stored
 occurrence on the other side. The two sides can read different unused
 columns. Follow every referenced column back to its source, through copies
-and a short list of total integer operations. Reject guarded projections.
+and a short list of total integer operations. Reject guarded projections
+unless a global reduction below proves the value present.
 An optional grouped step records its keys and signed 64-bit sums. Equal
 sum inputs in a group give the same wrapped integer, including the same
 NULL result when all inputs are NULL.
@@ -1471,6 +1472,39 @@ the mismatch as `native_window_congruence`. The trusted part is that replay
 argument. Z3 sees the reduced obligation. The
 [mutation tests](native_adapter/tests/test_window_context.py) exercise each
 binding and the boundary with explicit evaluation.
+
+### Whole-partition expansion
+
+Read [window_partition.py](native_adapter/window_partition.py) for the
+shape checks and [window_proof.py](rbo_verifier/window_proof.py) for
+the proof at the requested bound. The proof accepts ROWS or RANGE from
+unbounded preceding to unbounded following. Both frames include every
+member of the partition.
+Keep a remaining rank operation and its ordering in the comparison.
+
+* The row branch and the aggregate input must have the same repeatable
+  history, down to the table and storage. Aliases can differ. The join
+  must have no residual predicate. Match every grouped integer input
+  to the corresponding key on the row branch. Nullable keys require
+  NULL-safe equality. Every occurrence has exactly one matching group,
+  even when duplicate rows occur.
+* With no keys, the scalar aggregate emits one row and a cross product
+  repeats it once per input occurrence. Empty input emits no joined rows.
+  On every surviving row a reduction over a required value is present
+  when its nonempty result type is required. Only that fact permits
+  removing a checked `Unwrap` of the widened scalar.
+* Compare each call, argument origin, result slot and downstream use.
+  Neither grouping by a nonempty key nor the checked join increases
+  cardinality. The scan bound limits partition size. COUNT must fit
+  Uint64. Integer MIN, MAX and modular SUM are independent of visitation.
+  Integer AVG uses Double and needs at most two inputs here. Decimal
+  partial sums must fit the widened accumulator under any order.
+  For an Interval literal, bound the magnitude of every partial sum.
+
+The Decimal cross-check in [test_window_context.py](native_adapter/tests/test_window_context.py)
+also runs the two original plans through the explicit row interpreter.
+Changing just the NULL matching flag both blocks the replay proof and
+produces an SMT counterexample.
 
 ### Native ANSI Rank
 

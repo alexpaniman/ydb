@@ -70,6 +70,21 @@ reliable before-plan. It appears in `import.json` as a capture gap. Import
 exits 1 for gaps and retains valid comparisons. Exit 2 indicates a failed import.
 Queries that never produce a plan do not count as proofs.
 
+### Check window expansion
+
+Use `windows` as the suite in the preparation loop above to capture the
+window examples from the RBO aggregation tests. With those files saved,
+recheck the rule offline from the repository root.
+
+```bash
+python3 -m offline run "$corpora/windows" --rule 'Expand whole partition window rule' \
+  --rows 2 --solver "$solver" --output "$work/window-expansion"
+```
+
+The [window results](../BENCHMARK_COVERAGE.md#window-rewrites) separate
+logical rewrites from subsequent join planning. To include every event,
+run the sweep below with `"$corpora/windows"` as the corpus argument.
+
 ### Recheck all captured events
 
 ```bash

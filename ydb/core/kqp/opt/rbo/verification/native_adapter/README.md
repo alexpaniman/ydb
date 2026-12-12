@@ -56,6 +56,14 @@ registry's optional-result flag. For archives predating that field it reads
 the binding type from the consumer. Keyless joins retain their residual predicates. Rank, partitioned Decimal SUM/AVG and ordered running
 Decimal SUM/MAX preserve the shared peer order of each logical window.
 
+For logical pairs only, an additional [window proof](../TRUSTED_CORE.md#identical-logical-window-operations)
+can replay a typed pipeline without evaluating individual frames.
+`native_window_congruence` matches the operations after resolving column
+origins. `native_partition_expansion` checks the rewrite into a complete
+grouping and a join back to the original rows. It also checks numerical
+limits at the requested bound. These proof records cannot be exported as
+row snapshots. An explicit row check needs the independent interpreter.
+
 When a column read has a range outside the C++ predicate exporter's vocabulary,
 the native archive retains its execution route and marks the read with
 `native_range`. The interpreter follows the serialized `RangeFinalize`,
