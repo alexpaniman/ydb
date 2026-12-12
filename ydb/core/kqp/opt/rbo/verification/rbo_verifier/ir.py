@@ -545,6 +545,18 @@ class ResultObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class NativeWindowProgram:
+    """Proof-only logical pipeline. Never parsed from a semantic snapshot."""
+
+    observation: ResultObservation
+    steps: tuple[tuple, ...]
+
+    @property
+    def tables(self) -> tuple[Table, ...]:
+        return self.observation.tables
+
+
+@dataclass(frozen=True, slots=True)
 class Snapshot:
     tables: tuple[Table, ...]
     plan: Plan

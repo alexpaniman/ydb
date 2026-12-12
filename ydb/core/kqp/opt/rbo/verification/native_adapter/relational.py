@@ -290,7 +290,7 @@ def grouping_sets(node, template, input_schema, template_schema, output_schema, 
     return {"op": "union_all", "ordered": False, "inputs": branches, "output": outputs}
 
 
-def window(node, source, *, staged=False):
+def window_specification(node, source):
     fields = node["fields"]
     keys(fields, {"frame", "order", "partition", "functions"})
     frame = fields["frame"]
@@ -304,6 +304,11 @@ def window(node, source, *, staged=False):
     require(len(set(partition)) == len(partition) and set(partition) <= source.keys(), "invalid partition keys")
     functions = array(fields["functions"])
     require(functions, "empty Window")
+    return frame, order, partition, functions
+
+
+def window(node, source, *, staged=False):
+    frame, order, partition, functions = window_specification(node, source)
     has_number = any(f["kind"] == "Native" and f["function"] == "rownumber" for f in functions)
     columns = [column(name, name) for name in source]
     for index, item in enumerate(functions):

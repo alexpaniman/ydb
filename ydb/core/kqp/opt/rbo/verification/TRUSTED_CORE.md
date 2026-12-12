@@ -1441,6 +1441,37 @@ values. Computing both deviations on the first field always gives equal
 values. The [regression test](native_adapter/tests/test_group_csv.py)
 checks this calculation and rejects the change.
 
+### Identical logical window operations
+
+The native adapter tries the row interpreter first. If it cannot lower a
+window, [window_context.py](native_adapter/window_context.py) can still read
+a complete logical pipeline from one full scan to a terminal sort. Its
+`NativeWindowProgram` is a comparison record. It cannot be loaded from
+snapshot JSON or used by the row evaluator. Explicit row checks decline it.
+
+Read the proof from the scan upward. Pair each row with the same stored
+occurrence on the other side. The two sides can read different unused
+columns. Follow every referenced column back to its source, through copies
+and a short list of total integer operations. Reject guarded projections.
+An optional grouped step records its keys and signed 64-bit sums. Equal
+sum inputs in a group give the same wrapped integer, including the same
+NULL result when all inputs are NULL.
+
+Each window step compares the frame and both offsets, partition and
+order keys, directions, NULL flags, and ordered list of typed calls.
+Replay one execution of the **entire** step on the paired occurrences.
+That preserves errors, peer order and dependencies between results. Bind
+outputs by step and slot, so a later window or the final sort must use the
+same values. Compare the ordered result labels and types with the original
+observation. The argument works in both directions. It does not need a row
+bound or a formula for the value of an unfamiliar frame.
+
+`build_transformation_pair_problem` checks both records before discharging
+the mismatch as `native_window_congruence`. The trusted part is that replay
+argument. Z3 sees the reduced obligation. The
+[mutation tests](native_adapter/tests/test_window_context.py) exercise each
+binding and the boundary with explicit evaluation.
+
 ### Native ANSI Rank
 
 Native `TOpWindow` Rank now exports the existing typed `window_rank` kernel.

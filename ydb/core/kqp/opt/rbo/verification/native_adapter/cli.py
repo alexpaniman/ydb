@@ -21,7 +21,16 @@ def load_for_verification(path, *, endpoint=False, observation=False, allow_nati
             except (ValueError, KeyError, TypeError):
                 # Other output operators may need the full logical evaluation.
                 lowerer = Lowerer(archive, endpoint=endpoint, assumed_udfs=assumed_udfs)
-        return lowerer.run(parsed=True, allow_native_context=allow_native_context), digest
+        try:
+            return lowerer.run(parsed=True, allow_native_context=allow_native_context), digest
+        except ValueError:
+            if not allow_native_context or endpoint or assumed_udfs:
+                raise
+            from .window_context import read_program
+            program = read_program(archive)
+            if program is None:
+                raise
+            return program, digest
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         raise SnapshotError(f"{path}: {error}") from error
 
