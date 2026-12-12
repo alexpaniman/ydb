@@ -79,8 +79,7 @@ def check_observation(snapshot, schemas):
         elif isinstance(node, Scan):
             admitted = node.pushed_limit is None and (node.predicate is None or _total_probe_expression(node.predicate))
         elif isinstance(node, Aggregate):
-            admitted = node.phase == "undefined" and all(
-                t.function in {"count", "min", "max", "distinct"} and not t.unwrap and t.state is None for t in node.aggregates)
+            admitted = _aggregate_bag(node, schemas[node.input])
         elif isinstance(node, Sort):
             admitted = node.phase == "undefined" and node.limit is None
         else:
@@ -100,6 +99,23 @@ def check_observation(snapshot, schemas):
     order = {k.column for k in node.order}
     require(visible <= order or unique[node.input] is not None and unique[node.input] <= order,
             "unstaged join needs a sort determining the visible result")
+
+
+def _aggregate_bag(node, inputs):
+    """Reordering the joined rows must preserve each group's result."""
+    if node.phase != "undefined":
+        return False
+    for trait in node.aggregates:
+        if trait.unwrap or trait.state is not None:
+            return False
+        if trait.function == "sum":
+            # Addition modulo 2**64 is associative and commutative. The
+            # bag fixes NULL presence and the DISTINCT set independently.
+            if inputs[trait.input].type not in INTEGER_TYPES:
+                return False
+        elif trait.function not in {"count", "min", "max", "distinct"}:
+            return False
+    return True
 
 
 def _ranking_bag(node, inputs, unique):

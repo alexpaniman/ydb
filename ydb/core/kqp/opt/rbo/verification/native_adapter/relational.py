@@ -2,6 +2,7 @@
 
 from rbo_verifier import decimal
 from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
+from rbo_verifier.types import sum_result_type
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
 from .scalars import Scalar, _just
@@ -180,6 +181,13 @@ def infer_row(node, sources, registry):
             source_type, nullable = sources[0][trait["input"]]
             if name == "count":
                 signature = ("Uint64", False)
+            elif name == "sum":
+                # Final SUM can merge partial COUNTs, with a different
+                # empty-input rule. Only infer the original logical SUM.
+                result_type = sum_result_type(source_type)
+                require(result_type is not None and fields["phase"] == "Undefined" and trait["unwrap"] is False,
+                        "untyped sum needs a supported logical input without Unwrap")
+                signature = (result_type, nullable or not fields["keys"])
             else:
                 require(name in {"min", "max"}, f"untyped {name} has no independent result rule")
                 signature = (source_type, nullable or (not fields["keys"] and fields["phase"] != "Intermediate"))
