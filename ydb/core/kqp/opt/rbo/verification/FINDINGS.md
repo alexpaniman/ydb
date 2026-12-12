@@ -6,6 +6,37 @@ are different evidence. The [archived finding inventory](history/pre-audit-refac
 retains the original observations and fix commits; do not read its milestone
 statuses as fresh results.
 
+## Outer join output nullability
+
+New RBO changes the type of `b` from `Optional<Int64>` to `Int64` in
+the following query. Both tables have a required `Int64` primary key
+`id` and an optional `Int64` column `k`.
+
+```sql
+SELECT l.id AS a, r.id AS b
+FROM lhs AS l LEFT JOIN rhs AS r ON l.id = r.k
+WHERE r.id > 0 ORDER BY l.id;
+```
+
+The [native replay](runtime_ut/README.md#outer-join-output-schema)
+compares the same SQL in both modes. The legacy result contains an
+`optional_type` wrapper around column `b`. New RBO omits the wrapper,
+even for the empty result. The filter rejects every NULL-padded row,
+so changing the join to an inner join preserves the values. Clients
+that inspect the schema can still distinguish the results.
+
+The generated corpus has 64 such schema changes. The first changed
+event in each of three inspected traces was `Push filter into join`
+(`02-outer_join-01` event 2, `08-outer_join-02` and `10-top-34` event 3).
+Legacy translation rejects the extra single-table predicate in the
+original `ON` clause. For the paired controls we moved that predicate
+to `WHERE`, retaining the strict test on the nullable side. The test
+already discards all unmatched rows. On five rows per table, both modes
+ran each control and produced the same rows as the original new RBO query.
+All 64 paired controls showed the expected type difference. These runtime
+checks cover the fixture only. See the [bounded checks](BENCHMARK_COVERAGE.md#current-offline-results)
+for the separate row and schema verdicts.
+
 ## A grouped query with HAVING TRUE fails in new RBO preparation
 
 With two probe rows whose value is 3, the following query returns the group

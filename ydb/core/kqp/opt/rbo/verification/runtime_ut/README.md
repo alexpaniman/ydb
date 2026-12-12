@@ -5,6 +5,23 @@ bounded semantic verifier. Run one diagnostic by test name; running the whole
 manual target still fails deliberately on the unresolved Decimal witness
 described below.
 
+## Outer join output schema
+
+Run this diagnostic from the repository root to inspect a client-visible
+change in optionality. It uses identical SQL, data and language settings
+in both optimizer modes with fallback disabled.
+
+```bash
+balance ./ya make --build relwithdebinfo ydb/tests/tools/kqprun
+python3 ydb/core/kqp/opt/rbo/verification/runtime_ut/replay_scalar_demand.py \
+    outer_join_schema --work "$(mktemp -d)"
+```
+
+The script prints the full JSON column types and rows. With one inner row
+the result is empty. With two it contains `(1, 2)`. Compare the type of
+`b` in both runs. The [finding](../FINDINGS.md#outer-join-output-nullability)
+explains why this matters even if every returned value agrees.
+
 ## Scalar subquery demand
 
 The replay executes the original `q6`, `q14`, `q54` or `q58`, or a generated
