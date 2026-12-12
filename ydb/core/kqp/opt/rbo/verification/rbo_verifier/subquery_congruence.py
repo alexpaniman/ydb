@@ -1548,6 +1548,32 @@ def _repeatable_scalar_lookup(validated, sub, consumer, row_bound):
     return _singleton_scalar_body(context, sub, stable_group)
 
 
+def _inline_global_sibling(validated, sub):
+    """Expose an independent one-row aggregate to the correlated lookup's domain."""
+    plan = validated.snapshot.plan
+    if len(plan.subplans) != 2 or len(sub.consumers) != 1:
+        return None
+    other, = (s for s in plan.subplans if s != sub)
+    if not isinstance(other, ScalarSubplan) or other.dependencies or other.consumers != sub.consumers:
+        return None
+    nodes = plan.node_map()
+    site = nodes[sub.consumers[0]]
+    # The cross product must preserve every outer row, even on an empty
+    # lookup. Only a total, repeatable global group can supply that row.
+    # In particular, a raw scalar with a possible cardinality error cannot.
+    if (not isinstance(site, Filter) or not _scalar_group(nodes[other.root])
+            or not all(_repeatable_body_node(nodes[i]) for i in _plan_descendants(nodes, other.root))):
+        return None
+    fresh = _fresh_names(validated)
+    value = Project(fresh("value"), other.root, (_projection(other.binding, other.output.column),), False)
+    product = Join(fresh("cross"), site.input, value.id, "cross", (), _TRUE)
+    nodes.update({value.id: value, product.id: product, site.id: replace(site, input=product.id)})
+    try:
+        return ValidatedPlan(_inlined_probe(validated, other, nodes, fresh, drop_binding=True))
+    except SnapshotError:
+        return None
+
+
 def grouped_scalar_lookups(validated, row_bound):
     """Yield candidates for the ordinary total, order-independent bag proof.
 
@@ -1561,6 +1587,20 @@ def grouped_scalar_lookups(validated, row_bound):
     if snapshot.stage_graph or snapshot.semantic_mode or len(correlated) != 1:
         return
     sub, = correlated
+    bindings = {s.binding for s in plan.subplans}
+    yield from _grouped_scalar_lookups(validated, sub, row_bound, bindings)
+    sibling = _inline_global_sibling(validated, sub)
+    if sibling is not None:
+        # Keep both original bindings dependent. The keys are collected
+        # before either scalar comparison, even though one value now
+        # travels in an ordinary column. Compare the entire resulting plan.
+        remaining, = sibling.snapshot.plan.subplans
+        yield from _grouped_scalar_lookups(sibling, remaining, row_bound, bindings)
+
+
+def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
+    snapshot = validated.snapshot
+    plan = snapshot.plan
     other_subplans = tuple(s for s in plan.subplans if s != sub)
     if len(sub.consumers) != 1:
         return
@@ -1595,14 +1635,13 @@ def grouped_scalar_lookups(validated, row_bound):
     inner_columns = tuple(_inner_group_key(where.predicate, local, schemas[inner.id], schemas[consumer.input][d].type)
                           for d, local in zip(sub.dependencies, local_columns))
 
-    bindings = {s.binding for s in plan.subplans}
     fresh = _fresh_names(validated)
 
     outer = nodes[consumer.input]
     outer_terms, dependent = [], []
     if isinstance(consumer, Filter):
         for expr in _conjuncts(consumer.predicate):
-            (dependent if bindings.intersection(expression_columns(expr)) else outer_terms).append(expr)
+            (dependent if scalar_bindings.intersection(expression_columns(expr)) else outer_terms).append(expr)
     use_parameters = None in inner_columns or len(set(inner_columns)) != len(inner_columns)
     if use_parameters and not (_total_probe_expression(where.predicate)
                                and _closed_probe_input(outer.id, nodes, {}) and _closed_probe_input(inner.id, nodes, {})):

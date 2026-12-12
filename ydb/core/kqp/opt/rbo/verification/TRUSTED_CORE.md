@@ -382,6 +382,16 @@ Any peeled terminal ordering and limit must match. This argument discharges
 only the semantic mismatch outside the exclusions. Every original exclusion
 still has to be unreachable for an unrestricted bounded proof.
 
+When a filter uses both a correlated scalar and an independent global
+aggregate, the verifier can attach the latter by a cross join before
+collecting distinct correlation keys. The aggregate must be repeatable
+and produce exactly one row even on empty input. Both scalar predicates
+remain at the consuming filter. This preserves duplicate probes and
+includes keys for rows rejected by the independent scalar comparison.
+The verifier drops the temporary column at the filter and checks the
+entire resulting plan. A raw scalar that might return multiple rows
+cannot supply the singleton without the separate count argument above.
+
 A checked concatenation may precede a task-local TopSort and a matching
 Merge into the result stage when every eligible argument tuple is demanded. The proof
 compares both the typed arguments and their input bag, preserving the
