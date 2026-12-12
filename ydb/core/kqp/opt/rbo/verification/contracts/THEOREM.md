@@ -135,6 +135,9 @@ left language, no enabled right language, then one guarded unmatched-result
 predicate for each normalized left and right outcome. The explicit binary64
 mode instead uses the two language-absence branches and one differing enabled
 schedule-pair branch per normalized pair.
+In explicit binary64 mode the solver can discharge language absence by
+proving one proposed execution legal on each side for every input. It
+still checks every original pair of schedules independently.
 
 Default mode can start with an exact cover. When both result families are
 ordered singletons with no decisions or choices, have position-compatible

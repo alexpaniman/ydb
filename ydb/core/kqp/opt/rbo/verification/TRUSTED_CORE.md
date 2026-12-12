@@ -202,6 +202,15 @@ then promises outcome equality. Even when the residual formula is UNSAT,
 the independent-schedule claim would require a separate check on the
 original roots. The same restriction applies when composing proof chains.
 
+In the explicit binary64 model each side can use a candidate ordering
+to prove that its execution language is nonempty. The candidate only
+replaces an existence check. The verifier then checks the original
+predicate for every pair of independent choices. Even two identical
+sorts can choose different payloads from tied rows. The
+[binary64 schedule test](ut/test_schedule_proofs.py) checks that this
+case remains inconclusive, and that an invalid candidate falls back to
+the original comparison.
+
 The evaluator checks choice ranges and disjointness between sides before
 comparison. For up to two binary choices, the verifier can check the joint
 predicate on all two or four assignments. It substitutes only the responding
