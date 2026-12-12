@@ -21,6 +21,7 @@ REFERENCE_SHA256 = "28d81c6d594c7d23d4e1ee549452575b639927f0df245134008f5a1830b8
 ADDITIONAL_PROOFS = frozenset({
     "tpcds-q6-r0-s0-logical-rewrites-i",
     "tpcds-q14-r1-s1-inline-in-exists-subplans",
+    "tpcds-q54-r0-s0-logical-rewrites-i",
     "tpcds-q58-r0-s0-inline-in-exists-subplans",
     "tpcds-q58-r0-s0-inline-scalar-subplans",
     "tpcds-q58-r0-s0-logical-rewrites-i",
