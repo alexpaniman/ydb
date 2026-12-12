@@ -1032,6 +1032,49 @@ class AdapterTest(unittest.TestCase):
         optional = Scalar({"kind": "column", "column": "x"}, "String", True)
         self.assertEqual(size("Size", [optional]).signature, ("Uint32", True))
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_optional_output_diagnostic_keeps_schema_failure_and_checks_rows(self):
+        initial = Fixture()
+        expr = initial.lambda_(
+            lambda row: initial.call("Just", [initial.member(row, "1")], data_type(nullable=True)),
+            data_type(nullable=True))
+        initial.wrap("Map", initial.scope | {"2": ("Int32", True)},
+                     {"need_to_push": False, "definitions": [{"output": "2", "expression": expr}]})
+        initial.raw["operators"][0]["fields"]["columns"][1]["id"] = "2"
+        same = Fixture()
+        renamed = copy.deepcopy(same.raw)
+        renamed["operators"][0]["fields"]["columns"][1]["label_hex"] = hx("renamed")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name, plan in (("original", initial.raw), ("narrow", same.raw),
+                               ("broken", same.drop_filter()), ("renamed", renamed)):
+                (root / name).write_text(json.dumps(plan))
+
+            def compare(before, after, anchor="original", code=1):
+                with redirect_stdout(io.StringIO()) as out, redirect_stderr(out):
+                    rc = main(["verify", str(root / before), str(root / after), "--observation", str(root / anchor),
+                               "--solver", SOLVER, "--rows", "2"])
+                self.assertEqual(rc, code, out.getvalue())
+                result = json.loads(out.getvalue())
+                self.assertEqual(result["status"], "SCHEMA_MISMATCH" if code == 1 else "UNSUPPORTED")
+                self.assertNotIn("proof_method", result)
+                self.assertNotIn("witness", result)
+                return result.get("after_optional_lift")
+
+            lifted = compare("original", "narrow")
+            self.assertEqual(lifted["status"], "VERIFIED_BOUNDED")
+            self.assertEqual(lifted["lifted_columns"], {"before": [], "after": ["result[1]:value"]})
+            self.assertEqual(lifted["row_bound"], 2)
+            self.assertTrue(lifted["proof_method"])
+            changed = compare("original", "broken")
+            self.assertEqual(changed["status"], "COUNTEREXAMPLE")
+            self.assertTrue(changed["witness"]["T"])
+            prior = compare("narrow", "narrow", code=2)
+            self.assertEqual(prior["status"], "VERIFIED_BOUNDED")
+            self.assertEqual(prior["lifted_columns"]["before"], ["result[1]:value"])
+            self.assertIsNone(compare("original", "renamed"))
+            self.assertIsNone(compare("narrow", "original", anchor="narrow"))
+
     def test_outer_join_must_widen_nullability_on_the_missing_side(self):
         fixture = Fixture()
         right = copy.deepcopy(fixture.raw["operators"][2])

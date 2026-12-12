@@ -21,6 +21,7 @@ from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
 from .errors import RowConstructionLimit
 from .stages import TASKS
 from .verify import (
+    ObservationSchemaMismatch,
     SchemaMismatch,
     SolverError,
     VerificationError,
@@ -409,6 +410,43 @@ def load_native_pair(before, after, observation, native_loader, observation_load
     return snapshots[before][0], snapshots[after][0], definition, digests
 
 
+def _optional_output_comparison(options, pair, observation, bound, started):
+    """A secondary row verdict cannot replace the original schema failure."""
+    from .output_contract import lift_optional_outputs
+
+    remaining = options.construction_timeout_ms
+    if remaining is not None:
+        remaining -= int(1000 * (time.monotonic() - started))
+        if remaining <= 0:
+            return None
+    columns = None
+    try:
+        with _construction_deadline(remaining):
+            adapted = lift_optional_outputs(*pair, observation)
+            if adapted is None:
+                return None
+            inputs, columns = adapted
+            # The native archive hashes identify the original pair. Native
+            # identity and context shortcuts cannot justify these new roots.
+            problem = build_transformation_pair_problem(
+                *inputs, bound, options.timeout_ms, observation_snapshot=observation)
+        result = solve(problem, options.solver, bound, options.timeout_ms)
+    except (ValueError, SolverError, _ConstructionTimeout, _ConstructionDeadlineUnavailable, MemoryError) as error:
+        if columns is None:
+            return None
+        return {**bound_json(bound), "task_bound": TASKS, "status": "UNKNOWN",
+                "lifted_columns": columns, "reason": str(error) or type(error).__name__}
+
+    details = {**result.to_json(), "lifted_columns": columns}
+    if problem.observation_kind is not None:
+        details["observation_kind"] = problem.observation_kind
+    if result.status == "VERIFIED_BOUNDED":
+        details["proof_method"] = problem.proof_method or "smt"
+    if problem.proof_method == "single_row_bag_smt":
+        details["solver_row_bound"] = 1
+    return details
+
+
 def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None,
            native_context_prover=None, check_link=None):
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
@@ -604,17 +642,21 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         return 2, verdict
     except _ConstructionDeadlineUnavailable as error:
         return 2, _scoped({"status": "INVALID_ARGUMENT", "reason": str(error)}, comparison_scope)
-    except SchemaMismatch as error:
-        verdict = _scoped(
-            {
-                "status": "SCHEMA_MISMATCH",
-                "row_bound": options.rows,
-                "task_bound": TASKS,
-                "reason": str(error),
-            },
-            comparison_scope, observation_metadata,
-        )
-        return 1, verdict
+    except (SchemaMismatch, ObservationSchemaMismatch) as error:
+        if isinstance(error, SchemaMismatch):
+            code = 1
+            verdict = {"status": "SCHEMA_MISMATCH", "row_bound": options.rows, "task_bound": TASKS}
+        else:
+            code, verdict = 2, {"status": "UNSUPPORTED"}
+        verdict["reason"] = str(error)
+        if (native_loader is not None and options.diagnostic_transformation_pair
+                and "observation_snapshot" in observation_options and "required_native_context" not in observation_options
+                and observer is None and options.emit_smt is None):
+            details = _optional_output_comparison(
+                options, inputs, observation_options["observation_snapshot"], bound, started)
+            if details is not None:
+                verdict["after_optional_lift"] = details
+        return code, _scoped(verdict, comparison_scope, observation_metadata)
     except (SnapshotError, VerificationError) as error:
         return 2, _scoped({"status": "UNSUPPORTED", "reason": str(error)}, comparison_scope,
                           observation_metadata if restricted or "native_structure_sha256" in observation_metadata else None)
