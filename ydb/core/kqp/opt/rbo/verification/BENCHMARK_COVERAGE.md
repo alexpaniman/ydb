@@ -106,8 +106,12 @@ since `aa961a36af2` at each bound. These runs allowed 60 seconds each
 for construction and solving, 240 seconds wall time and scalar witness
 search. At three rows, nine cases reached integral AVG rounding exclusions
 and four reached scalar cardinality guards. At ten rows there were ten
-AVG exclusions, three scalar guards, three construction timeouts and three
-unsupported model sizes.
+AVG exclusions, three scalar guards, three resource limits and three
+unsupported model sizes. Two construction attempts timed out. The third,
+TPC-DS Q17 filter pushdown, reached the 60-second construction timeout
+in the earlier run and the 1 GiB data limit in both the batch and isolated
+reruns of `6a2e14656fe`. All three attempts returned `UNKNOWN`. At two rows
+Q17 reaches the integral AVG rounding exclusion within the budget.
 
 Q58 also proves from Initial to the last logical plan, without a calendar
 constraint or intermediate captures. Its proof covers the original
