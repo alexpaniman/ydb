@@ -3790,12 +3790,18 @@ class SnapshotTest(unittest.TestCase):
         with self.assertRaisesRegex(SnapshotError, "unknown fields: extra"):
             parse_snapshot(extra)
 
+        direct_distinct = copy.deepcopy(logical)
+        direct_distinct["plan"]["nodes"][-1]["aggregates"][0]["distinct"] = True
+        parse_snapshot(direct_distinct)
+        direct_distinct["plan"]["nodes"][-1]["phase"] = "intermediate"
+        with self.assertRaisesRegex(SnapshotError, "direct distinct is modeled only"):
+            parse_snapshot(direct_distinct)
+
         for path, replacement, reason in (
             (("schema", "nullable"), False, "input must be Optional<Int64>"),
             (("schema", "type"), "Uint64", "input must be Optional<Int64>"),
             (("trait", "type"), "Int64", "output must be Optional<Double>"),
             (("trait", "nullable"), False, "output must be Optional<Double>"),
-            (("trait", "distinct"), True, "direct distinct is modeled only"),
             (("trait", "unwrap"), True, "unwrap is modeled only"),
         ):
             malformed = copy.deepcopy(logical)

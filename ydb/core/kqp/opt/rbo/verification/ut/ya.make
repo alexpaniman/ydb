@@ -15,6 +15,7 @@ TEST_SRCS(
     test_physical_congruence.py
     test_projection_congruence.py
     test_key_only_aggregate.py
+    test_logical_reductions.py
     test_decimal.py
     test_distinct_aliases.py
     test_diagnostics.py

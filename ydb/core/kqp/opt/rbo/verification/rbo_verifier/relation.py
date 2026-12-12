@@ -1060,8 +1060,13 @@ class Evaluator:
         if isinstance(node, Aggregate):
             if any(trait.function == "stddev_samp" for trait in node.aggregates):
                 return self._floating_aggregate_family(node, self._input(node.id, 0, node.input))
+            source = self._input(node.id, 0, node.input)
+            if any(trait.function == "some" for trait in node.aggregates):
+                # All lanes see the same visit order. Enumerate tiny bags and
+                # use bounded symbolic ordinals for larger ones, as for LIMIT.
+                source = _as_sequence_family(source, self.scalar.script, f"{self.choice_scope}:some:{node.id}")
             return map_family(
-                self._input(node.id, 0, node.input),
+                source,
                 lambda relation: self._aggregate(node, relation),
             )
 
@@ -1378,7 +1383,7 @@ class Evaluator:
         modeled_functions = (
             {"distinct"}
             if node.distinct_all
-            else {"avg", "count", "max", "min", "sum", "stddev_samp"}
+            else {"avg", "count", "max", "min", "some", "sum", "stddev_samp"}
         )
         unsupported = sorted(
             {trait.function for trait in node.aggregates}
@@ -1666,6 +1671,18 @@ class Evaluator:
             if self.scalar.binary64 is None:
                 raise RelationError("stddev_samp requires explicit binary64 problem semantics")
             return aggregate_kernel.variance_value(trait, node.phase, values, non_null, self.scalar.binary64)
+        if trait.function == "some":
+            # YQL some_traits_factory_raw reduces with Coalesce(state, item).
+            # Select the first non-null member, including the all-null/empty case.
+            best, payload = smt.ZERO, smt.ZERO
+            seen = smt.FALSE
+            for i, (value, member) in enumerate(zip(values, non_null)):
+                rank = source.ordinals[i] if source.ordinals is not None else smt.int_value(i)
+                choose = smt.and_(member, smt.or_(smt.not_(seen), smt.lt(rank, best)))
+                payload = smt.ite(choose, value.value, payload)
+                best = smt.ite(choose, rank, best)
+                seen = smt.or_(seen, member)
+            return Value(trait.output_type, smt.not_(seen) if trait.output_nullable else smt.FALSE, payload)
         if (
             trait.function == "sum"
             and decimal.is_type(trait.output_type)

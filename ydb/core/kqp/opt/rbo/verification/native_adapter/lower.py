@@ -706,13 +706,13 @@ class Lowerer:
                 keys(trait, {"function", "input", "output", "distinct", "unwrap"})
                 output = string(trait["output"])
                 require(output in schema, "aggregation output is absent")
-                require(trait["function"] in {"count", "sum", "min", "max", "distinct", "avg", "variance_1_1"},
+                require(trait["function"] in {"count", "sum", "min", "max", "distinct", "avg", "some", "variance_1_1"},
                         f"unreviewed aggregate function {trait['function']!r}")
                 output_type, nullable = schema[output]
                 semantic_trait = {**trait, "type": output_type, "nullable": nullable}
                 if trait["function"] in {"avg", "variance_1_1"}:
                     source = sources[0].get(trait["input"])
-                    final_source = self.integral_avg_sources.get((node["id"], output))
+                    final_source = self.avg_sources.get((node["id"], output))
                     require(source and phase in {"Undefined", "Intermediate", "Final"}, "expected a reviewed aggregate input")
                     if phase == "Final":
                         if trait["function"] == "variance_1_1":
@@ -725,6 +725,7 @@ class Lowerer:
                             source = (state["source_type"], state["nullable"])
                         else:
                             require(is_decimal_type(source[0]) or final_source, "expected a reviewed Final AVG state")
+                            source = final_source or source
                     if trait["function"] == "variance_1_1":
                         require(not trait["distinct"] and not trait["unwrap"] and not fields["distinct_all"],
                                 "unsupported variance modifiers")
@@ -736,8 +737,7 @@ class Lowerer:
                         semantic_trait["state"] = {"sum_type": decimal.sum_type(source[0]),
                                                    "count_type": "Uint64", "nullable": source[1]}
                     else:
-                        source = final_source or source
-                        require(source[0] in INTEGER_TYPES and not trait["distinct"] and
+                        require(source[0] in INTEGER_TYPES and (not trait["distinct"] or phase == "Undefined") and
                                 (not trait["unwrap"] or (final_source and fields["keys"]))
                                 and not fields["distinct_all"], "unsupported AVG input or modifiers")
                         self.uses_binary64 = True
@@ -1105,7 +1105,7 @@ class Lowerer:
             require(name not in self.tables, "duplicate catalog table")
             self.tables[name] = table
         require(self.archive.operators[self.raw["root"]]["kind"] == "Root", "archive root must be Root")
-        self.carrier_definitions, self.state_pads, self.integral_avg_sources = decimal_states.resolve_carriers(self.archive, scalar_type)
+        self.carrier_definitions, self.state_pads, self.avg_sources = decimal_states.resolve_carriers(self.archive, scalar_type)
         self.subplans = Subplans(self.archive, lambda raw: row_type(raw, self.carriers))
 
     def sorted_observation(self):

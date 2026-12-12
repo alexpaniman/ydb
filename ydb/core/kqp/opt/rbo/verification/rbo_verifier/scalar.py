@@ -579,7 +579,7 @@ class Encoder:
             )
             assert condition.type == BOOL
             assert then.type == otherwise.type == expression.result_type
-            if (isinstance(then.average_metadata, IntegralAverageState) and expression.args[0].kind == "literal"
+            if (isinstance(then.average_metadata, (DecimalAverageState, IntegralAverageState)) and expression.args[0].kind == "literal"
                     and expression.args[0].value is True and expression.args[2].kind == "null"):
                 return then
             if then.binary64_state is not None or otherwise.binary64_state is not None:

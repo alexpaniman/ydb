@@ -2681,7 +2681,9 @@ def _validate_integral_double_average(
         _fail(f"{path}.state", "integral avg requires an exact integer source, "
               "Double sum, Uint64 count, Boolean nullability and count-at-most-two contract")
     expected_input_type = DOUBLE if node.phase == "final" else state.source_type
-    padded = node.phase == "final" and bool(node.keys) and input_column.nullable
+    # A null pad is not a nullable source. The lineage check below still
+    # requires the exact same state metadata at the unique producer.
+    padded = node.phase == "final" and input_column.nullable
     if input_column.type != expected_input_type or (input_column.nullable != state.nullable and not padded):
         expected = f"Optional<{expected_input_type}>" if state.nullable else expected_input_type
         _fail(path, f"integral avg {node.phase} input must be {expected}")
@@ -2864,7 +2866,7 @@ def _validate_average_state_dataflow(
         final_trait: AggregateTrait,
     ) -> None:
         path = f"node {final.id!r}.aggregates"
-        integral = bool(final.keys) and _is_integral_double_average(final_trait)
+        integral = _is_integral_double_average(final_trait)
         plain_decimal = (not final.keys and decimal.is_type(final_trait.output_type)
                          and final_trait.state is not None and final_trait.state.kind == "decimal")
         if not (integral or plain_decimal) or final.distinct_all or final_trait.distinct or final_trait.unwrap:
@@ -2947,7 +2949,7 @@ def _validate_average_state_dataflow(
             if (
                 not isinstance(source, Aggregate)
                 or source.phase != "intermediate"
-                or bool(source.keys) != integral
+                or bool(source.keys) != bool(final.keys)
                 or source.distinct_all
             ):
                 _fail(
@@ -2958,18 +2960,19 @@ def _validate_average_state_dataflow(
             require_only_consumer(source.id, node.id, node_path)
 
             expression = state_projection.expression
-            if integral and expression.kind == "if":
+            lifted = expression.kind == "if"
+            if lifted:
                 cond, member, pad = expression.args
                 if (cond.kind != "literal" or cond.result_type != BOOL or cond.value is not True
-                        or member.kind != "column" or pad.kind != "null" or pad.result_type != DOUBLE):
-                    _fail(node_path, "an integral avg state may only be wrapped in Just")
+                        or member.kind != "column" or pad.kind != "null" or pad.result_type != final_trait.output_type):
+                    _fail(node_path, "an avg state may only be wrapped in Just")
                 expression = member
             if expression.kind == "column":
-                if integral:
+                if integral or lifted:
                     source_column = expression.column
                     trait = next((t for t in source.aggregates if t.output == source_column), None)
                     if trait is None:
-                        _fail(node_path, "missing integral avg producer")
+                        _fail(node_path, "missing avg producer")
                     # An RBO Map also forwards its inputs. An unused passthrough
                     # may coexist with the optional copy consumed by UnionAll.
                     used = {c for branch in nodes[consumer_id].inputs if branch.node == node.id for c in branch.columns}
@@ -2977,7 +2980,7 @@ def _validate_average_state_dataflow(
                         if item is state_projection or source_column not in expression_columns(item.expression):
                             continue
                         if item.expression.kind != "column" or item.output in used:
-                            _fail(node_path, "integral avg state has another consumer")
+                            _fail(node_path, "avg state has another consumer")
                         track(node.id, item.output, node_path)
                     claim_source(source, trait, final_trait, node_path)
                     return 1
@@ -4654,10 +4657,15 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     and trait.function in {"sum", "min", "max"} and not trait.unwrap
                     and trait.state is None
                 )
+                distinct_average = (
+                    trait.function == "avg" and node.phase == "undefined" and not trait.unwrap
+                    and (input_column.type in INTEGER_TYPES or decimal.is_type(input_column.type))
+                )
                 if (
                     trait.distinct
                     and not node.distinct_all
                     and not integer_distinct
+                    and not distinct_average
                     and not _is_exact_count_distinct(node, trait, input_column)
                 ):
                     _fail(
@@ -4665,7 +4673,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         "direct distinct is modeled only for a "
                         "phase-undefined count of a fixed-width "
                         "integer, String/Utf8 or nullable canonical Decimal with non-null "
-                        "Uint64 output, or a phase-undefined sum, min or max of fixed-width integers",
+                        "Uint64 output, or a phase-undefined sum, min or max of fixed-width integers "
+                        "or avg of integers or Decimal",
                     )
 
                 if node.distinct_all:
@@ -4716,8 +4725,11 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                             trait_path,
                             "sum output nullability does not match its input, phase, and keys",
                         )
-                elif trait.function in {"max", "min"}:
+                elif trait.function in {"max", "min", "some"}:
                     function = trait.function
+                    if function == "some" and (node.phase != "undefined" or input_column.type not in INTEGER_TYPES
+                                               or any(t.function != "some" for t in node.aggregates)):
+                        _fail(trait_path, "some requires a logical reduction of integer inputs with shared visit order")
                     if input_column.type != BOOL and not is_ordered_type(input_column.type):
                         _fail(
                             trait_path,
@@ -4772,10 +4784,14 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                                 "avg output type must exactly match its Decimal input "
                                 f"{input_column.type!r}, got {trait.output_type!r}",
                             )
+                        # A padded UnionAll can widen the carrier to Optional
+                        # without changing the producer's state descriptor.
+                        padded = (node.phase == "final" and input_column.nullable
+                                  and isinstance(nodes[node.input], UnionAll))
                         expected_state = AverageStateType(
                             sum_type=decimal.sum_type(input_column.type) or "",
                             count_type="Uint64",
-                            nullable=input_column.nullable,
+                            nullable=trait.state.nullable if padded else input_column.nullable,
                         )
                         if trait.state != expected_state:
                             _fail(
