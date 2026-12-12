@@ -281,3 +281,19 @@ function. Optional AutoMap stays in the captured lambda. SAT on an evaluated
 uninterpreted UDF returns UNKNOWN until exact replay. See
 `yql/essentials/udfs/common/digest/digest_udf.cpp`,
 `yql/essentials/udfs/common/string/string_udf.cpp` and `util/string/hex.cpp`.
+
+The [reviewed table](../native_adapter/contracts.py) also admits fixed
+output CRC32C, numeric hash, MD5, SHA-1, SHA-256 and FarmHash overloads in that digest module.
+These consume only the input bytes or integer. The verifier uses no arithmetic
+law about their values. An explicit [caller contract](../native_adapter/README.md#check-a-new-pure-udf)
+extends this trust assumption for that invocation. All overloads in the file
+must be total, deterministic, effect free and independent of the evaluation
+context. Invalid assumptions can make a proof unsound.
+
+The JSON model assumes that a captured short literal SafeCast to optional
+JsonDocument and a static single-member JsonValue with NULL on empty and
+error are total and deterministic. It also recognizes a single ColumnShard
+JSON projection with an unfiltered input. The two extractors have distinct
+function identities. Path and document are both arguments. Stored documents
+use opaque values with separate presence bits. An abstract mismatch cannot
+be decoded as a concrete JSON counterexample.

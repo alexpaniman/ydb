@@ -3,7 +3,8 @@
 from datetime import date
 import unittest
 
-from native_adapter import AdapterError, lower
+from native_adapter import AdapterError
+from native_adapter.lower import lower
 from native_adapter.constant_context import proves_constant_context
 from . import test_adapter as fixtures
 

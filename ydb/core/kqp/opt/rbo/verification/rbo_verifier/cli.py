@@ -80,10 +80,13 @@ def add_input_restrictions(result):
                         help="assume matching non-NULL integer keys determine one nullable integer value (repeatable)")
 
 
-def parser(*, native=False, native_endpoints=False) -> argparse.ArgumentParser:
+def parser(*, native=False, native_endpoints=False, contracts=False) -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Check bounded equivalence of two new-RBO snapshots")
     result.add_argument("before", type=Path, nargs="?")
     result.add_argument("after", type=Path, nargs="?")
+    if contracts:
+        result.add_argument("--assume-total-udfs", type=Path, metavar="FILE",
+                            help="assume listed UDF signatures are total deterministic functions of their arguments")
     result.add_argument("--bundle", type=Path, help="strict v1 buffered result-bundle manifest (instead of two snapshots)")
     if native_endpoints:
         result.add_argument("--capture", type=Path, help="verify all buffered results from a native Final capture report")
@@ -140,9 +143,20 @@ def parser(*, native=False, native_endpoints=False) -> argparse.ArgumentParser:
 
 
 def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_capture_loader=None,
-         native_observation_loader=None, native_context_prover=None) -> int:
+         native_observation_loader=None, native_context_prover=None, native_contract_loader=None) -> int:
     native_endpoints = native_capture_loader is not None
-    options = parser(native=native_loader is not None, native_endpoints=native_endpoints).parse_args(arguments)
+    options = parser(native=native_loader is not None, native_endpoints=native_endpoints,
+                     contracts=native_contract_loader is not None).parse_args(arguments)
+    assumptions = {}
+    if native_contract_loader is not None and options.assume_total_udfs is not None:
+        from functools import partial
+        try:
+            contracts, report = native_contract_loader(options.assume_total_udfs)
+        except (OSError, ValueError) as error:
+            return _error("INVALID_ARGUMENT", f"invalid UDF assumptions: {error}")
+        native_loader = partial(native_loader, assumed_udfs=contracts)
+        native_observation_loader = partial(native_observation_loader, assumed_udfs=contracts)
+        assumptions["assumed_total_udfs"] = report
     bundled = options.bundle is not None or options.capture is not None
     comparison_scope = (
         "OPTIMIZER_TRANSFORMATION_PAIR" if options.diagnostic_transformation_pair else
@@ -256,7 +270,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
                 codes[bound] = 1
         if options.row_bounds is not None:
             print(json.dumps({"comparison_scope": comparison_scope,
-                              "results": [results[n] for n in dict.fromkeys(requested)]}, sort_keys=True))
+                              "results": [{**results[n], **assumptions} for n in dict.fromkeys(requested)]}, sort_keys=True))
             return max(codes.values())
         code, verdict = codes[options.rows], results[options.rows]
     else:
@@ -267,7 +281,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
             # solving failed before a bounded result could be constructed.
             verdict["row_bound"] = options.rows
     stream = sys.stderr if verdict["status"] in {"INVALID_ARGUMENT", "UNSUPPORTED", "SOLVER_ERROR"} else sys.stdout
-    print(json.dumps(verdict, sort_keys=True), file=stream)
+    print(json.dumps({**verdict, **assumptions}, sort_keys=True), file=stream)
     return code
 
 

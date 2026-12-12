@@ -8,7 +8,10 @@ from typing import Mapping, TypeAlias
 from . import decimal, floating, smt, stable_pickle
 from .ir import NATIVE_UDF_FINGERPRINT_PREFIX, Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
-from .types import BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, VOID, family, integer_bounds, integer_width, is_scalar_type
+from .types import (
+    BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, OPAQUE_INPUT_TYPES, VOID,
+    family, integer_bounds, integer_width, is_scalar_type,
+)
 
 
 DecimalSumState = decimal.DecimalSumState
@@ -178,8 +181,8 @@ class Encoder:
                 self.list_parameters[name] = ListParameter.create(self.script, name, declared.name)
                 self._parameter_types[name] = declared
                 continue
-            if declared.name == DOUBLE:
-                raise smt.SmtError("Double query parameters require a separate input-domain audit")
+            if declared.name == DOUBLE or declared.name in OPAQUE_INPUT_TYPES:
+                raise smt.SmtError(f"{declared.name} query parameters require a separate input-domain audit")
             is_null = (
                 self.script.fresh_constant(f"parameter:{name}:null", smt.BOOL)
                 if declared.nullable else smt.FALSE

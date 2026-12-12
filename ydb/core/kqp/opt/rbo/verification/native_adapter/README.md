@@ -541,6 +541,47 @@ side of a join is broadcast, the hash routing of both inputs, the keys and
 traits that combine partial groups, and the ordering at a merge. Unsupported
 routes and arithmetic outside the proved aggregate bounds use the task evaluator.
 
+## Check a new pure UDF
+
+First try the original pair without additional assumptions. If the only
+blocker is a UDF, review its implementation. It must return a value or SQL
+NULL for every legal argument tuple, including NULLs allowed by its signature.
+It must have no observable effects or hidden inputs such as a clock, random
+state, locale, service, session setting or call position. Throwing functions
+need an explicit error model. A CSE flag alone cannot establish this contract.
+
+For example, after checking those properties for a hypothetical
+`Example.Score`, put the following assertion in `assumptions.json`.
+
+```json
+{
+  "format": "total-deterministic-udfs-v1",
+  "functions": [
+    {"name": "Example.Score", "args": ["Int32"], "result": "Int32?", "automap": true, "blocks": false}
+  ]
+}
+```
+
+```bash
+python3 -m native_adapter verify before.json after.json --observation initial.json \
+  --assume-total-udfs assumptions.json --rows 2 --solver "$solver"
+```
+
+`automap` describes the first parameter flag. Optional lifting still has
+to appear in the captured expression. Each entry describes one normalized
+overload with 1 to 16 Boolean, integer, temporal or String/Utf8 inputs and
+one output. Append `?` for a single optional layer. Run configuration and
+user types must be Void. Both copies of the signature, the settings,
+argument expressions and result must match. A descriptor cannot replace
+an existing reviewed overload. The archive cannot declare assumptions.
+
+Every verdict records the supplied entries and file SHA-256 in
+`assumed_total_udfs`. The proof is conditional on **all** of them. A shared
+uninterpreted function gives equal results on equal typed arguments, including
+input presence. Neither injectivity nor a particular distribution follows.
+If a mismatch could depend on an abstract value the result is `UNKNOWN`.
+Unrecognized calls still produce `UNSUPPORTED` without a matching contract.
+
 ## Adding an API in Python
 
 `lower.py` separates structural decoding from reviewed scalar handlers. A handler

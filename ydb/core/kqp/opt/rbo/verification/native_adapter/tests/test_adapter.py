@@ -11,10 +11,10 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from native_adapter import AdapterError, NativeArchive, load_archive, lower
+from native_adapter import AdapterError, NativeArchive, load_archive
 from native_adapter.cli import main
 from native_adapter.constant_context import proves_constant_context
-from native_adapter.lower import DEFAULT_SCALAR_HANDLERS, Lowerer
+from native_adapter.lower import DEFAULT_SCALAR_HANDLERS, Lowerer, lower
 from rbo_verifier.ir import ValueType, parse_snapshot
 from rbo_verifier.verify import VerificationError, build_problem, build_transformation_pair_problem, solve
 
@@ -1023,6 +1023,44 @@ class AdapterTest(unittest.TestCase):
         join["type"] = row_type({**fixture.scope, "2": ("Int32", False)})
         with self.assertRaisesRegex(AdapterError, "differs from semantic operator output"):
             lower(fixture.raw)
+
+    def test_duplicate_group_keys_require_identical_live_fields(self):
+        f = Fixture(nullable=True)
+        group = f.wrap("Aggregate", f.scope, {"keys": ["0", "1", "1"], "traits": [], "phase": "Undefined",
+                                              "pushed_to_olap": False, "distinct_all": False})
+        items = group["type"]["item"]["items"]
+        items.append(copy.deepcopy(items[-1]))
+        nodes = lower(f.raw)["plan"]["nodes"]
+        self.assertEqual(next(n for n in nodes if n["op"] == "aggregate")["keys"], ["0", "1"])
+        group["fields"]["keys"].pop()
+        with self.assertRaisesRegex(AdapterError, "duplicate columns"):
+            lower(f.raw)
+        group["fields"]["keys"].append("1")
+        items[-1]["type"] = data_type()
+        with self.assertRaisesRegex(AdapterError, "duplicate columns"):
+            lower(f.raw)
+
+    def test_stale_join_field_requires_parent_map_and_consistent_live_fields(self):
+        f = Fixture()
+        right = copy.deepcopy(f.raw["operators"][2])
+        right.update(id="right", type=row_type({"2": ("Int32", False)}))
+        right["fields"]["columns"] = [{"id": "2", "column_hex": hx("k")}]
+        f.raw["registry"][2]["column_hex"] = hx("k")
+        f.raw["operators"].append(right)
+        f.raw["registry"].append({"id": "3", "alias_hex": hx("t"), "column_hex": hx("moved")})
+        schema = {**f.scope, "2": ("Int32", True), "3": ("Int32", False)}
+        join = f.wrap("Join", schema, {"keys": [{"left": "1", "right": "2", "equal_nulls": False}],
+                                       "predicates": [], "join_kind": "Left", "preserve_input_order": False},
+                      extra_inputs=["right"])
+        with self.assertRaisesRegex(AdapterError, "unexplained stale"):
+            lower(f.raw)
+        f.scope["2"] = schema["2"]
+        value = f.lambda_(lambda row: f.literal(1), data_type())
+        f.wrap("Map", schema, {"definitions": [{"output": "3", "expression": value}], "need_to_push": False})
+        lower(f.raw)
+        join["type"] = row_type({**schema, "2": ("Int32", False)})
+        with self.assertRaisesRegex(AdapterError, "live fields"):
+            lower(f.raw)
 
     def test_inventory_is_diagnostic_and_preserves_unknown_callable(self):
         fixture = Fixture()

@@ -55,7 +55,10 @@ from .scalar import (
     decimal_sum_state_terms,
 )
 from .scalar import Value, date_domain, integer_domain, smt_sort
-from .types import BOOL, DATE_TIME_BOUNDS, DOUBLE, STORED_TEXT_BYTES, family, integer_bounds, is_decimal_type, is_ordered_type, is_scalar_type
+from .types import (
+    BOOL, DATE_TIME_BOUNDS, DOUBLE, OPAQUE_INPUT_TYPES, STORED_TEXT_BYTES, family,
+    integer_bounds, is_decimal_type, is_ordered_type, is_scalar_type,
+)
 from .value_transport import (
     ValueTransportError,
     select_scalar,
@@ -474,6 +477,7 @@ class Database:
     def __init__(self, snapshot: Snapshot, row_bound: RowBound, script: smt.Script, *,
                  logical_key_compaction: bool = False) -> None:
         self.logical_key_compaction = logical_key_compaction
+        self.has_abstract_inputs = any(c.type in OPAQUE_INPUT_TYPES for t in snapshot.tables for c in t.columns)
         if isinstance(row_bound, int) and row_bound < 0:
             raise ValueError("row bound must not be negative")
         for table in snapshot.tables:

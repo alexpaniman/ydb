@@ -288,6 +288,47 @@ def column_range(reader, node, scan, table):
     return predicate(union, 0)
 
 
+def olap_json_projection(reader, root, schema):
+    """Recognize the unary typed ColumnShard projection, with no filter or limit."""
+    from .contracts import json_member
+
+    nodes = reader.archive.expressions
+    _, row, body = reader.lambda_body(root)
+    if nodes[body]["kind"] != "Callable" or unhex(nodes[body]["content_hex"]) != "KqpOlapProjections":
+        return None
+
+    def check(ref, kind, arity, name, annotation):
+        term = nodes[ref]
+        reader.safe(term)
+        require(term["kind"] == kind and len(term["children"]) == arity
+                and (name is None or unhex(term["content_hex"]) == name)
+                and term["type"] is not None and (term["type"]["kind"], term["type"]["text"]) == annotation,
+                f"unexpected storage projection {name or kind}")
+        if annotation[0] == 8:
+            item = term["type"]["item"]
+            require(item["kind"] == 6 and item["text"] == "Utf8", "invalid optional projection item")
+        return term["children"]
+
+    require(len(schema) == 1, "expected a single JSON input")
+    name, = schema
+    require(schema[name] == ("JsonDocument", True), "expected nullable stored JsonDocument")
+    input_type = (20, f"Flow<Struct<'{name}':JsonDocument?>>")
+    output_type = (20, f"Flow<Struct<'{name}':Utf8?>>")
+    check(root, "Lambda", 2, None, output_type)
+    check(row["id"], "Argument", 0, None, input_type)
+    source, items = check(body, "Callable", 2, "KqpOlapProjections", output_type)
+    require(source == row["id"], "storage projection must use the unfiltered input")
+    item, = check(items, "List", 1, None, (2, "Tuple<Utf8?>"))
+    result = (8, "Optional<Utf8>")
+    call, out = check(item, "Callable", 2, "KqpOlapProjection", result)
+    field, path, desc = check(call, "Callable", 3, "KqpOlapJsonValue", result)
+    require(reader.atom(field) == name == reader.atom(out)
+            and reader.descriptor(desc, require_annotation=True) == ("Utf8", False),
+            "storage JSON column or result type differs")
+    document = Scalar({"kind": "column", "column": name}, *schema[name])
+    return name, json_member(document, reader.scalar(path, None, {}), storage=True)
+
+
 def olap_filter(reader, node, schema):
     """Interpret the captured ColumnShard Boolean comparisons and scalar YQL kernels."""
     roles = reader.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})

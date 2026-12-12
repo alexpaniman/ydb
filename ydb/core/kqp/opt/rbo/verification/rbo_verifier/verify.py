@@ -1093,7 +1093,7 @@ def _build_problem(
     problem = _finish_problem(
         script, database.witness, mismatch, soundness_exclusions, scalar.semantic_mode,
         abstract_integral_average=scalar.uses_abstract_integral_average,
-        abstract_udf=scalar.uses_abstract_udf,
+        abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
         abstract_text=bool(scalar.text_functions),
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
     )
@@ -1228,7 +1228,7 @@ def query_solver(
 
     def classify_exact(query: SolverQuery) -> SolverQuery:
         if query.status == "sat" and problem.abstract_udf:
-            return SolverQuery("unknown", {}, "uninterpreted UDF admits a mismatch; exact replay is required", "abstract")
+            return SolverQuery("unknown", {}, "uninterpreted function or opaque input admits a mismatch requiring exact replay", "abstract")
         if query.status == "sat" and problem.abstract_text:
             return SolverQuery("unknown", {}, "byte-string function abstraction admits a mismatch; exact replay is required", "abstract")
         if query.status == "sat" and problem.semantic_mode == BINARY64_SEMANTIC_MODE:
