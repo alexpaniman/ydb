@@ -455,6 +455,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
     restricted = (options.table_rows or options.integer_range or options.determines or options.max_text_bytes
                   or options.max_key_rows or options.max_decimal_abs_sum)
     observation_metadata: dict[str, object] = {}
+    pair_diagnostics = False
     solver_ms = options.timeout_ms
     started = time.monotonic()
     try:
@@ -512,10 +513,13 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 inputs = pairs[0]
             if builder in (build_problem, build_bundle_problem) and observer is None and options.emit_smt is None:
                 observation_options["use_physical_congruence"] = True
+            # These explanations depend only on the admitted IR and the
+            # original observation. A context-only boundary cannot use them.
+            pair_diagnostics = (options.diagnostic_transformation_pair and "observation_snapshot" in observation_options
+                                and "required_native_context" not in observation_options and observer is None
+                                and options.emit_smt is None and options.solver is not None)
             problem = probe = None
-            if (native_loader is not None and options.diagnostic_transformation_pair
-                    and observer is None and options.emit_smt is None and options.rows >= 2
-                    and solver_ms >= 1000 and "required_native_context" not in observation_options):
+            if pair_diagnostics and options.rows >= 2 and solver_ms >= 1000:
                 from . import average_probe, guard_probe
                 search = (guard_probe if options.rows > 2 and guard_probe.applicable(*inputs)
                           else average_probe if average_probe.applicable(*inputs, bound) else None)
@@ -534,9 +538,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 except VerificationError as error:
                     # Preserve the ordinary row check whenever it fits. A failed
                     # allocation budget alone says nothing about text totality.
-                    if (isinstance(error.__cause__, RowConstructionLimit) and native_loader is not None
-                            and options.diagnostic_transformation_pair and options.solver and observer is None
-                            and options.emit_smt is None and "required_native_context" not in observation_options):
+                    if pair_diagnostics and isinstance(error.__cause__, RowConstructionLimit):
                         from .bundle import concat_limit_diagnostic
                         report = concat_limit_diagnostic(*inputs, observation_options["observation_snapshot"], bound)
                         if report is None:
@@ -652,9 +654,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         else:
             code, verdict = 2, {"status": "UNSUPPORTED"}
         verdict["reason"] = str(error)
-        if (native_loader is not None and options.diagnostic_transformation_pair
-                and "observation_snapshot" in observation_options and "required_native_context" not in observation_options
-                and observer is None and options.emit_smt is None):
+        if pair_diagnostics:
             details = _optional_output_comparison(
                 options, inputs, observation_options["observation_snapshot"], bound, started)
             if details is not None:
