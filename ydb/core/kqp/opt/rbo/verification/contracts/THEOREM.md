@@ -184,11 +184,13 @@ operator discards that row. The value-only projection is sound on databases
 where this exclusion is false. A [guarded bag proof](../TRUSTED_CORE.md)
 can discharge the semantic part on that domain while leaving the original
 exclusion intact. A separate logical proof, `logical_checked_filter_congruence`,
-keeps both checked producers and matches the rows reaching their only use.
-It can cover a reachable failure when the checked operation, its input and
-its demand are preserved. The proof also compares the ordinary returned
-bags independently of row visitation. It cannot remove a check or insert
-one on a previously unchecked path. The marker is not allowed inside a relational subplan
+keeps the checked producers and compares demand at their uses. A leading
+comparison must see the same probe rows. For a lower and upper range
+test, a split may skip the upper test on UNKNOWN only when both checks
+have equal counts. Then a successful lower check rules out a new failure
+at the upper test. The proof also compares the ordinary returned bags
+independently of row visitation. It cannot remove a check or insert one
+on a previously unchecked path. The marker is not allowed inside a relational subplan
 or combined with another error marker. It adds no unbounded cardinality premise
 and does not model the general error behavior of `Ensure`.
 

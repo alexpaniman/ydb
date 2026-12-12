@@ -64,6 +64,45 @@ def checked_filter_pair(membership, *, nullable=False, explicit_error=False):
     return snapshot(join, both), snapshot(use, replace(join, left=use.id), replace(both, predicate=keep))
 
 
+def checked_range_pair(*, explicit_error=False, upper_op="add", upper_offset=3, upper_source="values"):
+    def col(name):
+        return Expr("column", column=name)
+
+    def lit(value, kind="Int64"):
+        return Expr("literal", result_type=kind, nullable=False, value=value)
+
+    tables = tuple(Table(t, (Column("v", "Int64", True),), ()) for t in ("values", "probe"))
+    probe = Scan("probe", "probe", (ScanColumn("v", "p"),), None, None)
+    prefix = [probe]
+    for name, table, op, offset in (("lo", "values", "add", 1), ("hi", upper_source, upper_op, upper_offset)):
+        scan = Scan(name + "_scan", table, (ScanColumn("v", "v"),), None, None)
+        shift = Expr(op, (col("v"), lit(offset)), result_type="Int64", nullable=True)
+        project = Project(name + "_shift", scan.id, (Projection("k", shift),), False)
+        unique = Aggregate(name + "_distinct", project.id, ("k",), (), "undefined", False)
+        fields = (Projection("k", col("k")), Projection("one", lit(1, "Uint64")))
+        prefix.extend((scan, project, unique, Project(name + "_rows", unique.id, fields, False)))
+        if explicit_error:
+            prefix.append(Limit(name + "_error", prefix[-1].id, lit(2, "Uint64"), None, "undefined", True))
+        count = AggregateTrait("one", "count", "n", "Uint64", False, False, False)
+        minimum = AggregateTrait("k", "min", "m", "Int64", True, False, False)
+        group = Aggregate(name + "_total", prefix[-1].id, (), (count, minimum), "undefined", False)
+        value = Projection(name, col("m"), require_at_most_one=None if explicit_error else "n")
+        prefix.extend((group, Project(name, group.id, (value,), False)))
+
+    true = lit(True, "Bool")
+    low = Join("lower", probe.id, "lo", "cross", (), true)
+    high = Join("upper", low.id, "hi", "cross", (), true)
+    first = Expr("gte", (col("p"), col("lo")))
+    second = Expr("lte", (col("p"), col("hi")))
+    where = Filter("range", high.id, Expr("and", (first, second)))
+
+    def snapshot(*suffix):
+        return Snapshot(tables, Plan((*prefix, *suffix), suffix[-1].id, ("p",), ()), unordered_result=True)
+
+    return snapshot(low, high, where), snapshot(replace(low, kind="inner", predicate=first),
+                                                replace(high, kind="inner", predicate=second))
+
+
 def joined(kind, routes, hash_functions=("HashV1", "HashV1")):
     logical = _snapshot(kind, unique=False)
     stages = (stage("a", ["L"], storage="column"), stage("b", ["R"], storage="column"),
@@ -131,6 +170,89 @@ def split_scalar_pair(table):
 
 @unittest.skipUnless(SOLVER, "requires Z3")
 class EndpointCongruenceTest(unittest.TestCase):
+    def test_checked_range_counts_null_groups_and_preserves_errors(self):
+        for op in ("add", "sub"):
+            before, after = checked_range_pair(upper_op=op)
+            problem = verify.build_transformation_pair_problem(before, after, 10**18, observation_snapshot=before)
+            self.assertEqual(problem.proof_method, "logical_checked_filter_congruence")
+            self.assertEqual(verify.solve(problem, "unused", 10**18, 1000).status, "VERIFIED_BOUNDED")
+            a, b = checked_range_pair(explicit_error=True, upper_op=op)
+            for bound in (2, TableRowBounds(2, {"probe": 0}), TableRowBounds(2, {"values": 0})):
+                raw = verify.build_logical_kernel_problem_for_tests(a, b, bound, 10000)
+                self.assertIsNone(raw.proof_method)
+                self.assertEqual(verify.solve(raw, SOLVER, bound, 10000).status, "VERIFIED_BOUNDED")
+
+    def test_checked_range_requires_common_counts_and_unchanged_guard_sites(self):
+        def proof(a, b):
+            return checked_filter_observation(ValidatedPlan(a), ValidatedPlan(b), 2, (a, b))
+
+        def change(snapshot, node):
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(
+                node if n.id == node.id else n for n in snapshot.plan.nodes)))
+
+        self.assertIsNone(proof(*checked_range_pair(upper_source="probe")))
+        self.assertIsNone(proof(*checked_range_pair(upper_op="mul", upper_offset=0)))
+        a, b = checked_range_pair()
+        self.assertEqual(proof(a, b), "bag")
+        where = a.plan.node_map()["range"]
+        swapped = replace(where, predicate=replace(where.predicate, args=where.predicate.args[::-1]))
+        self.assertIsNone(proof(change(a, swapped), b))
+        high = b.plan.node_map()["upper"]
+        self.assertIsNone(proof(a, change(b, replace(high, predicate=replace(high.predicate, kind="lt")))))
+        upper = b.plan.node_map()["hi"]
+        missing = replace(upper, columns=(replace(upper.columns[0], require_at_most_one=None),))
+        self.assertIsNone(proof(a, change(b, missing)))
+        self.assertIsNone(proof(*(replace(s, plan=replace(s.plan, output=("p", "lo"))) for s in (a, b))))
+
+    def test_checked_range_distinct_counts_in_the_row_model(self):
+        # Compare counts directly. The error at the second distinct row
+        # can mask a count mismatch when both producers are evaluated.
+        for op, offset, expected in (("add", 3, "VERIFIED_BOUNDED"), ("sub", 3, "VERIFIED_BOUNDED"),
+                                     ("mul", 0, "COUNTEREXAMPLE")):
+            plan, _ = checked_range_pair(upper_op=op, upper_offset=offset)
+            nodes = plan.plan.node_map()
+            a, b = (physical_congruence._subtree(plan, nodes, key, ("n",)) for key in ("lo_total", "hi_total"))
+            raw = verify.build_logical_kernel_problem_for_tests(a, b, 2, 10000)
+            self.assertIsNone(raw.proof_method)
+            self.assertEqual(verify.solve(raw, SOLVER, 2, 10000).status, expected)
+
+    def test_checked_range_losing_both_errors_is_observable(self):
+        a, b = checked_range_pair(explicit_error=True)
+        unchecked = tuple(replace(n, ensure_at_most_one=False) if isinstance(n, Limit) else n for n in b.plan.nodes)
+        b = replace(b, plan=replace(b.plan, nodes=unchecked))
+        raw = verify.build_logical_kernel_problem_for_tests(a, b, 2, 10000)
+        self.assertIsNone(raw.proof_method)
+        result = verify.solve(raw, SOLVER, 2, 10000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual(result.witness_error_side, "before")
+
+    def test_checked_range_demand_at_the_comparison(self):
+        # Invoke each scalar only at its comparison. With independent
+        # sources, an empty lower lookup yields UNKNOWN while the upper
+        # lookup can still raise an error on the unsplit path.
+        for source, expected in (("values", "VERIFIED_BOUNDED"), ("probe", "COUNTEREXAMPLE")):
+            plan, _ = checked_range_pair(upper_source=source)
+            nodes = plan.plan.node_map()
+            inputs = tuple(nodes[k] for k in ("probe", "lo_scan", "lo_shift", "lo_distinct",
+                                              "hi_scan", "hi_shift", "hi_distinct"))
+            both = replace(nodes["range"], input="probe")
+            first, second = both.predicate.args
+            lower = Filter("lower", "probe", first)
+            upper = Filter("upper", lower.id, second)
+
+            def at(*filters):
+                key = SubplanOutput("k", "Int64", True)
+                lo = ScalarSubplan("lo", "lo_distinct", key, (filters[0].id,))
+                hi = ScalarSubplan("hi", "hi_distinct", key, (filters[-1].id,))
+                return replace(plan, plan=Plan((*inputs, *filters), filters[-1].id, ("p",), (lo, hi)))
+
+            raw = verify.build_logical_kernel_problem_for_tests(at(both), at(lower, upper), 2, 10000)
+            self.assertIsNone(raw.proof_method)
+            result = verify.solve(raw, SOLVER, 2, 10000)
+            self.assertEqual(result.status, expected)
+            if expected == "COUNTEREXAMPLE":
+                self.assertEqual(result.witness_error_side, "before")
+
     def test_checked_filters_preserve_the_scalar_on_empty_and_duplicate_probes(self):
         for membership in (False, True):
             before, after = checked_filter_pair(membership)

@@ -301,12 +301,11 @@ successful result. A failure to establish either part leaves the original
 guard obligations in the row model.
 
 The [checked filter proof](rbo_verifier/subquery_congruence.py) reports
-`logical_checked_filter_congruence`. Here both plans already contain the
-same checked scalar producer. A cross join attaches its one row to a
-closed probe. The verifier traces the checked field through copies to an
-ordinary equality with a probe column. It checks every consumer, including
-other uses of a shared stream, for any additional use of the checked field.
-Two local changes can preserve this evaluation site.
+`logical_checked_filter_congruence`. Both plans already contain the same
+checked scalar producers. Each produces one row through a keyless COUNT
+and MIN. The verifier checks every consumer for additional uses of the
+checked fields. For an ordinary equality it traces the checked field
+through copies to its comparison with a probe column.
 
 * If the equality is the first conjunct above a left join, it can move
   into the left input. Each left row contributes at least one joined
@@ -318,6 +317,22 @@ Two local changes can preserve this evaluation site.
   exactly the rows that reach the equality. The set cannot contain
   another check. A nullable IN could return UNKNOWN, in which case AND
   can evaluate its second operand even though a semijoin discards the row.
+* A range filter can move its lower and upper comparisons onto two
+  consecutive cross joins, making them inner joins. Each scalar and
+  join must be private to this path. The comparisons must test the same
+  integer probe column in the original order. Every probe reaches the
+  lower test. If it returns UNKNOWN, the upper test may run in the
+  original AND and be skipped after the split. The verifier requires
+  the two checks to fail together.
+
+For the range proof each COUNT includes every row of a single-key
+DISTINCT, including one row for NULL when present. The verifier compares
+the underlying integer bags, allowing aliases and addition or subtraction
+of a same-type literal. These maps preserve NULL and are bijections even
+across integer wraparound. The two DISTINCT results can have different
+values but must have the same size. This justifies skipping the upper
+check only after the lower one succeeded. It gives no license to drop
+the check on the lower bound.
 
 The verifier constructs the local change with every count check intact
 and compares the complete result to the other plan by projection
