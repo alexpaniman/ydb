@@ -27,9 +27,9 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`c61318e6c3a` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`4db038f5c37` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`7c1ca80edd339ac82f95bda5932c4f9c7e28283c5810203febddb6f23fd7269e`.
+`af711abb8b63b904892c360ff7a8df23c5b438c74ab61ab012ea71efb118e6f9`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -115,6 +115,21 @@ The three post-logical Decorrelation cases also proved at both bounds
 with `--max-key-rows /Root/t2:b=1`. Explicit two-row SMT confirmed all
 three. Restricting `t2.c` instead left them unsupported in all three runs.
 
+All four [sort checks](TRUSTED_CORE.md#unstaged-cbo-joins) proved at
+one row. They also proved at two and 10¹⁸ rows with the following
+additional assumptions. The cap counts NULLs together.
+
+| Post-logical comparison | Sufficient argument | Why ties disappear |
+|---|---|---|
+| Aggregation 67 event 11 | `--max-key-rows /Root/t2:b=1` | Fixing the joined `b` fixes `t2.c`, so there is at most one group per `b`. |
+| SubqueryInProjection 02 events 17, 18 and 21 | `--max-key-rows /Root/t1:c=1` | Each sort key identifies at most one probe and the lookup cannot multiply it. |
+
+Two-row explicit SMT confirmed all four results. Reversing the sort
+direction in each after-plan led to four counterexamples with the same
+caps in both the ordinary and explicit checks. A cap of two or a cap
+of one on `t1.b` left all four unsupported. The unrestricted totals
+above exclude the additional assumptions and the deliberate changes.
+
 The [generated query set](#generated-query-checks) used 20 workers at
 two rows. A separate pass with nine workers checked the same pairs at 10¹⁸ rows.
 Both used a 10-second solver deadline. Each family has 384 inputs.
@@ -176,9 +191,9 @@ cannot detect a scalar semantics error common to both paths.
 
 | Recorded time per logical comparison | Workers | Median | 95th percentile |
 |---|---:|---:|---:|
-| Adjacent, 2 rows | 20 | 0.415 s | 0.744 s |
-| Adjacent, 10¹⁸ rows | 20 | 0.415 s | 0.701 s |
-| Generated, 2 rows | 20 | 0.523 s | 0.736 s |
+| Adjacent, 2 rows | 20 | 0.415 s | 0.726 s |
+| Adjacent, 10¹⁸ rows | 20 | 0.415 s | 0.697 s |
+| Generated, 2 rows | 20 | 0.518 s | 0.706 s |
 
 The sweeps ran alongside other tests and compilation. The process times
 include Python startup and exclude capture, one-time cache preparation
@@ -318,8 +333,13 @@ As a control, restricting `t2.c` instead of `t2.b` left all three
 unknown at both bounds. Restricting `rhs.v` instead of `rhs.k` left
 72 unknown at both bounds. The other 24 filtered on `r.v IS NULL`.
 The [per-key bound](native_adapter/README.md) counts NULL as a single
-key, so it admits at most one row through that filter. Those 24 proved
-at two rows and reached the construction limit at 10¹⁸ under this alternate cap.
+key, so it admits at most one row through that filter. Those 24 now
+prove at both bounds under this alternate cap. At `c61318e6c3a` the
+large-bound check reached the construction limit. The new
+[row bounds](rbo_verifier/row_cardinality.py) track fixed NULL values
+separately from present keys. Explicit two-row SMT confirmed all 24
+proofs. Raising the cap on `rhs.v` to two restored all 24 unknowns
+in the explicit check and in the ordinary check at both bounds.
 
 The [scalar timing diagnostic](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
 at 10¹⁸ found a conditional counterexample for each of the 96 generated
