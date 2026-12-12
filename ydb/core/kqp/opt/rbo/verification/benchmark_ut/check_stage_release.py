@@ -16,6 +16,14 @@ from offline.runner import _load_run
 MANIFEST_SHA256 = "308903992ee08cd87f7563c42d415daec40e3bfd19be18e6c5a34f9ad29a8c5a"
 REFERENCE_SHA256 = "28d81c6d594c7d23d4e1ee549452575b639927f0df245134008f5a1830b898e7"
 
+# These v1 gaps now have proofs. Keep the release reference immutable and
+# require every additional proof when checking the current verifier.
+ADDITIONAL_PROOFS = frozenset({
+    "tpcds-q58-r0-s0-inline-in-exists-subplans",
+    "tpcds-q58-r0-s0-inline-scalar-subplans",
+    "tpcds-q58-r0-s0-logical-rewrites-i",
+})
+
 
 def check_verdict(case, reference, receipt):
     verdict = receipt["verdict"]
@@ -44,7 +52,7 @@ def check_verdict(case, reference, receipt):
     return None
 
 
-def check_release(corpus, runs):
+def check_release(corpus, runs, *, baseline="v1"):
     reference = corpus / "reference.tsv"
     if digest(corpus / "corpus.json") != MANIFEST_SHA256 or digest(reference) != REFERENCE_SHA256:
         raise OfflineError("expected the frozen logical stage manifest and reference")
@@ -53,6 +61,13 @@ def check_release(corpus, runs):
         expected = {row["id"]: row for row in csv.DictReader(stream, delimiter="\t")}
     if cases.keys() != expected.keys():
         raise OfflineError("reference and corpus cases differ")
+    if baseline == "current":
+        for case_id in ADDITIONAL_PROOFS:
+            if expected.get(case_id, {}).get("status") != "UNKNOWN":
+                raise OfflineError(f"expected a v1 gap for {case_id}")
+            expected[case_id]["status"] = "VERIFIED_BOUNDED"
+    elif baseline != "v1":
+        raise OfflineError(f"unknown stage baseline: {baseline}")
 
     receipts = {}
     identity = None
@@ -83,17 +98,19 @@ def check_release(corpus, runs):
             differences[case_id] = error
         elif verdict["status"] == "VERIFIED_BOUNDED":
             methods[verdict["proof_method"]] += 1
-    return {"cases": len(cases), "counts": counts, "proof_methods": methods, "differences": differences,
+    return {"baseline": baseline, "cases": len(cases), "counts": counts, "proof_methods": methods, "differences": differences,
             **identity}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", choices=("v1", "current"), default="v1",
+                        help="compare against the frozen release or also require subsequent proofs")
     parser.add_argument("corpus", type=Path)
     parser.add_argument("runs", type=Path, nargs="+", help="complete offline run or disjoint runs covering all cases")
     args = parser.parse_args()
     try:
-        report = check_release(args.corpus, args.runs)
+        report = check_release(args.corpus, args.runs, baseline=args.baseline)
     except (OfflineError, OSError, ValueError, TypeError, KeyError) as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, sort_keys=True))
