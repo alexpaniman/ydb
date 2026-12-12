@@ -55,8 +55,8 @@ The expected exit code from `offline run` is 1 because three cases differ
 and some are inconclusive. The checker returns 0 for an exact match.
 Use `--baseline current` for the latest verifier. For historical replay,
 the default `--baseline v1` requires all eleven original gaps to stay
-inconclusive. It reports five new proofs as differences, one each for
-TPC-DS Q6 and Q14 and three for Q58.
+inconclusive. It reports six new proofs as differences, one each for
+TPC-DS Q6, Q14 and Q54 and three for Q58.
 It accepts one complete run or disjoint runs covering the full set with
 the same settings, verifier, Python and solver. It checks case identities,
 the original observation and both plan hashes, bounds and verdicts. Every
@@ -75,29 +75,29 @@ with either baseline and needs no running YDB.
 
 ### Current results
 
-The two-row replay on the same 886 captures decided 880 cases. It retained
-all three counterexamples. All 877 proofs used structural methods. Since
-v1, two [checked filter proofs](#checked-scalar-filters) closed stages in
-TPC-DS Q6 and Q14, and three membership proofs closed stages in Q58.
+The two-row replay on the same 886 captures decided 881 cases. It retained
+all three counterexamples. All 878 proofs used structural methods. Since
+v1, three [checked filter proofs](#checked-scalar-filters) closed stages in
+TPC-DS Q6, Q14 and Q54, and three membership proofs closed stages in Q58.
 Q58's scalar lookups are demanded inside the IN sets even on empty sales
 tables. The [membership proof](TRUSTED_CORE.md) compares when both plans
-fail and separately checks successful results. The five remaining scalar
+fail and separately checks successful results. The four remaining scalar
 obligations are in Q6, Q14's second result and Q54. Q17 still needs a
 proof that accounts for integral AVG and sample deviation rounding.
 
 | Per-table bound | Stage proofs | Counterexamples | Inconclusive or unsupported |
 |---|---:|---:|---:|
-| 2 | 877 | 3 | 6 |
-| 3 | 869 | 3 | 14 |
-| 10 | 863 | 3 | 20 |
-| One million | 862 | 3 | 21 |
+| 2 | 878 | 3 | 5 |
+| 3 | 870 | 3 | 13 |
+| 10 | 864 | 3 | 19 |
+| One million | 863 | 3 | 20 |
 | 10¹⁸ | 849 | 3 | 34 |
 
 | Suite | Captured stages | Proved at two rows | Proved at one million | Proved at 10¹⁸ |
 |---|---:|---:|---:|---:|
 | TPC-H | 120 | 120 | 120 | 120 |
 | ClickBench | 117 | 117 | 117 | 115 |
-| TPC-DS | 649 | 640 | 625 | 614 |
+| TPC-DS | 649 | 641 | 626 | 614 |
 
 For the intermediate bounds we reused the 849 proofs at 10¹⁸ and the
 three replayed two-row witnesses. The verifier checked the remaining
@@ -105,8 +105,8 @@ three replayed two-row witnesses. The verifier checked the remaining
 since `aa961a36af2` at each bound. These runs allowed 60 seconds each
 for construction and solving, 240 seconds wall time and scalar witness
 search. At three rows, nine cases reached integral AVG rounding exclusions
-and five reached scalar cardinality guards. At ten rows there were ten
-AVG exclusions, three scalar guards, three construction timeouts and four
+and four reached scalar cardinality guards. At ten rows there were ten
+AVG exclusions, three scalar guards, three construction timeouts and three
 unsupported model sizes.
 
 Q58 also proves from Initial to the last logical plan, without a calendar
@@ -144,6 +144,26 @@ In four alternating fresh processes per revision on one CPU, the median
 two-row time changed from 0.97 to 0.92 seconds for Q6 and from 1.93 to
 1.83 seconds for Q14. These times include startup. The earlier revision
 `f7fbafceac8` returned UNKNOWN for both.
+
+Verifier `4c9dcf8138a` also proves Q54 logical rewrites I at two, three,
+ten and one million rows per table. The two range bounds select distinct
+month numbers from the same dates after adding 1 and 3 respectively.
+Both shifts preserve distinctness, including NULL, so both lookups have
+the same row count. The lower check catches any cardinality error that
+the upper comparison might skip when the filter becomes two inner joins.
+The [proof](TRUSTED_CORE.md) checks the successful result separately.
+At 10¹⁸ the join on county and state can repeat a sale for many stores.
+The verifier cannot rule out Decimal SUM overflow at that bound.
+
+The full two-row SMT cross-check timed out. Splitting it at the input
+to the range filter worked. Z3 verified the same bag of customer, price
+and month on both sides. The key constraints bound that bag at four
+rows. Z3 then verified the rest of the computation for an arbitrary bag
+of up to four rows with the two-row date table, for checks at both the
+producer and the comparison. Removing both checks on the rewritten
+side produced a counterexample. In four alternating fresh processes per
+revision on one CPU, the median Q54 stage check changed from 1.51 seconds
+at `0fb6dd2d22c` (UNKNOWN) to 1.22 seconds (proved), including startup.
 
 ### Shared inputs and repeated scans
 
@@ -270,8 +290,8 @@ python3 -m offline run "$corpus" --solver "$solver" --output q28-ten-rows \
 
 The current two-row check requires `witness_error_side: before` on all
 three counterexamples. It also requires a proof of agreement on inputs
-outside all model exclusions for the five open scalar comparisons.
-Four use `logical_guarded_congruence`. Q6 scalar inlining uses SMT. The
+outside all model exclusions for the four open scalar comparisons.
+Three use `logical_guarded_congruence`. Q6 scalar inlining uses SMT. The
 same restricted result holds for the three affected whole logical
 result slots. These checks leave the overall verdicts at `UNKNOWN`.
 The open question is which plans must evaluate a scalar when its lookup
@@ -281,7 +301,7 @@ returns multiple rows. Q17 has a separate numerical obligation.
 |---|---|
 | Q6 | Inline scalar subplans |
 | Q14, second result | Inline scalar subplans, Logical rewrites I |
-| Q54 | Inline scalar subplans, Logical rewrites I |
+| Q54 | Inline scalar subplans |
 | Q17 | Push filters before inlining |
 
 The verifier now checks for an error on just one side before comparing
