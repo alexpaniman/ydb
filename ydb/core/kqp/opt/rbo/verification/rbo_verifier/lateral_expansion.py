@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from .analysis import ValidatedPlan
 from .ir import (
     Aggregate, AggregateTrait, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection, Scan,
-    SnapshotError, Sort, SortOrder, WINDOW_RANK_FRAME,
+    SnapshotError, Sort, SortOrder, UnionAll, UnionInput, WINDOW_RANK_FRAME,
     _closed_probe_input, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .subquery_rules import (
@@ -27,9 +27,9 @@ _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 def _presence_probes(nodes, schemas):
     """Find private applications observed only through existence of a match.
 
-    All returned rows of the invocation agree on the outer fields. Any
-    positive prefix therefore preserves the answer even with arbitrary
-    ties. A test of a right payload could distinguish which row survived.
+    All returned rows of the invocation agree on the outer fields. A
+    positive prefix or a GROUP BY with keys preserves nonemptiness.
+    A test of a right payload could distinguish which row survived.
     """
     uses = Counter(child for n in nodes.values() for child in plan_node_inputs(n))
     for join in nodes.values():
@@ -39,8 +39,14 @@ def _presence_probes(nodes, schemas):
         apply = nodes[join.right]
         if not isinstance(apply, LateralApply) or any(k.right not in schemas[apply.left] for k in join.keys):
             continue
-        if positive_prefix(nodes[apply.right]):
+        root = nodes[apply.right]
+        if positive_prefix(root) or _key_only_group(root):
             yield apply.id
+
+
+def _key_only_group(node):
+    return (isinstance(node, Aggregate) and node.phase == "undefined" and bool(node.keys)
+            and not node.aggregates and not node.distinct_all)
 
 
 def expand_lateral_joins(validated, *, reduce_exists=False):
@@ -56,10 +62,12 @@ def expand_lateral_joins(validated, *, reduce_exists=False):
     for node in plan.nodes:
         if isinstance(node, LateralApply) and safe[node.id]:
             if node.id in presence_only:
-                # Erase only the prefix. The remaining lookup must still
-                # pass the same totality and repeatability checks.
+                # The remaining lookup must still pass the same totality
+                # and repeatability checks after removing this operator.
                 lookup = replace(node, right=nodes[node.right].input)
                 changes = _lateral_row_lookup(lookup, nodes, validated.schemas, fresh)
+            elif isinstance(nodes[node.right], UnionAll):
+                changes = _lateral_union(node, nodes, validated.schemas, fresh)
             else:
                 changes = (_lateral_aggregate(node, nodes, validated.schemas, fresh)
                            or _lateral_row_lookup(node, nodes, validated.schemas, fresh))
@@ -271,6 +279,41 @@ def _lateral_row_lookup(apply, nodes, schemas, fresh):
         parsed = lateral_body(apply, right, nodes, drop_sorts=True, distinct_outer=distinct)
     if parsed is None:
         return ()
+    return _expand_rows(apply, parsed, schemas, fresh, schemas[apply.id], selection)
+
+
+def _lateral_union(apply, nodes, schemas, fresh):
+    """Distribute a repeatable outer bag over each arm of UNION ALL.
+
+    An outer occurrence contributes each arm's rows with their original
+    multiplicities. Repeated arms need separate ports. Leave ordered
+    unions and arms with their own execution choices to the row model.
+    """
+    union = nodes[apply.right]
+    left = nodes[apply.left]
+    source = left.input if _key_only_group(left) else left.id
+    columns = tuple(schemas[apply.left])
+    if union.ordered or set(columns).intersection(union.output) or not _closed_probe_input(source, nodes, {}):
+        return ()
+    steps, arms = [], []
+    for arm in union.inputs:
+        if set(columns).intersection(schemas[arm.node]):
+            return ()
+        inside = _plan_descendants(nodes, arm.node)
+        bindings = tuple(pair for pair in apply.bindings if pair[0] in inside)
+        branch = LateralApply(fresh("arm"), apply.left, arm.node, bindings)
+        parsed = lateral_body(branch, nodes[branch.right], nodes)
+        if parsed is None:
+            return ()
+        fields = columns + arm.columns
+        steps.extend(_expand_rows(branch, parsed, schemas, fresh, dict.fromkeys(fields)))
+        arms.append(UnionInput(branch.id, fields))
+    steps.append(UnionAll(apply.id, tuple(arms), columns + union.output, False))
+    return steps
+
+
+def _expand_rows(apply, parsed, schemas, fresh, outputs, selection=None):
+    """Carry outer values through one already checked body and restore field names."""
     inner, local, body = parsed
     if selection and not selection.order and not isinstance(inner, Scan):
         return ()
@@ -284,7 +327,7 @@ def _lateral_row_lookup(apply, nodes, schemas, fresh):
     _carry_lateral_fields(steps, body, carry, fresh)
     if selection:
         selection.append_to(steps, schemas, carry, fresh)
-    result = tuple(copy_column(d, outer.get(d, d)) for d in schemas[apply.id])
+    result = tuple(copy_column(d, outer.get(d, d)) for d in outputs)
     steps.append(Project(apply.id, steps[-1].id, result, False))
     return steps
 

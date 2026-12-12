@@ -1436,6 +1436,17 @@ Every match must depend solely on the invocation's outer fields. Any
 nonempty prefix retains those fields. A predicate on a selected row's
 payload, a zero limit or a checked limit blocks this step. Both the
 remaining body and the reattachment still require independent proofs.
+The same existence check can skip grouping by a nonempty key without
+aggregate functions. Each nonempty input produces at least one group.
+Global COUNT would produce a row on empty input and stays in the plan.
+
+An unordered UNION ALL inside a dependent join can distribute the
+invocation across arms. The outer bag must be repeatable because each
+arm reads it separately. The verifier traces each arm's own parameter
+bindings and column positions, carries the outer fields through every
+arm and preserves the multiplicity of each occurrence. Checked or
+choice-dependent arms are outside this rule. The [negative test](ut/test_lateral_expansion.py)
+switches a single arm from a parameter to an inner column of the same type.
 
 ### Unstaged CBO joins
 

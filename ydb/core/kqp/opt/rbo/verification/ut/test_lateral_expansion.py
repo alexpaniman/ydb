@@ -92,6 +92,19 @@ def sliced_lookup(*, window=False, partition=("a", "b"), ordered=True, ascending
     return Snapshot(tables, Plan(tuple(nodes), nodes[-1].id, output, ()), unordered_result=True)
 
 
+def union_lookup():
+    tables, nodes, _ = lookup_inputs(False, False)
+    total = Expr("add", (col("local"), col("x")), result_type="Int64", nullable=True)
+    first = Project("first", "bound", (Projection("sum", total),), False)
+    bind = OuterBind("other", "S", "b", "Int64", True, "other_b")
+    second = Project("second", bind.id, (Projection("y", col("y")), Projection("parameter", col("other_b"))), False)
+    arms = (UnionInput(first.id, ("sum",)), UnionInput(second.id, ("parameter",)))
+    union = UnionAll("branches", arms, ("v",), False)
+    apply = LateralApply("lookup", "params", union.id, (("bound", "a"), (bind.id, "b")))
+    nodes.extend((first, bind, second, union, apply))
+    return Snapshot(tables, Plan(tuple(nodes), apply.id, ("a", "b", "v"), ()), unordered_result=True)
+
+
 def scalar_slice(*, payload=False, **options):
     source = sliced_lookup(distinct=False, **options)
     body = []
@@ -113,6 +126,29 @@ def explicit(before, after, bound=2):
 
 
 class LateralExpansionTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_union_keeps_each_arms_columns_and_parameter_bindings(self):
+        source = union_lookup()
+        target = expand_lateral_joins(ValidatedPlan(source)).snapshot
+        union = target.plan.node_map()[target.plan.root]
+        self.assertIsInstance(union, UnionAll)
+        proof = build_transformation_pair_problem(source, target, 10**18, observation_snapshot=source, structural_only=True)
+        self.assertEqual(proof.proof_method, "logical_bag_congruence")
+        self.assertEqual(explicit(source, target), "VERIFIED_BOUNDED")
+
+        # Return the inner value from the second branch in place of its
+        # bound parameter. All types and output names still agree.
+        def wrong_field(node):
+            if node.id != union.inputs[1].node:
+                return node
+            return replace(node, columns=tuple(Projection(c.output, col("y")) if c.output == "parameter" else c
+                                               for c in node.columns))
+
+        wrong = replace(target, plan=replace(target.plan, nodes=tuple(map(wrong_field, target.plan.nodes))))
+        self.assertIsNone(build_transformation_pair_problem(source, wrong, 10**18, observation_snapshot=source,
+                                                             structural_only=True))
+        self.assertEqual(explicit(source, wrong), "COUNTEREXAMPLE")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_share_only_an_ordered_singleton_with_a_repeatable_result(self):
         bound = TableRowBounds(2, {"L": 1})
@@ -161,7 +197,7 @@ class LateralExpansionTest(unittest.TestCase):
         self.assertEqual(explicit(source, wrong, bound), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
-    def test_only_a_positive_prefix_preserves_existence_on_the_outer_key(self):
+    def test_preserve_existence_only_on_the_outer_key_and_check_empty_groups(self):
         source = sliced_lookup(ordered=False, drop_key=True)
         left, right, domain, *body = source.plan.nodes
         probe = Project("probe", left.id, (Projection("p", col("a")),), False)
@@ -170,14 +206,18 @@ class LateralExpansionTest(unittest.TestCase):
         before = replace(source, plan=Plan((left, right, probe, where), where.id, ("p",), (exists,)))
         domain = replace(domain, keys=("a",))
         true = Expr("literal", result_type="Bool", nullable=False, value=True)
-        for key, count, skip in (("a", 1, None), ("a", 0, None), ("a", 1, 1), ("v", 1, None)):
-            with self.subTest(key=key, count=count, skip=skip):
+        limit = source.plan.node_map()["take"]
+        grouped = Aggregate(limit.id, limit.input, ("v",), (), "undefined", False)
+        count = AggregateTrait("v", "count", "n", "Uint64", False, False, False)
+        global_count = replace(grouped, keys=(), aggregates=(count,))
+        for key, selector, valid in (("a", limit, True), ("a", replace(limit, count=number(0)), False),
+                                     ("a", replace(limit, offset=number(1)), False), ("v", limit, False),
+                                     ("a", grouped, True), ("a", global_count, False)):
+            with self.subTest(key=key, selector=selector):
                 join = Join("exists", probe.id, "lookup", "left_semi", (JoinKey("p", key, True),), true)
-                lookup = tuple(replace(n, count=number(count), offset=number(skip) if skip else None)
-                               if isinstance(n, Limit) else n for n in body)
+                lookup = tuple(selector if isinstance(n, Limit) else n for n in body)
                 nodes = (left, right, probe, domain, *lookup, join)
                 after = replace(source, plan=Plan(nodes, join.id, ("p",), ()))
-                valid = key == "a" and count == 1 and skip is None
                 proof = build_transformation_pair_problem(before, after, 10**18, observation_snapshot=before,
                                                           structural_only=True)
                 self.assertEqual(proof is not None, valid)
