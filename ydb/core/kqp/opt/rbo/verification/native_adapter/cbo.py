@@ -13,6 +13,8 @@ from .archive import array, keys, require, string, uint
 
 _MAP_JOIN = 3
 _GRACE_JOIN = 4
+_COUNT_GUARD = "unstaged join has unreviewed evaluation of a scalar COUNT guard"
+_VISIBLE_ORDER = "unstaged join needs a sort determining the visible result"
 _EXACT_TYPES = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL, "Void"}
 
 
@@ -54,12 +56,13 @@ def check_join(node, left, right, join_settings):
 
 
 def observation_requirements(snapshot, schemas) -> tuple[RequiredGroupBound, ...]:
-    """Check visit-order independence and return any remaining scalar guard obligations."""
+    """Check visit-order independence and collect bounds needed to rule out errors or ties."""
     require(not snapshot.plan.subplans, "unstaged join observation has subplan demand")
     require(all(c.type in _EXACT_TYPES for schema in schemas.values() for c in schema.values()),
             "unstaged join observation has an unreviewed scalar carrier")
     nodes = snapshot.plan.node_map()
     unique = _unique_keys(snapshot, schemas)
+    terminal, order_bound = _visible_order(snapshot.plan, nodes, unique)
     required = []
     for node in nodes.values():
         if isinstance(node, Project) and node.logical_window:
@@ -78,12 +81,15 @@ def observation_requirements(snapshot, schemas) -> tuple[RequiredGroupBound, ...
         elif isinstance(node, Aggregate):
             admitted = _aggregate_bag(node, schemas[node.input])
         elif isinstance(node, Sort):
-            admitted = node.phase == "undefined" and node.limit is None
+            admitted = node.phase == "undefined" and (
+                node.limit is None or
+                node is terminal and node.limit.kind == "literal" and node.limit.result_type == "Uint64")
         else:
             admitted = isinstance(node, (EmptySource, UnionAll))
         require(admitted, f"unstaged join observation depends on unreviewed evaluation at {node.id}")
 
-    _check_visible_order(snapshot.plan, nodes, unique)
+    if order_bound is not None:
+        required.append(order_bound)
     return tuple(dict.fromkeys(required))
 
 
@@ -103,24 +109,37 @@ def _scalar_guard_requirement(node, nodes, unique):
     if selected is not None:
         # A position is unique only if the partition counter cannot wrap.
         source, partition = selected
-        return RequiredGroupBound(source, partition, (1 << 64) - 1)
-    return RequiredGroupBound(group.input, group.keys, 1)
+        return RequiredGroupBound(source, partition, (1 << 64) - 1, _COUNT_GUARD)
+    return RequiredGroupBound(group.input, group.keys, 1, _COUNT_GUARD)
 
 
-def _check_visible_order(plan, nodes, unique):
+def _project_inputs(node, outputs):
+    return {name for p in node.columns if p.output in outputs for name in expression_columns(p.expression)}
+
+
+def _visible_order(plan, nodes, unique) -> tuple[Sort, RequiredGroupBound | None]:
+    """Find the terminal sort and prove that its peer choices are unobservable."""
     visible = set(plan.output)
+    selectors = set()
     node = nodes[plan.root]
     while isinstance(node, Filter) or isinstance(node, Project) and not node.logical_window:
         if isinstance(node, Project):
-            visible = {name for p in node.columns if p.output in visible for name in expression_columns(p.expression)}
+            visible = _project_inputs(node, visible)
+            selectors = _project_inputs(node, selectors)
+        else:
+            selectors.update(expression_columns(node.predicate))
         node = nodes[node.input]
-    # Each complete sort-key tie must have the same visible row. This also
-    # covers computed result columns that depend only on the sorted fields.
     require(isinstance(node, Sort) and node.order and all(k.comparison is None for k in node.order),
-            "unstaged join needs a sort determining the visible result")
+            _VISIBLE_ORDER)
+    # A full sort includes every peer. A prefix can split a tie, so even
+    # a hidden column tested later can change the number of visible rows.
+    if node.limit is not None:
+        visible.update(selectors)
     order = {k.column for k in node.order}
-    require(visible <= order or unique[node.input] is not None and unique[node.input] <= order,
-            "unstaged join needs a sort determining the visible result")
+    key = unique[node.input]
+    if visible <= order or key is not None and key <= order:
+        return node, None
+    return node, RequiredGroupBound(node.input, tuple(sorted(order)), 1, _VISIBLE_ORDER)
 
 
 def _aggregate_bag(node, inputs):

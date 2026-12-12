@@ -1232,10 +1232,12 @@ class Lowerer:
                     required = cbo.observation_requirements(validated, inferred)
                 except AdapterError as error:
                     self.unstaged_obligation = str(error)
-            if self.unstaged_obligation is not None or required:
-                reason = self.unstaged_obligation or "unstaged join has unreviewed evaluation of a scalar COUNT guard"
-                require(parsed and allow_native_context, reason)
-                return NativeContextBoundary(validated, reason, required)
+            if self.unstaged_obligation is not None:
+                require(parsed and allow_native_context, self.unstaged_obligation)
+                return NativeContextBoundary(validated, self.unstaged_obligation)
+            if required:
+                require(parsed and allow_native_context, required[0].reason)
+                return NativeContextBoundary(validated, required[0].reason, required)
         return validated if parsed else snapshot
 
 

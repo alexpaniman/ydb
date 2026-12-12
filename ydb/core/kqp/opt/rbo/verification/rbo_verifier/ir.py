@@ -568,6 +568,7 @@ class RequiredGroupBound:
     input: str
     keys: tuple[str, ...]
     maximum: int
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
