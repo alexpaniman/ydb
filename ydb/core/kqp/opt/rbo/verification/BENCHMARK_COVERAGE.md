@@ -207,6 +207,32 @@ from 0.806 s to 0.613 s and total time from 26.03 s to 21.09 s.
 This sample measures cases affected by the new rules. Timings depend
 on the machine and concurrent work.
 
+### Later roots without an adjacent capture
+
+The five missing first events still allow a cumulative check. For each
+selected root, compare its original Initial archive with its first saved
+Prefix. This covers changes to shared nodes made by earlier roots as
+well as early pruning on this root. It cannot establish that the pruning
+step alone was correct.
+
+All five cumulative pairs proved at two and 10¹⁸ rows. Explicit two-row
+SMT also confirmed each pair. The native bytes changed for roots 2 and
+3 of UdfConstantFold 01. They were identical for roots 1 and 4 of that
+query and root 1 of UdfConstantFold 05. These pairs stay outside the
+adjacent counts.
+
+To reproduce root 2 from the verifier directory, set `captures` to the
+subqueries capture directory and `solver` to the Z3 executable. Check the
+root and result in `attempt.json` before using the file numbers from
+another capture. The inventory reports a null event for this comparison.
+
+```bash
+pair="$captures/root-02/step-01/UdfConstantFold-01.sql"
+python3 -m native_adapter inventory "$pair"
+python3 -m native_adapter verify "$pair/native-structure-2.json" "$pair/native-structure-7.json" \
+  --observation "$pair/native-structure-2.json" --solver "$solver" --row-bounds 2 1000000000000000000
+```
+
 ### Checking the original plans with explicit rows
 
 At `962c7cb109b` the two-row audit compared every captured pair in

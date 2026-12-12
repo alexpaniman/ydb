@@ -47,8 +47,10 @@ when a rewrite transports an unfamiliar scalar function.
 
 From the repository root, supply the two native structures for the same
 result slot and its original Initial archive. The Initial plan determines
-whether the client observes a bag or a sequence. Use it as `before.json`
-as well when checking the first rewrite.
+whether the client observes a bag or a sequence. For the first rewrite
+on root zero, use it as `before.json` too. On a later root, an earlier
+root may already have changed shared nodes. Comparing Initial with the
+first saved prefix then checks the [combined changes through that point](BENCHMARK_COVERAGE.md#later-roots-without-an-adjacent-capture).
 
 ```bash
 PYTHONPATH=ydb/core/kqp/opt/rbo/verification \
