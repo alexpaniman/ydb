@@ -12,7 +12,10 @@ from .ir import (
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .shared_subtrees import order_independent_groups
-from .lateral_expansion import expand_lateral_joins, lateral_body, ordered_scalar_lookup, restore_lateral_groups
+from .group_cardinality import singleton_numbered_group
+from .lateral_expansion import (
+    expand_lateral_joins, lateral_body, ordered_scalar_lookup, ordered_scalar_slice, restore_lateral_groups,
+)
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names,
     grouped_aggregate, is_scalar_group, projection_chain, subquery_form,
@@ -1224,12 +1227,18 @@ def singleton_scalar_lookups(validated, row_bound):
         return
     body = []
     current = nodes[sub.root]
+    selection = None
     if isinstance(current, Limit):
-        sliced = ordered_scalar_lookup(validated, sub, consumer)
+        selection = ordered_scalar_slice(validated, sub, nodes)
+        if selection is None:
+            return
+        sliced = ordered_scalar_lookup(validated, sub, consumer, selection)
         if sliced is not None:
             yield sliced
-        return
+        current = nodes[selection.source]
     while isinstance(current, (Project, Sort)) and bag_consumer(current):
+        if selection is not None and isinstance(current, Sort):
+            return
         # A full sort has no observable effect on a zero- or one-row lookup.
         if isinstance(current, Project):
             body.append(current)
@@ -1245,7 +1254,8 @@ def singleton_scalar_lookups(validated, row_bound):
         return
     direct = tuple(_inner_group_key(where.predicate, local, schemas[inner.id], schemas[outer][k].type)
                    for k, local in zip(parameters, local_columns))
-    for use_domain in (False, True):
+    # The outer-domain form of an ordered slice was already tried above.
+    for use_domain in ((False,) if selection is not None else (False, True)):
         fresh = fresh_names(validated)
         keys = tuple(fresh("key") for _ in parameters)
         source, supplied, steps = inner.id, direct, []
@@ -1261,6 +1271,10 @@ def singleton_scalar_lookups(validated, row_bound):
             continue
         steps.extend(_filtered_parameter_rows(where, reversed(body), schemas[inner.id], source,
                                               dict(zip(local_columns, supplied)), keys, fresh))
+        if selection is not None:
+            # Every surviving row supplies the entire lookup tuple via
+            # strict equalities. Number the rows separately per tuple.
+            selection.append_to(steps, schemas, tuple(copy_column(k, k) for k in keys), fresh)
         values = steps[-1].id
         output = sub.output
         trait = AggregateTrait(output.column, "min", sub.binding, output.type, output.nullable, False, False)
@@ -1274,7 +1288,9 @@ def singleton_scalar_lookups(validated, row_bound):
         except SnapshotError:
             continue
         maximum = input_cardinality_bound(form.snapshot, values, row_bound, form.schemas, group_columns=keys)
-        if maximum is not None and maximum <= 1:
+        # The cardinality walk checks Uint64 capacity before we rely on
+        # ROW_NUMBER selecting at most one position in this partition.
+        if maximum is not None and (maximum <= 1 or selection is not None and singleton_numbered_group(group, candidate)):
             yield form
 
 

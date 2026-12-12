@@ -8,7 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, ExistsSubplan, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan,
     Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput,
-    Table, UnionAll, UnionInput, WINDOW_RANK_FRAME,
+    Table, UnionAll, UnionInput, UniqueKey, WINDOW_RANK_FRAME,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import expand_lateral_joins
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import singleton_scalar_lookups
@@ -119,6 +119,31 @@ def scalar_slice(*, payload=False, **options):
     return replace(source, plan=Plan((*body, site), site.id, ("b", "value"), (sub,)))
 
 
+def scalar_payload(*, offset=None, ascending=True, key=("y",), nulls_distinct=False):
+    """WHERE x = a ORDER BY y LIMIT 1 returning a separate payload z."""
+    snapshot = scalar_slice(payload=True, offset=offset, ascending=ascending)
+    outer, inner = snapshot.tables
+    columns = (Column("x", "Int64", False), Column("y", "Int64", True), Column("z", "Int64", False))
+    table = replace(inner, columns=columns, unique_keys=(UniqueKey(key, nulls_distinct),))
+    nodes = []
+    for node in snapshot.plan.nodes:
+        if node.id == "S":
+            node = replace(node, columns=(*node.columns, ScanColumn("z", "z")))
+        elif node.id == "match":
+            node = replace(node, predicate=Expr("eq", (col("x"), col("local"))))
+        elif node.id == "sort":
+            columns = (Projection("alias", col("y")), Projection("payload", col("z")))
+            nodes.append(Project("rename", node.input, columns, False))
+            node = replace(node, input="rename", order=(replace(node.order[0], column="alias"),))
+        elif node.id == "copy":
+            node = replace(node, columns=(Projection("result", col("payload")),))
+        nodes.append(node)
+    sub, = snapshot.plan.subplans
+    sub = replace(sub, output=replace(sub.output, nullable=False))
+    plan = replace(snapshot.plan, nodes=tuple(nodes), subplans=(sub,))
+    return replace(snapshot, tables=(outer, table), plan=plan)
+
+
 def explicit(before, after, bound=2):
     problem = build_logical_kernel_problem_for_tests(before, after, bound, 10000)
     assert problem.proof_method is None
@@ -172,6 +197,41 @@ class LateralExpansionTest(unittest.TestCase):
             with self.subTest(**options):
                 before = ValidatedPlan(scalar_slice(**options))
                 self.assertEqual(list(singleton_scalar_lookups(before, 10**18)), [])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_share_a_payload_only_under_a_complete_null_safe_sort_key(self):
+        bound = TableRowBounds(2, {"L": 1})
+        for offset in (None, 1):
+            with self.subTest(offset=offset):
+                source = scalar_payload(offset=offset)
+                forms = list(singleton_scalar_lookups(ValidatedPlan(source), 10**18))
+                self.assertEqual(len(forms), 2)
+                for form in forms:
+                    self.assertEqual(explicit(source, form.snapshot, bound), "VERIFIED_BOUNDED")
+                direct = forms[-1].snapshot
+                proof = build_transformation_pair_problem(source, direct, 10**18, observation_snapshot=source,
+                                                          structural_only=True)
+                self.assertEqual(proof.proof_method, "logical_bag_congruence")
+                wrong = scalar_payload(offset=offset, ascending=False)
+                self.assertIsNone(build_transformation_pair_problem(wrong, direct, 10**18,
+                                                                     observation_snapshot=wrong, structural_only=True))
+                self.assertEqual(explicit(wrong, direct, bound), "COUNTEREXAMPLE")
+
+        for ambiguous in (scalar_payload(key=("y", "z")), scalar_payload(nulls_distinct=True)):
+            self.assertEqual(list(singleton_scalar_lookups(ValidatedPlan(ambiguous), 10**18)), [])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_repeated_null_sort_keys_can_choose_different_payloads(self):
+        source = scalar_payload(nulls_distinct=True)
+        direct = list(singleton_scalar_lookups(ValidatedPlan(scalar_payload()), 10**18))[-1].snapshot
+        wrong = replace(direct, tables=source.tables)
+        self.assertIsNone(build_transformation_pair_problem(source, wrong, 10**18,
+                                                             observation_snapshot=source, structural_only=True))
+        bound = TableRowBounds(2, {}, {
+            ("L", "a"): (0, 0), ("L", "b"): (0, 0),
+            ("S", "x"): (0, 0), ("S", "y"): (0, 0), ("S", "z"): (0, 1),
+        })
+        self.assertEqual(explicit(source, wrong, bound), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_equal_keys_can_choose_different_tied_payloads(self):
