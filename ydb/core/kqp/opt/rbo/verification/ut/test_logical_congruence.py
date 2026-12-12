@@ -2597,6 +2597,61 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertIsNone(kernel.proof_method)
                 self.assertEqual(solve(kernel, SOLVER, 2, 6000).status, expected)
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_correlated_domain_with_an_independent_scalar_at_the_same_filter(self):
+        before, after = scalar_apply_pair(_correlated_scalar_snapshot())
+        call, = before.plan.subplans
+        scan = Scan("lookup", "Inner", (ScanColumn("v", "value"),), None, None)
+        minimum = AggregateTrait("value", "min", "minimum", "Int64", True, False, False)
+        group = Aggregate("single", scan.id, (), (minimum,), "undefined", False)
+        sibling = ScalarSubplan("bound", group.id, SubplanOutput("minimum", "Int64", True), ("use",))
+
+        def filtered(snapshot, inline):
+            nodes = snapshot.plan.node_map()
+            main = nodes["main_project"]
+            zero = Expr("literal", result_type="Uint64", nullable=False, value=0)
+            count = main.columns[1].expression
+            test = Expr("and", (
+                Expr("gt", (Expr("column", column="minimum" if inline else "bound"),
+                            Expr("literal", result_type="Int64", nullable=False, value=0))),
+                Expr("eq", (count, zero)),
+            ))
+            nodes.update({scan.id: scan, group.id: group, "use": Filter("use", main.input, test)})
+            nodes[main.id] = replace(main, input="use", columns=main.columns[:1])
+            if inline:
+                # Both the distinct key set and the probes see the complete
+                # product, including rows that will fail the first comparison.
+                attach = nodes["attach"]
+                product = Join("product", attach.left, group.id, "cross", (), attach.predicate)
+                nodes[product.id] = product
+                nodes[attach.id] = replace(attach, left=product.id)
+                nodes["domain_names"] = replace(nodes["domain_names"], input=product.id)
+            calls = () if inline else (sibling, replace(call, consumers=("use",)))
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes.values()),
+                                                  output=("outer.k",), subplans=calls))
+
+        source, target = filtered(before, False), filtered(after, True)
+        first = ValidatedPlan(source)
+        attach = target.plan.node_map()["attach"]
+        for change in (None, replace(group, aggregates=(replace(minimum, function="max"),)),
+                       replace(attach, keys=(JoinKey("outer.k", "domain.k", False),))):
+            with self.subTest(change=change):
+                nodes = tuple(change if change and n.id == change.id else n for n in target.plan.nodes)
+                right = replace(target, plan=replace(target.plan, nodes=nodes))
+                result = correlated_bag_observation(first, ValidatedPlan(right), 10**18)
+                self.assertEqual(result, None if change else "bag")
+                kernel = build_logical_kernel_problem_for_tests(source, right, 2, 6000)
+                self.assertIsNone(kernel.proof_method)
+                self.assertEqual(solve(kernel, SOLVER, 2, 6000).status,
+                                 "COUNTEREXAMPLE" if change else "VERIFIED_BOUNDED")
+
+        # A non-aggregate sibling can have zero or multiple rows. Replacing
+        # the global group with that raw scalar invalidates the certificate.
+        raw = replace(sibling, root=scan.id, output=replace(sibling.output, column="value"))
+        raw_plan = replace(source.plan, nodes=tuple(n for n in source.plan.nodes if n != group),
+                           subplans=(raw, source.plan.subplans[1]))
+        self.assertIsNone(correlated_bag_observation(ValidatedPlan(replace(source, plan=raw_plan)), ValidatedPlan(target), 2))
+
     def test_scalar_domain_requires_a_singleton_body_and_an_order_insensitive_consumer(self):
         raw = _correlated_scalar_snapshot()
         group = next(n for n in raw["plan"]["nodes"] if n["op"] == "aggregate")
