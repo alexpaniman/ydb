@@ -9,7 +9,6 @@ PY_SRCS(
     rbo_verifier/bounds.py
     rbo_verifier/bundle.py
     rbo_verifier/cli.py
-    rbo_verifier/subquery_congruence.py
     rbo_verifier/decimal.py
     rbo_verifier/decimal_probe.py
     rbo_verifier/dependent_domain.py
@@ -23,6 +22,7 @@ PY_SRCS(
     rbo_verifier/ir.py
     rbo_verifier/join.py
     rbo_verifier/keys.py
+    rbo_verifier/lateral_expansion.py
     rbo_verifier/logical_congruence.py
     rbo_verifier/logical_proofs.py
     rbo_verifier/logical_scalar.py
@@ -41,6 +41,8 @@ PY_SRCS(
     rbo_verifier/split_aggregate.py
     rbo_verifier/stages.py
     rbo_verifier/string_order.py
+    rbo_verifier/subquery_congruence.py
+    rbo_verifier/subquery_rules.py
     rbo_verifier/terminal_order.py
     rbo_verifier/types.py
     rbo_verifier/value_transport.py

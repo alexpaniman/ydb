@@ -3,15 +3,20 @@
 from dataclasses import replace
 from itertools import chain, count
 
-from .analysis import AnalysisError, ValidatedPlan, _project_effects, analyze_validated
+from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
     Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
-    _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs, query_parameters, snapshot_expressions,
+    _plan_descendants, _total_probe_expression, expression_columns, query_parameters, snapshot_expressions,
 )
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .shared_subtrees import order_independent_groups
+from .lateral_expansion import expand_lateral_joins, lateral_body, restore_lateral_groups
+from .subquery_rules import (
+    bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names,
+    grouped_aggregate, is_scalar_group, projection_chain, subquery_form,
+)
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
@@ -75,8 +80,8 @@ def correlated_bag_observation(before, after, row_bound):
                                     schemas=(lhs.schemas, rhs.schemas), preserve_scan_order=False)
         if result is not None:
             return result
-    left = _expand_lateral_joins(before)
-    right = _expand_lateral_joins(after)
+    left = expand_lateral_joins(before)
+    right = expand_lateral_joins(after)
     if left is not before or right is not after:
         result = proven_observation(left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
                                     schemas=(left.schemas, right.schemas), preserve_scan_order=False)
@@ -91,10 +96,6 @@ def _and(terms):
     if not terms:
         return _TRUE
     return terms[0] if len(terms) == 1 else Expr("and", tuple(terms))
-
-
-def _projection(name, source):
-    return Projection(name, Expr("column", column=source))
 
 
 def _bind_inner(expr, keys):
@@ -121,18 +122,6 @@ def _inner_group_key(predicate, local, inner_schema, outer_type, *, allow_null_s
     return common
 
 
-def _projects(nodes, node):
-    wrappers = []
-    while isinstance(node, Project):
-        effects = _project_effects(node)
-        if (node.logical_window or effects.ranks or effects.row_windows or effects.partition_windows
-                or any(c.require_total or c.error_on_null or c.require_at_most_one is not None for c in node.columns)):
-            return (), None
-        wrappers.append(node)
-        node = nodes[node.input]
-    return reversed(wrappers), node
-
-
 def _lookup_bindings(nodes, where, parameters):
     """Recognize the direct capture chain used by the grouped lookup proof."""
     inner = nodes[where.input]
@@ -151,110 +140,14 @@ def _filtered_parameter_rows(where, projects, inner_schema, source, captures, ke
     selected = replace(where, input=source, predicate=_bind_inner(where.predicate, captures))
     # Restore the filter's original names once. Keep the grouping fields
     # distinct as subsequent maps can rename or redefine any bound field.
-    fields = tuple(_projection(k, k) for k in inner_schema)
-    bound = tuple(_projection(name, value) for name, value in captures.items())
-    keep = tuple(map(_projection, keys, captures.values()))
+    fields = tuple(copy_column(k, k) for k in inner_schema)
+    bound = tuple(copy_column(name, value) for name, value in captures.items())
+    keep = tuple(map(copy_column, keys, captures.values()))
     steps = [selected, Project(fresh("bindings"), selected.id, fields + bound + keep, False)]
-    carry = tuple(_projection(k, k) for k in keys)
+    carry = tuple(copy_column(k, k) for k in keys)
     for project in projects:
         steps.append(replace(project, input=steps[-1].id, columns=project.columns + carry))
     return steps
-
-
-def _empty_group_columns(traits, domain_fields):
-    columns = list(domain_fields)
-    for trait in traits:
-        column = _projection(trait.output, trait.output)
-        if trait.function == "count":
-            zero = Expr("literal", result_type="Uint64", nullable=False, value=0)
-            restored = Expr("if_present", (column.expression, Expr("bound", depth=0), zero), result_type="Uint64", nullable=False)
-            column = replace(column, expression=restored)
-        columns.append(column)
-    return tuple(columns)
-
-
-def _scalar_group(group):
-    return (isinstance(group, Aggregate) and not group.keys and group.phase == "undefined" and not group.distinct_all
-            and all(not t.unwrap and t.function in {"count", "sum", "avg", "min", "max"}
-                    and (t.function == "count" or t.output_nullable) for t in group.aggregates))
-
-
-def _grouped_aggregate(group, source, keys, input_schema):
-    # Each produced group is nonempty. The left join will restore the
-    # scalar aggregate's missing-row result for keys with no input.
-    traits = tuple(t if t.function == "count" else replace(t, output_nullable=input_schema[t.input].nullable)
-                   for t in group.aggregates)
-    return replace(group, input=source, keys=keys, aggregates=traits)
-
-
-def _form(snapshot, nodes, keep, subplans):
-    plan = replace(snapshot.plan, nodes=tuple(n for i, n in nodes.items() if i in keep), subplans=subplans)
-    return replace(snapshot, plan=plan)
-
-
-def _fresh_names(validated):
-    plan = validated.snapshot.plan
-    used = {n.id for n in plan.nodes} | {s.binding for s in plan.subplans} | {
-        name for schema in validated.schemas.values() for name in schema
-    }
-    ids = count()
-
-    def fresh(label):
-        name = f"$subquery.{label}.{next(ids)}"
-        while name in used:
-            name = f"$subquery.{label}.{next(ids)}"
-        return name
-
-    return fresh
-
-
-def _bag_consumer(node, *, checked_counts=False, total=_total_probe_expression):
-    if isinstance(node, Project):
-        return not node.logical_window and all(
-            total(c.expression) and not c.error_on_null
-            and not c.require_total and (checked_counts or c.require_at_most_one is None) for c in node.columns
-        )
-    if isinstance(node, (Join, Filter)):
-        return total(node.predicate)
-    if isinstance(node, Sort):
-        return node.phase == "undefined" and node.limit is None
-    if isinstance(node, Aggregate):
-        return node.phase == "undefined" and all(t.function in {"count", "min", "max", "distinct"} and not t.unwrap
-                                                 and t.state is None for t in node.aggregates)
-    return isinstance(node, UnionAll)
-
-
-def _singleton_prefix(limit, nodes):
-    """A positive prefix cannot select between rows of a global aggregate."""
-    if (limit.phase != "undefined" or limit.offset is not None or limit.ensure_at_most_one
-            or limit.count.kind != "literal" or limit.count.value <= 0):
-        return False
-    _, group = _projects(nodes, nodes[limit.input])
-    return _scalar_group(group)
-
-
-def _bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=None, total=_total_probe_expression,
-                        bag_roots=()):
-    # Every consumer of a replaced relation must tolerate a change in row
-    # visitation. A single LIMIT, window or checked projection on any path
-    # can expose it, including on a second use of a shared relation.
-    safe = {validated.snapshot.plan.root: True}
-    safe.update(dict.fromkeys(bag_roots, True))
-    for ident in reversed(validated.schemas):
-        # A count guard above the rewrite stays on its actual rows. The
-        # independent signature comparison must also prove this guard total.
-        node = nodes[ident]
-        carries_bag = safe.get(ident, False)
-        if carries_bag:
-            if isinstance(node, Aggregate) and stable_group is not None:
-                carries_bag = node.phase == "undefined" and stable_group(ident)
-            elif isinstance(node, Limit) and stable_group is not None:
-                carries_bag = _singleton_prefix(node, nodes)
-            else:
-                carries_bag = _bag_consumer(node, checked_counts=checked_counts, total=total)
-        for child in plan_node_inputs(node):
-            safe[child] = safe.get(child, True) and carries_bag
-    return safe
 
 
 def _boolean_body(validated):
@@ -296,11 +189,11 @@ def _parameterized_relation(validated, body, parameters, output):
     for bind in context.subplan_outer_binds[owner.binding]:
         # A formal is constant within this invocation and arbitrary across
         # input tuples. Retain the local alias and original row scope.
-        fields = tuple(_projection(k, k) for k in context.schemas[bind.input])
+        fields = tuple(copy_column(k, k) for k in context.schemas[bind.input])
         value = Expr("parameter", parameter=parameters[bind.dependency], result_type=bind.type, nullable=bind.nullable)
         nodes[bind.id] = Project(bind.id, bind.input, fields + (Projection(bind.local_column, value),), True)
     observable = Expr("column", column=owner.output.column) if isinstance(owner, InSubplan) else _TRUE
-    project = Project(_fresh_names(validated)("body_result"), owner.root, (Projection(output, observable),), False)
+    project = Project(fresh_names(validated)("body_result"), owner.root, (Projection(output, observable),), False)
     plan = replace(validated.snapshot.plan, nodes=(*nodes.values(), project), root=project.id, output=(output,), subplans=nested)
     return ValidatedPlan(replace(validated.snapshot, plan=plan, unordered_result=True))
 
@@ -337,29 +230,16 @@ def _same_parameterized_body(before, after, row_bound):
     return subquery_observation(a, b.snapshot, b.schemas, row_bound) is not None
 
 
-def _copy_origins(node, nodes, schemas):
-    """Follow row-preserving column copies to a common producer."""
-    fields = {k: k for k in schemas[node.id]}
-    while isinstance(node, Project) and not node.logical_window:
-        if any(c.expression.kind != "column" or c.error_on_null or c.require_total
-               or c.require_at_most_one is not None for c in node.columns):
-            break
-        aliases = {c.output: c.expression.column for c in node.columns}
-        fields = {k: aliases[v] for k, v in fields.items()}
-        node = nodes[node.input]
-    return node.id, fields
-
-
 def _checked_comparison(context, source, term, guards, *, needle=None):
     """Trace a probe field and a checked scalar through a cross product."""
     nodes, schemas = context.nodes, context.schemas
     if term.kind != "eq" or term.null_safe or len(term.args) != 2 or any(a.kind != "column" for a in term.args):
         return None
-    root, fields = _copy_origins(nodes[source], nodes, schemas)
+    root, fields = copy_origins(nodes[source], nodes, schemas)
     cross = nodes[root]
     if not isinstance(cross, Join) or cross.kind != "cross" or cross.keys or cross.predicate != _TRUE:
         return None
-    guard, right = _copy_origins(nodes[cross.right], nodes, schemas)
+    guard, right = copy_origins(nodes[cross.right], nodes, schemas)
     if guard not in guards or not _closed_probe_input(cross.left, nodes, {}):
         return None
     checked = {k for k, v in fields.items() if right.get(v) == guards[guard]}
@@ -379,7 +259,7 @@ def _distinct_count_source(context, guard):
     group = nodes[nodes[guard].input]
     # _counted_scalar established COUNT of a required field, so every
     # group counts once, including a group for the NULL key.
-    _, unique = _projects(nodes, nodes[group.input])
+    _, unique = projection_chain(nodes, nodes[group.input])
     if (not isinstance(unique, Aggregate) or len(unique.keys) != 1
             or any(t.function != "distinct" for t in unique.aggregates)):
         return None
@@ -448,7 +328,7 @@ def _checked_range_form(context, guards, row_bound):
         rewritten[low.id] = replace(low, kind="inner", predicate=first)
         rewritten[site.id] = replace(high, id=site.id, kind="inner", predicate=second)
         del rewritten[high.id]
-        return ValidatedPlan(_form(context.snapshot, rewritten, rewritten, ()))
+        return ValidatedPlan(subquery_form(context.snapshot, rewritten, rewritten, ()))
     return None
 
 
@@ -470,7 +350,7 @@ def _checked_filter_form(validated, guards, row_bound):
         if site in calls or not guards.keys().isdisjoint(_plan_descendants(nodes, sub.root)):
             return None
         calls[site] = sub
-    fresh = _fresh_names(validated)
+    fresh = fresh_names(validated)
     rewritten = dict(nodes)
     uses = {}
     for node in plan.nodes:
@@ -513,7 +393,7 @@ def _checked_filter_form(validated, guards, row_bound):
         uses[guard] = test
     if uses.keys() != guards.keys() or any(rewritten[k] is nodes[k] for k in calls):
         return None
-    form = ValidatedPlan(_form(validated.snapshot, rewritten, rewritten, ()))
+    form = ValidatedPlan(subquery_form(validated.snapshot, rewritten, rewritten, ()))
     # The equality must be the only use of this partial field. In
     # particular, no join key, residual or second consumer of a shared
     # producer may depend on it, even through a chain of aliases.
@@ -564,7 +444,7 @@ def checked_filter_observation(before, after, row_bound, originals):
                         nodes[node.id] = replace(node, columns=tuple(
                             replace(item, require_at_most_one=None) for item in node.columns))
             checks.append(guards)
-            forms.append(ValidatedPlan(_form(snapshot, nodes, nodes, snapshot.plan.subplans)))
+            forms.append(ValidatedPlan(subquery_form(snapshot, nodes, nodes, snapshot.plan.subplans)))
         if len(checks[0]) != len(checks[1]) or len(checks[0]) > 16:
             return None
         transformed = _checked_filter_form(before, checks[0], row_bound)
@@ -589,7 +469,7 @@ def _repeatable_body_node(node):
             (c.expression.kind == "void" or _total_probe_expression(c.expression)) and not c.error_on_null
             and not c.require_total and c.require_at_most_one is None for c in node.columns
         )
-    return _bag_consumer(node)
+    return bag_consumer(node)
 
 
 def _singleton_scalar_body(context, sub, stable_group):
@@ -637,8 +517,8 @@ def scalar_domain_lookups(before, after, row_bound):
     nodes = context.nodes
     consumer = nodes[sub.consumers[0]]
     stable_group = order_independent_groups(context, row_bound, 4 * (len(nodes) + len(right.plan.nodes)))
-    if (not isinstance(consumer, (Filter, Project)) or not _bag_consumer(consumer)
-            or not _bag_observed_nodes(before, nodes, stable_group=stable_group).get(consumer.id)
+    if (not isinstance(consumer, (Filter, Project)) or not bag_consumer(consumer)
+            or not bag_observed_nodes(before, nodes, stable_group=stable_group).get(consumer.id)
             or not _closed_probe_input(consumer.input, nodes, context.subplans_by_consumer)
             or not _singleton_scalar_body(context, sub, stable_group)):
         return
@@ -663,17 +543,17 @@ def scalar_domain_lookups(before, after, row_bound):
                 or (join.keys, domain.keys) in tried):
             continue
         tried.add((join.keys, domain.keys))
-        fresh = _fresh_names(before)
+        fresh = fresh_names(before)
         params = Project(fresh("parameters"), consumer.input,
-                         tuple(_projection(keys[k], k) for k in sub.dependencies), True)
+                         tuple(copy_column(keys[k], k) for k in sub.dependencies), True)
         distinct = Aggregate(fresh("domain"), params.id, domain.keys, (), "undefined", False)
         binds = context.subplan_outer_binds[sub.binding]
         lateral = LateralApply(fresh("apply"), distinct.id, sub.root, tuple((b.id, keys[b.dependency]) for b in binds))
-        value = _projection(sub.binding, sub.output.column)
+        value = copy_column(sub.binding, sub.output.column)
         # Keep domain keys disjoint from the outer columns, including a
         # target that happens to use an outer name for a parameter.
         names = {k: fresh("key") for k in domain.keys}
-        right_fields = Project(fresh("result"), lateral.id, (value, *(_projection(v, k) for k, v in names.items())), False)
+        right_fields = Project(fresh("result"), lateral.id, (value, *(copy_column(v, k) for k, v in names.items())), False)
         match = tuple(JoinKey(k.left, names[k.right], k.equal_nulls) for k in join.keys)
         attach = Join(fresh("attach"), consumer.input, right_fields.id, "left", match, _TRUE)
         use = replace(consumer, input=attach.id)
@@ -683,13 +563,13 @@ def scalar_domain_lookups(before, after, row_bound):
             # and the domain keys before any subsequent operator sees them.
             filtered = replace(use, id=fresh("filter"))
             steps.append(filtered)
-            use = Project(consumer.id, filtered.id, tuple(_projection(k, k) for k in outer), False)
+            use = Project(consumer.id, filtered.id, tuple(copy_column(k, k) for k in outer), False)
         rebuilt = dict(nodes)
         for b in binds:
             rebuilt[b.id] = replace(b, dependency=keys[b.dependency], output=b.local_column)
         rebuilt.update((n.id, n) for n in (*steps, use))
         try:
-            yield ValidatedPlan(_form(left, rebuilt, rebuilt.keys(), tuple(s for s in left.plan.subplans if s is not sub)))
+            yield ValidatedPlan(subquery_form(left, rebuilt, rebuilt.keys(), tuple(s for s in left.plan.subplans if s is not sub)))
         except SnapshotError:
             continue
 
@@ -704,7 +584,7 @@ def folded_boolean_probes(before, after, row_bound):
     if not isinstance(sub, (InSubplan, ExistsSubplan)) or not sub.bound_body:
         return
     nodes = right.plan.node_map()
-    safe = _bag_observed_nodes(after, nodes)
+    safe = bag_observed_nodes(after, nodes)
     for probe in right.plan.nodes:
         if not (isinstance(probe, Join) and probe.kind == "left_semi" and safe[probe.id] and probe.predicate == _TRUE):
             continue
@@ -715,8 +595,8 @@ def folded_boolean_probes(before, after, row_bound):
         if not (isinstance(domain, Aggregate) and domain.phase == "undefined" and domain.keys
                 and not domain.aggregates and not domain.distinct_all):
             continue
-        source, outer = _copy_origins(nodes[probe.left], nodes, after.schemas)
-        base, inner = _copy_origins(nodes[domain.input], nodes, after.schemas)
+        source, outer = copy_origins(nodes[probe.left], nodes, after.schemas)
+        base, inner = copy_origins(nodes[domain.input], nodes, after.schemas)
         if source != base or not _closed_probe_input(source, nodes, {}):
             continue
         captures = {k.right: k.left for k in probe.keys if k.right in domain.keys
@@ -763,39 +643,26 @@ def folded_boolean_probes(before, after, row_bound):
         rewritten[probe.id] = Filter(probe.id, probe.left, Expr("column", column=sub.binding))
         keep = _plan_descendants(rewritten, right.plan.root) | body
         try:
-            yield ValidatedPlan(_form(right, rewritten, keep, (descriptor,)))
+            yield ValidatedPlan(subquery_form(right, rewritten, keep, (descriptor,)))
         except SnapshotError:
             continue
-
-
-def _closed_group_input(inner, nodes, stable_group):
-    """A shared grouped input must be repeatable even for unrequested keys."""
-    from .projection_congruence import _total_at_site
-    while isinstance(inner, (Aggregate, Project, Filter)):
-        if isinstance(inner, Aggregate):
-            if inner.phase != "undefined" or not stable_group(inner.id):
-                return False
-        elif not _bag_consumer(inner, total=_total_at_site):
-            return False
-        inner = nodes[inner.input]
-    return _closed_probe_input(inner.id, nodes, {})
 
 
 def _grouped_lateral_lookup(apply, nodes, schemas, fresh, stable_group):
     """Replace per-row scalar aggregation by a lookup in the grouped inner bag."""
     from .projection_congruence import _total_at_site
-    outputs, group = _projects(nodes, nodes[apply.right])
-    if not _scalar_group(group):
+    outputs, group = projection_chain(nodes, nodes[apply.right])
+    if not is_scalar_group(group):
         return None
-    inputs, where = _projects(nodes, nodes[group.input])
-    if not isinstance(where, Filter) or not _bag_consumer(where):
+    inputs, where = projection_chain(nodes, nodes[group.input])
+    if not isinstance(where, Filter) or not bag_consumer(where):
         return None
     inputs, outputs = tuple(inputs), tuple(outputs)
-    if not all(_bag_consumer(p, total=_total_at_site) for p in (*inputs, *outputs)):
+    if not all(bag_consumer(p, total=_total_at_site) for p in (*inputs, *outputs)):
         return None
     if not isinstance(nodes[where.input], OuterBind):
         return None
-    parsed = _lateral_body(apply, where, nodes, stable_group=stable_group)
+    parsed = lateral_body(apply, where, nodes, stable_group=stable_group)
     if parsed is None:
         return None
     inner, local, _ = parsed
@@ -824,8 +691,8 @@ def _grouped_lateral_lookup(apply, nodes, schemas, fresh, stable_group):
     steps = _filtered_parameter_rows(replace(where, id=fresh("matching")),
                                      (replace(p, id=fresh("values")) for p in inputs), inner_schema, inner.id,
                                      dict(zip(local, source_keys)), keys, fresh)
-    grouped = _grouped_aggregate(replace(group, id=fresh("by_key")), steps[-1].id, keys, schemas[group.input])
-    steps.extend(_restore_lateral_groups(apply, schemas, grouped, zip(params, keys), outputs, fresh))
+    grouped = grouped_aggregate(replace(group, id=fresh("by_key")), steps[-1].id, keys, schemas[group.input])
+    steps.extend(restore_lateral_groups(apply, schemas, grouped, zip(params, keys), outputs, fresh))
     return steps, grouped.id
 
 
@@ -842,7 +709,7 @@ def _grouped_lateral_lookups(validated, row_bound):
         return None
     nodes = context.nodes
     stable = order_independent_groups(context, row_bound, 4 * len(nodes))
-    fresh = _fresh_names(validated)
+    fresh = fresh_names(validated)
     rewritten = dict(nodes)
     groups = {}
     # A closed membership set observes the bag at its root. Keep its exact
@@ -865,7 +732,7 @@ def _grouped_lateral_lookups(validated, row_bound):
         keep = _plan_descendants(rewritten, snapshot.plan.root)
         for sub in members:
             keep = keep.union(_plan_descendants(rewritten, sub.root))
-        form = ValidatedPlan(_form(snapshot, rewritten, keep, members))
+        form = ValidatedPlan(subquery_form(snapshot, rewritten, keep, members))
         # The decorrelated plan can visit a group no outer row asks for.
         # Prove totality and visitation independence on the entire new input.
         normalized = analyze_validated(form)
@@ -873,7 +740,7 @@ def _grouped_lateral_lookups(validated, row_bound):
         # Each restored lookup retains the original Apply ID and produces
         # one row per left row. Check every consumer here, where the bag
         # algebra can bound downstream aggregates using the lookup's keys.
-        safe = _bag_observed_nodes(form, normalized.nodes, stable_group=stable, total=_total_at_site,
+        safe = bag_observed_nodes(form, normalized.nodes, stable_group=stable, total=_total_at_site,
                                    bag_roots=(s.root for s in members))
         if all(safe.get(key) and g in form.schemas and stable(g) for key, g in groups.items()):
             return form
@@ -887,7 +754,7 @@ def _distinct_lateral_probe(join, nodes, schemas, fresh):
     if join.kind != "left" or join.predicate != _TRUE or not join.keys or any(k.equal_nulls for k in join.keys):
         return ()
     marked = nodes[join.right]
-    if not isinstance(marked, Project) or not _bag_consumer(marked):
+    if not isinstance(marked, Project) or not bag_consumer(marked):
         return ()
     aliases = {c.output: c.expression.column for c in marked.columns if c.expression.kind == "column"}
     if any(c.output not in aliases and c.expression != _TRUE for c in marked.columns):
@@ -904,14 +771,14 @@ def _distinct_lateral_probe(join, nodes, schemas, fresh):
         return ()
     # The same producer must supply the entire tuple. Independent projections
     # of the same table can have different filters, limits or row choices.
-    base, probes = _copy_origins(nodes[join.left], nodes, schemas)
-    producer, inputs = _copy_origins(nodes[domain.input], nodes, schemas)
+    base, probes = copy_origins(nodes[join.left], nodes, schemas)
+    producer, inputs = copy_origins(nodes[domain.input], nodes, schemas)
     if base != producer or any(probes[k.left] != inputs[d] for k, d in zip(join.keys, params)):
         return ()
     where = nodes[apply.right]
     if not isinstance(where, Filter) or not isinstance(nodes[where.input], OuterBind):
         return ()
-    parsed = _lateral_body(apply, where, nodes)
+    parsed = lateral_body(apply, where, nodes)
     if parsed is None:
         return ()
     inner, local, _ = parsed
@@ -929,7 +796,7 @@ def _distinct_lateral_probe(join, nodes, schemas, fresh):
     # Keep the entire predicate, including k = k to reject NULL. Keys not
     # requested by the domain cannot match the left side of this join.
     matches = Filter(fresh("matches"), inner.id, _bind_inner(where.predicate, keys))
-    values = Project(fresh("keys"), matches.id, tuple(_projection(d, keys[k]) for k, d in local.items()), False)
+    values = Project(fresh("keys"), matches.id, tuple(copy_column(d, keys[k]) for k, d in local.items()), False)
     distinct = replace(hits, id=fresh("hits"), input=values.id)
     flags = replace(marked, id=fresh("marked"), input=distinct.id)
     return matches, values, distinct, flags, replace(join, right=flags.id)
@@ -942,7 +809,7 @@ def _distinct_lateral_probes(validated, row_bound):
     if snapshot.stage_graph or plan.subplans or not any(isinstance(n, LateralApply) for n in plan.nodes):
         return None
     nodes = plan.node_map()
-    fresh = _fresh_names(validated)
+    fresh = fresh_names(validated)
     rewritten = dict(nodes)
     changed = set()
     for node in plan.nodes:
@@ -957,144 +824,15 @@ def _distinct_lateral_probes(validated, row_bound):
     if any(isinstance(rewritten[key], LateralApply) for key in keep):
         return None
     try:
-        form = ValidatedPlan(_form(snapshot, rewritten, keep, ()))
+        form = ValidatedPlan(subquery_form(snapshot, rewritten, keep, ()))
         context = analyze_validated(form)
         stable = order_independent_groups(context, row_bound, 4 * len(keep))
-        safe = _bag_observed_nodes(form, context.nodes, stable_group=stable, total=_total_at_site)
+        safe = bag_observed_nodes(form, context.nodes, stable_group=stable, total=_total_at_site)
         if all(safe.get(key) and form.schemas[key] == validated.schemas[key] for key in changed):
             return form
     except (AnalysisError, SnapshotError):
         pass
     return None
-
-
-def _expand_lateral_joins(validated):
-    snapshot = validated.snapshot
-    plan = snapshot.plan
-    if snapshot.stage_graph or snapshot.semantic_mode or plan.subplans or not any(isinstance(n, LateralApply) for n in plan.nodes):
-        return validated
-    nodes = plan.node_map()
-    safe = _bag_observed_nodes(validated, nodes, checked_counts=True)
-    fresh = _fresh_names(validated)
-    rewritten = {}
-    for node in plan.nodes:
-        if isinstance(node, LateralApply) and safe[node.id]:
-            changes = _lateral_aggregate(node, nodes, validated.schemas, fresh)
-            if not changes:
-                changes = _lateral_row_lookup(node, nodes, validated.schemas, fresh)
-            rewritten.update((n.id, n) for n in changes)
-    if not rewritten:
-        return validated
-    nodes.update(rewritten)
-    form = _form(snapshot, nodes, _plan_descendants(nodes, plan.root), ())
-    try:
-        return ValidatedPlan(form)
-    except SnapshotError:
-        return validated
-
-
-def _lateral_body(apply, inner, nodes, *, drop_sorts=False, stable_group=None):
-    body = []
-    while isinstance(inner, (Filter, Project)) or drop_sorts and isinstance(inner, Sort):
-        if not _bag_consumer(inner):
-            return None
-        if not isinstance(inner, Sort):
-            body.append(inner)
-        inner = nodes[inner.input]
-    bindings = dict(apply.bindings)
-    local = {}
-    while isinstance(inner, OuterBind) and inner.id in bindings:
-        local[inner.local_column] = bindings.pop(inner.id)
-        inner = nodes[inner.input]
-    if bindings or not local:
-        return None
-    if stable_group is not None:
-        if not _closed_group_input(inner, nodes, stable_group):
-            return None
-    elif not _closed_probe_input(inner.id, nodes, {}):
-        return None
-    return inner, local, reversed(body)
-
-
-def _carry_lateral_fields(steps, body, carry, fresh):
-    for node in body:
-        if isinstance(node, Project):
-            node = replace(node, columns=node.columns + carry)
-        steps.append(replace(node, id=fresh("body"), input=steps[-1].id))
-
-
-def _lateral_row_lookup(apply, nodes, schemas, fresh):
-    """Distribute a total row-local lookup over the actual outer bag."""
-    parsed = _lateral_body(apply, nodes[apply.right], nodes, drop_sorts=True)
-    if parsed is None:
-        return ()
-    inner, local, body = parsed
-    outer = {name: fresh("outer") for name in schemas[apply.left]}
-    saved = Project(fresh("left_rows"), apply.left, tuple(_projection(a, d) for d, a in outer.items()), False)
-    product = Join(fresh("pairs"), saved.id, inner.id, "cross", (), _TRUE)
-    carry = tuple(_projection(a, a) for a in outer.values())
-    fields = tuple(_projection(k, k) for k in schemas[inner.id])
-    bound = tuple(_projection(name, outer[d]) for name, d in local.items())
-    steps = [saved, product, Project(fresh("bindings"), product.id, fields + bound + carry, False)]
-    _carry_lateral_fields(steps, body, carry, fresh)
-    result = tuple(_projection(d, outer.get(d, d)) for d in schemas[apply.id])
-    steps.append(Project(apply.id, steps[-1].id, result, False))
-    return steps
-
-
-def _lateral_aggregate(apply, nodes, schemas, fresh):
-    """One global aggregate per invocation supplies exactly one right row."""
-    output_projects, group = _projects(nodes, nodes[apply.right])
-    if not _scalar_group(group):
-        return ()
-    outer = nodes[apply.left]
-    unique = (isinstance(outer, Aggregate) and outer.phase == "undefined" and not outer.aggregates
-              and not outer.distinct_all and set(outer.keys) <= {d for _, d in apply.bindings})
-    if not _closed_probe_input(outer.input if unique else outer.id, nodes, {}):
-        return ()
-    parsed = _lateral_body(apply, nodes[group.input], nodes)
-    if parsed is None:
-        return ()
-    inner, local, body = parsed
-    outer_schema = schemas[outer.id]
-    if any(outer_schema[d].type not in INTEGER_TYPES | STRING_TYPES for d in local.values()):
-        return ()
-    parameters = {d: fresh("parameter") for d in sorted(set(local.values()))}
-    keys = tuple(parameters.values())
-    domain = Project(fresh("parameters"), outer.id, tuple(_projection(k, d) for d, k in parameters.items()), False)
-    steps = [domain]
-    if not unique:
-        # Duplicate outer rows must not multiply the aggregate's input.
-        steps.append(Aggregate(fresh("domain"), domain.id, keys, (), "undefined", False))
-    steps.append(Join(fresh("parameter_rows"), steps[-1].id, inner.id, "cross", (), _TRUE))
-    carry = tuple(_projection(k, k) for k in keys)
-    bound = tuple(_projection(name, parameters[column]) for name, column in local.items())
-    inner_fields = tuple(_projection(k, k) for k in schemas[inner.id])
-    steps.append(Project(fresh("bindings"), steps[-1].id, inner_fields + bound + carry, False))
-    _carry_lateral_fields(steps, body, carry, fresh)
-    grouped = _grouped_aggregate(replace(group, id=fresh("group")), steps[-1].id, keys, schemas[group.input])
-    outputs = tuple(output_projects)
-    if not all(_bag_consumer(p) for p in outputs):
-        return ()
-    steps.extend(_restore_lateral_groups(apply, schemas, grouped, parameters.items(), outputs, fresh))
-    return steps
-
-
-def _restore_lateral_groups(apply, schemas, grouped, parameters, output_projects, fresh):
-    # Preserve the left row even when the right projections reuse its field
-    # names. LateralApply exposes the left value for a colliding output name.
-    outer_names = {d: fresh("outer") for d in schemas[apply.left]}
-    saved = Project(fresh("left_rows"), apply.left, tuple(_projection(a, d) for d, a in outer_names.items()), False)
-    match = tuple(JoinKey(outer_names[d], k, True) for d, k in parameters)
-    steps = [grouped, saved, Join(fresh("restore"), saved.id, grouped.id, "left", match, _TRUE)]
-    outer_fields = tuple(_projection(a, a) for a in outer_names.values())
-    if any(t.function == "count" for t in grouped.aggregates):
-        steps.append(Project(fresh("defaults"), steps[-1].id, _empty_group_columns(grouped.aggregates, outer_fields), False))
-    for node in output_projects:
-        steps.append(replace(node, id=fresh("result"), input=steps[-1].id, columns=node.columns + outer_fields))
-    result = tuple(_projection(d, outer_names.get(d, d)) for d in schemas[apply.id])
-    steps.append(Project(apply.id, steps[-1].id, result, False))
-    return steps
 
 
 def restricted_membership(validated):
@@ -1117,11 +855,11 @@ def restricted_membership(validated):
     if any(not isinstance(nodes[i], (Scan, Filter, Join)) or isinstance(nodes[i], Scan) and nodes[i].pushed_limit is not None
            for i in outer):
         return
-    fresh = _fresh_names(validated)
+    fresh = fresh_names(validated)
     key = fresh("lookup_key")
     terms = [e for e in _conjuncts(consumer.predicate) if sub.binding not in expression_columns(e)]
     eligible = Filter(fresh("eligible"), consumer.input, _and(terms))
-    project = Project(fresh("lookup_column"), eligible.id, (_projection(key, sub.lookup.column),), False)
+    project = Project(fresh("lookup_column"), eligible.id, (copy_column(key, sub.lookup.column),), False)
     domain = Aggregate(fresh("lookup_domain"), project.id, (key,), (), "undefined", False)
     # Every eligible outer key is in the domain. For that key, testing IN
     # after this intersection has exactly the original truth value.
@@ -1144,7 +882,7 @@ def _closed_boolean_input(validated, root, nodes, consumers):
         elif isinstance(node, Scan):
             if node.pushed_limit is not None or node.predicate and not _total_probe_expression(node.predicate):
                 return False
-        elif not isinstance(node, EmptySource) and not (isinstance(node, (Project, Filter, Join, UnionAll)) and _bag_consumer(node)):
+        elif not isinstance(node, EmptySource) and not (isinstance(node, (Project, Filter, Join, UnionAll)) and bag_consumer(node)):
             return False
     return True
 
@@ -1169,7 +907,7 @@ def _scalar_groups_hide_order(context, site, stable_group):
                 # Both the values and the absence of an empty partial are fixed.
                 if not node.keys:
                     continue
-            elif not isinstance(node, (Project, Filter)) or not _bag_consumer(node):
+            elif not isinstance(node, (Project, Filter)) or not bag_consumer(node):
                 return False
             pending.append(parent)
     return True
@@ -1198,7 +936,7 @@ def grouped_boolean_observation(before, after, row_bound):
     site, = sites
     nodes = left.plan.node_map()
     use = nodes[site]
-    if (not isinstance(use, Filter) or not _bag_consumer(use) or not _closed_boolean_input(before, use.input, nodes, sites)
+    if (not isinstance(use, Filter) or not bag_consumer(use) or not _closed_boolean_input(before, use.input, nodes, sites)
             or any(not isinstance(s, (InSubplan, ExistsSubplan)) or s.bound_body
                    or s.predicate and not _total_probe_expression(s.predicate)
                    or isinstance(s, InSubplan) and s.element and not _total_probe_expression(s.element)
@@ -1240,12 +978,12 @@ def _inlined_probe(validated, sub, nodes, fresh, *, drop_binding=False):
         site, = sub.consumers
         filtered = replace(nodes[site], id=fresh("filter"))
         nodes[filtered.id] = filtered
-        nodes[site] = Project(site, filtered.id, tuple(_projection(k, k) for k in validated.schemas[site]), False)
+        nodes[site] = Project(site, filtered.id, tuple(copy_column(k, k) for k in validated.schemas[site]), False)
         remaining = tuple(replace(s, consumers=(filtered.id,)) if s.consumers == (site,) else s for s in remaining)
     keep = _plan_descendants(nodes, snapshot.plan.root)
     for sibling in remaining:
         keep |= _plan_descendants(nodes, sibling.root)
-    return _form(snapshot, nodes, keep, remaining)
+    return subquery_form(snapshot, nodes, keep, remaining)
 
 
 def _inline_sibling_probes(validated, after, row_bound):
@@ -1301,8 +1039,8 @@ def membership_values(validated, row_bound, sub=None):
     nodes = plan.node_map()
     consumer = nodes[sub.consumers[0]]
     sites = {c for s in plan.subplans for c in s.consumers}
-    if (not isinstance(consumer, (Filter, Project)) or not _bag_consumer(consumer)
-            or not _bag_observed_nodes(validated, nodes)[consumer.id]
+    if (not isinstance(consumer, (Filter, Project)) or not bag_consumer(consumer)
+            or not bag_observed_nodes(validated, nodes)[consumer.id]
             or not _closed_boolean_input(validated, consumer.input, nodes, sites)
             or not _closed_boolean_input(validated, sub.root, nodes, sites)):
         return
@@ -1320,10 +1058,10 @@ def membership_values(validated, row_bound, sub=None):
         branches = (optional, Expr("bound", depth=0), replace(_TRUE, value=False))
         return Expr("if_present", branches, result_type=BOOL, nullable=False)
 
-    fresh = _fresh_names(validated)
+    fresh = fresh_names(validated)
     names = {k: fresh("parameter") for k in parameters}
     keys = tuple(names.values())
-    params = Project(fresh("parameters"), consumer.input, tuple(_projection(v, k) for k, v in names.items()), False)
+    params = Project(fresh("parameters"), consumer.input, tuple(copy_column(v, k) for k, v in names.items()), False)
     domain = Aggregate(fresh("domain"), params.id, keys, (), "undefined", False)
     steps = [params, domain]
     if sub.dependencies:
@@ -1332,7 +1070,7 @@ def membership_values(validated, row_bound, sub=None):
         eligible = Join(fresh("eligible"), domain.id, sub.root, "inner", (), _bind_inner(sub.predicate or _TRUE, names))
         member = fresh("element")
         element = _bind_inner(sub.element, names) if sub.element is not None else col(sub.output.column)
-        items = Project(fresh("elements"), eligible.id, (*(_projection(k, k) for k in keys), Projection(member, element)), False)
+        items = Project(fresh("elements"), eligible.id, (*(copy_column(k, k) for k in keys), Projection(member, element)), False)
         hits = Aggregate(fresh("hits"), items.id, (*keys, member), (), "undefined", False)
         match_keys = tuple(JoinKey(k, v, outer[k].nullable) for k, v in names.items()) + (JoinKey(needle, member),)
         steps.extend((eligible, items, hits))
@@ -1370,7 +1108,7 @@ def membership_values(validated, row_bound, sub=None):
             return
 
     marker = fresh("matched")
-    marked = Project(fresh("mark"), hits.id, (*(_projection(k, k) for k in hits.keys), Projection(marker, _TRUE)), False)
+    marked = Project(fresh("mark"), hits.id, (*(copy_column(k, k) for k in hits.keys), Projection(marker, _TRUE)), False)
     attach = Join(fresh("attach"), consumer.input, marked.id, "left", match_keys, _TRUE)
     steps.extend((marked, attach))
     source = attach.id
@@ -1378,7 +1116,7 @@ def membership_values(validated, row_bound, sub=None):
     if sub.nullable:
         one = Expr("literal", result_type="Uint64", nullable=False, value=1)
         unit, total, present = fresh("unit"), fresh("total"), fresh("nonnull")
-        count_columns = tuple(_projection(k, k) for k in (*groups, member)) + (Projection(unit, one),)
+        count_columns = tuple(copy_column(k, k) for k in (*groups, member)) + (Projection(unit, one),)
         counts_input = Project(fresh("items"), counted, count_columns, False)
         sizes = Aggregate(fresh("sizes"), counts_input.id, groups, (
             AggregateTrait(member, "count", present, "Uint64", False, False, False),
@@ -1390,7 +1128,7 @@ def membership_values(validated, row_bound, sub=None):
             # with null-safe parameter equality even when the needle is NULL.
             aliases = {k: fresh("group") for k in parameters}
             has_null, has_rows = fresh("has_null"), fresh("has_rows")
-            flag_columns = tuple(_projection(aliases[k], names[k]) for k in parameters)
+            flag_columns = tuple(copy_column(aliases[k], names[k]) for k in parameters)
             flags = Project(fresh("flags"), sizes.id, (*flag_columns, Projection(has_null, unknown), Projection(has_rows, _TRUE)), False)
             lookup = tuple(JoinKey(k, v, True) for k, v in aliases.items())
             stats = Join(fresh("with_sizes"), source, flags.id, "left", lookup, _TRUE)
@@ -1407,7 +1145,7 @@ def membership_values(validated, row_bound, sub=None):
             missing = Expr("not", (false_on_missing(Expr("eq", (col(needle), col(needle)))),))
             unknown = Expr("or", (unknown, Expr("and", (missing, nonempty))))
         result = Expr("or", (result, Expr("and", (unknown, Expr("null", result_type=BOOL, nullable=True)))))
-    bound = Project(fresh("membership"), source, (*(_projection(k, k) for k in outer), Projection(sub.binding, result)), False)
+    bound = Project(fresh("membership"), source, (*(copy_column(k, k) for k in outer), Projection(sub.binding, result)), False)
     steps.extend((bound, replace(consumer, input=bound.id)))
     candidate = nodes | {n.id: n for n in steps}
     yield _inlined_probe(validated, sub, candidate, fresh, drop_binding=isinstance(consumer, Filter))
@@ -1425,8 +1163,8 @@ def domain_exists_probes(validated, sub=None):
         return
     nodes = plan.node_map()
     consumer = nodes[sub.consumers[0]]
-    if (not isinstance(consumer, (Filter, Project)) or not _bag_consumer(consumer)
-            or not _bag_observed_nodes(validated, nodes).get(consumer.id)):
+    if (not isinstance(consumer, (Filter, Project)) or not bag_consumer(consumer)
+            or not bag_observed_nodes(validated, nodes).get(consumer.id)):
         return
     sites = {c for s in plan.subplans for c in s.consumers}
     if not (_closed_boolean_input(validated, consumer.input, nodes, sites) and _closed_boolean_input(validated, sub.root, nodes, sites)):
@@ -1437,10 +1175,10 @@ def domain_exists_probes(validated, sub=None):
     terms = _conjuncts(consumer.predicate) if isinstance(consumer, Filter) else ()
     uses = [term for term in terms if sub.binding in expression_columns(term)]
     binding = Expr("column", column=sub.binding)
-    fresh = _fresh_names(validated)
+    fresh = fresh_names(validated)
     names = {d: fresh("parameter") for d in sub.dependencies}
     keys = tuple(names.values())
-    domain_columns = Project(fresh("parameters"), consumer.input, tuple(_projection(k, d) for d, k in names.items()), False)
+    domain_columns = Project(fresh("parameters"), consumer.input, tuple(copy_column(k, d) for d, k in names.items()), False)
     domain = Aggregate(fresh("domain"), domain_columns.id, keys, (), "undefined", False)
     matched = Join(fresh("matches"), domain.id, sub.root, "inner", (), _bind_inner(sub.predicate, names))
     # Each outer tuple occurs in the domain, including tuples with NULLs.
@@ -1456,10 +1194,10 @@ def domain_exists_probes(validated, sub=None):
         # exactly once. Only the required TRUE marker becomes NULL on misses.
         grouped = Aggregate(fresh("hits"), matched.id, keys, (), "undefined", False)
         marker = fresh("present")
-        marked = Project(fresh("mark"), grouped.id, (*(_projection(k, k) for k in keys), Projection(marker, _TRUE)), False)
+        marked = Project(fresh("mark"), grouped.id, (*(copy_column(k, k) for k in keys), Projection(marker, _TRUE)), False)
         attach = Join(fresh("attach"), consumer.input, marked.id, "left", attach_keys, _TRUE)
         hit = Expr("exists", (Expr("column", column=marker),))
-        probe = Project(fresh("probe"), attach.id, (*(_projection(k, k) for k in columns), Projection(sub.binding, hit)), False)
+        probe = Project(fresh("probe"), attach.id, (*(copy_column(k, k) for k in columns), Projection(sub.binding, hit)), False)
         steps.extend((grouped, marked, attach, probe, replace(consumer, input=probe.id)))
     candidate = nodes | {n.id: n for n in steps}
     yield _inlined_probe(validated, sub, candidate, fresh, drop_binding=isinstance(consumer, Filter) and attach.kind == "left")
@@ -1475,7 +1213,7 @@ def singleton_scalar_lookups(validated, row_bound):
         return
     nodes, schemas = snapshot.plan.node_map(), validated.schemas
     consumer = nodes[sub.consumers[0]]
-    if not _bag_observed_nodes(validated, nodes).get(consumer.id) or not _bag_consumer(consumer):
+    if not bag_observed_nodes(validated, nodes).get(consumer.id) or not bag_consumer(consumer):
         return
     outer = consumer.input
     parameters = sub.dependencies
@@ -1483,12 +1221,12 @@ def singleton_scalar_lookups(validated, row_bound):
         return
     body = []
     current = nodes[sub.root]
-    while isinstance(current, (Project, Sort)) and _bag_consumer(current):
+    while isinstance(current, (Project, Sort)) and bag_consumer(current):
         # A full sort has no observable effect on a zero- or one-row lookup.
         if isinstance(current, Project):
             body.append(current)
         current = nodes[current.input]
-    if not isinstance(current, Filter) or not _bag_consumer(current):
+    if not isinstance(current, Filter) or not bag_consumer(current):
         return
     where = current
     bindings = _lookup_bindings(nodes, where, parameters)
@@ -1500,13 +1238,13 @@ def singleton_scalar_lookups(validated, row_bound):
     direct = tuple(_inner_group_key(where.predicate, local, schemas[inner.id], schemas[outer][k].type)
                    for k, local in zip(parameters, local_columns))
     for use_domain in (False, True):
-        fresh = _fresh_names(validated)
+        fresh = fresh_names(validated)
         keys = tuple(fresh("key") for _ in parameters)
         source, supplied, steps = inner.id, direct, []
         if use_domain:
             if not _closed_probe_input(outer, nodes, {}):
                 continue
-            project = Project(fresh("parameters"), outer, tuple(map(_projection, keys, parameters)), False)
+            project = Project(fresh("parameters"), outer, tuple(map(copy_column, keys, parameters)), False)
             domain = Aggregate(fresh("domain"), project.id, keys, (), "undefined", False)
             pairs = Join(fresh("pairs"), domain.id, inner.id, "cross", (), _TRUE)
             steps.extend((project, domain, pairs))
@@ -1524,7 +1262,7 @@ def singleton_scalar_lookups(validated, row_bound):
         steps.extend((group, attach, replace(consumer, input=attach.id)))
         candidate = nodes | {n.id: n for n in steps}
         try:
-            form = ValidatedPlan(_form(snapshot, candidate, _plan_descendants(candidate, snapshot.plan.root), ()))
+            form = ValidatedPlan(subquery_form(snapshot, candidate, _plan_descendants(candidate, snapshot.plan.root), ()))
         except SnapshotError:
             continue
         maximum = input_cardinality_bound(form.snapshot, values, row_bound, form.schemas, group_columns=keys)
@@ -1534,8 +1272,8 @@ def singleton_scalar_lookups(validated, row_bound):
 
 def _repeatable_scalar_lookup(validated, sub, consumer, row_bound):
     nodes = validated.snapshot.plan.node_map()
-    if (len(validated.snapshot.plan.subplans) != 1 or not _bag_consumer(consumer)
-            or not _bag_observed_nodes(validated, nodes).get(consumer.id)
+    if (len(validated.snapshot.plan.subplans) != 1 or not bag_consumer(consumer)
+            or not bag_observed_nodes(validated, nodes).get(consumer.id)
             or not _closed_probe_input(consumer.input, nodes, {})
             or any(isinstance(nodes[i], UnionAll) and nodes[i].ordered
                    for i in _plan_descendants(nodes, consumer.input))):
@@ -1561,11 +1299,11 @@ def _inline_global_sibling(validated, sub):
     # The cross product must preserve every outer row, even on an empty
     # lookup. Only a total, repeatable global group can supply that row.
     # In particular, a raw scalar with a possible cardinality error cannot.
-    if (not isinstance(site, Filter) or not _scalar_group(nodes[other.root])
+    if (not isinstance(site, Filter) or not is_scalar_group(nodes[other.root])
             or not all(_repeatable_body_node(nodes[i]) for i in _plan_descendants(nodes, other.root))):
         return None
-    fresh = _fresh_names(validated)
-    value = Project(fresh("value"), other.root, (_projection(other.binding, other.output.column),), False)
+    fresh = fresh_names(validated)
+    value = Project(fresh("value"), other.root, (copy_column(other.binding, other.output.column),), False)
     product = Join(fresh("cross"), site.input, value.id, "cross", (), _TRUE)
     nodes.update({value.id: value, product.id: product, site.id: replace(site, input=product.id)})
     try:
@@ -1613,12 +1351,12 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
         copied = _plan_descendants(nodes, consumer.input) | _plan_descendants(nodes, sub.root)
         if any(c in copied for s in other_subplans for c in s.consumers):
             return
-    output_projects, group = _projects(nodes, nodes[sub.root])
-    if not _scalar_group(group):
+    output_projects, group = projection_chain(nodes, nodes[sub.root])
+    if not is_scalar_group(group):
         return
     if isinstance(consumer, Project) and not _repeatable_scalar_lookup(validated, sub, consumer, row_bound):
         return
-    input_projects, where = _projects(nodes, nodes[group.input])
+    input_projects, where = projection_chain(nodes, nodes[group.input])
     if not isinstance(where, Filter):
         return
     bindings = _lookup_bindings(nodes, where, sub.dependencies)
@@ -1635,7 +1373,7 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
     inner_columns = tuple(_inner_group_key(where.predicate, local, schemas[inner.id], schemas[consumer.input][d].type)
                           for d, local in zip(sub.dependencies, local_columns))
 
-    fresh = _fresh_names(validated)
+    fresh = fresh_names(validated)
 
     outer = nodes[consumer.input]
     outer_terms, dependent = [], []
@@ -1648,11 +1386,11 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
         return
     domain_keys = tuple(fresh("domain_key") for _ in sub.dependencies)
     inner_keys = tuple(fresh("inner_key") for _ in sub.dependencies)
-    domain_fields = tuple(_projection(k, k) for k in domain_keys)
+    domain_fields = tuple(copy_column(k, k) for k in domain_keys)
     # A general scalar predicate can be evaluated before the outer filter.
     # Include every outer tuple that could demand the aggregate.
     eligible = Filter(fresh("eligible"), outer.id, _TRUE if use_parameters else _and(outer_terms))
-    domain_columns = Project(fresh("domain_columns"), eligible.id, tuple(map(_projection, domain_keys, sub.dependencies)), False)
+    domain_columns = Project(fresh("domain_columns"), eligible.id, tuple(map(copy_column, domain_keys, sub.dependencies)), False)
     domain = Aggregate(fresh("domain"), domain_columns.id, domain_keys, (), "undefined", False)
 
     common = [eligible, domain_columns, domain]
@@ -1660,26 +1398,26 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
     if use_parameters:
         # Evaluate the full predicate for each distinct tuple of outer parameters.
         # A separate set of field names keeps the later null-safe lookup disjoint.
-        params = Project(fresh("parameters"), domain.id, tuple(map(_projection, inner_keys, domain_keys)), False)
+        params = Project(fresh("parameters"), domain.id, tuple(map(copy_column, inner_keys, domain_keys)), False)
         product = Join(fresh("parameter_rows"), params.id, inner.id, "cross", (), _TRUE)
         common.extend((params, product))
         source, carried = product.id, inner_keys
     common.extend(_filtered_parameter_rows(where, input_projects, schemas[inner.id], source,
                                            dict(zip(local_columns, carried)), inner_keys, fresh))
-    grouped = _grouped_aggregate(group, common[-1].id, inner_keys, schemas[group.input])
+    grouped = grouped_aggregate(group, common[-1].id, inner_keys, schemas[group.input])
     # Missing groups supply NULL for SUM, MIN, MAX and AVG, and zero for
     # COUNT. Restore these values before evaluating the scalar expression.
     lookup = Join(fresh("lookup"), domain.id, grouped.id, "left", tuple(JoinKey(d, k, True) for d, k in zip(domain_keys, inner_keys)), _TRUE)
     common.extend((grouped, lookup))
     source = lookup.id
     if any(t.function == "count" for t in group.aggregates):
-        defaults = Project(fresh("defaults"), source, _empty_group_columns(group.aggregates, domain_fields), False)
+        defaults = Project(fresh("defaults"), source, empty_group_columns(group.aggregates, domain_fields), False)
         common.append(defaults)
         source = defaults.id
     for project in output_projects:
         common.append(replace(project, input=source, columns=project.columns + domain_fields))
         source = project.id
-    result = Project(fresh("summary"), source, domain_fields + (_projection(sub.binding, sub.output.column),), False)
+    result = Project(fresh("summary"), source, domain_fields + (copy_column(sub.binding, sub.output.column),), False)
     common.append(result)
 
     # One row per eligible key can attach at any inner-join input retaining
@@ -1706,7 +1444,7 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
         for descriptor in other_subplans:
             keep.update(_plan_descendants(candidate, descriptor.root))
 
-        yield _form(snapshot, candidate, keep, other_subplans)
+        yield subquery_form(snapshot, candidate, keep, other_subplans)
         if isinstance(consumer, Project):
             # Return the scalar on every original row, preserving duplicates.
             # The full target comparison retains every visible field and sort key.
@@ -1715,15 +1453,15 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
             # At the consuming filter every eligible row has a summary. An
             # inner join may attach it, including with a superset of the keys.
             candidate[attach.id] = replace(attach, kind="inner")
-            yield _form(snapshot, candidate, keep, other_subplans)
+            yield subquery_form(snapshot, candidate, keep, other_subplans)
             if outer_terms and not use_parameters:
                 candidate[eligible.id] = replace(eligible, predicate=_TRUE)
-                yield _form(snapshot, candidate, keep, other_subplans)
+                yield subquery_form(snapshot, candidate, keep, other_subplans)
                 # Extra keys may be summarized even if no surviving outer row
                 # requests them. Their aggregate must be total and repeatable.
                 if _repeatable_scalar_lookup(validated, sub, consumer, row_bound):
                     candidate[attach.id] = attach
-                    yield _form(snapshot, candidate, keep, other_subplans)
+                    yield subquery_form(snapshot, candidate, keep, other_subplans)
         if not isinstance(target, Join) or target.kind not in {"cross", "inner"}:
             break
         if all(d in schemas[target.left] for d in sub.dependencies):
