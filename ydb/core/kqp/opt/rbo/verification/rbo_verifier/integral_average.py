@@ -187,8 +187,15 @@ def _compare_reductions(counts, count):
             if copies & (1 << bit):
                 blocks.extend((value, value) if bit == 1 else (value << bit,))
     blocks.sort(key=lambda x: (abs(x), x))
+    orders = (("ascending_magnitude", blocks), ("descending_magnitude", reversed(blocks)))
+    if count == 5 and len(counts) == 1 and next(iter(counts.values())) == count:
+        # Five equal leaves have only two final splits. Four copies
+        # double exactly twice, but three can round before the merge.
+        value = next(iter(counts))
+        orders = (("four_plus_one", (4 * value, value)),
+                  ("three_plus_two", (rounded_integer(3 * value), 2 * value)))
     examples = []
-    for order, terms in (("ascending_magnitude", blocks), ("descending_magnitude", reversed(blocks))):
+    for order, terms in orders:
         total = 0
         for term in terms:
             total = rounded_integer(total + term)

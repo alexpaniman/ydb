@@ -55,6 +55,19 @@ def snapshot(source_type, nullable, grouped=False, split=False, binary64=False):
 
 
 class IntegralAverageTest(unittest.TestCase):
+    def test_equal_average_inputs_can_round_differently_at_five_rows(self):
+        x = (1 << 54) // 5 + 3
+        for value in (x, -x, x - 1, 0):
+            profile = group_profile("Int64", [(value, 4), (None, 1), (value, 1)], compare_reductions=True)
+            a = float(value)
+            sums = [((a + a) + (a + a)) + a, ((a + a) + a) + (a + a)]
+            actual = profile["reductions"]["examples"]
+            self.assertEqual([e["rounded_sum"] for e in actual], sums)
+            self.assertEqual([e["mean_hex"] for e in actual], [(s / 5).hex() for s in sums])
+            self.assertEqual(profile["admitted"], abs(value) != x)
+            self.assertEqual(profile["reductions"]["different_means"], abs(value) == x)
+        self.assertTrue(group_profile("Int64", [(x, 4)])["admitted"])
+
     def test_group_profile_uses_converted_values_zeros_and_nonnull_counts(self):
         scale = 2**54
         for rows, expected in (
