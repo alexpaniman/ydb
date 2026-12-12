@@ -372,12 +372,94 @@ def _checked_comparison(context, source, term, guards, *, needle=None):
     return None
 
 
-def _checked_filter_form(validated, guards):
+def _distinct_count_source(context, guard):
+    """Find a bag whose distinct integer keys are counted by the scalar guard."""
+    from .physical_congruence import _closed_lookup
+    nodes = context.nodes
+    group = nodes[nodes[guard].input]
+    # _counted_scalar established COUNT of a required field, so every
+    # group counts once, including a group for the NULL key.
+    _, unique = _projects(nodes, nodes[group.input])
+    if (not isinstance(unique, Aggregate) or len(unique.keys) != 1
+            or any(t.function != "distinct" for t in unique.aggregates)):
+        return None
+    key, = unique.keys
+    source = nodes[unique.input]
+    kind = context.schemas[source.id][key].type
+    if kind not in INTEGER_TYPES:
+        return None
+    while isinstance(source, Project):
+        value = next(c.expression for c in source.columns if c.output == key)
+        if value.kind in {"add", "sub"} and value.result_type == kind:
+            # x + c, x - c and c - x permute the same fixed-width
+            # integer domain even across wraparound. NULL stays NULL.
+            a, b = value.args
+            if a.kind == "literal":
+                a, b = b, a
+            if b.kind != "literal" or b.result_type != kind or type(b.value) is not int:
+                return None
+            value = a
+        if value.kind != "column" or context.schemas[source.input][value.column].type != kind:
+            return None
+        source, key = nodes[source.input], value.column
+    return _closed_lookup(context.snapshot, nodes, source.id, key)
+
+
+def _checked_range_form(context, guards, row_bound):
+    """Move a pair of checked bounds onto the corresponding private join predicates."""
+    from .projection_congruence import _live_fields
+    nodes = context.nodes
+    for site in nodes.values():
+        if not isinstance(site, Filter) or site.predicate.kind != "and" or len(site.predicate.args) != 2:
+            continue
+        high = nodes[site.input]
+        if not isinstance(high, Join) or not isinstance(low := nodes[high.left], Join):
+            continue
+        if (context.parents[high.id] != {site.id} or context.parents[low.id] != {high.id}
+                or {low.right, high.right} != guards.keys()
+                or any(j.kind != "cross" or j.keys or j.predicate != _TRUE or context.parents[j.right] != {j.id}
+                       for j in (low, high))):
+            continue
+        first, second = site.predicate.args
+        if (first.kind not in {"gt", "gte"} or second.kind not in {"lt", "lte"}
+                or any(e.null_safe or len(e.args) != 2 or any(a.kind != "column" for a in e.args)
+                       for e in (first, second))):
+            continue
+        probe = first.args[0].column
+        if (probe not in context.schemas[low.left] or second.args[0].column != probe
+                or first.args[1].column != guards[low.right] or second.args[1].column != guards[high.right]):
+            continue
+        kind = context.schemas[low.left][probe].type
+        if kind not in INTEGER_TYPES or any(context.schemas[k][field].type != kind for k, field in guards.items()):
+            continue
+        live = _live_fields(context, skip_predicates={site.id})
+        if any(field in live[k] for k, field in guards.items()):
+            return None
+        # Both scalar inputs produce one row. Every probe therefore
+        # reaches the first comparison. Splitting AND can skip the second
+        # comparison on UNKNOWN, so require that its check cannot fail
+        # independently of the first one.
+        a, b = (_distinct_count_source(context, k) for k in (low.right, high.right))
+        if (a is None or b is None or proven_observation(
+                a, b, before_evaluation=True, row_bound=row_bound,
+                schemas=(context.schemas, context.schemas), preserve_scan_order=False) != "bag"):
+            return None
+        rewritten = dict(nodes)
+        rewritten[low.id] = replace(low, kind="inner", predicate=first)
+        rewritten[site.id] = replace(high, id=site.id, kind="inner", predicate=second)
+        del rewritten[high.id]
+        return ValidatedPlan(_form(context.snapshot, rewritten, rewritten, ()))
+    return None
+
+
+def _checked_filter_form(validated, guards, row_bound):
     """Split only at a leading test, retaining the checked Project at its original site."""
     from .projection_congruence import _live_fields
     context = analyze_validated(validated)
     nodes = context.nodes
     plan = validated.snapshot.plan
+    if len(guards) == 2 and not plan.subplans:
+        return _checked_range_form(context, guards, row_bound)
     calls = {}
     for sub in plan.subplans:
         if (not isinstance(sub, InSubplan) or sub.dependencies or sub.predicate or sub.element or sub.bound_body
@@ -455,7 +537,9 @@ def checked_filter_observation(before, after, row_bound, originals):
     try:
         for side in (before, after):
             snapshot = side.snapshot
-            if any(not _total_at_site(replace(e, args=())) and not (
+            # A Decimal conversion outside the integer range returns NULL.
+            # Check its operands as well as the conversion itself.
+            if any(e.kind != "decimal_to_int" and not _total_at_site(replace(e, args=())) and not (
                     e.kind == "stable_pickle" and e.source_type in INTEGER_TYPES)
                    for e in snapshot_expressions(snapshot)):
                 return None
@@ -483,7 +567,7 @@ def checked_filter_observation(before, after, row_bound, originals):
             forms.append(ValidatedPlan(_form(snapshot, nodes, nodes, snapshot.plan.subplans)))
         if len(checks[0]) != len(checks[1]) or len(checks[0]) > 16:
             return None
-        transformed = _checked_filter_form(before, checks[0])
+        transformed = _checked_filter_form(before, checks[0], row_bound)
         if transformed is None or projected_observation(transformed, after, require_layout_change=False) != "bag":
             return None
     except (AnalysisError, SnapshotError):
