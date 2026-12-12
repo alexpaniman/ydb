@@ -245,6 +245,58 @@ class ScalarTimingTests(unittest.TestCase):
         self.assertEqual(report["witness"]["P"], [])
         self.assertEqual(report["witness"]["A"], [])
 
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_ordinary_pair_reports_guard_sites_without_claiming_an_error(self):
+        before, after = pair()
+
+        def check(*extra):
+            with mock.patch("native_adapter.cli.load_for_verification", side_effect=[(before, "a"), (after, "b")]):
+                with redirect_stdout(io.StringIO()) as out, redirect_stderr(out):
+                    code = main(["verify", "left", "right", "--observation", "left", "--solver", SOLVER,
+                                 "--timeout-ms", "5000", "--integer-range", "T.v=7..7", *extra])
+            return code, json.loads(out.getvalue())
+
+        code, result = check("--row-bounds", "2", str(10**18))
+        self.assertEqual(code, 2)
+        self.assertEqual({r["row_bound"] for r in result["results"]}, {2, 10**18})
+        for row in result["results"]:
+            self.assertEqual(row["status"], "UNKNOWN")
+            self.assertEqual(row["in_domain_proof_method"], "logical_guarded_congruence")
+            self.assertFalse({"witness", "witness_error_side", "proof_method"}.intersection(row))
+            example = row["guard_example"]
+            self.assertEqual(example["witness"], {"T": [{"v": 7}, {"v": 7}], "P": [], "A": []})
+            self.assertEqual(example["sample_bounds"]["row_bound"], 2)
+            self.assertEqual(example["sample_bounds"]["integer_ranges"], row["integer_ranges"])
+            self.assertEqual(example["failed_guards"],
+                             [{"side": "after", "node": "checked", "condition": "producer_count"}])
+        code, result = check("--rows", "2", "--table-rows", "T=1")
+        self.assertEqual((code, result["status"]), (0, "VERIFIED_BOUNDED"))
+        self.assertNotIn("guard_example", result)
+        code, result = check("--rows", "2", "--explicit-rows")
+        self.assertEqual((code, result["status"]), (2, "UNKNOWN"))
+        self.assertNotIn("guard_example", result)
+        # A failed sample must fall back to the full check at this bound.
+        with mock.patch("rbo_verifier.guard_probe.check", return_value=None) as diagnostic:
+            code, result = check("--rows", "2")
+        diagnostic.assert_called_once()
+        self.assertEqual((code, result["status"]), (2, "UNKNOWN"))
+        self.assertNotIn("guard_example", result)
+        self.assertIn("scalar subquery cardinality", result["reason"])
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_guard_example_reports_both_sides_of_the_same_count_failure(self):
+        from rbo_verifier import guard_probe
+
+        _, checked = pair()
+        before, after = membership(checked, "first"), membership(checked, "conjunct")
+        problem = verify.build_transformation_pair_problem(before, after, 2, observation_snapshot=before)
+        report = guard_probe.check(guard_probe.at_bound(problem, 2), SOLVER, 2, 5000)
+        self.assertEqual(report["status"], "UNKNOWN")
+        self.assertCountEqual(report["guard_example"]["failed_guards"], [
+            {"side": side, "node": "checked", "condition": "producer_count"} for side in ("before", "after")
+        ])
+        self.assertEqual(len(report["guard_example"]["witness"]["T"]), 2)
+
     def test_order_and_limit_must_match_for_a_sequence_proof(self):
         before, after = pair()
 

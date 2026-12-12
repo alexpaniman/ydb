@@ -84,6 +84,9 @@ agree with each other and disagree with Initial. That pair stays
 An `UNKNOWN` with `in_domain_proof_method` proves agreement only on inputs
 where the reported model exclusions are unreachable. A scalar cardinality
 check can leave this gap even when every successful result agrees.
+Look in `guard_example.witness` for a small input and
+`guard_example.failed_guards` for the side and node of each failing check.
+Those counts can exceed one even when the query never reads the value.
 Use [`find-scalar-input`](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
 on the same pair. It looks for a small input where the point of evaluation
 changes whether the two plans agree on success or error.

@@ -551,7 +551,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                                 and "required_native_context" not in observation_options and observer is None
                                 and options.emit_smt is None and options.solver is not None)
             problem = probe = None
-            if pair_diagnostics and options.rows >= 2 and solver_ms >= 1000:
+            try_example = pair_diagnostics and options.rows >= 2 and solver_ms >= 1000
+            if try_example:
                 from . import average_probe, guard_probe
                 search = (guard_probe if options.rows > 2 and guard_probe.applicable(*inputs)
                           else average_probe if average_probe.applicable(*inputs, bound) else None)
@@ -584,6 +585,11 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                             report["construction_limit"] = str(error)
                             return 2, _scoped(report, comparison_scope, observation_metadata)
                     raise
+            if try_example and options.rows == 2 and probe is None:
+                # The small model is also the full model. Reuse it if the
+                # diagnostic has no example and the normal solver must run.
+                search = guard_probe
+                probe = guard_probe.at_bound(problem, bound)
             formula = problem.formula() if options.emit_smt is not None else None
         if probe is not None:
             # Keep subprocesses outside the construction alarm. Charge a
@@ -620,8 +626,9 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 return 2, _scoped(example, comparison_scope, observation_metadata)
             probe = None
             solver_ms = max(1, solver_ms - int(1000 * (time.monotonic() - probe_start)))
-            with _construction_deadline(remaining):
-                problem = builder(*inputs, bound, solver_ms, **observation_options)
+            if problem is None:
+                with _construction_deadline(remaining):
+                    problem = builder(*inputs, bound, solver_ms, **observation_options)
         if problem.observation_kind is not None:
             observation_metadata["observation_kind"] = problem.observation_kind
         if problem.proof_method is not None:
