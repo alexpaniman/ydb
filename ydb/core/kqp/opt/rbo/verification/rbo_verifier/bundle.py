@@ -269,11 +269,9 @@ def _same_visible_group_inputs(left, right, row_bound):
             or correlated_bag_observation(a, b, row_bound) is not None)
 
 
-def _logical_aggregate_pair(before, after, observation, row_bound, *, stable_avg_union):
-    from .terminal_order import logical_terminal
-
+def _validated_logical_pair(before, after, observation, row_bound):
     if before.stage_graph is not None or after.stage_graph is not None:
-        raise VerificationError("aggregate conditions on a transformation pair require logical plans")
+        raise VerificationError("input conditions on a transformation pair require logical plans")
     if isinstance(observation, ResultObservation):
         before, after = _problem_snapshots((before, after), required_mode=observation.semantic_mode)
         left, right = _validate_pair(before, after, row_bound)
@@ -288,6 +286,59 @@ def _logical_aggregate_pair(before, after, observation, row_bound, *, stable_avg
     scalar = ScalarEncoder(smt.Script(), semantic_mode=before.semantic_mode)
     scalar.register_parameters(query_parameters(before))
     scalar.register_parameters(query_parameters(after))
+    return left, right, ordered
+
+
+def verify_logical_concat_inputs(before, after, observation, row_bound):
+    """Check a full logical result subject to byte bounds on eligible before rows."""
+    from .logical_congruence import proven_observation
+    from .physical_congruence import logical_concat_observation
+
+    left, right, ordered = _validated_logical_pair(before, after, observation, row_bound)
+    kind = "sequence" if ordered else "bag"
+    mode = left.snapshot.semantic_mode
+    direct = proven_observation(left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
+                                schemas=(left.schemas, right.schemas), preserve_scan_order=False)
+    if direct == "sequence" or direct == "bag" and not ordered:
+        return True, [], kind, mode
+    proof = logical_concat_observation(left, right, row_bound, allow_condition=True)
+    if proof is not None and (proof[0] == "sequence" or not ordered):
+        return True, proof[1], kind, mode
+    return False, [], kind, mode
+
+
+def concat_limit_diagnostic(before, after, observation, row_bound):
+    """Return a conditional result only when the original pair proves under a named byte premise."""
+    from .bounds import bound_json
+    from .stages import TASKS
+
+    if before.stage_graph is not None or after.stage_graph is not None:
+        return None
+    if not any(c.expression.kind == "text_call" and c.expression.fingerprint == "Concat"
+               for n in before.plan.nodes if isinstance(n, Project) for c in n.columns):
+        return None
+    try:
+        proved, inputs, kind, mode = verify_logical_concat_inputs(before, after, observation, row_bound)
+    except ValueError:
+        return None
+    if not proved or not inputs:
+        return None
+    return {
+        "status": "UNKNOWN", **bound_json(row_bound), "task_bound": TASKS, "observation_kind": kind,
+        **({"semantic_mode": mode} if mode is not None else {}),
+        "reason": "cannot prove every Concat input fits the byte limit or is evaluated before rows are discarded",
+        "conditional_proof": {
+            "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "logical_checked_concat_congruence",
+            "input_condition": "concat_row_bytes_v1", "before_concat_inputs": inputs,
+        },
+    }
+
+
+def _logical_aggregate_pair(before, after, observation, row_bound, *, stable_avg_union):
+    from .terminal_order import logical_terminal
+
+    left, right, ordered = _validated_logical_pair(before, after, observation, row_bound)
+    before = left.snapshot
 
     # Equal input bags suffice below a shared terminal order and top K.
     # Otherwise an ordered anchor requires a sequence proof for the pair.

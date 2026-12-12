@@ -64,6 +64,8 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
 
     group_rows = command == "verify-group-bound"
     moments = command in {"verify-avg-inputs", "verify-moment-inputs"}
+    concat = command == "verify-concat-inputs"
+    pair_or_capture = group_rows or moments or concat
     schedules = command == "verify-reduction-schedules"
     parser = argparse.ArgumentParser(description=(
         "Compare possible logical results assuming the same joint reduction schedules on matched input tuples."
@@ -71,10 +73,10 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
     if schedules:
         parser.set_defaults(capture=None)
     else:
-        parser.add_argument("--capture", type=Path, required=not (group_rows or moments), help="complete Final capture manifest")
+        parser.add_argument("--capture", type=Path, required=not pair_or_capture, help="complete Final capture manifest")
     parser.add_argument("--rows", type=int, default=2)
-    if group_rows or moments or schedules:
-        parser.add_argument("before", nargs="?", type=Path, help="logical before archive defining the aggregate inputs")
+    if pair_or_capture or schedules:
+        parser.add_argument("before", nargs="?", type=Path, help="logical before archive defining the inputs")
         parser.add_argument("after", nargs="?", type=Path, help="logical after archive")
         parser.add_argument("--observation", type=Path, help="original logical Initial archive required for a pair")
     if group_rows:
@@ -83,12 +85,12 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
         parser.add_argument("--source-text-null-marker", default="\\N", help="exact spelling of a NULL text field in a source export")
     if group_rows or moments:
         parser.add_argument("--source-query-timeout-ms", type=int, default=30000, help="deadline for source join indexes and group counts")
-    source_check = group_rows or moments or command in {"verify-concat-inputs", "verify-scalar-lookups"}
+    source_check = pair_or_capture or command == "verify-scalar-lookups"
     if source_check:
         parser.add_argument("--source-utf8-csv", nargs=2, action="append", default=[], metavar=("TABLE", "FILE"),
                             help="check the required source fields in a complete plain UTF-8 table export (repeatable for shards)")
         parser.add_argument("--csv-delimiter", default=",", help="source file field delimiter (default: comma)")
-    if command == "verify-concat-inputs":
+    if concat:
         parser.add_argument("--csv-size-only", action="store_true",
                             help="prove for any valid source shard with the given header and file size, without scanning records")
     parser.add_argument("--construction-timeout-ms", type=int, default=10000)
@@ -110,8 +112,8 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                                 "All traits share each visit and use deterministic state transitions. "
                                 "All consumers share a site's result.",
                   "claim": "Equality of possible results. Independent runs can round differently."}
-    elif command == "verify-concat-inputs":
-        report = {"scope": "buffered_results_with_initial_concat_inputs", "input_condition": "concat_row_bytes_v1"}
+    elif concat:
+        report = {"scope": scope + "concat_inputs", "input_condition": "concat_row_bytes_v1"}
     else:
         report = {"scope": scope + "group_limit"}
         report["max_before_group_rows" if logical else "max_initial_group_rows"] = options.max_group_rows
@@ -122,9 +124,9 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
             if not (options.before and options.after and options.observation):
                 raise ValueError("supply both logical archives and --observation INITIAL" if schedules else
                                  "supply --capture or both logical archives and --observation INITIAL")
-        elif (group_rows or moments) and (options.before or options.after or options.observation):
+        elif pair_or_capture and (options.before or options.after or options.observation):
             raise ValueError("--capture cannot be combined with logical archives or --observation")
-        if command == "verify-concat-inputs" and options.csv_size_only and not options.source_utf8_csv:
+        if concat and options.csv_size_only and not options.source_utf8_csv:
             raise ValueError("--csv-size-only requires --source-utf8-csv")
         if (options.rows < 0 or (group_rows and options.max_group_rows < 0) or options.construction_timeout_ms <= 0
                 or (group_rows or moments) and options.source_query_timeout_ms <= 0):
@@ -165,17 +167,23 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                 slots = [{"proved": bool(sites)}]
                 premise = None
             elif logical:
-                from rbo_verifier.bundle import verify_logical_aggregate_inputs
-                deviation = command == "verify-moment-inputs"
-                proved, inputs, kind, mode = verify_logical_aggregate_inputs(
-                    before, after, observation, bound, group_limit=options.max_group_rows if group_rows else None,
-                    include_deviation=deviation)
+                if concat:
+                    from rbo_verifier.bundle import verify_logical_concat_inputs
+                    proved, inputs, kind, mode = verify_logical_concat_inputs(before, after, observation, bound)
+                    key = "concat_inputs"
+                else:
+                    from rbo_verifier.bundle import verify_logical_aggregate_inputs
+                    deviation = command == "verify-moment-inputs"
+                    proved, inputs, kind, mode = verify_logical_aggregate_inputs(
+                        before, after, observation, bound, group_limit=options.max_group_rows if group_rows else None,
+                        include_deviation=deviation)
+                    key = "aggregates" if group_rows else ("moment_inputs" if deviation else "average_inputs")
                 if mode is not None:
                     report["semantic_mode"] = mode
-                key = "aggregates" if group_rows else ("moment_inputs" if deviation else "average_inputs")
                 report["before_" + key] = inputs
                 if not proved:
-                    report["reason"] = f"logical congruence could not establish {kind} equality under the reported aggregate condition"
+                    condition = "concat byte limit" if concat else "aggregate condition"
+                    report["reason"] = f"logical congruence could not establish {kind} equality under the reported {condition}"
                 # Source checks consume the left plan of each pair. The
                 # observation anchor supplies no group or histogram facts.
                 premise = None if group_rows else "initial_" + key
@@ -189,7 +197,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
             elif command == "verify-scalar-lookups":
                 slots = verify_scalar_lookup_bound(pairs, bound)
                 premise = "initial_scalar_lookups"
-            elif command == "verify-concat-inputs":
+            elif concat:
                 slots = verify_concat_inputs(pairs, bound)
                 premise = "initial_concat_inputs"
             else:
@@ -221,8 +229,13 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
             if not checked["satisfied"]:
                 report["status"] = "UNKNOWN"
                 if logical:
-                    if any(t["rows"] > t["row_bound"] for t in checked["tables"]):
-                        report["reason"] = "source CSV row count exceeds the declared table bound"
+                    count = "row_upper_bound" if concat and options.csv_size_only else "rows"
+                    if any(t[count] > t["row_bound"] for t in checked["tables"]):
+                        report["reason"] = ("source CSV size cannot establish the declared table bound"
+                                            if count == "row_upper_bound" else
+                                            "source CSV row count exceeds the declared table bound")
+                    elif concat:
+                        report["reason"] = "source CSV cannot establish the concat byte limit"
                     elif group_rows:
                         report["reason"] = "source CSV group size estimate exceeds --max-group-rows"
                     else:
@@ -232,16 +245,19 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
             elif any((options.integer_range, options.determines, options.max_text_bytes,
                       options.max_key_rows, options.max_decimal_abs_sum)):
                 report["status"] = "VERIFIED_BOUNDED_CONDITIONAL"
-            elif command == "verify-concat-inputs" and options.csv_size_only:
-                report.update(status="VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS", scope="buffered_results_with_csv_size_limits")
+            elif concat and options.csv_size_only:
+                report.update(status="VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS",
+                              scope="logical_pair_with_csv_size_limits" if logical else "buffered_results_with_csv_size_limits")
             else:
                 report.update(status="VERIFIED_BOUNDED_FOR_SOURCE_CSV",
                               scope="logical_pair_with_csv_source_tables" if logical else "buffered_results_with_csv_source_tables")
     except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
         report.update(status="UNKNOWN", reason=str(error))
     if logical and report["status"] != "UNKNOWN":
-        report.update(proof_method="joint_reduction_congruence" if schedules else "logical_bag_congruence",
-                      observation_kind=kind)
+        method = "joint_reduction_congruence" if schedules else "logical_bag_congruence"
+        if concat and report["before_concat_inputs"]:
+            method = "logical_checked_concat_congruence"
+        report.update(proof_method=method, observation_kind=kind)
     print(json.dumps(report, sort_keys=True))
     return 0 if report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL", "VERIFIED_BOUNDED_FOR_SOURCE_CSV",
                                      "VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS"} else 2

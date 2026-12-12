@@ -91,7 +91,7 @@ def main(arguments=None):
     commands.add_parser("verify-avg-inputs", help="prove a logical pair or endpoints subject to integral AVG inputs")
     commands.add_parser("verify-reduction-schedules", help="compare possible logical results under matching reduction schedules")
     commands.add_parser("verify-scalar-timing", help="compare logical results under a specified scalar demand hypothesis")
-    commands.add_parser("verify-concat-inputs", help="prove endpoints subject to the byte lengths on each Initial Concat input row")
+    commands.add_parser("verify-concat-inputs", help="prove a logical pair or endpoints subject to the Concat input byte lengths")
     commands.add_parser("verify-moment-inputs", help="prove a logical pair or endpoints subject to integral AVG and STDDEV_SAMPLE inputs")
     avg = commands.add_parser("check-avg-group", help="check the input condition for one integral AVG group")
     deviation = commands.add_parser("check-stddev-group", help="check the input condition for one integral STDDEV_SAMPLE group")
