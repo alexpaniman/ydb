@@ -75,6 +75,14 @@ pass evaluation checks and the typed calls and bindings must match.
 The rule needs no knowledge of the digest algorithm. A nullable call
 can return NULL on both sides, in which case equality yields UNKNOWN.
 
+The [projection proof](rbo_verifier/projection_congruence.py) can replace
+a logical global COUNT with `EmptySource`, which emits one zero-column
+row. The count emits exactly one row even on empty input, so crossing it
+with another bag preserves multiplicities. Every output must be unused
+across all consumers. The input must pass the closed, total expression
+checks so skipping it cannot hide a failure. The rule excludes grouped,
+split and DISTINCT counts, subquery captures and abstract inputs.
+
 For [correlated lookups](rbo_verifier/subquery_congruence.py), check that
 every TRUE branch fixes every parameter to the same inner column. Retain
 the substituted equality `k = k` to reject NULL keys. Grouping by the full
