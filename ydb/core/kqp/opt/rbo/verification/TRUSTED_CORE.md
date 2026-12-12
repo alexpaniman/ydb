@@ -1174,6 +1174,14 @@ the entire input to fit. ROW_NUMBER requires a partition or sort key.
 A physical-stage ROW_NUMBER needs a separate routing
 and visitation proof.
 
+The [group cardinality check](rbo_verifier/group_cardinality.py) can use
+a filtered ROW_NUMBER to discharge a scalar COUNT guard. The group must
+fix every partition key by direct copies. The filter must select at most
+one position, and only projections can intervene before grouping. For
+`rn > offset AND rn - offset <= 1`, the first term rules out unsigned
+underflow and the second leaves at most one position. RANK can assign
+that position to several peers, so it cannot supply this proof.
+
 For a logical dependent join, each present outer row invokes the body once.
 A sort with ties or an unordered LIMIT inside the body can choose
 independently for each invocation, even when two outer rows bind equal

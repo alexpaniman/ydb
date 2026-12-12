@@ -21,6 +21,58 @@ def _integer_constant(expr):
     return None
 
 
+def _one_position(predicate, position):
+    """Intersect necessary bounds on a one-based Uint64 ROW_NUMBER."""
+    low, high = 1, (1 << 64) - 1
+    shifted = []
+    for term in _conjuncts(predicate):
+        if term.kind not in {"eq", "lt", "lte", "gt", "gte"} or len(term.args) != 2:
+            continue
+        expr, limit = term.args
+        if limit.kind != "literal" or limit.result_type != "Uint64":
+            continue
+        if expr.kind == "column" and expr.column == position:
+            if term.kind in {"eq", "gt", "gte"}:
+                low = max(low, limit.value + (term.kind == "gt"))
+            if term.kind in {"eq", "lt", "lte"}:
+                high = min(high, limit.value - (term.kind == "lt"))
+        elif (term.kind == "lte" and expr.kind == "sub" and expr.result_type == "Uint64"
+              and len(expr.args) == 2):
+            number, offset = expr.args
+            if (number.kind == "column" and number.column == position
+                    and offset.kind == "literal" and offset.result_type == "Uint64"):
+                shifted.append((offset.value, limit.value))
+    for offset, count in shifted:
+        # OFFSET followed by LIMIT can use rn > offset AND rn - offset <= count.
+        # Require a separate lower bound ruling out unsigned subtraction wrap.
+        if low >= offset:
+            high = min(high, offset + count)
+    return high <= low
+
+
+def singleton_numbered_group(group, nodes):
+    """A filtered ROW_NUMBER can leave at most one row in each group.
+
+    Called only after checking rank capacity. Projected group keys must
+    fix the complete partition. No join or other expanding operator may
+    intervene between selection of the row and its aggregate.
+    """
+    keys = set(group.keys)
+    node = nodes[group.input]
+    while isinstance(node, Project) and not node.logical_window:
+        keys = {c.expression.column for c in node.columns if c.output in keys and c.expression.kind == "column"}
+        node = nodes[node.input]
+    if not isinstance(node, Filter):
+        return False
+    window = nodes[node.input]
+    if not isinstance(window, Project) or not window.logical_window:
+        return False
+    fixed = {c.expression.column for c in window.columns if c.output in keys and c.expression.kind == "column"}
+    return any(c.expression.kind == "window_row_number"
+               and set(c.expression.partition_by or ()) <= fixed
+               and _one_position(node.predicate, c.output) for c in window.columns)
+
+
 def _float_constant(expr):
     if expr.kind == "literal" and expr.result_type == DOUBLE:
         value, = struct.unpack(">d", expr.value.to_bytes(8, "big"))
