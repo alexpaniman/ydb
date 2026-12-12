@@ -30,6 +30,7 @@ PY_SRCS(
     rbo_verifier/logical_congruence.py
     rbo_verifier/logical_proofs.py
     rbo_verifier/logical_scalar.py
+    rbo_verifier/ordinal_proof.py
     rbo_verifier/outcomes.py
     rbo_verifier/output_contract.py
     rbo_verifier/physical_congruence.py

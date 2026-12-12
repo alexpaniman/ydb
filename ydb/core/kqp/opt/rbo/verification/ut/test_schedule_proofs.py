@@ -10,7 +10,7 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, relation, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, ordinal_proof, relation, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, SortOrder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 
@@ -106,6 +106,43 @@ class ScheduleProofTest(unittest.TestCase):
         excluded = _problem(script, _choices(script, (0, 1)), _choices(script, (0, 1)), excluded=True)
         result = verify.query_solver(excluded, SOLVER, timeout_ms=5000)
         self.assertEqual((result.status, result.phase), ("unknown", "soundness"))
+
+    def test_alignment_implies_sequence_equality_for_arbitrary_ordinals(self):
+        script = smt.Script()
+        scalar = Encoder(script)
+
+        def sequence(name):
+            def fresh(sort):
+                return script.fresh_constant(name, sort)
+
+            rows = tuple(relation.Row(
+                fresh(smt.BOOL), {name: Value("Int64", fresh(smt.BOOL), fresh(smt.INT))},
+            ) for _ in range(3))
+            return relation.Relation((Column(name, "Int64", True),), rows, sequence=True,
+                                     ordinals=tuple(fresh(smt.INT) for _ in rows))
+
+        left, right = sequence("a"), sequence("b")
+        aligned = ordinal_proof.aligned_sequences(left, right, scalar)
+        exact = relation.sequence_equal(left, right, scalar)
+        # No input assumptions, including no ordinal range or uniqueness.
+        script.assert_obligation(smt.and_(aligned, smt.not_(exact)))
+        result = verify.query_solver(verify.Problem(script, {}), SOLVER, timeout_ms=5000)
+        self.assertEqual(result.status, "unsat")
+        self.assertIsNone(ordinal_proof.aligned_sequences(left, replace(right, ordinals=None), scalar))
+
+    def test_different_slot_layouts_fall_back_to_the_same_sequence_language(self):
+        script = smt.Script()
+        rows = tuple(relation.Row(smt.TRUE, {"x": Value("Int64", smt.FALSE, smt.int_value(i))})
+                     for i in range(3))
+        pair = []
+        for slots in (rows, tuple(reversed(rows))):
+            source = relation.Relation((Column("x", "Int64", False),), slots)
+            family = relation.RelationFamily((relation.Outcome(smt.TRUE, source, smt.FALSE),))
+            pair.append(relation.sort_family(family, (SortOrder("x", True, False),), script,
+                                             "by x", encoding="ordinals"))
+        item = _problem(script, *pair)
+        self.assertEqual(item.sufficient_proof[0].name, "matched_schedules_differ")
+        self.compare_exact(item, "unsat", proved=False)
 
     def test_sort_candidate_handles_ties_nulls_and_absent_slots(self):
         script = smt.Script()
