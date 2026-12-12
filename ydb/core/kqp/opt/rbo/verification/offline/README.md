@@ -78,6 +78,12 @@ python3 -m offline sweep "$corpora"/{subqueries,joins,aggregation,functions} \
 ```
 
 Each worker runs the serial guard below. The default is one worker.
+Sweeps of at least eight cases prepare a private Python bytecode cache
+once. Each case starts a separate interpreter that verifies source hashes
+on import and cannot write to the cache. Solver processes, inputs and
+verdicts remain independent. The coordinator removes the cache on exit.
+Recorded commands still work after cleanup by reading source directly.
+
 `sweep.json` records every suite and the combined counts. Per-suite
 `report.json` files link to the individual receipts. By default the sweep
 checks two rows with a 60-second construction budget, a 45-second solver

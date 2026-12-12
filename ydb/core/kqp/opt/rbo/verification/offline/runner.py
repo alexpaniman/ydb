@@ -289,7 +289,8 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
 
 def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, limits: Limits,
                selected: list[str] | None = None, emit_smt: bool = False, search_scalar_witness: bool = False,
-               assume_total_udfs: Path | None = None, shard: str | None = None) -> dict:
+               assume_total_udfs: Path | None = None, shard: str | None = None,
+               _sweep_cache: Path | None = None) -> dict:
     limits.validate()
     if emit_smt and search_scalar_witness:
         raise OfflineError("scalar witness search requires verdict-only output")
@@ -349,12 +350,14 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
     for case in cases:
         directory = output / case["id"]
         directory.mkdir()
-        # -B disables cache writes, but Python can still read a stale timestamp
-        # .pyc after a same-size edit within the filesystem's time granularity.
-        # An empty, case-private cache prefix forces source reads as well, so
-        # the source hashes in this receipt describe the code actually run.
-        arguments = [sys.executable, "-B", "-X", f"pycache_prefix={directory / 'pycache'}", "-m"]
-        arguments.extend(("native_adapter", "verify") if case["scope"] == "native-pair" else ("rbo_verifier",))
+        if _sweep_cache is not None and case["scope"] == "native-pair":
+            from .cached_native import command
+            arguments = [*command(_sweep_cache), "verify"]
+        else:
+            # -B alone permits stale timestamp caches. Standalone runs use
+            # a fresh prefix, including when comparing another source tree.
+            arguments = [sys.executable, "-B", "-X", f"pycache_prefix={directory / 'pycache'}", "-m"]
+            arguments.extend(("native_adapter", "verify") if case["scope"] == "native-pair" else ("rbo_verifier",))
         inputs = case["inputs"]
         if case["scope"] == "bundle":
             arguments.extend(("--bundle", str(relative_file(root, inputs["bundle"]["path"]))))
