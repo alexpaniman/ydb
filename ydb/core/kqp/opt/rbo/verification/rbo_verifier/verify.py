@@ -200,7 +200,9 @@ class Problem:
             ()
             if self.preferred_branches is None
             else self.preferred_branches
-        ) + tuple(b for proof in self.sufficient_proofs for b in proof.checks) + self.soundness_exclusions + (
+        ) + tuple(
+            b for proof in self.sufficient_proofs for b in proof.obligations
+        ) + self.soundness_exclusions + (
             ()
             if self.semantic_mismatch is None
             else (self.semantic_mismatch,)
@@ -1186,16 +1188,18 @@ def _function_independent_witness(problem, solver, requested, budget):
     return None
 
 
-def _prove_all_schedules(problem: Problem, solver: str | Path, budget: _SolverBudget) -> bool:
-    """Share one allowance across proof attempts, reserving time for exact fallback."""
+def _schedule_residual(
+    problem: Problem, solver: str | Path, budget: _SolverBudget,
+) -> tuple[MismatchBranch, ...] | None:
+    """Return exact remaining branches, () for equality or None for fallback."""
     if not problem.sufficient_proofs:
-        return False
+        return None
     remaining = budget.remaining_ms()
     # A caller requesting a long deadline may be checking a larger bound.
     # Leave at least half the time for exact fallback even then.
     allowance = 10000 if remaining is None else min(30000, remaining // 2)
     if allowance < 1:
-        return False
+        return None
     probe = _SolverBudget.start(allowance)
 
     def discharged(branch: MismatchBranch) -> bool:
@@ -1203,7 +1207,12 @@ def _prove_all_schedules(problem: Problem, solver: str | Path, budget: _SolverBu
 
     # A guessed execution or pairing can fail even on identical plans.
     # Only a complete proof succeeds. Never combine partial proofs.
-    return any(all(discharged(b) for b in proof.checks) for proof in problem.sufficient_proofs)
+    for proof in problem.sufficient_proofs:
+        if all(discharged(b) for b in proof.checks):
+            if proof.abstract_residual is not None and discharged(proof.abstract_residual):
+                return ()
+            return proof.residual
+    return None
 
 
 def query_solver(
@@ -1325,10 +1334,14 @@ def query_solver(
         # obligations have already been checked above.
         return SolverQuery("unsat", {})
 
-    if _prove_all_schedules(problem, solver, budget):
-        return SolverQuery("unsat", {}, phase="all_schedules")
-
     portfolio = problem.preferred_branches
+    residual = _schedule_residual(problem, solver, budget)
+    if residual is not None:
+        if not residual:
+            return SolverQuery("unsat", {}, phase="all_schedules")
+        # All admission conditions have been proved on the original inputs.
+        # Use the normal exact-branch protocol for SAT and model extraction.
+        portfolio = residual
     if portfolio is None:
         branches = problem.mismatch_branches
         if branches is None:

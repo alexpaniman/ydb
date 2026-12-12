@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Mapping, TypeAlias
 
 from . import decimal, floating, smt, stable_pickle
+from .arithmetic_proof import ArithmeticProof
 from .ir import NATIVE_UDF_FINGERPRINT_PREFIX, Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
 from .types import (
@@ -148,6 +149,7 @@ class Encoder:
         if semantic_mode not in {None, floating.SEMANTIC_MODE}:
             raise smt.SmtError(f"unknown scalar semantic mode {semantic_mode!r}")
         self.script = script
+        self.arithmetic_proof = ArithmeticProof()
         self.semantic_mode = semantic_mode
         self.binary64 = floating.Kernel(script) if semantic_mode is not None else None
         self.uses_abstract_udf = False
@@ -414,7 +416,7 @@ class Encoder:
                     )
                 else:
                     assert expression.kind == "div"
-                    value = decimal.divide(
+                    value = self.arithmetic_proof.divide(
                         left.value,
                         right.value,
                         expression.result_type,

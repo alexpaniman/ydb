@@ -120,6 +120,13 @@ every result. Failed proofs cannot supply a witness. All attempts share
 at most half the remaining solver budget, capped at 30 seconds, before
 the exact checks resume. Without a deadline the attempts share ten seconds.
 
+For two choice-independent observations with at most one present row
+each, the [single-row check](../TRUSTED_CORE.md#when-a-sort-can-return-at-most-one-row)
+proves the cardinality bounds and execution feasibility before comparing
+status, presence and payload. The comparison is then exact. Its optional
+arithmetic abstraction can only establish equality. An abstract mismatch
+or timeout resumes the exact comparison with the remaining budget.
+
 The canonical formula is retained as one grouped mismatch assertion. The
 ordinary solver schedule first gives that check at most three quarters of the
 one global deadline. If it returns `UNKNOWN`, the verifier replaces only that

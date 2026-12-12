@@ -4,6 +4,7 @@ import os
 import unittest
 from dataclasses import replace
 from itertools import permutations, product
+from unittest.mock import patch
 
 try:
     import yatest.common as yatest_common
@@ -198,3 +199,149 @@ class ScheduleProofTest(unittest.TestCase):
                 equal = language(left, offset) == language(right, offset)
                 result = verify.query_solver(item, SOLVER, timeout_ms=5000)
                 self.assertEqual(result.status, "unsat" if equal else "sat")
+
+
+@unittest.skipUnless(SOLVER, "requires the pinned solver")
+class SingleRowScheduleProofTest(unittest.TestCase):
+    @staticmethod
+    def _sorted(script, guards, payloads, *, error=smt.FALSE, reverse=False):
+        rows = tuple(relation.Row(g, {"x": v}) for g, v in zip(guards, payloads, strict=True))
+        result = relation.Relation((Column("x", payloads[0].type, True),), rows[::-1] if reverse else rows)
+        family = relation.RelationFamily((relation.Outcome(smt.TRUE, result, error),))
+        return relation.sort_family(family, (SortOrder("x", True, True),), script, "sort", encoding="ordinals")
+
+    def _compare(self, item, expected, requested=()):
+        canonical = replace(item, sufficient_proofs=(), preferred_branches=None)
+        self.assertEqual(verify.query_solver(canonical, SOLVER, timeout_ms=5000).status, expected)
+        result = verify.query_solver(item, SOLVER, requested, timeout_ms=5000)
+        self.assertEqual(result.status, expected)
+        return result
+
+    @patch.object(ordinal_proof, "_MAX_ORDINALS", 2)
+    def test_exact_residual_for_sparse_reordered_nullable_rows_and_errors(self):
+        for change in ("same", "absence", "value", "null", "error", "both_error", "empty"):
+            with self.subTest(change=change):
+                script = smt.Script()
+                flag = script.fresh_constant("which", smt.BOOL)
+                present = (flag, smt.not_(flag), smt.FALSE)
+                if change == "empty":
+                    script.assert_global(smt.not_(flag))
+                    present = (flag, flag, smt.FALSE)
+                one = Value("Int64", smt.FALSE, smt.ONE)
+                zero = Value("Int64", smt.FALSE, smt.ZERO)
+                missing = replace(zero, is_null=smt.TRUE)
+                left = self._sorted(script, present, (one, missing, zero), error=smt.bool_value(change == "both_error"))
+                right = self._sorted(
+                    script, (smt.FALSE, *present[1:]) if change == "absence" else present,
+                    ({"value": zero, "null": missing, "both_error": zero}.get(change, one),
+                     replace(missing, value=smt.ONE), one),
+                    error=smt.bool_value(change in {"error", "both_error"}), reverse=True,
+                )
+                item = _problem(script, left, right)
+                self.assertTrue(item.sufficient_proofs[0].residual)
+                equal = change in {"same", "empty", "both_error"}
+                result = self._compare(item, "unsat" if equal else "sat", (flag,))
+                if change in {"absence", "null", "value"}:
+                    self.assertEqual(result.values, {flag.atom: True})
+
+    @patch.object(ordinal_proof, "_MAX_ORDINALS", 2)
+    def test_two_live_rows_or_missing_zero_execution_rejects_reduction(self):
+        for change in ("multiple", "other_execution", "no_execution"):
+            with self.subTest(change=change):
+                script = smt.Script()
+                guard = script.fresh_constant("which", smt.BOOL)
+                present = (guard, smt.TRUE if change == "multiple" else smt.not_(guard), smt.FALSE)
+                values = (Value("Int64", smt.FALSE, smt.ZERO),) * 3
+                left, right = (self._sorted(script, present, values) for _ in range(2))
+                outcome, = right.outcomes
+                if change != "multiple":
+                    extra = smt.FALSE if change == "no_execution" else smt.or_(
+                        *(smt.eq(c.term, smt.ONE) for c in outcome.choices)
+                    )
+                    right = replace(right, outcomes=(replace(outcome, enabled=smt.and_(outcome.enabled, extra)),))
+                item = _problem(script, left, right)
+                self.assertTrue(item.sufficient_proofs[0].residual)
+                # Isolate this proof so that fallback is observable.
+                item = replace(item, sufficient_proofs=item.sufficient_proofs[:1])
+                self.assertIsNone(verify._schedule_residual(item, SOLVER, verify._SolverBudget.start(5000)))
+                self._compare(item, "sat" if change == "no_execution" else "unsat")
+
+    def test_production_threshold_choice_dependencies_and_domain_gates(self):
+        for change in ("none", "present", "error", "value", "null", "float", "excluded"):
+            with self.subTest(change=change):
+                script = smt.Script()
+                value = Value("Int64", smt.FALSE, smt.ONE)
+                choice = script.fresh_constant("rank", smt.INT)
+                enabled = smt.eq(choice, smt.ONE)
+                row = relation.Row(smt.TRUE, {"x": value})
+                first = relation.Row(
+                    enabled if change == "present" else smt.TRUE,
+                    {"x": Value("Int64", enabled if change == "null" else smt.FALSE,
+                                choice if change == "value" else smt.ONE)},
+                )
+                rows = (first,) + (replace(row, present=smt.FALSE),) * 36
+                seq = relation.Relation((Column("x", "Int64", True),), rows, sequence=True)
+                left = relation.RelationFamily((relation.Outcome(
+                    smt.TRUE, seq, enabled if change == "error" else smt.FALSE,
+                    choices=(relation.BoundedChoice(choice, 2),),
+                ),))
+                right = relation.RelationFamily((relation.Outcome(smt.TRUE, replace(seq, rows=(row,)), smt.FALSE),))
+                item = _problem(script, left, right, mode=floating.SEMANTIC_MODE if change == "float" else None,
+                                excluded=change == "excluded")
+                self.assertEqual(any(p.residual for p in item.sufficient_proofs), change in {"none", "excluded"})
+                if change == "excluded":
+                    result = verify.query_solver(item, SOLVER, timeout_ms=5000)
+                    self.assertEqual((result.status, result.phase), ("unknown", "soundness"))
+                elif change != "float":
+                    self._compare(item, "unsat" if change == "none" else "sat")
+
+    def test_zero_schedule_pruning_is_equivalent_under_the_cardinality_premise(self):
+        script = smt.Script()
+        present = tuple(script.fresh_constant("live", smt.BOOL) for _ in range(4))
+        payloads = tuple(Value("Int64", smt.FALSE, script.fresh_constant("x", smt.INT)) for _ in present)
+        outcome, = self._sorted(script, present, payloads).outcomes
+        # The extra guard is unrelated to pairwise order and must survive.
+        guard = smt.or_(present[1], smt.eq(outcome.choices[0].term, smt.ONE))
+        outcome = replace(outcome, enabled=smt.and_(outcome.enabled, guard))
+        exact = smt.instantiate_choices(outcome.enabled, {c.term: smt.ZERO for c in outcome.choices})
+        reduced = ordinal_proof._zero_schedule(outcome)
+        count = smt.add(*(smt.ite(p, smt.ONE, smt.ZERO) for p in present))
+        script.assert_obligation(smt.and_(smt.lt(count, smt.int_value(2)), smt.not_(smt.eq(exact, reduced))))
+        self.assertEqual(verify.query_solver(verify.Problem(script, {}), SOLVER, timeout_ms=5000).status, "unsat")
+
+    @patch.object(ordinal_proof, "_MAX_ORDINALS", 2)
+    def test_stronger_arithmetic_can_only_prove_and_never_report_a_witness(self):
+        for change in ("congruent", "commute", "different", "scale", "divisor_type"):
+            with self.subTest(change=change):
+                script = smt.Script()
+                scalar = Encoder(script)
+                flag = script.fresh_constant("which", smt.BOOL)
+                x, y = (script.fresh_constant(name, smt.INT) for name in ("x", "y"))
+                script.assert_global(smt.eq(x, smt.int_value(2)))
+                script.assert_global(smt.eq(y, smt.int_value(2)))
+                dtype = "Decimal(7,2)"
+                divide = scalar.arithmetic_proof.divide
+                lhs = divide(smt.add(x, smt.ONE), x, dtype, dtype)
+                if change == "scale":
+                    rhs = divide(smt.add(x, smt.ONE), x, "Decimal(7,1)", "Decimal(7,1)")
+                elif change == "divisor_type":
+                    rhs = divide(smt.add(x, smt.ONE), x, dtype, "Int32")
+                elif change == "different":
+                    rhs = divide(smt.sub(x, smt.ONE), x, dtype, dtype)
+                else:
+                    numerator = smt.add(smt.ONE, x) if change == "commute" else smt.add(y, smt.ONE)
+                    rhs = divide(numerator, x, dtype, dtype)
+                # Compare the resulting integer coefficients.
+                left, right = (self._sorted(
+                    script, (flag, smt.not_(flag), smt.FALSE), (Value("Int64", smt.FALSE, n),) * 3,
+                ) for n in (lhs, rhs))
+                item = verify._finish_problem(script, {}, relation.family_mismatch(left, right, scalar), [])
+                proof = item.sufficient_proofs[0]
+                self.assertIsNotNone(proof.abstract_residual)
+                probe = next(verify.query_diagnostic_obligations(item, [proof.abstract_residual], SOLVER, 5000))
+                self.assertEqual(probe.status, "unsat" if change == "congruent" else "sat")
+                equal = change in {"congruent", "commute"}
+                result = self._compare(item, "unsat" if equal else "sat", (x,))
+                self.assertEqual(result.phase == "all_schedules", change == "congruent")
+                if not equal:
+                    self.assertEqual(result.values, {x.atom: 2})

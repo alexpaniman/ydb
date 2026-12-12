@@ -38,9 +38,21 @@ class MismatchBranch:
 
 @dataclass(frozen=True, slots=True)
 class ScheduleProof:
-    """Every check in one proof must be UNSAT. SAT never supplies a witness."""
+    """All checks must be UNSAT. Only then is the residual an exact cover.
+
+    An empty residual means the checks alone establish equality. SAT on
+    a check rejects the proof attempt and never supplies a witness.
+    """
 
     checks: tuple[MismatchBranch, ...]
+    residual: tuple[MismatchBranch, ...] = ()
+    # Optional overapproximation of the residual. Only UNSAT is conclusive.
+    abstract_residual: MismatchBranch | None = None
+
+    @property
+    def obligations(self) -> tuple[MismatchBranch, ...]:
+        optional = () if self.abstract_residual is None else (self.abstract_residual,)
+        return self.checks + optional + self.residual
 
     def __post_init__(self):
         if not self.checks:
