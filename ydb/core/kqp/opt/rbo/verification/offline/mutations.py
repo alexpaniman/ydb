@@ -138,10 +138,16 @@ def check(before, mutant, observation, rows, solver, timeout_ms):
     raw = evaluate(True)
     response = {"kind": mutant.kind, "node": mutant.node, "change": mutant.detail,
                 "verdict": primary, "explicit": raw}
-    witness = primary if primary["status"] == "COUNTEREXAMPLE" else raw
-    if witness["status"] == "COUNTEREXAMPLE":
-        replay = evaluate(True, witness["witness"])
+    # SAT may arrive before the deadline but the model may arrive too late.
+    # Replay the first available model. Never replace a failed replay with another.
+    for source in ("verdict", "explicit"):
+        candidate = response[source]
+        if candidate["status"] != "COUNTEREXAMPLE" or candidate.get("witness") is None:
+            continue
+        response["replay_source"] = source
+        replay = evaluate(True, candidate["witness"])
         response["replay"] = replay["status"]
+        break
     return response
 
 
@@ -258,11 +264,12 @@ def run_mutations(output, solver, *, root=None, rule=None, rows=2, per_kind=4, t
         expected = "EQUIVALENT" if mutant.kind == "equivalent" else "DETECTED"
         ok = _outcome(result) == expected
         if ok and expected == "DETECTED":
-            keys = [row["k"] for row in result["verdict"]["witness"]["items"]]
+            replayed = result[result["replay_source"]]
+            keys = [row["k"] for row in replayed["witness"]["items"]]
             result["concrete_difference"] = control_difference(mutant.kind, keys)
             ok &= result["concrete_difference"]
-        if mutant.kind == "error_timing":
-            ok &= result["verdict"].get("witness_error_side") == "before"
+            if mutant.kind == "error_timing":
+                ok &= replayed.get("witness_error_side") == "before"
         results.append({"input": label, "outcome": _outcome(result), "expected": expected, "ok": ok, **result})
     report = {"format": "ydb-rbo-mutations-v1", "row_bound": rows, "timeout_ms": timeout_ms,
               "verifier_sha256": source, "solver_sha256": solver_hash,
