@@ -1,18 +1,23 @@
 """Cross-check scalar invocation counts, values and producer coverage separately."""
 
 from dataclasses import replace
+from itertools import combinations, product
 import os
+import subprocess
 import unittest
 
 from native_adapter.scalar_demand import _search, find_demand_input
 from native_adapter.scalar_timing import verify_timing
-from rbo_verifier import guard_probe, verify
+from rbo_verifier import guard_probe, smt, verify
 from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, OuterBind, Plan, Project, Projection,
     ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table,
 )
 from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
+from rbo_verifier.relation import Database
+from rbo_verifier.scalar import Encoder
+from rbo_verifier.stages import Router
 
 
 SOLVER = os.environ.get("RBO_Z3")
@@ -79,7 +84,80 @@ def proves(left, right, bound=10**18, timing=None):
     return keyed_scalar_equivalent(ValidatedPlan(left), ValidatedPlan(right), bound, (left, right), timing=timing)
 
 
+def expected_failures(tables, *, domain, null_safe, gated, required_comparison):
+    """Count matching pairs of base rows directly, without joins or aggregates."""
+    def equal(a, b):
+        present_equal = smt.and_(smt.not_(a.is_null), smt.not_(b.is_null), smt.eq(a.value, b.value))
+        return smt.or_(present_equal, smt.and_(a.is_null, b.is_null)) if null_safe else present_equal
+
+    def probes(key, row):
+        z = row.cells["z"]
+        passes = smt.and_(smt.not_(z.is_null), smt.lt(z.value, smt.int_value(3))) if gated else smt.TRUE
+        return smt.and_(row.present, equal(key, row.cells["p"]), passes)
+
+    duplicates, matched = [], []
+    for first, second in combinations(tables["T"], 2):
+        key = first.cells["k"]
+        duplicate = smt.and_(first.present, second.present, equal(key, second.cells["k"]))
+        duplicates.append(duplicate)
+        used = smt.or_(*(probes(key, row) for row in tables["P"]))
+        matched.append(smt.and_(duplicate, used))
+
+    # Limiting the producer to probe keys rules out unused groups.
+    produced = smt.or_(*(matched if domain else duplicates))
+    error = smt.or_(*matched) if required_comparison else smt.FALSE
+    return error, smt.and_(produced, smt.not_(error))
+
+
 class KeyedScalarTests(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_error_and_exclusion_match_duplicate_base_rows(self):
+        # Three slots allow a bad group and an unrelated good group to coexist.
+        for domain, optional, gated, output in product((False, True), repeat=4):
+            if gated and output:
+                continue  # The test plan places the gate on a comparison.
+            for nullable, null_safe in ((False, False), (True, False), (True, True)):
+                with self.subTest(domain=domain, optional=optional, gated=gated, output=output,
+                                  nullable=nullable, null_safe=null_safe):
+                    self._check_guard(domain, optional, gated, output, nullable, null_safe)
+
+    def _check_guard(self, domain, optional, gated, output, nullable, null_safe):
+        gate = Expr("lt", (col("z"), Expr("literal", result_type="Int64", nullable=False, value=3)))
+        _, plan = pair(domain=domain, nullable=nullable, null_safe=null_safe,
+                       gate=gate if gated else None, output=output)
+        if optional:
+            probe, lookup = plan.tables
+            p, z = probe.columns
+            probe = replace(probe, columns=(p, replace(z, nullable=True)))
+            plan = replace(plan, tables=(probe, lookup))
+        script = smt.Script(10000)
+        db = Database(plan, 3, script, logical_key_compaction=True)
+        guards = []
+        result = verify._evaluate_boundary(
+            plan, ValidatedPlan(plan), db, Encoder(script), Router(script),
+            "after", guards, model_scalar_demand=True)
+        outcome, = result.outcomes
+        exclusion, = guards
+        self.assertEqual(outcome.enabled, smt.TRUE)
+        self.assertFalse(outcome.choices)
+        error, excluded = expected_failures(
+            db.witness, domain=domain, null_safe=null_safe, gated=gated,
+            required_comparison=not (optional or output))
+        script.assert_obligation(smt.or_(
+            smt.not_(smt.eq(outcome.error, error)),
+            smt.not_(smt.eq(exclusion.predicate, excluded)),
+        ))
+
+        def check(formula, expected):
+            answer = subprocess.run([SOLVER, "-in"], input=formula, text=True,
+                                    capture_output=True, timeout=15, check=True)
+            self.assertEqual(answer.stdout.strip(), expected, answer.stderr)
+
+        check(script.render(), "unsat")
+        # A proof from contradictory input constraints would pass the
+        # first check. Require an actual failing group in the same model.
+        check(script.render_branch(smt.or_(error, excluded)), "sat")
+
     def test_domain_reaches_every_group_including_null_keys(self):
         for options in ({}, {"output": True}, {"nullable": True}, {"nullable": True, "null_safe": True}):
             with self.subTest(**options):

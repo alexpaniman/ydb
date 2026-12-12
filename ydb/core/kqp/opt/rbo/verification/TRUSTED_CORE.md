@@ -1318,6 +1318,13 @@ unmatched groups still blocks a proof. A plain unlimited integer sort
 feeding only count or extrema through private copies or a lateral lookup
 can be omitted because those reductions observe only the bag.
 
+The [scalar error test](native_adapter/tests/test_keyed_scalar.py)
+derives the expected error and the remaining exclusion directly from
+pairs of base rows with equal keys. It checks both predicates with Z3
+on three symbolic rows per table. This permits an unused failing group
+beside a successful lookup. The test varies NULL matching, probe filters,
+the presence of a key domain and the use of the checked value.
+
 For `logical_keyed_scalar_congruence`, review the two obligations in
 [keyed_scalar.py](rbo_verifier/keyed_scalar.py) separately.
 
