@@ -118,8 +118,13 @@ def language_mismatch(
     equality: tuple[tuple[smt.Term, ...], ...],
     *,
     universal: bool,
+    aligned_observation: smt.Term | None = None,
 ) -> FamilyMismatch:
-    """A mismatch is an empty execution language or failure of either inclusion."""
+    """A mismatch is an empty execution language or failure of either inclusion.
+
+    An optional stronger predicate for one pair must imply full observation
+    equality. Only the sufficient schedule proof may use it.
+    """
     if len(left) * len(right) > MAX_OUTCOME_COMPARISONS:
         raise RelationError("outcome comparison exceeds the pair audit bound")
 
@@ -165,7 +170,7 @@ def language_mismatch(
     differs = MismatchBranch("some_schedule_pair_differs", smt.and_(enabled, smt.not_(same)))
     checks = (differs, *empty)
     if a.choices and b.choices:
-        matched = _matched_schedules(a, b, same)
+        matched = _matched_schedules(a, b, same if aligned_observation is None else aligned_observation)
         if not matched and same != smt.TRUE:
             matched = checks
         return FamilyMismatch(counterexample, branches, sufficient_proof=matched)
@@ -175,4 +180,5 @@ def language_mismatch(
     varying, fixed_empty = (a, empty[1]) if a.choices else (b, empty[0])
     failure = _candidate_failure(varying)
     sufficient = (failure, fixed_empty, differs) if failure is not None else ()
-    return FamilyMismatch(counterexample, branches, preferred_branches=checks, sufficient_proof=sufficient)
+    preferred = checks if same != smt.TRUE else None
+    return FamilyMismatch(counterexample, branches, preferred_branches=preferred, sufficient_proof=sufficient)

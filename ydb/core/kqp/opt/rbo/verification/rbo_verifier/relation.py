@@ -9,7 +9,7 @@ from math import factorial
 from typing import Callable, Iterator, Literal, Mapping, TypeAlias
 
 from . import aggregate as aggregate_kernel
-from . import decimal, floating, join as join_kernel, smt, sort_network, sort_strategy
+from . import decimal, floating, join as join_kernel, ordinal_proof, smt, sort_network, sort_strategy
 from . import window as window_kernel
 from .bounds import RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
 from .errors import RelationError, RowConstructionLimit
@@ -3282,33 +3282,6 @@ def sort_family(
     return _ordinal_sort_family(source, order, script, decision)
 
 
-def _sort_candidates(
-    rows: tuple[Row, ...],
-    order: tuple[SortOrder, ...],
-    choices: tuple[BoundedChoice, ...],
-) -> tuple[BoundedChoice, ...]:
-    """Suggest one tie-breaking order while all sort keys are still in scope.
-
-    Count present predecessors, breaking ties by input slot. Keep this
-    quadratic hint small. Even a bad guess must pass the full enabled
-    predicate before it can establish that an execution exists.
-    """
-    if not 3 <= len(choices) <= 16:
-        return choices
-    live = _live_row_indices(rows)
-    predecessors: dict[int, list[smt.Term]] = {i: [] for i in live}
-    for i, j in combinations(live, 2):
-        j_first = _row_less(rows[j], rows[i], order)
-        predecessors[i].append(smt.and_(rows[j].present, j_first))
-        predecessors[j].append(smt.and_(rows[i].present, smt.not_(j_first)))
-
-    def rank(i: int) -> smt.Term:
-        count = smt.add(*(smt.ite(p, smt.ONE, smt.ZERO) for p in predecessors[i]))
-        return smt.ite(rows[i].present, count, smt.ZERO)
-
-    return tuple(replace(choice, candidate=rank(i)) for i, choice in zip(live, choices, strict=True))
-
-
 def _ordinal_sort_family(
     source: RelationFamily,
     order: tuple[SortOrder, ...],
@@ -3329,7 +3302,9 @@ def _ordinal_sort_family(
             f"{decision}:ordinal",
             relation.rows,
         )
-        choices = _sort_candidates(relation.rows, order, choices)
+        choices = ordinal_proof.sort_candidates(
+            relation.rows, choices, lambda a, b: _row_less(a, b, order),
+        )
         outcomes.append(
             Outcome(
                 smt.and_(
@@ -5842,12 +5817,7 @@ def _relations_equal(
     )
 
 
-def _outcomes_equal(
-    left: Outcome,
-    right: Outcome,
-    scalar: ScalarEncoder,
-    ordered: bool,
-) -> smt.Term:
+def _same_observation(left: Outcome, right: Outcome, same_rows: smt.Term) -> smt.Term:
     """Compare the one observable status and, on success, the result relation."""
 
     return smt.or_(
@@ -5855,9 +5825,18 @@ def _outcomes_equal(
         smt.and_(
             smt.not_(left.error),
             smt.not_(right.error),
-            _relations_equal(left.relation, right.relation, scalar, ordered),
+            same_rows,
         ),
     )
+
+
+def _outcomes_equal(
+    left: Outcome,
+    right: Outcome,
+    scalar: ScalarEncoder,
+    ordered: bool,
+) -> smt.Term:
+    return _same_observation(left, right, _relations_equal(left.relation, right.relation, scalar, ordered))
 
 
 def _outcome_equal_matrix(
@@ -6156,7 +6135,16 @@ def _family_mismatch(
     left_to_right_equal: tuple[tuple[smt.Term, ...], ...],
 ) -> FamilyMismatch:
     universal = scalar.binary64 is not None
-    mismatch = language_mismatch(left.outcomes, right.outcomes, left_to_right_equal, universal=universal)
+    aligned = None
+    if ordered and not universal and len(left.outcomes) == len(right.outcomes) == 1:
+        a, b = left.outcomes[0], right.outcomes[0]
+        if a.choices and b.choices and all(c.candidate is not None for c in a.choices):
+            same_rows = ordinal_proof.aligned_sequences(a.relation, b.relation, scalar)
+            if same_rows is not None:
+                aligned = _same_observation(a, b, same_rows)
+    mismatch = language_mismatch(
+        left.outcomes, right.outcomes, left_to_right_equal, universal=universal, aligned_observation=aligned,
+    )
     if universal or mismatch.preferred_branches:
         return mismatch
     preferred = _preferred_keyed_mismatch_branches(left, right, scalar, ordered)
