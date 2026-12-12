@@ -188,16 +188,41 @@ def _simple_input(nodes, root):
     return True
 
 
-def _sample_bound(before, bound, repeated):
-    if not repeated:
-        return min(3, bound) if isinstance(bound, int) else replace(bound, default=min(3, bound.default))
-    # For equal-key groups, let the left input supply five members and
-    # try a single matching row on the right. This also keeps independent
-    # EXISTS lookups small. A miss always falls back to the full problem.
-    sample = TableRowBounds(min(5, bound), {}) if isinstance(bound, int) else replace(bound, default=min(5, bound.default))
+def _left_argument_table(before, target):
+    """Can the leftmost scan supply the different values in a global AVG?"""
+    if target["keys"]:
+        return None
+    nodes = before.plan.node_map()
+    node, name = nodes[target["input"]], target["argument"]
+    while isinstance(node, (Project, Filter, Join)):
+        if isinstance(node, Project):
+            aliases = {p.output: p.expression.column for p in node.columns if p.expression.kind == "column"}
+            if name not in aliases:
+                return None
+            name = aliases[name]
+        node = nodes[node.left if isinstance(node, Join) else node.input]
+    if isinstance(node, Scan) and any(c.output == name for c in node.columns):
+        return before.table_map()[node.table].derived_from or node.table
+    return None
+
+
+def _sample_bound(before, bound, target):
+    """Try a small histogram. This restriction can only produce a diagnostic."""
+    repeated = target["argument"] in target["keys"]
+    maximum = 5 if repeated else 3
+    sample = (TableRowBounds(min(maximum, bound), {}) if isinstance(bound, int)
+              else replace(bound, default=min(maximum, bound.default)))
+    source = _left_argument_table(before, target)
+    tables = before.table_map()
+    if not repeated and (source is None or table_rows(sample, tables[source]) < 3):
+        # With two available rows we may need duplicates from another
+        # table to obtain four contributors. Keep every possible partner.
+        return sample
+    # Seek three contributions (or five repeated values)
+    # on the left with one matching row per independent right-hand table.
+    # A miss always falls back to verification at the original bound.
     nodes = before.plan.node_map()
     caps = dict(sample.caps)
-    tables = before.table_map()
     for node in nodes.values():
         if isinstance(node, Join) and node.kind in {"cross", "inner"}:
             right = nodes[node.right]
@@ -205,7 +230,8 @@ def _sample_bound(before, bound, repeated):
                 right = nodes[right.input]
             if isinstance(right, Scan):
                 name = tables[right.table].derived_from or right.table
-                caps[name] = min(1, caps.get(name, sample.default))
+                if name != source:
+                    caps[name] = min(1, caps.get(name, sample.default))
     return replace(sample, caps=caps)
 
 
@@ -234,7 +260,7 @@ def prepare(before, after, observation, bound, timeout_ms):
         return None
 
     repeated = target["argument"] in target["keys"]
-    sample = _sample_bound(before, bound, repeated)
+    sample = _sample_bound(before, bound, target)
     script = smt.Script(timeout_ms)
     database = Database(before, sample, script, logical_key_compaction=True)
     # Keep the abstract binary64 kernel disabled for this prefix. In
