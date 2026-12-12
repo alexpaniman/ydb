@@ -431,6 +431,17 @@ def load_native_pair(before, after, observation, native_loader, observation_load
             loader = observation_loader if role == "observation" and observation_loader else native_loader
             snapshots[path] = loader(path)
         digests[role] = snapshots[path][1]
+    # A whole-partition window can become a join that the ordinary decoder
+    # already understands. Obtain the same proof representation on both sides
+    # and pin any second reading to the bytes from the first.
+    if isinstance(snapshots[before][0], NativeWindowProgram) != isinstance(snapshots[after][0], NativeWindowProgram):
+        other = after if isinstance(snapshots[before][0], NativeWindowProgram) else before
+        if not isinstance(snapshots[other][0], NativeContextBoundary):
+            program, digest = native_loader(other, window_program=True)
+            if digest != snapshots[other][1]:
+                raise SnapshotError("native plan bytes changed while reading window pipeline")
+            if program is not None:
+                snapshots[other] = program, digest
     definition = None
     if observation is not None:
         definition = snapshots[before if digests["before"] == digests["observation"] else observation][0]

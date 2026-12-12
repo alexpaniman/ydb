@@ -455,6 +455,9 @@ class Lowerer:
             else:
                 pending.extend(args)
 
+    def checked_unwrap_type(self, dtype):
+        return dtype in STRING_TYPES or dtype in INTEGER_TYPES or decimal.is_type(dtype)
+
     def expression(self, root, scope, consumer=None, projection=None):
         node, argument, body = self.lambda_body(root)
         annotated = struct_type(argument["type"], self.carriers, self.repeated_keys) if argument["type"] is not None else dict(scope)
@@ -512,7 +515,7 @@ class Lowerer:
             require(len(expression["children"]) in (1, 2), "Unwrap requires a value and optional literal message")
             value = self.scalar(expression["children"][0], argument["id"], scope)
             require(value.expression["kind"] == "column" and value.nullable
-                    and (value.type in STRING_TYPES or value.type in INTEGER_TYPES or decimal.is_type(value.type)),
+                    and self.checked_unwrap_type(value.type),
                     "expected direct nullable text, integer or Decimal for checked Unwrap")
             if len(expression["children"]) == 2:
                 message = self.scalar(expression["children"][1], argument["id"], scope)

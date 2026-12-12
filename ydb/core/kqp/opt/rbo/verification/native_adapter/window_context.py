@@ -1,4 +1,4 @@
-"""An occurrence-preserving proof for unary logical window pipelines.
+"""An occurrence-preserving proof for logical window pipelines.
 
 On each stored row, retain the origin of each value used by a kernel or the
 result. A pure projection can add or forget names without changing occurrences.
@@ -11,12 +11,13 @@ value and none can reach row evaluation, SMT, or witness construction.
 """
 
 from rbo_verifier.ir import Column, NativeWindowProgram, ResultObservation, parse_catalog
-from rbo_verifier.types import INTEGER_TYPES, is_decimal_type, sum_result_type
+from rbo_verifier.types import INTEGER_TYPES, is_ordered_type
 
 from .archive import array, keys, require, string
 from .lower import Lowerer
 from .relational import window_specification
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar
+from .window_partition import joined_partition, result_type as reduction_type, whole_window
 
 
 def _order(items, inputs):
@@ -25,7 +26,16 @@ def _order(items, inputs):
     return tuple((inputs[k["column"]], k["ascending"], k["nulls_first"]) for k in items)
 
 
-def _kernel(item, source, result_type):
+def _can_be_empty(frame):
+    # Mirror TWindowFrame::IsNeverEmpty. Offsets of zero still include
+    # the current row on the corresponding side.
+    return (frame["begin"] == "UnboundedFollowing"
+            or frame["begin"] == "Following" and frame["begin_value"] > 0
+            or frame["end"] == "UnboundedPreceding"
+            or frame["end"] == "Preceding" and frame["end_value"] > 0)
+
+
+def _kernel(item, source, result_type, frame):
     """Admit only captured signatures where the argument list is complete."""
     keys(item, {"output", "kind", "function", "arguments"})
     args = tuple(string(i) for i in array(item["arguments"]))
@@ -35,19 +45,9 @@ def _kernel(item, source, result_type):
         expected = ("Uint64", False)
     else:
         require(item["kind"] == "Aggregate" and len(args) == 1, "unsupported window function")
-        dtype, nullable = source[args[0]]
-        if name == "count":
-            expected = ("Uint64", False)
-        elif name == "sum" and dtype == "Interval":
-            expected = ("Interval", True)
-        else:
-            require(name in {"min", "max", "sum", "avg"}, "unsupported window aggregate")
-            require(dtype in INTEGER_TYPES or is_decimal_type(dtype), "unsupported window argument")
-            if name == "avg" and dtype in INTEGER_TYPES:
-                dtype = "Double"
-            elif name == "sum":
-                dtype = sum_result_type(dtype)
-            expected = (dtype, nullable)
+        expected = reduction_type(name, source[args[0]])
+        if name != "count" and _can_be_empty(frame):
+            expected = expected[0], True
     require(expected == result_type, "window result annotation differs from signature")
     return args
 
@@ -63,6 +63,7 @@ def _expression(expr, inputs):
     kind = expr["kind"]
     if kind == "column":
         return inputs[expr["column"]]
+
     # Keep references to earlier projections atomic. Expanding a chain of
     # x = x + x into an expression tree would make comparison exponential.
     def operand(child):
@@ -84,8 +85,14 @@ def _expression(expr, inputs):
 def _project(node, inputs):
     outputs = {}
     for item in node["columns"]:
-        keys(item, {"output", "expression"})  # In particular, no error guards.
-        outputs[item["output"]] = _expression(item["expression"], inputs)
+        value = _expression(item["expression"], inputs)
+        if item.get("error_on_null"):
+            keys(item, {"output", "expression", "error_on_null", "require_total"})
+            require(item["require_total"] is True and value[0] == "present", "unproved window Unwrap")
+            value = value[1]
+        else:
+            keys(item, {"output", "expression"})
+        outputs[item["output"]] = value
     return outputs
 
 
@@ -93,6 +100,8 @@ def _aggregate(node, inputs, source, schema):
     require(node["phase"] == "undefined" and node["keys"] and not node["distinct_all"],
             "expected complete grouped aggregation")
     outputs = {key: inputs[key] for key in node["keys"]}
+    require(len(outputs) == len(node["keys"]) and all(source[k][0] in INTEGER_TYPES and source[k] == schema[k]
+            for k in outputs), "expected independent integer grouping keys")
     group = tuple(outputs.values())
     sums = {}
     for item in node["aggregates"]:
@@ -113,6 +122,15 @@ class _Reader(Lowerer):
     def __init__(self, archive):
         super().__init__(archive, {**DEFAULT_SCALAR_HANDLERS, "Abs": _absolute})
 
+    def join(self, node, left, right):
+        join = super().join(node, left, right)
+        # A logical cross product has no preferred side. CBO can put
+        # the single global aggregate on the left.
+        if (join["kind"] == "cross" and self.nodes[join["left"]]["op"] == "aggregate"
+                and self.nodes[join["right"]]["op"] != "aggregate"):
+            join["left"], join["right"] = join["right"], join["left"]
+        return join
+
     def analytical(self, node, sources, schema):
         if node["kind"] != "Window":
             return super().analytical(node, sources, schema)
@@ -124,7 +142,7 @@ class _Reader(Lowerer):
         for item in functions:
             out = string(item["output"])
             require(out not in source and out not in outputs, "window needs fresh outputs")
-            args = _kernel(item, source, schema[out])
+            args = _kernel(item, source, schema[out], frame)
             if schema[out][0] == "Double":
                 self.uses_binary64 = True
             outputs[out] = item["kind"], item["function"], args, schema[out]
@@ -132,58 +150,87 @@ class _Reader(Lowerer):
         return {"op": "window", "input": node["children"][0], "frame": tuple(sorted(frame.items())),
                 "partition": partition, "functions": outputs}
 
+    def checked_unwrap_type(self, dtype):
+        return dtype == "Double" or super().checked_unwrap_type(dtype)
+
     def program(self):
         require(self.raw["logical_complete"] and not self.raw["subplans"] and not self.raw.get("unordered_result"),
                 "expected complete ordered logical query")
-        kinds = [op["kind"] for op in self.archive.operators.values()]
-        require("Window" in kinds and set(kinds) <= {"Root", "Read", "Map", "Window", "Aggregate", "Sort"},
-                "expected a unary window pipeline")
+        kinds = {op["kind"] for op in self.archive.operators.values()}
+        require(kinds <= {"Root", "Read", "Map", "Window", "Aggregate", "Sort", "Replicate", "Join", "CBOTree"},
+                "unsupported window pipeline operator")
         self.prepare()
         output = self.operator(self.raw["root"])
-        require(self.reachable == self.archive.operators.keys() == self.nodes.keys(), "incomplete unary pipeline")
-        trace, values = [], {}
-        previous = None
-        sorted_result = False
-        for node in self.nodes.values():
-            require(node.get("input") == previous, "expected a linear pipeline")
-            schema = self.schemas[node["id"]]
-            op = node["op"]
-            if op == "scan":
-                require(not trace and node["pushed_limit"] is None and "predicate" not in node, "expected full scan")
-                trace.append(("scan", node["table"], node["storage"]))
-                values = {c["output"]: ("stored", c["source"], schema[c["output"]]) for c in node["columns"]}
-            elif op == "project":
-                values = _project(node, values)
-            elif op == "aggregate":
-                require(len(trace) == 1, "expected one initial aggregate")
-                step, values = _aggregate(node, values, self.schemas[previous], schema)
-                trace.append(step)
-            elif op == "window":
-                require(not sorted_result, "window after terminal sort")
-                partition = tuple(values[k] for k in node["partition"])
-                order = _order(self.archive.operators[node["id"]]["fields"]["order"], values)
-                calls = tuple((kind, name, tuple(values[arg] for arg in args), dtype)
-                              for kind, name, args, dtype in node["functions"].values())
-                trace.append(("window", node["frame"], partition, order, calls))
-                for i, out in enumerate(node["functions"]):
-                    values[out] = ("output", len(trace), i)
-            else:
-                require(op == "sort" and not sorted_result and node["phase"] == "undefined"
-                        and node["order"] and node["limit"] is None, "expected one complete terminal sort")
-                trace.append(("sort", _order(self.archive.operators[node["id"]]["fields"]["order"], values)))
-                sorted_result = True
-            require(values.keys() == schema.keys(), "pipeline schema mismatch")
-            previous = node["id"]
-        require(sorted_result, "missing terminal sort")
-        trace.append(("result", tuple(values.items())))
+        require(all(dtype != "Void" for dtype, nullable in output.values()), "Void cannot be a result column")
+        require(self.reachable == self.archive.operators.keys() == self.nodes.keys(), "incomplete window pipeline")
+        pipelines = {}
+        # The right input of a join is checked together with its consumer.
+        # It cannot independently supply rows to any other operation.
+        groups = {node["right"] for node in self.nodes.values() if node["op"] == "join"}
+        for ident, node in self.nodes.items():
+            if ident in groups:
+                require(node["op"] == "aggregate", "expected a grouped input")
+                continue
+            steps, values = self._step(node, pipelines)
+            require(values.keys() == self.schemas[ident].keys(), "pipeline schema mismatch")
+            pipelines[ident] = steps, values
+        steps, values = pipelines[self.raw["root"]]
+        require(isinstance(steps[-1], tuple) and steps[-1][0] == "sort", "missing terminal sort")
         interface = ResultObservation(parse_catalog(self.raw["catalog"]), tuple(Column(k, *t) for k, t in output.items()),
                                       True, {}, self.semantic_mode())
-        return NativeWindowProgram(interface, tuple(trace))
+        return NativeWindowProgram(interface, (*steps, ("result", tuple(values.items()))))
+
+    def _step(self, node, pipelines):
+        op = node["op"]
+        schema = self.schemas[node["id"]]
+        if op == "scan":
+            require(node["pushed_limit"] is None and "predicate" not in node, "expected full scan")
+            values = {c["output"]: ("stored", c["source"], schema[c["output"]]) for c in node["columns"]}
+            return (("scan", node["table"], node["storage"]),), values
+        if op == "join":
+            return joined_partition(self, node, pipelines)
+        steps, values = pipelines[node["input"]]
+        if op == "project":
+            return steps, _project(node, values)
+        require(not isinstance(steps[-1], tuple) or steps[-1][0] != "sort", "operation after terminal sort")
+        source = self.schemas[node["input"]]
+        if op == "aggregate":
+            require(len(steps) == 1, "expected one initial aggregate")
+            step, outputs = _aggregate(node, values, source, schema)
+            return (*steps, step), outputs
+        native_order = self.archive.operators[node["id"]]["fields"]["order"]
+        require(all(source[key["column"]][0] == "Double" or is_ordered_type(source[key["column"]][0])
+                    for key in native_order), "unsupported ordering key")
+        order = _order(native_order, values)
+        if op == "window":
+            return _window(node, source, values, steps, order)
+        require(op == "sort" and node["phase"] == "undefined" and order and node["limit"] is None,
+                "expected one complete terminal sort")
+        return (*steps, ("sort", order)), values
+
+
+def _window(node, source, inputs, steps, order):
+    values = dict(inputs)
+    reduction = whole_window(node, source, inputs, steps, order)
+    if reduction is not None:
+        step, outputs = reduction
+        steps = (*steps, step)
+        values.update(outputs)
+    partition = tuple(inputs[k] for k in node["partition"])
+    calls = {}
+    for out, (kind, name, args, dtype) in node["functions"].items():
+        if out not in values:
+            calls[out] = kind, name, tuple(inputs[arg] for arg in args), dtype
+    if calls:
+        steps = (*steps, ("window", node["frame"], partition, order, tuple(calls.values())))
+        for i, out in enumerate(calls):
+            values[out] = ("output", len(steps), i)
+    return steps, values
 
 
 def read_program(archive):
     """Keep the original row decoder's diagnostic if this proof does not apply."""
-    if not any(node["kind"] == "Window" for node in archive.operators.values()):
+    if not any(node["kind"] in {"Window", "Join"} for node in archive.operators.values()):
         return None
     try:
         return _Reader(archive).program()
