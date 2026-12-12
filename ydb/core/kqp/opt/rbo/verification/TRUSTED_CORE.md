@@ -124,6 +124,7 @@ checks that both forms agree even when choices constrain each other.
 | Count predecessors for a visible slice | [Terminal ordering](rbo_verifier/terminal_order.py) traces aliases and composes half-open intervals. Under a binding slice, every result column must be an order key. Then swapping ties preserves the observed rows. | [Vary duplicates, NULLs, holes, direction and offsets](ut/test_terminal_order.py). A hidden payload must keep the original tie choices. |
 | Discard an inner sort | [Scalar rules](rbo_verifier/logical_scalar.py) require a complete integer sort on a private path to an order-insensitive consumer. Scalarization observes zero, one or too many rows. | [Insert a LIMIT or a TopSort](ut/test_subplans.py). |
 | Remove a dependent join domain | [The lookup proof](rbo_verifier/dependent_domain.py) traces every probe field to the same input row that supplies the distinct keys. Each right-hand group or window must retain those keys. The full algebra must discharge guards even for extra keys. | [Drop DISTINCT, change the probe, mix groups or expose another consumer](ut/test_dependent_domain.py). |
+| Carry lateral parameters through a join | [Lateral expansion](rbo_verifier/lateral_expansion.py) requires a left input occurrence for every output and a repeatable, total right input independent of the invocation. | [Introduce an unmatched right row or a failing count check](ut/test_lateral_expansion.py). |
 | Reconstruct DISTINCT | [Split aggregates](#logical-aggregates-split-across-union-all) require exactly the group keys and argument in the deduplication. Retain groups with only NULL arguments. Other arms keep their own multiplicities. | [Add a grouping key, unwrap an optional result or exceed the Decimal accumulator bound](ut/test_logical_congruence.py). |
 | Report a mandatory scalar error | A checked lookup must fail in every successful execution of the demanded probe. An unused failing group can remain timing-dependent. | [Remove the probe or change its filter](native_adapter/tests/test_scalar_demand.py). |
 | Inline a scalar by key | [Compare both bags](rbo_verifier/keyed_scalar.py) of successful results and of counts before any consumer filter. An unconditional proof must cover every produced group. | [Remove the domain, skip a NULL key or count the nullable payload](native_adapter/tests/test_keyed_scalar.py). |
@@ -1503,6 +1504,24 @@ for the transformations, [shared premises](rbo_verifier/subquery_rules.py)
 for the consumer and alias checks and [subquery congruence](rbo_verifier/subquery_congruence.py)
 for the final comparison.
 
+An inner, left, cross, left semi or left anti join can occur on this
+path. Every output descends from a left row and keeps the parameters of
+that invocation. A right-only output would have no such row. The right
+input must be closed and repeatable. For a grouped or checked right
+input the verifier also checks totality at the requested bound, even if
+the outer input could be empty. A nested domain can depend on the outer
+parameters. The [domain proof](rbo_verifier/dependent_domain.py) first
+checks the local substitution, then expands the enclosing invocation and
+checks the resulting input again.
+
+Inside a lateral filter a positive `IN` or `EXISTS` conjunct can become
+a left semijoin. The filter keeps a row exactly when an eligible match
+exists. Duplicate matches cannot multiply that row. For `IN`, a NULL
+needle or a NULL member cannot supply a TRUE comparison. The rule keeps
+all other conjuncts and requires total predicates. It excludes negation,
+disjunction and projected Boolean values, where distinguishing FALSE
+from UNKNOWN could matter.
+
 For a literal LIMIT with optional OFFSET inside a dependent join, a
 complete outer key lets the verifier number rows separately for each
 invocation. A full integral sort supplies the same keys, directions and
@@ -1713,8 +1732,8 @@ UNION ALL of projected partial aggregates feeding a final aggregate.
 The arms must group the same input bag by the same fields. They can read
 a shared producer through direct aliases. They can also use private full
 scans of the same table and storage kind after shared subtree expansion.
-In that case the verifier keeps one projection and traces each other
-projection back to stored column names. A Void marker for COUNT(*) must
+In that case the verifier keeps one scan and its optional projection,
+then traces each other arm back to stored column names. A Void marker for COUNT(*) must
 match a Void marker. A filter, a scan limit or a missing field prevents
 this substitution.
 
@@ -1726,10 +1745,14 @@ SUM, MIN and MAX return NULL. Integer SUM uses the same fixed-width
 addition. Only the arm with this grouping becomes DISTINCT, so a separate
 ordinary COUNT still counts every input occurrence.
 
-The split proof also admits Decimal AVG in this shape when intermediate
-and final states match. It checks the sum and count bounds on the full
-input before deduplication. The rule excludes integral AVG because
-changing the reduction order can change its binary64 result.
+For AVG the intermediate and final states must match. Decimal AVG needs
+sum and count headroom on the full input before deduplication. Integral
+AVG needs a stable binary64 mean. The [input checks](rbo_verifier/aggregate_inputs.py)
+recognize a single reduction over exactly the group keys and argument.
+This permits a bound of one copy per source integer. Two different
+integers that round to the same Double still count twice. For integers
+in [0, 100000000], even the sum of all possible distinct values fits in
+53 bits, so every partial sum is exact regardless of the raw row count.
 
 For each final output, exactly one arm supplies a partial and the others
 supply NULL. Every partial must be consumed exactly once. SUM of partial
@@ -1752,11 +1775,11 @@ The optional AVG input proof names groups at the original before-side
 aggregate, including the input to an intermediate aggregate. It requires
 a stable final mean for the entire multiset of leaves with each key.
 The matching arm preserves those keys and the argument through direct
-aliases. An integral AVG must keep the original argument multiplicities.
-Consequently the premise applies to the reconstructed AVG and transfers to the
-other plan only on a matching input bag, keys, argument and type. CSV
-checks ignore unused Void markers while requiring every key, predicate
-and AVG argument to be accounted for.
+aliases. The premise transfers to the other plan only on a matching
+input bag, keys, argument, type, function and DISTINCT flag. The
+[CSV check](native_adapter/moment_csv.py) builds separate histograms
+for ordinary and DISTINCT averages on the same field. It ignores unused
+Void markers while accounting for every key, predicate and AVG argument.
 
 For a narrow integer type with maximum magnitude M, let B = ⌊2⁵³ / M⌋.
 Every proper subtree of an addition tree on B + 1 leaves sums exactly.
