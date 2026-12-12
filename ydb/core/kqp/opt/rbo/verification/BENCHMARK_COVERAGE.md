@@ -55,7 +55,8 @@ The expected exit code from `offline run` is 1 because three cases differ
 and some are inconclusive. The checker returns 0 for an exact match.
 Use `--baseline current` for the latest verifier. For historical replay,
 the default `--baseline v1` requires all eleven original gaps to stay
-inconclusive. It reports the three newly proved Q58 stages as differences.
+inconclusive. It reports five new proofs as differences, one each for
+TPC-DS Q6 and Q14 and three for Q58.
 It accepts one complete run or disjoint runs covering the full set with
 the same settings, verifier, Python and solver. It checks case identities,
 the original observation and both plan hashes, bounds and verdicts. Every
@@ -74,30 +75,38 @@ with either baseline and needs no running YDB.
 
 ### Current results
 
-The two-row replay on the same 886 captures decided 878 cases. It retained
-all three counterexamples and added three structural proofs for TPC-DS Q58.
-Its scalar lookups are demanded inside the IN sets even on empty sales
+The two-row replay on the same 886 captures decided 880 cases. It retained
+all three counterexamples. All 877 proofs used structural methods. Since
+v1, two [checked filter proofs](#checked-scalar-filters) closed stages in
+TPC-DS Q6 and Q14, and three membership proofs closed stages in Q58.
+Q58's scalar lookups are demanded inside the IN sets even on empty sales
 tables. The [membership proof](TRUSTED_CORE.md) compares when both plans
-fail and separately checks successful results. The seven remaining scalar
+fail and separately checks successful results. The five remaining scalar
 obligations are in Q6, Q14's second result and Q54. Q17 still needs a
 proof that accounts for integral AVG and sample deviation rounding.
 
 | Per-table bound | Stage proofs | Counterexamples | Inconclusive or unsupported |
 |---|---:|---:|---:|
-| 2 | 875 | 3 | 8 |
-| 3 | 867 | 3 | 16 |
-| 10 | 861 | 3 | 22 |
-| One million | 860 | 3 | 23 |
-| 10¹⁸ | 847 | 3 | 36 |
+| 2 | 877 | 3 | 6 |
+| 3 | 869 | 3 | 14 |
+| 10 | 863 | 3 | 20 |
+| One million | 862 | 3 | 21 |
+| 10¹⁸ | 849 | 3 | 34 |
 
-For the intermediate bounds we reused the 847 proofs at 10¹⁸ and the
+| Suite | Captured stages | Proved at two rows | Proved at one million | Proved at 10¹⁸ |
+|---|---:|---:|---:|---:|
+| TPC-H | 120 | 120 | 120 | 120 |
+| ClickBench | 117 | 117 | 117 | 115 |
+| TPC-DS | 649 | 640 | 625 | 614 |
+
+For the intermediate bounds we reused the 849 proofs at 10¹⁸ and the
 three replayed two-row witnesses. The verifier checked the remaining
-36 pairs directly and cross-checked the eleven large-bound proofs added
+34 pairs directly and cross-checked the thirteen large-bound proofs added
 since `aa961a36af2` at each bound. These runs allowed 60 seconds each
 for construction and solving, 240 seconds wall time and scalar witness
 search. At three rows, nine cases reached integral AVG rounding exclusions
-and seven reached scalar cardinality guards. At ten rows there were ten
-AVG exclusions, five scalar guards, three construction timeouts and four
+and five reached scalar cardinality guards. At ten rows there were ten
+AVG exclusions, three scalar guards, three construction timeouts and four
 unsupported model sizes.
 
 Q58 also proves from Initial to the last logical plan, without a calendar
@@ -114,18 +123,34 @@ The sum of medians for seven controls changed by less than one percent
 at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
 with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
 
+### Checked scalar filters
+
+Verifier `584642d1498` adds [a proof for checked scalar filters](TRUSTED_CORE.md).
+In logical rewrites I for Q6, the leading equality moves across a left
+join that preserves every probe row. In IN/EXISTS inlining for Q14's
+second result, the leading IN is two-valued. Its semijoin selects
+exactly the rows reaching the checked equality. Both stages now prove
+through 10¹⁸ rows per table. The different rewrites at filter pushdown
+still have replayable witnesses. Whole-query verdicts stayed the same.
+
+At two rows, independent SMT checks used two reference encodings on the
+captured bags below matching terminal sorts. One raised an error on a
+second lookup row at the producer. The other invoked the scalar only at
+the comparison, after the leading membership test where present. Both
+encodings proved both rewrites. Removing one check on the after side
+gave a counterexample in all four controls.
+
+In four alternating fresh processes per revision on one CPU, the median
+two-row time changed from 0.97 to 0.92 seconds for Q6 and from 1.93 to
+1.83 seconds for Q14. These times include startup. The earlier revision
+`f7fbafceac8` returned UNKNOWN for both.
+
 ### Shared inputs and repeated scans
 
-At `60909b51ac7` all 875 two-row stage proofs use structural methods.
+At `60909b51ac7` all 875 two-row stage proofs used structural methods.
 The frozen v1 run used the general SMT row model for 34 of its 872
 proofs. Z3 still checks the three error witnesses and the verifier can
 fall back to the row model for new rewrites.
-
-| Suite | Captured stages | Proved at two rows | Proved at one million | Proved at 10¹⁸ |
-|---|---:|---:|---:|---:|
-| TPC-H | 120 | 120 | 120 | 120 |
-| ClickBench | 117 | 117 | 117 | 115 |
-| TPC-DS | 649 | 638 | 623 | 612 |
 
 ClickBench Q10 expands a shared input into two scans with different
 column names. The [split aggregate proof](TRUSTED_CORE.md#logical-aggregates-split-across-union-all)
@@ -245,12 +270,19 @@ python3 -m offline run "$corpus" --solver "$solver" --output q28-ten-rows \
 
 The current two-row check requires `witness_error_side: before` on all
 three counterexamples. It also requires a proof of agreement on inputs
-outside all model exclusions for the seven open scalar comparisons.
-Six use `logical_guarded_congruence`. Q6 scalar inlining uses SMT. The
+outside all model exclusions for the five open scalar comparisons.
+Four use `logical_guarded_congruence`. Q6 scalar inlining uses SMT. The
 same restricted result holds for the three affected whole logical
 result slots. These checks leave the overall verdicts at `UNKNOWN`.
 The open question is which plans must evaluate a scalar when its lookup
 returns multiple rows. Q17 has a separate numerical obligation.
+
+| TPC-DS query | Open stages at two rows |
+|---|---|
+| Q6 | Inline scalar subplans |
+| Q14, second result | Inline scalar subplans, Logical rewrites I |
+| Q54 | Inline scalar subplans, Logical rewrites I |
+| Q17 | Push filters before inlining |
 
 The verifier now checks for an error on just one side before comparing
 successful results on eligible singleton plans. A restricted proof also
