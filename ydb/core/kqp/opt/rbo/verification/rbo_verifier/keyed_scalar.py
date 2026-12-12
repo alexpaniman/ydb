@@ -1,0 +1,260 @@
+"""Two independent obligations for a correlated scalar and its grouped lookup.
+
+For each probe, the lookup's value on success is NULL (no match) or
+MIN of its sole row. Compare complete bags with this substitution. Separately
+compare the bags of counts *before* any consumer filter. Equality of those
+bags implies agreement on whether any count exceeds one. A producer may
+also check unprobed groups. A timing-independent proof therefore needs a
+domain inclusion proof on each checked side.
+"""
+
+from dataclasses import dataclass, replace
+
+from .analysis import ValidatedPlan
+from .dependent_domain import _domain_keys, proves_domain_elimination
+from .ir import (
+    Aggregate, AggregateTrait, Expr, Filter, Join, OuterBind, Project, Projection, ScalarSubplan, Scan,
+    SnapshotError, _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, plan_node_inputs,
+)
+from .lateral_expansion import expand_lateral_joins, scalar_invocations
+from .logical_congruence import input_cardinality_bound, proven_observation
+from .logical_scalar import _plain_projection, comparison_probe, unordered_inputs
+from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
+from .subquery_rules import bag_consumer, copy_column, fresh_names, subquery_form
+from .types import INTEGER_TYPES
+
+
+_TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+
+@dataclass(frozen=True)
+class GroupedProbe:
+    join: Join
+    consumer: str
+    count: str
+    required: bool
+
+
+def grouped_probe(validated, checked, column):
+    """Recognize one use, at a comparison or directly in the returned row."""
+    plan = validated.snapshot.plan
+    nodes = plan.node_map()
+    count = column.require_at_most_one
+    if (plan.subplans or checked.logical_window or copy_column(count, count) not in checked.columns
+            or sum(checked.id in plan_node_inputs(n) for n in plan.nodes) != 1):
+        return None
+    current = nodes[plan.root]
+    visible = set(plan.output)
+    consumer = None
+    while _plain_projection(current):
+        visible = {c.expression.column for c in current.columns if c.output in visible and c.expression.kind == "column"}
+        consumer = current.id
+        current = nodes[current.input]
+    test = current if isinstance(current, Filter) else None
+    join = nodes[test.input] if test else current
+    if (not isinstance(join, Join) or join.kind != "left" or join.right != checked.id
+            or not join.keys or join.predicate != _TRUE):
+        return None
+    if test is None:
+        return GroupedProbe(join, consumer or join.id, count, True) if column.output in visible else None
+    probe = comparison_probe(test.predicate, column.output, validated.schemas[join.left])
+    if probe is None:
+        return None
+    return GroupedProbe(join, test.id, count, not probe.nullable)
+
+
+def _all_groups_probed(validated, join):
+    """Every attachment key must come unchanged from the very same probe.
+
+    A filter can drop keys, and GROUP BY can coalesce duplicates. Neither
+    can invent a retained key. An ordinary equality must never lose NULL.
+    """
+    nodes, schemas = validated.snapshot.plan.node_map(), validated.schemas
+    if not _closed_probe_input(join.left, nodes, {}):
+        return False
+    for key in join.keys:
+        field = schemas[join.left][key.left]
+        if field.type not in INTEGER_TYPES or (field.nullable and not key.equal_nulls):
+            return False
+    fields = [k.right for k in join.keys]
+    node = nodes[join.right]
+    while isinstance(node, (Project, Filter, Aggregate)):
+        if isinstance(node, Project):
+            copies = {c.output: c.expression.column for c in node.columns if c.expression.kind == "column"}
+            if any(k not in copies for k in fields):
+                return False
+            fields = [copies[k] for k in fields]
+        if isinstance(node, Aggregate) and not set(fields).issubset(node.keys):
+            return False
+        node = nodes[node.input]
+    if not isinstance(node, Join) or node.kind != "cross":
+        return False
+    matched = _domain_keys(join, node, nodes, schemas)
+    if matched is None:
+        return False
+    domain, probe = matched
+    return all(k in domain and domain[k] == probe[j.left] for k, j in zip(fields, join.keys))
+
+
+@dataclass(frozen=True)
+class _Obligations:
+    values: ValidatedPlan
+    counts: ValidatedPlan
+
+
+def _obligations(form, join, group, count, bound, *, producer=False):
+    """Admit only repeatable, total bag operators apart from this one check."""
+    snapshot = form.snapshot
+    for node in snapshot.plan.nodes:
+        if isinstance(node, Scan):
+            if node.pushed_limit is not None or (node.predicate and not _total_probe_expression(node.predicate)):
+                return None
+        elif isinstance(node, Aggregate):
+            if (not node.keys or node.phase != "undefined" or node.distinct_all
+                    or (node != group and node.aggregates)):
+                return None
+        elif not isinstance(node, (Filter, Project, Join)) or not bag_consumer(node):
+            return None
+    maximum = input_cardinality_bound(snapshot, group.input, bound, form.schemas, group_columns=group.keys)
+    if maximum is None or maximum >= 2**64:
+        return None
+    root = group.id if producer else join.id
+    counts = _subtree(snapshot, snapshot.plan.node_map(), root, (count,))
+    return _Obligations(form, ValidatedPlan(counts))
+
+
+def _implied_gate(validated, nodes, sub, consumer):
+    """May we skip the scalar on rows rejected by an earlier conjunct?
+
+    Only if a single body row already implies the gate. In particular a
+    strict equality makes both arguments non-NULL and allows substituting
+    either one in a comparison. An empty invocation cannot fail.
+    """
+    if (not isinstance(consumer, Filter) or consumer.predicate.kind != "and"
+            or len(consumer.predicate.args) != 2):
+        return False
+    gate = consumer.predicate.args[0]
+    body = nodes[sub.root]
+    while _plain_projection(body):
+        body = nodes[body.input]
+    if not isinstance(body, Filter) or not isinstance(bind := nodes[body.input], OuterBind):
+        return False
+    parameter = Expr("column", column=bind.dependency)
+    local = Expr("column", column=bind.local_column)
+    tests = _conjuncts(body.predicate)
+    for equality in tests:
+        if equality.kind != "eq" or equality.null_safe or local not in equality.args:
+            continue
+        key = equality.args[1] if equality.args[0] == local else equality.args[0]
+        if key.kind != "column" or validated.schemas[bind.id][key.column].type != bind.type:
+            continue
+        present = Expr("exists", (parameter,))
+        if gate in (present, Expr("not", (Expr("not", (present,)),))):
+            return True
+        if (gate.kind not in {"eq", "lt", "lte", "gt", "gte"} or gate.args[0] != parameter
+                or gate.args[1].kind != "literal"):
+            continue
+        for test in tests:
+            if test.kind != gate.kind:
+                continue
+            arg = test.args[0]
+            coalesced = (arg.kind == "if_present" and arg.result_type == bind.type
+                         and arg.args[:2] == (key, Expr("bound", depth=0)))
+            if (arg == key or coalesced) and replace(test, args=(parameter, test.args[1])) == gate:
+                return True
+    return False
+
+
+def _correlated(validated, sub, bound):
+    """Scalar subplans check exactly the invocations at the consumer input."""
+    if (not isinstance(sub, ScalarSubplan) or len(sub.consumers) != 1 or not sub.dependencies
+            or sub.output.type not in INTEGER_TYPES):
+        return None
+    snapshot = validated.snapshot
+    nodes, fresh = snapshot.plan.node_map(), fresh_names(validated)
+    consumer = nodes[sub.consumers[0]]
+    current = nodes[snapshot.plan.root]
+    while current != consumer and _plain_projection(current):
+        current = nodes[current.input]
+    if (current != consumer or not isinstance(consumer, (Filter, Project)) or not bag_consumer(consumer)
+            or any(validated.schemas[consumer.input][k].type not in INTEGER_TYPES for k in sub.dependencies)):
+        return None
+    implied_gate = _implied_gate(validated, nodes, sub, consumer)
+    invocation = scalar_invocations(validated, sub, consumer, nodes, fresh)
+    if invocation is None:
+        return None
+    params, domain, apply, match = invocation
+    if implied_gate:
+        gate, remaining = consumer.predicate.args
+        restricted = Filter(fresh("eligible"), consumer.input, gate)
+        nodes[restricted.id] = restricted
+        params = replace(params, input=restricted.id)
+        consumer = replace(consumer, input=restricted.id, predicate=remaining)
+    unit, count = fresh("one"), fresh("count")
+    copies = tuple(copy_column(k, k) for k in (*domain.keys, sub.output.column))
+    one = Projection(unit, Expr("literal", result_type="Uint64", nullable=False, value=1))
+    marked = Project(fresh("marked"), apply.id, (*copies, one), False)
+    cardinality = AggregateTrait(unit, "count", count, "Uint64", False, False, False)
+    minimum = AggregateTrait(sub.output.column, "min", sub.binding, sub.output.type, sub.output.nullable, False, False)
+    group = Aggregate(fresh("scalar"), marked.id, domain.keys, (cardinality, minimum), "undefined", False)
+    join = Join(fresh("attach"), consumer.input, group.id, "left", match, _TRUE)
+    steps = (params, domain, apply, marked, group, join, replace(consumer, input=join.id))
+    nodes.update((n.id, n) for n in steps)
+    candidate = subquery_form(snapshot, nodes, _plan_descendants(nodes, snapshot.plan.root), ())
+    form = expand_lateral_joins(ValidatedPlan(candidate))
+    return _obligations(form, join, group, count, bound)
+
+
+def _lookup(validated, checked, column, bound, timing):
+    nodes = validated.snapshot.plan.node_map()
+    counted = _counted_scalar(nodes, checked, column, validated.schemas, allow_group_keys=True)
+    if not counted or not counted[0].keys or counted[1].output_type not in INTEGER_TYPES:
+        return None
+    site = grouped_probe(validated, checked, column)
+    if site is None:
+        return None
+    columns = tuple(replace(c, require_at_most_one=None) for c in checked.columns)
+    nodes[checked.id] = replace(checked, columns=columns)
+    cleared = subquery_form(validated.snapshot, nodes, nodes.keys(), ())
+    form = expand_lateral_joins(ValidatedPlan(cleared))
+    if timing is None and not (site.required and _all_groups_probed(form, site.join)):
+        return None
+    return _obligations(form, site.join, counted[0], site.count, bound, producer=timing == "producer")
+
+
+def _split(validated, bound, timing):
+    validated = unordered_inputs(validated)
+    plan = validated.snapshot.plan
+    guards = [(n, c) for n in plan.nodes if isinstance(n, Project)
+              for c in n.columns if c.require_at_most_one is not None]
+    if len(plan.subplans) == 1 and not guards:
+        return _correlated(validated, plan.subplans[0], bound)
+    if len(guards) == 1 and not plan.subplans:
+        return _lookup(validated, *guards[0], bound, timing)
+    return None
+
+
+def _same_bag(left, right, bound):
+    result = proven_observation(left.snapshot, right.snapshot, before_evaluation=True, row_bound=bound,
+                                schemas=(left.schemas, right.schemas), preserve_scan_order=False)
+    if result == "bag":
+        return True
+    return proves_domain_elimination(left, right, bound) or proves_domain_elimination(right, left, bound)
+
+
+def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None):
+    """A timing hypothesis belongs exclusively to the conditional diagnostic."""
+    if not any(isinstance(n, Project) and any(c.require_at_most_one is not None for c in n.columns)
+               for s in originals for n in s.plan.nodes):
+        return False
+    if (timing not in (None, "producer", "consumer")
+            or any(s.semantic_mode or s.stage_graph or not _has_only_blocking_limits(s) for s in originals)):
+        return False
+    try:
+        a = _split(left, bound, timing)
+        if a is None:
+            return False
+        b = _split(right, bound, timing)
+        return b is not None and _same_bag(a.counts, b.counts, bound) and _same_bag(a.values, b.values, bound)
+    except SnapshotError:
+        return False

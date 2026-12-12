@@ -83,6 +83,16 @@ def pushed_filter(gate_value=None):
 
 
 class ScalarTimingTests(unittest.TestCase):
+    def test_move_comparison_into_product_of_probe_and_global_scalar(self):
+        _, before = pair()
+        *prefix, cross, test = before.plan.nodes
+        joined = replace(cross, kind="inner", predicate=test.predicate)
+        after = replace(before, plan=replace(before.plan, nodes=(*prefix, joined), root=joined.id))
+        for timing in ("producer", "consumer"):
+            result = self.check(before, after, timing, 10**18)
+            self.assertEqual(result["proof_method"], "scalar_demand_congruence")
+            self.assertEqual(result["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+
     def check(self, before, after, timing, bound=2):
         return verify_timing(before, after, before, bound, SOLVER, 5000, 5000, timing)
 

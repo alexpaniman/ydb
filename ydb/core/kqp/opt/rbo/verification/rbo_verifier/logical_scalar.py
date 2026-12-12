@@ -68,6 +68,23 @@ def unordered_inputs(validated: ValidatedPlan) -> ValidatedPlan:
     return ValidatedPlan(replace(snapshot, plan=plan))
 
 
+def comparison_probe(predicate, value, left):
+    """Return the probe column in a direct comparison with a checked field."""
+    if (predicate.kind not in {"eq", "lt", "lte", "gt", "gte"} or len(predicate.args) != 2
+            or any(a.kind != "column" for a in predicate.args)):
+        return None
+    probe, lookup = predicate.args
+    if probe.column == value:
+        probe, lookup = lookup, probe
+    return left.get(probe.column) if lookup.column == value else None
+
+
+def matched_failure(relation: Relation, count: str):
+    """Only a present probe row with a matching, failing group demands an error."""
+    return smt.or_(*(smt.and_(row.present, smt.not_(row.values[count].is_null),
+                              smt.lt(smt.ONE, row.values[count].value)) for row in relation.rows))
+
+
 def demanded_error(
     evaluator: Evaluator,
     result: RelationFamily,
@@ -103,24 +120,15 @@ def demanded_error(
     if not isinstance(current, Filter):
         return result
     join = nodes[current.input]
-    predicate = current.predicate
-    if (not isinstance(join, Join) or join.kind != "left" or join.right != checked.id
-            or predicate.kind not in {"eq", "lt", "lte", "gt", "gte"}
-            or len(predicate.args) != 2 or any(a.kind != "column" for a in predicate.args)):
+    if not isinstance(join, Join) or join.kind != "left" or join.right != checked.id:
         return result
     # A nullable probe or a compound predicate can bypass the comparison.
-    probe, lookup = predicate.args
-    if probe.column == value:
-        probe, lookup = lookup, probe
-    if lookup.column != value:
-        return result
-    left = evaluator.schemas[join.left]
-    if probe.column not in left or left[probe.column].nullable:
+    probe = comparison_probe(current.predicate, value, evaluator.schemas[join.left])
+    if probe is None or probe.nullable:
         return result
 
     def safe_probe(relation: Relation):
-        return smt.not_(smt.or_(*(smt.and_(row.present, smt.not_(row.values[count].is_null),
-                                           smt.lt(smt.ONE, row.values[count].value)) for row in relation.rows)))
+        return smt.not_(matched_failure(relation, count))
 
     # A sort in the scalar input can introduce several possible visit orders.
     # Count the error as inevitable only if none can successfully avoid it.

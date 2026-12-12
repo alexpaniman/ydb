@@ -1,0 +1,159 @@
+"""Cross-check scalar invocation counts, values and producer coverage separately."""
+
+from dataclasses import replace
+import os
+import unittest
+
+from native_adapter.scalar_demand import _search, find_demand_input
+from native_adapter.scalar_timing import verify_timing
+from rbo_verifier import verify
+from rbo_verifier.analysis import ValidatedPlan
+from rbo_verifier.ir import (
+    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, OuterBind, Plan, Project, Projection,
+    ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput, Table,
+)
+from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
+
+
+SOLVER = os.environ.get("RBO_Z3")
+TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
+ONE = Expr("literal", result_type="Uint64", nullable=False, value=1)
+
+
+def col(name):
+    return Expr("column", column=name)
+
+
+def pair(*, domain=True, nullable=False, null_safe=False, gate=None, output=False):
+    """p -> scalar(v where k = p), against a checked lookup by key."""
+    tables = (Table("P", (Column("p", "Int64", nullable), Column("z", "Int64", False)), ()),
+              Table("T", (Column("k", "Int64", nullable), Column("v", "Int64", True)), ()))
+    probe = Scan("probe", "P", (ScanColumn("p", "p"), ScanColumn("z", "z")), None, None)
+    lookup = Scan("lookup", "T", (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+    bind = OuterBind("bind", lookup.id, "p", "Int64", nullable, "arg")
+    match = Expr("eq", (col("arg"), col("k")), null_safe=null_safe)
+    body = Filter("body", bind.id, match)
+    result = Project("result", body.id, (Projection("v", col("v")),), False)
+    call = ScalarSubplan("s", result.id, SubplanOutput("v", "Int64", True), ("use",), ("p",))
+    comparison = Expr("gt", (col("z"), col("s")))
+    use = Filter("use", probe.id, comparison)
+    if output:
+        use = Project("use", probe.id, (Projection("answer", col("s")),), False)
+    columns = ("answer",) if output else ("p",)
+    original = replace(use, predicate=Expr("and", (gate, comparison))) if gate else use
+    before = Plan((probe, lookup, bind, body, result, original), original.id, columns, (call,))
+
+    nodes = [probe, lookup]
+    left = probe
+    if gate:
+        left = Filter("gate", probe.id, gate)
+        nodes.append(left)
+    if domain:
+        params = Project("params", left.id, (Projection("arg", col("p")),), False)
+        keys = Aggregate("keys", params.id, ("arg",), (), "undefined", False)
+        cross = Join("cross", keys.id, lookup.id, "cross", (), TRUE)
+        nodes.extend((params, keys, cross, replace(body, input=cross.id)))
+        key = "arg"
+    else:
+        key = "k"
+        nodes.append(Filter("body", lookup.id, Expr("eq", (col("k"), col("k")), null_safe=null_safe)))
+    marked = Project("marked", body.id, (Projection(key, col(key)), Projection("v", col("v")),
+                                         Projection("one", ONE)), False)
+    group = Aggregate("group", marked.id, (key,), (
+        AggregateTrait("one", "count", "n", "Uint64", False, False, False),
+        AggregateTrait("v", "min", "m", "Int64", True, False, False),
+    ), "undefined", False)
+    checked = Project("checked", group.id, (Projection(key, col(key)), Projection("n", col("n")),
+                                             Projection("s", col("m"), require_at_most_one="n")), False)
+    attach = Join("attach", left.id, checked.id, "left", (JoinKey("p", key, nullable),), TRUE)
+    after = Plan((*nodes, marked, group, checked, attach, replace(use, input=attach.id)), use.id, columns, ())
+    return tuple(Snapshot(tables, plan, unordered_result=True) for plan in (before, after))
+
+
+def change(snapshot, ident, **fields):
+    nodes = tuple(replace(n, **fields) if n.id == ident else n for n in snapshot.plan.nodes)
+    return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes))
+
+
+def proves(left, right, bound=10**18, timing=None):
+    return keyed_scalar_equivalent(ValidatedPlan(left), ValidatedPlan(right), bound, (left, right), timing=timing)
+
+
+class KeyedScalarTests(unittest.TestCase):
+    def test_domain_reaches_every_group_including_null_keys(self):
+        for options in ({}, {"output": True}, {"nullable": True}, {"nullable": True, "null_safe": True}):
+            with self.subTest(**options):
+                left, right = pair(**options)
+                self.assertTrue(proves(left, right))
+                problem = verify.build_transformation_pair_problem(
+                    left, right, 10**18, 5000, observation_snapshot=left, structural_only=True)
+                self.assertEqual(problem.proof_method, "logical_keyed_scalar_congruence")
+                report = find_demand_input(left, right, left, 10**18, None, 5000, 5000)
+                self.assertEqual(report["status"], "NO_CANDIDATE")
+
+    def test_both_obligations_and_count_capacity_are_required(self):
+        left, right = pair()
+        nodes = right.plan.node_map()
+        self.assertFalse(proves(left, right, 2**64))
+        changed = change(right, "use", predicate=Expr("lt", (col("z"), col("s"))))
+        self.assertFalse(proves(left, changed))
+        count, minimum = nodes["group"].aggregates
+        # Counting payloads would lose NULL occurrences and therefore errors.
+        self.assertFalse(proves(left, change(right, "group", aggregates=(replace(count, input="v"), minimum))))
+        self.assertFalse(proves(left, change(right, "checked", columns=nodes["checked"].columns[::2])))
+        self.assertFalse(proves(left, change(right, "attach", keys=(JoinKey("z", "arg"),))))
+        self.assertFalse(proves(left, change(right, "body", predicate=TRUE)))
+
+    def test_null_rejection_must_be_proved(self):
+        left, right = pair(nullable=True, null_safe=True)
+        self.assertFalse(proves(left, change(right, "attach", keys=(JoinKey("p", "arg"),))))
+        gate = Expr("exists", (col("p"),))
+        self.assertTrue(proves(*pair(nullable=True, gate=gate)))
+        self.assertFalse(proves(*pair(nullable=True, gate=gate, null_safe=True)))
+
+    def test_independent_gate_requires_matching_key_and_threshold(self):
+        three = Expr("literal", result_type="Int64", nullable=False, value=3)
+        gate = Expr("lt", (col("p"), three))
+        def restrict(plan, value):
+            pred = plan.plan.node_map()["body"].predicate
+            fallback = Expr("if_present", (col("k"), Expr("bound", depth=0), three), result_type="Int64", nullable=False)
+            check = Expr("lt", (fallback, replace(three, value=value)))
+            return change(plan, "body", predicate=Expr("and", (pred, check)))
+
+        left, right = pair(gate=gate, nullable=True)
+        self.assertTrue(proves(restrict(left, 3), restrict(right, 3)))
+        self.assertFalse(proves(restrict(left, 4), restrict(right, 4)))
+
+    def test_unrelated_groups_require_explicit_timing(self):
+        for output in (True, False):
+            left, right = pair(domain=False, output=output)
+            self.assertFalse(proves(left, right))
+            self.assertFalse(proves(left, right, timing="producer"))
+            report = verify_timing(left, right, left, 10**18, None, 5000, 5000, "consumer")
+            self.assertEqual(report["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+            self.assertEqual(report["proof_method"], "keyed_scalar_demand_congruence")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_good_group_cannot_demand_an_unrelated_bad_group(self):
+        left, right = pair(domain=False)
+        problem, sites, flags, branches, _ = _search(ValidatedPlan(left), ValidatedPlan(right), 3, 5000)
+        self.assertEqual(set(sites["after"]), {"checked"})
+        problem.script.assert_global(flags["after", "checked", "demanded"])
+        query, = verify.query_diagnostic_obligations(
+            problem, [branches[-1]], SOLVER, 5000, include_inputs=True, extra_values=tuple(flags.values()))
+        self.assertEqual(query.status, "sat")
+        values = {k: verify.term_value(v, query.values) for k, v in flags.items()}
+        self.assertTrue(values["after", "checked", "failed"])
+        self.assertFalse(values["after", "checked", "matched_failure"])
+        self.assertTrue(values["after", "producer"])
+        self.assertFalse(values["after", "consumer"])
+        self.assertFalse(values["before", "consumer"])
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_failing_group_must_be_matched_at_comparison(self):
+        left, right = pair(domain=False)
+        right = change(right, "attach", keys=(JoinKey("z", "k"),))
+        report = verify_timing(left, right, left, 2, SOLVER, 5000, 5000, "consumer")
+        self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
+        self.assertIn(report["witness_error_side"], ("before", "after"))
+        self.assertEqual(report["guards"][0]["failing_group_consumed"], report["witness_error_side"] == "after")
