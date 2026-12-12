@@ -108,6 +108,20 @@ class GroupCsvTest(unittest.TestCase):
 
 
 class LogicalAggregateInputsTest(unittest.TestCase):
+    def test_rounding_sample_keeps_needed_join_multiplicity_and_requested_caps(self):
+        from rbo_verifier.average_probe import _sample_bound
+
+        target = {"input": "f", "argument": "v", "keys": []}
+        sample = _sample_bound(self.before, 10, target)
+        self.assertEqual((sample.default, dict(sample.caps)), (3, {"items": 1}))
+        self.assertEqual(_sample_bound(self.before, 2, target).caps, {})
+        self.assertEqual(_sample_bound(self.before, 10, dict(target, argument="ik")).caps, {})
+        self.assertEqual(_sample_bound(self.before, 10, dict(target, keys=["k"])).caps, {})
+        limited = TableRowBounds(10, {"sales": 2})
+        self.assertEqual(_sample_bound(self.before, limited, target).caps, {"sales": 2})
+        missing = TableRowBounds(10, {"items": 0})
+        self.assertEqual(_sample_bound(self.before, missing, target).caps, {"items": 0})
+
     def setUp(self):
         tables = (Table("sales", (Column("k", "Int64", True), Column("v", "Int64", True)), ()),
                   Table("items", (Column("k", "Int64", True),), ()))
