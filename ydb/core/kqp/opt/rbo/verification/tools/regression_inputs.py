@@ -38,6 +38,16 @@ def prepare(directory, suite="subqueries"):
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
+    if suite == "windows":
+        path = RBO / "aggregation/kqp_rbo_yql_aggregation_ut.cpp"
+        body = section(path.read_text(), "void RunWindowFunctionsTest(", "const THashSet<TString> WindowQueriesNotLoweredYet")
+        table, *examples = literals(body)
+        if not table.startswith("CREATE TABLE `/Root/t1`") or not examples or not all(
+                s.startswith(("PRAGMA", "SELECT")) and s.endswith(";") for s in examples):
+            raise ValueError("unexpected window fixture DDL or queries")
+        add("Window", path, examples)
+        return finish([table + " WITH (Store = Column);"])
+
     if suite == "aggregation":
         path = RBO / "aggregation/kqp_rbo_yql_aggregation_ut.cpp"
         body = section(path.read_text(), "void TestAggregation(bool", "void RunWindowFunctionsTest")
@@ -107,6 +117,6 @@ def prepare(directory, suite="subqueries"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--suite", choices=("subqueries", "aggregation", "joins", "functions"), default="subqueries")
+    parser.add_argument("--suite", choices=("subqueries", "aggregation", "windows", "joins", "functions"), default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)
