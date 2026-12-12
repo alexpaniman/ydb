@@ -3,7 +3,7 @@
 from dataclasses import replace
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, physical_congruence, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, guard_probe, physical_congruence, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
@@ -536,12 +536,37 @@ class EndpointCongruenceTest(unittest.TestCase):
         self.assertFalse(physical_congruence.guarded_logical_bags(lhs, rhs, 2, set()))
         self.assertFalse(physical_congruence.guarded_logical_bags(lhs, rhs, 2**64, checked_nodes))
         self.assertTrue(physical_congruence.guarded_logical_bags(lhs, rhs, 2**64 - 1, checked_nodes))
+        # The two-row example must respect the smaller caps and ranges,
+        # even when the requested bound is too large to allocate.
+        bound = TableRowBounds(10**18, {"B": 0}, integer_ranges={("A", "k"): (7, 7)})
+        for a, b in ((initial, inlined()), (inlined(), initial)):
+            sample_problem = guard_probe.prepare(a, b, initial, bound, 5000)
+            self.assertIsNone(guard_probe.check(sample_problem, SOLVER, 2**64, 5000))
+            answer = guard_probe.check(sample_problem, SOLVER, bound, 5000)
+            self.assertEqual(answer["status"], "UNKNOWN")
+            self.assertEqual(answer["row_bound"], 10**18)
+            self.assertEqual(answer["in_domain_proof_method"], "logical_guarded_congruence")
+            self.assertNotIn("proof_method", answer)
+            self.assertNotIn("witness", answer)
+            sample = answer["guard_example"]
+            self.assertEqual(sample["sample_bounds"]["row_bound"], 2)
+            self.assertEqual(sample["witness"]["B"], [])
+            self.assertEqual([r["k"] for r in sample["witness"]["A"]], [7, 7])
+        # An unreachable sampled guard gives no verdict. A count that
+        # may wrap cannot be justified by the small proof either.
+        eight = Expr("literal", result_type="Int64", nullable=False, value=8)
+        empty = replace(values, predicate=Expr("eq", (col("k"), eight)))
+        filtered = replace(initial, plan=replace(initial.plan, nodes=(empty, probe, use)))
+        sample_problem = guard_probe.prepare(filtered, inlined(empty), filtered, bound, 5000)
+        self.assertIsNone(guard_probe.check(sample_problem, SOLVER, bound, 5000))
+        self.assertIsNone(guard_probe.prepare(initial, inlined(), initial, 2**64, 5000))
         # COUNT(v) can be zero on two rows. A different lookup or filter
         # can also disagree on a database satisfying every guard.
         for change in (inlined(counter=replace(count, input="v")),
                        inlined(source=replace(values, predicate=Expr("exists", (col("v"),)))),
                        inlined(condition=true)):
             self.assertFalse(physical_congruence.guarded_logical_bags(lhs, ValidatedPlan(change), 2, checked_nodes))
+            self.assertIsNone(guard_probe.prepare(initial, change, initial, 10, 5000))
             problem = verify.build_transformation_pair_problem(initial, change, 2, observation_snapshot=initial)
             self.assertIsNone(problem.proof_method)
             result = verify.solve(problem, SOLVER, 2, 5000)

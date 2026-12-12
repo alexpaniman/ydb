@@ -463,15 +463,16 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             if (native_loader is not None and options.diagnostic_transformation_pair
                     and observer is None and options.emit_smt is None and options.rows >= 2
                     and solver_ms >= 1000 and "required_native_context" not in observation_options):
-                from . import average_probe
-                if average_probe.applicable(*inputs):
+                from . import average_probe, guard_probe
+                search = (guard_probe if options.rows > 2 and guard_probe.applicable(*inputs)
+                          else average_probe if average_probe.applicable(*inputs) else None)
+                if search is not None:
                     problem = builder(*inputs, bound, solver_ms, structural_only=True, **observation_options)
                     if problem is None:
-                        # A small input can already defeat the arithmetic
-                        # premise of the full row model.
+                        # A small input can already defeat a premise of the
+                        # full row model.
                         try:
-                            probe = average_probe.prepare(*inputs, observation_options["observation_snapshot"],
-                                                          bound, solver_ms)
+                            probe = search.prepare(*inputs, observation_options["observation_snapshot"], bound, solver_ms)
                         except ValueError:
                             pass  # The general encoder handles unsupported prefixes.
             if problem is None and probe is None:
@@ -500,7 +501,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         if probe is not None:
             probe_start = time.monotonic()
             try:
-                example = average_probe.check(probe, options.solver, bound, min(3000, solver_ms // 3))
+                example = search.check(probe, options.solver, bound, min(3000, solver_ms // 3))
             except VerificationError:
                 example = None  # An unrepresentable model cannot serve as evidence.
             if example is not None:

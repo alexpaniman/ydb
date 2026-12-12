@@ -382,6 +382,13 @@ lookups. The `reason` describes what remains open. In particular, when a
 scalar can return two rows, the verifier may still need to establish
 whether both plans evaluate it. Count this comparison as inconclusive.
 
+For logical pairs above two rows, `guard_example` can show an input on
+which a scalar cardinality check can fail. The nested `sample_bounds`
+and `witness` describe that input. The conditional proof still covers
+the requested `row_bound`. The example does not establish that the plans
+behave differently. To investigate when the plans demand the value, use
+[`find-scalar-input`](#checking-when-a-logical-rewrite-demands-a-scalar).
+
 For a transformation pair with a scalar subquery, add `--search-scalar-witness`
 to either form. If a requested domain is inconclusive, the verifier can make
 one extra attempt with at most two rows per scalar source table and one in

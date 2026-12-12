@@ -392,6 +392,18 @@ The verifier drops the temporary column at the filter and checks the
 entire resulting plan. A raw scalar that might return multiple rows
 cannot supply the singleton without the separate count argument above.
 
+For native logical pairs above two rows the verifier can look for a
+failing guard on a smaller input. It first tries the ordinary structural
+proof at the requested bound. The two-row evaluator must then establish
+guarded congruence with only unconditional logical scalar exclusions.
+The verifier repeats the bag argument at the requested bound using the
+same guard sites, including the full aggregate range and count checks.
+Only a SAT result with decoded inputs can establish that a guard may fail.
+The example respects smaller table caps and all other input restrictions.
+It yields `UNKNOWN` with a conditional proof. An unsuccessful search falls
+back to the ordinary check, since UNSAT on the sample says nothing about
+guard reachability on larger inputs.
+
 A checked concatenation may precede a task-local TopSort and a matching
 Merge into the result stage when every eligible argument tuple is demanded. The proof
 compares both the typed arguments and their input bag, preserving the
