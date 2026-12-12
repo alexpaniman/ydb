@@ -257,10 +257,20 @@ slot language only when both sides can produce a tuple. Binary64 mode also
 compares error against success across all enabled schedule pairs. The
 shared-choice audit rejects dependent result roots before this factorization.
 
-The scalar-cardinality diagnostic asks for simultaneous Initial success and
-a reachable Final guard on the same input. It excludes other modeled domain
-failures. Only a paired engine replay determines which guards are evaluated
-and what the client sees.
+The scalar-cardinality diagnostic for a buffered capture asks for simultaneous
+Initial success and a reachable Final guard on the same input. It excludes
+other modeled domain failures.
+
+For a logical pair, `find-scalar-input` compares two hypotheses on the same
+symbolic database. For each side, let E be the original error predicate,
+Fᵢ the failure predicate for a recognized global scalar check and Dᵢ the
+presence of input at any filter or inner join testing its value. The
+producer hypothesis uses E ∨ ⋁ᵢ Fᵢ. The consumer hypothesis uses
+E ∨ ⋁ᵢ (Fᵢ ∧ Dᵢ). The solver looks for a change in agreement between
+the two sides. Membership gates and consumer input presence are evaluation
+hypotheses. The diagnostic requires deterministic outcomes and isolated
+scalar exclusions. Its results cannot discharge an exclusion or establish
+which checks the engine evaluates.
 
 Explicit text byte limits tighten the maximum size tracked on each base
 column and its index projections. The SMT rank assigned to a literal denotes

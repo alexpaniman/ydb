@@ -48,6 +48,11 @@ one stage can disappear in a later rewrite. To check the whole logical
 result, pass the Initial archive as both the first input and the observation,
 and the last logical plan as the second input.
 
+If a scalar cardinality check leaves the verdict open, use
+[`find-scalar-input`](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
+on the same pair. It looks for a small input where the point of evaluation
+changes whether the two plans agree on success or error.
+
 To try several caps on one pair, replace `--rows 2` with
 `--row-bounds 2 3 10`. A proof at a larger cap covers every smaller cap.
 A concrete witness at a smaller cap also fits every larger cap for the
