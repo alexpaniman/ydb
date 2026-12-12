@@ -138,6 +138,18 @@ class Fixture:
 
 
 class AdapterTest(unittest.TestCase):
+    def test_explicit_rows_cannot_erase_a_required_native_context(self):
+        snapshot = parse_snapshot(lower(Fixture().raw))
+        context = mock.Mock(return_value="native_archive_identity")
+        with self.assertRaisesRegex(VerificationError, "requires a contextual proof"):
+            build_transformation_pair_problem(snapshot, snapshot, 2, observation_snapshot=snapshot,
+                                              native_context_prover=context, required_native_context="retained choice",
+                                              explicit_rows=True)
+        context.assert_not_called()
+        with self.assertRaisesRegex(VerificationError, "structural-only"):
+            build_transformation_pair_problem(snapshot, snapshot, 2, observation_snapshot=snapshot,
+                                              structural_only=True, explicit_rows=True)
+
     def test_constant_fold_preserves_its_native_evaluation_context(self):
         def fixture(*, folded, value=10):
             f = Fixture()
@@ -1338,14 +1350,14 @@ class SolverTest(unittest.TestCase):
         predicate["content_hex"] = hx("UnmodeledPredicate")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            def compare(left, right, bound):
+            def compare(left, right, bound, *extra):
                 paths = [root / name for name in ("left", "right", "initial")]
                 for path, data in zip(paths, (left, right, original.raw)):
                     path.write_text(json.dumps(data))
                 output = io.StringIO()
                 with redirect_stdout(output), redirect_stderr(output):
                     main(["verify", str(paths[0]), str(paths[1]), "--observation", str(paths[2]), "--rows", str(bound),
-                          "--timeout-ms", "3000", "--solver", SOLVER])
+                          "--timeout-ms", "3000", "--solver", SOLVER, *extra])
                 return json.loads(output.getvalue())
 
             difference = compare(before, after, 2)
@@ -1353,12 +1365,17 @@ class SolverTest(unittest.TestCase):
             self.assertEqual(difference["observation_kind"], "sequence")
             self.assertEqual(difference["observation_source"], "native_terminal_sort")
             self.assertIn("witness", difference)
+            audit = compare(before, after, 2, "--explicit-rows")
+            self.assertEqual((audit["status"], audit["observation_kind"]), ("COUNTEREXAMPLE", "sequence"))
+            self.assertEqual(audit["native_structure_sha256"], difference["native_structure_sha256"])
             self.assertEqual(compare(before, before, 10**18)["status"], "VERIFIED_BOUNDED")
             unsupported = compare(original.raw, before, 17)
             self.assertEqual((unsupported["status"], unsupported["row_bound"]), ("UNSUPPORTED", 17))
             original.raw["unordered_result"] = True
             bag = compare(before, after, 2)
             self.assertEqual((bag["status"], bag["observation_kind"]), ("VERIFIED_BOUNDED", "bag"))
+            audit = compare(before, after, 2, "--explicit-rows")
+            self.assertEqual((audit["status"], audit["observation_kind"]), ("VERIFIED_BOUNDED", "bag"))
             top = next(op for op in after["operators"] if op["kind"] == "Sort")
             top["kind"] = "TopSort"
             top["expressions"][0]["root"] = count
@@ -1741,6 +1758,40 @@ class SolverTest(unittest.TestCase):
             replay = run_corpus(corpus, root / "results", Path(SOLVER), verifier_root=Path(__file__).resolve().parents[2],
                                 limits=Limits(construction_ms=10_000, solver_ms=2000, wall_seconds=25, host_reserve_mib=1))
             self.assertEqual(replay["counts"], {"VERIFIED_BOUNDED": 1, "COUNTEREXAMPLE": 1})
+
+    def test_explicit_rows_checks_each_bound_without_structural_or_native_identity(self):
+        fixture = Fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            left = Path(directory) / "before.json"
+            right = Path(directory) / "after.json"
+            left.write_text(json.dumps(fixture.raw))
+            right.write_bytes(left.read_bytes())
+
+            def audit(*args):
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    code = main(["verify", str(left), str(right), "--observation", str(left),
+                                 "--explicit-rows", "--solver", SOLVER, *args])
+                return code, json.loads(output.getvalue())
+
+            with (mock.patch("native_adapter.constant_context.check_files", side_effect=AssertionError),
+                  mock.patch("rbo_verifier.logical_proofs.LogicalComparison", side_effect=AssertionError)):
+                code, doc = audit("--row-bounds", "2", "3")
+                self.assertEqual(code, 0)
+                self.assertEqual([r["row_bound"] for r in doc["results"]], [2, 3])
+                for result in doc["results"]:
+                    self.assertTrue(result["explicit_rows"])
+                    self.assertEqual((result["status"], result["proof_method"]), ("VERIFIED_BOUNDED", "smt"))
+                    self.assertTrue({"implied_by_row_bound", "solver_row_bound"}.isdisjoint(result))
+                code, large = audit("--rows", str(10**18))
+                self.assertEqual((code, large["status"]), (2, "UNSUPPORTED"))
+                self.assertNotIn("proof_method", large)
+                right.write_text(json.dumps(fixture.drop_filter()))
+                code, changed = audit("--rows", "2")
+                self.assertEqual((code, changed["status"]), (1, "COUNTEREXAMPLE"))
+                self.assertIn("witness", changed)
+                for extra in (("--via", str(left)), ("--search-scalar-witness",)):
+                    self.assertEqual(audit(*extra)[1]["status"], "INVALID_ARGUMENT")
 
     def test_native_cli_reuses_archive_and_reports_digests(self):
         fixture = Fixture()

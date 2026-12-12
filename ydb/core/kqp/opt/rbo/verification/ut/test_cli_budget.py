@@ -45,6 +45,12 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
             self.assertEqual((code, verdict["status"]), (2, "UNSUPPORTED"))
             self.assertNotIn("rounding_example", verdict)
             self.assertFalse(formula.exists())
+            code, verdict = check(10**18, "--explicit-rows")
+            self.assertEqual((code, verdict["status"]), (2, "UNSUPPORTED"))
+            self.assertNotIn("rounding_example", verdict)
+            code, verdict = check(2, "--explicit-rows", "--emit-smt", str(formula))
+            self.assertEqual((code, verdict["status"], verdict["proof_method"]), (0, "VERIFIED_BOUNDED", "smt"))
+            self.assertIn("declare-fun", formula.read_text())
 
 
 @unittest.skipUnless(hasattr(signal, "setitimer"), "requires POSIX timers")
