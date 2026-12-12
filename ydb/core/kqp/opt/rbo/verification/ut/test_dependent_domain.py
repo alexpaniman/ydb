@@ -8,7 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, T
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.dependent_domain import proves_domain_elimination
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection,
-    Scan, ScanColumn, Snapshot, Table, UnionAll, UnionInput,
+    Scan, ScanColumn, Snapshot, SortOrder, Table, UnionAll, UnionInput,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
@@ -83,6 +83,27 @@ def pair(**kwargs):
     return lookup(**kwargs), lookup(expanded=True, **kwargs)
 
 
+def numbered(snap, predicate, *, partition=("d",), function="window_row_number"):
+    position = Expr(function, result_type="Uint64", nullable=False, partition_by=partition,
+                    order_by=(SortOrder("y", True, True),), window_name="order", execution_order=0,
+                    window_frame="rows_unbounded_preceding_current_row")
+    columns = tuple(Projection(k, col(k)) for k in ("d", "x", "y"))
+    window = Project("numbered", "match", (*columns, Projection("rn", position)), False, logical_window=True)
+    selected = Filter("selected", window.id, predicate)
+    nodes = []
+    for node in snap.plan.nodes:
+        if node.id == "counted":
+            nodes.extend((window, selected))
+            node = replace(node, input=selected.id)
+        nodes.append(node)
+    return replace(snap, plan=replace(snap.plan, nodes=tuple(nodes)))
+
+
+def page(offset, take):
+    remaining = Expr("sub", (col("rn"), number(offset)), result_type="Uint64", nullable=False)
+    return Expr("and", (Expr("gt", (col("rn"), number(offset))), Expr("lte", (remaining, number(take)))))
+
+
 def certificate(before, after, bound=LARGE):
     return proves_domain_elimination(ValidatedPlan(before), ValidatedPlan(after), bound)
 
@@ -90,7 +111,10 @@ def certificate(before, after, bound=LARGE):
 def explicit(before, after, bound=2):
     problem = build_logical_kernel_problem_for_tests(before, after, bound, 10000)
     assert problem.proof_method is None
-    return solve(problem, SOLVER, bound, 10000).status
+    result = solve(problem, SOLVER, bound, 10000)
+    if result.status == "UNKNOWN" and "scalar subquery cardinality guard may fail" not in (result.reason or ""):
+        raise AssertionError(result.reason)
+    return result.status
 
 
 class DependentDomainTest(unittest.TestCase):
@@ -149,6 +173,29 @@ class DependentDomainTest(unittest.TestCase):
                 self.assertEqual(certificate(before, after, cap), expected)
                 small = replace(cap, default=2)
                 self.assertEqual(explicit(before, after, small), "VERIFIED_BOUNDED" if expected else "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_exactly_one_numbered_position_per_group(self):
+        for predicate in (Expr("lte", (col("rn"), number(1))), Expr("eq", (col("rn"), number(2))), page(1, 1)):
+            before, after = (numbered(snap, predicate) for snap in pair(scalar=True))
+            self.assertTrue(certificate(before, after))
+            self.assertEqual(explicit(before, after, TableRowBounds(2, {"L": 1})), "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_numbered_probe_cannot_drop_partition_keys_or_count_peers_as_one(self):
+        first = Expr("lte", (col("rn"), number(1)))
+        for predicate, change in ((page(0, 2), {}), (first, dict(partition=("d", "y"))),
+                                  (first, dict(function="window_rank"))):
+            with self.subTest(change=change):
+                before, after = (numbered(snap, predicate, **change) for snap in pair(scalar=True))
+                self.assertFalse(certificate(before, after))
+                self.assertEqual(explicit(before, after, TableRowBounds(2, {"L": 1})), "UNKNOWN")
+
+    def test_guard_does_not_establish_partition_isolation(self):
+        first = Expr("lte", (col("rn"), number(1)))
+        before, after = (numbered(snap, first, partition=()) for snap in pair(scalar=True))
+        # An extra key can take the one position in the global order.
+        self.assertFalse(certificate(before, after))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_second_consumer_can_see_the_extra_keys(self):

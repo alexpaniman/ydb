@@ -15,7 +15,9 @@ from math import prod
 
 from . import decimal, smt
 from .bounds import column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
-from .group_cardinality import coefficient_filter_rejects, companion_group_rows, exact_constant_variance
+from .group_cardinality import (
+    coefficient_filter_rejects, companion_group_rows, exact_constant_variance, singleton_numbered_group,
+)
 from .integral_average import group_profile, integral_average_input, rounded_integer
 from .integral_variance import integral_deviation_input, stable_variance_domain
 from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral_arithmetic_finite_abs_bound
@@ -2227,8 +2229,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         required_values.add(output)
                         if before_evaluation and not keys:
                             integral_magnitudes[output] = source.max_rows
-                        elif (before_evaluation and (node.id, trait.output) in checked_counts
-                              and joined_row_bound(source, keys) <= 1):
+                        if (before_evaluation and (node.id, trait.output) in checked_counts
+                                and ((keys and joined_row_bound(source, keys) <= 1) or singleton_numbered_group(node, nodes))):
                             # This bound holds at the actual producer and is
                             # consumed only by a directly attached guard.
                             singleton_counts.add((node.id, trait.output))
