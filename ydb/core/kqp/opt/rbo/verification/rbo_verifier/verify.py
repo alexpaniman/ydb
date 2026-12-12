@@ -132,6 +132,7 @@ class Problem:
     proof_method: str | None = None
     parameters: Mapping[str, Value] = field(default_factory=dict)
     list_parameters: Mapping[str, ListParameter] = field(default_factory=dict)
+    sufficient_proof: tuple[MismatchBranch, ...] = ()
 
     def witness_values(self, timeout_ms: int | None = None) -> tuple[smt.Term, ...]:
         values: list[smt.Term] = []
@@ -173,7 +174,7 @@ class Problem:
             ()
             if self.preferred_branches is None
             else self.preferred_branches
-        ) + self.soundness_exclusions + (
+        ) + self.sufficient_proof + self.soundness_exclusions + (
             ()
             if self.semantic_mismatch is None
             else (self.semantic_mismatch,)
@@ -1285,6 +1286,7 @@ def _finish_problem(
         soundness_exclusion=soundness_exclusion,
         soundness_exclusions=tuple(soundness_exclusions),
         preferred_branches=mismatch.preferred_branches,
+        sufficient_proof=mismatch.sufficient_proof,
         semantic_mode=semantic_mode,
         abstract_integral_average=abstract_integral_average,
         abstract_udf=abstract_udf,
@@ -1351,6 +1353,25 @@ def _function_independent_witness(problem, solver, requested, budget):
     if check.status == "unsat":
         return replace(candidate, phase="function_independent")
     return None
+
+
+def _prove_all_schedules(problem: Problem, solver: str | Path, budget: _SolverBudget) -> bool:
+    """Try a stronger theorem after the domain checks, reserving time for exact fallback."""
+    if not problem.sufficient_proof:
+        return False
+    remaining = budget.remaining_ms()
+    allowance = 10000 if remaining is None else min(10000, remaining // 2)
+    if allowance < 1:
+        return False
+    probe = _SolverBudget.start(allowance)
+    for branch in problem.sufficient_proof:
+        if branch.predicate == smt.FALSE:
+            continue
+        # Even two identical nondeterministic plans can have a differing
+        # pair. Neither SAT nor UNKNOWN can settle language equivalence.
+        if _query_obligation(problem, solver, (), probe, branch).status != "unsat":
+            return False
+    return True
 
 
 def query_solver(
@@ -1471,6 +1492,9 @@ def query_solver(
         # The certificate has discharged the mismatch. Any independent domain
         # obligations have already been checked above.
         return SolverQuery("unsat", {})
+
+    if _prove_all_schedules(problem, solver, budget):
+        return SolverQuery("unsat", {}, phase="all_schedules")
 
     portfolio = problem.preferred_branches
     if portfolio is None:

@@ -312,7 +312,7 @@ class MismatchBranch:
 
 @dataclass(frozen=True, slots=True)
 class FamilyMismatch:
-    """Canonical mismatch formula and its exact distributive decomposition."""
+    """Canonical mismatch formula, exact branches and an optional stronger test."""
 
     counterexample: smt.Term
     branches: tuple[MismatchBranch, ...]
@@ -320,6 +320,8 @@ class FamilyMismatch:
     # formula for the solver.  None deliberately means that ordinary
     # canonical-first scheduling remains in force.
     preferred_branches: tuple[MismatchBranch, ...] | None = None
+    # All must be UNSAT to prove equality. SAT alone never supplies a witness.
+    sufficient_proof: tuple[MismatchBranch, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -6294,7 +6296,19 @@ def _language_mismatch(
             for index, predicate in enumerate(right_unmatched)
         ),
     )
-    return FamilyMismatch(counterexample, branches)
+    sufficient = ()
+    if len(left) == len(right) == 1 and left[0].choices and right[0].choices:
+        # If both languages are nonempty and every enabled pair agrees,
+        # they contain the same single observation. This stronger condition
+        # avoids quantifying over a matching schedule inside result equality.
+        # The choice audit guarantees independent left and right symbols.
+        differs = smt.and_(globally_enabled, smt.not_(left_to_right_equal[0][0]))
+        sufficient = (
+            MismatchBranch("some_schedule_pair_differs", differs),
+            MismatchBranch("left_language_empty", left_empty),
+            MismatchBranch("right_language_empty", right_empty),
+        )
+    return FamilyMismatch(counterexample, branches, sufficient_proof=sufficient)
 
 
 def compare_families(
