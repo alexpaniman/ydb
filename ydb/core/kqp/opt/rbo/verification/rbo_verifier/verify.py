@@ -201,6 +201,8 @@ class Result:
     semantic_mode: str | None = None
     parameters: Mapping[str, Any] | None = None
     parameter_types: Mapping[str, Mapping[str, Any]] | None = None
+    witness_error_side: str | None = None
+    in_domain_proof_method: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -210,6 +212,10 @@ class Result:
         }
         if self.witness is not None:
             result["witness"] = self.witness
+            if self.witness_error_side is not None:
+                result["witness_error_side"] = self.witness_error_side
+        if self.in_domain_proof_method is not None:
+            result["in_domain_proof_method"] = self.in_domain_proof_method
         if self.parameters is not None:
             result["parameters"] = self.parameters
         if self.parameter_types is not None:
@@ -227,6 +233,8 @@ class SolverQuery:
     values: Mapping[str, bool | int | str]
     reason: str | None = None
     phase: str = "check"
+    witness_error_side: str | None = None
+    in_domain_proof_method: str | None = None
 
 
 _PROCESS_TERMINATION_GRACE_SECONDS = 5.0
@@ -621,7 +629,12 @@ def _required_totality_observer(
                     for row in relation.rows for guard in guards
                 )),
             )
-            exclusions.append(MismatchBranch(name, predicate, "a scalar subquery cardinality guard may fail", side))
+            # A nested invocation can be disabled by an outer row guard.
+            # Only an unconditionally observed logical producer can bound
+            # an independent scalar call elsewhere in the plan.
+            root = snapshot.stage_graph is None and scope == f"{boundary}:logical"
+            exclusions.append(MismatchBranch(name, predicate, "a scalar subquery cardinality guard may fail", side,
+                                             logical_guard_node=node_id if root else None))
 
     return observe
 
@@ -982,6 +995,19 @@ def _build_problem(
             mismatch = comparison.mismatch
         else:
             mismatch = None
+            if (allow_logical_terminal and separate_stage_choices and boundary_observer is None
+                    and before.stage_graph is None and after.stage_graph is None and observed_order is False
+                    and (logical is None or logical[0].limit == logical[1].limit)
+                    and any(b.logical_guard_node is not None for b in soundness_exclusions)):
+                from .physical_congruence import guarded_logical_bags
+                checked = {(b.scalar_guard_side, b.logical_guard_node) for b in soundness_exclusions
+                           if b.logical_guard_node is not None}
+                if guarded_logical_bags(before_validated, after_validated, row_bound, checked):
+                    # Only the semantic disjunct on inputs outside every
+                    # exclusion is discharged. Retain the original exclusions.
+                    proof_method = "logical_guarded_congruence"
+                    branch = MismatchBranch(proof_method, smt.FALSE)
+                    mismatch = FamilyMismatch(smt.FALSE, (branch,), (branch,))
             if (allow_logical_terminal and separate_stage_choices and boundary_observer is None and proof_method is None and observed_order is not None
                     and before.stage_graph is None and after.stage_graph is None
                     and all(o.error == smt.FALSE for fam in (before_family, after_family) for o in fam.outcomes)):
@@ -1193,6 +1219,9 @@ def query_solver(
             problem.soundness_exclusion,
         )
         if exactness.status == "sat":
+            in_domain_method = None
+            if problem.proof_method == "logical_guarded_congruence":
+                in_domain_method = problem.proof_method
             # A failing guard on one database rules out a universal proof.
             # Another database can still witness a mismatch if every guard
             # is total there for every legal execution on both sides.
@@ -1205,6 +1234,8 @@ def query_solver(
                                                 exact_requested, budget, branch)
                     if witness.status == "sat" or witness.phase == "model":
                         return classify_exact(witness)
+                    if witness.status == "unsat":
+                        in_domain_method = "smt"
             # The solver checked the disjunction. Attribute its result only
             # when all surviving disjuncts have the same explanation.
             reasons = {b.domain_reason for b in problem.soundness_exclusions if b.predicate != smt.FALSE}
@@ -1216,6 +1247,7 @@ def query_solver(
                 {},
                 reason,
                 "soundness",
+                in_domain_proof_method=in_domain_method,
             )
         if exactness.status == "unknown":
             return SolverQuery(
@@ -1231,7 +1263,7 @@ def query_solver(
                 f"{exactness.status!r}"
             )
 
-    if ((problem.proof_method == "logical_bag_congruence" or isinstance(problem.witness, _ProvenInputs))
+    if ((problem.proof_method in {"logical_bag_congruence", "logical_guarded_congruence"} or isinstance(problem.witness, _ProvenInputs))
             and problem.semantic_mismatch is not None
             and problem.semantic_mismatch.predicate == smt.FALSE):
         # The certificate has discharged the mismatch. Any independent domain
@@ -1294,7 +1326,7 @@ def query_solver(
             branch,
         )
         if query.status == "sat":
-            return classify_exact(query)
+            return classify_exact(replace(query, witness_error_side=branch.witness_error_side))
         if query.phase == "model":
             return query
         if query.status == "unknown" and first_unknown is None:
@@ -1478,7 +1510,8 @@ def solve(
         if (query.phase == "model" and problem.semantic_mode is None
                 and not problem.list_parameters and not problem.script.bounded_text_inputs):
             return Result("COUNTEREXAMPLE", row_bound, reason=query.reason)
-        return Result("UNKNOWN", row_bound, reason=query.reason, semantic_mode=problem.semantic_mode)
+        return Result("UNKNOWN", row_bound, reason=query.reason, semantic_mode=problem.semantic_mode,
+                      in_domain_proof_method=query.in_domain_proof_method)
     if query.status != "sat":
         raise SolverError(f"unexpected solver status {query.status!r}")
 
@@ -1486,7 +1519,7 @@ def solve(
         inputs = decode_model_inputs(problem, query.values)
     except ListWitnessError as error:
         return Result("UNKNOWN", row_bound, reason=str(error), semantic_mode=problem.semantic_mode)
-    return Result("COUNTEREXAMPLE", row_bound, **inputs)
+    return Result("COUNTEREXAMPLE", row_bound, witness_error_side=query.witness_error_side, **inputs)
 
 
 def _text_witness_error(problem, values):

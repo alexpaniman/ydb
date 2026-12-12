@@ -369,6 +369,19 @@ with `witness_row_bound`, preserving the larger check's table caps. Each
 direct check has its own construction and solver deadlines. The JSON array
 follows the requested order.
 
+For a decoded counterexample, `witness_error_side` identifies the plan
+that fails when the solver established a success-versus-error difference.
+For example, `before` means the original plan fails and the rewritten plan
+succeeds on the saved rows. Other mismatches can omit this field.
+
+An `UNKNOWN` result can include `in_domain_proof_method`. This means the
+plans agree on every input within the bound where all model exclusions
+are false. The method is `smt` for a restricted solver proof or
+`logical_guarded_congruence` for a structural proof using checked scalar
+lookups. The `reason` describes what remains open. In particular, when a
+scalar can return two rows, the verifier may still need to establish
+whether both plans evaluate it. Count this comparison as inconclusive.
+
 For a transformation pair with a scalar subquery, add `--search-scalar-witness`
 to either form. If a requested domain is inconclusive, the verifier can make
 one extra attempt with at most two rows per scalar source table and one in
@@ -377,7 +390,8 @@ consumer that can demand the scalar. The extra check uses the same solver and
 construction budgets and honors every original input restriction. Only a
 decoded counterexample carries over. Its `witness_table_row_bounds` records
 the search caps, while `row_bound` describes the requested domain. An
-unsuccessful search leaves the original verdict in place.
+unsuccessful search leaves the original verdict in place. The verifier skips
+this extra search when it has already proved agreement outside all exclusions.
 
 Add a repeatable table cap when one input needs a smaller bound. For example,
 `--rows 1000000 --table-rows /Root/test/ds/date_dim=1` checks up to a million

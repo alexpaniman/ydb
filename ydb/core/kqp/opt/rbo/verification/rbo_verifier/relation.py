@@ -302,6 +302,8 @@ class MismatchBranch:
     predicate: smt.Term
     domain_reason: str | None = None
     scalar_guard_side: str | None = None
+    witness_error_side: str | None = None
+    logical_guard_node: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -5871,6 +5873,18 @@ def _outcome_equal_matrix(
     )
 
 
+def _error_only_branches(left: Outcome, right: Outcome) -> tuple[MismatchBranch, ...]:
+    """Directional failures for two singleton languages without execution choices."""
+    enabled = smt.and_(left.enabled, right.enabled)
+    branches = (
+        MismatchBranch("preferred_left_error_only", smt.and_(enabled, left.error, smt.not_(right.error)),
+                       witness_error_side="before"),
+        MismatchBranch("preferred_right_error_only", smt.and_(enabled, smt.not_(left.error), right.error),
+                       witness_error_side="after"),
+    )
+    return tuple(b for b in branches if b.predicate != smt.FALSE)
+
+
 def _preferred_keyed_mismatch_branches(
     left: RelationFamily,
     right: RelationFamily,
@@ -6035,22 +6049,7 @@ def _preferred_keyed_mismatch_branches(
         "preferred_right_language_empty",
         smt.not_(right_outcome.enabled),
     )
-    append(
-        "preferred_left_error_only",
-        smt.and_(
-            both_enabled,
-            left_outcome.error,
-            smt.not_(right_outcome.error),
-        ),
-    )
-    append(
-        "preferred_right_error_only",
-        smt.and_(
-            both_enabled,
-            smt.not_(left_outcome.error),
-            right_outcome.error,
-        ),
-    )
+    branches.extend(_error_only_branches(left_outcome, right_outcome))
     for left_index in left_live:
         left_row = left_relation.rows[left_index]
         append(
@@ -6169,6 +6168,15 @@ def _family_mismatch(
         # A canonical P-or-P probe followed by P restarts the same proof with
         # less time. Select the one complete predicate before solver timing.
         preferred = _preferred_singleton_mismatch_branches(mismatch)
+        if preferred is not None:
+            a, b = left.outcomes[0], right.outcomes[0]
+            if (a.error != b.error and a.enabled == b.enabled == smt.TRUE
+                    and not (a.choices or b.choices or a.decisions or b.decisions)):
+                # A status difference needs no comparison of result payloads.
+                # Both errors agree. On joint success retain the full original
+                # mismatch, including duplicate counts and observable ordering.
+                success = smt.and_(smt.not_(a.error), smt.not_(b.error), preferred[0].predicate)
+                preferred = _error_only_branches(a, b) + (MismatchBranch("successful_results_differ", success),)
     if preferred is None and len(left.outcomes) == 1 and len(right.outcomes) >= MIN_GROUPED_PHYSICAL_OUTCOMES:
         # One logical outcome against many physical schedules benefits from
         # small exact disjunctions. Every original branch, including the two

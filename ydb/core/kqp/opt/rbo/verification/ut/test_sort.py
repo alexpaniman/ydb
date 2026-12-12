@@ -1593,7 +1593,7 @@ class PreferredKeyedMismatchTest(unittest.TestCase):
         ).mismatch
 
     def _assert_keyed_rejected(
-        self, left, right, script=None, *, expect_singleton=False,
+        self, left, right, script=None, *, expect_singleton=False, expect_split_errors=False,
     ):
         script = smt.Script() if script is None else script
         scalar = ScalarEncoder(script)
@@ -1611,8 +1611,21 @@ class PreferredKeyedMismatchTest(unittest.TestCase):
                 mismatch.branches[2].predicate, mismatch.branches[3].predicate,
             )
             self.assertIsNotNone(mismatch.preferred_branches)
-            self.assertEqual(len(mismatch.preferred_branches), 1)
-            self.assertIs(mismatch.preferred_branches[0], mismatch.branches[2])
+            if expect_split_errors:
+                # Even when the key certificate is rejected, a singleton
+                # can split off error status before the full comparison.
+                a, b = left.outcomes[0].error, right.outcomes[0].error
+                self.assertEqual(
+                    [(branch.witness_error_side, branch.predicate) for branch in mismatch.preferred_branches],
+                    [
+                        ("before", smt.and_(a, smt.not_(b))),
+                        ("after", smt.and_(smt.not_(a), b)),
+                        (None, smt.and_(smt.not_(a), smt.not_(b), mismatch.branches[2].predicate)),
+                    ],
+                )
+            else:
+                self.assertEqual(len(mismatch.preferred_branches), 1)
+                self.assertIs(mismatch.preferred_branches[0], mismatch.branches[2])
         else:
             self.assertIsNone(mismatch.preferred_branches)
         return mismatch
@@ -2221,6 +2234,7 @@ class PreferredKeyedMismatchTest(unittest.TestCase):
                     right_family,
                     script,
                     expect_singleton=name not in {"multi outcome", "choice"},
+                    expect_split_errors=name not in {"multi outcome", "choice", "decision"},
                 )
 
     def test_preferred_portfolio_caps_are_inclusive_and_fail_closed(self):

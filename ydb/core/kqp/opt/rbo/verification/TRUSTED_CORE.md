@@ -289,6 +289,24 @@ It validates both resulting plans and separately proves the complete
 successful result. A failure to establish either part leaves the original
 guard obligations in the row model.
 
+For `logical_guarded_congruence`, the row evaluator first records the actual
+inputs to checked logical projections on both sides. A successful input row
+with a missing count or a count above one would trigger a model exclusion.
+On databases outside all exclusions, a checked projection can therefore
+return the value directly. Only observations in the main logical evaluation
+can justify the substitution. A nested call can be disabled by an outer row.
+
+A global MIN with a COUNT of a required column counts even rows with a NULL
+payload. For a closed, deterministic lookup that cannot fail, this group
+always produces one row. The verifier rules out Uint64 count wraparound and
+matches the full typed lookup bag before replacing a separate scalar call
+by MIN. On the admitted inputs the lookup is empty or has a single row,
+so both return NULL on empty input and the same value otherwise. The
+verifier revalidates the transformed plans and proves their bag equality.
+Any peeled terminal ordering and limit must match. This argument discharges
+only the semantic mismatch outside the exclusions. Every original exclusion
+still has to be unreachable for an unrestricted bounded proof.
+
 A checked concatenation may precede a task-local TopSort and a matching
 Merge into the result stage when every eligible argument tuple is demanded. The proof
 compares both the typed arguments and their input bag, preserving the
