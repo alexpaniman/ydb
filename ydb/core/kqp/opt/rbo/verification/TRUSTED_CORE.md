@@ -246,8 +246,15 @@ including the merge of partial counts. Matching contributor bags therefore
 give the same count modulo 2**64 even for many-to-many joins. AVG has its own
 count lane and retains its separate headroom and rounding checks.
 
+The [aggregate checks](rbo_verifier/aggregate_stability.py) share named
+input facts between logical comparison and the shared subtree proof.
+The row limit comes from the caller. A bound on one group may be much
+smaller than the bound on its entire input. Only the single-scan caller
+can rely on matching visit orders for rounded integral AVG.
+
 The logical congruence proof gives each scan occurrence an independent row
-variable. For reordered self-joins it can use the occurrences' contributions
+variable. For reordered self-joins, [scan matching](rbo_verifier/scan_matching.py)
+can use the occurrences' contributions
 to result columns and predicates to propose a per-table permutation. The proof
 compares the full signatures again under that bijection. If the optimizer
 inlines a shared subtree, surviving aliases in its first copy can suggest

@@ -5,14 +5,15 @@ from dataclasses import replace
 from functools import cache
 
 from . import decimal
+from .aggregate_stability import AggregateFacts, aggregate_units, stable_aggregate
 from .analysis import AnalysisError, ValidatedPlan, _order_insensitive_limits, analyze_validated
 from .bounds import table_rows
 from .ir import (
     Aggregate, EmptySource, Filter, Join, LateralApply, Limit, OuterBind, Project, Scan, SnapshotError, Sort, UnionAll, plan_node_inputs,
 )
-from .logical_congruence import _total_aggregate, input_cardinality_bound
+from .logical_congruence import input_cardinality_bound
 from .projection_congruence import projected_observation
-from .types import DOUBLE, integer_bounds
+from .types import DOUBLE
 
 
 class _OutsideExpansion(Exception):
@@ -84,12 +85,9 @@ def order_independent_groups(context, bound, work_limit):
                     trait = replace(trait, unwrap=False)  # fixed empty-input coalesce
                 dtype = decimal.parse_type(schema[trait.input].type)
                 magnitude = rows * (10**dtype.precision - 1) if dtype is not None else None
-                units = None
-                if trait.state is not None and trait.state.kind in {"binary64_variance_v1", "integral_double_v1"}:
-                    limits = integer_bounds(trait.state.source_type)
-                    if limits is not None:
-                        units = max(-limits[0], limits[1] - 1)
-                if not _total_aggregate(trait, False, rows, magnitude, units, False, False):
+                units = aggregate_units(trait, magnitude=None, divisor=1, converted=None)
+                facts = AggregateFacts(finite_sum_bound=magnitude, units=units)
+                if not stable_aggregate(trait, rows, facts):
                     return False
             return True
 
