@@ -1023,6 +1023,14 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     scalar(missing, columns, project_window, input_schema, contexts))
         else:
             args = tuple(scalar(arg, columns, project_window, input_schema, contexts) for arg in expr.args)
+        if expr.kind == "eq":
+            # Only after checking both argument trees for admissible evaluation.
+            # A total, required pure call is reflexive on these exact types.
+            # Nullable results can be UNKNOWN and NaN need not equal itself.
+            left, right = expr.args
+            if (left.kind == "opaque" and left == right and args[0] == args[1] and left.nullable is False
+                    and left.result_type in _TRANSITIVE_TYPES):
+                return call(_TRUE, ())
         if expr.kind == "exists" and args[0] in markers:
             return markers[args[0]]
         if (expr.kind == "if_present" and args[0] in markers
@@ -1122,7 +1130,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             return frozenset((markers[value],))
         if positive and conditions.literals.get(value) == _TRUE:
             return frozenset()
-        predicate = value if positive else call(Expr("not"), (value,))
+        if positive:
+            predicate = value
+        elif (inverse := conditions.integer_complement(value)) is not None:
+            predicate = call(*inverse)
+        else:
+            predicate = call(Expr("not"), (value,))
         if before_evaluation:
             if expr.kind == "column":
                 # WHERE b and WHERE NOT b each select one present Boolean.
