@@ -959,6 +959,19 @@ def _build_problem(
                     observation = "sequence" if original_observed_order else "bag"
                 problem = _certified_problem(originals[0], row_bound, script, scalar, method)
                 return replace(problem, observation_kind=observation)
+            # Compare the bags below matching sorts only when both plans
+            # also take the same prefix. A separate anchor can require an
+            # ordered comparison of otherwise unordered middle plans.
+            if logical is None or logical[0].limit == logical[1].limit:
+                from .split_aggregate import split_aggregate_observation
+                observation = split_aggregate_observation(before_validated, after_validated, row_bound)
+                if observation is not None and (observed_order is not True or observation == "sequence"):
+                    if original_observed_order is False:
+                        observation = "bag"
+                    elif logical is not None:
+                        observation = "sequence"
+                    problem = _certified_problem(originals[0], row_bound, script, scalar, "logical_split_aggregate_congruence")
+                    return replace(problem, observation_kind=observation)
         database_bound = row_bound
         if (allow_logical_terminal and separate_stage_choices and logical is None and observed_order is not True
                 and boundary_observer is None and (row_bound if isinstance(row_bound, int) else row_bound.default) > 1):

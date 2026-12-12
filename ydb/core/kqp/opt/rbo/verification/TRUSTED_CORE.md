@@ -1141,6 +1141,34 @@ inspection and runtime replay currently reject index/lookup witnesses explicitly
 these proofs must not be reported as replay-confirmed.
 
 
+### Logical aggregates split across UNION ALL
+
+The [split aggregate certificate](rbo_verifier/split_aggregate.py) checks
+logical plans before the explicit row model. It recognizes an unordered
+UNION ALL of projected partial aggregates feeding a final aggregate. All
+arms must read the same producer through direct aliases and group by the
+same input columns. A COUNT arm may first group by exactly the grouping
+keys and the counted argument. Each distinct argument then contributes
+once, with COUNT ignoring the NULL representative. This preserves even
+a group whose arguments are all NULL.
+
+For each final output, exactly one arm supplies a partial and the others
+supply NULL. Every partial must be consumed exactly once. SUM of partial
+counts uses the same Uint64 arithmetic as COUNT. Other outputs require the
+matching MIN, MAX, SUM or AVG and compatible state. With no keys and no
+input, all partials are absent. The final row must restore zero for COUNT
+and NULL for the other aggregates. With keys, every arm covers all groups.
+The certificate only removes a checked unwrap when each contributing
+partial is required and the projection preserves the keys and outputs.
+
+Internal nodes must have a single consumer and cannot be exposed through
+subplans. The verifier validates the reconstructed schema and compares
+both plans with [logical congruence](rbo_verifier/logical_congruence.py).
+This still requires accumulator headroom and an order-independent result
+for integral AVG. The single-scan visitation shortcut is disabled because
+partial aggregation can change the reduction order. A common terminal sort
+and LIMIT lift equality of the underlying bags to the original observation.
+
 ### Routed native aggregate endpoints
 
 The optional execution payload reuses the C++ scan and StageGraph audits.

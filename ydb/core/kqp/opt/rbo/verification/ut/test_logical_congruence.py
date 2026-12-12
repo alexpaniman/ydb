@@ -18,6 +18,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     BINARY64_SEMANTIC_MODE, ExistsSubplan, InSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, input_cardinality_bound, proven_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split_aggregate_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
@@ -94,7 +95,119 @@ def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=Fa
             Snapshot((table,), Plan((scan, dedup, expanded, top), top.id, ("k", "n"), ())))
 
 
+def split_count_pair(grouped, average=False, required_value=False):
+    """COUNT(DISTINCT x) and a second aggregate over a shared scan."""
+    keys = ("k",) if grouped else ()
+    required = grouped or required_value
+    table = Table("t", (Column("k", "Int64", True), Column("x", "Int64", True), Column("v", "Int64", not required)), ())
+    scan = Scan("scan", "t", tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None)
+    count = AggregateTrait("x", "count", "n", "Uint64", False, True, False)
+    stat = AggregateTrait("v", "sum", "m", "Int64", not grouped, False, False)
+    if average:
+        state = AverageStateType("Double", "Uint64", False, "integral_double_v1", "Int64", 2)
+        stat = replace(stat, function="avg", output_type="Double", state=state)
+    group = Aggregate("group", scan.id, keys, (count, stat), "undefined", False)
+    before = Snapshot((table,), Plan((scan, group), group.id, keys + ("n", "m"), ()),
+                      semantic_mode=BINARY64_SEMANTIC_MODE if average else None)
+
+    def alias(field, output=None):
+        return Projection(output or field, Expr("column", column=field))
+
+    def absent(t):
+        return Expr("null", result_type=t, nullable=True)
+
+    def lift(field, t):
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        return Expr("if", (true, Expr("column", column=field), absent(t)), result_type=t, nullable=True)
+
+    a = Project("a", scan.id, tuple(alias(c.name) for c in table.columns), False)
+    b = Project("b", scan.id, (alias("k", "key"), alias("v", "value")), False)
+    pairs = Aggregate("pairs", a.id, keys + ("x",), (), "undefined", False)
+    left = Aggregate("left", pairs.id, keys, (replace(count, distinct=False),), "intermediate", False)
+    partial_stat = replace(stat, input="value", output_nullable=not required)
+    right = Aggregate("right", b.id, ("key",) if grouped else (), (partial_stat,), "intermediate", False)
+    x = Project("x", left.id, tuple(alias(k) for k in keys) + (
+        Projection("cnt", lift("n", "Uint64")), Projection("empty", absent(stat.output_type))), False)
+    y = Project("y", right.id, tuple(alias(k) for k in right.keys) + (
+        Projection("zero", absent("Uint64")), Projection("val", lift("m", stat.output_type)) if required else alias("m", "val")), False)
+    union = UnionAll("union", (UnionInput(x.id, keys + ("cnt", "empty")), UnionInput(y.id, right.keys + ("zero", "val"))),
+                     keys + ("counts", "stats"), False)
+    final = Aggregate("merged", union.id, keys, (
+        AggregateTrait("counts", "sum", "n", "Uint64", True, False, not grouped),
+        replace(stat, input="stats", output_nullable=True)), "final", False)
+    nodes = (scan, a, b, pairs, left, right, x, y, union, final)
+    if grouped:
+        checked = Project("checked", final.id, (alias("k"),) + tuple(
+            replace(alias(c), error_on_null=True, require_total=True) for c in ("n", "m")), True)
+        nodes += (checked,)
+    return before, replace(before, plan=replace(before.plan, nodes=nodes, root=nodes[-1].id))
+
+
 class LogicalCongruenceTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_split_aggregate_matches_explicit_empty_nullable_and_duplicate_rows(self):
+        for grouped, required in ((False, False), (False, True), (True, True)):
+            before, after = split_count_pair(grouped, required_value=required)
+            for a, b in ((before, after), (after, before)):
+                with mock.patch.object(verify, "Database", side_effect=AssertionError("allocated input rows")):
+                    problem = build_transformation_pair_problem(a, b, 10**18, 1000, observation_snapshot=before)
+                self.assertEqual(problem.proof_method, "logical_split_aggregate_congruence")
+                self.assertEqual(solve(problem, "unused", 10**18, 1000).status, "VERIFIED_BOUNDED")
+            for bound in (0, 2):
+                direct = build_logical_kernel_problem_for_tests(before, after, bound, 10000)
+                self.assertIsNone(direct.proof_method)
+                self.assertEqual(solve(direct, SOLVER, bound, 10000).status, "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_split_aggregate_rejects_wider_deduplication_and_non_null_padding(self):
+        before, after = split_count_pair(False)
+        nodes = after.plan.node_map()
+        y = nodes["y"]
+        one = Expr("literal", result_type="Uint64", nullable=True, value=1)
+        for change in (replace(nodes["pairs"], keys=("x", "v")),
+                       replace(y, columns=(Projection("zero", one), y.columns[1]))):
+            with self.subTest(node=change.id):
+                altered = replace(after, plan=replace(after.plan, nodes=tuple(
+                    change if n.id == change.id else n for n in after.plan.nodes)))
+                self.assertIsNone(split_aggregate_observation(ValidatedPlan(before), ValidatedPlan(altered), 2))
+                direct = build_logical_kernel_problem_for_tests(before, altered, 2, 10000)
+                self.assertEqual(solve(direct, SOLVER, 2, 10000).status, "COUNTEREXAMPLE")
+
+    def test_split_aggregate_does_not_inherit_single_scan_average_order(self):
+        left, right = map(ValidatedPlan, split_count_pair(True, average=True))
+        self.assertEqual(split_aggregate_observation(left, right, 2), "bag")
+        self.assertIsNone(split_aggregate_observation(left, right, 3))
+
+    def test_split_aggregate_checks_shared_group_domain_and_one_source_per_output(self):
+        before, after = split_count_pair(True)
+        nodes = after.plan.node_map()
+        second, union = nodes["b"], nodes["union"]
+        wrong_key = Projection("key", Expr("column", column="x"))
+        for change in (replace(second, columns=(wrong_key, second.columns[1])),
+                       replace(union, inputs=union.inputs + union.inputs[:1])):
+            with self.subTest(node=change.id):
+                altered = replace(after, plan=replace(after.plan, nodes=tuple(
+                    change if n.id == change.id else n for n in after.plan.nodes)))
+                self.assertIsNone(split_aggregate_observation(ValidatedPlan(before), ValidatedPlan(altered), 2))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_split_aggregate_retains_observed_order_and_limit(self):
+        def prefix(s, n):
+            sort = Sort("sorted", s.plan.root, (SortOrder("n", False, False),), None, "undefined")
+            count = Expr("literal", result_type="Uint64", nullable=False, value=n)
+            limit = Limit("limited", sort.id, count, None, "undefined", False)
+            return replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, sort, limit), root=limit.id))
+
+        before, after = split_count_pair(True)
+        left = prefix(before, 1)
+        for n in (1, 2):
+            problem = build_transformation_pair_problem(left, prefix(after, n), 2, 10000, observation_snapshot=left)
+            if n == 1:
+                self.assertEqual((problem.proof_method, problem.observation_kind), ("logical_split_aggregate_congruence", "sequence"))
+            else:
+                self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED" if n == 1 else "COUNTEREXAMPLE")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_strict_filter_discards_only_the_padding_it_rejects(self):
         columns = (Column("k", "Int64", True), Column("v", "Int64", True))

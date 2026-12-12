@@ -29,6 +29,7 @@ PY_SRCS(
     rbo_verifier/stable_pickle.py
     rbo_verifier/sort_network.py
     rbo_verifier/sort_strategy.py
+    rbo_verifier/split_aggregate.py
     rbo_verifier/stages.py
     rbo_verifier/string_order.py
     rbo_verifier/terminal_order.py

@@ -1,0 +1,161 @@
+"""Recognize independent aggregate columns split over one shared logical input."""
+
+from collections import defaultdict
+from dataclasses import replace
+
+from .analysis import AnalysisError, ValidatedPlan, analyze_validated
+from .ir import Aggregate, Expr, Project, Projection, SnapshotError, UnionAll, plan_node_inputs
+from .logical_congruence import _count_before_deduplication, _padded_column, proven_observation
+
+
+class _OutsideSplit(Exception):
+    pass
+
+
+def _combined_trait(start, end, grouped):
+    # Each non-padding column has exactly one producer per group. With
+    # no keys, empty input produces no partial and the final still emits
+    # a row. Only a COUNT needs the explicit empty-sum default of zero.
+    count = start.function == "count"
+    if (start.unwrap or end.distinct or start.output_type != end.output_type
+            or end.function != ("sum" if count else start.function)
+            or not end.output_nullable or end.unwrap != (count and not grouped)
+            or (grouped or count) and start.output_nullable):
+        raise _OutsideSplit
+    if start.function == "avg":
+        if (not start.state or start.state.kind not in {"decimal", "integral_double_v1"}
+                or start.state != end.state or start.distinct):
+            raise _OutsideSplit
+    elif (start.function not in {"count", "min", "max", "sum"} or start.state or end.state
+          or (count and start.output_type != "Uint64") or (start.distinct and not count)):
+        raise _OutsideSplit
+    return replace(start, output=end.output, output_nullable=not grouped and not count)
+
+
+def _merge_arm(arm, union, final, nodes, take, merged):
+    pad = take(arm.node, Project)
+    if pad.logical_window or any(c.error_on_null or c.require_total or c.require_at_most_one is not None
+                                 for c in pad.columns):
+        raise _OutsideSplit
+    values = {c.output: _padded_column(c.expression) for c in pad.columns}
+    if None in values.values():
+        raise _OutsideSplit
+    lanes = dict(zip(union.output, (values[c] for c in arm.columns)))
+    partial = take(pad.input, Aggregate)
+    if (partial.phase != "intermediate" or partial.distinct_all or not partial.aggregates
+            or any(t.distinct for t in partial.aggregates)
+            or tuple(lanes[k] for k in final.keys) != tuple(Expr("column", column=k) for k in partial.keys)):
+        raise _OutsideSplit
+
+    # COUNT over exactly (keys, argument) representatives drops the
+    # NULL representative too. A wider or narrower deduplication
+    # cannot be removed by this rule.
+    folded = _count_before_deduplication(partial, nodes)
+    if folded is not partial:
+        take(partial.input, Aggregate)
+    aliases = take(folded.input, Project)
+    if aliases.logical_window or any(c.expression.kind != "column" or c.error_on_null or c.require_total
+                                     or c.require_at_most_one is not None for c in aliases.columns):
+        raise _OutsideSplit
+    inputs = {c.output: c.expression.column for c in aliases.columns}
+    domain = aliases.input, tuple(inputs[k] for k in folded.keys)
+    starts = {t.output: t for t in folded.aggregates}
+    for end in final.aggregates:
+        lane = lanes[end.input]
+        if lane.kind == "null":
+            continue
+        start = starts.pop(lane.column, None)
+        if start is None or end.output in merged:
+            raise _OutsideSplit
+        merged[end.output] = _combined_trait(replace(start, input=inputs[start.input]), end, bool(final.keys))
+    if starts:
+        raise _OutsideSplit
+    return domain
+
+
+def _collapse(validated):
+    snapshot = validated.snapshot
+    plan = snapshot.plan
+    finals = [n for n in plan.nodes if isinstance(n, Aggregate) and n.phase == "final"]
+    if not finals:
+        return validated
+    nodes = plan.node_map()
+    parents = defaultdict(list)
+    for n in plan.nodes:
+        for child in plan_node_inputs(n):
+            parents[child].append(n)
+    protected = {plan.root}
+    for sub in plan.subplans:
+        protected.add(sub.root)
+        protected.update(sub.consumers)
+    removed = set()
+    changed = {}
+
+    def take(name, kind):
+        node = nodes[name]
+        if (not isinstance(node, kind) or name in protected or len(parents[name]) != 1
+                or name in removed or name in changed):
+            raise _OutsideSplit
+        removed.add(name)
+        return node
+
+    for final in finals:
+        union = take(final.input, UnionAll)
+        if union.ordered or final.distinct_all or not final.aggregates:
+            raise _OutsideSplit
+        grouped = bool(final.keys)
+        common = None
+        merged = {}
+        for arm in union.inputs:
+            domain = _merge_arm(arm, union, final, nodes, take, merged)
+            if common is not None and common != domain:
+                raise _OutsideSplit
+            common = domain
+        if common is None or len(merged) != len(final.aggregates):
+            raise _OutsideSplit
+        source, keys = common
+        changed[final.id] = replace(final, input=source, keys=keys, phase="undefined",
+                                    aggregates=tuple(merged[t.output] for t in final.aggregates))
+        if grouped:
+            # All arms have the same key domain, including groups where
+            # COUNT(DISTINCT) saw only NULLs. A checked projection can
+            # unwrap each required lane and restore the union key names.
+            if final.id in protected or len(parents[final.id]) != 1:
+                raise _OutsideSplit
+            project, = parents[final.id]
+            if (not isinstance(project, Project) or project.logical_window or project.id in removed
+                    or project.id in changed or any(project.id in sub.consumers for sub in plan.subplans)):
+                raise _OutsideSplit
+            expected = {name: Projection(name, Expr("column", column=name), True, True) for name in merged}
+            expected.update({k: Projection(k, Expr("column", column=k)) for k in final.keys})
+            if {c.output: c for c in project.columns} != expected:
+                raise _OutsideSplit
+            names = dict(zip(final.keys, keys))
+            changed[project.id] = replace(project, columns=tuple(
+                Projection(c.output, Expr("column", column=names.get(c.output, c.output))) for c in project.columns))
+
+    candidate = ValidatedPlan(replace(snapshot, plan=replace(
+        plan, nodes=tuple(changed.get(n.id, n) for n in plan.nodes if n.id not in removed))))
+    for name in changed:
+        if isinstance(nodes[name], Aggregate) and nodes[name].keys:
+            continue  # private input to the checked projection
+        if validated.schemas[name] != candidate.schemas[name]:
+            raise _OutsideSplit
+    analyze_validated(validated)
+    return candidate
+
+
+def split_aggregate_observation(before, after, row_bound):
+    """Prove the normalized bags, including aggregate bounds on both sides."""
+    if any(v.snapshot.stage_graph is not None for v in (before, after)):
+        return None
+    try:
+        left, right = _collapse(before), _collapse(after)
+    except (_OutsideSplit, SnapshotError, AnalysisError):
+        return None
+    if left is before and right is after:
+        return None
+    # A two-phase AVG may regroup partial sums. Require a proof independent
+    # of visitation order, even when both inputs are the very same scan.
+    return proven_observation(left.snapshot, right.snapshot, before_evaluation=True,
+                              row_bound=row_bound, schemas=(left.schemas, right.schemas), preserve_scan_order=False)
