@@ -1922,6 +1922,7 @@ class SolverTest(unittest.TestCase):
         self.assertEqual([small["status"], large["status"]], ["COUNTEREXAMPLE"] * 2)
         self.assertEqual(large["native_structure_sha256"], digests)
         self.assertEqual((large["row_bound"], large["witness_row_bound"]), (10**18, 1))
+        self.assertEqual((large["proof_method"], large["solver_row_bound"]), ("single_row_bag_smt", 1))
         self.assertEqual(large["witness"], small["witness"])
 
     def test_small_witness_refutes_a_larger_table_cap(self):
