@@ -1662,9 +1662,29 @@ class AdapterTest(unittest.TestCase):
     def test_duplicate_json_keys_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "input.json"
-            path.write_text('{"format": "a", "format": "b"}')
-            with self.assertRaisesRegex(AdapterError, "duplicate JSON key"):
-                load_archive(path)
+            for name, text in (("format", '{"format": "a", "format": "b"}'),
+                               ("flags", r'{"type": {"flags": 0, "fl\u0061gs": 0}}')):
+                path.write_text(text)
+                with self.subTest(name=name), self.assertRaisesRegex(AdapterError, f"duplicate JSON key: {name}"):
+                    load_archive(path)
+
+    def test_validate_repeated_type_annotations_and_opaque_hex(self):
+        raw = Fixture(nullable=True).raw
+        # A diagnostic label can contain arbitrary bytes. Its hex spelling
+        # still has to be canonical even if no operator consumes the label.
+        raw["registry"][0]["alias_hex"] = "ff00"
+        NativeArchive(raw)
+        for value in (None, 42, "a", "FF", "00  ff", "0g", "00\n\n"):
+            raw["registry"][0]["alias_hex"] = value
+            with self.subTest(value=value), self.assertRaises(AdapterError):
+                NativeArchive(raw)
+
+        for update in ({"flags": False}, {"kind": 6.0}, {"items": []}, {"text": None}):
+            raw = Fixture(nullable=True).raw
+            # Only corrupt the second occurrence of the read's row type.
+            raw["operators"][2]["type"]["item"]["items"][0]["type"].update(update)
+            with self.subTest(update=update), self.assertRaises(AdapterError):
+                NativeArchive(raw)
 
     def test_cli_receipt_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as temporary:
