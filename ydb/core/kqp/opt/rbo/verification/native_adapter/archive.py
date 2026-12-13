@@ -23,7 +23,8 @@ def require(condition, message):
 
 
 def keys(value, required, optional=()):
-    require(isinstance(value, dict), "expected object")
+    if not isinstance(value, dict):
+        raise AdapterError("expected object")
     actual = value.keys()
     if actual == required:
         return
@@ -34,29 +35,41 @@ def keys(value, required, optional=()):
 
 
 def uint(value):
-    require(type(value) is int and value >= 0, "expected nonnegative integer")
+    if type(value) is not int or value < 0:
+        raise AdapterError("expected nonnegative integer")
     return value
 
 
 def boolean(value):
-    require(type(value) is bool, "expected Boolean")
+    if type(value) is not bool:
+        raise AdapterError("expected Boolean")
     return value
 
 
 def string(value):
-    require(isinstance(value, str), "expected string")
+    if not isinstance(value, str):
+        raise AdapterError("expected string")
     return value
 
 
 def array(value):
-    require(isinstance(value, list) and len(value) <= MAX_NODES, "invalid or oversized array")
+    if not isinstance(value, list) or len(value) > MAX_NODES:
+        raise AdapterError("invalid or oversized array")
     return value
 
 
-def unhex(value, *, text=True):
+_HEX = re.compile(r"[0-9a-f]*")
+
+
+def _check_hex(value):
+    """Validate opaque archive bytes without allocating a decoded copy."""
     string(value)
-    require(len(value) <= MAX_BYTES and len(value) % 2 == 0 and re.fullmatch(r"[0-9a-f]*", value) is not None,
-            "expected lowercase byte hex")
+    if len(value) > MAX_BYTES or len(value) % 2 or not _HEX.fullmatch(value):
+        raise AdapterError("expected lowercase byte hex")
+
+
+def unhex(value, *, text=True):
+    _check_hex(value)
     result = bytes.fromhex(value)
     if not text:
         return result
@@ -77,11 +90,15 @@ def unique_map(items, key="id"):
 
 
 def _json_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise AdapterError(f"duplicate JSON key: {key}")
-        result[key] = value
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        # Only walk the pairs a second time to name the first duplicate.
+        seen = set()
+        for key, _ in pairs:
+            if key in seen:
+                raise AdapterError(f"duplicate JSON key: {key}")
+            seen.add(key)
+        raise AdapterError("duplicate JSON key")
     return result
 
 
@@ -104,6 +121,13 @@ def load_archive(path, *, with_digest=False):
     raw, digest = load_json_artifact(path)
     archive = NativeArchive(raw)
     return (archive, digest) if with_digest else archive
+
+
+# Wide row types repeat at each typed expression. Reuse the expected
+# field sets while validating every annotation and counting every node.
+_TYPE_FIELDS = frozenset({"kind", "text", "flags"})
+_TYPE_SHAPES = {3: _TYPE_FIELDS | {"items"}, 5: _TYPE_FIELDS | {"item"}, 8: _TYPE_FIELDS | {"item"}}
+_MEMBER_FIELDS = frozenset({"name_hex", "type"})
 
 
 class NativeArchive:
@@ -132,8 +156,8 @@ class NativeArchive:
         for item in self.registry.values():
             keys(item, {"id", "alias_hex", "column_hex"})
             require(re.fullmatch(r"0|[1-9][0-9]*", item["id"]) is not None, "IU ID must be canonical decimal")
-            unhex(item["alias_hex"], text=False)
-            unhex(item["column_hex"], text=False)
+            _check_hex(item["alias_hex"])
+            _check_hex(item["column_hex"])
         for node in self.operators.values():
             keys(node, {"id", "kind", "native_kind", "complete", "type", "children", "fields",
                         "expressions", "stage_id", "physical_properties_present"}, {"unstaged_properties"})
@@ -170,7 +194,7 @@ class NativeArchive:
             keys(node, common | ({"argument_index", "used_in_depends_on"} if node["kind"] == "Argument" else set()))
             require(node["kind"] in {"Atom", "Callable", "Lambda", "Argument", "Arguments", "List", "World"},
                     "unknown expression node kind")
-            unhex(node["content_hex"], text=False)
+            _check_hex(node["content_hex"])
             uint(node["flags"])
             uint(node["state"])
             self._type(node["type"])
@@ -186,7 +210,7 @@ class NativeArchive:
                 self._ref(scope["outer"])
                 self._ref(scope["inner"])
             for constraint in array(node["constraints_text_hex"]):
-                unhex(constraint, text=False)
+                _check_hex(constraint)
             require(node["constraints_available"] or not node["constraints_text_hex"], "constraints unavailable but supplied")
             if node["kind"] == "Argument":
                 uint(node["argument_index"])
@@ -209,10 +233,8 @@ class NativeArchive:
         self._type_nodes += 1
         require(depth <= 64 and self._type_nodes <= MAX_REFERENCES, "type depth/node budget exceeded")
         require(isinstance(value, dict), "invalid type annotation")
-        kind = value.get("kind")
-        required = {"kind", "text", "flags"} | ({"item"} if kind in {5, 8} else {"items"} if kind == 3 else set())
-        keys(value, required)
-        uint(kind)
+        kind = uint(value.get("kind"))
+        keys(value, _TYPE_SHAPES.get(kind, _TYPE_FIELDS))
         uint(value["flags"])
         string(value["text"])
         if kind in {5, 8}:
@@ -220,10 +242,10 @@ class NativeArchive:
             self._type(value["item"], depth + 1)
         if kind == 3:
             for item in array(value["items"]):
-                keys(item, {"name_hex", "type"})
+                keys(item, _MEMBER_FIELDS)
                 # Optimizer source/provenance expressions can retain repeated SQL
                 # labels. Interpreted IU rows check uniqueness at scope binding.
-                unhex(item["name_hex"], text=False)
+                _check_hex(item["name_hex"])
                 require(item["type"] is not None, "untyped struct member")
                 self._type(item["type"], depth + 1)
 
