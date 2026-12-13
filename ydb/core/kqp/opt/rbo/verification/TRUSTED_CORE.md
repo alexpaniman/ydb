@@ -1742,6 +1742,53 @@ argument. Z3 sees the reduced obligation. The
 [mutation tests](native_adapter/tests/test_window_context.py) exercise each
 binding and the boundary with explicit evaluation.
 
+### Moving windows with explicit rows
+
+The [native adapter](native_adapter/relational.py) converts PRECEDING and
+FOLLOWING into signed offsets in sort direction. An unbounded end has
+no offset. [Admission](rbo_verifier/window_admission.py) requires a single
+partition, order and frame definition for the moving reductions of one
+unstaged logical Window. The [evaluator](rbo_verifier/relation.py) computes
+one membership matrix for all those calls, then the
+[window kernel](rbo_verifier/window.py) applies the ordinary aggregate
+reductions to the selected rows. A frame that skips the current row can
+be empty, even with required arguments. COUNT returns zero on an empty
+frame. The other admitted reductions return NULL.
+
+An integer `Abs` in the sort expression preserves type and nullability.
+The [scalar evaluator](rbo_verifier/scalar.py) keeps the minimum signed
+integer unchanged, as MiniKQL does with `SafeNeg`. This makes the
+operation total. The structural checker keeps the typed operation and
+its input in the comparison. The [adapter tests](native_adapter/tests/test_window_context.py)
+exercise the large-bound proof and change the order from `Abs(x)` to `x`.
+
+* ROWS uses consecutive positions within a NULL-safe partition. When
+  keys can tie, each enabled ordinal assignment respects the sort keys.
+  Counting earlier live rows in the partition removes gaps from absent
+  rows and other partitions. All ROWS calls and ROW_NUMBER in that
+  Window see the same tie order. Separate executions choose independently.
+  A NULL argument occupies its position and contributes nothing.
+* RANK counts strictly preceding rows. DENSE_RANK counts one live
+  representative per preceding peer group. A RANGE frame with only
+  unbounded and current-row ends compares peer ranks, including for
+  composite keys.
+* A nonzero RANGE offset needs one numeric order key. Integer differences
+  use mathematical integers. For Double, form each rounded endpoint
+  with the [binary64 primitives](rbo_verifier/floating.py) before comparing
+  keys. Two NULLs or two NaNs remain peers even when the interval skips
+  zero. Crossing either block requires an unbounded end on that side.
+  See the MiniKQL [comparator](../../../../../../yql/essentials/minikql/mkql_core_window_frames_collector_params_deserializer.h)
+  and [endpoint arithmetic](../../../../../../yql/essentials/minikql/mkql_saturated_math.h).
+
+The [join assignment check](native_adapter/cbo.py) can preserve a
+single moving COUNT across an unstaged join with a RANGE frame.
+For ROWS it also requires a NULL-safe unique key covered by partition
+and order fields. Otherwise a different join traversal could give an
+occurrence another position. The [frame tests](ut/test_window_rows.py)
+cover direction, empty selections, special values and numeric limits.
+The [rank tests](ut/test_window_rank.py) enumerate tied assignments and
+check the correlation between position and running SUM.
+
 ### Whole-partition expansion
 
 Read [window_partition.py](native_adapter/window_partition.py) for the
@@ -1772,15 +1819,6 @@ rounding certificate at its producer, before any join or filter can
 discard it. An inexact group of more than two contributors can leave
 the proof open. The [tests](native_adapter/tests/test_window_context.py)
 exercise both producers and remove NULL-safe matching on the join.
-
-For moving COUNT the admitted frames include the current row. ROWS
-counts consecutive positions within a partition, sharing one peer order
-across the Window. A NULL argument consumes a position but contributes
-zero. RANGE uses one integer order key and computes the directed distance
-in mathematical integers. NULL keys are peers. A mixed pair can cross
-only an unbounded end on the corresponding side. The
-[ground tests](ut/test_window_rows.py) cover both directions, missing
-rows, partition boundaries, NULLs and integer extrema.
 
 The structural proof checks the following conditions.
 

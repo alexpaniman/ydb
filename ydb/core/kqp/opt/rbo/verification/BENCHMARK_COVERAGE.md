@@ -26,11 +26,10 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `a0d1973ed08` reproduced all 886 frozen two-row
+The standalone binary at `96191f54d00` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 84.7 seconds on a repeat run and 119.7 during the wider replay.
-Previous runs in isolation
-took 71.6 seconds at `b9b3d316d72` and 71.2 at `5f154ae09a4`. Of the 886
+It took 93.5 seconds while other suites ran. At `a0d1973ed08` it took
+84.7 seconds on a repeat run and 119.7 during the wider replay. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns.
@@ -42,12 +41,12 @@ All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,343 comparisons in the four suites below at both bounds
 and 2,304 generated checks at two rows, all 13,292 results matched
-`24fb3db67e0` on every verdict field. The same five
+`a0d1973ed08` on every verdict field. The same five
 [capture gaps](#offline-rule-coverage) remain. Compared with
 `5f154ae09a4`, the verifier added
 [proofs under scalar lookup restrictions](#diagnosing-scalar-cardinality-gaps)
 to 134 reports and replay arguments to 27 more. All 161 still report
-`UNKNOWN` on the original inputs. The standalone command verified all
+`UNKNOWN` on the original inputs. The earlier standalone check verified all
 190 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
 against the same plan hashes.
 
@@ -58,7 +57,12 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`d701ccd8600f7205641172541a2a5d587ea7e3e4306bb060592c256f650c1e6f`.
+`cd64c47591dd779c1a8cea2c5dfb00c0adedadb0a32eb997d4df498f76ecea64`.
+
+The separate [window suite](#window-rewrites) retained 1,041 proofs at
+two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
+the number of direct SMT proofs from 422 to 1,023. The remaining 18
+comparisons have tied outputs in Window 05.
 
 The [rule-wide explicit row check](offline/README.md#check-window-expansion)
 at source SHA-256
@@ -624,6 +628,43 @@ changes on MAX or a unique input. One storage case needed a retry after
 a solver timeout. The [integer tests](native_adapter/tests/test_window_context.py)
 give concrete counterexamples for lost NULL partitions and changed
 COUNT frame offsets.
+
+At `96191f54d00`, the standalone verifier retained every ordinary proof
+at both bounds. All 22 changes in the 2,082 verdicts were in Window 39.
+Integer `Abs` now has row semantics. Eighteen proofs used archive identity
+and four used logical projection congruence. Two of those four also
+changed the recorded source of the observation.
+
+With [explicit rows](offline/README.md#check-window-expansion), the verifier
+now constructs SMT for every captured event. At two rows it proved
+**1,023 of 1,041** with an 11-second solver budget. All 422 earlier
+proofs held. Of the 601 newly supported comparisons, 115 had different
+before and after archives.
+
+| Phase | Explicit SMT proofs | New proofs | New proofs with changed archives |
+|---|---:|---:|---:|
+| Logical | 641 / 655 | 380 | 112 |
+| Later | 382 / 386 | 221 | 3 |
+
+The other 18 comparisons all belong to Window 05. The ordinary proof
+matches the possible terminal tie orders. The explicit
+[binary64 check](contracts/THEOREM.md#reading-a-binary64-verdict)
+requires all independent orders to agree. To test that requirement,
+fix `(a,b,c,e)` to `(1,1,NULL,4)` and `(2,2,NULL,3)`. For every comparison
+Z3 admitted a successful execution on each side with
+`(b,c,sales) = (1,NULL,4)` at the second output position and
+`rank_within_parent` equal to 1 or 2. Rank 3 was impossible there.
+Seven comparisons even had byte-identical plan archives. A disagreement
+between such orders cannot establish an optimizer bug.
+
+For a negative control, replace one moving aggregate frame at a time
+with CURRENT ROW through CURRENT ROW in the first input plan of each
+example. The ordinary proof declined all 53 changes. Explicit rows
+reported 53 possible binary64 mismatches. To exercise concrete witnesses,
+omit examples with AVG and replace Double with Int64 in the synthetic
+inputs and type annotations. At two rows the standalone explicit check
+proved all 45 self comparisons and returned a witness for each of the
+45 changed frames. These are deliberately generated changes.
 
 In a separate arithmetic check, Z3 ruled out different means for two arbitrary Int64
 totals when the binary64 addition was expressed as one rounding of

@@ -72,10 +72,12 @@ reduction and the adapter verifies routing and visible sort ties.
 This proof preserves the reduction's possible rounded results. It
 does not justify the original expansion. These proof records cannot be exported as
 row snapshots. With `--explicit-rows` the adapter lowers the original
-archives directly to the row interpreter. This includes whole-frame integer
-SUM, MIN, MAX and AVG, Interval SUM, and ordered COUNT over supported
-ROWS and RANGE frames. See the [Window 03 example](../offline/README.md#check-window-expansion)
-for a comparison with and without a range restriction.
+archives directly to the row interpreter. It supports whole partitions
+and [moving ROWS and RANGE frames](../TRUSTED_CORE.md#moving-windows-with-explicit-rows)
+with integer and Decimal SUM, MIN, MAX and AVG, Interval SUM and COUNT.
+It can also compute DENSE_RANK and share an order between ROW_NUMBER
+and a running aggregate. See the [window examples](../offline/README.md#check-window-expansion)
+for a moving frame and a whole partition with and without a range restriction.
 
 When a base read has a range outside the C++ predicate exporter's vocabulary,
 the native archive retains its execution route and marks the read with
