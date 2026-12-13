@@ -1233,6 +1233,86 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=10**18,
                                                     schemas=(schemas, schemas)), "bag" if safe else None)
 
+    def test_combined_byte_limits_respect_multiplicity_and_intermediate_widths(self):
+        table = Table("names", tuple(Column(k, "Utf8", True) for k in ("x", "y", "z")), ())
+        scan = Scan("read", table.name, tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None, storage="column")
+        x, y, z = (Expr("column", column=c.name) for c in table.columns)
+        limit = (1 << 32) - 1
+
+        def number(n, kind="Uint32"):
+            return Expr("literal", result_type=kind, nullable=False, value=n)
+
+        def size(field):
+            return Expr("text_call", (field,), result_type="Uint32", nullable=True, fingerprint="Size")
+
+        def add(a, b):
+            return Expr("add", (a, b), result_type=a.result_type, nullable=True)
+
+        def wide(value):
+            return Expr("widen_integral", (value,), result_type="Uint64", nullable=True)
+
+        def le(value, n):
+            return Expr("lte", (value, number(n, value.result_type)))
+
+        def concat(a, b):
+            return Expr("text_call", (a, b), result_type="Utf8", nullable=True, fingerprint="Concat")
+
+        def check(gate, expected, *, last=y, early=True, separator="é"):
+            sep = Expr("literal", result_type="Utf8", nullable=False, value=separator)
+            payload = concat(concat(x, sep), last)
+            where = Filter("selected", scan.id if early else "payload", gate)
+            columns = (Projection("result", payload), Projection("x", x), Projection("y", y), Projection("z", z))
+            project = Project("payload", where.id if early else scan.id, columns, False)
+            nodes = (scan, where, project) if early else (scan, project, where)
+            snap = Snapshot((table,), Plan(nodes, nodes[-1].id, ("result",), ()))
+            schema = ValidatedPlan(snap).schemas
+            kind = proven_observation(snap, snap, before_evaluation=True, row_bound=10**18, schemas=(schema, schema))
+            self.assertEqual(kind, "bag" if expected else None)
+
+        total = add(size(x), size(y))
+        fits = le(total, limit - 2)
+        check(fits, True)
+        check(fits, False, early=False)
+        check(fits, False, separator="é!")
+        check(fits, False, last=z)
+        check(fits, False, last=x)
+        check(le(add(size(x), size(x)), limit - 2), True, last=x)
+        check(le(total, limit - 1), False)
+        check(Expr("or", (fits, le(size(z), 1))), False)
+        check(Expr("or", (fits, le(size(x), 1))), True)
+        # Two maximum column values plus two bytes wrap to zero in
+        # Uint32. A widening *after* that addition still sees zero.
+        wrapped = add(total, number(2))
+        check(le(wrapped, limit), False)
+        check(le(wide(wrapped), 1), False)
+        check(le(add(wide(total), number(2, "Uint64")), limit), True)
+        check(le(add(total, number(1)), limit - 1), True)
+        check(le(add(total, number(1)), limit), False)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_disequality_follows_only_required_join_equalities(self):
+        table = Table("T", (Column("x", "Int64", True), Column("y", "Int64", True)), ())
+        scan = Scan("s", "T", (ScanColumn("x", "x"), ScanColumn("y", "y")), None, None)
+        x, y = Expr("column", column="x"), Expr("column", column="y")
+        seven = Expr("literal", result_type="Int64", nullable=False, value=7)
+        same = Expr("eq", (x, y))
+
+        def different(a, b):
+            return Expr("not", (Expr("eq", (a, b)),))
+
+        def selected(*terms):
+            gate = Filter("f", "s", Expr("and", terms))
+            return Snapshot((table,), Plan((scan, gate), gate.id, ("x", "y"), ()))
+
+        initial = selected(same, different(x, seven))
+        self.assert_agrees_with_rows(initial, selected(same, different(seven, y)), "VERIFIED_BOUNDED")
+        self.assert_agrees_with_rows(initial, selected(same, different(y, replace(seven, value=8))), "COUNTEREXAMPLE")
+        alternate = Expr("or", (same, Expr("exists", (x,))))
+        self.assert_agrees_with_rows(selected(alternate, different(x, seven)),
+                                     selected(alternate, different(y, seven)), "COUNTEREXAMPLE")
+        self.assert_agrees_with_rows(selected(different(x, y), different(x, seven)),
+                                     selected(different(x, y), different(y, seven)), "COUNTEREXAMPLE")
+
     def test_variance_needs_one_common_value_and_exact_weighted_means(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
 

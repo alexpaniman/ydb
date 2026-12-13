@@ -68,6 +68,7 @@ class PredicateFacts:
     literals: dict[int, Expr] = field(default_factory=dict)
     comparisons: dict[int, tuple[Expr, tuple[int, int]]] = field(default_factory=dict)
     equalities: dict[int, tuple[int, int]] = field(default_factory=dict)
+    disequalities: dict[int, tuple[int, int]] = field(default_factory=dict)
     equality_types: dict[int, str] = field(default_factory=dict)
     disjunctions: dict[int, frozenset[frozenset[int]]] = field(default_factory=dict)
     integer_ranges: dict[int, tuple[int, int, int]] = field(default_factory=dict)
@@ -90,6 +91,8 @@ class PredicateFacts:
             self.coalesced[key] = _Coalesce(op, *args)
         elif op.kind == "exists":
             self.null_tests[key] = _FieldPredicate(op, args)
+        elif op.kind == "not" and args[0] in self.equalities:
+            self.disequalities[key] = self.equalities[args[0]]
         elif op.kind == "not" and args[0] in self.null_tests:
             child = self.null_tests[args[0]]
             self.null_tests[key] = replace(child, negated=not child.negated)
@@ -160,7 +163,18 @@ class PredicateFacts:
                 fixed.update((x, self.literals[root].value) for x in group)
         remaining = predicates.difference(edges)
         if propagate_ranges:
-            remaining = self._ranges(remaining, leaders, groups, fixed, call)
+            # Keep all positive equalities, so each substitution is on a
+            # present, same-type value of this conjunction. A negated
+            # equality never contributes an edge to the component.
+            negated = remaining & self.disequalities.keys()
+            for predicate in negated:
+                a, b = self.disequalities[predicate]
+                if a in leaders or b in leaders:
+                    same = call(Expr("eq"), (leaders.get(a, a), leaders.get(b, b)))
+                    terms.add(call(Expr("not"), (same,)))
+                else:
+                    terms.add(predicate)
+            remaining = self._ranges(remaining - negated, leaders, groups, fixed, call)
         return remaining | terms
 
     def _ranges(self, predicates, leaders, groups, fixed, call):

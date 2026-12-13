@@ -29,6 +29,7 @@ from .integral_average import group_profile, integral_average_input, rounded_int
 from .integral_variance import integral_deviation_input, stable_variance_domain
 from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral_arithmetic_finite_abs_bound
 from .scan_matching import match_scan_occurrences, scan_labels_for_aliases
+from .text_bounds import TextBounds
 from .types import (
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_ordered_type,
     VOID, key_matches_itself, partition_reduction_type,
@@ -414,9 +415,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     markers = {}
     count_presence = {}
     empty_count_tests = {}
-    stored_text = {}
-    byte_sources = {}
-    measured_text = {}
+    text = TextBounds()
     integral_magnitudes = {}
     stored_integer_intervals = {}
     integral_divisors = {}
@@ -441,37 +440,6 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             else:
                 choices = values if choices is None else choices & values
         return choices
-
-    def filtered_text_bounds(predicates):
-        limits = dict.fromkeys(counts.null_fields(predicates), 0)
-        for size, (_, high) in counts.filtered_intervals(predicates).items():
-            if size in measured_text:
-                field = measured_text[size]
-                limits[field] = min(limits.get(field, 2**32 - 1), max(0, high - 1))
-        for predicate in conditions.equalities.keys() & predicates:
-            a, b = conditions.equalities[predicate]
-            for field, literal in ((a, b), (b, a)):
-                value = conditions.literals.get(literal)
-                if (value is not None and value.result_type in STRING_TYPES
-                        and conditions.equality_types.get(field) in STRING_TYPES):
-                    size = len(value.value.encode("utf-8"))
-                    limits[field] = min(limits.get(field, size), size)
-        return limits
-
-    def text_contexts(predicates):
-        # A true disjunction guarantees one of its arms. Keep each arm's
-        # constraints together when two different operands can be shortened.
-        # Dropping a disjunction beyond the budget only weakens the bound.
-        cases = [filtered_text_bounds(predicates)]
-        for predicate in conditions.disjunctions.keys() & predicates:
-            alternatives = conditions.disjunctions[predicate]
-            if len(cases) * len(alternatives) > 8:
-                continue
-            bounds = [filtered_text_bounds(part) for part in alternatives]
-            if all(bounds):
-                cases = [{**common, **{k: min(common.get(k, v), v) for k, v in arm.items()}}
-                         for common in cases for arm in bounds]
-        return tuple(((), case) for case in cases)
 
     # Each input reference binds its own row occurrence. Allow for explicit
     # fan-out while keeping visits linear in the stored graph, even if a
@@ -623,13 +591,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     # Including overflow and NULL, a deterministic image of one
                     # column cannot contain more distinct values than its input.
                     counts.integer_images[key] = counts.integer_images.get(source, source)
-        if expr.kind == "utf8_bytes":
-            byte_sources[key] = args[0]
+        if before_evaluation and expr.kind in {"utf8_bytes", "if_present", "text_call", "widen_integral", "add"}:
+            text.record(key, expr, args, conditions.literals)
         if expr.kind == "text_call" and expr.fingerprint == "Size":
-            field = byte_sources.get(args[0], args[0])
-            measured_text[key] = field
-            if field in stored_text:
-                integral_magnitudes[key] = stored_text[field]
+            field = text.sources.get(args[0], args[0])
+            if field in text.stored:
+                integral_magnitudes[key] = text.stored[field]
         if expr.kind in {"eq", "lt", "lte", "gt", "gte"}:
             conditions.comparisons[key] = (expr, args)
             if all(conditions.equality_types.get(a) in INTEGER_TYPES
@@ -716,35 +683,6 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             predicate_divisors[key] = field, power_of_two_divisor(value)
         return key
 
-    def byte_bound(expr, columns, bindings, limits):
-        if expr.kind == "bound" and expr.depth < len(bindings):
-            return bindings[expr.depth]
-        if expr.kind == "column":
-            field = columns[expr.column]
-            return min(stored_text.get(field, 2**32 - 1), limits.get(field, 2**32 - 1))
-        if expr.kind == "literal" and expr.result_type in STRING_TYPES:
-            return len(expr.value.encode("utf-8"))
-        if expr.result_type in STRING_TYPES:
-            if expr.kind == "null":
-                return 0
-            if expr.kind == "utf8_bytes":
-                return byte_bound(expr.args[0], columns, bindings, limits)
-            if expr.kind == "text_call" and expr.fingerprint == "Substring":
-                source, _, count = expr.args
-                bound = byte_bound(source, columns, bindings, limits)
-                return min(bound, count.value) if count.kind == "literal" else bound
-            if expr.kind == "if":
-                return max(byte_bound(a, columns, bindings, limits) for a in expr.args[1:])
-            if expr.kind == "if_present":
-                optional, present, missing = expr.args
-                known = (byte_bound(optional, columns, bindings, limits), *bindings)
-                return max(byte_bound(present, columns, known, limits), byte_bound(missing, columns, bindings, limits))
-            if expr.kind == "text_call" and expr.fingerprint == "Concat":
-                # Each child is checked independently by scalar(). A successful
-                # result also obeys the native ui32 string representation.
-                return min(2**32 - 1, sum(byte_bound(a, columns, bindings, limits) for a in expr.args))
-        return 2**32 - 1
-
     unfiltered_text = (((), {}),)
 
     def scalar(expr, columns, project_window=None, input_schema=None, contexts=unfiltered_text):
@@ -758,11 +696,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             # A stored string is at most 2**31-1 bytes. Uppercasing a valid
             # Utf8 input can at most double its byte length.
             arg, = expr.args
-            pure_text = not before_evaluation or all(byte_bound(arg, columns, env, limits) <= MAX_STORED_TEXT_BYTES
+            pure_text = not before_evaluation or all(text.bound(arg, columns, env, limits) <= MAX_STORED_TEXT_BYTES
                                                      for env, limits in contexts)
         if expr.kind == "text_call" and expr.fingerprint == "Concat":
             # Before evaluation, every admitted result must fit the native ui32 length.
-            pure_text = not before_evaluation or all(sum(byte_bound(a, columns, env, limits) for a in expr.args) <= 2**32 - 1
+            pure_text = not before_evaluation or all(text.concat_fits(expr, columns, env, limits)
                                                      for env, limits in contexts)
         # Validated opaque calls use one deterministic function per typed
         # fingerprint. The call signature retains all operands and their scope.
@@ -770,7 +708,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             raise _OutsideAlgebra
         if expr.kind == "if_present":
             optional, present, missing = expr.args
-            known = tuple(((byte_bound(optional, columns, env, limits), *env), limits) for env, limits in contexts)
+            known = tuple(((text.bound(optional, columns, env, limits), *env), limits) for env, limits in contexts)
             args = (scalar(optional, columns, project_window, input_schema, contexts),
                     scalar(present, columns, project_window, input_schema, known),
                     scalar(missing, columns, project_window, input_schema, contexts))
@@ -1110,7 +1048,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         storage_limit = STORED_TEXT_BYTES[node.storage]
                         width = min(storage_limit, width) if width is not None else storage_limit
                     if width is not None:
-                        stored_text[intern(("field", factor, c.source))] = width
+                        text.stored[intern(("field", factor, c.source))] = width
             for c in node.columns:
                 kind = decimal.parse_type(declared[c.source].type)
                 if kind is not None:
@@ -1203,7 +1141,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 choice = len(running_windows)
                 running_windows.add(node.id)
 
-            contexts = text_contexts(source.predicates) if before_evaluation and source.predicates else unfiltered_text
+            contexts = (text.contexts(source.predicates, counts, conditions)
+                        if before_evaluation and source.predicates else unfiltered_text)
 
             def project(expr):
                 if expr.kind == "checked_concat":
@@ -1681,8 +1620,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 key = intern(("group key", group, value))
                 if value in finite_decimals:
                     finite_decimals.add(key)
-                if value in stored_text:
-                    stored_text[key] = stored_text[value]
+                if value in text.stored:
+                    text.stored[key] = text.stored[value]
                 if value in conditions.equality_types:
                     conditions.equality_types[key] = conditions.equality_types[value]
                 if value in counts.required_values:
