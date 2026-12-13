@@ -228,6 +228,15 @@ Each case's `receipt.json` records `"explicit_rows": true` and
 `"proof_method": "smt"` in the verdict. Add `--emit-smt` to retain
 `obligation.smt2` alongside each receipt.
 
+To inspect a moving frame, use Window 09. It computes SUM and MAX over
+the preceding, current and following rows within each partition. This
+command checks the first pruning step and saves the SMT query.
+
+```bash
+python3 -m offline run "$corpora/windows" --case windows.Window-09.sql.r0.e001 \
+  --rows 2 --solver "$solver" --explicit-rows --emit-smt --output "$work/moving-sum"
+```
+
 The [window results](../BENCHMARK_COVERAGE.md#window-rewrites) separate
 logical rewrites from subsequent join planning. To include every event,
 run the sweep below with `"$corpora/windows"` as the corpus argument.
