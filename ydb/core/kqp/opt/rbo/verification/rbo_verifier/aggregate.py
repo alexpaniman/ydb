@@ -8,6 +8,7 @@ headroom/exactness checks are explicit in the SUM/AVG helpers below.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable
 
 from . import decimal, floating, smt
@@ -439,6 +440,7 @@ def decimal_average_value(
     """Translate scalar inputs or final-phase physical sum/count lanes."""
 
     assert trait.state is not None and trait.state.kind == "decimal"
+    partial = None
     guarded_sums: list[tuple[smt.Term, smt.Term]] = []
     count_terms: list[smt.Term] = []
     finite_abs_bound = 0
@@ -456,6 +458,7 @@ def decimal_average_value(
                     "final avg input does not carry its validated "
                     "intermediate Decimal state"
                 )
+            partial = state
             guarded_sums.append((guard, state.sum))
             finite_abs_bound += state.finite_abs_bound
             count_bound += state.count_bound
@@ -465,6 +468,8 @@ def decimal_average_value(
             finite_abs_bound += decimal_finite_abs_bound(value)
             count_bound += 1
             count_terms.append(smt.ite(guard, smt.ONE, smt.ZERO))
+    if partial is not None and len(guarded_sums) == 1 and trait.state.count_type == "Uint64":
+        return _finish_single_decimal_partial(trait, guarded_sums[0][0], partial)
     return finish_decimal_average(
         tuple(guarded_sums),
         tuple(count_terms),
@@ -537,6 +542,42 @@ def _decimal_average_by_membership(
     return select(0, ())
 
 
+def _check_decimal_average_bounds(
+    finite_abs_bound: int, sum_type: str, count_bound: int, operation: str,
+) -> None:
+    _require_sum_headroom(finite_abs_bound, sum_type, f"{operation} sum")
+    if count_bound >= 1 << 64:
+        raise RelationError(
+            f"{operation} count may wrap its Uint64 accumulator "
+            "within the current bound"
+        )
+
+
+def _finish_single_decimal_partial(
+    trait: AggregateTrait, guard: smt.Term, state: DecimalAverageState,
+) -> Value:
+    """Finalize the only possible partial, including a NULL-padded UNION.
+
+    With the guard set the validated sum/count are unchanged, including
+    Decimal specials. Otherwise the state is (0, 0). Keep the guard outside
+    the division so a direct AVG can share the same arithmetic.
+    """
+    _check_decimal_average_bounds(state.finite_abs_bound, state.sum_type, state.count_bound, "Decimal avg")
+    decimal.validate_sum_headroom(state.sum_type, state.finite_abs_bound)
+    inputs = state.unit_inputs
+    if inputs and not (
+        2 <= len(inputs) <= 3
+        and len(inputs) <= state.count_bound
+        and smt.add(*(smt.ite(g, smt.ONE, smt.ZERO) for g, _ in inputs)) == state.count
+        and decimal.sum_with_headroom(inputs, state.sum_type, state.finite_abs_bound) == state.sum
+    ):
+        state = replace(state, unit_inputs=())
+    return _decimal_average_result(
+        state, count_type="Uint64", output_type=trait.output_type,
+        output_nullable=trait.output_nullable, carry_state=False, guard=guard,
+    )
+
+
 def finish_decimal_average(
     guarded_sums: tuple[tuple[smt.Term, smt.Term], ...],
     count_terms: tuple[smt.Term, ...],
@@ -554,48 +595,59 @@ def finish_decimal_average(
 
     if len(guarded_sums) != len(count_terms):
         raise AssertionError("Decimal average sum/count contributions disagree")
-    result = decimal.parse_type(output_type)
-    assert decimal.parse_type(sum_type) is not None and result is not None
-    _require_sum_headroom(finite_abs_bound, sum_type, f"{operation} sum")
-    if count_bound >= 1 << 64:
-        raise RelationError(
-            f"{operation} count may wrap its Uint64 accumulator "
-            "within the current bound"
-        )
+    _check_decimal_average_bounds(finite_abs_bound, sum_type, count_bound, operation)
     total = decimal.sum_with_headroom(guarded_sums, sum_type, finite_abs_bound)
     count = smt.add(*count_terms)
     # A final-phase partial can contribute several rows. Require the exact
     # guarded unit count for each sum before using membership as a divisor.
-    if (
+    by_membership = (
         2 <= len(guarded_sums) <= 3
         and count_type == "Uint64"
         and all(
             term == smt.ite(guard, smt.ONE, smt.ZERO)
             for (guard, _), term in zip(guarded_sums, count_terms)
         )
-    ):
-        average = _decimal_average_by_membership(guarded_sums, sum_type, output_type, finite_abs_bound)
-        empty = smt.not_(smt.or_(*(guard for guard, _ in guarded_sums)))
+    )
+    state = DecimalAverageState(
+        sum_type, total, count, finite_abs_bound, count_bound,
+        unit_inputs=guarded_sums if by_membership else (),
+    )
+    return _decimal_average_result(
+        state, count_type=count_type, output_type=output_type,
+        output_nullable=output_nullable, carry_state=carry_state, guard=smt.TRUE,
+    )
+
+
+def _decimal_average_result(
+    state: DecimalAverageState,
+    *,
+    count_type: str,
+    output_type: str,
+    output_nullable: bool,
+    carry_state: bool,
+    guard: smt.Term,
+) -> Value:
+    """Round a validated accumulator. An excluded partial contributes 0/0."""
+    assert not carry_state or guard == smt.TRUE
+    result = decimal.parse_type(output_type)
+    assert result is not None
+    if state.unit_inputs:
+        average = _decimal_average_by_membership(
+            state.unit_inputs, state.sum_type, output_type, state.finite_abs_bound,
+        )
+        empty = smt.not_(smt.or_(*(g for g, _ in state.unit_inputs)))
     else:
         average = decimal.narrow_same_scale(
-            _divide_decimal_average(total, count, sum_type, count_type, count_bound), sum_type, output_type,
+            _divide_decimal_average(state.sum, state.count, state.sum_type, count_type, state.count_bound),
+            state.sum_type, output_type,
         )
-        empty = smt.eq(count, smt.ZERO)
+        empty = smt.eq(state.count, smt.ZERO)
     return Value(
         output_type,
-        empty if output_nullable else smt.FALSE,
-        average,
-        decimal_finite_abs_bound=min(finite_abs_bound, 10**result.precision - 1),
-        average_metadata=(
-            DecimalAverageState(
-                sum_type=sum_type,
-                sum=total,
-                count=count,
-                finite_abs_bound=finite_abs_bound,
-                count_bound=count_bound,
-            )
-            if carry_state else None
-        ),
+        smt.or_(smt.not_(guard), empty) if output_nullable else smt.FALSE,
+        smt.ite(guard, average, smt.int_value(decimal.NAN)),
+        decimal_finite_abs_bound=min(state.finite_abs_bound, 10**result.precision - 1),
+        average_metadata=state if carry_state else None,
     )
 
 

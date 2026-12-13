@@ -402,7 +402,7 @@ def summarize_sum_with_headroom(
 ) -> DecimalSumState:
     """Summarize guarded Decimal inputs under the exact SUM headroom rule."""
 
-    decimal_type = _validate_sum_headroom(result_type, finite_abs_bound)
+    decimal_type = validate_sum_headroom(result_type, finite_abs_bound)
     active = []
     active_nan = []
     active_pos_inf = []
@@ -462,7 +462,7 @@ def combine_sum_states_with_headroom(
         state.finite_abs_bound
         for _guard, state in guarded_states
     )
-    _validate_sum_headroom(result_type, finite_abs_bound)
+    validate_sum_headroom(result_type, finite_abs_bound)
     return DecimalSumState(
         sum_type=result_type,
         any_non_null=smt.or_(*active),
@@ -495,7 +495,7 @@ def finish_sum_state(state: DecimalSumState) -> smt.Term:
     )
 
 
-def _validate_sum_headroom(
+def validate_sum_headroom(
     result_type: str,
     finite_abs_bound: int,
 ) -> Type:

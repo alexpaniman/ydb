@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, TypeAlias
 
 from . import decimal, floating, smt, stable_pickle
@@ -50,6 +50,9 @@ class DecimalAverageState:
     count: smt.Term
     finite_abs_bound: int
     count_bound: int
+    # Optional recipe for the small-group encoding. Neither a wire lane
+    # nor part of state identity. Recheck both lanes before using it.
+    unit_inputs: tuple[tuple[smt.Term, smt.Term], ...] = field(default=(), compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
