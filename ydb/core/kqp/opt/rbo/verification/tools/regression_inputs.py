@@ -55,6 +55,53 @@ def set_operation_examples(source):
     return table[:-1] + " WITH (Store = Column);", queries
 
 
+def decimal_join_examples(source):
+    """Generate the two hash-join pragma variants of the Decimal regression SQL."""
+    tables = [block for block in literals(source) if block.startswith("CREATE TABLE ")]
+    if len(tables) != 3 or sum(t.count("CREATE TABLE ") for t in tables) != 7:
+        raise ValueError("unexpected Decimal join fixture DDL")
+    schema = [re.sub(r'\)\s*;', ') WITH (Store = Column);', t) for t in tables]
+    queries = []
+    ordinary = "l.K = r.K"
+    required = "l.KR = r.KR"
+    for mode in ("grace", "map"):
+        prefix = ("PRAGMA YqlSelect='force'; PRAGMA ydb.CostBasedOptimizationLevel='0'; "
+                  f"PRAGMA ydb.HashJoinMode='{mode}'; ")
+        cases = [(kind, key) for key in (ordinary, required)
+                 for kind in ("LEFT", "INNER", "LEFT SEMI", "LEFT ONLY")]
+        cases.extend([("LEFT", ordinary + " AND l.N = r.N"), ("LEFT", ordinary + " AND l.K = r.K2"),
+                      ("LEFT SEMI", "l.KR != r.KR"), ("LEFT ONLY", "l.KR != r.KR")])
+        if mode == "grace":
+            cases.extend([("RIGHT", ordinary), ("FULL", ordinary), ("LEFT", ordinary + " AND l.Marker < 20")])
+        for kind, condition in cases:
+            semi = kind in ("LEFT SEMI", "LEFT ONLY")
+            marker = "CAST(NULL AS Int32)" if semi else "r.Marker"
+            lhs = "CAST(l.KR AS Decimal(10,0)?)" if "l.KR" in condition else "l.K"
+            rhs = "CAST(NULL AS Decimal(10,0))" if semi else lhs.replace("l.", "r.")
+            query = (prefix + f"SELECT l.Marker AS zeta, {marker} AS alpha, {lhs} AS left_key, "
+                     f"{rhs} AS right_key FROM `/Root/DecimalDirectLeft` AS l ")
+            table = "`/Root/DecimalDirectRight` AS r"
+            if semi:
+                negated = "NOT " if kind == "LEFT ONLY" else ""
+                query += f"WHERE {negated}EXISTS (SELECT 1 FROM {table} WHERE {condition});"
+            else:
+                query += f"{kind} JOIN {table} ON {condition};"
+            queries.append(query)
+            if (kind, condition) == ("LEFT", ordinary):
+                queries.append(query.replace("DecimalDirectRight", "DecimalEmptyRight"))
+        for outer, inner in (("Low", "High"), ("High", "Low")):
+            for negated in ("", "NOT "):
+                queries.append(prefix + f"SELECT l.Id AS id, l.K AS original_key FROM `/Root/DecimalDomain{outer}` AS l "
+                               f"WHERE {negated}EXISTS (SELECT 1 FROM `/Root/DecimalDomain{inner}` AS r WHERE r.K=l.K);")
+        prefix += "PRAGMA ydb.WindowFunctionsV2='true'; "
+        queries.append(prefix + "SELECT Id AS id, KR AS original_key, COUNT(*) OVER (PARTITION BY KR) "
+                       "AS value FROM `/Root/DecimalIdentityLeft`;")
+        queries.append(prefix + "SELECT l.Id AS id, l.KR AS original_key, r.Marker AS value "
+                       "FROM `/Root/DecimalIdentityLeft` AS l LEFT JOIN `/Root/DecimalIdentityRight` AS r "
+                       "ON l.Id=r.N AND l.Marker<r.Marker AND l.Id!=4;")
+    return schema, queries
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -74,6 +121,12 @@ def prepare(directory, suite="subqueries"):
             raise ValueError(f"no SQL fixtures for {suite}")
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if suite == "decimal-joins":
+        path = RBO / "kqp_rbo_decimal_join_ut.cpp"
+        schema, examples = decimal_join_examples(path.read_text())
+        add("DecimalJoin", path, examples)
+        return finish(schema)
 
     if suite == "sets":
         path = RBO / "kqp_rbo_set_operations_ut.cpp"
@@ -189,6 +242,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "windows", "joins", "functions",
-                                            "grouped-distinct", "sets"), default="subqueries")
+                                            "grouped-distinct", "sets", "decimal-joins"), default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

@@ -12,7 +12,7 @@ from .ir import (
     _closed_probe_input, _conjuncts, _plan_descendants, column_shard_routes, plan_node_inputs, snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
 from .logical_congruence import _padded_column, input_cardinality_bound, proven_observation
-from .types import INTEGER_TYPES, STRING_TYPES, is_ordered_type, shuffle_key_type
+from .types import INTEGER_TYPES, STRING_TYPES, is_decimal_type, is_ordered_type, shuffle_key_type
 
 
 def _combined_group(partial, final):
@@ -183,7 +183,8 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
         matches = {(k.left, k.right) for k in node.keys}
         for lkey, rkey in zip(left.keys, right.keys):
             ltype, rtype = schemas[node.left][lkey].type, schemas[node.right][rkey].type
-            if ((lkey, rkey) not in matches or ltype not in INTEGER_TYPES | STRING_TYPES
+            decimal_key = left.hash_function == "HashV2" and is_decimal_type(ltype)
+            if ((lkey, rkey) not in matches or not (ltype in INTEGER_TYPES | STRING_TYPES or decimal_key)
                     or shuffle_key_type(left.hash_function, ltype) != shuffle_key_type(right.hash_function, rtype)):
                 return False
         return True

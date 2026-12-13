@@ -2,8 +2,9 @@
 
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, guard_probe, physical_congruence, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, guard_probe, physical_congruence, smt, stages, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
@@ -750,6 +751,43 @@ class EndpointCongruenceTest(unittest.TestCase):
         self.compare(joined("full", ("hash_shuffle", "hash_shuffle")), "VERIFIED_BOUNDED", proved=True)
         self.compare(joined("inner", ("hash_shuffle", "hash_shuffle"), ("HashV1", "HashV2")),
                      "COUNTEREXAMPLE", proved=False)
+
+    def test_decimal_shuffle_precedes_join_conversion(self):
+        low, high = "Decimal(10,0)", "Decimal(12,1)"
+
+        def pair(kind, types, routes=("hash_shuffle", "hash_shuffle")):
+            before, after = joined(kind, routes, ("HashV2", "HashV2"))
+            tables = tuple(replace(t, columns=(Column("k", dtype, False),))
+                           for t, dtype in zip(before.tables, types))
+            return replace(before, tables=tables), replace(after, tables=tables)
+
+        self.compare(pair("full", (low, "Decimal(12,0)")), "VERIFIED_BOUNDED", proved=True)
+        for kind in ("left_semi", "left_anti"):
+            for types in ((low, high), (high, low)):
+                with self.subTest(kind=kind, types=types):
+                    shuffled = pair(kind, types)
+                    self.compare(shuffled, "COUNTEREXAMPLE", proved=False)
+                    self.compare(pair(kind, types, ("map", "broadcast")), "VERIFIED_BOUNDED", proved=True)
+
+                    # Restrict the symbolic routing to the two outputs observed
+                    # by routing_ut for these concrete stored coefficients.
+                    original = stages.Router.key_task
+                    for number, split in ((1, True), (3, False)):
+                        def routed(router, function, keys, row):
+                            task = original(router, function, keys, row)
+                            dtype = row.values[keys[0]].type
+                            router.script.assert_global(smt.eq(task, smt.bool_value(split and dtype == high)))
+                            return task
+
+                        with patch.object(stages.Router, "key_task", routed):
+                            problem = verify.build_problem(*shuffled, 1, use_physical_congruence=False)
+                        for table, dtype in zip(("L", "R"), types):
+                            row, = problem.witness[table]
+                            coefficient = number if dtype == low else number * 10
+                            problem.script.assert_global(row.present)
+                            problem.script.assert_global(smt.eq(row.cells["k"].value, smt.int_value(coefficient)))
+                        self.assertEqual(verify.solve(problem, SOLVER, 1, 4000).status,
+                                         "COUNTEREXAMPLE" if split else "VERIFIED_BOUNDED")
 
     def test_column_store_shuffle_uses_the_mapped_scans_ordered_catalog_keys(self):
         logical, staged = joined("inner", ("hash_shuffle", "map"), ("ColumnShardHashV1", None))

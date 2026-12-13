@@ -1,0 +1,77 @@
+// Exercise the real two-output DQ partitioner used by the verifier's HashV2 model.
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <ydb/library/yql/dq/runtime/dq_columns_resolve.h>
+#include <ydb/library/yql/dq/runtime/dq_output_channel.h>
+#include <ydb/library/yql/dq/runtime/dq_output_consumer.h>
+
+#include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
+#include <yql/essentials/minikql/mkql_alloc.h>
+#include <yql/essentials/public/decimal/yql_decimal.h>
+
+namespace NKikimr::NKqp {
+namespace {
+
+using namespace NYql;
+using namespace NYql::NDq;
+
+// No serializer or mock hash is involved in the routing decision. Send
+// one wide scalar row through the partitioner and inspect both channels.
+ui32 DecimalTask(ui8 precision, ui8 scale, NDecimal::TInt128 coefficient) {
+    NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+    NMiniKQL::TTypeEnvironment env(alloc);
+    NMiniKQL::TMemoryUsageInfo memory("Decimal partitioning");
+    NMiniKQL::THolderFactory holders(alloc.Ref(), memory);
+    NMiniKQL::TType* key = NMiniKQL::TDataDecimalType::Create(precision, scale, env);
+    auto* row = NMiniKQL::TMultiType::Create(1, &key, env);
+
+    TDqChannelSettings settings;
+    settings.RowType = row;
+    settings.HolderFactory = &holders;
+    settings.DstStageId = 1;
+    settings.TransportVersion = NDqProto::DATA_TRANSPORT_UV_PICKLE_1_0;
+    settings.MaxStoredBytes = 4096;
+    settings.MaxChunkBytes = 4096;
+    settings.ChannelId = 0;
+    auto first = CreateDqOutputChannel(settings);
+    settings.ChannelId = 1;
+    auto second = CreateDqOutputChannel(settings);
+    NDqProto::TTaskOutputHashPartition partition;
+    partition.MutableHashV2();
+    partition.SetPartitionsCount(2);
+    partition.AddKeyColumns("K");
+    auto consumer = CreateOutputHashPartitionConsumer(
+        {first, second}, {TColumnInfo("K", 0, key, Nothing())}, row, holders, Nothing(), partition, nullptr);
+    NUdf::TUnboxedValue cell{NUdf::TUnboxedValuePod(coefficient)};
+    consumer->WideConsume(&cell, 1);
+    consumer->Finish();
+    UNIT_ASSERT(first->HasData() != second->HasData());
+    return second->HasData() ? 1 : 0;
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(TDecimalShuffleContract) {
+    Y_UNIT_TEST(ScaleCanChangeTheTaskBeforeJoinKeyConversion) {
+        // 1 and 1.0 are equal after conversion, but their source codes
+        // hash differently. 3 and 3.0 happen to collide on two tasks.
+        UNIT_ASSERT_VALUES_EQUAL(DecimalTask(10, 0, 1), 0);
+        UNIT_ASSERT_VALUES_EQUAL(DecimalTask(12, 1, 10), 1);
+        UNIT_ASSERT_VALUES_EQUAL(DecimalTask(10, 0, 3), 0);
+        UNIT_ASSERT_VALUES_EQUAL(DecimalTask(12, 1, 30), 0);
+        UNIT_ASSERT_VALUES_EQUAL(DecimalTask(10, 0, -1), 0);
+        UNIT_ASSERT_VALUES_EQUAL(DecimalTask(12, 1, -10), 1);
+        UNIT_ASSERT_VALUES_EQUAL(DecimalTask(10, 0, 9999999999LL), 1);
+        UNIT_ASSERT_VALUES_EQUAL(DecimalTask(12, 1, 99999999990LL), 0);
+    }
+
+    Y_UNIT_TEST(PrecisionDoesNotChangeTheTaskAtTheSameScale) {
+        using namespace NYql::NDecimal;
+        const TVector<TInt128> values{0, 1, -1, 3, 10, -10, Inf(), -Inf(), Nan()};
+        for (auto v : values) {
+            UNIT_ASSERT_VALUES_EQUAL(DecimalTask(10, 1, v), DecimalTask(12, 1, v));
+        }
+    }
+}
+
+} // namespace NKikimr::NKqp

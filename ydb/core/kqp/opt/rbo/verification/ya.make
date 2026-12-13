@@ -21,6 +21,7 @@ RECURSE_FOR_TESTS(
     packing_ut
     prefix_capture/ut
     replay_ut
+    routing_ut
     ut
 )
 

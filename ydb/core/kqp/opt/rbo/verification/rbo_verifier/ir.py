@@ -20,7 +20,6 @@ from .types import (
     DATE_TIME_BOUNDS,
     DOUBLE,
     INTEGER_TYPES,
-    NULL_EQUAL_JOIN_TYPES,
     OPAQUE_INPUT_TYPES,
     VOID,
     equality_comparison_compatible,
@@ -31,6 +30,7 @@ from .types import (
     ordering_comparison_compatible,
     static_in_comparison_compatible,
     sum_result_type,
+    supports_null_equal_join,
     supports_stable_pickle,
     temporal_arithmetic,
 )
@@ -4904,7 +4904,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     _fail(key_path, "equal_nulls must be Boolean")
                 if key.equal_nulls and (
                     left_column.type != right_column.type
-                    or left_column.type not in NULL_EQUAL_JOIN_TYPES
+                    or not supports_null_equal_join(left_column.type)
                 ):
                     _fail(key_path, "null-equal join keys require identical reviewed scalar types")
                 if left_column.type == DOUBLE or right_column.type == DOUBLE:

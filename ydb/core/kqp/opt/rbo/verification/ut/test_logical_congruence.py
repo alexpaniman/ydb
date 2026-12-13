@@ -742,6 +742,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         for kind, options, matches in (
             ("exists", {}, True), ("in", {}, True), ("exists", {"strict": True}, False),
             ("exists", {"decimal_key": True, "strict": True}, False),
+            ("exists", {"decimal_key": True}, True),
             ("in", {"null_match": True}, False), ("in", {"limited": True, "unique": True}, True),
             ("in", {"limited": True}, False),
         ):
@@ -755,9 +756,10 @@ class LogicalCongruenceTest(unittest.TestCase):
                         problem = build_transformation_pair_problem(
                             left, right, 1, 10000, observation_snapshot=observation, explicit_rows=explicit)
                         result = solve(problem, SOLVER, 1, 10000)
-                        self.assertEqual(result.status, "COUNTEREXAMPLE")
-                        self.assertEqual(result.witness["Outer"][0]["k"], decimal.NAN)
-                        self.assertEqual(result.witness["Inner"][0]["k"], decimal.NAN)
+                        self.assertEqual(result.status, "VERIFIED_BOUNDED" if matches else "COUNTEREXAMPLE")
+                        if not matches:
+                            self.assertEqual(result.witness["Outer"][0]["k"], decimal.NAN)
+                            self.assertEqual(result.witness["Inner"][0]["k"], decimal.NAN)
                 if options.get("limited"):
                     # Enumerate both result families on the same small database.
                     # Equal outer keys can independently keep zero, one or two
