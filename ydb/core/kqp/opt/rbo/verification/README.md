@@ -32,6 +32,24 @@ operator inspection and counterexample traces, outside the proof-producing code.
 
 ## Check a captured rule change
 
+With an ordinal capture, run this from the repository root. Set
+`captures` to the [subqueries capture directory](offline/README.md#prepare-a-rule-corpus-once)
+and `solver` to the Z3 executable. The example checks the second event
+of Decorrelation 01. Replay runs offline.
+
+```bash
+PYTHONPATH=ydb/core/kqp/opt/rbo/verification \
+python3 -m native_adapter verify --prefix "$captures/step-02/Decorrelation-01.sql" \
+  --previous "$captures/step-01/Decorrelation-01.sql" --rows 2 --solver "$solver"
+```
+
+Both options take a query directory or its `attempt.json`. For the first
+event omit `--previous`. For later events supply the immediately preceding
+capture on the same root. Check `rewrite.event` for the stage, name and
+ordinal. A rule application checks one rewrite. An atomic commit checks
+the entire stage. The command reports the bound, verdict and hashes of
+the three plans it used. It rejects missing or inconsistent evidence.
+
 To find what changed between two optimizer builds, use the
 [revision comparison workflow](offline/README.md#compare-optimizer-revisions).
 It also runs on saved captures. See the [latest offline results](BENCHMARK_COVERAGE.md#current-offline-results)
@@ -45,12 +63,12 @@ inconclusive comparisons by cause. The same captures can be used to
 See the [UDF contract](native_adapter/README.md#check-a-new-pure-udf)
 when a rewrite transports an unfamiliar scalar function.
 
-From the repository root, supply the two native structures for the same
+For a manual comparison, supply the two native structures for the same
 result slot and its original Initial archive. The Initial plan determines
 whether the client observes a bag or a sequence. For the first rewrite
-on root zero, use it as `before.json` too. On a later root, an earlier
-root may already have changed shared nodes. Comparing Initial with the
-first saved prefix then checks the [combined changes through that point](BENCHMARK_COVERAGE.md#later-roots-without-an-adjacent-capture).
+on root zero, use it as `before.json` too. For the first event on a later
+root, use [the input recorded after earlier roots finished](BENCHMARK_COVERAGE.md#first-event-on-a-later-root)
+as `before.json`. Earlier roots can change shared nodes.
 
 ```bash
 PYTHONPATH=ydb/core/kqp/opt/rbo/verification \
@@ -65,8 +83,8 @@ are available on a compatible host.
 ```bash
 v=ydb/core/kqp/opt/rbo/verification
 balance ./ya make --build relwithdebinfo "$v/bin"
-"$v/bin/kqp_rbo_verify" --native before.json after.json --observation initial.json \
-  --rows 2 --solver /path/to/z3 --search-scalar-witness
+"$v/bin/kqp_rbo_verify" --native --prefix "$captures/step-02/Decorrelation-01.sql" \
+  --previous "$captures/step-01/Decorrelation-01.sql" --rows 2 --solver "$solver"
 ```
 
 Put `--native` first for a rewrite, or use `--native-endpoint --capture

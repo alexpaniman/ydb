@@ -17,6 +17,7 @@ its premise cannot be established.
 
 | Review step | Where to look | What must hold |
 |---|---|---|
+| Identify one rewrite | [prefix selection](native_adapter/inventory.py), [native capture](semantic_snapshot.cpp) | Adjacent prefixes must agree on Initial, prior history and root identity. For the first event on a later root, read the input captured after earlier roots finished. Check the archive digests again at decoding. |
 | Interpret the capture | [native adapter](native_adapter/lower.py), [IR validator](rbo_verifier/ir.py) | Bind each column to its source. Preserve its type, optionality, evaluation scope and error behavior. Unknown callables need a reviewed interpretation. |
 | Choose the observation | [pair builder](rbo_verifier/verify.py), [terminal ordering](rbo_verifier/terminal_order.py) | Initial determines whether order matters. Intermediate plans must preserve the same result schema. |
 | Try a structural proof | [proof selection](rbo_verifier/logical_proofs.py), [logical congruence](rbo_verifier/logical_congruence.py), [projection congruence](rbo_verifier/projection_congruence.py) | Check the side conditions for the whole matched expression or operator. A successful certificate can avoid allocating rows even at a very large bound. A failed match alone establishes nothing. |

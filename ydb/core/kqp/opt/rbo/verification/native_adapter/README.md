@@ -1790,11 +1790,19 @@ For a multi-result query, add `--rbo-transformation-prefix-root K` to each
 ordinal capture. `K` is the zero-based optimizer root. The receipt also gives
 its SQL result ordinal when the compiler knows the mapping. Earlier roots finish
 normally. The inventory validates their archived boundaries across runs and
-returns the selected root only. On a later root, use two adjacent prefixes for
-rule attribution. Its original Initial snapshot predates earlier roots and can
-include shared nodes they subsequently changed. To verify the pair, pass the two
-selected Prefix archives to `native_adapter verify` with the selected Initial
-archive as `--observation`. The verdict describes that root's result.
+returns the selected root only. The verdict describes that root's result.
+
+Use [`verify --prefix`](../README.md#check-a-captured-rule-change) on the
+selected query directory. For ordinal one on root zero, Initial is both the
+input and the observation. On a later root, Initial can contain shared nodes
+that earlier roots subsequently changed. The exporter saves the input again
+at entry to this root as `native-root-input-K.json`. The Prefix boundary's
+`native_root_input` field identifies the file and its SHA-256 digest. If an
+old report lacks that field, inventory can still describe the cumulative
+change from Initial. It leaves the event unset and single-event verification
+rejects the capture. For ordinal two and above, supply the preceding capture
+with `--previous`. Its Prefix is the input. The original Initial archive
+always defines the observation.
 
 Each expression has its callable, annotated argument and result types, subtree hash,
 and before/after counts by operator, role, adjacent operator kinds and conditional

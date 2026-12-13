@@ -26,9 +26,9 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `63ea0bf277f` reproduced all 886 frozen two-row
+The standalone binary at `3f34a2f57ee` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 147.8 seconds alongside other suites. Of the 886
+It took 73.25 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns.
@@ -38,26 +38,59 @@ witnesses against both root outcomes. Z3 required an error before
 filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
-Including the 3,343 comparisons in the four suites below at both bounds
-and 2,304 generated checks at two rows, all 13,292 JSON verdicts matched
-`7ee59341a29`. Both bounds for Decorrelation 68 events 7 and 14 retain
+Including the 3,348 comparisons in the four suites below at both bounds
+and 2,304 generated checks at two rows gives 13,302 verdicts. The 13,292
+previously available JSON verdicts matched `63ea0bf277f`. All five new
+comparisons proved at both bounds. Both bounds for Decorrelation 68
+events 7 and 14 retain
 the [weaker sufficient restriction](#diagnosing-scalar-cardinality-gaps)
-added in that revision.
+added in `7ee59341a29`.
 
-In a separate timing check, 18 workers each ran both standalone binaries
+The [single-rewrite command](README.md#check-a-captured-rule-change)
+at `3f34a2f57ee` checked 3,348 ordinal captures in 106 seconds with
+18 workers. All verdicts matched the manual archive comparisons after
+removing the added `rewrite` metadata. The query, root, result slot and
+event matched each capture. Median wall time per command was 0.560 s
+and the 95th percentile was 0.690 s. The command rejected all 13
+deliberately damaged captures, including divergent histories, a repeated
+JSON key, a stale input digest and a missing preceding event.
+
+To isolate the cost of the archive reader, we sorted the 1,023 previously
+proved changed logical pairs by the total bytes in their three inputs
+and sampled 32 evenly spaced cases including the extremes. Each case
+ran twice per command in rotating order, then reverse order. All 192
+verdicts agreed on the same inputs. The table shows CPU time per case,
+averaged over the two runs, including solver time.
+
+| Packaged command | Median CPU time | Sum over 32 cases |
+|---|---:|---:|
+| `--prefix` at `e7404d04210` | 1.117 s | 36.87 s |
+| `--prefix` at `3f34a2f57ee` | 0.558 s | 17.63 s |
+| Three explicit archives at `3f34a2f57ee` | 0.555 s | 17.73 s |
+
+All 32 cases used less CPU with the new reader. The total fell by 52%.
+The reader checks the file size against the 64 MiB limit, requests that
+size plus one byte and rejects a different length. The previous reader
+requested the full limit plus one byte even on small files. The prefix
+command also checks the selected digests again at decoding.
+
+In an earlier timing check, 18 workers each ran both standalone binaries
 on the same capture before taking the next one. We alternated which
 binary ran first. All 886 pairs matched. Median CPU time per comparison
 including the solver was 1.202 s at `7ee59341a29` and 1.205 s at
 `63ea0bf277f`. Total CPU time increased by 0.7% in this run.
 
-The same five
-[capture gaps](#offline-rule-coverage) remain. Compared with
-`5f154ae09a4`, the verifier added
+The exporter now records the [first event on a later root](#first-event-on-a-later-root)
+for all five previously missing comparisons. Compared with `5f154ae09a4`,
+the verifier added
 [proofs under scalar lookup restrictions](#diagnosing-scalar-cardinality-gaps)
 to 134 reports and replay arguments to 27 more. All 161 still report
 `UNKNOWN` on the original inputs. The standalone command verified all
 190 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
-against the same plan hashes.
+against the same plan hashes. On 29 physical comparisons the standalone
+replay omitted the per-result summaries. Rechecking those summaries
+directly with the endpoint verifier matched all 31 result slots.
+These conditional proofs leave the original verdicts unchanged.
 
 The [Decimal sums across joins](#decimal-sums-across-joins) suite
 adds 207 adjacent checks outside these totals. The standalone binary
@@ -66,7 +99,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`d1864646a7dcd0ade2aee17c7e350649405fb28f115eb8a2e2e576ff99bd25b3`.
+`640a189b99a2e42e3f2e10d5e0f5a8bc7610e489698f1db1c8e6460d71481f6f`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -117,9 +150,12 @@ reproduced 32 explicit row results, and `--native-endpoint` matched the
 source command on the ClickBench 39 physical capture.
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`cb3ba8e9e7c` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
-The verifier source SHA-256 was
-`2e33405228510794f2386cdf4d6d39e6b7017d8bf3ca4e5a95c9624471bf302e`.
+`3f34a2f57ee` used Z3 4.16.0. We recaptured all 88 subquery suite inputs
+with the exporter at `b90a391da19` and reused the [v2 captures](#offline-rule-coverage)
+for aggregation, joins and digest calls. The new exporter binary SHA-256 was
+`e2d12a60e4eaeaa5e465d6b97eb208b792c2dd3f48718c63bd6fe8ed4adfaa53`.
+Across 1,896 capture attempts, the 4,184 original Initial, Prefix and Final
+archives matched byte for byte. The exporter added five root inputs.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -128,11 +164,11 @@ see [which obligation a verdict establishes](contracts/THEOREM.md#reading-a-bina
 
 | Captured logical comparisons | All proved at 2 rows (inputs) | Proofs at 2 rows | Changed proofs at 2 rows | Proofs at 10¹⁸ rows | Changed proofs at 10¹⁸ rows |
 |---|---:|---:|---:|---:|---:|
-| Subqueries, constant folding and JSON | 84 / 88 | 1,126 / 1,130 | 713 / 717 | 1,126 / 1,130 | 713 / 717 |
+| Subqueries, constant folding and JSON | 84 / 88 | 1,131 / 1,135 | 715 / 719 | 1,131 / 1,135 | 715 / 719 |
 | Aggregation | 71 / 71 | 553 / 553 | 198 / 198 | 549 / 553 | 194 / 198 |
 | Joins | 10 / 10 | 79 / 79 | 29 / 29 | 79 / 79 | 29 / 29 |
 | Generated digest calls | 44 / 44 | 330 / 330 | 83 / 83 | 330 / 330 | 83 / 83 |
-| **Combined** | **209 / 213** | **2,088 / 2,092** | **1,023 / 1,027** | **2,084 / 2,092** | **1,019 / 1,027** |
+| **Combined** | **209 / 213** | **2,093 / 2,097** | **1,025 / 1,029** | **2,089 / 2,097** | **1,021 / 1,029** |
 
 All 213 inputs reached the verifier. At two rows every captured logical
 comparison either proved or returned a scalar domain exclusion. These
@@ -140,18 +176,17 @@ four exclusions are Decorrelation 66 event 2, 67 event 5, and
 68 and 69 event 7. A scalar cardinality check may run for an unused
 group. Each `UNKNOWN` result includes a `guard_example` and an
 `in_domain_proof_method`. See [how to review a proof](TRUSTED_CORE.md#review-a-logical-proof).
-Including post-logical events gives **3,335 / 3,343** proofs at two rows
+Including post-logical events gives **3,340 / 3,348** proofs at two rows
 with eight unknowns and no unsupported comparisons. At 10¹⁸ rows the
-combined result is **3,331 / 3,343** with twelve unknowns and no unsupported comparisons.
+combined result is **3,336 / 3,348** with twelve unknowns and no unsupported comparisons.
 
-Both bounds met the 95% target for changed logical comparisons. Both
-sweeps exited 1 because five first pruning events are missing a reliable
-before-plan on later roots of UdfConstantFold 01 and 05. These capture
-gaps are outside the table. At 10¹⁸ rows every captured logical comparison
-proved for 207 of the 213 inputs. The eight open comparisons all returned
-`UNKNOWN`. No captured logical comparison was unsupported at either bound.
+Both sweeps passed the 95% targets for all logical comparisons and for
+changed logical comparisons, with zero capture gaps. At 10¹⁸ rows every
+logical comparison proved for 207 of the 213 inputs. The eight open
+logical comparisons all returned `UNKNOWN`.
 
-Of the 58 additional large-bound proofs since `8bc356a3674`, 57 cover 14
+Of the 58 additional large-bound proofs on the original captures since
+`8bc356a3674`, 57 cover 14
 lookups with a redundant key domain, 11 grouped lateral invocations,
 15 checks of existence, slices or row numbering, three outer joins
 and one dependent join over UNION ALL, five scalar rewrites over
@@ -685,30 +720,44 @@ totals of 1, 1 and 2⁵³, Z3 gave means of 3002399751580330.5 and
 3002399751580331.5 under two addition orders. This illustrates the
 arithmetic obstacle. It leaves the plans' actual schedules open.
 
-### Later roots without an adjacent capture
+### First event on a later root
 
-The five missing first events still allow a cumulative check. For each
-selected root, compare its original Initial archive with its first saved
-Prefix. This covers changes to shared nodes made by earlier roots as
-well as early pruning on this root. It cannot establish that the pruning
-step alone was correct.
+The optimizer records Initial for every root before optimizing any of
+them. Roots can share nodes. At `b90a391da19` the native exporter
+records a second input when selecting ordinal one on a later root,
+after earlier roots finish. It reads the existing annotations with
+the catalog frozen at Initial. The original Initial archive still
+determines which output order the client observes.
 
-All five cumulative pairs proved at two and 10¹⁸ rows. Explicit two-row
-SMT also confirmed each pair. The native bytes changed for roots 2 and
-3 of UdfConstantFold 01. They were identical for roots 1 and 4 of that
-query and root 1 of UdfConstantFold 05. These pairs stay outside the
-adjacent counts.
+The five first pruning events proved at two and 10¹⁸ rows. Explicit
+two-row SMT also proved each one. The new input matched Initial in
+all five cases. Pruning changed the native bytes for roots 2 and 3
+of UdfConstantFold 01. The bytes were identical on roots 1 and 4 of
+that query and root 1 of UdfConstantFold 05. Including root zero as
+a control on both queries, all 47 pre-existing native structures
+matched the earlier exporter byte for byte.
+
+Another 18 queries referenced the same named expression in two results.
+The six expressions used a read, filter, computed column, grouping, join
+or membership test. Each had three pairs of consumers. The second root's
+first event changed the archive in all 18 cases. All 18 proved at both
+bounds and with explicit two-row SMT. Their recorded inputs also matched
+Initial. A [deliberately broken rewrite](offline/tests/test_rules.py)
+exercises the other case. The first event adds a filter and makes the
+output identical to Initial. Comparing it with the recorded input
+produces a counterexample.
 
 To reproduce root 2 from the verifier directory, set `captures` to the
-subqueries capture directory and `solver` to the Z3 executable. Check the
-root and result in `attempt.json` before using the file numbers from
-another capture. The inventory reports a null event for this comparison.
+subqueries capture directory and `solver` to the Z3 executable. For older
+captures missing the input, inventory reports a null event. Only the
+cumulative change from Initial through the first prefix can be checked.
+Recapture the query to check the individual event.
 
 ```bash
 pair="$captures/root-02/step-01/UdfConstantFold-01.sql"
 python3 -m native_adapter inventory "$pair"
-python3 -m native_adapter verify "$pair/native-structure-2.json" "$pair/native-structure-7.json" \
-  --observation "$pair/native-structure-2.json" --solver "$solver" --row-bounds 2 1000000000000000000
+python3 -m native_adapter verify --prefix "$pair" --solver "$solver" --row-bounds 2 1000000000000000000
+python3 -m native_adapter verify --prefix "$pair" --solver "$solver" --rows 2 --explicit-rows
 ```
 
 ### Checking the original plans with explicit rows
@@ -1090,8 +1139,8 @@ had a 45-second solver budget. No extra UDF or input assumptions were supplied.
 | **Combined** | **204 / 213** | **2,076 / 2,092** | **1,011 / 1,027** | **2,013 / 2,092** |
 
 All 213 inputs reached the verifier with zero unsupported logical checks at
-two rows. This counts only captured comparisons. Five initial pruning
-events on later roots still lack reliable before-plans, as detailed below.
+two rows. This counts only captured comparisons. The v2 captures lacked
+inputs for [five initial pruning events](#first-event-on-a-later-root).
 The two-row sweep met the 95% proof targets and exited 1 for these gaps.
 Including post-logical events, 3,304 of 3,343 comparisons proved, with
 17 unknowns and 22 unsupported. At 10¹⁸ rows, 948 of 1,027 changed logical
@@ -1187,13 +1236,14 @@ With 32 independent guards, the median recorded verifier process time was
 1.38 seconds and the 95th percentile was 1.60 seconds. These timings include
 Python startup and exclude native capture, corpus validation and reporting.
 
-Of 3,348 events before stage assignment, 3,343 have reliable adjacent
-captures. The missing before-plans are the first pruning event on roots
+Of 3,348 events before stage assignment, 3,343 had reliable adjacent
+captures in v2. The missing inputs were for the first pruning event on roots
 1 through 4 in `UdfConstantFold-01.sql` and root 1 in `UdfConstantFold-05.sql`.
 Earlier roots can modify shared expressions after Initial. The importer
-reports these five gaps even when the numerical coverage target is met.
-In particular, the two-row sweep exits 1 with `meets_coverage: true` and
-`passed: false`. At 10¹⁸ rows the changed subset falls below 95%.
+reports these five gaps for the old files even when the numerical coverage
+target is met. The two-row sweep exited 1 with `meets_coverage: true` and
+`passed: false`. At 10¹⁸ rows the changed subset fell below 95%. The
+[current exporter](#first-event-on-a-later-root) closes all five gaps.
 
 The two-row logical gaps were concentrated in the following inputs.
 

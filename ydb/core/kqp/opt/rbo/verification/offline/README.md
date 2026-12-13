@@ -14,6 +14,10 @@ python3 -m offline --help
 
 ## Check a rule across queries
 
+To check just one application directly from the exporter, use
+[`verify --prefix`](../README.md#check-a-captured-rule-change).
+It shares the importer's checks for adjacent events.
+
 Use an imported rule corpus to check every application of a specific rewrite.
 For example, set `solver` to an existing Z3 executable and run the following
 from the repository root with the environment above.
@@ -64,10 +68,12 @@ done
 The driver prepares complete histories, then captures each required prefix
 before stage assignment. It selects roots separately on multi-result queries.
 The importer checks SQL and schema hashes, event histories, adjacent ordinals,
-root and result indices, and identical Initial bytes. Later roots can share
-expressions already rewritten by earlier roots. Their first event has no
-reliable before-plan. It appears in `import.json` as a capture gap. Import
-exits 1 for gaps and retains valid comparisons. Exit 2 indicates a failed import.
+root and result indices, and identical Initial bytes. For the first event
+on a later root, the exporter saves a separate input after earlier roots
+finish. The importer checks its SHA-256 digest and retains Initial as the
+observation. Older captures without this input report a gap in `import.json`.
+Recapture the affected SQL to check the event. Import exits 1 for gaps and
+retains valid comparisons. Exit 2 indicates a failed import.
 Queries that never produce a plan do not count as proofs.
 
 ### Check key ranges
