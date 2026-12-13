@@ -158,6 +158,26 @@ class LogicalAggregateInputsTest(unittest.TestCase):
             self.assertNotIn("proof_method", report)
         return report
 
+    def test_physical_condition_reports_a_failed_slot_or_unstable_csv_group(self):
+        slots = [{"result_ordinal": 0, "proved": True, "initial_average_inputs": []},
+                 {"result_ordinal": 1, "proved": False, "initial_average_inputs": [
+                     {"node": "g", "input": "j", "keys": ["k"], "argument": "v", "type": "Int64"}]}]
+        pairs = ((self.after, self.after),) * len(slots)
+        with patch("native_adapter.endpoints.load_capture", return_value=(pairs, {})), \
+                patch("rbo_verifier.bundle.verify_average_inputs", return_value=slots), \
+                tempfile.TemporaryDirectory() as work:
+            args = ["verify-avg-inputs", "--capture", "attempt.json", "--rows", "100"]
+            missing = self.check(*args, status="UNKNOWN")
+            self.assertIn("ordinals 1", missing["reason"])
+            slots[1]["proved"] = True
+            sales, items = Path(work) / "sales.csv", Path(work) / "items.csv"
+            sales.write_text("k,v\n1,1\n1,5\n1,9007199254740992\n")
+            items.write_text("k\n1\n")
+            unstable = self.check(*args, "--source-utf8-csv", "sales", str(sales),
+                                  "--source-utf8-csv", "items", str(items), status="UNKNOWN")
+            self.assertIn("reduction stability for avg at g", unstable["reason"])
+            self.assertFalse(unstable["source_csv_check"]["satisfied"])
+
     def test_group_condition_refers_to_joined_before_rows_even_with_separate_anchor(self):
         report = self.check("verify-group-bound", *self.args, "--max-group-rows", "2", "--rows", str(10**18))
         self.assertEqual(report["before_aggregates"], [{"input": "f", "node": "g", "keys": ["k"]}])
