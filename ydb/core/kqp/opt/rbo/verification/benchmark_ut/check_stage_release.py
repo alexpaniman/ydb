@@ -78,8 +78,7 @@ def _replay_statuses(before, after, observation, witness, solver):
     families = {}
     problem = verify.build_transformation_pair_problem(
         before, after, 2, 60_000, observation_snapshot=observation, boundary_observer=families.__setitem__)
-    if (problem.proof_method or problem.semantic_mode or problem.abstract_udf or problem.abstract_text
-            or problem.abstract_integral_average or problem.parameters or problem.list_parameters):
+    if problem.proof_method or problem.requires_replay or problem.parameters or problem.list_parameters:
         raise OfflineError("error replay needs an exact parameter-free row model")
     _bind_witness(problem, witness)
     branches = []

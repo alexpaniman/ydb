@@ -116,15 +116,15 @@ def check(before, mutant, observation, rows, solver, timeout_ms):
                 before, mutant.after, rows, timeout_ms, observation_snapshot=observation,
                 boundary_observer=(lambda *_: None) if explicit else None)
 
-    def evaluate(explicit, witness=None):
+    def evaluate(explicit, candidate=None):
         try:
             problem = build(explicit)
             if explicit and problem.proof_method:
                 return {"status": "UNSUPPORTED", "reason": "explicit row model unavailable"}
-            if witness is not None:
-                if problem.parameters or problem.list_parameters:
-                    return {"status": "UNKNOWN", "reason": "parameter replay unavailable"}
-                bind_witness(problem, witness)
+            if candidate is not None:
+                if problem.list_parameters:
+                    return {"status": "UNKNOWN", "reason": "list parameter replay unavailable"}
+                bind_witness(problem, candidate["witness"], candidate.get("parameters"))
             result = verify.solve(problem, solver, rows, timeout_ms).to_json()
             if problem.proof_method:
                 result["proof_method"] = problem.proof_method
@@ -145,7 +145,7 @@ def check(before, mutant, observation, rows, solver, timeout_ms):
         if candidate["status"] != "COUNTEREXAMPLE" or candidate.get("witness") is None:
             continue
         response["replay_source"] = source
-        replay = evaluate(True, candidate["witness"])
+        replay = evaluate(True, candidate)
         response["replay"] = replay["status"]
         break
     return response

@@ -4817,6 +4817,42 @@ class BundleContractTest(unittest.TestCase):
         problem = verifier._finish_problem(script, {}, mismatch, [], abstract_udf=True)
         result = solve(problem, SOLVER, 2, 5000)
         self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", None))
+        self.assertEqual(result.to_json()["witness_method"], "function_independent")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_text_replay_covers_scalar_parameters_and_decimal_inputs(self):
+        script = smt.Script()
+        present = script.fresh_constant("present", smt.BOOL)
+        missing = script.fresh_constant("missing", smt.BOOL)
+        price = script.fresh_constant("price", smt.INT)
+        script.assert_global(decimal.domain(price, "Decimal(7,2)"))
+        cell = relation_model.WitnessCell("Decimal(7,2)", missing, price)
+        witness = {"T": (relation_model.WitnessRow(present, {"price": cell}),)}
+        text = script.fresh_constant("text", smt.INT)
+        script.register_string_term(text)
+        parameters = {"$text": Value("Utf8", smt.FALSE, text)}
+        chosen = smt.and_(present, smt.not_(missing), smt.eq(price, smt.int_value(-101)),
+                          smt.eq(text, script.string_atom("東京")))
+        answer = script.fresh_function("byte_text:EndsWith", (smt.INT, smt.INT), smt.BOOL)(
+            text, script.string_atom("京"),
+        )
+        mismatch = relation_model.FamilyMismatch(chosen, (relation_model.MismatchBranch("candidate", chosen),))
+        problem = verifier._finish_problem(script, witness, mismatch, [], parameters=parameters, abstract_text=True)
+        result = solve(problem, SOLVER, 1, 5000)
+        self.assertEqual(result.to_json()["witness_method"], "function_independent")
+        self.assertEqual(result.witness, {"T": [{"price": -101}]})
+        self.assertEqual(result.parameters, {"$text": "東京"})
+        # An alternative interpretation of the text function can make
+        # these same plans agree on exactly the decoded input.
+        dependent = relation_model.MismatchBranch("dependent", smt.and_(chosen, answer))
+        changed = replace(problem, semantic_mismatch=dependent, mismatch_branches=(dependent,))
+        self.assertEqual(solve(changed, SOLVER, 1, 5000).status, "UNKNOWN")
+        mixed = replace(problem, semantic_mode=verifier.BINARY64_SEMANTIC_MODE)
+        result = solve(mixed, SOLVER, 1, 5000)
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertIn("byte-string", result.reason)
+        self.assertIn("binary64", result.reason)
+        self.assertNotIn("witness_method", result.to_json())
 
     def test_many_result_slots_with_independent_choices(self):
         family = relation_model.RelationFamily(tuple(self._family([i]).outcomes[0] for i in range(2)))

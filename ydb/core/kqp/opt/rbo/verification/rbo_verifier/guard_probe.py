@@ -28,8 +28,7 @@ class GuardProbe:
 
 
 def _scalar_sites_only(problem):
-    return (problem.semantic_mode is None
-            and not (problem.abstract_udf or problem.abstract_text or problem.abstract_integral_average)
+    return (not problem.requires_replay
             and problem.soundness_exclusion is not None
             and any(b.predicate != smt.FALSE for b in problem.soundness_exclusions)
             and all(b.scalar_guard_side in {"before", "after"}

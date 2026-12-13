@@ -189,6 +189,41 @@ class ContractTest(unittest.TestCase):
             lower(compare("1" * 4097))
 
     @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
+    def test_string_counterexample_must_survive_every_function_interpretation(self):
+        def capture(suffix, negate):
+            f = fixtures.Fixture()
+            u = Calls(f)
+            f.scope["1"] = "String", False
+            f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "String"
+            for op in f.raw["operators"][1:]:
+                op["type"] = fixtures.row_type(f.scope)
+
+            def predicate(row):
+                x = f.member(row, "1")
+                flag = u.annotation("Bool")
+                anchor = f.call("==", [x, u.literal("String", "café")], flag)
+                test = f.call("EndsWith", [x, u.literal("String", suffix)], flag)
+                return f.call("And", [anchor, f.call("Not", [test], flag) if negate else test], flag)
+
+            f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(predicate, u.annotation("Bool"))
+            return f.raw
+
+        before = capture("é", False)
+        for flags in ((), ("--explicit-rows",)):
+            report = self.verify(before, capture("é", True), "--rows", "1", *flags)
+            self.assertEqual(report["status"], "COUNTEREXAMPLE", report)
+            self.assertEqual(report["witness_method"], "function_independent")
+            row, = report["witness"]["T"]
+            self.assertEqual(row["x"], "café")
+            self.assertTrue(row["x"].encode().endswith("é".encode()))
+            # The two distinct calls can disagree. In fact x = café passes
+            # both predicates when the second checks NOT EndsWith(x, 'a').
+            report = self.verify(before, capture("a", True), "--rows", "1", *flags)
+            self.assertEqual(report["status"], "UNKNOWN", report)
+            self.assertNotIn("witness", report)
+            self.assertNotIn("witness_method", report)
+
+    @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
     def test_opaque_catalog_column_blocks_a_nonconcrete_counterexample(self):
         fixture = fixtures.Fixture()
         table = fixture.raw["catalog"]["tables"][0]

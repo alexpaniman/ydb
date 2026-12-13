@@ -8,15 +8,54 @@ import unittest
 from unittest import mock
 
 from offline.corpus import OfflineError, import_case, atomic_json, read_json
-from offline.mutations import control_difference, controls, run_mutations, _outcome
+from offline.mutations import check, control_difference, controls, mutations, run_mutations, _outcome
+from offline.witness import bind_witness
+from native_adapter.lower import lower
 from native_adapter.tests.test_adapter import Fixture
-from rbo_verifier.verify import Result
+from native_adapter.tests.test_udfs import Calls
+from rbo_verifier.ir import parse_snapshot
+from rbo_verifier.verify import Result, build_transformation_pair_problem, solve
 
 
 SOLVER = os.environ.get("RBO_Z3")
 
 
 class MutationTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_function_independent_witness_replays_with_exact_scalar_parameter(self):
+        f = Fixture()
+        calls = Calls(f)
+
+        def condition(row):
+            param = f.call("Parameter", [calls.atom("$text"), calls.desc("String")], calls.annotation("String"))
+            date = calls.parsed_date(calls.literal("String", "%Y%m%d"), param, if_present=True)
+            flag = calls.annotation("Bool")
+            anchor = f.call("==", [param, calls.literal("String", "20240229")], flag)
+            same = f.call("IsNotDistinctFrom", [date, date], flag)
+            return f.call("And", [anchor, same], flag)
+
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(condition, calls.annotation("Bool"))
+        original = parse_snapshot(lower(f.raw))
+        removed = next(m for m in mutations(original) if m.kind == "remove_filter")
+        report = check(original, removed, original, 1, SOLVER, 5000)
+        self.assertEqual(_outcome(report), "DETECTED", report)
+        verdict = report["verdict"]
+        self.assertEqual(verdict["witness_method"], "function_independent")
+        self.assertNotEqual(verdict["parameters"]["$text"], "20240229")
+
+        def fresh():
+            return build_transformation_pair_problem(
+                original, removed.after, 1, 5000, observation_snapshot=original, explicit_rows=True,
+            )
+
+        for invalid in (None, {}, {"$other": ""}, {"$text": None}, {"$text": 1}):
+            with self.assertRaises(OfflineError):
+                bind_witness(fresh(), verdict["witness"], invalid)
+        # The same rows agree when the parameter selects the retained date.
+        problem = fresh()
+        bind_witness(problem, verdict["witness"], {"$text": "20240229"})
+        self.assertEqual(solve(problem, SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
+
     def test_controls_cover_each_change_and_optional_inputs(self):
         cases = Counter(m.kind for _, _, m in controls())
         self.assertEqual(cases, {"equivalent": 4, "comparison": 4, "remove_filter": 4,

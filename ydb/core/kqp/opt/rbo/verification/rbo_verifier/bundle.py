@@ -562,7 +562,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
             script, database.witness, mismatch, exclusions, scalar.semantic_mode,
             abstract_integral_average=scalar.uses_abstract_integral_average,
             abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
-            abstract_text=bool(scalar.text_functions) or omitted_text_error,
+            abstract_text=bool(scalar.text_functions), omitted_text_error=omitted_text_error,
             parameters=scalar.parameters, list_parameters=scalar.list_parameters,
         )
     except (AnalysisError, RelationError, StageError, smt.SmtError) as error:
