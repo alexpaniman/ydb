@@ -503,11 +503,19 @@ can bound the DISTINCT month lookup in [TPC-DS Q6](../BENCHMARK_COVERAGE.md#suff
 Use `--determines` only when the data satisfies the stated dependency.
 
 After finding an example, the verifier can trace the checked lookup
-to its storage table. It tries a per-key row limit for a grouped lookup,
-a dependency for a filtered DISTINCT or unique key, or a single input
-row for an unkeyed lookup. If the full pair proves again, the verdict
+to its storage table. When a lookup groups by its values before
+counting, the verifier first tries a dependency from the lookup key
+to those values. Other candidates include a per-key row limit,
+a dependency for a filtered DISTINCT or unique key, or a single
+input row for an unkeyed lookup. If the full pair proves again, the verdict
 includes `restricted_proofs.scalar_lookups`. The top-level `UNKNOWN`
 still describes the original comparison.
+
+For [Decorrelation 68](../BENCHMARK_COVERAGE.md#diagnosing-scalar-cardinality-gaps),
+`--determines /Root/t2:b=c` permits repeated rows with the same `b`
+and `c`. They form one group. For the ungrouped lookups in 67 and 69,
+two identical values still count twice. Those lookups need the stronger
+`--max-key-rows /Root/t2:b=1` condition.
 
 For logical pairs at two rows or more, `guard_example` can show an input on
 which a scalar cardinality check can fail. The search first tries at most
