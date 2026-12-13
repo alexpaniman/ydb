@@ -784,7 +784,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         if (result.status == "UNKNOWN" and problem.proof_method == "single_row_bag_smt"
                 and problem.abstract_udf and not problem.soundness_exclusions):
             from .row_lifting import function_condition
-            condition = function_condition(*inputs)
+            condition = problem.equivalence_condition or function_condition(*inputs)
             if condition is not None:
                 observation_metadata["equivalence_condition"] = condition
         if result.status == "UNKNOWN" and problem.proof_method == "logical_guarded_congruence":

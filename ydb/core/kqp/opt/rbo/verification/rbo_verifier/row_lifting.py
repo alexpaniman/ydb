@@ -103,7 +103,10 @@ def _visible_call(snapshot):
         elif not isinstance(node, (Aggregate, Limit)):
             return None
         node = nodes[node.input]
-    if call is None or node.predicate is not None:
+    # A storage projection may retain a literal TRUE for the original
+    # read, including hidden predicate columns. It accepts every row.
+    predicate = node.predicate
+    if call is None or (predicate is not None and not (predicate.kind == "literal" and predicate.value is True)):
         return None
     if any(v.kind != "literal" or type(v.value) not in (str, bool, int) for v in call.args[1:]):
         return None
