@@ -180,6 +180,18 @@ class RuleTest(unittest.TestCase):
         self.assertEqual((rc, result["status"]), (2, "UNSUPPORTED"), result)
         self.assertIn("changed after resolving", result["reason"])
 
+    def test_prefix_command_rejects_malformed_selected_archives_during_verification(self):
+        first = self.captures / "step-01/sample.sql"
+        after = first / "native-structure-1.json"
+        after.write_text('{"operators": [], "operators": []}')
+        rc, result = self.verify_prefix("--prefix", first)
+        self.assertEqual((rc, result["status"]), (2, "UNSUPPORTED"), result)
+        self.assertIn("duplicate JSON key", result["reason"])
+        # A corpus import has no immediate solver pass, so it must still
+        # validate the selected archives before admitting either event.
+        with self.assertRaisesRegex(OfflineError, "no importable comparisons.*duplicate JSON key"):
+            self.ingest()
+
     def test_hash_and_event_continuity_are_required(self):
         self.record(2, initial=Fixture().drop_filter())
         (self.queries / "missing.sql").write_text("SELECT 1;")

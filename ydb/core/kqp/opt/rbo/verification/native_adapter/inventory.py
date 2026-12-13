@@ -2,13 +2,15 @@
 
 import argparse
 from collections import Counter, defaultdict
+from enum import Enum, auto
 import hashlib
 import json
 from pathlib import Path
 import re
 
 from .archive import (
-    AdapterError, MAX_REFERENCES, NativeArchive, array, load_archive, load_json_artifact, require, string, uint,
+    AdapterError, MAX_REFERENCES, NativeArchive, archive_digest, array, load_archive, load_json_artifact,
+    require, string, uint,
 )
 from .lower import Lowerer
 
@@ -140,10 +142,12 @@ def compare(before, after, before_dispatch=None, after_dispatch=None):
     return rows
 
 
-def _archive(directory, boundary):
+def _archive(directory, boundary, *, digest_only=False):
     name = boundary.get("native_structure", "")
     require(isinstance(name, str) and re.fullmatch(r"native-structure-[0-9]+\.json", name)
             and boundary.get("native_structure_error") == "", "missing native structure")
+    if digest_only:
+        return None, archive_digest(directory / name)
     return load_archive(directory / name, with_digest=True)
 
 
@@ -294,7 +298,23 @@ def _attempt(path, *, adjacent):
     return record
 
 
+class _Purpose(Enum):
+    INSPECT = auto()
+    IMPORT = auto()
+    VERIFY = auto()
+
+
 def inventory(path, previous=None, *, files_only=False):
+    return _inventory(path, previous, _Purpose.IMPORT if files_only else _Purpose.INSPECT)
+
+
+def _inventory(path, previous, purpose):
+    # Import and inspection validate the archives here. The direct command
+    # instead decodes the three selected plans in load_for_verification,
+    # which requires the digests collected here. Siblings never reach that
+    # loader, so validate one copy of each identical sibling here.
+    files_only = purpose is not _Purpose.INSPECT
+    defer_decode = purpose is _Purpose.VERIFY
     record = _attempt(path, adjacent=files_only)
     slots = _by_root(record, path)
     if files_only and not previous:
@@ -314,13 +334,13 @@ def inventory(path, previous=None, *, files_only=False):
                 require(all(a[k] == b[k] for k in ("boundary", "root_count", "root_ordinal", "result_ordinal", "result_count")),
                         "prefix root bundles differ")
                 if a["root_ordinal"] != root:
-                    require(_archive(path.parent, a)[1] == _archive(previous.parent, b)[1],
+                    require(_archive(path.parent, a)[1] == _archive(previous.parent, b, digest_only=True)[1],
                             "prefix sibling captures differ")
     pairs = []
     for root, slot in sorted(slots.items()):
-        initial, initial_hash = _archive(path.parent, slot["initial"])
+        initial, initial_hash = _archive(path.parent, slot["initial"], digest_only=defer_decode)
         boundary = slot["candidate"]
-        right, right_hash = _archive(path.parent, boundary)
+        right, right_hash = _archive(path.parent, boundary, digest_only=defer_decode)
         history = _events(path, boundary)
         observation = path.parent / slot["initial"]["native_structure"]
         before = observation
@@ -331,12 +351,12 @@ def inventory(path, previous=None, *, files_only=False):
             require(boundary["boundary"] == prev["boundary"] == "Prefix" and record.get("requested_ordinal")
                     == boundary["transformation_count"] == older.get("requested_ordinal", -2) + 1
                     and prior[root]["initial"]["result_ordinal"] == slot["initial"]["result_ordinal"]
-                    and _archive(previous.parent, prior[root]["initial"])[1] == initial_hash,
+                    and _archive(previous.parent, prior[root]["initial"], digest_only=True)[1] == initial_hash,
                     "prefixes need adjacent ordinals and identical Initial roots")
             prior_history = _events(previous, prev)
             require(history and prior_history is not None and history[:-1] == prior_history,
                     "prefix histories missing or divergent")
-            left, left_hash = _archive(previous.parent, prev)
+            left, left_hash = _archive(previous.parent, prev, digest_only=defer_decode)
             before = previous.parent / prev["native_structure"]
             event = history[-1]
         elif boundary["boundary"] == "Prefix" and record.get("requested_ordinal") == 1 and history:
@@ -370,7 +390,7 @@ def resolve_rewrite(prefix, previous):
     def report(path):
         return path / "attempt.json" if path.is_dir() else path
 
-    capture = inventory(report(prefix), report(previous) if previous else None, files_only=True)
+    capture = _inventory(report(prefix), report(previous) if previous else None, _Purpose.VERIFY)
     require(len(capture["pairs"]) == 1, "expected one selected root")
     pair, = capture["pairs"]
     expected = {}
