@@ -72,7 +72,7 @@ Run the standalone replay from the repository root.
 
 ```bash
 balance ./ya make --build relwithdebinfo ydb/core/kqp/opt/rbo/verification/json_replay
-ydb/core/kqp/opt/rbo/verification/json_replay/kqp_rbo_json_replay
+ydb/core/kqp/opt/rbo/verification/json_replay/kqp_rbo_json_replay '$."a.b.c"'
 ```
 
 The replay counts the distinct output strings locally. It does not run
@@ -81,7 +81,11 @@ a database or establish that a specific table uses subcolumns. The
 can use the same Json2 conversion as the scalar path. The captured
 catalog records column storage without selecting the accessor. Keep
 the two [function identities](native_adapter/contracts.py) separate.
-The two-row SMT mismatch remains `UNKNOWN` for the unrestricted capture.
+The [one-row comparison](TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit)
+therefore reports `UNKNOWN` even at 10¹⁸ rows per table. Its
+`equivalence_condition` identifies the two functions, the column
+and the path. Pass that path to the executable to check another single
+member. With no argument it uses the original quoted path.
 
 ## Outer join output nullability
 

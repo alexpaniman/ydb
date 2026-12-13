@@ -128,16 +128,25 @@ compare [strict order on pairs of visible rows](../TRUSTED_CORE.md#comparing-dif
 alongside the result bags. This SMT check requires a complete result
 on each side. Use `--explicit-rows` to check the original sort programs.
 
-For a bag comparison of two filters and projections over the same base table,
-the verifier can discharge a large bound using one arbitrary input row. Each
-admitted operator acts independently on each row and each scalar is total.
-The output on a bag is the bag union of its outputs on the individual rows.
-The SMT check preserves NULLs and the declared input restrictions. A differing
-singleton is already a valid counterexample. Receipts for this method record
-`proof_method: single_row_bag_smt`, the requested bound, and
-`solver_row_bound: 1`. Operators such as LIMIT, windows, joins and aggregates
-require other proof methods. A row-local original query also establishes a bag
-observation directly, which allows existing structural proofs to run at large bounds.
+For filters and projections over one base table the verifier can check one
+arbitrary input row. Each expression must be total and act independently on
+each row. Both plans can also apply the same DISTINCT on the visible tuple
+and the same positive unordered LIMIT. These operations preserve equality
+of the input bags and leave a single output row intact. See the
+[proof and exclusions](../TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit).
+
+Receipts record `proof_method: single_row_bag_smt`, the requested bound
+and `solver_row_bound: 1`. The SMT check preserves NULLs and the declared
+input restrictions. An abstract function can still give `UNKNOWN`.
+When an `equivalence_condition` is present, compare the two named functions
+on the reported column and literal arguments. They must return the same
+value, including NULL, for every legal row.
+
+For example, JsonValueDistinct 01 event 8 compares scalar and storage
+extraction on `payload`. To test the reported path with native code,
+run the [offline JSON replay](../FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns).
+The capture omits the storage accessor, so the command keeps the two
+function identities separate.
 
 <a id="logical-projection-congruence"></a>
 

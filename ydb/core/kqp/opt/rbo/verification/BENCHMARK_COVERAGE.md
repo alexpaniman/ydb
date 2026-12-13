@@ -26,14 +26,14 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `a70f308cafd` reproduced all 886 frozen two-row
-JSON verdicts in 66 seconds with 18 workers. The executable ran outside
+The standalone binary at `1c095d8800a` reproduced all 886 frozen two-row
+JSON verdicts in 58.8 seconds with 18 workers. The executable ran outside
 the source tree with `PYTHONPATH` unset. The source command reproduced
-all 4,302 frozen v1 verdicts. Against `d470d0f881f`, four post-logical
-comparisons in the four suites below moved from `UNSUPPORTED` to
-`VERIFIED_BOUNDED` at each bound. Seven other comparisons now prove by
-bag congruence under a common terminal sort instead of archive identity.
-All 2,304 generated comparisons matched at both bounds. All 2,082 [window](#window-rewrites), 538
+all 4,302 frozen v1 verdicts, including the proof method and observation.
+Against `a70f308cafd`, only JsonValueDistinct 01 event 8 changed in
+the four suites below. It now identifies the missing equality between
+two functions at both bounds. All 2,304 generated comparisons matched
+at both bounds. All 2,082 [window](#window-rewrites), 538
 [grouped DISTINCT](#grouped-distinct), 530 [set operations](#set-operations)
 and 1,132 [Decimal join](#decimal-joins) verdicts matched the previous run.
 The [key range suites](#key-ranges) reproduced all 1,728 proofs across
@@ -50,9 +50,9 @@ reproduced 32 explicit row results, and `--native-endpoint` matched the
 source command on the ClickBench 39 physical capture.
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`a70f308cafd` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`1c095d8800a` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`058060472eb0df56f4a61e3937858c78c7f7c20105930a67e8769cbbfa4a1f30`.
+`8689de3a0697c3503d937d32c065f5e8488c9e95f04fa8e8002b7c8fff098cbe`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -75,7 +75,7 @@ group. Each `UNKNOWN` result includes a `guard_example` and an
 `in_domain_proof_method`. See [how to review a proof](TRUSTED_CORE.md#review-a-logical-proof).
 Including post-logical events gives **3,335 / 3,343** proofs at two rows
 with eight unknowns and no unsupported comparisons. At 10¹⁸ rows the
-combined result is **3,331 / 3,343** with eleven unknowns and one unsupported.
+combined result is **3,331 / 3,343** with twelve unknowns and no unsupported comparisons.
 
 Both bounds met the 95% target for changed logical comparisons. Both
 sweeps exited 1 because five first pruning events are missing a reliable
@@ -139,6 +139,19 @@ separate from the mutation suite below.
 |---|---|---|
 | Decorrelation 67, 68, 69 | 12, 14, 14 respectively | Multiple rows per key can trigger the scalar COUNT guard. All three prove at one row. |
 | JsonValueDistinct 01 | 8 | The [native replay](FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns) finds different strings on subcolumns. The capture leaves the storage accessor unspecified. |
+
+JsonValueDistinct 01 event 8 now returns `UNKNOWN` at both bounds.
+The [one-row check](TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit)
+gets past the previous construction limit at 10¹⁸ rows. The standalone
+and source commands agreed on 84 results across 12 member paths, including
+reversed plans, unequal paths and explicit two-row checks. The native
+replay reproduced the same collision for all 12 paths.
+
+As a separate check, 144 integer filter pairs used six combinations of
+projection, grouping, DISTINCT and LIMIT. At 10¹⁸ rows the reduction
+proved 72 and found 72 single-row counterexamples. Explicit SMT at two
+and three rows agreed in every case. Seven digest mutations also have
+one-row witnesses now. The explicit two-row check detected all seven.
 
 The three post-logical Decorrelation cases now return `UNKNOWN` at both
 bounds. Each example has an empty outer table and two lookup rows for
