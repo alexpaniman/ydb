@@ -1287,8 +1287,9 @@ in the projected input plans. Equal input bags give identical member
 histograms, so stability of the reported means on the before side
 suffices for both plans. Any terminal order and limit must match.
 
-After a rounding example, [the input limit search](rbo_verifier/average_limits.py)
-can use either plan to suggest a smaller domain. It follows aliases to
+After a rounding example or a row construction limit,
+[the input limit search](rbo_verifier/average_limits.py) can use either
+plan to suggest a smaller domain. It follows aliases to
 base columns and tries to bound each proper partial sum by 2⁵³. For
 DISTINCT, the sum on either side of zero through magnitude 2²⁷−1 fits
 even with arbitrarily many copies of each input. A join can increase
@@ -1300,7 +1301,10 @@ The search can misestimate the number of contributors. Only a
 original comparison under the proposed restrictions may produce a
 `restricted_proofs` entry. It rechecks native obligations and the original
 observation. No row or property of the example serves as a premise.
-The original verdict and example survive a failed or timed out recheck.
+An example survives a failed or timed out recheck. When there is no
+example and row construction fails, a successful restricted proof keeps
+the construction limit in the report. It gives no evidence that the
+plans admit different reductions.
 
 For an unordered UNION ALL with a terminal top K, a completed integral
 AVG can participate in the sort under `binary64_uf_universal_v1`. The

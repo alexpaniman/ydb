@@ -252,6 +252,37 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.assertIn("rounding_example", fallback)
         self.assertNotIn("restricted_proofs", fallback)
 
+    def test_limit_recheck_survives_an_impossible_or_failed_sample(self):
+        args = (*self.args, "--rows", str(10**18), "--max-key-rows=items:k=1", "--solver", "unused")
+        # These values exclude both example histograms. They do not prove
+        # stability of the sample deviation with an arbitrary group size.
+        with patch("rbo_verifier.average_probe.check", side_effect=AssertionError("impossible sample")):
+            bounded = self.check("verify", *args, "--integer-range=sales.v=0..255", status="UNKNOWN")
+        with patch("rbo_verifier.average_probe.check", return_value=None) as search:
+            missed = self.check("verify", *args, status="UNKNOWN")
+        search.assert_called_once()
+        for result in (bounded, missed):
+            self.assertIn("construction_limit", result)
+            self.assertNotIn("rounding_example", result)
+            proof = result["restricted_proofs"]["key_rows"]
+            self.assertEqual(proof["replay_bounds"][-1], "--max-key-rows=sales:k=2")
+            self.assertEqual(proof.get("integer_ranges"), result.get("integer_ranges"))
+            self.check("verify", *self.args, *proof["replay_bounds"], "--solver", "unused",
+                       status="VERIFIED_BOUNDED")
+
+    def test_search_can_use_a_later_unrestricted_argument(self):
+        from rbo_verifier.average_probe import _example_target
+
+        inputs = [dict(input="f", keys=["k"], argument=name, type="Int64", function="avg")
+                  for name in ("k", "v")]
+        nodes = self.before.plan.node_map()
+        bound = TableRowBounds(10, {}, integer_ranges={("sales", "k"): (1, 100)})
+        self.assertEqual(_example_target(self.before, nodes, inputs, bound), inputs[1])
+        bounded = replace(bound, integer_ranges={**bound.integer_ranges, ("sales", "v"): (2, 1 << 53)})
+        self.assertEqual(_example_target(self.before, nodes, inputs, bounded), inputs[1])
+        inputs[1]["distinct"] = True  # The DISTINCT sample also needs 1.
+        self.assertIsNone(_example_target(self.before, nodes, inputs, bounded))
+
     def test_average_limits_recheck_the_whole_pair_under_the_callers_bounds(self):
         from rbo_verifier.average_limits import restricted_proof
         from rbo_verifier.bounds import KeyRowBound

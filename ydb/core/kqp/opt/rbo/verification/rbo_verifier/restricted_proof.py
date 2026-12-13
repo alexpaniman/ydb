@@ -5,6 +5,17 @@ from .bounds import base_table_resolver, resolve_table_bounds
 from .ir import decode_table_identity
 
 
+def restricted_report(bound, reason, proofs):
+    """Keep the original domain and verdict distinct from the checked subdomains."""
+    proof = next(iter(proofs.values()))
+    mode = proof.get("input_semantic_mode", proof.get("semantic_mode"))
+    return {
+        **verify.Result("UNKNOWN", bound, reason=reason, semantic_mode=mode).to_json(),
+        **({"observation_kind": proof["observation_kind"]} if "observation_kind" in proof else {}),
+        "restricted_proofs": proofs,
+    }
+
+
 def with_replay_bounds(proof, limits, tables):
     """Offer replacement CLI arguments only if they resolve to the exact proved domain."""
     resolve = base_table_resolver(tables)

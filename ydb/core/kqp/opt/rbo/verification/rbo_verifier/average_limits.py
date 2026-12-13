@@ -1,4 +1,4 @@
-"""Propose replayable input limits after an integral AVG rounding example.
+"""Propose replayable input limits for integral AVG and sample deviation.
 
 The input shape is a search hint. Only a fresh proof of the complete pair
 can establish a restricted result, including for different join trees,
@@ -17,7 +17,7 @@ from .restricted_proof import prove_restricted_pair
 from .types import STRING_TYPES, integer_bounds
 
 
-def _source(plan, nodes, root, column=None):
+def scan_source(plan, nodes, root, column=None):
     """Trace one alias, or follow the left input to guess the driving scan."""
     while True:
         node, fields = trace_group_input(nodes, root, () if column is None else (column,))
@@ -81,7 +81,7 @@ def _key_limits(limits, plan, nodes, group, driver):
     tables = plan.snapshot.table_map()
     keys = defaultdict(set)
     for name in group.keys:
-        field = _source(plan, nodes, group.input, name)
+        field = scan_source(plan, nodes, group.input, name)
         if field:
             keys[field[0]].add(field[1])
 
@@ -105,8 +105,8 @@ def _key_limits(limits, plan, nodes, group, driver):
             continue
         lookup = defaultdict(set)
         for key in join.keys:
-            lhs = _source(plan, nodes, join.left, key.left)
-            rhs = _source(plan, nodes, join.right, key.right)
+            lhs = scan_source(plan, nodes, join.left, key.left)
+            rhs = scan_source(plan, nodes, join.right, key.right)
             if lhs and rhs:
                 lookup[rhs[0]].add(rhs[1])
                 if lhs[0] == driver:
@@ -135,8 +135,8 @@ def _candidates(snapshot, limits):
     deviation = next((e for e in inputs if e["function"] == "stddev_samp"), None)
     if deviation is None:
         # Small magnitudes alone cannot stabilize a sample deviation.
-        drivers = {_source(plan, nodes, e["input"]) for e in inputs}
-        fields = {_source(plan, nodes, e["input"], e["argument"]) for e in inputs}
+        drivers = {scan_source(plan, nodes, e["input"]) for e in inputs}
+        fields = {scan_source(plan, nodes, e["input"], e["argument"]) for e in inputs}
         if (all(t and not tables[t].derived_from for t in drivers)
                 and all(f and not tables[f[0]].derived_from for f in fields)):
             distinct = all(e.get("distinct") for e in inputs)
@@ -145,7 +145,7 @@ def _candidates(snapshot, limits):
     # Try a group cap for the first deviation or an AVG with join fanout.
     # The full proof must also cover every other group and aggregate.
     group = nodes[(deviation or inputs[0])["node"]]
-    driver = _source(plan, nodes, group.input)
+    driver = scan_source(plan, nodes, group.input)
     if driver and not tables[driver].derived_from:
         yield "key_rows", _key_limits(limits, plan, nodes, group, driver)
 

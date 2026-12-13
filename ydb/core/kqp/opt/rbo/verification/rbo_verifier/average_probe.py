@@ -8,7 +8,9 @@ from dataclasses import dataclass, replace
 
 from . import smt, verify
 from .aggregate_inputs import fold_argument_deduplication
-from .bounds import KeyRowBound, RowBound, TableRowBounds, bound_json, table_rows
+from .analysis import ValidatedPlan
+from .average_limits import scan_source
+from .bounds import KeyRowBound, RowBound, TableRowBounds, bound_json, column_integer_range, table_rows
 from .bundle import verify_logical_aggregate_inputs
 from .integral_average import group_profile, integral_average_input
 from .ir import (
@@ -163,6 +165,32 @@ class AverageProbe:
     sample_bounds: dict
 
 
+def _histogram_fits(group, low, high):
+    if group.get("distinct"):
+        return all(low <= x <= high for x in DISTINCT_VALUES)
+    if group["argument"] in group["keys"]:
+        return low <= _REPEATED_VALUE <= high
+    # Either the three- or the four-row histogram can suffice.
+    return low <= 2 and high >= (1 << 53)
+
+
+def _example_target(before, nodes, inputs, bound):
+    """Skip a fixed histogram when a caller's interval excludes its leaves."""
+    plan = ValidatedPlan(before) if isinstance(bound, TableRowBounds) and bound.integer_ranges else None
+    for group in inputs:
+        if (group["function"] != "avg" or group["type"] not in {"Int64", "Uint64"}
+                or not _simple_input(nodes, group["input"])):
+            continue
+        if plan is not None:
+            field = scan_source(plan, nodes, group["input"], group["argument"])
+            if field:
+                limits = column_integer_range(bound, before.table_map()[field[0]], field[1])
+                if limits is not None and not _histogram_fits(group, *limits):
+                    continue
+        return group
+    return None
+
+
 def prepare(before, after, observation, bound, timeout_ms):
     """Look for a small violation only after the remaining rewrite has a conditional proof."""
     compact = _compact_probe(before, after, observation, bound, timeout_ms)
@@ -173,8 +201,7 @@ def prepare(before, after, observation, bound, timeout_ms):
     if not proved or mode != BINARY64_SEMANTIC_MODE:
         return None
     nodes = before.plan.node_map()
-    target = next((g for g in inputs if g["function"] == "avg" and g["type"] in {"Int64", "Uint64"}
-                   and _simple_input(nodes, g["input"])), None)
+    target = _example_target(before, nodes, inputs, bound)
     if target is None or any(not _simple_input(nodes, sub.root) for sub in before.plan.subplans):
         return None
 
