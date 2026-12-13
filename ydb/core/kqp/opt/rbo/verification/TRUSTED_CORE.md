@@ -2091,19 +2091,32 @@ checks this calculation and rejects the change.
 
 [The projection checker](rbo_verifier/reduction_projection.py) can prove
 part of the same result without assuming a correspondence of reduction
-schedules. It considers one logical group operator per plan. It can
-remove integral AVG and sample deviation with no DISTINCT or unwrap.
-The bound on all input rows per group must fit in Uint64, including
-groups discarded later. With that bound, changing the order of the
-removed reductions can change their values but cannot change whether
-the group exists or cause a count overflow. Retained reductions must
-be repeatable in any order.
+schedules. It considers one single-phase logical group per plan.
+The [group analysis](rbo_verifier/logical_congruence.py) uses the input
+predicates, integer ranges and per-key multiplicities to classify
+integral AVG and sample deviation separately for every argument.
+This analysis returns a row bound and the fields that might round
+differently. It cannot certify equality. The bound on input rows per
+group must fit in Uint64, including groups discarded later.
 
-Follow every removed output through scalar projections. Only total
-consumers may disappear. A filter that reads a removed value, an eager
-unwrap, or a lost sort key blocks the proof. Revalidate each reduced
+Keep certified numeric fields. Replace each remaining integral AVG or
+sample deviation with a private COUNT of the same argument. These
+reductions must have no DISTINCT or unwrap. The raw aggregate exists
+exactly when at least one member is non-NULL. A singleton sample gives
+a present NaN. A group with a required result has a key and at least
+one required member. The bound prevents COUNT from wrapping to zero.
+Group membership and multiplicity are unchanged.
+
+A direct copy can carry the count under another name. A presence test
+on that name becomes `COUNT(argument) > 0`, including under Boolean
+operators and in HAVING. A computation that turns NaN into NULL ends
+this correspondence. Never expose a private count as the original
+numeric value. Only total consumers may disappear. A filter that needs
+a hidden number, an eager unwrap, or a lost sort key blocks the proof.
+Revalidate each reduced
 plan and prove bag equality on the **joint tuple** of surviving
-positions, retaining duplicate rows. A common visible order and slice
+positions, retaining duplicate rows and rechecking the stability of
+every retained number without coupling scans. A common visible order and slice
 then give the same possible projected sequences, including peer choices.
 The original columns and positions are in `schedule_independent_projection`.
 The ordinary verifier requires all positions to survive before issuing

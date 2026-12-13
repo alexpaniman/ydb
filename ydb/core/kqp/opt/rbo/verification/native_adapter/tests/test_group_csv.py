@@ -435,6 +435,77 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         report = self.check("verify-reduction-schedules", *self.args, "--rows", str(1 << 32))
         self.assertNotIn("schedule_independent_projection", report)
 
+    def test_rounding_projection_keeps_only_the_certified_means(self):
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        bounded = TableRowBounds(2, {}, {("sales", "v"): (0, 100)})
+        report = self.check("verify-reduction-schedules", *self.args, "--rows", "2",
+                            "--integer-range", "sales.v=0..100")
+        # Four copies fit comfortably in a binary64 sum, but sample
+        # deviation can still depend on the reduction order.
+        self.assertEqual(report["schedule_independent_projection"]["columns"], ["k", "mean"])
+        self.assertIsNone(build_transformation_pair_problem(
+            self.before, self.after, bounded, observation_snapshot=self.before, structural_only=True))
+        left, right = [replace(s, plan=replace(s.plan, output=("k", "mean"))) for s in (self.before, self.after)]
+        for n in (bounded, 2):
+            proof = build_transformation_pair_problem(left, right, n, observation_snapshot=left, structural_only=True)
+            if n == bounded:
+                self.assertEqual(proof.proof_method, "logical_reduction_projection")
+            else:
+                self.assertIsNone(proof)
+
+    @staticmethod
+    def _presence_plan(side, name, *, having=False, negate=False, argument="v", computed=False):
+        *prefix, group, sort = side.plan.nodes
+        group = replace(group, aggregates=tuple(replace(t, input=argument) for t in group.aggregates))
+        copy = Project("copy", "g", (Projection("alias", col(name)), Projection("k", col("k"))), False)
+        value = col("alias")
+        if computed:
+            value = Expr("is_nan_double", (value,), result_type="Bool", nullable=True)
+        present = Expr("exists", (value,))
+        if negate:
+            present = Expr("not", (present,))
+        if having:
+            use = Filter("use", copy.id, present)
+            output = ("k",)
+        else:
+            use = Project("use", copy.id, (Projection("k", col("k")), Projection("has", present)), False)
+            output = ("k", "has")
+        nodes = (*prefix, group, copy, use, replace(sort, input=use.id))
+        return replace(side, plan=replace(side.plan, nodes=nodes, output=output))
+
+    def test_presence_follows_raw_copies_through_having_but_not_computed_values(self):
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        for having in (False, True):
+            before = self._presence_plan(self.before, "mean", having=having)
+
+            def proof(bound, **kwargs):
+                after = self._presence_plan(self.after, "dev", having=having, **kwargs)
+                return build_transformation_pair_problem(
+                    before, after, bound, observation_snapshot=before, structural_only=True)
+
+            self.assertEqual(proof(2**32 - 1).proof_method, "logical_reduction_projection")
+            self.assertIsNone(proof(2**32))
+            self.assertIsNone(proof(7, negate=True))
+            self.assertIsNone(proof(7, argument="ik"))
+            self.assertIsNone(proof(7, computed=True))
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
+    def test_presence_agrees_with_explicit_smt_including_a_singleton(self):
+        from rbo_verifier.verify import build_transformation_pair_problem, solve
+
+        for having in (False, True):
+            before = self._presence_plan(self.before, "mean", having=having)
+            after = self._presence_plan(self.after, "dev", having=having)
+            # With two unrestricted rows on both sides, the join can give
+            # four wide values and the explicit AVG model excludes rounding.
+            for bound in (1, TableRowBounds(2, {"items": 1}),
+                          TableRowBounds(2, {}, {("sales", "v"): (0, 100)})):
+                problem = build_transformation_pair_problem(
+                    before, after, bound, observation_snapshot=before, explicit_rows=True)
+                self.assertEqual(solve(problem, os.environ["RBO_Z3"], bound, 5000).status, "VERIFIED_BOUNDED")
+
     def test_schedule_independent_projection_keeps_joint_counts_and_follows_aliases(self):
         count = AggregateTrait("v", "count", "n", "Uint64", False, False, False, None)
         p = Project("p", "g", (Projection("alias", col("mean")), Projection("k", col("k")),

@@ -331,11 +331,17 @@ def _correlated_scalar_body(snapshot, nodes, subplan, sites, intern, bound, sche
     return intern(("scalar body", result, subplan.output.type)), singleton
 
 
+@dataclass(frozen=True)
+class MomentSummary:
+    maximum: int
+    unstable: frozenset[str]
+
+
 def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False, row_bound=decimal.INF,
                schemas=None, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
                group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
                concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False,
-               formal_bindings=None, padding_filters=(), joint_reductions=None):
+               formal_bindings=None, padding_filters=(), joint_reductions=None, summarize_moments=False):
     if snapshot.stage_graph is not None:
         raise _OutsideAlgebra
     if fold_partition_joins:
@@ -1504,6 +1510,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         divisors[field] = max(divisors.get(field, 1), scale)
                 group_maximum = None
                 group_constants = keys
+                # Only a request for facts about this exact group can keep
+                # going past an unstable lane. It cannot emit a bag signature.
+                unstable = set() if summarize_moments and node.id == bound_root else None
                 for t in node.aggregates:
                     value = source.columns[t.input]
                     if (t.function == "sum" and t.state is None and not t.unwrap and decimal.is_type(t.output_type)
@@ -1555,6 +1564,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             facts = replace(facts, constant_input=True)
                         if stable_aggregate(t, group_maximum, facts):
                             continue
+                    if unstable is not None and (integral_average_input(t) or integral_deviation_input(t)):
+                        unstable.add(t.output)
+                        continue
                     if (bound_root is not None or t.state is None or t.state.kind not in
                             {"binary64_variance_v1", "integral_double_v1"}):
                         raise _OutsideAlgebra
@@ -1613,6 +1625,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             if stable_variance_domain(allowed, copies, maximum):
                                 continue
                     raise _OutsideAlgebra
+                if unstable is not None:
+                    maximum = counts.joined_row_bound(source, keys) if keys else source.max_rows
+                    return MomentSummary(maximum, frozenset(unstable))
             arguments = source.columns
             if scheduled:
                 # All lanes see the same row at each visit. Keep the complete
@@ -1766,6 +1781,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
 
     if bound_root is not None:
         rows = visit(bound_root)
+        if summarize_moments:
+            return rows if isinstance(rows, MomentSummary) else None
         if group_columns:
             return counts.joined_row_bound(rows, {rows.columns[k] for k in group_columns})
         return counts.checked_demand(rows, checked_columns) if checked_columns else counts.product_bound(rows)
@@ -1774,6 +1791,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     if formal_bindings is not None:
         return result, counts.joined_row_bound(root, formal_values) <= 1
     return result
+
+
+def moment_summary(side, group: Aggregate, bound) -> MomentSummary | None:
+    """Classify numeric outputs in one pass over the group input, before any consumer."""
+    identifiers = {}
+    try:
+        return _signature(side.snapshot, lambda k: identifiers.setdefault(k, len(identifiers)),
+                          before_evaluation=True, row_bound=bound, schemas=side.schemas,
+                          bound_root=group.id, summarize_moments=True)
+    except _OutsideAlgebra:
+        return None
 
 
 def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_columns=(), group_columns=()):
