@@ -70,6 +70,34 @@ reliable before-plan. It appears in `import.json` as a capture gap. Import
 exits 1 for gaps and retains valid comparisons. Exit 2 indicates a failed import.
 Queries that never produce a plan do not count as proofs.
 
+### Check Decimal joins
+
+Use `decimal-joins` as the suite in the [preparation loop](#prepare-a-rule-corpus-once).
+The generator takes seven table definitions from
+[`kqp_rbo_decimal_join_ut.cpp`](../../../../ut/rbo/kqp_rbo_decimal_join_ut.cpp)
+and constructs 41 queries with the grace and map pragmas. Each table uses
+column storage. The rows are symbolic, including those of `DecimalEmptyRight`.
+
+Check both the individual rule steps and the final task routing. The 566
+adjacent pairs end before stage assignment, so they cannot detect the
+[mixed-scale routing issue](../FINDINGS.md#equal-decimal-values-can-reach-different-tasks-before-a-semi-join).
+
+```bash
+python3 -m offline sweep "$corpora/decimal-joins" --solver "$solver" \
+  --rows 2 --output "$work/decimal-two" --workers 8
+
+plans="$work/captures/decimal-joins/history/DecimalJoin-17.sql"
+"$v/bin/kqp_rbo_verify" --native-endpoint \
+  "$plans/native-structure-0.json" "$plans/native-structure-1.json" \
+  --solver "$solver" --row-bounds 1 1000000000000000000
+```
+
+The second command should exit 1 with a counterexample for each cap.
+The one-row witness also refutes the large bound. Decimal values in the
+JSON witness are stored coefficients. For 1 and 1.0, look for 1 at scale
+zero and 10 at scale one. Repeat with `DecimalJoin-36.sql` for the
+corresponding broadcast plan, which should verify at both caps.
+
 ### Check set operations
 
 Use `sets` as the suite in the preparation loop. It extracts the 19
