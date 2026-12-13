@@ -12,7 +12,7 @@ from .ir import Aggregate, AggregateTrait, Snapshot
 from .types import INTEGER_TYPES
 
 
-def fold_argument_deduplication(node: Aggregate, nodes) -> Aggregate:
+def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False) -> Aggregate:
     """Recognize a single reduction over exactly (group keys, argument).
 
     The inner group emits one representative per value, including NULL.
@@ -25,9 +25,11 @@ def fold_argument_deduplication(node: Aggregate, nodes) -> Aggregate:
     if trait.distinct or trait.unwrap:
         return node
     if trait.function == "avg":
-        # Only the split proof can consume this state. It rechecks the
-        # accumulator and count bounds on the full pre-deduplication bag.
-        if (node.phase != "intermediate" or trait.state is None
+        # A completed AVG may change visitation order when deduplication
+        # moves. Only fold it for a proof that rechecks arithmetic stability
+        # on the full pre-deduplication bag, without assuming scan order.
+        if (node.phase != "intermediate" and not (recheck_average and node.phase == "undefined")
+                or trait.state is None
                 or trait.state.kind not in {"decimal", "integral_double_v1"}):
             return node
     elif trait.state is not None:

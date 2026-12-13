@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass, replace
 
+from .aggregate_inputs import fold_argument_deduplication
 from .analysis import ValidatedPlan, _order_insensitive_limits, _project_effects, analyze_validated
 from .bounds import table_rows
 from .subquery_congruence import subquery_observation
@@ -1160,7 +1161,34 @@ def _scalar_factors(plan, schemas):
     return result
 
 
-def _split_scalar_group(left, right, left_factor, right_factor, row_bound):
+def _prove_gathered_arm(initial, gathered, row_bound, **conditions):
+    """Prove one arm, including group presence, after validating its actual routing."""
+    try:
+        candidate = _logical_endpoint(gathered, ValidatedPlan(gathered).schemas, row_bound=row_bound)
+        if candidate is None:
+            return False
+        plan = candidate.plan
+        nodes = plan.node_map()
+        group = nodes[plan.root]
+        # An arm can deduplicate (keys, argument) before reducing. Fold only
+        # the private input of this aggregate. Validation rejects dangling
+        # consumers, and the bag proof below rechecks rounding and overflow.
+        folded = fold_argument_deduplication(group, nodes, recheck_average=True)
+        if folded is not group:
+            kept = tuple(folded if n.id == group.id else n for n in plan.nodes if n.id != group.input)
+            candidate = replace(candidate, plan=replace(plan, nodes=kept))
+        schemas = (ValidatedPlan(initial).schemas, ValidatedPlan(candidate).schemas)
+        if len(initial.plan.output) != len(plan.output) or any(
+                schemas[0][initial.plan.root][a].value_type != schemas[1][plan.root][b].value_type
+                for a, b in zip(initial.plan.output, plan.output)):
+            return False
+        return proven_observation(initial, candidate, before_evaluation=True, row_bound=row_bound,
+                                  preserve_scan_order=False, schemas=schemas, **conditions) == "bag"
+    except SnapshotError:
+        return False
+
+
+def _split_scalar_group(left, right, left_factor, right_factor, row_bound, **conditions):
     """Compare the lanes of a single-row aggregate split across UNION ALL arms."""
     graph = right.stage_graph
     initial, left_output = left_factor
@@ -1216,8 +1244,9 @@ def _split_scalar_group(left, right, left_factor, right_factor, row_bound):
                     or end.output_type != start.output_type):
                 return False
             if start.function == "avg":
-                # Validated Decimal state padding contributes zero observations.
-                if end.function != "avg" or not start.state or start.state.kind != "decimal" or end.state != start.state:
+                # Absent states contribute neither a sum nor a count.
+                if (end.function != "avg" or not start.state or start.state.kind not in {"decimal", "integral_double_v1"}
+                        or end.state != start.state):
                     return False
             elif (start.function not in {"count", "sum", "min", "max"} or start.state or end.state
                   or end.function != ("sum" if start.function == "count" else start.function)):
@@ -1260,15 +1289,7 @@ def _split_scalar_group(left, right, left_factor, right_factor, row_bound):
         initial_plan = replace(left.plan, nodes=tuple(scalar if n.id == scalar.id else n for n in left.plan.nodes if n.id in left_keep),
                                root=scalar.id, output=tuple(t.output for t in starts))
         initial_snapshot = replace(left, plan=initial_plan)
-        try:
-            candidate = _logical_endpoint(arm_snapshot, ValidatedPlan(arm_snapshot).schemas)
-            if candidate is None:
-                return False
-            schemas = (ValidatedPlan(initial_snapshot).schemas, ValidatedPlan(candidate).schemas)
-            if not proven_observation(initial_snapshot, candidate, before_evaluation=True,
-                                      row_bound=row_bound, preserve_scan_order=False, schemas=schemas):
-                return False
-        except SnapshotError:
+        if not _prove_gathered_arm(initial_snapshot, arm_snapshot, row_bound, **conditions):
             return False
 
     # These are deterministic scalar aggregates over a shared database. The
@@ -1287,10 +1308,10 @@ def _split_scalar_group(left, right, left_factor, right_factor, row_bound):
     return True
 
 
-def _split_scalar_groups(before, after, row_bound):
+def _split_scalar_groups(before, after, row_bound, **conditions):
     left, right = before.snapshot, after.snapshot
     graph = right.stage_graph
-    if graph is None or left.stage_graph or left.semantic_mode or right.semantic_mode or right.plan.subplans:
+    if graph is None or left.stage_graph or left.semantic_mode != right.semantic_mode or right.plan.subplans:
         return False
     initial = _scalar_factors(left.plan, before.schemas)
     if not initial:
@@ -1300,7 +1321,7 @@ def _split_scalar_groups(before, after, row_bound):
         return False
     if len(initial) == 1:
         positions, = initial
-        return _split_scalar_group(left, right, initial[positions], final[positions], row_bound)
+        return _split_scalar_group(left, right, initial[positions], final[positions], row_bound, **conditions)
 
     # Each cross input must be a whole, disjoint staged subtree ending in
     # one deterministic row. Compare its outputs at their original ordinals.
@@ -1325,7 +1346,7 @@ def _split_scalar_groups(before, after, row_bound):
         keep = _plan_descendants(left_nodes, group.id)
         left_plan = replace(left.plan, root=group.id, output=columns, nodes=tuple(n for n in left.plan.nodes if n.id in keep))
         if not _split_scalar_group(replace(left, plan=left_plan), replace(right, plan=right_plan, stage_graph=subgraph),
-                                   (group, columns), (root, output), row_bound):
+                                   (group, columns), (root, output), row_bound, **conditions):
             return False
     tasks = stage_task_counts(right)
     return (all(tasks[s.id] == 1 for s in graph.stages if s.id not in consumed)
@@ -1446,21 +1467,8 @@ def _grouped_union_replacement(before, after, row_bound, initial_group_limit=Non
             expected if n.id == original.id else n for n in left_fragment.plan.nodes),
             output=(*original.keys, *(t.output for t in active)))
         initial = replace(left, plan=expected_plan)
-        try:
-            candidate = _logical_endpoint(arm_snapshot, ValidatedPlan(arm_snapshot).schemas)
-            if candidate is None:
-                return None
-            schemas = (ValidatedPlan(initial).schemas, ValidatedPlan(candidate).schemas)
-            if any(schemas[0][original.id][a].value_type != schemas[1][final.id][b].value_type
-                   for a, b in zip(initial.plan.output, candidate.plan.output)):
-                return None
-            # The projected lane uses the original group's input and keys.
-            # Each physical branch must match those before it can use the cap.
-            if proven_observation(initial, candidate, before_evaluation=True, row_bound=row_bound,
-                                  preserve_scan_order=False, schemas=schemas, initial_group_limit=initial_group_limit,
-                                  exact_avg_inputs=exact_avg_inputs, exact_moment_inputs=exact_moment_inputs) != "bag":
-                return None
-        except SnapshotError:
+        if not _prove_gathered_arm(initial, arm_snapshot, row_bound, initial_group_limit=initial_group_limit,
+                                   exact_avg_inputs=exact_avg_inputs, exact_moment_inputs=exact_moment_inputs):
             return None
     if proved != ends.keys():
         return None
@@ -1589,7 +1597,8 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact
     if candidate is None:
         candidate = _grouped_union_replacement(before, after, row_bound, initial_group_limit, exact_avg_inputs, exact_moment_inputs)
     if candidate is None:
-        if not _split_scalar_groups(before, after, row_bound):
+        if not _split_scalar_groups(before, after, row_bound, initial_group_limit=initial_group_limit,
+                                    exact_avg_inputs=exact_avg_inputs, exact_moment_inputs=exact_moment_inputs):
             return False
         analyze_validated(before)
         analyze_validated(after)
