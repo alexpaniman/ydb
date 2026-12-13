@@ -51,6 +51,14 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `2e28a9beba4` all 13,302 prior verdicts matched field for field.
+The [explicit integer average checks](#three-row-integer-averages)
+add 18 generated queries outside that baseline. All 1,957 verifier
+tests and 61 inspector tests passed with Z3 4.16.0 and no skips.
+The two-row batch took 36.83 seconds with 18 workers while other
+regressions ran. The offline source SHA-256 was
+`63003064229e5f89d9a24927001eace736cf9efe4d420ebd5ac10a56a0030b07`.
+
 At `e39e1641b7d` all 13,302 prior verdicts matched field for field.
 All 1,955 Python tests passed with Z3 4.16.0 and no skips. The explicit
 SMT check now proves all 24 [split Decimal sums](#decimal-precision-boundaries)
@@ -934,6 +942,52 @@ decisions pinned, 40 explicit checks gave 12 mismatches and 28 equal
 results as predicted. The production two-output partitioner confirmed
 the differing routes independently. These results concern a two-task
 plan and do not establish how many tasks a cluster will actually schedule.
+
+### Three-row integer averages
+
+The [generator](tools/regression_inputs.py) varies signed and unsigned
+inputs, grouping and predicates. A primary key can limit one very large
+value to a single row. The [proper subtotal check](TRUSTED_CORE.md#required-and-nullable-integer-avg)
+uses each selected value, including its sign. The table gives proofs
+out of 18 comparisons per row at three rows per table.
+
+| Initial compared with | Mode | Before | At `2e28a9beba4` |
+|---|---|---:|---:|
+| Expand aggregation | Ordinary | 18 | 18 |
+| Expand aggregation | Explicit SMT | 0 | 12 |
+| Routed Final | Ordinary | 4 | 12 |
+| Routed Final | Explicit SMT | 0 | 12 |
+
+The logical stage retains the original aggregation. A structural
+comparison can match its visits. Final splits the work across tasks.
+Explicit checks of both pairs require agreement across independent
+schedules. At two rows all 36 explicit checks proved. Source and
+standalone commands agreed on all 108 verdicts across both bounds.
+
+The [fixed-input replay](native_adapter/tests/check_integer_averages.py)
+binds three rows per physical comparison. It checks feasibility, that
+the rows reach one group of three on both sides and that the arithmetic
+exclusion agrees with an independent enumeration of the six orders.
+For example, the inputs $2^{53}-2$, 2 and 1 produce an exact subtotal
+for every pair. Only the last addition rounds. With $2^{53}$, 1 and 1
+the two small terms can disappear separately or contribute two together.
+All six open physical pairs have an example with two means. This alone
+cannot show that a particular physical plan permits both orders.
+
+Run the following from the repository root with `RBO_Z3` pointing to Z3.
+The last command needs only the captured files and the offline tools.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin"
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite integer-averages
+capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql"
+         --query-dir "$work/queries" --query-mode generic --native-structure)
+"${capture[@]}" --rbo-stop-after-stage 'Expand aggregation' --rbo-transformation-prefix-output "$work/expansion"
+"${capture[@]}" --rbo-final --rbo-transformation-prefix-output "$work/endpoints"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_integer_averages "$work/endpoints" --solver "$RBO_Z3"
+```
 
 ### Decimal precision boundaries
 
