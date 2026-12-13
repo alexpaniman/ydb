@@ -150,6 +150,26 @@ def physical_lookup(*, output=False, block=True, broadcast=True):
     return initial, replace(final, plan=plan, stage_graph=graph)
 
 
+def global_scalar_lookup(*, block=True):
+    """Compare the uncorrelated scalar with a keyless block join filter."""
+    initial, final = physical_lookup(block=block)
+    probe, lookup, body, marked, partial, group, checked, join, test, out = final.plan.nodes
+    call, = initial.plan.subplans
+    call = replace(call, dependencies=(), root=lookup.id)
+    before = replace(initial.plan, nodes=(probe, lookup, replace(test, input=probe.id)), subplans=(call,))
+    checked = replace(checked, columns=checked.columns[1:])
+    cross = replace(join, kind="inner", keys=(), predicate=test.predicate)
+    nodes = (probe, lookup, replace(marked, input=lookup.id), replace(partial, keys=()),
+             replace(group, keys=()), checked, cross, replace(out, input=cross.id))
+    a, b, groups, root = final.stage_graph.stages
+    stages = (a, replace(b, nodes=(lookup.id, marked.id, partial.id)), groups,
+              replace(root, nodes=(cross.id, out.id)))
+    gather, left, right = final.stage_graph.edges
+    edges = (StageEdge(gather.id, "right", "groups", 0, 0, 0, "union_all", parallel=False), left, right)
+    graph = replace(final.stage_graph, stages=stages, edges=edges)
+    return replace(initial, plan=before), replace(final, plan=replace(final.plan, nodes=nodes), stage_graph=graph)
+
+
 def numbered_lookup(*, ascending=True, offset=False, reverse=False, route="k"):
     """Compare a correlated sorted slice to its shuffled ROW_NUMBER implementation."""
     initial, final = physical_lookup(output=True)
@@ -260,6 +280,16 @@ class BroadcastScalarTest(unittest.TestCase):
         self.assertEqual(hit["witness_row_bound"], 2)
         self.assertEqual(hit["table_row_bounds"], {"P": 0})
         self.assertEqual(hit["witness"]["P"], [])
+        # A proof under an extra scalar cardinality premise must not hide
+        # a counterexample to the unrestricted comparison.
+        hit = compare(*global_scalar_lookup())
+        self.assertEqual((hit["status"], hit.get("witness_row_bound")), ("COUNTEREXAMPLE", 2))
+        self.assertEqual(hit["witness"]["P"], [])
+        with mock.patch("rbo_verifier.cli.solve", return_value=verify.Result("VERIFIED_BOUNDED", 2)):
+            diagnostic = compare(*global_scalar_lookup())
+        self.assertEqual(diagnostic["status"], "UNKNOWN")
+        self.assertEqual(diagnostic["conditional_proof"]["max_initial_scalar_rows"], 1)
+        self.assertNotIn("witness_row_bound", diagnostic)
         # A reversed sort with an offset of two agrees for every two-row table.
         a, b = numbered_lookup(reverse=True, offset=True)
         two = replace(ONE, value=2)
@@ -269,6 +299,29 @@ class BroadcastScalarTest(unittest.TestCase):
         self.assertEqual(compare(a, b)["status"], "UNSUPPORTED")
         different = verify.build_problem(a, b, 3, 5000)
         self.assertEqual(verify.solve(different, SOLVER, 3, 5000).status, "COUNTEREXAMPLE")
+
+    def test_keyless_block_join_fetches_the_checked_side_before_probing(self):
+        from rbo_verifier.bounds import TableRowBounds
+        from rbo_verifier.physical_scalar import broadcast_guard
+
+        empty = TableRowBounds(2, {"P": 0})
+        a, b = global_scalar_lookup()
+        self.assertEqual(broadcast_guard(b, b.plan.node_map()), "checked")
+        hit = verify.solve(verify.build_problem(a, b, empty, 5000), SOLVER, empty, 5000)
+        self.assertEqual((hit.status, hit.witness_error_side), ("COUNTEREXAMPLE", "after"))
+        self.assertEqual(len(hit.witness["T"]), 2)
+        safe = TableRowBounds(2, {"T": 1})
+        self.assertEqual(verify.solve(verify.build_problem(a, b, safe, 5000), SOLVER, safe, 5000).status,
+                         "VERIFIED_BOUNDED")
+        _, unknown = global_scalar_lookup(block=False)
+        dead = change(b, "attach", predicate=Expr("gt", (col("p"), col("z"))))
+        gather, left, right = b.stage_graph.edges
+        shuffle = replace(left, kind="hash_shuffle", keys=("p",), hash_function="HashV2", use_spilling=False)
+        rerouted = replace(b, stage_graph=replace(b.stage_graph, edges=(gather, shuffle, right)))
+        for plan in (unknown, dead, rerouted):
+            self.assertIsNone(broadcast_guard(plan, plan.plan.node_map()))
+            result = verify.solve(verify.build_problem(a, plan, empty, 5000), SOLVER, empty, 5000)
+            self.assertEqual(result.status, "UNKNOWN")
 
     def test_build_must_finish_even_on_an_empty_probe(self):
         from rbo_verifier.bounds import TableRowBounds
