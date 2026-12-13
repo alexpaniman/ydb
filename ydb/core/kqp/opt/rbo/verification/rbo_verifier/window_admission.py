@@ -18,7 +18,7 @@ from .ir import (
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
     WINDOW_FRAME_KINDS, WINDOW_ORDERED_KINDS,
     _expression_kind_count, _fail, _node_expressions, _plan_descendants,
-    plan_node_inputs,
+    plan_node_inputs, snapshot_expressions,
 )
 from .types import INTEGER_TYPES
 
@@ -29,6 +29,10 @@ def validate_window_dataflow(snapshot: Snapshot, schemas: Mapping[str, Mapping[s
     for node in snapshot.plan.nodes:
         if isinstance(node, Project) and node.logical_window:
             _validate_logical_window(snapshot, node, schemas[node.input])
+    # Most plans contain no windows. Scan nested arguments and subplan
+    # predicates once before traversing them separately for every family.
+    if not any(expr.kind in WINDOW_KINDS for expr in snapshot_expressions(snapshot)):
+        return
     _validate_window_rows_dataflow(snapshot, schemas)
     _validate_partition_projects(snapshot, schemas)
     _validate_window_rank_dataflow(snapshot, schemas)
