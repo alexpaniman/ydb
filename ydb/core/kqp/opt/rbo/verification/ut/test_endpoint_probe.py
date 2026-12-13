@@ -194,6 +194,26 @@ class EndpointProbeTest(unittest.TestCase):
         self.assertEqual(report["conditional_proof"]["command"], "verify-concat-inputs")
         self.assertIsNone(endpoint_probe.explain(((left, other),), BOUND))
 
+    def test_decimal_accumulator_limit_rechecks_the_pair_only_in_proof_mode(self):
+        pair = tuple(aggregate_stage_snapshot("sum", False, staged, input_type="Decimal(34,0)")
+                     for staged in (False, True))
+
+        def check(rows, *flags):
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(out):
+                code = cli.main(["before", "after", "--rows", str(rows), "--solver", "unused", *flags],
+                                native_loader=lambda path: (pair[path.name == "after"], path.name))
+            return code, json.loads(out.getvalue())
+
+        code, report = check(11)
+        self.assertEqual((code, report["status"], report["row_bound"]), (2, "UNKNOWN", 11))
+        proof = report["restricted_proofs"]["uniform_rows"]
+        self.assertEqual((proof["status"], proof["row_bound"]), ("VERIFIED_BOUNDED", 10))
+        self.assertEqual(check(10)[0], 0)
+        code, explicit = check(11, "--explicit-rows")
+        self.assertEqual((code, explicit["status"]), (2, "UNSUPPORTED"))
+        self.assertEqual(explicit["reason"], report["construction_limit"])
+        self.assertNotIn("restricted_proofs", explicit)
+
     def test_native_cli_rechecks_each_bound_and_keeps_archive_identity(self):
         pair = average(False), average(True)
 

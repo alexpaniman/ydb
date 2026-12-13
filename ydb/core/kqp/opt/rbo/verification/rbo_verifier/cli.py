@@ -21,7 +21,7 @@ from .ir import (
 from .bounds import bound_json, resolve_table_bounds
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
-from .errors import RowConstructionLimit
+from .errors import DecimalAccumulatorLimit, RowConstructionLimit
 from .stages import TASKS
 from .verify import (
     ObservationSchemaMismatch,
@@ -666,7 +666,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 try:
                     problem = builder(*inputs, bound, solver_ms, **observation_options)
                 except VerificationError as error:
-                    if not isinstance(error.__cause__, RowConstructionLimit):
+                    if not isinstance(error.__cause__, (RowConstructionLimit, DecimalAccumulatorLimit)):
                         raise
                     if ((native_loader is not None or native_capture_loader is not None)
                             and observation_options.get("use_physical_congruence")):

@@ -3,7 +3,7 @@
 from dataclasses import replace
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, decimal_probe, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -136,6 +136,18 @@ class SharedSubtreeTests(unittest.TestCase):
                     proof = build_transformation_pair_problem(
                         left, right, bound, observation_snapshot=left, structural_only=True)
                     self.assertEqual(proof is not None, safe)
+        bound = TableRowBounds(10**18, {"b": 10**17, "c": 1})
+        report = decimal_probe.explain(shared, copied, shared, bound, 5000, "unused")
+        self.assertEqual((report["status"], report["row_bound"]), ("UNKNOWN", 10**18))
+        proof = report["restricted_proofs"]["uniform_rows"]
+        self.assertEqual((proof["status"], proof["row_bound"]), ("VERIFIED_BOUNDED", 316227766016837932))
+        self.assertEqual(proof["table_row_bounds"]["c"], 1)
+        # Changing a literal must defeat the smaller-domain proof as well.
+        bad = copied.plan.node_map()
+        plus = bad["copy.plus"]
+        bad[plus.id] = replace(plus, columns=bad["copy.minus"].columns)
+        changed = replace(copied, plan=replace(copied.plan, nodes=tuple(bad.values())))
+        self.assertIsNone(decimal_probe.explain(shared, changed, shared, bound, 5000, "unused"))
 
     def test_consuming_rank_preserves_bag_observation_but_row_number_needs_an_order_proof(self):
         t = table("t", ("k", "Int64", False))

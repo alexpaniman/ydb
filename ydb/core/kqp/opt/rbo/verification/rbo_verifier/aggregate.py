@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Callable
 
 from . import decimal, floating, smt
-from .errors import RelationError
+from .errors import DecimalAccumulatorLimit, RelationError
 from .ir import AggregateTrait
 from .types import integer_bounds
 from .scalar import (
@@ -365,7 +365,7 @@ def _require_sum_headroom(bound: int, output_type: str, operation: str) -> None:
     result_type = decimal.parse_type(output_type)
     assert result_type is not None
     if bound >= 10**result_type.precision:
-        raise RelationError(
+        raise DecimalAccumulatorLimit(
             f"{operation} may overflow its {output_type} accumulator "
             "within the current bound; non-associative overflow is not modeled"
         )

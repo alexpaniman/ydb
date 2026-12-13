@@ -2260,17 +2260,27 @@ class LogicalCongruenceTest(unittest.TestCase):
         for kind, swapped in (("left", "right"), ("full", "full"), ("exclusion", "exclusion")):
             initial = plan(kind, a, b)
             # Ten signed Decimal(34,0) values always fit in Decimal(35,0).
-            # With two left rows, ten outputs require five matching rows
-            # on the right, or eight unmatched rows for EXCLUSION.
-            width = 8 if kind == "exclusion" else 5
+            # Two left rows can supply ten values with five matches
+            # each. In EXCLUSION, only unmatched left rows contribute.
+            safe_width = 10 if kind == "exclusion" else 5
+            # With no more than 10**18 matches per row, a finite
+            # absolute sum of 10**17 reaches the exact saturation
+            # boundary. EXCLUSION can only pass each value once.
+            cap = decimal.INF if kind == "exclusion" else 10**17
+            for amount in (cap, cap + 1):
+                bound = TableRowBounds(10**18, {}, decimal_abs_sums={("a", "v"): amount})
+                proof = build_transformation_pair_problem(
+                    initial, plan(swapped, b, a), bound, observation_snapshot=initial, structural_only=True)
+                self.assertEqual(proof is not None, amount == cap)
             for equal_nulls in (False, True):
                 final = plan(swapped, b, a, equal_nulls)
                 with self.subTest(kind=kind, null_safe=equal_nulls):
-                    for n in (width, width + 1):
-                        bound = TableRowBounds(10, {"a": 2, "b": n})
+                    for n in (safe_width, safe_width + 1):
+                        caps = {"a": n} if kind == "exclusion" else {"a": 2, "b": n}
+                        bound = TableRowBounds(10**18, caps)
                         proof = build_transformation_pair_problem(
                             initial, final, bound, observation_snapshot=initial, structural_only=True)
-                        self.assertEqual(proof is not None, n == width and not equal_nulls)
+                        self.assertEqual(proof is not None, n == safe_width and not equal_nulls)
                     explicit = build_logical_kernel_problem_for_tests(initial, final, 2, 5000)
                     self.assertIsNone(explicit.proof_method)
                     expected = "COUNTEREXAMPLE" if equal_nulls else "VERIFIED_BOUNDED"

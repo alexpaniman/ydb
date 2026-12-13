@@ -7,3 +7,7 @@ class RelationError(ValueError):
 
 class RowConstructionLimit(RelationError):
     """The explicit row encoding would exceed its construction budget."""
+
+
+class DecimalAccumulatorLimit(RelationError):
+    """Finite Decimal terms could overflow in an intermediate reduction."""

@@ -1201,11 +1201,14 @@ infinity in one order of addition and stay finite in another. If a
 filter or an absolute value guarantees one sign per group, the verifier
 can prove order independence even when a subtotal overflows.
 
-For a logical pair that exceeds the row budget, `verify` with `--solver`
+When a logical pair or physical endpoint exceeds the explicit row budget
+or the Decimal accumulator bound, the ordinary check with `--solver`
 can return `UNKNOWN` with `restricted_proofs`. Each entry is a separate
 proof on the original plans. Read the full entry, including
 `functional_dependencies` when present. The bounds are sufficient and
-the search makes no claim of maximality.
+the search makes no claim of maximality. For a computed amount without
+a direct source column, the verifier can still try a smaller row bound.
+The `--explicit-rows` check reports the original limitation directly.
 
 | Entry | How to repeat the proof |
 |---|---|
