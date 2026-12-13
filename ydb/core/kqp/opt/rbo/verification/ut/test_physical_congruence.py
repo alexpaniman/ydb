@@ -1090,7 +1090,7 @@ class EndpointCongruenceTest(unittest.TestCase):
 
     def padded_lanes(self, statistic):
         base = _snapshot(unique=False)
-        table = Table("L", (Column("k", "Int64", True), Column("v", "Int64", False)), ())
+        table = Table("L", (Column("k", "Int64", True), Column("v", "Int64", statistic.output_nullable)), ())
         scan = Scan("scan", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None, storage="column")
         count = AggregateTrait("k", "count", "n", "Uint64", False, False, False)
         group = Aggregate("group", scan.id, ("k",), (count, statistic), "undefined", False)
@@ -1107,14 +1107,16 @@ class EndpointCongruenceTest(unittest.TestCase):
         right_scan = replace(scan, id="copy")
         right = replace(group, id="partial_m", phase="intermediate", input=right_scan.id, aggregates=(replace(statistic, output="v0"),))
         a = Project("a", left.id, (key, Projection("a1", padded("c", null_n)), Projection("a2", null_m)), True)
-        b = Project("b", right.id, (key, Projection("b1", null_n), Projection("b2", padded("v0", null_m))), True)
+        value = Expr("column", column="v0") if statistic.output_nullable else padded("v0", null_m)
+        b = Project("b", right.id, (key, Projection("b1", null_n), Projection("b2", value)), True)
         union = UnionAll("both", (UnionInput(a.id, ("k", "a1", "a2")), UnionInput(b.id, ("k", "b1", "b2"))),
                          ("k", "counts", "mins"), False)
         final = replace(group, id="merged", input=union.id, keys=("k",), phase="final", aggregates=(
             replace(count, function="sum", input="counts", output_nullable=True),
             replace(statistic, input="mins", output_nullable=True)))
+        required = {t.output for t in group.aggregates if not t.output_nullable}
         checked = Project("checked", final.id, tuple(Projection(name, Expr("column", column=name),
-                          error_on_null=name != "k", require_total=name != "k") for name in ("k", "n", "m")), True)
+                          error_on_null=name in required, require_total=name in required) for name in ("k", "n", "m")), True)
         stages = (stage("x", [scan.id, left.id, a.id], storage="column"), stage("y", [right_scan.id, right.id, b.id], storage="column"),
                   stage("root", [union.id, final.id, checked.id], [a.id, b.id]))
         edges = tuple(StageEdge(f"edge{i}", src, "root", 0, 0, i, "union_all", parallel=False) for i, src in enumerate(("x", "y")))
@@ -1154,6 +1156,26 @@ class EndpointCongruenceTest(unittest.TestCase):
             mutant = replace(after, plan=replace(plan, nodes=tuple(changed if n.id == changed.id else n for n in plan.nodes)))
             self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(mutant), 2))
         self.compare((before, mutant), "COUNTEREXAMPLE", proved=False)
+
+    def test_padded_nullable_sum_preserves_an_all_null_group(self):
+        before, after = self.padded_lanes(AggregateTrait("v", "sum", "m", "Int64", True, False, False))
+        self.assertTrue(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18))
+        self.compare((before, after), "VERIFIED_BOUNDED", proved=True)
+
+        # A group may have a count and no non-NULL input to SUM. Even if the
+        # result is hidden, the unwrap still has to be proved total.
+        checked = after.plan.nodes[-1]
+        guard = replace(checked.columns[-1], error_on_null=True, require_total=True)
+        bad = replace(checked, columns=(*checked.columns[:-1], guard))
+        output = ("k", "n")
+        observed = replace(before, plan=replace(before.plan, output=output))
+        mutant = replace(after, plan=replace(after.plan, nodes=(*after.plan.nodes[:-1], bad), output=output))
+        self.compare((observed, mutant), "UNKNOWN", proved=False)
+
+        copy = after.plan.node_map()["copy"]
+        missing = replace(copy, predicate=Expr("literal", result_type="Bool", nullable=False, value=False))
+        nodes = tuple(missing if n == copy else n for n in after.plan.nodes)
+        self.compare((before, replace(after, plan=replace(after.plan, nodes=nodes))), "COUNTEREXAMPLE", proved=False)
 
     def test_scalar_aggregate_split_across_null_padded_arms(self):
         before, after = split_scalar_pair("L")
