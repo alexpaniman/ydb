@@ -1,9 +1,10 @@
-"""Small or compressed input examples for a failed integral AVG stability premise.
+"""Small or compressed examples of order-sensitive integral AVG and sample deviation.
 
 A hit can explain an inconclusive all-schedules check. Neither the search
 nor two different arithmetic reductions establish plan inequivalence.
 """
 
+from collections import Counter
 from dataclasses import dataclass, replace
 
 from . import smt, verify
@@ -13,11 +14,15 @@ from .average_limits import scan_source
 from .bounds import KeyRowBound, RowBound, TableRowBounds, bound_json, column_integer_range, table_rows
 from .bundle import verify_logical_aggregate_inputs
 from .integral_average import group_profile, integral_average_input
+from .integral_variance import integral_deviation_input
 from .ir import (
     Aggregate, BINARY64_SEMANTIC_MODE, ExistsSubplan, Filter, Join, LateralApply, OuterBind, Project, Scan,
     Snapshot, Table, plan_node_inputs, query_parameters,
 )
-from .moment_examples import DISTINCT_VALUES, average_block_size, compact_scan_example
+from .logical_congruence import moment_summary
+from .moment_examples import (
+    DEVIATION_ORDERS, DISTINCT_VALUES, average_block_size, compact_scan_example, deviation_reductions,
+)
 from .relation import Database, Evaluator, MismatchBranch
 from .restricted_proof import with_replay_bounds
 from .scalar import Encoder
@@ -33,6 +38,8 @@ def applicable(before, after, bound):
     rows = bound if isinstance(bound, int) else bound.default
 
     def candidate(group, trait):
+        if integral_deviation_input(trait):
+            return group.phase == "undefined" and trait.input not in group.keys
         if not integral_average_input(trait, allow_distinct=True):
             return False
         block = average_block_size(trait.state.source_type)
@@ -136,6 +143,10 @@ def _sample_bound(before, bound, target):
     """Try a small histogram. This restriction can only produce a diagnostic."""
     repeated = target["argument"] in target["keys"]
     maximum = 5 if repeated else 3
+    if target.get("function") == "stddev_samp" and sum(isinstance(n, Scan) for n in before.plan.nodes) <= 2:
+        # A foreign-key lookup may need four fact rows for two copies of
+        # both values. Keep the smaller sample across deeper join trees.
+        maximum = 4
     sample = (TableRowBounds(min(maximum, bound), {}) if isinstance(bound, int)
               else replace(bound, default=min(maximum, bound.default)))
     source = _left_argument_table(before, target)
@@ -161,8 +172,8 @@ def _sample_bound(before, bound, target):
     return replace(sample, caps=caps)
 
 
-@dataclass(frozen=True)
-class AverageProbe:
+@dataclass(frozen=True, slots=True)
+class MomentProbe:
     problem: verify.Problem
     four: smt.Term | None
     group: dict
@@ -170,30 +181,59 @@ class AverageProbe:
     sample_bounds: dict
 
 
-def _histogram_fits(group, low, high):
+def _histograms(group):
+    """Derive the exact non-NULL multiplicities required for each reduction example."""
+    repeated = group["argument"] in group["keys"]
+    if repeated and group.get("distinct"):
+        # All copies of a grouping key collapse to at most one value.
+        return ()
+    if group["function"] == "stddev_samp":
+        if repeated or group.get("distinct"):
+            return ()
+        return tuple(Counter(orders[0]) for orders in DEVIATION_ORDERS)
     if group.get("distinct"):
-        return all(low <= x <= high for x in DISTINCT_VALUES)
-    if group["argument"] in group["keys"]:
-        return low <= _REPEATED_VALUE <= high
-    # Either the three- or the four-row histogram can suffice.
-    return low <= 2 and high >= (1 << 53)
+        return (Counter(DISTINCT_VALUES),)
+    if repeated:
+        return ({_REPEATED_VALUE: 5},)
+    # At 2**53 the spacing is two. With two copies the spacing
+    # doubles, so use two twos instead of two ones.
+    return ({1: 2, 1 << 53: 1}, {2: 2, 1 << 53: 2})
 
 
 def _example_target(before, nodes, inputs, bound):
     """Skip a fixed histogram when a caller's interval excludes its leaves."""
     plan = ValidatedPlan(before) if isinstance(bound, TableRowBounds) and bound.integer_ranges else None
-    for group in inputs:
-        if (group["function"] != "avg" or group["type"] not in {"Int64", "Uint64"}
+    # Prefer AVG when both examples fit. Small quantities can rule out
+    # these sums but still give different Welford corrections.
+    for group in sorted(inputs, key=lambda g: g["function"] != "avg"):
+        if (group["function"] == "avg" and group["type"] not in {"Int64", "Uint64"}
                 or not _simple_input(nodes, group["input"])):
+            continue
+        candidates = _histograms(group)
+        if not candidates:
             continue
         if plan is not None:
             field = scan_source(plan, nodes, group["input"], group["argument"])
             if field:
                 limits = column_integer_range(bound, before.table_map()[field[0]], field[1])
-                if limits is not None and not _histogram_fits(group, *limits):
+                if limits is not None and not any(limits[0] <= min(c) and max(c) <= limits[1] for c in candidates):
                     continue
         return group
     return None
+
+
+def _unresolved_moments(before, nodes, inputs, bound):
+    """Avoid probing a large AVG sum when the plan itself bounds the values."""
+    if not any(t["function"] == "stddev_samp" for t in inputs):
+        return inputs
+    side = ValidatedPlan(before)
+    unresolved = set()
+    for node in dict.fromkeys(t["node"] for t in inputs):
+        group = nodes[node]
+        summary = moment_summary(side, group, bound)
+        unresolved.update((node, t.function, t.input) for t in group.aggregates
+                          if summary is None or t.output in summary.unstable)
+    return [t for t in inputs if (t["node"], t["function"], t["argument"]) in unresolved]
 
 
 def prepare(before, after, observation, bound, timeout_ms):
@@ -206,7 +246,7 @@ def prepare(before, after, observation, bound, timeout_ms):
     if not proved or mode != BINARY64_SEMANTIC_MODE:
         return None
     nodes = before.plan.node_map()
-    target = _example_target(before, nodes, inputs, bound)
+    target = _example_target(before, nodes, _unresolved_moments(before, nodes, inputs, bound), bound)
     if target is None or any(not _simple_input(nodes, sub.root) for sub in before.plan.subplans):
         return None
 
@@ -241,33 +281,35 @@ def prepare(before, after, observation, bound, timeout_ms):
             matching = [smt.and_(m, smt.eq(cell.value, literal)) for m, cell in zip(members, cells)]
         return smt.add(*(smt.ite(m, smt.ONE, smt.ZERO) for m in matching))
 
-    if target.get("distinct"):
-        # Require exactly these three non-NULL input rows. The reported
-        # histogram then also describes the leaves after deduplication.
-        four = None
-        histogram = smt.and_(smt.eq(copies(), smt.int_value(len(DISTINCT_VALUES))),
-                             *(smt.eq(copies(value), smt.ONE) for value in DISTINCT_VALUES))
-    elif repeated:
-        # Every member shares the representative's value by group equality.
-        four = None
+    four = None
+    if repeated:
+        # The grouping key fixes the value of every other member.
         histogram = smt.and_(smt.eq(cells[0].value, smt.int_value(_REPEATED_VALUE)),
                              smt.eq(copies(), smt.int_value(5)))
+    elif target.get("distinct"):
+        # Exactly three distinct non-NULL inputs survive deduplication.
+        histogram = smt.and_(smt.eq(copies(), smt.int_value(len(DISTINCT_VALUES))),
+                             *(smt.eq(copies(value), smt.ONE) for value in DISTINCT_VALUES))
     else:
-        # At 2**53 the spacing is two. Adding two ones separately can lose
-        # both, while adding their sum preserves it. With two copies of
-        # 2**53 the spacing doubles, so use two twos instead.
         four = script.fresh_constant("four contributors", smt.BOOL)
-        one, two = smt.ONE, smt.int_value(2)
-        histogram = smt.and_(
-            smt.eq(copies(), smt.ite(four, smt.int_value(4), smt.int_value(3))),
-            smt.eq(copies(1 << 53), smt.ite(four, two, one)),
-            smt.eq(smt.ite(four, copies(2), copies(1)), two),
-        )
+        total = smt.eq(copies(), smt.ite(four, smt.int_value(4), smt.int_value(3)))
+        if target["function"] == "stddev_samp":
+            def matches(counts):
+                return smt.and_(*(smt.eq(copies(x), smt.int_value(n)) for x, n in counts.items()))
+
+            three_rows, four_rows = _histograms(target)
+            histogram = smt.and_(total, smt.ite(four, matches(four_rows), matches(three_rows)))
+        else:
+            # Keep one shared large-value count and one small-value
+            # count. This also keeps previous AVG examples reproducible.
+            two = smt.int_value(2)
+            histogram = smt.and_(total, smt.eq(copies(1 << 53), smt.ite(four, two, smt.ONE)),
+                                 smt.eq(smt.ite(four, copies(2), copies(1)), two))
     predicate = smt.and_(outcome.enabled, smt.not_(outcome.error), members[0], histogram)
     script.assert_obligation(predicate)
-    branch = MismatchBranch("integral_average_rounding", predicate)
+    branch = MismatchBranch("integral_moment_rounding", predicate)
     problem = verify.Problem(script, database.witness, semantic_mismatch=branch, parameters=scalar.parameters)
-    return AverageProbe(problem, four, target, order, bound_json(sample))
+    return MomentProbe(problem, four, target, order, bound_json(sample))
 
 
 def check(probe, solver, bound, timeout_ms):
@@ -292,25 +334,28 @@ def check(probe, solver, bound, timeout_ms):
         extra_values=() if probe.four is None else (probe.four,))
     if answer.status != "sat":
         return None
-    if probe.group.get("distinct"):
-        runs = [[value, 1] for value in DISTINCT_VALUES]
-    elif probe.four is None:
-        runs = [[_REPEATED_VALUE, 5]]
+    four = False if probe.four is None else verify.term_value(probe.four, answer.values)
+    if type(four) is not bool:
+        raise verify.SolverError("invalid rounding example flag")
+    counts = _histograms(probe.group)[int(four)]
+    runs = [[x, n] for x, n in counts.items()]
+    if probe.group["function"] == "stddev_samp":
+        reductions = deviation_reductions(probe.group["type"], DEVIATION_ORDERS[int(four)])
+        if not reductions:
+            return None
+        reason = "sample standard deviation changes with input order in a reachable group"
     else:
-        four = verify.term_value(probe.four, answer.values)
-        if type(four) is not bool:
-            raise verify.SolverError("invalid AVG example flag")
-        runs = [[2, 2], [1 << 53, 2]] if four else [[1, 2], [1 << 53, 1]]
-    profile = group_profile(probe.group["type"], runs, compare_reductions=True)
-    if not profile["reductions"]["different_means"]:
-        return None
+        profile = group_profile(probe.group["type"], runs, compare_reductions=True)
+        if not profile["reductions"]["different_means"]:
+            return None
+        reductions = profile["reductions"]["examples"]
+        reason = f"a model-domain exclusion is reachable within the bound ({verify.INTEGRAL_AVG_EXCLUSION})"
     inputs = verify.decode_model_inputs(problem, answer.values)
-    result = verify.Result("UNKNOWN", bound, semantic_mode=BINARY64_SEMANTIC_MODE,
-                           reason=f"a model-domain exclusion is reachable within the bound ({verify.INTEGRAL_AVG_EXCLUSION})")
+    result = verify.Result("UNKNOWN", bound, semantic_mode=BINARY64_SEMANTIC_MODE, reason=reason)
     return {
         **result.to_json(), "observation_kind": probe.observation,
         "rounding_example": {
             "side": "before", "group": probe.group, "counts": runs, "sample_bounds": probe.sample_bounds,
-            "reductions": profile["reductions"]["examples"], **inputs,
+            "reductions": reductions, **inputs,
         },
     }

@@ -193,6 +193,58 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.assertEqual([(i["input"], i["function"]) for i in moments["before_moment_inputs"]],
                          [("f", "avg"), ("f", "stddev_samp")])
 
+    def test_three_contributors_need_two_distinct_values_from_the_correct_side(self):
+        def verify(rows, limit, *extra, high=100, proved=True):
+            return self.check("verify-group-bound", *self.args, "--rows", str(rows),
+                              "--max-group-rows", str(limit), f"--integer-range=sales.v=1..{high}", *extra,
+                              status="VERIFIED_BOUNDED_CONDITIONAL" if proved else "UNKNOWN")
+
+        # A join can duplicate sales. Restricting the other input alone
+        # still permits three different sale quantities, e.g. 1, 2, 4.
+        verify(2, 3)
+        verify(2, 4, proved=False)
+        verify(3, 3, "--table-rows=items=2", proved=False)
+        verify(10**18, 3, "--max-key-rows=sales:k=2")
+        verify(10**18, 3, "--max-key-rows=items:k=2", proved=False)
+        verify(2, 3, high=1 << 52)
+        verify(2, 3, high=(1 << 52) + 1, proved=False)
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
+    def test_small_quantities_can_change_deviation_while_the_mean_stays_exact(self):
+        import math
+        from collections import Counter, defaultdict
+
+        for rows, args, expected in ((2, (), {7: 2, 9: 2}), (10**18, ("--max-key-rows=items:k=1",), {1: 1, 2: 1, 4: 1})):
+            report = self.check("verify", *self.args, "--rows", str(rows), "--integer-range=sales.v=1..100",
+                                "--solver", os.environ["RBO_Z3"], *args, status="UNKNOWN")
+            self.assertNotIn("witness", report)
+            self.assertIn("sample standard deviation", report["reason"])
+            sample = report["rounding_example"]
+            self.assertEqual(sample["group"]["function"], "stddev_samp")
+            self.assertEqual(dict(sample["counts"]), expected)
+            groups = defaultdict(Counter)
+            for sale in sample["witness"]["sales"]:
+                for item in sample["witness"]["items"]:
+                    if sale["k"] is not None and sale["k"] == item["k"] and sale["v"] is not None:
+                        self.assertTrue(1 <= sale["v"] <= 100)
+                        groups[sale["k"]][sale["v"]] += 1
+            self.assertIn(expected, groups.values())
+            results = set()
+            for order in sample["reductions"]:
+                values = order["values"]
+                self.assertEqual(Counter(values), expected)
+                mean, moment = float(values[0]), 0.0
+                for count, value in enumerate(values[1:], 2):
+                    delta = value - mean
+                    mean += delta / count
+                    moment += delta * delta * (count - 1) / count
+                deviation = math.sqrt(moment / (len(values) - 1))
+                self.assertEqual((deviation, deviation.hex()), (order["result"], order["result_hex"]))
+                results.add(deviation)
+            self.assertEqual(len(results), 2)
+            limits = report["restricted_proofs"]["key_rows"]["replay_bounds"]
+            self.check("verify", *self.args, *limits, "--solver", os.environ["RBO_Z3"], status="VERIFIED_BOUNDED")
+
     @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
     def test_rounding_example_replays_with_duplicate_join_inputs(self):
         from collections import Counter, defaultdict
@@ -254,10 +306,10 @@ class LogicalAggregateInputsTest(unittest.TestCase):
 
     def test_limit_recheck_survives_an_impossible_or_failed_sample(self):
         args = (*self.args, "--rows", str(10**18), "--max-key-rows=items:k=1", "--solver", "unused")
-        # These values exclude both example histograms. They do not prove
+        # These values exclude all example histograms. They do not prove
         # stability of the sample deviation with an arbitrary group size.
         with patch("rbo_verifier.average_probe.check", side_effect=AssertionError("impossible sample")):
-            bounded = self.check("verify", *args, "--integer-range=sales.v=0..255", status="UNKNOWN")
+            bounded = self.check("verify", *args, "--integer-range=sales.v=2..3", status="UNKNOWN")
         with patch("rbo_verifier.average_probe.check", return_value=None) as search:
             missed = self.check("verify", *args, status="UNKNOWN")
         search.assert_called_once()
@@ -276,6 +328,9 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         inputs = [dict(input="f", keys=["k"], argument=name, type="Int64", function="avg")
                   for name in ("k", "v")]
         nodes = self.before.plan.node_map()
+        # Five equal grouping keys can affect AVG, but AVG(DISTINCT key)
+        # has only one leaf even with that many copies.
+        self.assertIsNone(_example_target(self.before, nodes, [dict(inputs[0], distinct=True)], 10))
         bound = TableRowBounds(10, {}, integer_ranges={("sales", "k"): (1, 100)})
         self.assertEqual(_example_target(self.before, nodes, inputs, bound), inputs[1])
         bounded = replace(bound, integer_ranges={**bound.integer_ranges, ("sales", "v"): (2, 1 << 53)})
