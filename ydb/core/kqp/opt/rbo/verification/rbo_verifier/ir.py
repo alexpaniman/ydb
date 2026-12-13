@@ -17,11 +17,11 @@ from . import decimal
 from .types import (
     BOOL,
     DATE,
+    DATE_TIME_BOUNDS,
     DOUBLE,
     INTEGER_TYPES,
+    NULL_EQUAL_JOIN_TYPES,
     OPAQUE_INPUT_TYPES,
-    STABLE_PICKLE_TYPES,
-    DATE_TIME_BOUNDS,
     VOID,
     equality_comparison_compatible,
     family,
@@ -31,6 +31,7 @@ from .types import (
     ordering_comparison_compatible,
     static_in_comparison_compatible,
     sum_result_type,
+    supports_stable_pickle,
     temporal_arithmetic,
 )
 
@@ -1121,7 +1122,7 @@ def _parse_expr(
     if kind == "stable_pickle":
         _keys(obj, {"kind", "arg", "source_type", "type", "nullable"}, path)
         source_type = _scalar_type(obj["source_type"], f"{path}.source_type")
-        if source_type not in STABLE_PICKLE_TYPES:
+        if not supports_stable_pickle(source_type):
             _fail(path, "StablePickle requires a reviewed scalar")
         if obj["type"] != "String" or _bool(obj["nullable"], f"{path}.nullable"):
             _fail(path, "StablePickle result must be non-null String")
@@ -2093,7 +2094,7 @@ def _infer_expr(
         _fail(path, "void may only flow transparently to a canonical count aggregate")
 
     if expr.kind == "stable_pickle":
-        if (expr.source_type not in STABLE_PICKLE_TYPES
+        if (not supports_stable_pickle(expr.source_type)
                 or expr.result_type != "String" or expr.nullable is not False
                 or len(expr.args) != 1):
             _fail(path, "StablePickle requires an audited scalar and non-null String result")
@@ -4903,7 +4904,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     _fail(key_path, "equal_nulls must be Boolean")
                 if key.equal_nulls and (
                     left_column.type != right_column.type
-                    or left_column.type not in STABLE_PICKLE_TYPES
+                    or left_column.type not in NULL_EQUAL_JOIN_TYPES
                 ):
                     _fail(key_path, "null-equal join keys require identical reviewed scalar types")
                 if left_column.type == DOUBLE or right_column.type == DOUBLE:

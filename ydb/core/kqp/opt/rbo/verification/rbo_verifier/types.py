@@ -63,9 +63,9 @@ def sum_result_type(input_type: str) -> str | None:
     return decimal.sum_type(input_type)
 
 
-# StablePickle's reviewed injective, total scalar encodings. Floating point,
-# Decimal and nested optionals need separate runtime audits.
-# Timestamp64 packing is deliberately excluded until independently audited.
+# These two runtime implementations have separate admission checks.
+# Decimal has only been reviewed for packing.
+NULL_EQUAL_JOIN_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "Timestamp"}
 STABLE_PICKLE_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "Timestamp"}
 # Opaque input tokens support identity and transport only. Their arbitrary
 # SMT representatives cannot be decoded into concrete database witnesses.
@@ -75,6 +75,11 @@ FIXED_SCALAR_TYPES = frozenset({BOOL, DOUBLE, *DATE_TIME_BOUNDS}) | INTEGER_TYPE
 
 def is_decimal_type(scalar_type: str) -> bool:
     return decimal.is_type(scalar_type)
+
+
+def supports_stable_pickle(scalar_type: str | None) -> bool:
+    """Same-type packed equality, including a single optional layer."""
+    return isinstance(scalar_type, str) and (scalar_type in STABLE_PICKLE_TYPES or is_decimal_type(scalar_type))
 
 
 def is_scalar_type(scalar_type: str) -> bool:

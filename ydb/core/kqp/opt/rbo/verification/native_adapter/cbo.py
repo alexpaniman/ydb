@@ -6,7 +6,7 @@ from rbo_verifier.ir import (
     Aggregate, EmptySource, Filter, Join, Project, RequiredGroupBound, Scan, Sort, UnionAll,
     _total_probe_expression, expression_columns,
 )
-from rbo_verifier.types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
+from rbo_verifier.types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, supports_stable_pickle
 
 from .archive import array, keys, require, string, uint
 
@@ -96,20 +96,23 @@ def observation_requirements(snapshot, schemas) -> tuple[RequiredGroupBound, ...
     return tuple(dict.fromkeys(required))
 
 
+def _packed_column(expr):
+    # Admission is deliberately local to projections. Packing cannot make a
+    # failing child expression total, or authorize a different join key type.
+    return (expr.kind == "stable_pickle" and supports_stable_pickle(expr.source_type)
+            and len(expr.args) == 1 and expr.args[0].kind == "column")
+
+
 def _total_value(expr):
     # TIntegralDiv returns NULL on division by zero or signed overflow.
     # Its two operands still need their own totality checks.
     if expr.kind == "div" and expr.result_type in INTEGER_TYPES:
         return all(_total_probe_expression(arg) for arg in expr.args)
-    return _total_probe_expression(expr)
+    return _packed_column(expr) or _total_probe_expression(expr)
 
 
 def _check_payloads(node, schemas, payloads):
-    """Keep widened numerical admission local to reductions and value transport."""
-    def forwarded(p):
-        return (p.expression.kind == "column" and not p.error_on_null and not p.require_total
-                and p.require_at_most_one is None)
-
+    """Track where a Decimal or an AVG result can affect an observation."""
     error = "unstaged join observation has an unreviewed scalar carrier"
     outputs = payloads[node.id]
     require(all(schemas[node.id][k].type == "Double" or decimal.is_type(schemas[node.id][k].type)
@@ -126,13 +129,16 @@ def _check_payloads(node, schemas, payloads):
         inputs = payloads[node.input]
         for p in node.columns:
             if p.output in outputs or expression_columns(p.expression) & inputs:
-                require(forwarded(p), error)
+                expr = p.expression
+                constant = expr.kind in {"literal", "null"} and decimal.is_type(schemas[node.id][p.output].type)
+                require((expr.kind == "column" or constant or _packed_column(expr))
+                        and not p.error_on_null and not p.require_total and p.require_at_most_one is None, error)
     elif isinstance(node, Sort):
         require(all(k.column not in outputs for k in node.order), error)
     elif isinstance(node, Filter):
         require(not (expression_columns(node.predicate) & outputs), error)
     elif isinstance(node, Aggregate):
-        require(not (set(node.keys) & payloads[node.input]), error)
+        require(node.distinct_all or not (set(node.keys) & payloads[node.input]), error)
     else:
         require(not outputs, error)
 
@@ -161,7 +167,7 @@ def _project_inputs(node, outputs):
     return {name for p in node.columns if p.output in outputs for name in expression_columns(p.expression)}
 
 
-def _visible_order(plan, nodes, unique, schemas) -> tuple[Sort, RequiredGroupBound | None]:
+def _visible_order(plan, nodes, unique, schemas) -> tuple[Sort | None, RequiredGroupBound | None]:
     """Find the terminal sort and prove that its peer choices are unobservable."""
     visible = set(plan.output)
     selectors = set()
@@ -173,6 +179,10 @@ def _visible_order(plan, nodes, unique, schemas) -> tuple[Sort, RequiredGroupBou
         else:
             selectors.update(expression_columns(node.predicate))
         node = nodes[node.input]
+    if not isinstance(node, Sort) and unique[plan.root] == frozenset():
+        # A null-safe empty key proves at most one visible row. There are
+        # no peers to permute. Inner limits and errors are still checked.
+        return None, None
     require(isinstance(node, Sort) and node.order and all(k.comparison is None for k in node.order),
             _VISIBLE_ORDER)
     # A full sort includes every peer. A prefix can split a tie, so even
@@ -207,6 +217,10 @@ def _aggregate_bag(node, inputs, required):
     """Reordering the joined rows must preserve each group's result."""
     if node.phase != "undefined":
         return False
+    if node.distinct_all:
+        # Validated DistinctAll traits only alias the grouping keys. Each
+        # Decimal group has a single scaled code (including NaN), or NULL.
+        return all(inputs[k].type in _EXACT_TYPES or decimal.is_type(inputs[k].type) for k in node.keys)
     for trait in node.aggregates:
         dtype = inputs[trait.input].type
         if dtype not in _EXACT_TYPES or trait.function == "avg":
@@ -223,7 +237,7 @@ def _aggregate_bag(node, inputs, required):
             # bag fixes NULL presence and the DISTINCT set independently.
             if inputs[trait.input].type not in INTEGER_TYPES:
                 return False
-        elif trait.function not in {"count", "min", "max", "distinct"}:
+        elif trait.function not in {"count", "min", "max"}:
             return False
     return True
 

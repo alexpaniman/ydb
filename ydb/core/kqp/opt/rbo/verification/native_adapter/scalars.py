@@ -8,8 +8,8 @@ import struct
 
 from rbo_verifier import decimal
 from rbo_verifier.types import (
-    DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, STABLE_PICKLE_TYPES, equality_comparison_compatible, integer_bounds,
-    is_decimal_type, ordering_comparison_compatible, temporal_arithmetic,
+    DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, equality_comparison_compatible, integer_bounds,
+    is_decimal_type, ordering_comparison_compatible, supports_stable_pickle, temporal_arithmetic,
 )
 
 from .archive import AdapterError, require
@@ -322,7 +322,7 @@ def numeric_cast(callable_name, source, target):
 
 
 def _stable_pickle(name, args):
-    require(len(args) == 1 and args[0].type in STABLE_PICKLE_TYPES, "unreviewed StablePickle argument")
+    require(len(args) == 1 and supports_stable_pickle(args[0].type), "unreviewed StablePickle argument")
     return Scalar({"kind": "stable_pickle", "arg": args[0].expression, "source_type": args[0].type,
                    "type": "String", "nullable": False}, "String", False)
 
