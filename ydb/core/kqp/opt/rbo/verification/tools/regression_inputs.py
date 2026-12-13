@@ -188,6 +188,26 @@ def integral_average_examples(kind):
                    f"FROM `/Root/t{kind}` WHERE {predicate}{group};")
 
 
+def mixed_moment_examples():
+    """Keep the average of a narrow column alongside a wider, order-sensitive reduction."""
+    for aggregate in ("AVG", "STDDEV_SAMP"):
+        for observed, gate in (
+            ("small_mean, m", ""),
+            ("small_mean, m IS NULL AS missing", ""),
+            ("small_mean, m IS NOT NULL AS present", ""),
+            ("small_mean, n", ""),
+            ("small_mean IS NOT NULL AS has_x, m IS NULL AS missing", ""),
+            ("n", " WHERE m IS NOT NULL"),
+        ):
+            for suffix in ("", " ORDER BY k", " ORDER BY k LIMIT 1"):
+                yield ("PRAGMA YqlSelect='force';\n"
+                       f"SELECT k, {observed} FROM (\n"
+                       f" SELECT d.k AS k, AVG(f.x) AS small_mean, {aggregate}(f.v) AS m, COUNT(f.x) AS n\n"
+                       " FROM `/Root/facts` AS f JOIN `/Root/dims` AS d ON f.d = d.id\n"
+                       " WHERE d.k > 0 GROUP BY d.k\n"
+                       f") AS g{gate}{suffix};")
+
+
 def decimal_boundary_examples(precision):
     """Direct and shared SUMs, with and without a computed argument or group key."""
     for argument in ("v", "v + v", "ABS(v)"):
@@ -297,6 +317,14 @@ def prepare(directory, suite="subqueries"):
         table, examples = decimal_range_examples(path.read_text(), column_store=suite == "decimal-ranges-column")
         add("DecimalRange", path, examples)
         return finish([table])
+
+    if suite == "mixed-moments":
+        add("GeneratedMixed", None, mixed_moment_examples())
+        return finish([
+            "CREATE TABLE `/Root/facts` (id Int64 NOT NULL, d Int64, x Int16, v Int64, "
+            "PRIMARY KEY(id)) WITH (Store = COLUMN);",
+            "CREATE TABLE `/Root/dims` (id Int64 NOT NULL, k Int64, PRIMARY KEY(id)) WITH (Store = COLUMN);",
+        ])
 
     if suite == "integer-averages":
         schema = []
@@ -457,7 +485,7 @@ if __name__ == "__main__":
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
-                                            "filtered-scalars", "decimal-boundaries", "integer-averages"),
+                                            "filtered-scalars", "mixed-moments", "decimal-boundaries", "integer-averages"),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

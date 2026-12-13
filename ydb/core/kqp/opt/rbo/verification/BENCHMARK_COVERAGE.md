@@ -51,6 +51,14 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `94a592e065d` all 13,302 prior verdicts matched field for field.
+The [mixed integral aggregates](#mixed-integral-aggregates) add 36
+queries outside the baseline. All 1,964 verifier tests and 61 inspector
+tests passed with Z3 4.16.0 and no skips. The two-row rewrite batch
+took 37.31 seconds with 18 workers while other checks ran. The offline
+source SHA-256 was
+`d4ff5a1edd21887dd56b4415a5e343a514ac89476366f3d4e64973c7f4da8ae0`.
+
 At `22ef07c48fb` all 13,302 prior verdicts matched field for field.
 The [filtered scalar checks](#filtered-global-scalars) added 24
 large-bound proofs on 12 new queries outside that baseline. All 1,961
@@ -992,6 +1000,56 @@ decisions pinned, 40 explicit checks gave 12 mismatches and 28 equal
 results as predicted. The production two-output partitioner confirmed
 the differing routes independently. These results concern a two-task
 plan and do not establish how many tasks a cluster will actually schedule.
+
+### Mixed integral aggregates
+
+The [generated SQL](tools/regression_inputs.py) combines AVG of an
+Int16 value with AVG or sample deviation of a nullable Int64 value.
+Each fact row matches at most one dimension row. The 36 inputs include
+visible numeric fields, NULL tests, unused results, filters after the
+group, full sorts and top K. Each comparison starts at Initial. The
+two captured stages gave the same counts.
+
+| Rows per table | Previous proofs per stage | Current proofs per stage | Unknown per stage |
+|---|---:|---:|---:|
+| 3 | 15 | 30 | 6 |
+| 10⁹ | 0 | 30 | 6 |
+| 274,877,906,945 | 0 | 30 | 6 |
+| 274,877,906,946 | 0 | 12 | 24 |
+| 10¹⁸ | 0 | 12 | 24 |
+
+With at most 2³⁸ + 1 contributors, every proper subtotal of Int16
+values has magnitude at most 2⁵³. At the next bound this argument
+expires. The 12 proofs remaining at 10¹⁸ need only counts or presence
+tests. The six cases returning the wide numeric aggregate itself stay
+inconclusive from three rows onwards.
+
+The [replay](native_adapter/tests/check_mixed_moments.py) checks both
+directions at all five bounds. Across the two stages, explicit SMT
+proved all 72 pairs at one row and 66 at two rows. The six inconclusive
+two-row comparisons expose a sample deviation. The abstract floating
+operations can distinguish reversed updates. The structural proof
+uses the squared difference of the two integers after conversion.
+
+Reversing the presence checks produced 48 changed pairs. No changed
+pair got a structural proof. For each pair, the explicit model fixed
+one fact row and one matching dimension row, first with a NULL argument
+and then with the value 3. Z3 confirmed feasibility, ruled out every
+exclusion and ruled out equality on both inputs.
+
+From the repository root, capture the stages and replay offline.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin"
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite mixed-moments
+capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql"
+         --query-dir "$work/queries" --query-mode generic --native-structure)
+"${capture[@]}" --rbo-stop-after-stage 'Push filters before inlining' --rbo-transformation-prefix-output "$work/push"
+"${capture[@]}" --rbo-stop-after-stage 'Inline duplicated definitions' --rbo-transformation-prefix-output "$work/stages"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_mixed_moments "$work/push" "$work/stages" --solver "$RBO_Z3"
+```
 
 ### Three-row integer averages
 
