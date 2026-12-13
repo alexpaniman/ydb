@@ -202,11 +202,13 @@ class DecimalRangeTest(unittest.TestCase):
         union = f.call("RangeUnion", [term], None)
         cap = f.call("Uint64", [f.expr("Atom", "10000")], None)
         root = f.call("RangeFinalize", [f.call("RangeMultiply", [cap, union], None)], None)
+        table_ref = f.call("KqpTable", [f.expr("Atom", s) for s in ("T", "1:2", "", "1")], data_type("Void"))
+        next(role for role in read["expressions"] if role["role"] == "table")["root"] = table_ref
         next(role for role in read["expressions"] if role["role"] == "ranges")["root"] = root
         return Lowerer(NativeArchive(f.raw)), read, scan, table
 
     def test_literal_matches_decimal_range_fixture(self):
-        from native_adapter.storage import computed_range
+        from native_adapter.storage import storage_range
         from rbo_verifier import decimal, smt
         from rbo_verifier.ir import _parse_expr
         from rbo_verifier.scalar import Encoder, Value
@@ -222,7 +224,7 @@ class DecimalRangeTest(unittest.TestCase):
         for storage in (1, 2):
             for op, rhs, expected in examples:
                 with self.subTest(storage=storage, op=op, rhs=rhs):
-                    expr = _parse_expr(computed_range(*self.read(storage, op, rhs)), "predicate")
+                    expr = _parse_expr(storage_range(*self.read(storage, op, rhs)), "predicate")
                     encoder = Encoder(smt.Script())
                     selected = []
                     for row_id, code in enumerate(values, 1):
@@ -235,26 +237,88 @@ class DecimalRangeTest(unittest.TestCase):
                     self.assertEqual(selected, expected)
 
     def test_parameter_requires_identical_type_and_the_actual_source_range(self):
-        from native_adapter.storage import computed_range
+        from native_adapter.storage import storage_range
 
         for storage in (1, 2):
             args = self.read(storage, "<=", "$p")
-            self.assertEqual(computed_range(*args)["right"], {
+            self.assertEqual(storage_range(*args)["right"], {
                 "kind": "parameter", "name": "$p", "type": "Decimal(10,0)", "nullable": False})
             with self.assertRaisesRegex(AdapterError, "exactly the key type"):
-                computed_range(*self.read(storage, "<=", "$p", "Decimal(10,1)"))
+                storage_range(*self.read(storage, "<=", "$p", "Decimal(10,1)"))
             read = args[1]
             roles = {e["role"]: e for e in read["expressions"]}
             roles["literal_range"]["root"] = roles["ranges"]["root"]
             if storage == 1:
                 with self.assertRaisesRegex(AdapterError, "literal override"):
-                    computed_range(*args)
+                    storage_range(*args)
             else:
-                self.assertEqual(computed_range(*args)["kind"], "lte")
+                self.assertEqual(storage_range(*args)["kind"], "lte")
             roles["literal_range"]["root"] = None
             args[3]["columns"][0]["nullable"] = True
             with self.assertRaisesRegex(AdapterError, "supported required type"):
-                computed_range(*args)
+                storage_range(*args)
+
+
+class LiteralRowRangeTest(unittest.TestCase):
+    @staticmethod
+    def read(lower, upper, *, inclusive=True, view=""):
+        from native_adapter.storage import storage_range
+
+        f = Fixture()
+        read = f.raw["operators"][2]
+        read["fields"].update(has_range_info=True, range_used_prefix_len=len(lower),
+                              range_key_columns_hex=[hx("k"), hx("x")], range_point_prefix_len=len(lower) - 1,
+                              range_expected_max_ranges=1, range_main_table_hex=hx("T"), range_point_prefixes=[])
+        table = f.raw["catalog"]["tables"][0]
+        table["primary_key"] = ["k", "x"]
+
+        def boundary(values):
+            cells = [f.call("Int32", [f.expr("Atom", str(v))], data_type()) for v in values]
+            return f.call("KqlKeyInc" if inclusive else "KqlKeyExc", cells, None)
+
+        roots = {
+            "table": f.call("KqpTable", [f.expr("Atom", s) for s in ("T", "1:2", view, "1")], data_type("Void")),
+            "literal_range": f.expr("List", children=[boundary(lower), boundary(upper)]),
+            # A row source consumes the literal pair even when a distinct
+            # computation was retained for another access path.
+            "ranges": f.call("UnusedRange", [], None),
+        }
+        for role in read["expressions"]:
+            role["root"] = roots.get(role["role"])
+        scan = {"columns": [{"source": "k", "output": "a"}], "predicate_columns": [{"source": "x", "output": "b"}]}
+        return storage_range(Lowerer(NativeArchive(f.raw)), read, scan, table)
+
+    def test_prefix_and_complete_key_membership(self):
+        from rbo_verifier import smt
+        from rbo_verifier.ir import _parse_expr
+        from rbo_verifier.scalar import Encoder, Value
+
+        rows = [(41, 0), (42, -1), (42, 0), (42, 1), (43, 0)]
+        for lower, upper, inclusive, expected in (
+            ([42], [42], True, rows[1:4]), ([42], [42], False, []),
+            ([42, 0], [42, 0], True, rows[2:3]), ([42, 0], [42, 0], False, []),
+            ([42, -1], [42, 1], False, rows[2:3]), ([43], [41], True, []),
+        ):
+            with self.subTest(lower=lower, upper=upper, inclusive=inclusive):
+                expr = _parse_expr(self.read(lower, upper, inclusive=inclusive), "range")
+                encoder = Encoder(smt.Script())
+                selected = []
+                for row in rows:
+                    bindings = {k: Value("Int32", smt.FALSE, smt.int_value(v)) for k, v in zip("ab", row)}
+                    test = encoder.evaluate(expr, bindings)
+                    self.assertEqual(test.is_null, smt.FALSE)
+                    self.assertIn(test.value, (smt.TRUE, smt.FALSE))
+                    if test.value == smt.TRUE:
+                        selected.append(row)
+                self.assertEqual(selected, expected)
+
+    def test_unreviewed_ranges_fail_closed(self):
+        with self.assertRaisesRegex(AdapterError, "point prefix"):
+            self.read([41, 1], [42, 1])
+        with self.assertRaisesRegex(AdapterError, "boundary shape"):
+            self.read([42], [42, 1])
+        with self.assertRaisesRegex(AdapterError, "system view"):
+            self.read([42], [42], view="view")
 
 
 class ConditionalRangeTest(unittest.TestCase):
@@ -801,7 +865,7 @@ class AdapterTest(unittest.TestCase):
 
     def test_native_column_range_interpreter_uses_the_captured_key_and_every_arm(self):
         from native_adapter.lower import Lowerer
-        from native_adapter.storage import computed_range
+        from native_adapter.storage import storage_range
         f = Fixture()
         read = f.raw["operators"][2]
         read["fields"].update(storage_type=2, has_range_info=True, range_used_prefix_len=1,
@@ -837,7 +901,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(hidden["predicate_columns"], [{"source": "k", "output": "$rbo_scan_predicate_0"}])
         self.assertEqual(hidden["predicate"]["args"][1]["left"]["column"], "$rbo_scan_predicate_0")
         reader = Lowerer(NativeArchive(f.raw))
-        value = computed_range(reader, read, scan, table)
+        value = storage_range(reader, read, scan, table)
         self.assertEqual(value["kind"], "or")
         both, last = value["args"]
         self.assertEqual(both["kind"], "and")
@@ -855,22 +919,22 @@ class AdapterTest(unittest.TestCase):
             term = changed.archive.expressions[point]
             changed.archive.expressions[term["children"][0]]["content_hex"] = hx(op)
             term["children"] = [original[0], operand, original[2]]
-            result = computed_range(changed, read, scan, table)["args"][1]
+            result = storage_range(changed, read, scan, table)["args"][1]
             if expected is None:
                 self.assertEqual((result["kind"], result["right"]["type"], result["right"]["value"]), ("eq", "Int32", 7))
             else:
                 self.assertEqual(result, {"kind": "literal", "type": "Bool", "value": expected})
         table["primary_key"] = ["x"]
         with self.assertRaisesRegex(AdapterError, "physical range key"):
-            computed_range(reader, read, scan, table)
+            storage_range(reader, read, scan, table)
         table["primary_key"] = ["k"]
         reader.archive.expressions[point]["has_side_effects"] = True
         with self.assertRaisesRegex(AdapterError, "unsafe scalar"):
-            computed_range(reader, read, scan, table)
+            storage_range(reader, read, scan, table)
 
     def test_closed_composite_range_uses_only_the_point_prefix_and_first_interval(self):
         from native_adapter.lower import Lowerer
-        from native_adapter.storage import computed_range
+        from native_adapter.storage import storage_range
 
         f = Fixture()
         names = ["k", "day", "t"]
@@ -903,7 +967,7 @@ class AdapterTest(unittest.TestCase):
             body = call("RangeUnion", call("RangeMultiply", cap, first, suffix))
             root = call("RangeFinalize", call("RangeMultiply", cap, body))
             next(r for r in read["expressions"] if r["role"] == "ranges")["root"] = root
-            return computed_range(Lowerer(NativeArchive(f.raw)), read, scan, table)
+            return storage_range(Lowerer(NativeArchive(f.raw)), read, scan, table)
 
         def fields(predicate):
             return [(t["left"]["column"], t["kind"], t["right"]["value"]) for t in predicate["args"]]
@@ -918,7 +982,7 @@ class AdapterTest(unittest.TestCase):
 
     def test_range_point_collection_validates_lambda_bindings_and_cap(self):
         from native_adapter.lower import Lowerer
-        from native_adapter.storage import computed_range
+        from native_adapter.storage import storage_range
 
         f = Fixture()
         def call(name, *args):
@@ -956,7 +1020,7 @@ class AdapterTest(unittest.TestCase):
         next(role for role in read["expressions"] if role["role"] == "ranges")["root"] = root
         reader = Lowerer(NativeArchive(f.raw))
         scan = {"columns": [{"source": "k", "output": "key"}]}
-        result = computed_range(reader, read, scan, table)
+        result = storage_range(reader, read, scan, table)
         self.assertEqual(result["lookup"], {"kind": "column", "column": "key"})
         self.assertEqual([entry["value"] for entry in result["items"]], [6, 9])
         composite_table = {**table, "primary_key": ["k", "x", "z"],
@@ -971,12 +1035,12 @@ class AdapterTest(unittest.TestCase):
         composite_root = call("RangeFinalize", call("RangeMultiply", cap, call("RangeUnion", product)))
         next(role for role in composite["expressions"] if role["role"] == "ranges")["root"] = composite_root
         prefix_reader = Lowerer(NativeArchive(f.raw))
-        self.assertEqual(computed_range(prefix_reader, composite, scan, composite_table), result)
+        self.assertEqual(storage_range(prefix_reader, composite, scan, composite_table), result)
         end = prefix_reader.archive.expressions[high]
         for bad in ([empty64, empty32, flag], [empty32, flag], [empty32, empty64, cap]):
             with self.subTest(suffix=bad), self.assertRaises(AdapterError):
                 end["children"] = bad
-                computed_range(prefix_reader, composite, scan, composite_table)
+                storage_range(prefix_reader, composite, scan, composite_table)
         end["children"] = [empty32, empty64, flag]
         # A non-point first component crosses the full suffix with its
         # strict lower and inclusive upper endpoint flags intact.
@@ -986,25 +1050,25 @@ class AdapterTest(unittest.TestCase):
         ranged["fields"]["range_point_prefix_len"] = 0
         root = call("RangeFinalize", call("RangeMultiply", cap, call("RangeUnion", call("RangeMultiply", cap, interval, suffix))))
         next(role for role in ranged["expressions"] if role["role"] == "ranges")["root"] = root
-        selected = computed_range(Lowerer(NativeArchive(f.raw)), ranged, scan, composite_table)
+        selected = storage_range(Lowerer(NativeArchive(f.raw)), ranged, scan, composite_table)
         self.assertEqual([(t["kind"], t["right"]["value"]) for t in selected["args"]], [("gt", 3), ("lte", 9)])
         optional = next(e for e in f.expressions if e["content_hex"] == hx("OptionalType"))
         optional["type"] = None
-        self.assertEqual(computed_range(reader, read, scan, table), result)
+        self.assertEqual(storage_range(reader, read, scan, table), result)
         element = reader.archive.expressions[optional["children"][0]]
         element_type = element["type"]
         element["type"] = None
         with self.assertRaisesRegex(AdapterError, "descriptor"):
-            computed_range(reader, read, scan, table)
+            storage_range(reader, read, scan, table)
         element["type"] = element_type
         reader.archive.expressions[nth]["content_hex"] = hx("1")
         with self.assertRaisesRegex(AdapterError, "tuple projection"):
-            computed_range(reader, read, scan, table)
+            storage_range(reader, read, scan, table)
         reader.archive.expressions[nth]["content_hex"] = hx("0")
         guard = next(e for e in f.expressions if e["content_hex"] == hx("Take"))
         guard["children"][1] = cap
         with self.assertRaisesRegex(AdapterError, "range limit"):
-            computed_range(reader, read, scan, table)
+            storage_range(reader, read, scan, table)
 
     def test_nullable_unwrap_checks_its_message_and_retains_totality(self):
         for kind in ("Utf8", "Int64", "Uint32", "Decimal(9,3)"):

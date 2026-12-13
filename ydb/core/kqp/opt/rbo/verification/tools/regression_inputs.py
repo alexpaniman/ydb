@@ -1,4 +1,4 @@
-"""Materialize read-only column-store regression SQL for the native capture command."""
+"""Materialize read-only regression SQL for the native capture command."""
 
 import argparse
 import hashlib
@@ -72,6 +72,31 @@ def decimal_range_examples(source, *, column_store):
     return table, queries
 
 
+def exclusive_range_examples():
+    """Cover both key widths and all distinct predicates in KqpRboExclusiveRanges."""
+    for dtype in ("Int32", "Int64"):
+        point = f'{dtype}("42")'
+        reversed_pair = (f'{dtype}("43")', f'{dtype}("41")')
+        for composite in (False, True):
+            name = "ExclusiveRange" + dtype + ("Pair" if composite else "")
+            table = f"`/Root/{name}`"
+            columns = "subkey Int32 NOT NULL, PRIMARY KEY (k, subkey)" if composite else "PRIMARY KEY (k)"
+            ddl = f"CREATE TABLE {table} (k {dtype} NOT NULL, {columns});"
+            if composite:
+                predicates = ["k >= $p AND k <= $p", "k > $p AND k < $p",
+                              "k = $p AND subkey >= 0 AND subkey <= 0", "k = $p AND subkey > 0 AND subkey < 0"]
+            else:
+                predicates = [f"k {lo} {x} AND k {hi} {x}" for x in (point, "$p")
+                              for lo, hi in ((">", "<"), (">=", "<="), (">=", "<"), (">", "<="))]
+                predicates += [f"k {lo} {x} AND k {hi} {y}" for x, y in (("$lo", "$hi"), reversed_pair)
+                               for lo, hi in ((">", "<"), (">=", "<="))]
+            queries = []
+            for predicate in predicates:
+                parameters = "".join(f"DECLARE {p} AS {dtype};\n" for p in ("$p", "$lo", "$hi") if p in predicate)
+                queries.append(f"PRAGMA YqlSelect = 'force';\n{parameters}SELECT k FROM {table} WHERE {predicate};")
+            yield name, ddl, queries
+
+
 def decimal_join_examples(source):
     """Generate the two hash-join pragma variants of the Decimal regression SQL."""
     tables = [block for block in literals(source) if block.startswith("CREATE TABLE ")]
@@ -138,6 +163,13 @@ def prepare(directory, suite="subqueries"):
             raise ValueError(f"no SQL fixtures for {suite}")
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if suite == "exclusive-ranges":
+        schema = []
+        for name, ddl, examples in exclusive_range_examples():
+            schema.append(ddl)
+            add(name, RBO / "kqp_rbo_exclusive_range_ut.cpp", examples)
+        return finish(schema)
 
     if suite in ("decimal-ranges-row", "decimal-ranges-column"):
         path = RBO / "kqp_rbo_decimal_ranges_ut.cpp"
@@ -266,6 +298,6 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "windows", "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-ranges-row",
-                                            "decimal-ranges-column"), default="subqueries")
+                                            "decimal-ranges-column", "exclusive-ranges"), default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

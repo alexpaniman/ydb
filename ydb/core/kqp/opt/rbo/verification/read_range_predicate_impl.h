@@ -562,9 +562,6 @@ private:
     struct TLiteralBound {
         bool Inclusive = false;
         std::optional<NJson::TJsonValue> Value;
-        // FillKeyRange compares serialized literals/parameter names, not the
-        // optimizer's ComputeNode or the identity of the expression nodes.
-        TString Identity;
     };
 
     void LiteralBoundAnnotation(
@@ -620,8 +617,6 @@ private:
             }
             Node(*value.Child(0), 4);
             result.Value = LiteralExpr(value);
-            result.Identity = TStringBuilder()
-                << "literal:" << (*result.Value)["value"].GetIntegerSafe();
         } else if (value.IsCallable("Parameter")) {
             // Reuse the reviewed scalar-parameter descriptor/name audit. On a
             // build without parameter support this path remains unsupported.
@@ -629,8 +624,6 @@ private:
             if ((*result.Value)["kind"].GetStringSafe() != "parameter") {
                 Unsupported("Row read range parameter did not export as an exact input");
             }
-            result.Identity = TStringBuilder()
-                << "parameter:" << (*result.Value)["name"].GetStringSafe();
         } else {
             Unsupported("Row read range bound must be an exact required key literal or parameter");
         }
@@ -665,15 +658,8 @@ private:
         if (Range.ExpectedMaxRanges && *Range.ExpectedMaxRanges != 1) {
             Unsupported("Row literal read range ExpectedMaxRanges must be absent or one");
         }
-        if (lower.Value && upper.Value && !lower.Inclusive && !upper.Inclusive &&
-            lower.Identity == upper.Identity)
-        {
-            // FillKeyRange currently marks equal serialized exclusive bounds
-            // as a point; ExtractRanges then bypasses interval inclusivity.
-            // Do not certify the mathematically empty interval under that path.
-            Unsupported("Row read range identical exclusive bounds require a native point-path audit");
-        }
-
+        // FillKeyRange marks a point only when both bounds are inclusive.
+        // Equal exclusive bounds therefore keep both strict inequalities.
         auto args = JsonArray();
         if (lower.Value) {
             args.AppendValue(BinaryExpr(lower.Inclusive ? "gte" : "gt",

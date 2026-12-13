@@ -3554,7 +3554,7 @@ def column_shard_routes(snapshot, schemas):
 
 
 def _validate_row_read_range_predicate(snapshot: Snapshot, scan: Scan, path: str) -> None:
-    """Only the native exporter's total single-key interval corridor."""
+    """Validate the storage predicate after physical range interpretation."""
     table = snapshot.table_map()[scan.table]
     if table.derived_from is not None:
         if not table.primary_key or len(table.primary_key) < 2:
@@ -3591,36 +3591,53 @@ def _validate_row_read_range_predicate(snapshot: Snapshot, scan: Scan, path: str
                 or bound.kind not in {"literal", "parameter"}):
             _fail(path, "derived Decimal index range bound must be an exact required literal or parameter")
         return
-    if not table.primary_key or len(table.primary_key) != 1:
-        _fail(path, "row read range requires one exact single-column primary key")
-    key_name = table.primary_key[0]
-    key = table.column_map()[key_name]
-    if key.type not in {"Int32", "Int64"} or key.nullable:
-        _fail(path, "row read range key must be required Int32 or Int64")
-    bindings = tuple(mapping.output for mapping in scan.columns + scan.predicate_columns
-                     if mapping.source == key_name)
-    if len(bindings) != 1:
-        _fail(path, "row read range key requires one exact scan binding")
+    if not table.primary_key:
+        _fail(path, "row read range requires a physical primary key")
+    catalog = table.column_map()
+    keys = [catalog[name] for name in table.primary_key]
     predicate = scan.predicate
     assert predicate is not None
-    if predicate.kind == "literal" and predicate.result_type == BOOL and predicate.value is True:
-        return
-    comparisons = predicate.args if predicate.kind == "and" else (predicate,)
-    if (len(comparisons) not in {1, 2}
-            or (len(comparisons) == 2 and (
-                comparisons[0].kind not in {"gt", "gte"}
-                or comparisons[1].kind not in {"lt", "lte"}))):
-        _fail(path, "row read range requires one interval with ordered lower/upper bounds")
-    for comparison in comparisons:
-        if comparison.kind not in {"gt", "gte", "lt", "lte"} or len(comparison.args) != 2:
-            _fail(path, "row read range requires exact key ordering comparisons")
+
+    def check(comparison: Expr, key: Column, operators: set[str]) -> None:
+        if comparison.kind not in operators or comparison.null_safe or len(comparison.args) != 2:
+            _fail(path, "unexpected row range comparison")
+        bindings = [c.output for c in scan.columns + scan.predicate_columns if c.source == key.name]
         source, bound = comparison.args
-        if source.kind != "column" or source.column != bindings[0]:
+        if len(bindings) != 1 or source.kind != "column" or source.column != bindings[0]:
             _fail(path, "row read range comparison must use its physical primary key")
+        literal = decimal.Literal if decimal.is_type(key.type) else int
         if (bound.kind not in {"literal", "parameter"} or bound.result_type != key.type
-                or (bound.kind == "literal" and type(bound.value) is not int)
+                or (bound.kind == "literal" and type(bound.value) is not literal)
                 or (bound.kind == "parameter" and bound.nullable is not False)):
             _fail(path, "row read range bound must be an exact required key literal or parameter")
+
+    # This is the membership predicate computed by ExpandRangeFor. A raw
+    # Decimal storage point would have different behavior for NaN.
+    if len(keys) == 1 and decimal.is_type(keys[0].type) and not keys[0].nullable:
+        if predicate.kind == "not":
+            check(predicate.args[0], keys[0], {"eq"})
+        else:
+            check(predicate, keys[0], {"eq", "gt", "gte", "lt", "lte"})
+        return
+
+    if any(key.type not in {"Int32", "Int64"} or key.nullable for key in keys):
+        _fail(path, "row read interval requires non-null Int32 or Int64 keys")
+    if len(keys) == 1 and predicate.kind == "literal" and predicate.result_type == BOOL and predicate.value is True:
+        if sum(c.source == keys[0].name for c in scan.columns + scan.predicate_columns) != 1:
+            _fail(path, "row read range key requires one exact scan binding")
+        return
+    if len(keys) == 1 and predicate.kind != "and":
+        check(predicate, keys[0], {"gt", "gte", "lt", "lte"})
+        return
+    # A two-sided interval may follow exact equalities on the leading keys.
+    terms = predicate.args
+    if predicate.kind != "and" or not 2 <= len(terms) <= len(keys) + 1:
+        _fail(path, "row read range requires one interval with ordered lower/upper bounds")
+    for key, term in zip(keys, terms[:-2]):
+        check(term, key, {"eq"})
+    last = keys[len(terms) - 2]
+    check(terms[-2], last, {"gt", "gte"})
+    check(terms[-1], last, {"lt", "lte"})
 
 
 def _validate_stage_graph(
