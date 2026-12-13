@@ -584,6 +584,25 @@ class SmtTest(unittest.TestCase):
             with self.assertRaisesRegex(smt.SmtError, "input string rank"):
                 script.preserve_input_order(((first, bad),))
 
+    def test_alternate_input_changes_direct_comparisons_only(self):
+        script = smt.Script()
+        x = script.fresh_constant("x", smt.INT)
+        key = script.fresh_constant("key", smt.INT)
+        script.register_string_term(key)
+        atom = script.string_atom("é")
+        script.seal_string_order()
+        rank = next(i for i, text in script.string_literals.items() if text == "é")
+        inputs = {x.atom: 10, key.atom: rank}
+        eq = smt.eq(atom, key)
+        lt = smt.lt(smt.int_value(9), x)
+        self.assertEqual(script.alternate_literal_comparison(eq, inputs), smt.not_(eq))
+        self.assertEqual(script.alternate_literal_comparison(lt, inputs), smt.not_(lt))
+        self.assertEqual(script.alternate_literal_comparison(lt, {x.atom: 9}), lt)
+        self.assertEqual(script.alternate_literal_comparison(lt, {}), smt.FALSE)
+        self.assertEqual(script.alternate_literal_comparison(smt.exists((x,), lt), inputs), smt.FALSE)
+        with mock.patch.object(smt, "_MAX_WITNESS_WALK_NODES", 2):
+            self.assertEqual(script.alternate_literal_comparison(eq, inputs), smt.FALSE)
+
     def test_known_string_atom_equality_is_exact_and_partial(self):
         script = smt.Script()
         first = script.string_atom("first")

@@ -1265,17 +1265,29 @@ def _function_independent_witness(problem, solver, requested, budget):
     inputs = problem.witness_values()
     if not set(requested).issubset(inputs):
         return None
-    candidate = _query_obligation(problem, solver, inputs, budget, problem.semantic_mismatch)
-    if candidate.status != "sat" or _text_witness_error(problem, candidate.values):
-        return None
-    # This path is entered only after proving all model exclusions unreachable.
-    # SAT above proves the partial assignment itself is feasible.
-    agreement = MismatchBranch("agreement_on_candidate", smt.and_(
-        _input_constraints(problem, candidate.values), smt.not_(problem.semantic_mismatch.predicate),
-    ))
-    check = _query_obligation(replace(problem, semantic_mismatch=agreement), solver, (), budget, agreement)
-    if check.status == "unsat":
-        return replace(candidate, phase="function_independent")
+    mismatch = problem.semantic_mismatch
+    search = mismatch
+    for attempt in range(2):
+        candidate = _query_obligation(replace(problem, semantic_mismatch=search), solver, inputs, budget, search)
+        if candidate.status != "sat":
+            return None
+        if not _text_witness_error(problem, candidate.values):
+            # Always check agreement against the full original predicate.
+            # Neither the search hint nor a particular UF graph is a premise.
+            agreement = MismatchBranch("agreement_on_candidate", smt.and_(
+                _input_constraints(problem, candidate.values), smt.not_(mismatch.predicate),
+            ))
+            check = _query_obligation(replace(problem, semantic_mismatch=agreement), solver, (), budget, agreement)
+            if check.status == "unsat":
+                return replace(candidate, phase="function_independent")
+            if check.status != "sat":
+                return None
+        if attempt or budget.remaining_ms() == 0:
+            break
+        change = problem.script.alternate_literal_comparison(mismatch.predicate, candidate.values)
+        if change == smt.FALSE:
+            break
+        search = MismatchBranch("alternate_input", smt.and_(mismatch.predicate, change))
     return None
 
 
