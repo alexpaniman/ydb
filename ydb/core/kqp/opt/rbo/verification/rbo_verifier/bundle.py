@@ -297,6 +297,30 @@ def verify_logical_concat_inputs(before, after, observation, row_bound):
     return False, [], kind, mode
 
 
+def concat_limits(terms, bound):
+    """Propose source byte limits for a fresh proof of the complete comparison."""
+    from .types import MAX_STORED_TEXT_BYTES
+
+    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    caps = dict(limits.text_byte_limits)
+    for term in terms:
+        source = term.get("source_utf8_row")
+        if not source or not source["columns"]:
+            return None
+        # Split the budget by occurrence, including repeated arguments. Assign
+        # the remaining bytes in argument order so a one-byte excess only
+        # restricts one field. The recheck also accounts for NULL fallbacks.
+        width, extra = divmod(term["max_bytes"] - term["literal_bytes"], len(source["columns"]))
+        if width < 0:
+            return None
+        for i, column in enumerate(source["columns"]):
+            field = source["table"], column
+            proposed = width + (i < extra)
+            if proposed < min(MAX_STORED_TEXT_BYTES, caps.get(field, MAX_STORED_TEXT_BYTES)):
+                caps[field] = proposed
+    return replace(limits, text_byte_limits=caps) if caps != limits.text_byte_limits else None
+
+
 def concat_limit_diagnostic(before, after, observation, row_bound):
     """Return a conditional result only when the original pair proves under a named byte premise."""
     from .bounds import bound_json

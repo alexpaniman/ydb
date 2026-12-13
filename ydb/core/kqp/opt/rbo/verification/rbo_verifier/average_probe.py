@@ -15,10 +15,11 @@ from .bundle import verify_logical_aggregate_inputs
 from .integral_average import group_profile, integral_average_input
 from .ir import (
     Aggregate, BINARY64_SEMANTIC_MODE, ExistsSubplan, Filter, Join, LateralApply, OuterBind, Project, Scan,
-    Snapshot, plan_node_inputs, query_parameters,
+    Snapshot, Table, plan_node_inputs, query_parameters,
 )
 from .moment_examples import DISTINCT_VALUES, average_block_size, compact_scan_example
 from .relation import Database, Evaluator, MismatchBranch
+from .restricted_proof import with_replay_bounds
 from .scalar import Encoder
 from .types import INTEGER_TYPES, STRING_TYPES
 
@@ -55,6 +56,7 @@ class CompactAverageProbe:
     observation: str
     proofs: tuple[tuple[str, RowBound, verify.Problem], ...]
     example: dict
+    tables: tuple[Table, ...]
 
 
 def _compact_probe(before, after, observation, bound, timeout_ms):
@@ -70,17 +72,20 @@ def _compact_probe(before, after, observation, bound, timeout_ms):
         return verify.build_transformation_pair_problem(before, after, cap, timeout_ms,
                                                         observation_snapshot=observation, structural_only=True)
 
-    smaller = certificate(maximum)
+    # Both domains narrow the original one, including any explicit table
+    # caps. compact_scan_example already rules out other input restrictions.
+    uniform = replace(limits, default=maximum) if limits.caps else maximum
+    smaller = certificate(uniform)
     if smaller is None or smaller.proof_method != "logical_split_aggregate_congruence":
         return None
-    proofs = [("smaller_bound_proof", maximum, smaller)]
+    proofs = [("uniform_rows", uniform, smaller)]
     columns = table.column_map()
     if keys and all(columns[k].type in INTEGER_TYPES | STRING_TYPES for k in keys):
         restricted = replace(limits, key_row_bounds=(KeyRowBound(table.name, keys, maximum),))
         grouped = certificate(restricted)
         if grouped is not None and grouped.proof_method == smaller.proof_method:
-            proofs.append(("group_bound_proof", restricted, grouped))
-    return CompactAverageProbe(smaller.observation_kind, tuple(proofs), example)
+            proofs.append(("key_rows", restricted, grouped))
+    return CompactAverageProbe(smaller.observation_kind, tuple(proofs), example, before.tables)
 
 
 def _simple_input(nodes, root):
@@ -270,11 +275,16 @@ def check(probe, solver, bound, timeout_ms):
         result = verify.Result("UNKNOWN", bound, semantic_mode=BINARY64_SEMANTIC_MODE,
                                reason=verify.INTEGRAL_AVG_EXCLUSION)
         report = {**result.to_json(), "observation_kind": probe.observation, "compact_rounding_example": probe.example}
+        legacy = {"uniform_rows": "smaller_bound_proof", "key_rows": "group_bound_proof"}
         for name, cap, problem in probe.proofs:
             verified = verify.solve(problem, solver, cap, max(1, timeout_ms // len(probe.proofs)))
             if verified.status != "VERIFIED_BOUNDED":
                 return None
-            report[name] = {**verified.to_json(), "proof_method": problem.proof_method}
+            proof = {**verified.to_json(), "proof_method": problem.proof_method}
+            report[legacy[name]] = proof
+            limits = TableRowBounds(cap, {}) if isinstance(cap, int) else cap
+            report.setdefault("restricted_proofs", {})[name] = with_replay_bounds(
+                {**proof, "observation_kind": probe.observation}, limits, probe.tables)
         return report
     problem = probe.problem
     answer, = verify.query_diagnostic_obligations(

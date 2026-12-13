@@ -564,14 +564,23 @@ def _optional_output_comparison(options, pair, observation, bound, started):
 def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver, boundaries):
     """Use the same fallback whether or not a small example was attempted."""
     from . import average_limits, decimal_probe
-    from .bundle import concat_limit_diagnostic
+    from .bundle import concat_limit_diagnostic, concat_limits
     from .ir import BINARY64_SEMANTIC_MODE
-    from .restricted_proof import restricted_report
+    from .restricted_proof import prove_restricted_pair, restricted_report
 
     if not isinstance(error.__cause__, (RowConstructionLimit, DecimalAccumulatorLimit)):
         return None
     report = concat_limit_diagnostic(*inputs, observation, bound)
-    if report is None:
+    if report is not None:
+        try:
+            candidate = concat_limits(report["conditional_proof"]["before_concat_inputs"], bound)
+            if candidate is not None:
+                proof = prove_restricted_pair(*inputs, observation, candidate, timeout_ms, solver, boundaries=boundaries)
+                if proof is not None:
+                    report["restricted_proofs"] = {"max_text_bytes": proof}
+        except (ValueError, SolverError, _ConstructionTimeout, MemoryError):
+            pass  # The conditional proof is independent of this optional restriction.
+    else:
         try:
             report = decimal_probe.explain(*inputs, observation, bound, timeout_ms, solver)
             if report is None and all(s.stage_graph is None and s.semantic_mode == BINARY64_SEMANTIC_MODE

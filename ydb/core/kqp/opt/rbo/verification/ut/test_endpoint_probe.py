@@ -200,6 +200,21 @@ class EndpointProbeTest(unittest.TestCase):
         for pairs in (((left, changed),), ((left, right), (left, changed)), ((left, changed), (left, right))):
             self.assertIsNone(endpoint_probe.explain(pairs, BOUND))
 
+    def test_one_average_range_covers_both_slots_at_the_exact_threshold(self):
+        pair = tuple(average(side, kind="Int64") for side in (False, True))
+        rows = 10**6
+        limit = (1 << 53) // (rows - 1)
+        report = endpoint_probe.explain((pair, pair), rows)
+        self.assertEqual(report["status"], "UNKNOWN")
+        proof = report["restricted_proofs"]["integer_ranges"]
+        self.assertEqual(proof["replay_bounds"], [f"--rows={rows}", f"--integer-range=A.x={-limit}..{limit}"])
+        for width, expected in ((limit, True), (limit + 1, False)):
+            domain = TableRowBounds(rows, {}, {("A", "x"): (-width, width)})
+            checked = bundle.verify_endpoint_congruence((pair, pair), domain)
+            self.assertEqual([s["proved"] for s in checked], [expected, expected])
+            if expected:
+                self.assertEqual(proof["results"], checked)
+
     def test_deviation_condition_covers_every_slot(self):
         deviation = tuple(aggregate_stage_snapshot("stddev_samp", False, side, nullable_input=True)
                           for side in (False, True))
