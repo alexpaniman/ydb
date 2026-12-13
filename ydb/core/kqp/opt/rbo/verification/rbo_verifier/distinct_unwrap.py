@@ -1,0 +1,96 @@
+"""Identify full-scan Unwrap failures that are observable through DISTINCT."""
+
+from dataclasses import dataclass, replace
+
+from .ir import Aggregate, Expr, Filter, Project, Scan, Snapshot, Sort, _total_probe_expression
+
+
+@dataclass(frozen=True)
+class CheckedKeys:
+    project: str
+    scan: str
+    table: str
+    columns: tuple[tuple[str, str], ...]  # (local field, stored column)
+
+    @property
+    def failures(self):
+        # A present NULL in any one of these stored columns fails the query.
+        return frozenset((self.table, source) for _, source in self.columns)
+
+    def successful_inputs(self, snapshot: Snapshot) -> Snapshot | None:
+        """On databases without a failure this new filter passes every row."""
+        assert snapshot.stage_graph is None
+        name = self.project + ".present"
+        if name in snapshot.plan.node_map():
+            return None
+        tests = tuple(Expr("exists", (Expr("column", column=k),)) for k, _ in self.columns)
+        present = Filter(name, self.scan, tests[0] if len(tests) == 1 else Expr("and", tests))
+        nodes = []
+        for node in snapshot.plan.nodes:
+            if node.id == self.project:
+                nodes.append(present)
+                node = replace(node, input=present.id)
+            nodes.append(node)
+        return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes)))
+
+
+def demanded_keys(snapshot: Snapshot, nodes) -> CheckedKeys | None:
+    """Trace returned DISTINCT keys to checked columns of a complete scan.
+
+    Every group needs the value on every occurrence, even a duplicate.
+    Copies, unlimited sorts and the admitted routes drain their inputs.
+    A filter, slice, hidden key or unrelated reduction ends the argument.
+    """
+    if snapshot.plan.subplans:
+        return None
+    graph = snapshot.stage_graph
+    if graph is not None and (any(len(s.outputs) != 1 for s in graph.stages)
+                              or any(e.kind not in {"map", "hash_shuffle", "union_all", "merge"} for e in graph.edges)):
+        return None
+    live = set(snapshot.plan.output)
+    node = nodes[snapshot.plan.root]
+    grouped = False
+    while True:
+        if isinstance(node, Sort) and node.limit is None:
+            pass
+        elif isinstance(node, Aggregate) and node.distinct_all and node.keys:
+            if any(t.function != "distinct" or t.input not in node.keys or t.unwrap or t.distinct or t.state
+                   for t in node.aggregates):
+                return None
+            live = {t.input for t in node.aggregates if t.output in live}
+            grouped = True
+        elif isinstance(node, Project) and not node.logical_window:
+            if any(c.require_at_most_one is not None or not _total_probe_expression(c.expression)
+                   for c in node.columns):
+                return None
+            checked = [c for c in node.columns if c.error_on_null]
+            if checked:
+                scan = nodes[node.input]
+                if (not grouped or not isinstance(scan, Scan) or scan.predicate is not None
+                        or scan.pushed_limit is not None or any(
+                            not c.require_total or c.output not in live or c.expression.kind != "column" for c in checked)):
+                    return None
+                sources = {c.output: c.source for c in scan.columns}
+                columns = tuple((c.expression.column, sources[c.expression.column]) for c in checked)
+                return CheckedKeys(node.id, scan.id, scan.table, columns)
+            if any(c.expression.kind != "column" for c in node.columns):
+                return None
+            live = {c.expression.column for c in node.columns if c.output in live}
+        else:
+            return None
+        node = nodes[node.input]
+
+
+def common_success(before: Snapshot, after: Snapshot, folded: Snapshot):
+    """Cover the error case on the actual endpoints before comparing successes."""
+    if before.stage_graph is not None or folded.stage_graph is not None:
+        return None
+    left = demanded_keys(before, before.plan.node_map())
+    if left is None:
+        return None
+    physical = demanded_keys(after, after.plan.node_map())
+    right = demanded_keys(folded, folded.plan.node_map())
+    if physical is None or right is None or not left.failures == physical.failures == right.failures:
+        return None
+    a, b = left.successful_inputs(before), right.successful_inputs(folded)
+    return (a, b) if a is not None and b is not None else None
