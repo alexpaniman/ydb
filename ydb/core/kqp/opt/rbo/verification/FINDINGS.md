@@ -3295,6 +3295,44 @@ For local regression checking, 872 of the 886 selected benchmark stage
 comparisons proved at two rows, three produced counterexamples, and
 eleven were inconclusive.
 
+### Uncorrelated scalar on an empty probe
+
+The offline comparison at `3b50a6245b3` found a success-versus-error
+witness for Decorrelation 66. The original filter contains a scalar
+subquery with no correlation key.
+
+```sql
+SELECT t1.a FROM `/Root/t1` AS t1
+WHERE t1.c > (SELECT t2.c FROM `/Root/t2` AS t2)
+ORDER BY t1.a;
+```
+
+Leave t1 empty. Give t2 two rows with different primary keys. The two
+values of `c` may even be equal. In the Initial plan, filter `o7` has
+no input row on which to demand scalar binding 11. The modeled result
+is empty. In the Final plan, aggregates `o7` and `o6` count both rows
+and map `o5` checks the count. The [block join](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+at `o3` reads this broadcast build before probing t1. The count check
+fails. Ordering the final output adds no early limit.
+
+Run from the verifier directory with `capture` pointing to the
+`Decorrelation-66.sql` Initial/Final archive directory and `solver`
+pointing to Z3. The first command finds a witness and exits with code 1.
+The second proves equivalence for a single-row lookup and exits with code 0.
+
+```bash
+bin/kqp_rbo_verify --native-endpoint "$capture"/native-structure-{0,1}.json \
+  --rows 2 --table-rows /Root/t1=0 --solver "$solver"
+bin/kqp_rbo_verify --native-endpoint "$capture"/native-structure-{0,1}.json \
+  --rows 2 --table-rows /Root/t2=1 --solver "$solver"
+```
+
+The unrestricted comparison also finds this witness at bounds 2 and
+10¹⁸. The second command still proves with the larger default bound.
+The finding concerns the captured endpoints under the verifier's scalar
+demand model. Live execution and attribution to a particular rule remain
+unconfirmed.
+
 ### Duplicate lookup keys outside a correlated scalar's demand
 
 On four generated queries with a correlated scalar over a separate lookup

@@ -1455,19 +1455,24 @@ For a physical endpoint the [broadcast check](rbo_verifier/physical_scalar.py)
 can establish **required** evaluation of a particular checked value.
 The [native adapter](native_adapter/lower.py) retains the captured
 `use_block_hash_join` selection in memory. Semantic v1 JSON lacks this
-evidence. The proof checks a keyed left join, with a Map input on the
-left and a Broadcast on the right, at a buffered result. Direct copies,
+evidence. The proof checks a keyed left join or a keyless block Cross
+at a buffered result. Both require a Map input on the left and a
+Broadcast on the right. A Cross with a residual filter lowers to a
+keyless inner join. Here the residual must directly compare a probe
+column with the checked value from the build. Direct copies,
 an optional column comparison and a complete sort followed by Merge
 may follow the join. Merge consumes all the sorted streams. A limit,
 a dead checked column or a different route prevents this inference.
 
 1. [Stage assignment](../rules/assign_stages.cpp) gives this keyed
-   Map/Broadcast pair to MapJoin. The [join builder](../physical_conversion/kqp_rbo_physical_join_builder.cpp)
+   Map/Broadcast pair to MapJoin and uses the same route for Cross.
+   The [join builder](../physical_conversion/kqp_rbo_physical_join_builder.cpp)
    selects the block implementation with a right build. ReverseBlockJoin
    uses a different route. The [default build side](../../../../../library/yql/dq/comp_nodes/dq_block_hash_join_settings.h)
    is right.
 2. The [block join](../../../../../library/yql/dq/comp_nodes/dq_block_hash_join.cpp)
    uses [THybridHashJoin](../../../../../library/yql/dq/comp_nodes/dq_join_common.h).
+   This also holds for grid mode with no join keys.
    On the first fetch it enters `FetchingBuild`. It must reach the end of
    that stream before probing. An empty probe cannot suppress a checked
    value sent by the build stage.
@@ -1481,8 +1486,11 @@ If a full endpoint exceeds the explicit row budget and has this build
 shape, the [CLI](rbo_verifier/cli.py) can retry the **complete** comparison
 with at most two rows per table. All narrower table caps and input
 constraints remain in force. Only a decoded counterexample can establish
-the larger verdict. A successful two-row proof leaves the original
-construction limit in place. The regression test reverses a sort with
+the larger verdict. A proof with an extra premise such as a single-row
+scalar body does not discharge the unrestricted comparison, so the
+witness search runs even if such a proof exists. If it finds no witness,
+the original diagnostic or construction limit stands. The
+[regression test](native_adapter/tests/test_keyed_scalar.py) reverses a sort with
 OFFSET 2, which first changes a scalar result at three rows.
 
 For logical pairs, [the ordinary verifier](rbo_verifier/verify.py)
@@ -1848,6 +1856,22 @@ The [tests](ut/test_logical_congruence.py) compare the expanded result
 against the row evaluator and change one arm, the HAVING threshold or the
 NULL comparison to check that the verifier rejects the changed semantics.
 
+A grouped Boolean lookup can carry the parameters as inner columns if
+every disjunct that passes the filter fixes the same complete tuple by
+equality. The [expansion](rbo_verifier/subquery_congruence.py) retains
+the substituted equality, including `k = k` to reject NULL. Grouping and
+HAVING must keep different parameter tuples separate. Independent sibling
+lookups can be compared after each expansion. Each candidate still needs
+a validated comparison of the entire result.
+
+Nested lookups retain their invocation site. An IN inside a scalar
+aggregate's input filter tests the original inner row. For a scalar
+inside a positive IN filter, replacing its result with MIN requires an
+independent proof of at most one row per parameter tuple. For an empty
+aggregate input, a strict filter can discard a missing group when the
+compared scalar is a direct copy of a result such as MAX that returns
+NULL. COUNT returns zero on empty input, so it cannot use this argument.
+
 When several independent IN expressions share a projection, they can
 use the original input to enumerate lookup keys. Each earlier lookup
 preserves every outer occurrence. Its distinct marker lookup contributes
@@ -2076,6 +2100,25 @@ remaining body and the reattachment still require independent proofs.
 The same existence check can skip grouping by a nonempty key without
 aggregate functions. Each nonempty input produces at least one group.
 Global COUNT would produce a row on empty input and stays in the plan.
+
+For either direction of a semi or anti join, the
+[match check](rbo_verifier/subquery_rules.py) can preserve the set of
+tested keys without preserving duplicate counts. It requires a private
+input, no residual predicate and integer, Boolean or string keys. A
+nonempty grouping key with no reductions preserves the set. So does
+`ROW_NUMBER <= K` for positive K when every tested key is a copy of a
+partition column. Each nonempty partition retains at least one match.
+The Window remains in the proof, including its capacity checks.
+
+A [physical COUNT](rbo_verifier/physical_congruence.py) over a gathered
+prefix observes only the retained size when every counted value is
+required and the intervening projection is total. For shard sizes
+`nᵢ`, global limit `K > 0` and per-shard cap `B ≥ K`,
+`min(K, Σ min(nᵢ, B)) = min(K, Σ nᵢ)`. Either no shard loses a row or
+one shard alone supplies at least K rows. A serial UnionAll must gather
+the shards before the global limit. The limit, projection and COUNT
+each run on one task. OFFSET, shared prefixes, DISTINCT and checked
+projections prevent this substitution.
 
 An unordered UNION ALL inside a dependent join can distribute the
 invocation across arms. The outer bag must be repeatable because each
