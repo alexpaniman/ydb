@@ -584,6 +584,22 @@ class SmtTest(unittest.TestCase):
             with self.assertRaisesRegex(smt.SmtError, "input string rank"):
                 script.preserve_input_order(((first, bad),))
 
+    def test_parallel_division_hint_ignores_shared_quotients_and_caps_work(self):
+        script = smt.Script()
+        x = script.fresh_constant("x", smt.INT)
+        y = script.fresh_constant("y", smt.INT)
+        a = smt.div(x, 2)
+        self.assertFalse(smt.has_parallel_divisions(smt.lt(a, smt.div(x, 2))))
+        self.assertFalse(smt.has_parallel_divisions(smt.lt(a, smt.div(x, 3))))
+        pair = smt.lt(a, smt.div(y, 2))
+        self.assertTrue(smt.has_parallel_divisions(pair))
+        self.assertTrue(smt.has_parallel_divisions(smt.eq(
+            smt.div_nonnegative_by_positive(x, y), smt.div_nonnegative_by_positive(y, x),
+        )))
+        self.assertFalse(smt.has_parallel_divisions(smt.exists((x,), pair)))
+        with mock.patch.object(smt, "_MAX_WITNESS_WALK_NODES", 2):
+            self.assertFalse(smt.has_parallel_divisions(pair))
+
     def test_alternate_input_changes_direct_comparisons_only(self):
         script = smt.Script()
         x = script.fresh_constant("x", smt.INT)
