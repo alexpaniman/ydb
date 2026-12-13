@@ -176,7 +176,15 @@ def language_mismatch(
             b_failure = _candidate_failure(right[0])
             if a_failure is not None and b_failure is not None:
                 proofs = (ScheduleProof((a_failure, b_failure), differences),)
-        return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), branches, sufficient_proofs=proofs)
+        # A pair of enabled schedules can disprove the universal claim
+        # without solving either quantified nonemptiness obligation. Keep
+        # both obligations for UNSAT, even if all pairs agree vacuously.
+        preferred = None
+        if any(o.choices for o in (*left, *right)):
+            disagreement = smt.or_(*(b.predicate for b in differences))
+            preferred = (MismatchBranch("any_schedule_pair_differs", disagreement), *empty)
+        return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), branches,
+                              preferred_branches=preferred, sufficient_proofs=proofs)
 
     enabled = smt.and_(
         smt.or_(*(o.enabled for o in left)),
