@@ -29,7 +29,9 @@ class StandaloneTest(unittest.TestCase):
     def test_native_options_are_explicit(self):
         with tempfile.TemporaryDirectory() as work:
             for args, option in (([], "--bundle"), (["--native"], "--row-bounds"),
-                                 (["--native-endpoint"], "--capture")):
+                                 (["--native-endpoint"], "--capture"),
+                                 (["--native-condition"], "verify-moment-inputs"),
+                                 (["--native-condition", "verify-avg-inputs"], "--source-utf8-csv")):
                 with self.subTest(args=args):
                     result = self.run_verifier(work, *args, "--help")
                     self.assertEqual(result.returncode, 0, result.stderr)

@@ -4,6 +4,15 @@ import sys
 
 
 def main(args):
+    if args[:1] == ["--native-condition"]:
+        import argparse
+        from native_adapter.cli import INPUT_CHECKS, main as native
+        parser = argparse.ArgumentParser(description="Recheck the input condition named in a verdict.")
+        parser.add_argument("command", choices=INPUT_CHECKS)
+        parser.add_argument("options", nargs=argparse.REMAINDER)
+        check = parser.parse_args(args[1:])
+        return native([check.command, *check.options])
+
     modes = {"--native": "verify", "--native-endpoint": "verify-endpoint"}
     if args and args[0] in modes:
         from native_adapter.cli import main as native
@@ -13,6 +22,7 @@ def main(args):
     if args in (["--help"], ["-h"]):
         print("For captured optimizer plans, put --native or --native-endpoint first.\n"
               "Use --native --help for rewrite checks or --native-endpoint --help for execution plans.\n"
+              "Use --native-condition --help to check a conditional proof.\n"
               "The default input format is a semantic snapshot.\n")
     return semantic(args)
 
