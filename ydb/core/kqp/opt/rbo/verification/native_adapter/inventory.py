@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 import re
 
-from .archive import AdapterError, MAX_REFERENCES, NativeArchive, array, load_archive, load_json_artifact, require, uint
+from .archive import (
+    AdapterError, MAX_REFERENCES, NativeArchive, array, load_archive, load_json_artifact, require, string, uint,
+)
 from .lower import Lowerer
 
 
@@ -161,10 +163,12 @@ def _events(path, boundary):
     result = boundary.get("events")
     legacy = path.with_name("capture.json")
     if result is None and legacy.is_file() and boundary["boundary"] == "Prefix":
-        result = load_json_artifact(legacy)[0].get("events")
+        previous, _ = load_json_artifact(legacy)
+        require(isinstance(previous, dict), "expected legacy capture report")
+        result = previous.get("events")
     if result is not None:
-        require(isinstance(result, list) and len(result) == boundary["transformation_count"]
-                and all(event["ordinal"] == i and event["name"] and event["stage"]
+        require(isinstance(result, list) and len(result) == uint(boundary["transformation_count"])
+                and all(uint(event["ordinal"]) == i and string(event["name"]) and string(event["stage"])
                         and event["kind"] in {"RULE_APPLICATION", "ATOMIC_STAGE_COMMIT"}
                         for i, event in enumerate(result, 1)), "inconsistent transformation history")
     return result
@@ -260,11 +264,43 @@ def _lower(archive, assumed_udfs=None):
     return status, lowerer.dispatch
 
 
-def inventory(path, previous=None, *, files_only=False):
+def _single_root_prefix(path, boundaries):
+    require(len(boundaries) == 2, "expected a single root or a selected root")
+    initial, prefix = boundaries
+    require(initial["boundary"] == "Initial" and prefix["boundary"] == "Prefix"
+            and initial["native_structure"] != prefix["native_structure"]
+            and not _events(path, initial) and not any(b.get("completed_stage") for b in boundaries),
+            "expected distinct Initial and Prefix archives")
+    for boundary in boundaries:
+        require(uint(boundary["root_ordinal"]) == 0 and uint(boundary["root_count"]) == 1,
+                "invalid single-root capture")
+        size = uint(boundary["result_count"])
+        slot = boundary["result_ordinal"]
+        require((size == 0 and slot is None) or (size == 1 and uint(slot) == 0), "invalid root/result mapping")
+
+
+def _attempt(path, *, adjacent):
     record, _ = load_json_artifact(path)
+    require(isinstance(record, dict), "expected capture report")
+    boundaries = array(record["boundaries"])
+    require(all(isinstance(b, dict) for b in boundaries), "expected boundary objects")
+    if adjacent:
+        require(string(record["query_path"]) and uint(record["requested_ordinal"]) > 0
+                and not ({"requested_stage", "requested_boundary"} & record.keys())
+                and record.get("preparation_succeeded", False) is False,
+                "expected an ordinal capture")
+        if "requested_root" not in record:
+            _single_root_prefix(path, boundaries)
+    return record
+
+
+def inventory(path, previous=None, *, files_only=False):
+    record = _attempt(path, adjacent=files_only)
     slots = _by_root(record, path)
+    if files_only and not previous:
+        require(record["requested_ordinal"] == 1, "events after the first require --previous")
     if previous:
-        older, _ = load_json_artifact(previous)
+        older = _attempt(previous, adjacent=files_only)
         require(all(older.get(k) == record.get(k) for k in (
             "query_path", "query_mode", "language_version", "benchmark_column_store", "requested_root")), "prefix inputs differ")
         prior = _by_root(older, previous)
@@ -327,6 +363,23 @@ def inventory(path, previous=None, *, files_only=False):
                       "before_lowering": left_status, "after_lowering": right_status,
                       "expressions": compare(left, right, left_dispatch, right_dispatch)})
     return {"query": record["query_path"], "pairs": pairs}
+
+
+def resolve_rewrite(prefix, previous):
+    """Resolve one event using exactly the same adjacency checks as the corpus importer."""
+    def report(path):
+        return path / "attempt.json" if path.is_dir() else path
+
+    capture = inventory(report(prefix), report(previous) if previous else None, files_only=True)
+    require(len(capture["pairs"]) == 1, "expected one selected root")
+    pair, = capture["pairs"]
+    expected = {}
+    for role, path in pair["paths"].items():
+        digest = pair["hashes"][role]
+        require(expected.setdefault(path, digest) == digest, "inconsistent archive identity")
+    metadata = {"query": Path(capture["query"]).name, "root_ordinal": pair["root"],
+                "result_ordinal": pair["result"], "event": pair["event"]}
+    return pair["paths"], expected, metadata
 
 
 def main(arguments):

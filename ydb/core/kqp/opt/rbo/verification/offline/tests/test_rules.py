@@ -1,5 +1,7 @@
 """Import and replay checked adjacent native rule events."""
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -125,6 +127,58 @@ class RuleTest(unittest.TestCase):
 
     def ingest(self):
         return import_rules(self.corpus, self.captures, self.queries, "unit", PROVENANCE)
+
+    def verify_prefix(self, *args):
+        from native_adapter.cli import main
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            rc = main(["verify", *map(str, args), "--solver", SOLVER or "unused"])
+        return rc, json.loads(out.getvalue() + err.getvalue())
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_prefix_command_uses_the_previous_prefix_and_keeps_initial_observation(self):
+        self.record(1, final=Fixture().drop_filter())
+        self.record(2, final=Fixture().drop_filter())
+        first = self.captures / "step-01/sample.sql"
+        second = self.captures / "step-02/sample.sql"
+        rc, result = self.verify_prefix("--prefix", second / "attempt.json", "--previous", first,
+                                        "--row-bounds", 1, 2)
+        self.assertEqual(rc, 0, result)
+        self.assertEqual([r["row_bound"] for r in result["results"]], [1, 2])
+        for row in result["results"]:
+            self.assertEqual(row["status"], "VERIFIED_BOUNDED")
+            self.assertEqual(row["rewrite"], {"query": "sample.sql", "event": self.events[1],
+                                              "root_ordinal": 0, "result_ordinal": 0})
+            self.assertEqual(row["native_structure_sha256"], {
+                "before": digest(first / "native-structure-1.json"),
+                "after": digest(second / "native-structure-1.json"),
+                "observation": digest(second / "native-structure-0.json")})
+
+    def test_prefix_command_rejects_missing_or_ambiguous_evidence(self):
+        first = self.captures / "step-01/sample.sql"
+        second = self.captures / "step-02/sample.sql"
+        for args in (("--previous", first), ("--prefix", second), ("--prefix", first, "--previous", first),
+                     ("--prefix", first, "--observation", first), ("--prefix", first, "x", "y")):
+            rc, result = self.verify_prefix(*args)
+            self.assertEqual((rc, result["status"]), (2, "INVALID_ARGUMENT"), result)
+        attempt = first / "attempt.json"
+        record = read_json(attempt)
+        record["boundaries"][1]["native_structure"] = record["boundaries"][0]["native_structure"]
+        atomic_json(attempt, record)
+        self.assertEqual(self.verify_prefix("--prefix", first)[1]["status"], "INVALID_ARGUMENT")
+
+    def test_prefix_command_pins_bytes_across_resolution_and_proof(self):
+        from native_adapter.inventory import resolve_rewrite
+        first = self.captures / "step-01/sample.sql"
+
+        def changed(prefix, previous):
+            selection = resolve_rewrite(prefix, previous)
+            atomic_json(first / "native-structure-1.json", Fixture().drop_filter())
+            return selection
+
+        with patch("native_adapter.inventory.resolve_rewrite", side_effect=changed):
+            rc, result = self.verify_prefix("--prefix", first, "--explicit-rows")
+        self.assertEqual((rc, result["status"]), (2, "UNSUPPORTED"), result)
+        self.assertIn("changed after resolving", result["reason"])
 
     def test_hash_and_event_continuity_are_required(self):
         self.record(2, initial=Fixture().drop_filter())
@@ -257,6 +311,10 @@ class RuleTest(unittest.TestCase):
         summary = run_corpus(self.corpus, self.root / "check", Path(SOLVER),
                              verifier_root=Path(__file__).resolve().parents[2], limits=Limits(rows=2))
         self.assertEqual(summary["counts"], {"COUNTEREXAMPLE": 1, "VERIFIED_BOUNDED": 3})
+        rc, result = self.verify_prefix("--prefix", folder, "--rows", 2, "--explicit-rows")
+        self.assertEqual((rc, result["status"]), (1, "COUNTEREXAMPLE"), result)
+        self.assertEqual(result["native_structure_sha256"]["before"], digest(entry))
+        self.assertEqual(result["rewrite"]["root_ordinal"], 1)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_explicit_replay_compares_the_original_pair_and_records_the_mode(self):

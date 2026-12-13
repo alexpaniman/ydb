@@ -17,10 +17,12 @@ INPUT_CHECKS = (
 
 
 def load_for_verification(path, *, endpoint=False, observation=False, allow_native_context=False, assumed_udfs=None,
-                          window_program=False, explicit_rows=False):
+                          window_program=False, explicit_rows=False, expected_hashes=None):
     from rbo_verifier.ir import SnapshotError
     try:
         archive, digest = load_archive(path, with_digest=True)
+        if expected_hashes is not None and path in expected_hashes:
+            require(digest == expected_hashes[path], "native archive changed after resolving the rewrite")
         if window_program:
             from .window_context import read_program
             require(allow_native_context and not endpoint and not assumed_udfs, "expected logical window context")
@@ -91,10 +93,12 @@ def main(arguments=None):
         from rbo_verifier.cli import main as verify
         from .constant_context import check_files
         from .contracts import load_assumptions
+        from .inventory import resolve_rewrite
         return verify([*arguments[1:], "--diagnostic-transformation-pair"],
                       native_loader=partial(load_for_verification, allow_native_context=True),
                       native_explicit_loader=partial(load_for_verification, allow_native_context=True, explicit_rows=True),
                       native_observation_loader=partial(load_for_verification, observation=True),
+                      native_rewrite_loader=resolve_rewrite,
                       native_context_prover=check_files, native_contract_loader=load_assumptions)
     if arguments[:1] == ["verify-endpoint"]:
         from functools import partial

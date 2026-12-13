@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Sequence
 
@@ -86,10 +87,13 @@ def add_input_restrictions(result):
                         help="assume matching non-NULL integer keys determine one nullable integer value (repeatable)")
 
 
-def parser(*, native=False, native_endpoints=False, contracts=False) -> argparse.ArgumentParser:
+def parser(*, native=False, native_endpoints=False, contracts=False, rewrites=False) -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Check bounded equivalence of two new-RBO snapshots")
     result.add_argument("before", type=Path, nargs="?")
     result.add_argument("after", type=Path, nargs="?")
+    if rewrites:
+        result.add_argument("--prefix", type=Path, help="check the last event in a native ordinal capture (attempt.json or directory)")
+        result.add_argument("--previous", type=Path, help="capture at the immediately preceding ordinal, required after event one")
     if contracts:
         result.add_argument("--assume-total-udfs", type=Path, metavar="FILE",
                             help="assume listed UDF signatures are total deterministic functions of their arguments")
@@ -152,15 +156,29 @@ def parser(*, native=False, native_endpoints=False, contracts=False) -> argparse
 
 def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_capture_loader=None,
          native_observation_loader=None, native_context_prover=None, native_contract_loader=None,
-         native_explicit_loader=None) -> int:
+         native_explicit_loader=None, native_rewrite_loader=None) -> int:
     native_endpoints = native_capture_loader is not None
     options = parser(native=native_loader is not None, native_endpoints=native_endpoints,
-                     contracts=native_contract_loader is not None).parse_args(arguments)
+                     contracts=native_contract_loader is not None, rewrites=native_rewrite_loader is not None).parse_args(arguments)
     verdict_metadata = {}
     if options.explicit_rows and native_explicit_loader is not None:
         native_loader = native_explicit_loader
+    if native_rewrite_loader is not None:
+        if options.previous is not None and options.prefix is None:
+            return _error("INVALID_ARGUMENT", "--previous requires --prefix")
+        if options.prefix is not None:
+            if any((options.before, options.after, options.diagnostic_observation_snapshot, options.bundle)):
+                return _error("INVALID_ARGUMENT", "--prefix supplies both snapshots and the observation")
+            try:
+                paths, expected, rewrite = native_rewrite_loader(options.prefix, options.previous)
+            except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError) as error:
+                return _error("INVALID_ARGUMENT", f"invalid rewrite capture: {error}")
+            options.before, options.after = paths["before"], paths["after"]
+            options.diagnostic_observation_snapshot = paths["observation"]
+            native_loader = partial(native_loader, expected_hashes=expected)
+            native_observation_loader = partial(native_observation_loader, expected_hashes=expected)
+            verdict_metadata["rewrite"] = rewrite
     if native_contract_loader is not None and options.assume_total_udfs is not None:
-        from functools import partial
         try:
             contracts, report = native_contract_loader(options.assume_total_udfs)
         except (OSError, ValueError) as error:
