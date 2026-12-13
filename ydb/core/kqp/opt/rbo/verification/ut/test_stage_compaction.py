@@ -406,8 +406,8 @@ class StageCompactionTest(unittest.TestCase):
         )
         route = smt.symbol("route", smt.BOOL)
         payloads = (
-            (10, 1, -4, 8, 3),
-            (20, 2, -7, 9, -1),
+            (10, 1, 3, 3, 3, 3),
+            (20, 2, -7, 6, -1, 6),
         )
         rows = tuple(
             Row(
@@ -424,6 +424,7 @@ class StageCompactionTest(unittest.TestCase):
                             smt.int_value(maximum),
                             count,
                             smt.int_value(total),
+                            smt.int_value(positive_total),
                         ),
                     ),
                 },
@@ -436,6 +437,7 @@ class StageCompactionTest(unittest.TestCase):
                 minimum,
                 maximum,
                 total,
+                positive_total,
             ) in enumerate(payloads)
         )
 
@@ -456,6 +458,7 @@ class StageCompactionTest(unittest.TestCase):
                 state.minimum,
                 state.maximum,
                 state.total,
+                state.positive_total,
             ),
             tuple(
                 smt.ite(

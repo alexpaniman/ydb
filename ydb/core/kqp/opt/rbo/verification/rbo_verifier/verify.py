@@ -591,7 +591,7 @@ def _inexact_integral_average(
             smt.and_(
                 row.present,
                 smt.not_(value.is_null),
-                smt.not_(value.average_metadata.exact_sum),
+                smt.not_(value.average_metadata.exact_proper_sums),
                 smt.not_(
                     smt.lt(
                         value.average_metadata.count,

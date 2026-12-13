@@ -1981,7 +1981,7 @@ class ScalarValueTransportTest(unittest.TestCase):
     def test_all_hidden_avg_variants_are_rejected_in_candidate_or_fallback(self):
         metadata = (
             scalar_module.DecimalAverageState("Decimal(7,2)", smt.ONE, smt.ONE, 1, 1),
-            scalar_module.IntegralAverageState(smt.ONE, smt.ONE, smt.ONE, 1, smt.ONE),
+            scalar_module.IntegralAverageState(smt.ONE, smt.ONE, smt.ONE, 1, smt.ONE, smt.ONE),
             scalar_module.IntegralAverageCertificate(smt.ONE),
         )
         for state in metadata:

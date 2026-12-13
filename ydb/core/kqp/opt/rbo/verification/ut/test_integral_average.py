@@ -2,9 +2,10 @@
 
 import copy
 import os
+import subprocess
 import unittest
 from dataclasses import replace
-from itertools import product
+from itertools import combinations, product
 
 try:
     import yatest.common as yatest_common
@@ -285,15 +286,23 @@ class IntegralAverageTest(unittest.TestCase):
                 self.assertIn("model-domain exclusion is reachable", verdict.reason)
                 self.assertIn("integral AVG may round differently", verdict.reason)
 
-    def test_exact_sum_requires_headroom_for_every_partial_sum(self):
+    def test_average_requires_headroom_for_every_proper_sum(self):
         state = AverageStateType("Double", "Uint64", False, "integral_double_v1", "Int64", 2)
         trait = AggregateTrait("v", "avg", "result", "Double", True, False, False, state)
-        for numbers, expected in (((1, -3, 5), True), ((2**53, 1, -(2**53)), False)):
+        limit = 1 << 53
+        for numbers, expected in (
+            ((1, -3, 5), True),
+            ((limit - 1, 1, 1), True),
+            ((1 - limit, -1, -1), True),
+            ((limit, -1, -1), True),
+            ((limit, 1, -limit), False),
+            ((-limit, -1, limit), False),
+        ):
             values = tuple(Value("Int64", smt.FALSE, smt.int_value(n)) for n in numbers)
             encoder = Encoder(smt.Script())
             result = aggregate.integral_average_value(
                 trait, "undefined", values, (smt.TRUE,) * 3, encoder.integral_integer_average)
-            self.assertEqual(result.average_metadata.exact_sum, smt.bool_value(expected))
+            self.assertEqual(result.average_metadata.exact_proper_sums, smt.bool_value(expected), numbers)
         # Equal (count, min, max) does not identify a three-member average.
         encoder = Encoder(smt.Script())
 
@@ -302,6 +311,69 @@ class IntegralAverageTest(unittest.TestCase):
             return aggregate.integral_average_value(trait, "undefined", vals, (smt.TRUE,) * 3,
                                                     encoder.integral_integer_average).value
         self.assertNotEqual(mean(2), mean(3))
+
+    @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
+    def test_proper_sum_certificate_matches_every_subset_after_routing(self):
+        # A separate oracle enumerates every nonempty proper subset of
+        # four optional members. The row encoder uses only five summaries.
+        script = smt.Script(10000)
+        encoder = Encoder(script)
+        state = AverageStateType("Double", "Uint64", True, "integral_double_v1", "Int64", 2)
+        trait = AggregateTrait("v", "avg", "result", "Double", True, False, False, state)
+        slots = range(4)
+        numbers = tuple(script.fresh_constant("input", smt.INT) for _ in slots)
+        for value in numbers:
+            script.assert_global(smt.and_(smt.not_(smt.lt(value, smt.int_value(-(1 << 63)))),
+                                          smt.lt(value, smt.int_value(1 << 63))))
+        values = tuple(Value("Int64", smt.FALSE, x) for x in numbers)
+        active = tuple(script.fresh_constant("active", smt.BOOL) for _ in slots)
+        routes = tuple(script.fresh_constant("task", smt.BOOL) for _ in slots)
+
+        def reduce(phase, inputs, guards):
+            return aggregate.integral_average_value(trait, phase, inputs, guards, encoder.integral_integer_average)
+
+        direct = reduce("undefined", values, active)
+        partials = tuple(reduce("intermediate", values, tuple(
+            smt.and_(a, r if task else smt.not_(r)) for a, r in zip(active, routes)
+        )) for task in (False, True))
+        final = reduce("final", partials, tuple(smt.not_(p.is_null) for p in partials))
+
+        bad = []
+        for size in range(1, len(slots)):
+            for subset in combinations(slots, size):
+                subtotal = smt.add(*(numbers[i] for i in subset))
+                bad.append(smt.and_(
+                    *(active[i] for i in subset),
+                    smt.or_(*(active[i] for i in slots if i not in subset)),
+                    smt.or_(smt.lt(subtotal, smt.int_value(-(1 << 53))), smt.lt(smt.int_value(1 << 53), subtotal)),
+                ))
+        expected = smt.not_(smt.or_(*bad))
+        script.assert_obligation(smt.or_(*(
+            smt.not_(smt.eq(result.average_metadata.exact_proper_sums, expected)) for result in (direct, final)
+        )))
+        answer = subprocess.run([SOLVER, "-in"], input=script.render(), text=True,
+                                capture_output=True, check=True, timeout=15)
+        self.assertEqual(answer.stdout.strip(), "unsat")
+
+    @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
+    def test_root_rounding_in_split_average_keeps_the_exact_limit(self):
+        half = 1 << 52
+        # With one more unit, [half+1, half, 1] permits two distinct means.
+        upper = float(half + 1)
+        self.assertNotEqual(((upper + half) + 1) / 3, (upper + (half + 1)) / 3)
+        for binary64, kind in product((False, True), ("Int64", "Uint64")):
+            before, after = (parse_snapshot(snapshot(kind, True, split=split, binary64=binary64))
+                             for split in (False, True))
+            for high, expected in ((half, "VERIFIED_BOUNDED"), (half + 1, "UNKNOWN")):
+                with self.subTest(binary64=binary64, kind=kind, high=high):
+                    bound = resolve_table_bounds(3, [], before.tables, [f"T.v=1..{high}"])
+                    problem = build_transformation_pair_problem(
+                        before, after, bound, 5000, observation_snapshot=before, explicit_rows=True)
+                    self.assertIsNone(problem.proof_method)
+                    verdict = solve(problem, SOLVER, bound, 5000)
+                    self.assertEqual(verdict.status, expected, verdict.to_json())
+                    if expected == "UNKNOWN":
+                        self.assertIn("integral AVG may round differently", verdict.reason)
 
     @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
     def test_same_full_width_average_schedule_only(self):

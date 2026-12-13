@@ -16,8 +16,8 @@ The row obligation requires **every enabled left/right schedule pair to agree**
 claim provided the runtime primitives instantiate the shared functions. SAT is
 always `UNKNOWN`, never a runtime counterexample. Ambient allocation failure is
 outside this model, as elsewhere in the verifier. Mixed result bundles use this
-same mode for every root and side; receipts record it. The existing integral-AVG
-count-at-most-two exclusion remains mandatory in the corresponding row checks.
+same mode for every root and side; receipts record it. The integral-AVG
+arithmetic exclusion remains mandatory in the corresponding row checks.
 
 A [structural proof](THEOREM.md#reading-a-binary64-verdict) can instead
 match the choices of concrete operators. It must preserve every possible
@@ -154,10 +154,12 @@ the SMT obligation itself:
 - each accepted integral `AVG` trait denotes exactly the recorded
   fixed-width integer-to-Double runtime aggregate, preserving source optionality
   in intermediate carriers and making a completed scalar result Optional;
-  intermediate `(count,min,max)` is an exact summary of its original non-NULL inputs and
-  composes exactly across the directly linked final phase, and non-NULL count
-  at most two makes that summary sufficient to identify the unordered input
-  multiset;
+  intermediate and final phases add each non-NULL original contribution
+  once. Conversions and additions round to nearest binary64 with ties to
+  even. Finalization divides the rounded total by the converted Uint64
+  count. This permits the [proper subtotal check](../TRUSTED_CORE.md#required-and-nullable-integer-avg)
+  to replace the last addition by conversion of the exact integer total
+  when it has established exactness for every proper subtree;
 - each accepted `integral_avg_rank_v1` Sort or Merge key is the recorded
   completed integral AVG carried through only the certified direct dataflow,
   and runtime binary64 ordering of those results is a total preorder whose

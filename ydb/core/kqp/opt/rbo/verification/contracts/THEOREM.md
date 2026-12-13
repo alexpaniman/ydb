@@ -96,7 +96,7 @@ In this mode, `UNSAT` proves bounded agreement under the
 [primitive and scheduling assumptions](EXTERNAL_ASSUMPTIONS.md).
 Semantic `SAT` is always `UNKNOWN`, without a concrete counterexample or witness;
 it can reflect abstraction or schedule dependence. The integral-AVG
-count-at-most-two exclusion below remains mandatory. Omitting the mode preserves
+arithmetic exclusion below remains mandatory. Omitting the mode preserves
 the default comparison and its existing admission rules.
 
 The separate logical command [verify-reduction-schedules](../native_adapter/README.md#comparing-possible-rounded-results)
@@ -274,12 +274,15 @@ on a previously unchecked path. The marker is not allowed inside a relational su
 or combined with another error marker. It adds no unbounded cardinality premise
 and does not model the general error behavior of `Ensure`.
 
-Cardinality-certified integral `AVG` excludes reachable successful non-NULL
-completed states with count greater than two. In default mode it uses one shared
-`(count,min,max) -> result` uninterpreted function. It is exact for an
-unordered non-NULL `Int64` multiset of size at most two, because the summary
-uniquely identifies that multiset, but it over-approximates binary64 equality
-between different summaries. Consequently semantic `SAT` is also
+The explicit evaluator checks integral `AVG` at each producer. For up to
+two non-NULL inputs, count and extrema identify the entire multiset.
+For larger groups the [proper subtotal check](../TRUSTED_CORE.md#required-and-nullable-integer-avg)
+must prove that every addition below the root and every integer input
+conversion is exact. The root can then round the integer total once
+before division. Reachable groups outside this condition trigger the
+model-domain exclusion. Default mode uses shared uninterpreted functions
+of `(count,min,max)` for the small case and `(total,count)` otherwise.
+Distinct summaries can still produce equal binary64 results. Semantic `SAT` is
 `UNKNOWN` pending exact binary64 replay. Only model-domain `UNSAT` followed by
 semantic `UNSAT` can produce `VERIFIED_BOUNDED`. This extra abstraction rule
 applies when the passive AVG function is used, not merely because another

@@ -5599,6 +5599,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
                                 smt.ZERO,
                                 1,
                                 smt.ZERO,
+                                smt.ZERO,
                             ),
                         )
                     },

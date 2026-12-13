@@ -57,21 +57,22 @@ class DecimalAverageState:
 
 @dataclass(frozen=True, slots=True)
 class IntegralAverageState:
-    """Exact original-Int64 summary carried by one intermediate AVG state."""
+    """Exact integer summaries of the original members of a partial AVG."""
 
     count: smt.Term
     minimum: smt.Term
     maximum: smt.Term
     count_bound: int
     total: smt.Term
+    positive_total: smt.Term
 
 
 @dataclass(frozen=True, slots=True)
 class IntegralAverageCertificate:
-    """A completed AVG is exact for at most two values or an exactly representable sum."""
+    """For more than two members every addition below the root must be exact."""
 
     count: smt.Term
-    exact_sum: smt.Term = smt.FALSE
+    exact_proper_sums: smt.Term = smt.FALSE
 
 
 AverageMetadata: TypeAlias = (
@@ -87,8 +88,8 @@ def average_metadata_terms(
     if isinstance(metadata, DecimalAverageState):
         return (metadata.sum, metadata.count)
     if isinstance(metadata, IntegralAverageState):
-        return (metadata.count, metadata.minimum, metadata.maximum, metadata.total)
-    return (metadata.count, metadata.exact_sum)
+        return (metadata.count, metadata.minimum, metadata.maximum, metadata.total, metadata.positive_total)
+    return (metadata.count, metadata.exact_proper_sums)
 
 
 def decimal_sum_state_terms(
@@ -217,7 +218,7 @@ class Encoder:
         source_type: str = "Int64",
         total: smt.Term | None = None,
     ) -> smt.Term:
-        """For >2 contributors the caller must certify every partial sum is exact."""
+        """Above two contributors only the root may round the integer total."""
         if self.binary64 is not None:
             lower = self.binary64.from_integer(minimum, source_type)
             upper = self.binary64.from_integer(maximum, source_type)
