@@ -61,16 +61,25 @@ def tighten(node):
 
 
 def check(case):
-    path, sql, precision, solver = case
-    raw, after = (load_for_verification(path / f"native-structure-{i}.json", explicit_rows=True)[0]
+    path, sql, precision, solver, endpoints = case
+    raw, after = (load_for_verification(path / f"native-structure-{i}.json", explicit_rows=True,
+                                        endpoint=endpoints)[0]
                   for i in (0, 1))
-    changed = replace(after, plan=replace(after.plan, nodes=tuple(map(tighten, after.plan.nodes))))
+    # Physical plans push the predicate into a read. Change the explicit
+    # Filter in Initial so the same independent SQL oracle applies.
+    target = raw if endpoints else after
+    changed = replace(target, plan=replace(target.plan, nodes=tuple(map(tighten, target.plan.nodes))))
+    controls = ((changed, after),) if endpoints else ((raw, changed), (changed, raw))
     for explicit in (False, True):
-        for left, right in ((raw, after), (raw, changed), (changed, raw)):
-            problem = verify.build_transformation_pair_problem(
-                left, right, 2, 10000, observation_snapshot=raw, explicit_rows=explicit)
+        for left, right in ((raw, after), *controls):
+            if endpoints:
+                problem = verify.build_problem(left, right, 2, 10000, explicit_rows=explicit,
+                                               use_physical_congruence=True)
+            else:
+                problem = verify.build_transformation_pair_problem(
+                    left, right, 2, 10000, observation_snapshot=raw, explicit_rows=explicit)
             result = verify.solve(problem, solver, 2, 10000)
-            if right is after:
+            if left is raw and right is after:
                 if result.status != "VERIFIED_BOUNDED":
                     raise AssertionError((path, explicit, result.to_json()))
                 continue
@@ -86,10 +95,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", nargs="+", type=Path)
     parser.add_argument("--solver", required=True)
+    parser.add_argument("--endpoints", action="store_true", help="compare Initial with routed Final")
     args = parser.parse_args()
-    cases = ((path / f"GeneratedSum{p}-{i:02}.sql", sql, p, args.solver)
+    cases = ((path / f"GeneratedSum{p}-{i:02}.sql", sql, p, args.solver, args.endpoints)
              for path in args.captures for p in (34, 35)
              for i, sql in enumerate(decimal_boundary_examples(p), 1))
     with ProcessPoolExecutor(12) as pool:
         count = len(list(pool.map(check, cases)))
-    print(f"{2 * count} proofs and {4 * count} independently checked counterexamples to changed filters")
+    witnesses = (2 if args.endpoints else 4) * count
+    print(f"{2 * count} proofs and {witnesses} independently checked counterexamples to changed filters")
