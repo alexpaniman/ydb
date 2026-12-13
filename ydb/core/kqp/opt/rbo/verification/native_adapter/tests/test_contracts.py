@@ -31,7 +31,7 @@ def filtered(name="Example.Score", different=False):
     return f.raw
 
 
-def project_json(path, *, stored_column=False):
+def project_json(path, *, stored_column=False, as_double=False):
     f = fixtures.Fixture()
     u = Calls(f)
     if stored_column:
@@ -49,36 +49,61 @@ def project_json(path, *, stored_column=False):
         parts = [data, u.literal("Utf8", path), f.call("JsonVariables", [], None)]
         for _ in range(2):
             parts.extend([u.atom("DefaultValue"), f.call("Null", [], None)])
-        return f.call("JsonValue", parts, u.annotation("Utf8?"))
+        value = f.call("JsonValue", parts, u.annotation("Utf8?"))
+        if as_double:
+            return f.call("SafeCast", [value, u.desc("Double?")], u.annotation("Double?"))
+        return value
 
-    expr = f.lambda_(extract, u.annotation("Utf8?"))
-    f.wrap("Map", {**f.scope, "2": ("Utf8", True)},
+    name = "Double" if as_double else "Utf8"
+    expr = f.lambda_(extract, u.annotation(name + "?"))
+    f.wrap("Map", {**f.scope, "2": (name, True)},
            {"need_to_push": False, "definitions": [{"expression": expr, "output": "2"}]})
     label = "key" if stored_column else "json"
     f.raw["operators"][0]["fields"]["columns"] = [{"id": "2", "label_hex": fixtures.hx(label)}]
     return f.raw
 
 
-def stored_json(path):
-    f = fixtures.Fixture()
+def stored_json(path, *, second_path=None, filtered=False, fixture=None):
+    f = fixture or fixtures.Fixture()
     u = Calls(f)
     root, _, read = f.raw["operators"]
     root["children"] = [read["id"]]
-    root["fields"]["columns"] = root["fields"]["columns"][:1]
-    read["fields"]["columns"] = read["fields"]["columns"][:1]
+    if not filtered:
+        root["fields"]["columns"] = root["fields"]["columns"][:1]
+        read["fields"]["columns"] = read["fields"]["columns"][:1]
     table = f.raw["catalog"]["tables"][0]
     table["columns"] = [dict(name="k", type="JsonDocument", nullable=True)]
+    fields = {"0": ("Utf8", True)}
+    if filtered:
+        table["columns"].append(dict(name="x", type="Int32", nullable=False))
+        fields["1"] = "Int32", False
+    if second_path is not None:
+        read["fields"]["columns"].append({"id": "2", "column_hex": fixtures.hx("copy")})
+        root["fields"]["columns"].append({"id": "2", "label_hex": fixtures.hx("other")})
+        fields["2"] = "Utf8", True
     f.raw.update(operators=[root, read], logical_complete=False)
-    read.update(complete=False, type=fixtures.row_type({"0": ("Utf8", True)}))
+    read.update(complete=False, type=fixtures.row_type(fields))
     read["fields"]["storage_type"] = 2
-    src = {"kind": 20, "text": "Flow<Struct<'0':JsonDocument?>>", "flags": 0}
-    out = {"kind": 20, "text": "Flow<Struct<'0':Utf8?>>", "flags": 0}
+    extra = ",'1':Int32" if filtered else ""
+    other = ",'2':Utf8?" if second_path is not None else ""
+    src = {"kind": 20, "text": f"Flow<Struct<'0':JsonDocument?{extra}>>", "flags": 0}
+    out = {"kind": 20, "text": f"Flow<Struct<'0':Utf8?{extra}{other}>>", "flags": 0}
     flow = f.expr("Argument", "arg", annotation=src)
+    source = flow
+    if filtered:
+        condition = f.expr("List", children=[u.atom("gt"), u.atom("1"), f.literal(10), u.desc("Bool")],
+                           annotation={"kind": 1, "text": "Unit", "flags": 0})
+        source = f.call("KqpOlapFilter", [flow, condition], src)
     result = u.annotation("Utf8?")
-    value = f.call("KqpOlapJsonValue", [u.atom("0"), u.literal("Utf8", path), u.desc("Utf8")], result)
-    item = f.call("KqpOlapProjection", [value, u.atom("0")], result)
-    items = f.expr("List", children=[item], annotation={"kind": 2, "text": "Tuple<Utf8?>", "flags": 0})
-    project = f.call("KqpOlapProjections", [flow, items], out)
+    def item(member, target):
+        value = f.call("KqpOlapJsonValue", [u.atom("0"), u.literal("Utf8", member), u.desc("Utf8")], result)
+        return f.call("KqpOlapProjection", [value, u.atom(target)], result)
+    entries = [item(path, "0")]
+    if second_path is not None:
+        entries.append(item(second_path, "2"))
+    signature = "Tuple<Utf8?,Utf8?>" if second_path is not None else "Tuple<Utf8?>"
+    items = f.expr("List", children=entries, annotation={"kind": 2, "text": signature, "flags": 0})
+    project = f.call("KqpOlapProjections", [source, items], out)
     process = f.expr("Lambda", children=[f.expr("Arguments", children=[flow]), project], annotation=out)
     next(e for e in read["expressions"] if e["role"] == "olap_filter")["root"] = process
     return f.raw
@@ -103,6 +128,93 @@ class ContractTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             main(["verify", str(a), str(b), "--observation", str(a), "--solver", fixtures.SOLVER, *flags])
         return json.loads(out.getvalue() or err.getvalue())
+
+    def test_storage_json_reads_original_document_and_preserves_filter(self):
+        from rbo_verifier.ir import parse_snapshot
+        snapshot = parse_snapshot(lower(stored_json("$.a", second_path="$.b", filtered=True)))
+        scan, project, _ = snapshot.plan.nodes
+        self.assertEqual([c.source for c in scan.columns], ["k", "x"])
+        self.assertEqual(scan.predicate.kind, "gt")
+        self.assertEqual(scan.predicate.args[0].column, "1")
+        terms = {c.output: c.expression for c in project.columns}
+        self.assertEqual(terms["1"].column, "1")
+        self.assertEqual([(terms[n].args[0].column, terms[n].args[1].value) for n in ("0", "2")],
+                         [("0", "$.a"), ("0", "$.b")])
+
+    def test_storage_json_rejects_rebinding_and_type_drift(self):
+        for change in ("duplicate", "overwrite", "missing", "unknown", "wrong_source", "filter", "flow"):
+            raw = stored_json("$.a", second_path="$.b", filtered=True)
+            nodes = {n["id"]: n for n in raw["expressions"]}
+            def last(name):
+                return next(n for n in reversed(raw["expressions"]) if n["content_hex"] == fixtures.hx(name))
+            if change == "filter":
+                nodes[last("KqpOlapFilter")["children"][1]]["type"] = None
+            elif change == "flow":
+                last("KqpOlapProjections")["type"]["text"] = "Flow<Struct<'0':Utf8?>>"
+            elif change == "wrong_source":
+                nodes[last("KqpOlapJsonValue")["children"][0]]["content_hex"] = fixtures.hx("2")
+            elif change == "missing":
+                entries = nodes[last("KqpOlapProjections")["children"][1]]
+                entries["children"].pop()
+                entries["type"]["text"] = "Tuple<Utf8?>"
+            else:
+                target = {"duplicate": "0", "overwrite": "1", "unknown": "9"}[change]
+                nodes[last("KqpOlapProjection")["children"][1]]["content_hex"] = fixtures.hx(target)
+            with self.subTest(change=change), self.assertRaises(AdapterError):
+                lower(raw)
+
+    def test_json_double_cast_keeps_the_nullable_result_and_target_descriptor(self):
+        from rbo_verifier.ir import parse_snapshot
+        raw = project_json("$.a", stored_column=True, as_double=True)
+        term = parse_snapshot(lower(raw)).plan.nodes[1].columns[-1].expression
+        self.assertEqual((term.kind, term.result_type, term.nullable), ("opaque", "Double", True))
+        self.assertTrue(term.fingerprint.endswith("SafeCast.Utf8ToDouble"))
+        self.assertEqual(term.args[0].args[1].value, "$.a")
+        cast = next(n for n in raw["expressions"] if n["content_hex"] == fixtures.hx("SafeCast"))
+        cast["type"] = fixtures.data_type("Utf8", True)
+        with self.assertRaisesRegex(AdapterError, "target differs"):
+            lower(raw)
+
+    def test_ordered_storage_projection_keeps_the_key_and_checks_local_limit(self):
+        from rbo_verifier.ir import parse_snapshot
+
+        f = fixtures.Fixture()
+        raw = stored_json("$.a", second_path="$.b", filtered=True, fixture=f)
+        root, read = raw["operators"]
+        raw["catalog"]["tables"][0].update(primary_key=["x"], unique_keys=[dict(columns=["x"], nulls_distinct=False)])
+        read["fields"]["sort_direction"] = 1
+        columns = [dict(source=name, output=str(i)) for i, name in enumerate(("k", "x", "copy"))]
+        scan = dict(id="o2", op="scan", table="T", storage="column", native_olap_filter=True,
+                    native_sort_direction=1, columns=columns, predicate=None, pushed_limit=None)
+        order = [dict(column="1", ascending=True, nulls_first=True)]
+        def count(n):
+            return f.call("Uint64", [f.expr("Atom", str(n))], fixtures.data_type("Uint64"))
+        top = f.lambda_(lambda _: count(2), fixtures.data_type("Uint64"))
+        sort = f.op("o1", "TopSort", ["o2"], read["type"], dict(phase="Intermediate", order=order),
+                    [dict(role="limit", root=top)])
+        root["children"] = ["o1"]
+        sort["stage_id"] = read["stage_id"] = 5
+        raw.update(operators=[root, sort, read], stage_graph_present=True)
+        raw["stage_graph"]["stage_ids"] = [5]
+        stage = dict(id="s0", nodes=["o2", "o1", "o0"], inputs=[], source_storage="column",
+                     outputs=[dict(index=0, node="o0")])
+        raw["execution"] = {"reads": {"o2": scan}, "graph": {
+            "assumptions": [], "root_stage": "s0", "stages": [stage], "edges": []}}
+        def prefix(n):
+            next(r for r in read["expressions"] if r["role"] == "limit")["root"] = count(n)
+            scan["pushed_limit"] = {"kind": "literal", "type": "Uint64", "value": n}
+        prefix(2)
+        stored, project, top, _ = parse_snapshot(lower(raw)).plan.nodes
+        self.assertIsNone(stored.pushed_limit)
+        self.assertEqual(stored.predicate.kind, "gt")
+        self.assertEqual((project.input, top.input, top.limit.value), (stored.id, project.id, 2))
+        prefix(1)
+        with self.assertRaisesRegex(AdapterError, "smaller than"):
+            lower(raw)
+        prefix(2)
+        order[0]["column"] = "0"
+        with self.assertRaisesRegex(AdapterError, "complete required integer primary key"):
+            lower(raw)
 
     def test_contract_grammar_is_closed(self):
         for patch in (dict(name="Digest.IntHash64"), dict(name="Random"), dict(blocks=1), dict(extra=True),
@@ -288,7 +400,7 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(example["witness"]["T"][0], {"k": '{"item":10000000000}', "extra": 0})
         self.assertEqual(example["output_bags"]["after"], ["10000000000", "10000000001"])
         scan["pushed_limit"] = {"kind": "literal", "type": "Uint64", "value": 1}
-        with self.assertRaisesRegex(AdapterError, "unrestricted read"):
+        with self.assertRaisesRegex(AdapterError, "full or ordered read"):
             lower(raw)
         scan["pushed_limit"] = None
         scan["predicate_columns"][0]["source"] = "missing"

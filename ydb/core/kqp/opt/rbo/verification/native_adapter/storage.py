@@ -2,7 +2,10 @@
 
 import re
 
-from rbo_verifier.ir import Sort, _parse_expr, _total_probe_expression, expression_columns, plan_node_inputs
+from rbo_verifier.ir import (
+    NATIVE_UDF_FINGERPRINT_PREFIX, Project, Sort, _parse_expr, _total_probe_expression,
+    expression_columns, plan_node_inputs,
+)
 from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type
 from .archive import keys, require, uint, unhex
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
@@ -12,7 +15,7 @@ def check_ordered_reads(snapshot, directions):
     """Prove that the next local sort absorbs each ordered ColumnShard prefix."""
     graph = snapshot.stage_graph
     owners = {node: stage for stage in graph.stages for node in stage.nodes}
-    consumers = {node: [] for node in directions}
+    consumers = {node.id: [] for node in snapshot.plan.nodes}
     for node in snapshot.plan.nodes:
         for child in plan_node_inputs(node):
             if child in consumers:
@@ -30,13 +33,31 @@ def check_ordered_reads(snapshot, directions):
         scan = nodes[node_id]
         stage = owners[node_id]
         parents = consumers[node_id]
+        aliases = {c.output: c.source for c in scan.columns}
+        if len(parents) == 1 and isinstance(parents[0], Project):
+            # The typed JSON storage program is a row-preserving map.
+            # Only direct copies may supply the ordering key.
+            from .contracts import JSON_STORAGE
+            project = parents[0]
+            require(project.ordered and not project.logical_window and owners[project.id] is stage
+                    and all(out.node != project.id for out in stage.outputs),
+                    "ordered storage projection must be private to the source stage")
+            for c in project.columns:
+                term = c.expression
+                direct = term.kind == "column" and term.column == c.output
+                json = (term.kind == "opaque" and term.fingerprint == NATIVE_UDF_FINGERPRINT_PREFIX + JSON_STORAGE
+                        and len(term.args) == 2 and term.args[0].kind == "column" and term.args[1].kind == "literal")
+                require((direct or json) and not c.error_on_null and not c.require_total
+                        and c.require_at_most_one is None, "unexpected ordered storage expression")
+            aliases = {c.output: aliases[c.output] for c in project.columns
+                       if c.expression.kind == "column" and c.output in aliases}
+            parents = consumers[project.id]
         require(scan.storage == stage.source_storage == "column" and len(parents) == 1
                 and isinstance(parents[0], Sort) and owners[parents[0].id] is stage
                 and all(out.node != node_id for out in stage.outputs),
                 "ordered read requires a single direct task-local sort")
         sort = parents[0]
         table = tables[scan.table]
-        aliases = {c.output: c.source for c in scan.columns}
         key = table.primary_key
         columns = table.column_map()
         require(key and all(columns[k].type in INTEGER_TYPES and not columns[k].nullable for k in key)
@@ -391,8 +412,12 @@ def storage_range(reader, node, scan, table):
     return predicate(union, 0)
 
 
-def olap_json_projection(reader, root, schema):
-    """Recognize the unary typed ColumnShard projection, with no filter or limit."""
+def olap_json_projection(reader, node, root, schema, outputs):
+    """Validate the typed program against stored input fields and read outputs.
+
+    All expressions see the same input row, even when two projected values
+    read one document and one replaces the original field in the output.
+    """
     from .contracts import json_member
 
     nodes = reader.archive.expressions
@@ -412,36 +437,65 @@ def olap_json_projection(reader, root, schema):
             require(item["kind"] == 6 and item["text"] == "Utf8", "invalid optional projection item")
         return term["children"]
 
-    require(len(schema) == 1, "expected a single JSON input")
-    name, = schema
-    require(schema[name] == ("JsonDocument", True), "expected nullable stored JsonDocument")
-    input_type = (20, f"Flow<Struct<'{name}':JsonDocument?>>")
-    output_type = (20, f"Flow<Struct<'{name}':Utf8?>>")
-    check(root, "Lambda", 2, None, output_type)
+    def flow(fields):
+        require(all(k.isascii() and k.isdecimal() for k in fields), "invalid storage projection field")
+        entries = ",".join(f"'{k}':{name}{'?' if nullable else ''}"
+                           for k, (name, nullable) in sorted(fields.items()))
+        return 20, f"Flow<Struct<{entries}>>"
+
+    require(len(outputs) == len(set(outputs)) and set(schema) <= set(outputs),
+            "duplicate or missing storage projection output")
+    input_type = flow(schema)
     check(row["id"], "Argument", 0, None, input_type)
-    source, items = check(body, "Callable", 2, "KqpOlapProjections", output_type)
-    require(source == row["id"], "storage projection must use the unfiltered input")
-    item, = check(items, "List", 1, None, (2, "Tuple<Utf8?>"))
+    require(len(nodes[body]["children"]) == 2, "expected a projection input and list")
+    source, items = nodes[body]["children"]
+    count = len(nodes[items]["children"])
+    require(1 <= count <= len(outputs), "invalid storage projection count")
+    entries = check(items, "List", count, None, (2, "Tuple<" + ",".join(["Utf8?"] * count) + ">"))
     result = (8, "Optional<Utf8>")
-    call, out = check(item, "Callable", 2, "KqpOlapProjection", result)
-    field, path, desc = check(call, "Callable", 3, "KqpOlapJsonValue", result)
-    require(reader.atom(field) == name == reader.atom(out)
-            and reader.descriptor(desc, require_annotation=True) == ("Utf8", False),
-            "storage JSON column or result type differs")
-    document = Scalar({"kind": "column", "column": name}, *schema[name])
-    return name, json_member(document, reader.scalar(path, None, {}), storage=True)
+    values = {k: Scalar({"kind": "column", "column": k}, *signature) for k, signature in schema.items()}
+    targets = set()
+    for item in entries:
+        call, out = check(item, "Callable", 2, "KqpOlapProjection", result)
+        field, path, desc = check(call, "Callable", 3, "KqpOlapJsonValue", result)
+        column, target = reader.atom(field), reader.atom(out)
+        require(schema.get(column) == ("JsonDocument", True) and target not in targets
+                and (target == column or target not in schema)
+                and reader.descriptor(desc, require_annotation=True) == ("Utf8", False),
+                "storage JSON column or result type differs")
+        targets.add(target)
+        document = Scalar({"kind": "column", "column": column}, *schema[column])
+        values[target] = json_member(document, reader.scalar(path, None, {}), storage=True)
+    require(values.keys() == set(outputs), "storage program does not define the exact read outputs")
+    output_type = flow({k: v.signature for k, v in values.items()})
+    check(root, "Lambda", 2, None, output_type)
+    check(body, "Callable", 2, "KqpOlapProjections", output_type)
+    predicate = None if source == row["id"] else _olap_predicates(reader, node, schema, row, source, input_type)
+    return values, predicate
 
 
 def olap_filter(reader, node, schema):
     """Interpret the captured ColumnShard Boolean comparisons and scalar YQL kernels."""
     roles = reader.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
+    process, row, body = reader.lambda_body(roles["olap_filter"])
+    require(process["type"] is None and row["type"] is None, "unexpected OLAP flow signature")
+    return _olap_predicates(reader, node, schema, row, body, None)
+
+
+def _olap_predicates(reader, node, schema, row, body, flow_type):
     nodes = reader.archive.expressions
 
     def children(root, kind, name=None, arity=None, untyped=True):
         term = nodes[root]
         reader.safe(term)
+        if untyped:
+            expected = flow_type if name == "KqpOlapFilter" else (1, "Unit")
+            annotation = term["type"]
+            require((annotation is None if flow_type is None else
+                     annotation and (annotation["kind"], annotation["text"]) == expected),
+                    f"unexpected OLAP kernel annotation for {name or kind}")
         require(term["kind"] == kind and (name is None or unhex(term["content_hex"]) == name)
-                and (not untyped or term["type"] is None) and (arity is None or len(term["children"]) == arity),
+                and (arity is None or len(term["children"]) == arity),
                 f"unexpected OLAP kernel {name or kind}")
         return term["children"]
 
@@ -481,7 +535,7 @@ def olap_filter(reader, node, schema):
             column = reader.atom(root)
             require(column in schema, "unknown OLAP predicate column")
             return Scalar({"kind": "column", "column": column}, *schema[column])
-        allowed = INTEGER_TYPES | STRING_TYPES | {"Bool"}
+        allowed = INTEGER_TYPES | STRING_TYPES | {"Bool", *DATE_TIME_BOUNDS}
         require(term["kind"] == "Callable" and unhex(term["content_hex"]) in allowed, "expected OLAP scalar literal")
         scalar = reader.scalar(root, None, {})
         require(scalar.expression["kind"] == "literal" and not scalar.nullable, "expected OLAP scalar literal")
@@ -498,7 +552,7 @@ def olap_filter(reader, node, schema):
         else:
             require(name in operators, "unsupported OLAP binary predicate")
             left, right = operand(lhs), operand(rhs)
-            require((left.type == right.type and left.type in INTEGER_TYPES | STRING_TYPES | {"Bool"})
+            require((left.type == right.type and left.type in kernel_types)
                     or (left.type in INTEGER_TYPES and right.type in INTEGER_TYPES
                         and left.type.startswith("Uint") == right.type.startswith("Uint")), "unsupported OLAP comparison types")
             call = operators[name]
@@ -558,8 +612,6 @@ def olap_filter(reader, node, schema):
         require(total(predicate.expression), "unsupported scalar in OLAP filter kernel")
         return predicate.expression
 
-    process, row, body = reader.lambda_body(roles["olap_filter"])
-    require(process["type"] is None and row["type"] is None, "unexpected OLAP flow signature")
     predicates = []
     while body != row["id"]:
         require(len(predicates) < 64, "OLAP filter exceeds the kernel budget")

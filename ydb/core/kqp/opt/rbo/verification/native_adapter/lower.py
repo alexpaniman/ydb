@@ -334,7 +334,9 @@ class Lowerer:
                 require(self.descriptor(children[1], require_annotation=True) == annotated,
                         f"{name} target differs from its result")
             source = operand(children[0])
-            if name == "SafeCast" and annotated[0] in OPAQUE_INPUT_TYPES and annotated[1]:
+            if name == "SafeCast" and source.type == "Utf8" and annotated == ("Double", True):
+                result = total_call("builtin:SafeCast.Utf8ToDouble", [source], "Double?")
+            elif name == "SafeCast" and annotated[0] in OPAQUE_INPUT_TYPES and annotated[1]:
                 require(source.signature == ("String", False) and source.expression["kind"] == "literal"
                         and len(source.expression["value"].encode("utf-8")) <= 4096, "expected a short source literal")
                 result = total_call("builtin:SafeCast." + annotated[0], [source], annotated[0] + "?")
@@ -809,39 +811,40 @@ class Lowerer:
         return node_id
 
     def json_read(self, node_id, semantic, schema, projection):
-        """Split the stored document and computed string at the read boundary."""
-        name, value = projection
-        if semantic.get("predicate_columns"):
-            # The exporter reserves hidden columns for every OLAP program.
-            # This single projection keeps every row. Retain the bindings
-            # so scan validation still checks their catalog identities.
-            semantic = {**semantic, "predicate": {"kind": "literal", "type": "Bool", "value": True}}
-        scan = self.internal_node(semantic, schema)
+        """Only stored fields enter the scan. The program supplies the remaining outputs."""
+        values, predicate = projection
+        if predicate is None and semantic.get("predicate_columns"):
+            # Retain reserved bindings so scan validation checks their catalog identities.
+            predicate = {"kind": "literal", "type": "Bool", "value": True}
+        columns = [c for c in semantic["columns"] if c["output"] in schema]
+        scan = self.internal_node({**semantic, "columns": columns, "predicate": predicate}, schema)
         if self.execution is not None:
             self.stage_expansions[node_id] = [scan]
+            if node_id in self.read_directions:
+                self.read_directions[scan] = self.read_directions.pop(node_id)
         project = {"id": node_id, "op": "project", "input": scan, "ordered": True,
-                   "columns": [{"output": name, "expression": value.expression}]}
-        return project, {name: value.signature}
+                   "columns": [{"output": name, "expression": value.expression} for name, value in values.items()]}
+        return project, {name: value.signature for name, value in values.items()}
 
     def routed_olap(self, node, semantic, schema, direction):
         """An OLAP program can filter input rows or project a storage value."""
         roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
         projection = None
-        if len(semantic["columns"]) == 1 and roles["olap_filter"] is not None:
+        if roles["olap_filter"] is not None:
             # The physical Read annotation is the output. The input
             # signature must come from the captured storage catalog.
-            field, = semantic["columns"]
             table = self.tables.get(semantic["table"])
             require(table is not None, "read table absent from catalog")
-            source = {field["output"]: (c["type"], c["nullable"]) for c in table["columns"]
-                      if c["name"] == field["source"]}
-            if source.get(field["output"]) == ("JsonDocument", True):
-                projection = olap_json_projection(self, roles["olap_filter"], source)
+            catalog = {c["name"]: (c["type"], c["nullable"]) for c in table["columns"]}
+            source = {c["output"]: catalog[c["source"]] for c in semantic["columns"] if c["source"] in catalog}
+            outputs = [c["output"] for c in semantic["columns"]]
+            projection = olap_json_projection(self, node, roles["olap_filter"], source, outputs)
+            require(projection is not None or len(source) == len(outputs), "unbound storage read output")
         if projection is not None:
-            require(not direction and not node["fields"]["has_range_info"] and "native_range" not in semantic
-                    and semantic.get("predicate") is None and semantic["pushed_limit"] is None
-                    and all(roles[k] is None for k in ("limit", "ranges", "literal_range")),
-                    "storage JSON projection needs an unrestricted read")
+            require(not node["fields"]["has_range_info"] and "native_range" not in semantic
+                    and semantic.get("predicate") is None and roles["ranges"] is None and roles["literal_range"] is None
+                    and (direction or (roles["limit"] is None and semantic["pushed_limit"] is None)),
+                    "storage JSON projection requires a full or ordered read")
             return self.json_read(node["id"], semantic, source, projection)
         predicate = olap_filter(self, node, schema)
         residual = semantic.get("predicate")
@@ -943,16 +946,21 @@ class Lowerer:
             catalog_columns = {column["name"]: column for column in table["columns"]}
             columns = []
             schema = {}
+            unbound = set()
             for item in array(fields["columns"]):
                 keys(item, {"id", "column_hex"})
                 name = unhex(item["column_hex"])
-                require(item["id"] in self.archive.registry and item["id"] not in schema, "invalid read IU")
-                require(name in catalog_columns, "read column absent from catalog")
+                require(item["id"] in self.archive.registry and item["id"] not in schema
+                        and item["id"] not in unbound, "invalid read IU")
                 require(self.archive.registry[item["id"]]["column_hex"] == item["column_hex"], "read registry column differs")
+                columns.append({"source": name, "output": item["id"]})
+                if name not in catalog_columns:
+                    require(filtered and not ranged, "read column absent from catalog")
+                    unbound.add(item["id"])
+                    continue
                 column = catalog_columns[name]
                 require(supported_type(column["type"]) and type(column["nullable"]) is bool, "unreviewed read column type")
                 schema[item["id"]] = column["type"], column["nullable"]
-                columns.append({"source": name, "output": item["id"]})
             first = {}
             for item in columns:
                 first.setdefault(item["source"], item["output"])
@@ -968,7 +976,10 @@ class Lowerer:
                         semantic["predicate_columns"] = hidden
                     predicates.append(storage_range(self, node, semantic, table))
                 root = roles["olap_filter"]
-                projection = olap_json_projection(self, root, schema) if root is not None and not ranged else None
+                projection = None
+                if root is not None and not ranged:
+                    projection = olap_json_projection(self, node, root, schema, [c["output"] for c in columns])
+                require(projection is not None or not unbound, "unbound storage read output")
                 if projection is not None:
                     semantic, schema = self.json_read(node_id, semantic, schema, projection)
                 elif root is not None:

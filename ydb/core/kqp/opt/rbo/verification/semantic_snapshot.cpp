@@ -12937,7 +12937,8 @@ private:
                 if (read.Limit && !StageGraphPresent) {
                     Unsupported("Read pushed limit requires a StageGraph source boundary");
                 }
-                if (SnapshotReadColumns(read, Root.PlanProps.InfoUnitRegistry).size() != outputIUs.size()) {
+                const auto& readColumns = SnapshotReadColumns(read, Root.PlanProps.InfoUnitRegistry);
+                if (readColumns.size() != outputIUs.size()) {
                     Unsupported("Read has an empty or inconsistent column mapping");
                 }
                 // COUNT(*) may prune every payload column. The scan still
@@ -12966,25 +12967,33 @@ private:
                 THashSet<TString> outputs;
                 TOlapColumnMap olapColumns;
                 auto columns = JsonArray();
-                for (size_t index = 0; index < SnapshotReadColumns(read, Root.PlanProps.InfoUnitRegistry).size(); ++index) {
+                for (size_t index = 0; index < readColumns.size(); ++index) {
                     const TString output = outputIUs[index].GetFullName();
-                    const auto* catalogColumn =
-                        catalogColumns.FindPtr(SnapshotReadColumns(read, Root.PlanProps.InfoUnitRegistry)[index]);
-                    if (!catalogColumn ||
-                        !sources.insert(SnapshotReadColumns(read, Root.PlanProps.InfoUnitRegistry)[index]).second || output.empty() ||
-                        !outputs.insert(output).second)
-                    {
+                    const auto& name = readColumns[index];
+                    if (name.empty() || !sources.insert(name).second || output.empty() || !outputs.insert(output).second) {
                         Unsupported(TStringBuilder() << "Invalid Read column mapping for " << table.Path);
+                    }
+                    auto column = JsonMap();
+                    column["source"] = name;
+                    column["output"] = output;
+                    columns.AppendValue(std::move(column));
+                    const auto* catalogColumn = catalogColumns.FindPtr(name);
+                    if (!catalogColumn) {
+                        // Only the native archive retains the typed program.
+                        // Let the offline reader prove that it defines this
+                        // output. Never bind a computed field as stored data.
+                        if (!deferred || !read.OlapFilterLambda || read.RangeInfo || read.Limit) {
+                            Unsupported(TStringBuilder() << "Invalid Read column mapping for " << table.Path);
+                        }
+                        deferred->OlapFilter = true;
+                        continue;
                     }
                     const TOlapColumn olapColumn{
                         output,
                         (*catalogColumn)->Type,
                         (*catalogColumn)->Nullable,
                     };
-                    AddOlapColumnReference(
-                        olapColumns,
-                        SnapshotReadColumns(read, Root.PlanProps.InfoUnitRegistry)[index],
-                        olapColumn);
+                    AddOlapColumnReference(olapColumns, name, olapColumn);
                     AddOlapColumnReference(
                         olapColumns,
                         outputIUs[index].GetFullName(),
@@ -12993,10 +13002,6 @@ private:
                         olapColumns,
                         outputIUs[index].GetColumnName(),
                         olapColumn);
-                    auto column = JsonMap();
-                    column["source"] = SnapshotReadColumns(read, Root.PlanProps.InfoUnitRegistry)[index];
-                    column["output"] = output;
-                    columns.AppendValue(std::move(column));
                 }
                 auto predicateColumns = JsonArray();
                 if (read.RangeInfo || read.OlapFilterLambda) {
@@ -13030,11 +13035,9 @@ private:
                     node["storage"] = SourceStorage(read.StorageType);
                 }
                 node["columns"] = std::move(columns);
-                node["predicate"] = ExportReadPredicate(
-                    read,
-                    **catalogTable,
-                    olapColumns,
-                    deferred);
+                node["predicate"] = deferred && deferred->OlapFilter
+                    ? NJson::TJsonValue(NJson::JSON_NULL)
+                    : ExportReadPredicate(read, **catalogTable, olapColumns, deferred);
                 node["pushed_limit"] = read.Limit
                     ? Uint64LiteralExpr(*read.Limit, "Read pushed limit")
                     : NJson::TJsonValue(NJson::JSON_NULL);
