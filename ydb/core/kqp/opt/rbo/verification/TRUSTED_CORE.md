@@ -1406,6 +1406,31 @@ the final observation. [Implementation](rbo_verifier/group_cardinality.py)
 
 ### Scalar timing and complete results
 
+For a physical endpoint the [broadcast check](rbo_verifier/physical_scalar.py)
+can establish **required** evaluation of a particular checked value.
+The [native adapter](native_adapter/lower.py) retains the captured
+`use_block_hash_join` selection in memory. Semantic v1 JSON lacks this
+evidence. The proof checks a keyed left join, with a Map input on the
+left and a Broadcast on the right, at a buffered result. Only direct
+copies and an optional column comparison may follow the join. A limit,
+a dead checked column or a different route prevents this inference.
+
+1. [Stage assignment](../rules/assign_stages.cpp) gives this keyed
+   Map/Broadcast pair to MapJoin. The [join builder](../physical_conversion/kqp_rbo_physical_join_builder.cpp)
+   selects the block implementation with a right build. ReverseBlockJoin
+   uses a different route. The [default build side](../../../../../library/yql/dq/comp_nodes/dq_block_hash_join_settings.h)
+   is right.
+2. The [block join](../../../../../library/yql/dq/comp_nodes/dq_block_hash_join.cpp)
+   uses [THybridHashJoin](../../../../../library/yql/dq/comp_nodes/dq_join_common.h).
+   On the first fetch it enters `FetchingBuild`. It must reach the end of
+   that stream before probing. An empty probe cannot suppress a checked
+   value sent by the build stage.
+3. [Projection evaluation](rbo_verifier/relation.py) tests the required
+   Uint64 count on each present routed input in its own outcome. A count
+   above one contributes a query error. Every other guard retains its own
+   totality obligation. The buffered comparison includes errors from all
+   result slots. The diagnostic search can still inspect the guard itself.
+
 For logical pairs, [the ordinary verifier](rbo_verifier/verify.py)
 recognizes a checked COUNT/MIN lookup on the right of a left join when
 a filter compares its value to a required left column. Between that

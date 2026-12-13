@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 from . import decimal
+from .physical_scalar import broadcast_guard
 from .ir import (
     Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, OuterBind, PlanNode, Project,
     PointLookup, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_PARTITION_KINDS, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
@@ -68,6 +69,11 @@ class ProjectEffects:
     require_totality: bool
     null_error_sources: tuple[str, ...]
     checked_concats: tuple[Expr, ...]
+    demanded_count: str | None = None
+
+    @property
+    def has_errors(self) -> bool:
+        return bool(self.null_error_sources or self.checked_concats or self.demanded_count is not None)
 
     def preserves_input_order(self, node: Project) -> bool:
         # Rank and ROWS select an internal visitation order. Neither that
@@ -125,7 +131,9 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
         for child in plan_node_inputs(parent):
             parents[child].add(parent.id)
     frozen_parents = {node_id: frozenset(items) for node_id, items in parents.items()}
-    effects = {node.id: _project_effects(node) for node in snapshot.plan.nodes if isinstance(node, Project)}
+    demanded = broadcast_guard(snapshot, nodes)
+    effects = {node.id: _project_effects(node, demanded=node.id == demanded)
+               for node in snapshot.plan.nodes if isinstance(node, Project)}
     _reject_correlated_limit_fanout(snapshot, nodes, frozen_parents, effects)
     producers, consumers = _decimal_sum_state_lineages(snapshot, nodes, frozen_parents)
 
@@ -184,15 +192,19 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
     )
 
 
-def _project_effects(node: Project) -> ProjectEffects:
+def _project_effects(node: Project, *, demanded=False) -> ProjectEffects:
     expressions = tuple(column.expression for column in node.columns)
+    counts = tuple(c.require_at_most_one for c in node.columns if c.require_at_most_one is not None)
+    if demanded:
+        assert len(counts) == 1 and not any(c.require_total for c in node.columns)
     return ProjectEffects(
         tuple(_partition_windows(expressions)),
         tuple(expression for expression in expressions if expression.kind in WINDOW_RANKING_KINDS),
         tuple(expression for expression in expressions if expression.kind in WINDOW_ROWS_KINDS),
-        any(column.require_total or column.require_at_most_one is not None for column in node.columns),
+        (bool(counts) and not demanded) or any(c.require_total for c in node.columns),
         tuple(column.expression.column for column in node.columns if column.error_on_null),
         tuple(expression for expression in expressions if expression.kind == "checked_concat"),
+        counts[0] if demanded else None,
     )
 
 

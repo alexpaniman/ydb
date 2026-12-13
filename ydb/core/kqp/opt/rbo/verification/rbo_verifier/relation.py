@@ -898,6 +898,10 @@ class Evaluator:
             def project_error(relation: Relation) -> smt.Term:
                 return smt.or_(
                     *(
+                        smt.and_(row.present, smt.lt(smt.ONE, row.values[effects.demanded_count].value))
+                        for row in relation.rows if effects.demanded_count is not None
+                    ),
+                    *(
                         smt.and_(
                             row.present,
                             row.values[source].is_null,
@@ -959,7 +963,7 @@ class Evaluator:
                                 source_outcome.error,
                                 (
                                     smt.FALSE
-                                    if not effects.null_error_sources and not effects.checked_concats
+                                    if not effects.has_errors
                                     else project_error(windowed)
                                 ),
                             ),
@@ -978,7 +982,7 @@ class Evaluator:
                 project,
                 local_error=(
                     None
-                    if not effects.null_error_sources and not effects.checked_concats
+                    if not effects.has_errors
                     else project_error
                 ),
             )

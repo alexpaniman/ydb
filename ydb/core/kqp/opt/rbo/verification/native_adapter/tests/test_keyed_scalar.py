@@ -18,7 +18,7 @@ from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, OuterBind, Plan, Project, Projection,
     NativeContextBoundary, RequiredGroupBound, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder,
-    SubplanOutput, Table,
+    Stage, StageEdge, StageGraph, StageOutput, SubplanOutput, Table,
 )
 from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
 from rbo_verifier.relation import Database
@@ -119,6 +119,76 @@ def copy_before_filter(snapshot):
     *inputs, test = snapshot.plan.nodes
     copied = Project("copy", test.input, tuple(Projection(k, col(k)) for k in ("z", "s", "p")), False)
     return replace(snapshot, plan=replace(snapshot.plan, nodes=(*inputs, copied, replace(test, input=copied.id))))
+
+
+def physical_lookup(*, output=False, block=True, broadcast=True):
+    """Split the lookup across two tasks, then broadcast each checked group."""
+    initial, final = pair(domain=False, output=output)
+    probe, lookup, body, marked, group, checked, join, use = final.plan.nodes
+    partial = replace(group, id="partial", phase="intermediate",
+                      aggregates=tuple(replace(t, output=t.output + "1") for t in group.aggregates))
+    group = replace(group, input=partial.id, phase="final", aggregates=(
+        replace(group.aggregates[0], input="n1", function="sum"),
+        replace(group.aggregates[1], input="m1")))
+    root = use if output else Project("out", use.id, (Projection("p", col("p")),), False)
+    last = (join, use) if output else (join, use, root)
+    stages = (
+        Stage("left", ("probe",), (), (StageOutput(0, "probe"),), "column"),
+        Stage("right", ("lookup", "body", "marked", "partial"), (), (StageOutput(0, "partial"),), "column"),
+        Stage("groups", ("group", "checked"), ("partial",), (StageOutput(0, "checked"),), None),
+        Stage("root", tuple(n.id for n in last), ("probe", "checked"), (StageOutput(0, root.id),), None),
+    )
+    edges = (
+        StageEdge("g", "right", "groups", 0, 0, 0, "hash_shuffle", ("k",), "HashV2", False),
+        StageEdge("a", "left", "root", 0, 0, 0, "map") if broadcast else
+        StageEdge("a", "left", "root", 0, 0, 0, "hash_shuffle", ("p",), "HashV2", False),
+        StageEdge("b", "groups", "root", 0, 0, 1, "broadcast") if broadcast else
+        StageEdge("b", "groups", "root", 0, 0, 1, "hash_shuffle", ("k",), "HashV2", False),
+    )
+    graph = StageGraph("root", stages, edges, frozenset({"attach"}) if block else frozenset())
+    plan = replace(final.plan, nodes=(probe, lookup, body, marked, partial, group, checked, *last), root=root.id)
+    return initial, replace(final, plan=plan, stage_graph=graph)
+
+
+@unittest.skipUnless(SOLVER, "requires Z3")
+class BroadcastScalarTest(unittest.TestCase):
+    def test_build_must_finish_even_on_an_empty_probe(self):
+        from rbo_verifier.bounds import TableRowBounds
+        from rbo_verifier.bundle import build_bundle_problem, build_scalar_guard_search
+
+        for output in (True, False):
+            a, b = physical_lookup(output=output)
+            bound = TableRowBounds(2, {"P": 0})
+            result = verify.solve(verify.build_problem(a, b, bound, 5000), SOLVER, bound, 5000)
+            self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "after"))
+            self.assertFalse(result.witness["P"])
+            x, y = result.witness["T"]
+            self.assertEqual(x["k"], y["k"])
+            bundle = build_bundle_problem(((a, b),), bound, 5000, use_physical_congruence=True)
+            self.assertEqual(verify.solve(bundle, SOLVER, bound, 5000).status, "COUNTEREXAMPLE")
+            search = build_scalar_guard_search(((a, b),), bound, 5000)
+            q, = verify.query_diagnostic_obligations(search, (search.semantic_mismatch,), SOLVER, 5000)
+            self.assertEqual(q.status, "sat")
+            safe = TableRowBounds(2, {"T": 1})
+            proof = verify.solve(verify.build_problem(a, b, safe, 5000), SOLVER, safe, 5000)
+            self.assertEqual(proof.status, "VERIFIED_BOUNDED")
+
+    def test_demand_needs_the_build_implementation_and_route(self):
+        from rbo_verifier.bounds import TableRowBounds
+
+        for options in ({"block": False}, {"broadcast": False}):
+            a, b = physical_lookup(**options)
+            bound = TableRowBounds(2, {"P": 0})
+            check = verify.solve(verify.build_problem(a, b, bound, 5000), SOLVER, bound, 5000)
+            self.assertEqual(check.status, "UNKNOWN")
+            self.assertIn("scalar subquery cardinality", check.reason)
+
+    def test_a_dead_checked_column_is_not_evidence_of_an_error(self):
+        from rbo_verifier.physical_scalar import broadcast_guard
+
+        _, plan = physical_lookup(output=True)
+        other = change(plan, "use", columns=(Projection("answer", col("p")),))
+        self.assertIsNone(broadcast_guard(other, other.plan.node_map()))
 
 
 class AssignedScalarTests(unittest.TestCase):
