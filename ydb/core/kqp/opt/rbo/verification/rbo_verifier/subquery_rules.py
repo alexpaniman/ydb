@@ -4,6 +4,7 @@ These functions check local conditions on order, invocation fields and
 empty groups. The caller must still check the full transformed plans.
 """
 
+from collections import Counter
 from dataclasses import replace
 from itertools import count
 
@@ -12,10 +13,63 @@ from .ir import (
     Aggregate, Expr, Filter, Join, LateralApply, Limit, Project, Projection, Sort, UnionAll,
     _total_probe_expression, plan_node_inputs,
 )
+from .types import BOOL, INTEGER_TYPES, STRING_TYPES
 
 
 def copy_column(name, source):
     return Projection(name, Expr("column", column=source))
+
+
+def _keeps_partition_match(predicate, window, keys):
+    """A positive ROW_NUMBER prefix keeps a witness from every partition."""
+    if not isinstance(window, Project) or not window.logical_window:
+        return False
+    if predicate.kind != "lte":
+        return False
+    index, count = predicate.args
+    if (index.kind != "column" or count.kind != "literal" or count.result_type != "Uint64"
+            or count.value <= 0):
+        return False
+    expressions = {c.output: c.expression for c in window.columns}
+    rank = expressions[index.column]
+    return (rank.kind == "window_row_number" and all(
+        expressions[k].kind == "column" and expressions[k].column in (rank.partition_by or ()) for k in keys))
+
+
+def simplify_probe_inputs(snapshot, schemas):
+    """Remove private reductions that preserve the set of probe keys.
+
+    Only the match is observable on the tested side of a semi/anti join.
+    Keep the Window itself so its inputs, capacity and any guards still
+    have to pass the usual proof. Never move a residual join predicate.
+    """
+    plan = snapshot.plan
+    if plan.subplans or snapshot.stage_graph:
+        return None
+    nodes = plan.node_map()
+    uses = Counter(child for n in plan.nodes for child in plan_node_inputs(n))
+    true = Expr("literal", result_type=BOOL, nullable=False, value=True)
+    replacements = {}
+    for join in plan.nodes:
+        if not isinstance(join, Join) or join.predicate != true:
+            continue
+        if join.kind in {"left_semi", "left_anti"}:
+            probe, keys = nodes[join.right], {k.right for k in join.keys}
+        elif join.kind in {"right_semi", "right_anti"}:
+            probe, keys = nodes[join.left], {k.left for k in join.keys}
+        else:
+            continue
+        if uses[probe.id] != 1 or any(schemas[probe.id][k].type not in INTEGER_TYPES | STRING_TYPES | {BOOL} for k in keys):
+            continue
+        if (isinstance(probe, Aggregate) and probe.phase == "undefined" and probe.keys
+                and not probe.aggregates and not probe.distinct_all):
+            copies = tuple(copy_column(k, k) for k in probe.keys)
+            replacements[probe.id] = Project(probe.id, probe.input, copies, False)
+        elif isinstance(probe, Filter) and _keeps_partition_match(probe.predicate, nodes[probe.input], keys):
+            replacements[probe.id] = replace(probe, predicate=true)
+    if not replacements:
+        return None
+    return replace(snapshot, plan=replace(plan, nodes=tuple(replacements.get(n.id, n) for n in plan.nodes)))
 
 
 def projection_chain(nodes, node):

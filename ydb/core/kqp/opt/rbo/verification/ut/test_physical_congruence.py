@@ -13,7 +13,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, EmptySource, Expr, Filter,
     InSubplan, Join, JoinKey, Limit, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot,
     SnapshotError, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, SubplanOutput, Table, UnionAll,
-    UnionInput, UniqueKey, parse_snapshot,
+    UnionInput, UniqueKey, WINDOW_RANK_FRAME, parse_snapshot,
 )
 from .test_join import SOLVER, _snapshot
 from .test_logical_congruence import split_distinct_pair
@@ -115,6 +115,33 @@ def joined(kind, routes, hash_functions=("HashV1", "HashV1")):
                             use_spilling=False if route == "hash_shuffle" else None)
                   for i, (source, field, route) in enumerate(zip(("a", "b"), ("L.k", "R.k"), routes)))
     return logical, replace(logical, stage_graph=StageGraph("root", stages, edges))
+
+
+def reduced_probe(kind, *, numbered=False, partition=("R.k",), count=1):
+    """Reduce only the right input before the final join."""
+    before = replace(_snapshot(kind, unique=False), unordered_result=True)
+    left, right, join = before.plan.nodes
+    if numbered:
+        rank = Expr("window_row_number", result_type="Uint64", nullable=False, partition_by=partition,
+                    order_by=(SortOrder("R.k", True, True),), window_name="w", execution_order=0,
+                    window_frame=WINDOW_RANK_FRAME)
+        columns = (Projection("R.k", Expr("column", column="R.k")), Projection("pos", rank))
+        window = Project("numbered", right.id, columns, False, logical_window=True)
+        prefix = Expr("literal", result_type="Uint64", nullable=False, value=count)
+        selected = Filter("selected", window.id, Expr("lte", (Expr("column", column="pos"), prefix)))
+        local, reduced = (), (window, selected)
+    else:
+        part = Aggregate("part", right.id, ("R.k",), (), "intermediate", False)
+        local, reduced = (part,), (replace(part, id="keys", input=part.id, phase="final"),)
+    source = (right, *local)
+    stages = (stage("a", [left.id], storage="column"), stage("b", [n.id for n in source], storage="column"),
+              stage("reduce", [n.id for n in reduced], [source[-1].id]),
+              stage("root", [join.id], [left.id, reduced[-1].id]))
+    routes = (("b", "reduce", 0), ("a", "root", 0), ("reduce", "root", 1))
+    edges = tuple(StageEdge(f"edge{i}", src, dst, 0, 0, pos, "union_all", parallel=False)
+                  for i, (src, dst, pos) in enumerate(routes))
+    nodes = (left, *source, *reduced, replace(join, right=reduced[-1].id))
+    return before, replace(before, plan=replace(before.plan, nodes=nodes), stage_graph=StageGraph("root", stages, edges))
 
 
 def aggregate_pair(final_function="sum", missing=False):
@@ -868,6 +895,17 @@ class EndpointCongruenceTest(unittest.TestCase):
                 self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 1000), expected)
                 problem = verify.build_problem(before, after, 1, 4000)
                 self.assertEqual(verify.solve(problem, SOLVER, 1, 4000).status, "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
+
+    def test_semijoin_needs_a_representative_for_every_probe_key(self):
+        for numbered in (False, True):
+            for kind in ("left_semi", "left_anti", "inner"):
+                with self.subTest(kind=kind, numbered=numbered):
+                    pair = reduced_probe(kind, numbered=numbered)
+                    safe = kind != "inner"
+                    self.assertEqual(physical_congruence.proves_endpoint(*map(ValidatedPlan, pair), 10**18), safe)
+                    self.compare(pair, "VERIFIED_BOUNDED" if safe else "COUNTEREXAMPLE", proved=safe)
+        for change in ({"count": 0}, {"partition": ()}):
+            self.compare(reduced_probe("left_semi", numbered=True, **change), "COUNTEREXAMPLE", proved=False)
 
     def test_rank_requires_the_entire_partition_on_one_task(self):
         shuffle = {"kind": "hash_shuffle", "keys": ["id"], "hash_function": "HashV2", "use_spilling": False}

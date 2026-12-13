@@ -7,6 +7,7 @@ from .aggregate_inputs import fold_argument_deduplication
 from .analysis import ValidatedPlan, _order_insensitive_limits, _project_effects, analyze_validated
 from .bounds import table_rows
 from .subquery_congruence import subquery_observation
+from .subquery_rules import simplify_probe_inputs
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
@@ -1616,6 +1617,17 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact
         proved = "bag"
     if proved is None and before.snapshot.plan.subplans:
         proved = subquery_observation(before, candidate, schemas, row_bound)
+    if proved is None:
+        reduced = simplify_probe_inputs(candidate, schemas)
+        if reduced is not None:
+            try:
+                reduced_schemas = ValidatedPlan(reduced).schemas
+            except SnapshotError:
+                return False
+            proved = proven_observation(before.snapshot, reduced, before_evaluation=True, row_bound=row_bound,
+                                        schemas=(before.schemas, reduced_schemas), preserve_scan_order=False)
+            if proved is None and before.snapshot.plan.subplans:
+                proved = subquery_observation(before, reduced, reduced_schemas, row_bound)
     if proved is None and any(_project_effects(n).partition_windows for n in before.snapshot.plan.nodes
                               if isinstance(n, Project)):
         window = _window_endpoint(candidate, schemas, row_bound)
