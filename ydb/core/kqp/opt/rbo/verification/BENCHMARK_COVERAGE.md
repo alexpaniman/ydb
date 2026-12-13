@@ -26,14 +26,18 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `cb3ba8e9e7c` reproduced all 886 frozen two-row
-JSON verdicts in 59.3 seconds with 18 workers. The executable ran outside
+The standalone binary at `5c3bf518d85` reproduced all 886 frozen two-row
+JSON verdicts in 63.2 seconds with 18 workers. The executable ran outside
 the source tree with `PYTHONPATH` unset. The full 4,302-comparison replay
 gave 4,152 proofs, nine counterexample results and 141 unknowns. The same
 three counterexamples appear at three bounds. All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
-All 3,343 comparisons in the four suites below matched `1c095d8800a` at
+All 3,343 comparisons in the four suites below matched `ad44da8d2d6` at
 both bounds. The 2,304 generated results also matched at two rows.
+The [additional physical endpoints](#additional-physical-endpoints)
+include cases where a captured join determines when a scalar must run.
+The offline verifier source SHA-256 for this replay was
+`5bc5e4f53feae0040e0768e27ff2c4412abbfb61148324bbe38a92c3c9b9125e`.
 
 On `1c095d8800a` against `a70f308cafd`, only JsonValueDistinct 01 event 8 changed in
 the four suites below. It now identifies the missing equality between
@@ -661,6 +665,72 @@ legacy returned an empty result and new RBO raised a scalar cardinality
 error on all 96 empty-probe examples and all 43 additional filtered
 examples. These executions compare complete optimizer modes. They
 cannot identify which intermediate rewrite caused the difference.
+
+### Additional physical endpoints
+
+The Initial-to-Final audit at `5c3bf518d85` used the standalone verifier,
+Z3 4.16.0 and two modeled tasks. These comparisons are separate from
+the frozen rule and benchmark counts. Each row bound ran independently.
+
+| Input set | Maximum rows per table | Proved | Counterexample | Unknown | Unsupported |
+|---|---:|---:|---:|---:|---:|
+| Generated scalar lookups | 2 | 288 | 96 | 0 | 0 |
+| Generated scalar lookups | 10¹⁸ | 288 | 96 | 0 | 0 |
+| Four additional suites | 2 | 203 | 3 | 7 | 0 |
+| Four additional suites | 10¹⁸ | 178 | 3 | 9 | 23 |
+
+All 384 scalar queries come from the `scalar` family of
+[generate_rules.py](tools/generate_rules.py). The exporter SHA-256 was
+`bf606c2efb75c3fd0b9cc10fc0c7eec965cf70ac7e43286ed9963d12e6ccc80b`.
+All 256 ordered lookups with LIMIT and all 32 unique-key lookups proved
+at both bounds. As a control, reversing the ordering in just the physical
+Window changed the two-row verdict to a counterexample in 120 of 256
+copies. The other 136 had a unique key (64), only NULL payloads (48),
+a comparison against NULL (18) or a NULL probe key (6).
+
+The 96 remaining queries exhibit the [same scalar timing issue](#diagnosing-scalar-cardinality-gaps).
+For each one, the logical scalar need never be called on an empty probe.
+The physical block join reads the checked broadcast build and encounters
+two rows for the same key. At 10¹⁸ the report records `witness_row_bound: 2`.
+Evidence about the physical endpoints leaves the intermediate logical rule verdicts unchanged.
+
+To reproduce the generated cases, set `work` to a new directory and
+`solver` to an existing Z3 executable. Run once from the verifier directory.
+
+```bash
+python3 -m tools.generate_rules "$work/inputs"
+mkdir "$work/scalars"
+cp "$work"/inputs/queries/*-scalar-*.sql "$work/scalars/"
+prefix_capture/bin/kqp_rbo_prefix_capture --schema "$work/inputs/schema.sql" \
+  --query-dir "$work/scalars" --query-mode generic --native-structure \
+  --rbo-final --rbo-transformation-prefix-output "$work/final"
+```
+
+Subsequent checks use the saved files offline. This example restricts
+the probe to zero rows. The expected counterexample exits with status 1.
+
+```bash
+bin/kqp_rbo_verify --native-endpoint --capture "$work/final/00-scalar-13.sql/attempt.json" \
+  --rows 1000000000000000000 --table-rows /Root/lhs=0 --solver "$solver"
+```
+
+The [four suites](#offline-rule-coverage) contributed 211 single-root
+Initial/Final archive pairs and two complete multi-result Final captures.
+Each check had a 90-second solver budget. Decorrelation 67, 68 and 69
+also showed the broadcast error with an empty probe. In 68 the two
+matching rows have distinct values of `t2.c`, so both survive grouping.
+At two rows, `--max-key-rows /Root/t2:b=1` proved all three.
+At 10¹⁸ this restriction proved 67 and 69. The grouped version still
+exceeded the construction limit.
+
+At two rows, Aggregation 57 and 58, Decorrelation 62 and
+SubqueryInProjection 06 reached the solver deadline. Aggregation 63
+has a possible NULL unwrap, Decorrelation 66 has an unproven scalar
+check on a keyless join, and JsonValueDistinct 01 needs the storage
+accessor. At 10¹⁸, 23 models exceeded the row construction limit.
+The nine unknowns concern rounding in seven reductions, Decorrelation
+66 and [shared visit order for SOME](TRUSTED_CORE.md) in Aggregation 07.
+The last case includes a separate proof with a two-row table cap.
 
 ## V2.1 verifier results
 
