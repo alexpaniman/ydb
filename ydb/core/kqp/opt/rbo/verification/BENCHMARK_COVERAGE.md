@@ -26,9 +26,9 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `d3c0879ab37` reproduced all 886 frozen two-row
+The standalone binary at `7fa1e036680` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 69.72 seconds alongside other suites. Of the 886
+It took 94.34 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns. All 141 now have at least one
@@ -40,11 +40,13 @@ filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
-and 2,304 generated checks at two rows gives 13,302 verdicts. Against
-`0af98618518` every existing field matched. The two JsonValueDistinct 01
-reports gained a [conditional counterexample](#checking-json-storage-projections).
+and 2,304 generated checks at two rows gives 13,302 verdicts. Every verdict
+field matched `d3c0879ab37`. All 1,891 tests across 74 modules passed with
+Z3 enabled. A [separate Decimal AVG check](#explicit-decimal-averages)
+measures solver performance on the original plans.
 Of the 257 `UNKNOWN` results across all suites, 255 have replayable
-restricted proofs and two have this conditional example.
+restricted proofs and two JsonValueDistinct 01 results have a
+[conditional counterexample](#checking-json-storage-projections).
 The [reverse comparisons](#checking-both-rewrite-directions)
 exercise the same proof rules with the plans exchanged. Both bounds for Decorrelation 68
 events 7 and 14 retain
@@ -104,7 +106,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`b9c80d16605863ed80ef0883942eea416c20d64d234ae6a96506cf3d6ab3bc81`.
+`1b8333da8547eacbf647d6ef90a9d0a22613320d510260c9cffb789f35ff42a6`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -860,6 +862,58 @@ python3 -m native_adapter inventory "$pair"
 python3 -m native_adapter verify --prefix "$pair" --solver "$solver" --row-bounds 2 1000000000000000000
 python3 -m native_adapter verify --prefix "$pair" --solver "$solver" --rows 2 --explicit-rows
 ```
+
+### Explicit Decimal averages
+
+The frozen intermediate corpus has 201 pairs across 26 queries with
+byte-different archives and a Decimal AVG aggregate on at least one side.
+We checked the two standalone binaries in alternating order on each pair
+with 16 workers, a 2 GiB address limit per process and the following options.
+
+```bash
+bin/kqp_rbo_verify --native "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --solver "$solver" \
+  --rows 2 --explicit-rows --timeout-ms 10000 --construction-timeout-ms 30000
+```
+
+| Revision | Direct SMT proofs | Counterexamples | Unknown | Total CPU seconds |
+|---|---:|---:|---:|---:|
+| `d3c0879ab37` | 131 | 2 | 68 | 1,245 |
+| `7fa1e036680` | 141 | 2 | 58 | 1,184 |
+
+Both binaries found the TPC-DS Q6 and Q14 result 2 filter-pushdown errors.
+Q14 used different witness rows. Binding each witness to the original
+plans reproduced the error before pushdown and success afterward.
+The new run retained every earlier proof. The 58 open comparisons include
+31 unresolved solver checks, 19 scalar cardinality exclusions, five
+abstract byte-string results and three construction timeouts. These
+are additional checks of the general SMT encoding. The default verdicts
+remained unchanged.
+
+We repeated each of the ten changed comparisons twice, swapping the
+order of the binaries. The new binary proved all ten on both repeats.
+Six stayed open in all three runs of the earlier binary. These were
+TPC-DS Q27, Q32, Q47 and Q92 filter pushdown, Q44 scalar subplan
+inlining and Q81 decorrelation. The earlier binary proved the other
+four on both repeats, so the first-pass difference includes deadline
+variation. CPU times include loading and construction, which have a
+separate budget from the solver.
+
+The [grouped lookup tests](ut/test_logical_congruence.py) isolate the cost
+of rounding a Decimal AVG on each matching group. The table gives median
+CPU seconds spent in `solve` over three runs with an 18-second deadline.
+The three-row inputs use the same test plans with the larger row bound.
+
+| Lookup | Two rows before | Two rows after | Three rows before | Three rows after |
+|---|---:|---:|---:|---:|
+| Projected scalar | 2.783 | 0.462 | Timeout | 9.677 |
+| Lateral | 2.684 | 0.409 | Timeout | 1.872 |
+| Lateral with NULL-safe key | 1.812 | 0.437 | Timeout | 1.729 |
+
+Dropping a key or changing its NULL handling gave counterexamples in
+every run at both bounds. The membership expansion stops at three slots.
+An exploratory four-slot expansion usually timed out even at 30 seconds.
+The integral AVG rounding issue in TPC-DS Q17 is separate.
 
 ### Checking the original plans with explicit rows
 
