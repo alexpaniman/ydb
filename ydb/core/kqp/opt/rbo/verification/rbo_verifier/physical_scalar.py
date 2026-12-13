@@ -17,13 +17,20 @@ def witness_bound(pairs, bound: RowBound) -> RowBound | None:
     return None
 
 
+def _comparison_columns(predicate):
+    if (predicate.kind in {"eq", "gt", "gte", "lt", "lte"}
+            and all(arg.kind == "column" for arg in predicate.args)):
+        return {arg.column for arg in predicate.args}
+    return None
+
+
 def broadcast_guard(snapshot: Snapshot, nodes) -> str | None:
     """Return the sole checked projection if the join must read its entire output.
 
-    AssignStage builds a Map/Broadcast pair for a keyed MapJoin. With the
-    native BlockHashJoin selection this is a right build, never a reverse
-    join. The implementation finishes reading the build stream before
-    probing. Even an empty probe therefore cannot hide a failing group.
+    Stage assignment gives a keyed MapJoin or a block Cross join a
+    Map/Broadcast pair and a right build. Both modes of THybridHashJoin
+    finish reading that stream before probing. Even an empty probe
+    therefore cannot hide a failing group.
     """
     graph = snapshot.stage_graph
     if graph is None or not graph.native_block_joins or snapshot.plan.subplans:
@@ -54,15 +61,23 @@ def broadcast_guard(snapshot: Snapshot, nodes) -> str | None:
     if len(stage.outputs) != 1:
         return None
     if isinstance(join, Filter):
-        predicate = join.predicate
-        if (predicate.kind not in {"eq", "gt", "gte", "lt", "lte"}
-                or any(arg.kind != "column" for arg in predicate.args)):
+        compared = _comparison_columns(join.predicate)
+        if compared is None:
             return None
-        live.update(arg.column for arg in predicate.args)
+        live.update(compared)
         join = nodes[join.input]
-    if (not isinstance(join, Join) or join.id not in graph.native_block_joins
-            or join.kind != "left" or not join.keys
-            or join.predicate.kind != "literal" or join.predicate.value is not True):
+    if not isinstance(join, Join) or join.id not in graph.native_block_joins:
+        return None
+    cross_columns = None
+    if join.kind == "inner" and not join.keys:
+        # A native Cross with a residual comparison lowers to a keyless
+        # inner join. The checked column is live in the join filter itself.
+        cross_columns = _comparison_columns(join.predicate)
+        if cross_columns is None or len(cross_columns) != 2:
+            return None
+        live.update(cross_columns)
+    elif (join.kind != "left" or not join.keys
+          or join.predicate.kind != "literal" or join.predicate.value is not True):
         return None
     if stage_input_slots(snapshot.plan, stage) != ((join.id, 0, join.left), (join.id, 1, join.right)):
         return None
@@ -81,5 +96,8 @@ def broadcast_guard(snapshot: Snapshot, nodes) -> str | None:
         return None
     guards = [c for c in checked.columns if c.require_at_most_one is not None]
     if len(guards) != 1 or guards[0].output not in live:
+        return None
+    if cross_columns and cross_columns.intersection(c.output for c in checked.columns) != {guards[0].output}:
+        # Require a comparison between the probe and the checked value.
         return None
     return checked.id

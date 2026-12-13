@@ -672,17 +672,19 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                             report = None  # Retain the original construction failure.
                         if report is not None:
                             report["construction_limit"] = str(error)
-                            return 2, _scoped(report, comparison_scope, observation_metadata)
-                        # The large endpoint could not be constructed. A
-                        # smaller, complete comparison can still refute it.
+                        # Even when a conditional proof exists, a smaller
+                        # complete comparison can refute the original claim.
+                        # Retain the diagnostic if the search is inconclusive.
                         from .physical_scalar import witness_bound
                         sample = witness_bound(pairs, bound)
                         if sample is not None and options.solver is not None:
                             try:
                                 problem = builder(*inputs, sample, solver_ms, **observation_options)
-                                endpoint_sample = sample, str(error)
+                                endpoint_sample = sample, str(error), report
                             except ValueError:
                                 pass  # Preserve the original construction limit.
+                        if problem is None and report is not None:
+                            return 2, _scoped(report, comparison_scope, observation_metadata)
                     if problem is None and not pair_diagnostics:
                         raise
                     if window_error is not None:
@@ -751,9 +753,11 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         if endpoint_sample is not None:
             # Never lift an UNSAT, exclusion or failed model extraction.
             # The witness must distinguish the complete original endpoints.
-            sample, limit = endpoint_sample
+            sample, limit, report = endpoint_sample
             result = solve(problem, options.solver, sample, solver_ms)
             if result.status != "COUNTEREXAMPLE" or result.witness is None:
+                if report is not None:
+                    return 2, _scoped(report, comparison_scope, observation_metadata)
                 raise VerificationError(limit)
             verdict = {**result.to_json(), **bound_json(bound), "witness_row_bound": bound_json(sample)["row_bound"]}
             return 1, _scoped(verdict, comparison_scope, observation_metadata)
