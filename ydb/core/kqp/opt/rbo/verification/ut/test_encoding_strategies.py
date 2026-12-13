@@ -12,9 +12,10 @@ except ImportError:
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, decimal, observation, relation, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Column, Expr, Filter, Join, Plan, Scan, ScanColumn, Snapshot, SortOrder, Table, UniqueKey,
+    AggregateTrait, AverageStateType, Column, Expr, Filter, Join, Plan, Scan, ScanColumn, Snapshot, SortOrder,
+    Table, UniqueKey,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import DecimalAverageState, Encoder, Value
 
 
 SOLVER = (
@@ -157,6 +158,67 @@ class EncodingStrategiesTest(unittest.TestCase):
             ))
             with self.subTest(weights=weights):
                 self.assertUnsat(script)
+
+    @unittest.skipUnless(SOLVER, "set RBO_Z3 to compare Decimal AVG partial finalization")
+    def test_single_decimal_partial_matches_guarded_final_fold(self):
+        sum_type = "Decimal(35,2)"
+        trait = AggregateTrait("x", "avg", "a", "Decimal(7,2)", True, False, False,
+                               AverageStateType(sum_type, "Uint64", True))
+        for bound in (2, 8, 9):
+            script = smt.Script()
+            guard = script.fresh_constant("member", smt.BOOL)
+            total = script.fresh_constant("sum", smt.INT)
+            count = script.fresh_constant("count", smt.INT)
+            script.assert_term(decimal.domain(total, sum_type))
+            script.assert_term(smt.not_(smt.lt(count, smt.ZERO)))
+            script.assert_term(smt.lt(count, smt.int_value(bound + 1)))
+            state = DecimalAverageState(sum_type, total, count, 10**35 - 1, bound)
+            # The payload is deliberately unrelated to the two wire lanes.
+            value = Value(trait.output_type, smt.FALSE, smt.int_value(77), average_metadata=state)
+            result = aggregate.decimal_average_value(trait, "final", (value,), (guard,))
+            reference = aggregate.finish_decimal_average(
+                ((guard, total),), (smt.ite(guard, count, smt.ZERO),),
+                sum_type=sum_type, count_type="Uint64", output_type=trait.output_type,
+                output_nullable=True, finite_abs_bound=state.finite_abs_bound, count_bound=bound,
+                carry_state=False, operation="reference AVG",
+            )
+            self.assertNotEqual(result.value, reference.value)
+            self.assertIsNone(result.average_metadata)
+            self.assertEqual(result.decimal_finite_abs_bound, reference.decimal_finite_abs_bound)
+            script.assert_term(smt.or_(
+                smt.not_(smt.eq(result.is_null, reference.is_null)),
+                smt.not_(smt.eq(result.value, reference.value)),
+            ))
+            with self.subTest(bound=bound):
+                self.assertUnsat(script)
+
+    def test_single_decimal_partial_rechecks_both_physical_lanes(self):
+        script = smt.Script()
+        trait = AggregateTrait("x", "avg", "a", "Decimal(7,2)", True, False, False,
+                               AverageStateType("Decimal(35,2)", "Uint64", True))
+        for n in (2, 3):
+            guards = tuple(script.fresh_constant("member", smt.BOOL) for _ in range(n))
+            values = tuple(Value(trait.output_type, smt.FALSE, script.fresh_constant("x", smt.INT))
+                           for _ in guards)
+            partial = aggregate.decimal_average_value(trait, "intermediate", values, guards)
+            state = partial.average_metadata
+            self.assertEqual(len(state.unit_inputs), n)
+
+            def finish(metadata, output=trait):
+                padding = Value(trait.output_type, smt.TRUE, smt.ZERO)
+                wrong = replace(partial, value=smt.ONE, average_metadata=metadata)
+                return aggregate.decimal_average_value(output, "final", (padding, wrong), (smt.FALSE, smt.TRUE))
+
+            self.assertEqual(finish(state), replace(partial, average_metadata=None))
+            wider = replace(trait, output_type="Decimal(10,2)")
+            self.assertEqual(finish(state, wider), aggregate.decimal_average_value(wider, "undefined", values, guards))
+            for stale in (replace(state, count=smt.ONE), replace(state, sum=smt.ZERO)):
+                self.assertEqual(finish(stale), finish(replace(stale, unit_inputs=())))
+                self.assertNotEqual(finish(stale).value, partial.value)
+            with self.assertRaisesRegex(aggregate.RelationError, "count may wrap"):
+                finish(replace(state, count_bound=1 << 64))
+            with self.assertRaisesRegex(aggregate.DecimalAccumulatorLimit, "may overflow"):
+                finish(replace(state, finite_abs_bound=10**35))
 
     @unittest.skipUnless(SOLVER, "set RBO_Z3 to compare bag encodings")
     def test_cardinality_and_one_side_match_all_candidate_multiplicities(self):
