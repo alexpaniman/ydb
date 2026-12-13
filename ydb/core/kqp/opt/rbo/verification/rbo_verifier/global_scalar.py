@@ -1,16 +1,16 @@
-"""When a direct comparison has to read a global scalar.
+"""Prove when a returned field or comparison must read a global scalar.
 
-A global COUNT/MIN emits one row even for an empty lookup. With a
-non-null probe and just one comparison, each probe row requires the
-checked value. Both inputs must be deterministic and total so that one
-possible count or probe cannot stand in for all executions.
+A global COUNT/MIN emits one row even for an empty lookup. Its checked
+field is shared by every row of the product. A single observed copy or
+comparison against a present operand forces the check. Both inputs must
+be deterministic and total.
 """
 
 from dataclasses import dataclass
 
 from .ir import EmptySource, Expr, Filter, Join, Limit, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import _plain_projection, comparison_input, comparison_probe
+from .logical_scalar import _plain_projection, comparison_input
 from .physical_congruence import (
     _closed_lookup, _counted_scalar, _has_only_blocking_limits, _lookup_survives_probe, guarded_logical_bags,
 )
@@ -21,18 +21,48 @@ _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
 
 @dataclass(frozen=True)
-class Comparison:
+class GlobalUse:
     probe: Snapshot
     lookup: Snapshot
     guard: str | None
+    nullable_operand: str | None
+    returned: bool
 
 
-def _checked_use(nodes, schemas, site, checked, column) -> tuple[str, str] | None:
-    """Find the probe opposite the checked field, following only copies."""
+@dataclass(frozen=True)
+class _Demand:
+    probe: str
+    nullable_operand: str | None = None
+    returned: bool = False
+
+
+def _comparison(predicate, value, probe, probe_columns):
+    """Inequality is often captured as NOT of an ordinary equality."""
+    if predicate.kind == "not":
+        predicate, = predicate.args
+    if predicate.null_safe or predicate.kind not in {"eq", "lt", "lte", "gt", "gte"}:
+        return None
+    x, y = predicate.args
+    if x.kind == "column" and x.column == value:
+        x, y = y, x
+    if y.kind != "column" or y.column != value:
+        return None
+    if x.kind == "literal" and x.value is not None:
+        return _Demand(probe)
+    if x.kind == "column" and x.column in probe_columns:
+        return _Demand(probe, x.column if probe_columns[x.column].nullable else None)
+    return None
+
+
+def _checked_use(nodes, schemas, site, visible, checked, column):
+    """Trace the only check to a product, including a fused inner join."""
+    predicate = None
     if isinstance(site, Filter):
         join, predicate = comparison_input(nodes, site)
         if not isinstance(join, Join) or join.kind != "cross" or join.keys or join.predicate != _TRUE:
             return None
+    elif isinstance(site, Join) and site.kind == "cross" and not site.keys and site.predicate == _TRUE:
+        join = site
     elif isinstance(site, Join) and site.kind == "inner":
         join = site
         predicate = join.predicate
@@ -43,33 +73,44 @@ def _checked_use(nodes, schemas, site, checked, column) -> tuple[str, str] | Non
             predicate = Expr("eq", (Expr("column", column=key.left), Expr("column", column=key.right)))
     else:
         return None
-    if predicate.null_safe:
-        return None
     for scalar, probe in ((join.right, join.left), (join.left, join.right)):
-        source, aliases = copy_origins(nodes[scalar], nodes, schemas)
+        side = nodes[scalar]
+        test = predicate
+        if test is None and isinstance(side, Filter):
+            # A comparison with a literal can move under the product.
+            # The scalar side then has no access to the probe columns.
+            side, test = comparison_input(nodes, side)
+        source, aliases = copy_origins(side, nodes, schemas)
         if source != checked.id:
             continue
         for name, origin in aliases.items():
             if origin != column.output:
                 continue
-            field = comparison_probe(predicate, name, schemas[probe])
-            if field is not None and not field.nullable:
-                return probe, field.name
+            if test is None and name in visible:
+                return _Demand(probe, returned=True)
+            if test is not None:
+                use = _comparison(test, name, probe, schemas[probe] if predicate is not None else {})
+                if use is not None:
+                    return use
     return None
 
 
-def direct_comparison(snapshot: Snapshot, schemas) -> Comparison | None:
+def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
     """Recognize one scalar call or its checked COUNT/MIN expansion."""
     if snapshot.semantic_mode or snapshot.stage_graph or not _has_only_blocking_limits(snapshot):
         return None
     plan = snapshot.plan
     nodes = plan.node_map()
     site = nodes[plan.root]
-    # Explicit row evaluation retains terminal operators. A full sort or
-    # positive TopSort must finish its input, so every candidate reaches
-    # the comparison. The blocking check above rejects a streaming or
-    # zero Take, which could skip a comparison.
-    while _plain_projection(site) or isinstance(site, (Sort, Limit)):
+    # A positive TopSort consumes all candidates and returns at least
+    # one row on nonempty input. Unlike a keyed lookup, every returned
+    # copy here reads the very same scalar. Never cross an offset.
+    visible = set(plan.output)
+    consumers = {key for sub in plan.subplans for key in sub.consumers}
+    while site.id not in consumers and (_plain_projection(site) or isinstance(site, (Sort, Limit))):
+        if isinstance(site, Project):
+            visible = {c.expression.column for c in site.columns
+                       if c.output in visible and c.expression.kind == "column"}
         site = nodes[site.input]
     guards = [(n, c) for n in plan.nodes if isinstance(n, Project)
               for c in n.columns if c.require_at_most_one is not None]
@@ -81,33 +122,33 @@ def direct_comparison(snapshot: Snapshot, schemas) -> Comparison | None:
         counted = _counted_scalar(nodes, checked, column, schemas)
         if counted is None:
             return None
-        use = _checked_use(nodes, schemas, site, checked, column)
-        if use is None:
-            return None
-        probe, field = use
+        use = _checked_use(nodes, schemas, site, visible, checked, column)
         group, sole = counted
         lookup, output, guard = group.input, sole.input, checked.id
-    elif not guards and len(plan.subplans) == 1 and isinstance(site, Filter):
+    elif not guards and len(plan.subplans) == 1:
         sub, = plan.subplans
-        if (not isinstance(sub, ScalarSubplan) or sub.dependencies or sub.consumers != (site.id,)
-                or site.predicate.null_safe):
+        if not isinstance(sub, ScalarSubplan) or sub.dependencies or sub.consumers != (site.id,):
             return None
-        probe = site.input
-        required = comparison_probe(site.predicate, sub.binding, schemas[probe])
-        if required is None or required.nullable:
+        if isinstance(site, Filter):
+            use = _comparison(site.predicate, sub.binding, site.input, schemas[site.input])
+        elif _plain_projection(site) and any(c.output in visible and c.expression == Expr("column", column=sub.binding)
+                                             for c in site.columns):
+            use = _Demand(site.input, returned=True)
+        else:
             return None
-        field = required.name
         lookup, output, guard = sub.root, sub.output.column, None
     else:
         return None
-    outer = _closed_lookup(snapshot, nodes, probe, field)
+    if use is None:
+        return None
+    outer = _closed_lookup(snapshot, nodes, use.probe)
     inner = _closed_lookup(snapshot, nodes, lookup, output)
     if outer is None or inner is None:
         return None
-    return Comparison(outer, inner, guard)
+    return GlobalUse(outer, inner, guard, use.nullable_operand, use.returned)
 
 
-def _must_probe(comparison: Comparison, schemas, bound) -> bool:
+def _must_probe(comparison: GlobalUse, schemas, bound) -> bool:
     """Does a multirow lookup imply a probe even without an exclusion?"""
     nodes = comparison.probe.plan.node_map()
     probe = nodes[comparison.probe.plan.root]
@@ -130,10 +171,10 @@ def global_scalar_equivalent(left, right, bound, originals, *, exclusions=()):
         return False
     if not all(_has_only_blocking_limits(s) for s in originals):
         return False
-    a = direct_comparison(left.snapshot, left.schemas)
+    a = global_use(left.snapshot, left.schemas)
     if a is None:
         return False
-    b = direct_comparison(right.snapshot, right.schemas)
+    b = global_use(right.snapshot, right.schemas)
     if b is None:
         return False
     checked = {(side, comp.guard) for side, comp in (("before", a), ("after", b)) if comp.guard is not None}
@@ -148,10 +189,11 @@ def global_scalar_equivalent(left, right, bound, originals, *, exclusions=()):
             maximum = input_cardinality_bound(comp.lookup, comp.lookup.plan.root, bound, plan.schemas)
             if maximum is None or maximum >= 1 << 64:
                 return False
-            if not exclusions and not _must_probe(comp, plan.schemas, bound):
+            if not exclusions and (comp.nullable_operand is not None or not _must_probe(comp, plan.schemas, bound)):
                 return False
-        # A raw call fails on exactly a nonempty probe and a multirow
-        # lookup. Each admitted checked call now has that same rule.
+        # A raw call checks every probe. In the admitted domain, a
+        # failing checked count with no required read is excluded.
+        # Compare probe multiplicities and the actual lookup values.
         for x, y in ((a.probe, b.probe), (a.lookup, b.lookup)):
             if proven_observation(x, y, before_evaluation=True, row_bound=bound,
                                   schemas=(left.schemas, right.schemas), preserve_scan_order=False) != "bag":

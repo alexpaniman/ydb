@@ -607,8 +607,8 @@ def bounded_scalar_guards(snapshot, guards, row_bound):
     return True
 
 
-def _closed_lookup(snapshot, nodes, root, column):
-    """Extract a deterministic lookup whose evaluation cannot itself fail."""
+def _closed_lookup(snapshot, nodes, root, column=None):
+    """Extract a deterministic, total lookup. Omit the column for a row-count comparison."""
     ids = _plan_descendants(nodes, root)
     if any(ids.intersection(s.consumers) for s in snapshot.plan.subplans):
         return None
@@ -626,7 +626,8 @@ def _closed_lookup(snapshot, nodes, root, column):
                 return None
         elif not isinstance(node, (EmptySource, Filter)):
             return None
-    fragment = _subtree(replace(snapshot, plan=replace(snapshot.plan, subplans=())), nodes, root, (column,))
+    output = () if column is None else (column,)
+    fragment = _subtree(replace(snapshot, plan=replace(snapshot.plan, subplans=())), nodes, root, output)
     for expr in snapshot_expressions(fragment):
         if expr.kind in {"add", "sub", "mul"} and expr.result_type in INTEGER_TYPES:
             continue

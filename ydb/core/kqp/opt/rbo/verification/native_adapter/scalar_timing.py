@@ -6,6 +6,7 @@ from rbo_verifier import smt, verify
 from rbo_verifier.analysis import analyze_validated
 from rbo_verifier.bounds import TableRowBounds, bound_json, table_rows
 from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
+from rbo_verifier.global_scalar import global_use
 from rbo_verifier.ir import (
     Aggregate, Expr, Filter, Join, Project, ScalarSubplan, _plan_descendants, query_parameters,
 )
@@ -25,7 +26,7 @@ from .scalar_demand import _bounded, _consumer_inputs, _evaluate, _example, _loo
 _ASSUMPTIONS = {
     "producer": "Every checked COUNT/MIN projection checks cardinality at its producer, even without probe rows.",
     "consumer": "A checked COUNT/MIN projection checks cardinality only on input to a filter or inner join "
-                "testing the value, after any recognized leading two-valued membership test. "
+                "testing the value, after any recognized leading two-valued membership test, or on direct output. "
                 "Grouped lookups check only groups matched at the comparison or output projection.",
 }
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
@@ -79,6 +80,13 @@ def _probe(snapshot, nodes, site):
 def _demands(plan, sites, timing, bound):
     """Return all potentially failing lookups and their common demand condition."""
     snapshot = plan.snapshot
+    if timing == "consumer":
+        use = global_use(snapshot, plan.schemas)
+        if use is not None and use.returned:
+            maximum = input_cardinality_bound(use.lookup, use.lookup.plan.root, bound, plan.schemas)
+            if maximum is None or maximum >= 1 << 64:
+                return None
+            return [use.lookup], use.probe
     nodes = snapshot.plan.node_map()
     main = _plan_descendants(nodes, snapshot.plan.root)
     filters = set()

@@ -187,6 +187,7 @@ class LogicalComparison:
             from .keyed_scalar import keyed_scalar_equivalent
             if keyed_scalar_equivalent(left, right, bound, originals):
                 return self._input_proof("logical_keyed_scalar_congruence", "bag")
+        if self.input_order is not True:
             from .global_scalar import global_scalar_equivalent
             if global_scalar_equivalent(left, right, bound, originals):
                 return self._input_proof("logical_global_scalar_congruence", "bag")

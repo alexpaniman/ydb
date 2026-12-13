@@ -962,9 +962,20 @@ It models two ways to evaluate a checked COUNT/MIN lookup.
 
 * `producer` checks the count when the lookup produces its result.
 * `consumer` checks it when an input row reaches a filter that uses the
-  value, or both inputs to an inner join that tests it have rows. A leading
+  value, when both inputs to an inner join that tests it have rows, or
+  when a result row returns the scalar directly. A leading
   two-valued, independent `IN` can filter rows before the comparison. A
   copied value that nobody reads never triggers the check under this model.
+
+For a global scalar, every row sees the same checked value. In
+`SELECT id, (SELECT x FROM rhs) AS v FROM lhs`, an empty `lhs` and two
+rows in `rhs` separate the two hypotheses. Replace `lhs` with `rhs`
+and two lookup rows guarantee a returned copy, even with
+`ORDER BY id LIMIT 1`. The ordinary verifier can then prove the error
+behavior without a timing assumption. For comparisons such as
+`WHERE x = (SELECT x FROM rhs)`, a NULL operand may suppress a read.
+The ordinary verifier requires a non-NULL operand to establish demand.
+The consumer hypothesis assumes evaluation on every comparison input.
 
 For a grouped lookup, the checker follows the count through a left join
 to a comparison or a direct output projection. Producer timing checks

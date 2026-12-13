@@ -859,8 +859,9 @@ other modeled domain failures.
 For a logical pair, `find-scalar-input` compares two hypotheses on the same
 symbolic database. For each side, let E be the original error predicate,
 Fᵢ the failure predicate for a recognized global scalar check and Dᵢ the
-presence of input at any filter or inner join testing its value. The
-producer hypothesis uses E ∨ ⋁ᵢ Fᵢ. The consumer hypothesis uses
+presence of input at any filter or inner join testing its value or a
+direct result returning it. The producer hypothesis uses E ∨ ⋁ᵢ Fᵢ.
+The consumer hypothesis uses
 E ∨ ⋁ᵢ (Fᵢ ∧ Dᵢ). The solver looks for a change in agreement between
 the two sides. Membership gates and consumer input presence are evaluation
 hypotheses. The diagnostic requires deterministic outcomes and isolated
@@ -1817,27 +1818,32 @@ the presence of a key domain and the use of the checked value. The
 the decoded witnesses against the original SQL predicates in Python.
 
 For `logical_global_scalar_congruence`, inspect the
-[direct comparison](rbo_verifier/global_scalar.py) and the original
+[use of the checked field](rbo_verifier/global_scalar.py) and the original
 terminal operators. A global COUNT/MIN emits one row even for an empty
-lookup. A direct comparison against a required column must read the
-checked value once a probe row reaches it. The comparison can be a
+lookup. Every copy in the product refers to the same checked value.
+Returning even one copy forces the check. A direct comparison against
+a non-NULL operand also forces it. The comparison can be a
 filter over a cross product, the sole inner join predicate or its only
-equality key. The verifier follows copies of the checked field. It
-rejects nullable probes, extra predicates and streaming or zero limits.
-A complete sort and a positive TopSort both read their entire input.
+equality key. A comparison with a literal can move into the scalar
+input of the product. The verifier follows direct aliases. It rejects
+extra predicates, offsets and streaming or zero limits. A complete sort
+and a positive TopSort read their entire input and keep at least one
+copy on nonempty input. A hidden column cannot establish a returned use.
 
-1. Compare the deterministic probe bags and lookup bags, and prove that
-   COUNT includes every row and fits in Uint64. A raw scalar fails when
-   there is a probe and the lookup has more than one row.
-2. For each checked scalar, prove a failing lookup implies a probe. A
-   constant row supplies one, as does a scan that admits the contributing
-   lookup rows. Otherwise the row evaluator keeps an exclusion for a
-   failing count with no probe. Only the guarded proof can use this
-   exclusion, and the solver must still check it.
+1. Compare the deterministic probe multiplicities and full lookup bags.
+   Prove that COUNT includes every row and fits in Uint64. A raw scalar
+   fails when there is a probe and the lookup has more than one row.
+2. For each checked scalar, prove a failing lookup implies a required
+   read. A constant row or a scan admitting the contributing lookup rows
+   guarantees a probe. Static comparison proofs also require a non-NULL
+   operand. Otherwise the row evaluator tests for a present probe with
+   a non-NULL operand on that same row, or any probe for a direct output.
+   It keeps an exclusion for a failing count without such a read. Only
+   the guarded proof can use this exclusion, and the solver must check it.
 3. Compare successful bags with the checks removed. With a probe, MIN
-   gives the scalar value on every success. Without one, the comparison
-   produces no rows. Matching error domains alone cannot establish
-   equality if the predicate changes.
+   gives the scalar value on every success. Without one, the product
+   produces no rows. This step compares all observed fields and
+   predicates, including the values omitted from the demand proof.
 
 The [tests](native_adapter/tests/test_scalar_demand.py) remove duplicate
 lookup rows before counting. Two equal rows then give success instead
@@ -1930,8 +1936,9 @@ lookup values in both directions. Each COUNT must include NULL rows
 and stay below 2⁶⁴.
 Duplicating the same check at one site preserves the disjunction of
 failures. With consumer timing the lookups on each side must share a
-filter or a join predicate with a singleton input. Compare the two input
-bags projected onto zero fields to prove equal demand. Maps and cross
+filter or a join predicate with a singleton input. A single global
+scalar can also be returned directly on both sides. Compare the two
+input bags projected onto zero fields to prove equal demand. Maps and cross
 products with a single global aggregate row
 preserve nonemptiness. A left join has a result row exactly when its left
 side has one. Only the demand proof discards these operations. The
