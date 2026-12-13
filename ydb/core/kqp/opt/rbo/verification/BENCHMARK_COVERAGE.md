@@ -26,12 +26,12 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `4b60eea1bb3` reproduced all 886 frozen two-row
+The standalone binary at `48dd40e661f` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 191.24 seconds alongside other suites. Of the 886
+It took 78.58 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
-The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
-results and 141 unknowns. All 141 now have at least one
+The full 4,302-comparison replay gave 4,153 proofs, nine counterexample
+results and 140 unknowns. All 140 have at least one
 [replayable proof under explicit input limits](#replaying-the-open-comparisons).
 The same three counterexamples appear at three bounds.
 The [release check](#offline-stage-release) replayed the two-row
@@ -40,22 +40,23 @@ filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
-and 2,304 generated checks at two rows gives 13,302 verdicts. All statuses,
-proof methods and witnesses matched `f70ae7a0a50`. Only [Decorrelation 66
-event 2](#checking-direct-scalar-comparisons) changed its reason and guard
-label at both bounds. All other fields matched.
+and 2,304 generated checks at two rows gives 13,302 verdicts. At
+`48dd40e661f`, 13,297 matched `4b60eea1bb3` field for field. All five
+changes concern [ClickBench Q10](#clickbench-q10-at-the-rounding-boundary)
+shared subtree expansion. It uses a different proof at the four smaller
+bounds and now also proves at 10¹⁸.
 The [function checks](#checking-witnesses-across-function-interpretations)
 also tested deliberately broken plans and cases where the calls can mask
 a difference. A [separate Decimal AVG check](#explicit-decimal-averages)
 measures solver performance on the original plans.
 
-All 1,908 tests across 74 modules passed with Z3 enabled and no skips.
+All 1,911 tests across 74 modules passed with Z3 enabled and no skips.
 The [test runner](README.md#develop-from-exports) used 16 groups with
 distinct CPUs. At `8a944a266c7` a split Decimal AVG test had returned
 `UNKNOWN` once during overlapping runs. The [split AVG comparison](#split-decimal-avg-and-small-counterexamples)
 below measures the change on the original test plans at seven bounds.
 
-For timing comparisons we assigned each frozen case to one of 36 CPUs,
+For earlier timing comparisons we assigned each frozen case to one of 36 CPUs,
 ran both standalone binaries on that CPU and alternated which went first.
 All 886 JSON verdicts matched on both binaries. The speedup for split
 Decimal AVG applies to the explicit row test. All 878 proofs in this
@@ -66,7 +67,7 @@ frozen run use structural rules.
 | `8a944a266c7` | 1.125 | 3.462 | 1,292.61 |
 | `f70ae7a0a50` | 1.109 | 3.533 | 1,291.52 |
 
-In a separate paired run of the same 886 captures, the new scalar rule
+In a separate paired run of the same 886 captures, the global scalar rule
 changed total CPU time by +0.56%. The medians agreed to three decimal
 places. Compare the revisions within each run because machine load varied.
 
@@ -75,7 +76,7 @@ places. Compare the revisions within each run because machine load varied.
 | `f70ae7a0a50` | 1.238 | 3.751 | 1,421.08 |
 | `4b60eea1bb3` | 1.238 | 3.842 | 1,429.04 |
 
-Of the 257 `UNKNOWN` results across all suites, 255 have replayable
+Of the 256 `UNKNOWN` results across all suites, 254 have replayable
 restricted proofs and two JsonValueDistinct 01 results have a
 [conditional counterexample](#checking-json-storage-projections).
 The [reverse comparisons](#checking-both-rewrite-directions)
@@ -124,7 +125,7 @@ the verifier added
 [proofs under scalar lookup restrictions](#diagnosing-scalar-cardinality-gaps)
 to 134 reports and replay arguments to 27 more. All 161 still report
 `UNKNOWN` on the original inputs. The standalone command verified all
-287 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
+285 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
 against the same plan hashes. On 47 physical replays the standalone
 replay omitted the per-result summaries. Rechecking those summaries
 directly with the endpoint verifier matched all 51 result slots.
@@ -137,7 +138,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`6e2216691a7c67d08d2ee1b0942256a0d89760a7df1bde61702b06961a86a573`.
+`a09772fee9564767949f7bb732543a650db61aea4f7e45a62e8b73f26a01d55a`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -1651,17 +1652,17 @@ proof that accounts for integral AVG and sample deviation rounding.
 | 3 | 870 | 3 | 13 |
 | 10 | 864 | 3 | 19 |
 | One million | 863 | 3 | 20 |
-| 10¹⁸ | 856 | 3 | 27 |
+| 10¹⁸ | 857 | 3 | 26 |
 
 | Suite | Captured stages | Proved at two rows | Proved at one million | Proved at 10¹⁸ |
 |---|---:|---:|---:|---:|
 | TPC-H | 120 | 120 | 120 | 120 |
-| ClickBench | 117 | 117 | 117 | 115 |
+| ClickBench | 117 | 117 | 117 | 116 |
 | TPC-DS | 649 | 641 | 626 | 621 |
 
-For the intermediate bounds we reused the 856 proofs at 10¹⁸ and the
+For the intermediate bounds we reused the 857 proofs at 10¹⁸ and the
 three replayed two-row witnesses. The verifier checked the remaining
-27 pairs directly and cross-checked the twenty large-bound proofs added
+26 pairs directly and cross-checked the 21 large-bound proofs added
 since `aa961a36af2` at each bound. These runs allowed 60 seconds each
 for construction and solving, 240 seconds wall time and scalar witness
 search. At three rows, nine cases reached integral AVG rounding exclusions
@@ -1772,8 +1773,8 @@ physical equivalence question open.
 
 ### Replaying the open comparisons
 
-The standalone verifier at `0af98618518` checked 173 sets of replacement
-bounds on the 141 open comparisons in the 4,302-comparison run. Each
+The standalone verifier at `48dd40e661f` checked 171 sets of replacement
+bounds on the 140 open comparisons in the 4,302-comparison run. Each
 set is an independent sufficient condition. A replay proves equality
 under its own bounds and leaves the original verdict open.
 
@@ -1781,7 +1782,7 @@ under its own bounds and leaves the original verdict open.
 |---|---:|---:|
 | Frozen stages at two rows | 5 | 5 |
 | Selected stages at three and ten rows | 32 | 32 |
-| Stages and physical endpoints at 10⁶ and 10¹⁸ rows | 83 | 108 |
+| Stages and physical endpoints at 10⁶ and 10¹⁸ rows | 82 | 106 |
 | Whole logical results at two and 10¹⁸ rows | 21 | 28 |
 
 The [ordinary command](native_adapter/README.md#replaying-a-restricted-proof)
@@ -1823,7 +1824,7 @@ the three replayed counterexamples unchanged.
 |---|---|---:|---:|
 | 2 | Stage | 4 | 1 |
 | 2 | Whole logical result slot | 3 | 1 |
-| 10¹⁸ | Stage | 12 | 15 |
+| 10¹⁸ | Stage | 11 | 15 |
 | 10¹⁸ | Whole logical result slot | 7 | 10 |
 
 Use the following options with `verify` for the first group. Each listed
@@ -1832,7 +1833,7 @@ apply only to the corresponding query.
 
 | Query | Stages at 10¹⁸ | Sufficient options |
 |---|---:|---|
-| ClickBench Q10 | 2 | `--max-key-rows /Root/hits:RegionID=274877906945` |
+| ClickBench Q10 | 1 | `--max-key-rows /Root/hits:RegionID=274877906945` |
 | TPC-DS Q6 | 1 | `--determines /Root/test/ds/date_dim:d_year,d_moy=d_month_seq` |
 | TPC-DS Q14 second result | 2 | `--determines /Root/test/ds/date_dim:d_year,d_moy,d_dom=d_date_sk` |
 | TPC-DS Q25 | 1 | `--integer-range /Root/test/ds/item.i_item_sk=1..502000` <br> `--integer-range /Root/test/ds/store_sales.ss_ticket_number=1..24000000000` <br> `--integer-range /Root/test/ds/catalog_sales.cs_order_number=1..16000000000` |
@@ -1895,9 +1896,28 @@ header had 13,214,443 bytes and SHA-256
 
 ### ClickBench Q10 at the rounding boundary
 
-At 10¹⁸ rows the ordinary check now explains three inconclusive comparisons
-that previously stopped at the explicit row construction limit. They are
-aggregate expansion, shared subtree expansion and the whole logical result.
+At 10¹⁸ rows, expanding the shared scan now proves by
+[preserving the order-sensitive arm](TRUSTED_CORE.md#logical-aggregates-split-across-union-all).
+The scan supplies both a distinct count and a rounded AVG. The count
+arm contributes NULL to the average, so it can read the same bag in a
+different order. Both plans allow the same possible results even when
+two executions can disagree. The separate aggregate expansion and
+whole logical result still require a restriction.
+
+The shared scan proved in both directions at 0, 1, 2, 3, 10, 10⁶,
+2³⁸ + 1, 2³⁸ + 2 and 10¹⁸ rows. At two rows the explicit all-schedules
+check was inconclusive even when comparing either plan with itself.
+Regions can tie on the count. Explicit SMT proved the bags below the
+sort at one through four rows in both directions. Adding RegionID as
+a tie-breaker to test copies proved the complete sequences at two
+through four rows. The release proof keeps the original sort.
+
+Five alternating runs of both standalone binaries on each case used
+the same CPU per bound. At 10¹⁸ rows the median CPU time was 1.070 s
+for an inconclusive result at `4b60eea1bb3` and 0.942 s for a proof at
+`48dd40e661f`. At two rows both proved, in 0.945 s and 0.976 s respectively.
+
+Previously all three comparisons needed conditions at 10¹⁸ rows.
 For each pair, `14d4caf1a66` proved equality up to 274,877,906,945 rows per
 table. It also proved the requested 10¹⁸ bound with the RegionID limit
 above. Both proofs replayed independently with the original observation.
@@ -1905,8 +1925,8 @@ above. Both proofs replayed independently with the original observation.
 At the next group size, the [compressed input](native_adapter/README.md#reading-a-large-avg-group-without-enumerating-its-rows)
 keeps RegionID constant and assigns a different UserID to each row.
 The ResolutionWidth runs give two possible means, −32,768 and
-−32,767.999999999993. Which reductions the two plans can realize remains
-open. The verifier also proved all three pairs conditional on a stable
+−32,767.999999999993. Whether introducing partial aggregation preserves
+the possible reductions remains open. The verifier also proved all three pairs conditional on a stable
 AVG for each region. Checking that condition on a synthetic six-row
 CSV covered two groups, including the case where the before plan
 already used partial aggregation.
