@@ -2408,6 +2408,37 @@ and that the final tasks own whole groups, then checks the remaining result
 ordering and limits. Integral AVG still requires sufficient binary64 headroom
 at the requested row bound. Unmatched shapes continue through the task evaluator.
 
+### Checked restrictions on a large physical endpoint
+
+The [endpoint diagnostic](rbo_verifier/endpoint_probe.py) runs after
+the ordinary physical proof and explicit row construction both fail,
+and only for a row construction limit. It always leaves the original
+comparison open. There are two independent checks to review.
+
+1. For a proposed input bound, [physical congruence](rbo_verifier/bundle.py)
+   checks the original Initial and Final plans in every result slot.
+   The proof uses the proposed domain, including the caller's existing
+   constraints. Each additional bound is explicit. Candidates can come
+   from a lookup's fixed integer fields, an accumulator range, a stored
+   byte length or a grouping key. The estimates never decide equality.
+2. For an input condition, each slot must prove unconditionally or under
+   its listed Initial premises. The premises are conjoined across slots.
+   All slots see the same rows and scalar functions. The existing
+   buffered result rule permits independent local execution choices, so
+   the slot proofs compose, including the common query error.
+
+For AVG of integers of magnitude at most M, a group of n members has
+at most n−1 leaves in each proper subtotal. The checker can try
+`floor(2^53 / M) + 1` as a table cap or a per-key cap. It rechecks join
+multiplicity, NULLs, filters and every other aggregate in the full proof.
+The [compressed example](rbo_verifier/average_probe.py) separately needs
+a full unfiltered scan, legal values for every field and enough distinct
+keys. The example establishes a possible loss of arithmetic stability
+on Initial. It cannot establish a difference between the two plans.
+
+[Regression tests](ut/test_endpoint_probe.py) change one slot in each
+position, replay the per-key limit and test the next larger group.
+
 ### Per-key multiplicity and aggregate contributors
 
 An explicit `--max-key-rows` bound counts present rows for each tuple of

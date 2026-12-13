@@ -516,6 +516,54 @@ row bound. Raising the cutoff by one leaves an open case. The two longest
 column-store names and the two-byte separator exceed the native unsigned
 32-bit string limit by one byte.
 
+### Checking a large physical plan
+
+Start with the complete Final capture. The checker pairs results by
+ordinal and keeps the original routing, parameters and table identities.
+For example, on ClickBench Q10 run
+
+```bash
+verify=ydb/core/kqp/opt/rbo/verification/bin/kqp_rbo_verify
+"$verify" --native-endpoint --capture "$q10" --solver "$z3" \
+  --row-bounds 1000000 1000000000000000000
+```
+
+The smaller comparison proves. At the larger bound, regrouping integers
+in AVG may change the rounded result. The command returns exit code 2
+and `UNKNOWN`. Read `reason` first. The `construction_limit` field explains
+why the explicit row model could not finish the comparison.
+
+* Each entry in `restricted_proofs` proves the whole query with **all**
+  restrictions in that entry. Entries are alternatives. For example, the
+  `key_rows` proof permits 10¹⁸ rows per table if each RegionID occurs
+  at most 274,877,906,945 times. The cap includes NULL as a key.
+* A `conditional_proof` establishes equivalence if the listed Initial
+  groups, lookups or strings meet the stated condition. The `results`
+  array covers every slot. A `compact_rounding_example` gives two ways to
+  reduce an Initial group. It leaves open which reductions the physical
+  plan can realize.
+
+Replay the per-key result, or use the reported `command` to check the
+AVG condition against a complete export. Keep any restrictions you supplied
+on the original command. For a two-archive endpoint, the restricted proof
+can also be replayed with those files. The conditional source check uses
+the full capture manifest.
+
+```bash
+"$verify" --native-endpoint --capture "$q10" --solver "$z3" \
+  --rows 1000000000000000000 --max-key-rows /Root/hits:RegionID=274877906945
+"$verify" --native-condition verify-avg-inputs --capture "$q10" \
+  --rows 1000000000000000000 --source-utf8-csv /Root/hits hits.csv
+```
+
+The second command also runs as `python3 -m native_adapter verify-avg-inputs`
+with the same arguments. Without the CSV it returns
+`VERIFIED_BOUNDED_CONDITIONAL` when the implication holds. A source
+check can give `VERIFIED_BOUNDED_FOR_SOURCE_CSV` for the supplied data.
+On failure, check `reason` and the group details in `source_csv_check`.
+See the [physical benchmark results](../BENCHMARK_COVERAGE.md#physical-endpoint-results)
+for the other verified restrictions.
+
 ### Checking concatenated lengths on eligible rows
 
 For a logical transformation pair, the ordinary `verify` command can
