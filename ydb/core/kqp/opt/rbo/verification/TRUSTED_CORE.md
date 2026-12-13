@@ -2013,6 +2013,28 @@ allowing optional lifts. The comparison retains the sort and its limit.
 The [stage test](ut/test_stage_compaction.py) varies task placement,
 visitation, NULLs and direction and checks every prefix of a tied group.
 
+For a complete grouped input **below** an inner join, the
+[grouped join check](rbo_verifier/grouped_join.py) can instead establish
+`native_grouped_join_congruence`. The two plans may differ in join assignment,
+in a direct column copy above the join, or in unused read columns. The
+adapter must already have checked the join routes, NULL matching, payload
+uses and the final sort. Each outstanding obligation must identify the
+right-hand reduction, its exact input and its keys. An unresolved tie,
+scalar guard or routing check prevents this proof.
+
+The checker matches private branches down to full reads with the same
+storage and all live bindings. It compares all grouping keys and traits,
+including hidden states. For each execution on one side, replay the same
+stored occurrences, visits and partial sums on the other. The join routes
+consume the outputs of the two branches. They can permute matches but
+cannot change a reduction inside either branch. Matching the entire right
+key gives at most one partner per left occurrence. The per-scan bound
+keeps counts and positions within Uint64. An optional RANK depends on
+the number of strictly preceding occurrences, which the matching bag
+fixes. The full terminal sort fixes the observed rows. The same argument
+works in reverse, including for rounded values. This argument cannot
+justify replacing a window by an aggregate or changing a reduction input.
+
 An unproved scalar COUNT check on an assigned join still blocks the
 ordinary proof. If every remaining requirement is such a check, the
 [guard diagnostic](rbo_verifier/guard_probe.py) can explain the exclusion.

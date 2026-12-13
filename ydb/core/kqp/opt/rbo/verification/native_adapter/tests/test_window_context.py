@@ -139,6 +139,102 @@ def count_pipeline(*, assigned=True):
     return assign_join(raw) if assigned else raw
 
 
+def private_scans(raw):
+    """Give the two sides separate reads, as in the input to join assignment."""
+    root, scan, rows, port, group, join, sort = raw["operators"]
+    other = copy.deepcopy(scan)
+    other.update(id=port["id"], type=port["type"])
+    for column, binding in zip(other["fields"]["columns"], port["fields"]["rebindings"]):
+        column["id"] = binding["value"]
+        entry = next(r for r in raw["registry"] if r["id"] == column["id"])
+        entry["column_hex"] = column["column_hex"]
+    join["children"][0] = scan["id"]
+    raw["operators"] = [root, scan, other, group, join, sort]
+    raw["catalog"]["tables"][0]["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
+    return raw
+
+
+class GroupedJoinReplayTest(unittest.TestCase):
+    @staticmethod
+    def check(left, right, bound=10**18, **options):
+        before = Lowerer(left).run(parsed=True)
+        boundary = Lowerer(right).run(parsed=True, allow_native_context=True)
+        return build_transformation_pair_problem(
+            before, boundary.snapshot, bound, observation_snapshot=before, native_context_prover=lambda: None,
+            required_native_context=native_context_requirement(boundary, bound), native_boundaries=(boundary,), **options)
+
+    def test_exact_same_reduction_can_be_replayed_before_both_join_algorithms(self):
+        for raw in (partition_pair(function="avg")[1], decimal_pair("Decimal(22,3)")[1]):
+            left = private_scans(raw)
+            for algorithm in (3, 4):
+                right = assign_join(copy.deepcopy(left))
+                right["operators"][-2]["unstaged_properties"]["join_algo"] = algorithm
+                self.assertEqual(self.check(left, right).proof_method, "native_grouped_join_congruence")
+                with self.assertRaisesRegex(VerificationError, "native contexts differ"):
+                    self.check(left, right, 2**64)
+                with self.assertRaisesRegex(VerificationError, "contextual proof"):
+                    self.check(left, right, explicit_rows=True)
+
+    def test_replay_preserves_the_complete_group_and_observation(self):
+        for fault in ("argument", "trait", "key", "nulls", "direction", "block", "result", "order"):
+            with self.subTest(fault=fault):
+                left = private_scans(partition_pair(function="avg")[1])
+                right = assign_join(copy.deepcopy(left))
+                root, _, _, group, join, sort = right["operators"]
+                if fault == "argument":
+                    group["fields"]["traits"][0]["input"] = "8"
+                elif fault == "trait":
+                    group["fields"]["traits"][1]["function"] = "min"
+                elif fault == "key":
+                    join["fields"]["keys"][0]["left"] = "1"
+                elif fault == "nulls":
+                    join["fields"]["keys"][0]["equal_nulls"] = False
+                elif fault == "direction":
+                    sort["fields"]["order"][0]["ascending"] = False
+                elif fault == "block":
+                    right["join_settings"]["use_block_hash_join"] = False
+                elif fault == "result":
+                    # Preserve the schema while switching the observed value.
+                    left["operators"][0]["fields"]["columns"][0]["id"] = "1"
+                    root["fields"]["columns"][0]["id"] = "3"
+                else:
+                    # Even identical plans need a separate argument for ties.
+                    left["operators"][-1]["fields"]["order"][0]["column"] = "1"
+                    sort["fields"]["order"][0]["column"] = "1"
+                with self.assertRaisesRegex(VerificationError, "native contexts differ"):
+                    self.check(left, right)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_native_command_distinguishes_expansion_from_assignment(self):
+        original, expanded = partition_pair(function="avg")
+        left = private_scans(expanded)
+        original["catalog"] = copy.deepcopy(left["catalog"])
+        right = assign_join(copy.deepcopy(left))
+        # Remove one unused read field on each side.
+        for read, name in zip(right["operators"][1:3], ("1", "6")):
+            read["fields"]["columns"] = [c for c in read["fields"]["columns"] if c["id"] != name]
+            items = read["type"]["item"]["items"]
+            items[:] = [f for f in items if f["name_hex"] != hx(name)]
+        columns = right["operators"][-2]["type"]["item"]["items"]
+        columns[:] = [f for f in columns if f["name_hex"] != hx("1")]
+        right["operators"][-1]["type"] = right["operators"][-2]["type"]
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / s for s in ("initial", "before", "after")]
+            for p, raw in zip(paths, (original, left, right)):
+                p.write_text(json.dumps(raw))
+
+            def check(a, b):
+                stream = io.StringIO()
+                with redirect_stdout(stream), redirect_stderr(stream):
+                    main(["verify", str(paths[a]), str(paths[b]), "--observation", str(paths[0]),
+                          "--solver", SOLVER, "--rows", str(10**18)])
+                return json.loads(stream.getvalue())
+
+            self.assertIn("may round differently", check(0, 1)["reason"])
+            for pair in ((1, 2), (2, 1)):
+                self.assertEqual(check(*pair).get("proof_method"), "native_grouped_join_congruence")
+
+
 class AssignedWindowTest(unittest.TestCase):
     def test_count_frame_requires_identifiable_positions_only_for_rows(self):
         for frame, key, expected in (("Rows", "0", True), ("Rows", "1", False),

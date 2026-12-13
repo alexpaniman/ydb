@@ -240,8 +240,9 @@ def _aggregate_bag(node, inputs, required):
             maximum = _reduction_limit(trait, dtype)
             if maximum is None:
                 return False
-            required.append(RequiredGroupBound(node.input, node.keys, maximum,
-                                              f"unstaged {trait.function} scalar carrier needs order independence"))
+            required.append(RequiredGroupBound(
+                node.input, node.keys, maximum, f"unstaged {trait.function} scalar carrier needs order independence",
+                reduction=node.id))
             continue
         if trait.unwrap or trait.state is not None:
             return False

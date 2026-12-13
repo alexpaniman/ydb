@@ -602,6 +602,9 @@ class RequiredGroupBound:
     # Only a COUNT guard can be studied under alternative evaluation
     # timings. A sort tie or an arithmetic capacity check cannot.
     guard_project: str | None = None
+    # Only an arithmetic obligation on this exact producer can be
+    # discharged by replaying the producer before a changed join.
+    reduction: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

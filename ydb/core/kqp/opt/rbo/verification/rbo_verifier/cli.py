@@ -601,6 +601,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 reason = native_context_requirement(boundary, bound)
                 if reason is not None:
                     observation_options["required_native_context"] = reason
+                    observation_options["native_boundaries"] = boundaries
                     break
             if bundled and (options.capture is None or len(pairs) != 1):
                 builder, inputs = build_bundle_problem, (pairs,)
