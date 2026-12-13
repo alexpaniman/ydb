@@ -142,7 +142,10 @@ consumer preserves success and error on both. See the
 For an integral AVG, `UNKNOWN` can include a
 [`rounding_example`](native_adapter/README.md#understanding-an-avg-rounding-example).
 It gives the input rows and two ways to sum one group's values that
-produce different means.
+produce different means. Look for `restricted_proofs.integer_ranges`
+or `restricted_proofs.key_rows` to see which bounds suffice for a proof.
+The [Q17 replay](native_adapter/README.md#understanding-an-avg-rounding-example)
+shows how to check the original pair with those bounds.
 For a Decimal SUM, check
 [`restricted_proofs`](native_adapter/README.md#bounding-decimal-sums-across-joins).
 Each entry proves the same comparison under its own row or value bounds

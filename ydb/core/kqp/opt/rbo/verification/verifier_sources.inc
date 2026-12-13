@@ -6,6 +6,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/aggregate_stability.py
     rbo_verifier/analysis.py
     rbo_verifier/arithmetic_proof.py
+    rbo_verifier/average_limits.py
     rbo_verifier/average_probe.py
     rbo_verifier/bounds.py
     rbo_verifier/bundle.py

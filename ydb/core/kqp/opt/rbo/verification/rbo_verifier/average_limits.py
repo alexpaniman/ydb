@@ -1,0 +1,166 @@
+"""Propose replayable input limits after an integral AVG rounding example.
+
+The input shape is a search hint. Only a fresh proof of the complete pair
+can establish a restricted result, including for different join trees,
+shared scans, additional aggregates and the original terminal observation.
+"""
+
+from collections import defaultdict
+from dataclasses import replace
+
+from .aggregate_inputs import moment_requirements
+from .analysis import ValidatedPlan
+from .bounds import KeyRowBound, TableRowBounds, table_rows
+from .group_cardinality import trace_group_input
+from .ir import Join, Scan, _plan_descendants
+from .restricted_proof import prove_restricted_pair
+from .types import STRING_TYPES, integer_bounds
+
+
+def _source(plan, nodes, root, column=None):
+    """Trace one alias, or follow the left input to guess the driving scan."""
+    while True:
+        node, fields = trace_group_input(nodes, root, () if column is None else (column,))
+        if column is not None:
+            if not fields:
+                return None
+            column, = fields
+        if isinstance(node, Join):
+            root = node.left if column is None or column in plan.schemas[node.left] else node.right
+            continue
+        if not isinstance(node, Scan):
+            return None
+        if column is None:
+            return node.table
+        return next(((node.table, c.source) for c in node.columns if c.output == column), None)
+
+
+def _integer_limits(limits, tables, arguments, drivers, *, distinct):
+    """Try exact partial sums through 2**53 with one rounding at the root."""
+    rows = max((table_rows(limits, tables[name]) for name in drivers), default=0)
+    if rows < 3:
+        return None
+    # A proper subtree contains at most rows - 1 inputs. With DISTINCT each
+    # sign contributes at most 1 + ... + (2**27 - 1) < 2**53 regardless of
+    # duplicates. Otherwise keep at least the Int16 range and try a row cap.
+    minimum = (1 << 27) - 1 if distinct else 1 << 15
+    magnitude = max(minimum, (1 << 53) // (rows - 1))
+    ranges = dict(limits.integer_ranges)
+    widest = 0
+    for table, field in sorted(arguments):
+        domain = integer_bounds(tables[table].column_map()[field].type)
+        if domain is None:
+            return None
+        low, end = domain
+        original = ranges.get((table, field), (low, end - 1))
+        lo, hi = max(-magnitude, original[0]), min(magnitude, original[1])
+        if lo > hi:
+            # Keep a caller's disjoint interval and try a row cap alone.
+            lo, hi = original
+        if (lo, hi) != original:
+            ranges[table, field] = lo, hi
+        widest = max(widest, -lo, hi)
+
+    if distinct:
+        return replace(limits, integer_ranges=ranges)
+    caps = dict(limits.caps)
+    maximum = (1 << 53) // max(1, widest) + 1
+    for table in sorted(drivers):
+        if maximum < table_rows(limits, tables[table]):
+            caps[table] = maximum
+    return replace(limits, integer_ranges=ranges, caps=caps)
+
+
+def _key_limits(limits, plan, nodes, group, driver):
+    """Try two contributors per group even for unrestricted integer values.
+
+    A sample deviation can vary with just three small values. Look for
+    many-to-one joins and a cap per group on the driving table. A dimension
+    key may connect a grouping field to that table through a lookup.
+    """
+    tables = plan.snapshot.table_map()
+    keys = defaultdict(set)
+    for name in group.keys:
+        field = _source(plan, nodes, group.input, name)
+        if field:
+            keys[field[0]].add(field[1])
+
+    caps = {(k.table, k.columns): k.maximum for k in limits.key_row_bounds}
+
+    def suggest(table, fields, maximum):
+        if not fields or tables[table].derived_from or maximum >= table_rows(limits, tables[table]):
+            return
+        columns = tables[table].column_map()
+        if any(columns[c].type not in STRING_TYPES and integer_bounds(columns[c].type) is None for c in fields):
+            return
+        if any(set(key.columns) <= fields for key in tables[table].unique_keys):
+            return
+        key = table, tuple(sorted(fields))
+        caps[key] = min(caps.get(key, maximum), maximum)
+
+    links = defaultdict(set)
+    for ident in sorted(_plan_descendants(nodes, group.input)):
+        join = nodes[ident]
+        if not isinstance(join, Join) or join.kind != "inner":
+            continue
+        lookup = defaultdict(set)
+        for key in join.keys:
+            lhs = _source(plan, nodes, join.left, key.left)
+            rhs = _source(plan, nodes, join.right, key.right)
+            if lhs and rhs:
+                lookup[rhs[0]].add(rhs[1])
+                if lhs[0] == driver:
+                    if rhs[1] in keys[rhs[0]]:
+                        keys[driver].add(lhs[1])
+                    elif keys[rhs[0]]:
+                        links[rhs[0]].add(lhs[1])
+        for table, fields in lookup.items():
+            suggest(table, fields, 1)
+    if table_rows(limits, tables[driver]) > 2:
+        if not keys[driver] and links:
+            dimension = min(links)
+            suggest(dimension, keys[dimension], 1)
+            keys[driver].update(links[dimension])
+        suggest(driver, keys[driver], 2)
+    return replace(limits, key_row_bounds=tuple(KeyRowBound(t, c, m) for (t, c), m in sorted(caps.items())))
+
+
+def _candidates(snapshot, limits):
+    plan = ValidatedPlan(snapshot)
+    nodes = snapshot.plan.node_map()
+    tables = snapshot.table_map()
+    inputs = moment_requirements(snapshot, include_deviation=True, include_partial=True)
+    if not inputs:
+        return
+    deviation = next((e for e in inputs if e["function"] == "stddev_samp"), None)
+    if deviation is None:
+        # Small magnitudes alone cannot stabilize a sample deviation.
+        drivers = {_source(plan, nodes, e["input"]) for e in inputs}
+        fields = {_source(plan, nodes, e["input"], e["argument"]) for e in inputs}
+        if (all(t and not tables[t].derived_from for t in drivers)
+                and all(f and not tables[f[0]].derived_from for f in fields)):
+            distinct = all(e.get("distinct") for e in inputs)
+            yield "integer_ranges", _integer_limits(limits, tables, fields, drivers, distinct=distinct)
+
+    # Try a group cap for the first deviation or an AVG with join fanout.
+    # The full proof must also cover every other group and aggregate.
+    group = nodes[(deviation or inputs[0])["node"]]
+    driver = _source(plan, nodes, group.input)
+    if driver and not tables[driver].derived_from:
+        yield "key_rows", _key_limits(limits, plan, nodes, group, driver)
+
+
+def restricted_proof(before, after, observation, bound, timeout_ms, solver, boundaries):
+    """Try each distinct domain once, starting with the usual expanded join."""
+    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    seen = [limits]
+    for snapshot in (after, before):
+        for kind, candidate in _candidates(snapshot, limits):
+            if candidate is None or candidate in seen:
+                continue
+            seen.append(candidate)
+            proof = prove_restricted_pair(before, after, observation, candidate, timeout_ms, solver,
+                                          boundaries=boundaries)
+            if proof is not None:
+                return {kind: proof}
+    return None

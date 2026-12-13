@@ -1419,8 +1419,37 @@ integral AVG combines partial sums. Try the Q17 rewrite above with a
 two-row cap per table. The expected exit code is 2 for `UNKNOWN`.
 
 ```bash
+pair="$corpus/cases/tpcds-q17-r0-s0-push-filters-before-inlining"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
 python3 -m native_adapter verify "${plans[@]}" --rows 2 --solver "$z3"
 ```
+
+Check `restricted_proofs` for a sufficient condition. At two rows the
+Q17 rewrite proves if each catalog sales item and billing customer pair
+appears at most once. Repeating the check with the reported limit returns
+`VERIFIED_BOUNDED`.
+
+```bash
+python3 -m native_adapter verify "${plans[@]}" --rows 2 --solver "$z3" \
+  --max-key-rows=/Root/test/ds/catalog_sales:cs_bill_customer_sk,cs_item_sk=1
+```
+
+At 10¹⁸ rows the proof needs two more limits. Each description and item
+ID pair selects at most one item row, and each item key selects at most
+two store sales. The following command checks all three limits together.
+
+```bash
+python3 -m native_adapter verify "${plans[@]}" --rows 1000000000000000000 --solver "$z3" \
+  --max-key-rows=/Root/test/ds/catalog_sales:cs_bill_customer_sk,cs_item_sk=1 \
+  --max-key-rows=/Root/test/ds/item:i_item_desc,i_item_id=1 \
+  --max-key-rows=/Root/test/ds/store_sales:ss_item_sk=2
+```
+
+These are additional assumptions. Check whether they hold for the
+intended workload before using the result. The original comparison stays
+`UNKNOWN`. For other pairs, `integer_ranges` may limit both the values
+of an AVG argument and the rows of a contributing table. Replay the
+[complete set of arguments](#replaying-a-restricted-proof) in one entry.
 
 In `rounding_example`, `witness` contains a small database and `group`
 identifies an aggregate in the before plan. The `counts` array lists each
