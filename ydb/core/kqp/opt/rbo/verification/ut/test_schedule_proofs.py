@@ -220,6 +220,43 @@ class ScheduleProofTest(unittest.TestCase):
                 item = verify._finish_problem(script, {}, mismatch, [], semantic_mode=mode)
                 self.assertEqual(verify.solve(item, SOLVER, 2, 5000).status, expected)
 
+    def test_free_permutation_proves_only_existence_and_keeps_all_visits(self):
+        script = smt.Script()
+        ranks = tuple(script.fresh_constant("visit", smt.INT) for _ in range(4))
+        choices = tuple(relation.BoundedChoice(r, 4) for r in ranks)
+        family = _family(ranks[0], enabled=smt.distinct(*ranks), choices=choices)
+        item = _problem(script, family, _family(smt.ZERO), mode=floating.SEMANTIC_MODE)
+        empty, _, differs = item.mismatch_branches
+        self.assertEqual(empty.predicate, smt.FALSE)
+        self.assertNotIn("(exists ", item.formula())
+        # Rank 0 for the first row agrees. Other assignments disagree.
+        # Both possibilities must remain after proving nonemptiness.
+        overlap = relation.MismatchBranch("overlap", item.disjointness_blocker)
+        answers = verify.query_diagnostic_obligations(item, [differs, overlap], SOLVER, 5000)
+        self.assertEqual([x.status for x in answers], ["sat", "sat"])
+
+    def test_permutation_with_a_guard_or_small_domain_can_have_no_visits(self):
+        for kind in ("guard", "range", "response"):
+            with self.subTest(kind=kind):
+                script = smt.Script()
+                ranks = tuple(script.fresh_constant("visit", smt.INT) for _ in range(4))
+                choices = tuple(relation.BoundedChoice(r, 3 if kind == "range" else 4) for r in ranks)
+                guard = smt.distinct(*ranks)
+                if kind == "guard":
+                    guard = smt.and_(guard, smt.eq(ranks[0], ranks[1]))
+                family = _family(ranks[0], enabled=guard, choices=choices)
+                if kind == "response":
+                    # The target can visit four slots, but no matching
+                    # execution can assign the first one rank four.
+                    item = _problem(script, _family(smt.int_value(4)), family)
+                    self.assertIn("(exists ", item.formula())
+                    self.assertEqual(verify.query_solver(item, SOLVER, timeout_ms=5000).status, "sat")
+                else:
+                    item = _problem(script, family, _family(smt.ZERO), mode=floating.SEMANTIC_MODE)
+                    empty, _, differs = item.mismatch_branches
+                    answers = verify.query_diagnostic_obligations(item, [empty, differs], SOLVER, 5000)
+                    self.assertEqual([x.status for x in answers], ["sat", "unsat"])
+
     def test_binary64_candidates_only_prove_both_languages_nonempty(self):
         for change in ("same", "tied", "disabled", "bad_guess"):
             with self.subTest(change=change):
