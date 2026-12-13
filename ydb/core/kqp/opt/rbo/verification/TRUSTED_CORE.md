@@ -507,6 +507,13 @@ inlines a shared subtree, surviving aliases in its first copy can suggest
 labels for subsequent copies. The verifier composes ordered column renames
 once and reuses their field mapping. Each visit still binds an independent row.
 
+An unused membership marker can leave one plan with more visits to a
+table. Scan matching permutes the union of occurrence names on both sides.
+An extra visit can disappear from the result signature only through a
+separate proof. For example, a left join on all the keys of a DISTINCT
+lookup contributes exactly one row per probe. Without DISTINCT, duplicate
+matches could multiply the output and the same proof fails.
+
 The [shared subtree proof](rbo_verifier/shared_subtrees.py) follows
 each copy in the expanded graph to its actual consumers. Every copy must
 produce the same bag. For each original operator, at most one copy can
@@ -1832,6 +1839,21 @@ when LIMIT can choose independently for duplicate outer rows. The
 verifier reconstructs the filter, validates it and compares the entire
 plan including its body and consumers under the required bag observation.
 
+For a positive filter, [Boolean lookup expansion](rbo_verifier/subquery_congruence.py)
+can also build this parameter domain directly from the original invocation.
+It carries the tuple through each UNION ALL arm and through grouped counts
+and HAVING. A complete sort leaves membership unchanged. For an ordered
+slice the selected values must be repeatable, even at a cut through peers.
+The [tests](ut/test_logical_congruence.py) compare the expanded result
+against the row evaluator and change one arm, the HAVING threshold or the
+NULL comparison to check that the verifier rejects the changed semantics.
+
+When several independent IN expressions share a projection, they can
+use the original input to enumerate lookup keys. Each earlier lookup
+preserves every outer occurrence. Its distinct marker lookup contributes
+one row and its global counts, if needed, contribute exactly one even
+on empty input. Each expression retains its own match and NULL evidence.
+
 The [reattachment check](rbo_verifier/types.py) asks whether every key
 matches an exact copy of itself. An ordinary equality can lose a NULL
 or a Decimal NaN. In the [negative control](ut/test_logical_congruence.py)
@@ -1896,11 +1918,13 @@ returned scalar. A checked COUNT in the captured plan can use a bound
 on its own grouping input to discharge its cardinality check.
 
 An ordered LIMIT 1 with a literal offset also supplies at most one row.
-To share it across equal parameter tuples, the scalar must copy an
+To share it across equal parameter tuples, the scalar can copy an
 integral ORDER BY key. Every peer then supplies the same value, including
-NULL. The [lookup](rbo_verifier/lateral_expansion.py) computes one slice per
+NULL. A different integral payload is safe if column copies and filters
+trace the order back to a complete unique scan key with no possible NULL
+ties. The [lookup](rbo_verifier/lateral_expansion.py) computes one slice per
 distinct parameter tuple and reattaches the result to all original rows.
-For a different payload, two invocations on identical outer rows could
+Without either guarantee, two invocations on identical outer rows could
 legally choose different values. The [row evaluator](ut/test_lateral_expansion.py)
 finds a counterexample to sharing that lookup.
 
@@ -2531,8 +2555,16 @@ its contributing branch supplies a nonnullable partial for every key. The
 physical congruence check compares each keyed branch over the shared input
 with its logical projection, checks that transports preserve multiplicities
 and that the final tasks own whole groups, then checks the remaining result
-ordering and limits. Integral AVG still requires sufficient binary64 headroom
-at the requested row bound. Unmatched shapes continue through the task evaluator.
+ordering and limits. A nullable lane keeps its NULL result when the group
+exists but every argument is NULL. Only required outputs may unwrap.
+
+For grouped and global AVG, the proof checks that the active arm carries
+the matching sum and count state. It can fold a private deduplication
+over exactly the group keys and argument into AVG(DISTINCT argument).
+The bag proof rechecks arithmetic on the original input, including
+binary64 rounding, Decimal accumulator capacity and count headroom.
+It cannot assume the same visit order across tasks. Unmatched shapes
+continue through the task evaluator.
 
 ### Checked restrictions on a large physical endpoint
 
