@@ -71,6 +71,21 @@ Two means at least one check was inconclusive or an error occurred, so
 also check for counterexamples in the report. An invalid corpus or an
 empty selection fails without a results list.
 
+Use `--row-bounds` in place of `--rows` to check several bounds together.
+
+```bash
+"$v/bin/kqp_rbo_verify" --native-corpus "$corpora/grouping" \
+  --row-bounds 2 1000000000000000000 --solver "$solver" --workers 8
+```
+
+Read `counts_by_bound` for the totals at each bound. The `row_bounds`
+list keeps the first occurrence of each requested bound. Each case's
+`verdict.results` follows that order. A proof for a larger input cap
+can establish a smaller one (`implied_by_row_bound`). Conversely a
+concrete witness also refutes larger caps (`witness_row_bound`).
+`--explicit-rows` constructs the row obligations independently at every
+bound. Use small bounds for that mode.
+
 The command validates the corpus and groups cases by their original
 observation. Each worker keeps at most four decoded plans for its current
 group, rechecking the file digest on reuse. Every comparison constructs

@@ -92,8 +92,10 @@ def _selected(options):
 
 def run(options):
     cases = _selected(options)
-    flags = ["--rows", str(options.rows), "--solver", str(options.solver),
-             "--timeout-ms", str(options.timeout_ms), "--construction-timeout-ms", str(options.construction_timeout_ms)]
+    bounds = list(dict.fromkeys(options.row_bounds or [options.rows]))
+    flags = ["--row-bounds" if options.row_bounds else "--rows", *map(str, bounds),
+             "--solver", str(options.solver), "--timeout-ms", str(options.timeout_ms),
+             "--construction-timeout-ms", str(options.construction_timeout_ms)]
     if options.explicit_rows:
         flags.append("--explicit-rows")
     if options.search_scalar_witness:
@@ -112,7 +114,20 @@ def run(options):
             results = [item for group in pool.map(_check_group, jobs) for item in group]
     by_id = {row["case_id"]: row for _, row in results}
     ordered = [by_id[case["id"]] for case in cases]
-    return max(code for code, _ in results), {
+    code = max(rc for rc, _ in results)
+    if options.row_bounds:
+        # The single-pair command owns all cross-bound reasoning. Summarize
+        # only complete sweeps, including any per-bound admission failures.
+        counts = {str(n): Counter() for n in bounds}
+        for row in ordered:
+            sweep = row["verdict"].get("results", ())
+            if [v["row_bound"] for v in sweep] != bounds:
+                reason = row["verdict"].get("reason", "incomplete bound sweep")
+                raise OfflineError(f"{row['case_id']}: {reason}")
+            for verdict in sweep:
+                counts[str(verdict["row_bound"])][verdict["status"]] += 1
+        return code, {"row_bounds": bounds, "counts_by_bound": counts, "results": ordered}
+    return code, {
         "row_bound": options.rows, "counts": Counter(row["verdict"]["status"] for row in ordered),
         "results": ordered,
     }
@@ -125,7 +140,9 @@ def main(arguments):
     parser.add_argument("--rule", help="exact rule name in the captured event")
     parser.add_argument("--stage", help="exact stage name")
     parser.add_argument("--changed-only", action="store_true", help="skip byte-identical pairs")
-    parser.add_argument("--rows", type=int, default=2)
+    bounds = parser.add_mutually_exclusive_group()
+    bounds.add_argument("--rows", type=int, default=2)
+    bounds.add_argument("--row-bounds", type=int, nargs="+", help="check several upper bounds per pair")
     parser.add_argument("--solver", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=1, help="parallel groups of cases, default 1")
     parser.add_argument("--timeout-ms", type=int, default=10000, help="solver budget per case")
@@ -134,7 +151,8 @@ def main(arguments):
     mode.add_argument("--explicit-rows", action="store_true")
     mode.add_argument("--search-scalar-witness", action="store_true")
     options = parser.parse_args(arguments)
-    if options.rows < 0 or min(options.workers, options.timeout_ms, options.construction_timeout_ms) < 1:
+    if (min(options.row_bounds or [options.rows]) < 0
+            or min(options.workers, options.timeout_ms, options.construction_timeout_ms) < 1):
         parser.error("rows must be nonnegative and workers and timeouts must be positive")
     try:
         code, result = run(options)
