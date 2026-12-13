@@ -206,7 +206,15 @@ def guarded_process(arguments: list[str], directory: Path, limits: Limits, envir
             "effective_rlimits": {str(kind): value for kind, value in effective.items()}}
 
 
-def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, *, search_scalar_witness=False) -> dict:
+def _check_row_mode(verdict: dict, explicit_rows: bool) -> None:
+    if verdict.get("explicit_rows", False) is not explicit_rows:
+        raise OfflineError("verifier row mode does not match this run")
+    if explicit_rows and verdict["status"] == "VERIFIED_BOUNDED" and verdict.get("proof_method") != "smt":
+        raise OfflineError("explicit rows require an SMT proof of the direct comparison")
+
+
+def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, *,
+                    search_scalar_witness=False, explicit_rows=False) -> dict:
     if process["stop_reason"]:
         return {"status": "UNKNOWN", "phase": "offline_guard", "reason": process["stop_reason"],
                 "row_bound": limits.rows, "task_bound": 2}
@@ -218,6 +226,7 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
     status = verdict.get("status")
     if status not in EXITS or process["exit_code"] != EXITS[status]:
         raise OfflineError("verifier status and exit code disagree")
+    _check_row_mode(verdict, explicit_rows)
     bounded = status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE", "SCHEMA_MISMATCH", "UNKNOWN"}
     if "witness_error_side" in verdict and (
             status != "COUNTEREXAMPLE" or not isinstance(verdict.get("witness"), dict)
@@ -289,7 +298,7 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
 
 
 def _case_command(root: Path, case: dict, directory: Path, solver: Path, limits: Limits, *,
-                  cache: Path | None, emit_smt: bool, search_scalar_witness: bool,
+                  cache: Path | None, emit_smt: bool, search_scalar_witness: bool, explicit_rows: bool,
                   contract_file: Path | None) -> list[str]:
     """Build a standalone command that also works after the cache is gone."""
     scope = case["scope"]
@@ -314,13 +323,15 @@ def _case_command(root: Path, case: dict, directory: Path, solver: Path, limits:
             arguments.append(f"--diagnostic-transformation-{scope}")
         if scope in {"pair", "native-pair"}:
             arguments.extend(("--diagnostic-observation-snapshot", path("observation")))
-        if native and not emit_smt:
+        if native and not emit_smt and not explicit_rows:
             for role in via_roles(case["inputs"]):
                 arguments.extend(("--via", path(role)))
     arguments.extend(("--solver", str(solver), "--rows", str(limits.rows),
                       "--timeout-ms", str(limits.solver_ms), "--construction-timeout-ms", str(limits.construction_ms)))
     if emit_smt:
         arguments.extend(("--emit-smt", str(directory / "obligation.smt2")))
+    if explicit_rows:
+        arguments.append("--explicit-rows")
     if search_scalar_witness and native:
         arguments.append("--search-scalar-witness")
     if contract_file is not None:
@@ -330,11 +341,13 @@ def _case_command(root: Path, case: dict, directory: Path, solver: Path, limits:
 
 def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, limits: Limits,
                selected: list[str] | None = None, emit_smt: bool = False, search_scalar_witness: bool = False,
-               assume_total_udfs: Path | None = None, shard: str | None = None,
+               explicit_rows: bool = False, assume_total_udfs: Path | None = None, shard: str | None = None,
                _sweep_cache: Path | None = None) -> dict:
     limits.validate()
     if emit_smt and search_scalar_witness:
         raise OfflineError("scalar witness search requires verdict-only output")
+    if explicit_rows and search_scalar_witness:
+        raise OfflineError("--explicit-rows cannot be combined with --search-scalar-witness")
     root, output, verifier_root, solver = (path.resolve() for path in (root, output, verifier_root, solver))
     if output.exists():
         raise OfflineError("run output must be a new directory")
@@ -356,6 +369,8 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
         cases = cases[int(index)::int(count)]
     if not cases:
         raise OfflineError("no cases selected")
+    if explicit_rows and any(case["scope"] == "prefix" for case in cases):
+        raise OfflineError("--explicit-rows cannot check transformation prefixes")
     source = source_identity(verifier_root)
     solver_hash = digest(solver)
     python_hash = digest(Path(sys.executable).resolve())
@@ -363,6 +378,8 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
                 "task_bound": 2, "emit_smt": emit_smt}
     if search_scalar_witness:
         identity["search_scalar_witness"] = True
+    if explicit_rows:
+        identity["explicit_rows"] = True
     if assume_total_udfs is not None:
         from native_adapter.contracts import load_assumptions
         if any(case["scope"] != "native-pair" for case in cases):
@@ -403,14 +420,16 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
             directory = output / case["id"]
             directory.mkdir()
             arguments = _case_command(root, case, directory, solver, limits, cache=cache, emit_smt=emit_smt,
-                                      search_scalar_witness=search_scalar_witness, contract_file=contract_file)
+                                      search_scalar_witness=search_scalar_witness, explicit_rows=explicit_rows,
+                                      contract_file=contract_file)
             atomic_json(directory / "command.json", arguments)
             process = None
             try:
                 recheck(case)
                 process = guarded_process(arguments, directory, limits, environment)
                 recheck(case)
-                verdict = _decode_verdict(directory, process, case, limits, search_scalar_witness=search_scalar_witness)
+                verdict = _decode_verdict(directory, process, case, limits, search_scalar_witness=search_scalar_witness,
+                                          explicit_rows=explicit_rows)
                 if (not process["stop_reason"]
                         and verdict.get("assumed_total_udfs") != identity.get("assumed_total_udfs")):
                     raise OfflineError("verdict UDF assumptions differ from the run configuration")
@@ -461,6 +480,10 @@ def _load_run(root: Path):
                 or receipt.get("verifier_sha256") != configuration["verifier"]["sha256"]
                 or receipt.get("solver_sha256") != configuration["solver"]["sha256"]):
             raise OfflineError("receipt does not match run identity")
+        # A guard stop or infrastructure failure has no child verdict.
+        stopped = result["status"] == "UNKNOWN" and receipt["verdict"].get("phase") == "offline_guard"
+        if result["status"] != "INFRA_ERROR" and not stopped:
+            _check_row_mode(receipt["verdict"], comparison.get("explicit_rows", False))
         receipts[case_id] = receipt
     if set(receipts) != set(comparison["cases"]):
         raise OfflineError("run is incomplete or contains unexpected cases")
@@ -471,7 +494,7 @@ def compare_runs(before: Path, after: Path) -> dict:
     left, old = _load_run(before)
     right, new = _load_run(after)
     if left["comparison"] != right["comparison"]:
-        raise OfflineError("runs use different cases, capture hashes, scopes, bounds or resource budgets")
+        raise OfflineError("runs use different cases, capture hashes, scopes, bounds, modes or resource budgets")
     if left["solver"]["sha256"] != right["solver"]["sha256"] or left["python"] != right["python"]:
         raise OfflineError("runs use different solver or Python identities")
     rows = []

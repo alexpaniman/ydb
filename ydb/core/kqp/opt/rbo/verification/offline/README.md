@@ -213,6 +213,21 @@ python3 -m offline run "$corpora/windows" --rule 'Expand whole partition window 
   --rows 2 --solver "$solver" --output "$work/window-expansion"
 ```
 
+To audit all 23 expansions with Z3, select the same rule and request
+explicit rows. This run reads the same captured bytes and skips structural
+proofs. It needs no new export or database.
+
+```bash
+python3 -m offline run "$corpora/windows" --rule 'Expand whole partition window rule' \
+  --rows 2 --solver "$solver" --explicit-rows --solver-ms 45000 --wall-seconds 240 \
+  --output "$work/window-rows"
+```
+
+In the frozen window corpus the summary gives 23 bounded proofs.
+Each case's `receipt.json` records `"explicit_rows": true` and
+`"proof_method": "smt"` in the verdict. Add `--emit-smt` to retain
+`obligation.smt2` alongside each receipt.
+
 The [window results](../BENCHMARK_COVERAGE.md#window-rewrites) separate
 logical rewrites from subsequent join planning. To include every event,
 run the sweep below with `"$corpora/windows"` as the corpus argument.
@@ -445,7 +460,7 @@ Use `--scope native-pair` for two typed native archives and pass the initial
 archive as `--observation`. Add repeatable `--via PLAN` arguments at import
 to save intermediate logical archives in order. The runner invokes the Python
 native adapter and verifies the archive digests in each bounded verdict,
-including the full sequence of links in a composed proof. With `--emit-smt`
+including the full sequence of links in a composed proof. With `--explicit-rows` or `--emit-smt`
 it requests the direct obligation for the pair. For a benchmark directory
 captured with `--rbo-stop-after-stage`, import all its roots together:
 
@@ -493,6 +508,11 @@ checkouts, use `--verifier-root /checkout/ydb/core/kqp/opt/rbo/verification`.
 Add `--search-scalar-witness` for one additional counterexample probe on
 inconclusive native pairs. The run records this setting in its comparison
 identity and validates each recovered witness against its search caps.
+Use `--explicit-rows` for direct pairs, endpoints or bundles. This mode
+excludes prefix checks and `--search-scalar-witness`. The runner checks
+the mode on every child verdict and accepts a proof only with method
+`smt`. Use the same mode for every shard of a report and on both sides
+of `offline compare`.
 The child runs the appropriate native or semantic verifier directly from that source root. The
 identity hashes all Python source in `rbo_verifier`, `native_adapter` and this
 offline package, including dirty edits, and records the Python and solver

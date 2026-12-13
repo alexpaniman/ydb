@@ -1,5 +1,6 @@
 """Import and replay checked adjacent native rule events."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -230,6 +231,45 @@ class RuleTest(unittest.TestCase):
         info = self.ingest()
         self.assertEqual(info["imported"], 3, info)
         self.assertEqual(list(info["capture_gaps"]), ["unit.sample.sql.r1.e001"])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_explicit_replay_compares_the_original_pair_and_records_the_mode(self):
+        from offline.cli import main
+
+        self.ingest()
+        direct, ordinary = self.root / "direct", self.root / "ordinary"
+        for path, spec, extra in ((direct, "0/2", ["--explicit-rows", "--emit-smt"]), (ordinary, "1/2", [])):
+            with patch("builtins.print"):
+                code = main(["run", str(self.corpus), "--solver", SOLVER, "--shard", spec,
+                             "--output", str(path), *extra])
+            self.assertEqual(code, 0)
+        self.assertTrue(read_json(direct / "configuration.json")["comparison"]["explicit_rows"])
+        receipt, = direct.glob("*/receipt.json")
+        verdict = read_json(receipt)["verdict"]
+        self.assertEqual(verdict["status"], "VERIFIED_BOUNDED")
+        self.assertIs(verdict["explicit_rows"], True)
+        self.assertEqual(verdict["proof_method"], "smt")
+        self.assertTrue(receipt.with_name("obligation.smt2").stat().st_size)
+        with self.assertRaisesRegex(OfflineError, "different"):
+            report(self.corpus, [direct, ordinary])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_explicit_run_ignores_saved_intermediate_proof_links(self):
+        from offline.corpus import import_case
+
+        original, middle = self.root / "original.json", self.root / "middle.json"
+        atomic_json(original, Fixture().raw)
+        atomic_json(middle, {"uninterpreted": "this archive cannot be a proof step"})
+        import_case(self.corpus, "direct", {"export_kind": "synthetic", "description": "Direct comparison"},
+                    scope="native-pair", before=original, after=original, observation=original, via=(middle,))
+        output = self.root / "check"
+        summary = run_corpus(self.corpus, output, Path(SOLVER), verifier_root=Path(__file__).resolve().parents[2],
+                             limits=Limits(), explicit_rows=True)
+        self.assertEqual(summary["counts"], {"VERIFIED_BOUNDED": 1})
+        command = json.loads((output / "direct/command.json").read_bytes())
+        self.assertIn("--explicit-rows", command)
+        self.assertNotIn("--via", command)
+        self.assertEqual(read_json(output / "direct/receipt.json")["verdict"]["proof_method"], "smt")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_merge_independent_shards(self):
