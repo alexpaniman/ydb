@@ -1,6 +1,7 @@
 """Materialize read-only regression SQL for the native capture command."""
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -247,18 +248,46 @@ def global_scalar_examples():
                 yield prefix + select + suffix + ";"
 
 
-def filtered_scalar_examples():
+@dataclass(frozen=True)
+class FilteredScalar:
+    sql: str
+    field: str
+    probe_filter: str = ""
+    lookup_filter: str = ""
+
+
+def filtered_scalar_cases(*, distinct=False):
     """A missing probe can hide a scalar error only if it can miss two lookup rows."""
+    select = "SELECT DISTINCT" if distinct else "SELECT"
     for field in ("id", "x"):
-        scalar = f"(SELECT {field} FROM `/Root/rhs`)"
+        scalar = f"({select} {field} FROM `/Root/rhs`)"
         for gate in ("id != 7l", "id != 7l AND id != 8l", "x IS NOT NULL"):
             for suffix in ("", " ORDER BY k", " ORDER BY k LIMIT 1"):
-                yield ("PRAGMA YqlSelect = 'force';\n"
+                sql = ("PRAGMA YqlSelect = 'force';\n"
                        f"SELECT id AS k, {scalar} AS v FROM `/Root/rhs` WHERE {gate}{suffix};")
+                yield FilteredScalar(sql, field, probe_filter=gate)
     for gate in ("x IS NOT NULL", "x > 0l", "id > 0l"):
         for op in ("=", "!=", "<"):
-            yield ("PRAGMA YqlSelect = 'force';\n"
-                   f"SELECT id AS k FROM `/Root/rhs` WHERE x {op} (SELECT id FROM `/Root/rhs` WHERE {gate});")
+            sql = ("PRAGMA YqlSelect = 'force';\n"
+                   f"SELECT id AS k FROM `/Root/rhs` WHERE x {op} ({select} id FROM `/Root/rhs` WHERE {gate});")
+            yield FilteredScalar(sql, "id", lookup_filter=gate)
+    if distinct:
+        for op in ("=", "!=", "<"):
+            for gate in ("", "x IS NOT NULL", "x IS NULL"):
+                where = f" WHERE {gate}" if gate else ""
+                sql = ("PRAGMA YqlSelect='force';\n"
+                       f"SELECT id AS k FROM `/Root/rhs` WHERE x {op} (SELECT DISTINCT x FROM `/Root/rhs`{where});")
+                yield FilteredScalar(sql, "x", lookup_filter=gate)
+        for gate in ("x IS NOT NULL", "x IS NULL", "x != 7l", "id != 7l", "x != 7l OR x IS NULL"):
+            for field in ("id", "x"):
+                sql = ("PRAGMA YqlSelect='force';\n"
+                       f"SELECT DISTINCT x AS k, (SELECT DISTINCT {field} FROM `/Root/rhs`) AS v "
+                       f"FROM `/Root/rhs` WHERE {gate};")
+                yield FilteredScalar(sql, field, probe_filter=gate)
+
+
+def filtered_scalar_examples(*, distinct=False):
+    return (case.sql for case in filtered_scalar_cases(distinct=distinct))
 
 
 def prepare(directory, suite="subqueries"):
@@ -281,11 +310,11 @@ def prepare(directory, suite="subqueries"):
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
-    if suite in ("global-scalars", "filtered-scalars"):
+    if suite in ("global-scalars", "filtered-scalars", "distinct-scalars"):
         if suite == "global-scalars":
             add("GeneratedGlobal", None, global_scalar_examples())
         else:
-            add("GeneratedFiltered", None, filtered_scalar_examples())
+            add("GeneratedFiltered", None, filtered_scalar_examples(distinct=suite == "distinct-scalars"))
         return finish([f"CREATE TABLE `/Root/{table}` (id Int64 NOT NULL, x Int64, PRIMARY KEY (id)) "
                        "PARTITION BY HASH(id) WITH (STORE=COLUMN);" for table in ("lhs", "rhs")])
 
@@ -485,7 +514,8 @@ if __name__ == "__main__":
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
-                                            "filtered-scalars", "mixed-moments", "decimal-boundaries", "integer-averages"),
+                                            "filtered-scalars", "distinct-scalars", "mixed-moments",
+                                            "decimal-boundaries", "integer-averages"),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)
