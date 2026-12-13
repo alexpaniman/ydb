@@ -6,6 +6,41 @@ are different evidence. The [archived finding inventory](history/pre-audit-refac
 retains the original observations and fix commits; do not read its milestone
 statuses as fresh results.
 
+## Equal Decimal values can reach different tasks before a semi join
+
+The captured two-task HashV2 plan loses a match. The real DQ output
+partitioner confirms the routing and the explicit SMT interpreter confirms
+the result difference with those tasks fixed. This is a plan-level
+reproduction. A distributed cluster execution remains untested.
+
+Generate the schema and queries with
+`python3 tools/regression_inputs.py /tmp/decimal --suite decimal-joins`.
+Case 17 uses the following query.
+
+```sql
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='0';
+PRAGMA ydb.HashJoinMode='grace';
+SELECT l.Id AS id, l.K AS original_key FROM `/Root/DecimalDomainLow` AS l
+WHERE EXISTS (SELECT 1 FROM `/Root/DecimalDomainHigh` AS r WHERE r.K = l.K);
+```
+
+Give each table one row with Id 1. In the low table store 1 as Decimal(10,0).
+In the high table store 1.0 as Decimal(12,1). The logical query returns the
+low row. The stage graph shuffles the original keys, so DQ sends coefficient
+1 to task 0 and coefficient 10 to task 1. Neither task can find a pair. The
+common-type conversion in `kqp_rbo_physical_join_builder.cpp` happens locally,
+after the shuffle in `kqp_stage_graph.cpp`. The same issue adds an unwanted
+row for NOT EXISTS and works in both input directions (cases 17–20).
+
+Run `--native-endpoint` on the initial and final history snapshots with
+`--rows 1`. Its default symbolic partition functions permit collisions and
+splits. For a concrete check, `routing_ut/decimal_shuffle_ut.cpp` exercises
+the two production output channels. `test_decimal_shuffle_precedes_join_conversion`
+pins the corresponding task decisions and values in the explicit SMT model.
+The control values 3 and 3.0 reach task 0 together. The broadcast plans
+(cases 36–39) preserve matches for all inputs at the tested bounds.
+
 ## JSON_VALUE can change DISTINCT results on ColumnShard subcolumns
 
 The [offline replay](json_replay/main.cpp) calls the production

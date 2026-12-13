@@ -63,8 +63,8 @@ def sum_result_type(input_type: str) -> str | None:
     return decimal.sum_type(input_type)
 
 
-# These two runtime implementations have separate admission checks.
-# Decimal has only been reviewed for packing.
+# Separate allowlists for two independent runtime implementations.
+# Decimal also requires validation of its precision and scale.
 NULL_EQUAL_JOIN_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "Timestamp"}
 STABLE_PICKLE_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "Timestamp"}
 # Opaque input tokens support identity and transport only. Their arbitrary
@@ -80,6 +80,11 @@ def is_decimal_type(scalar_type: str) -> bool:
 def supports_stable_pickle(scalar_type: str | None) -> bool:
     """Same-type packed equality, including a single optional layer."""
     return isinstance(scalar_type, str) and (scalar_type in STABLE_PICKLE_TYPES or is_decimal_type(scalar_type))
+
+
+def supports_null_equal_join(scalar_type: str) -> bool:
+    """BlockHashJoin compares the stored key including Decimal NaN."""
+    return scalar_type in NULL_EQUAL_JOIN_TYPES or is_decimal_type(scalar_type)
 
 
 def key_matches_itself(scalar_type: str, nullable: bool, *, equal_nulls: bool) -> bool:
@@ -173,6 +178,11 @@ def shuffle_key_type(hash_function: str, scalar_type: str) -> str:
         # Row and block V2 hash the unwrapped DataType. Both reach
         # GetIntegerHash<T>, whose integral std::hash is a cast to size_t.
         return "integer"
+    if hash_function == "HashV2" and (dtype := decimal.parse_type(scalar_type)):
+        # DQ hashes the two halves of the stored coefficient before the
+        # join converts keys to a common scale. Equal values share a code
+        # across precision changes but can be routed apart across scales.
+        return f"Decimal(scale={dtype.scale})"
     return scalar_type
 
 

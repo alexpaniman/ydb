@@ -1956,14 +1956,15 @@ class SnapshotTest(unittest.TestCase):
             value["plan"]["nodes"][-1]["keys"][0]["equal_nulls"] = bad
             with self.assertRaisesRegex(SnapshotError, "expected a Boolean"):
                 parse_snapshot(value)
-        for scalar_type in (*INTEGER_TYPES, "Bool", "String", "Utf8", "Date", "Datetime", "Timestamp"):
+        for scalar_type in (*INTEGER_TYPES, "Bool", "String", "Utf8", "Date", "Datetime", "Timestamp", "Decimal(15,2)"):
             value = shared_join_snapshot()
             for table in value["schema"]["tables"]:
                 table["columns"][0]["type"] = scalar_type
             value["plan"]["nodes"][-1]["keys"][0]["equal_nulls"] = True
             parse_snapshot(value)
         for left_type, right_type in (("Int64", "Int32"), ("String", "Utf8"),
-                                      ("Decimal(15,2)", "Decimal(15,2)"),
+                                      ("Decimal(15,2)", "Decimal(15,3)"),
+                                      ("Decimal(15,2)", "Decimal(16,2)"),
                                       ("Timestamp64", "Timestamp64")):
             value = shared_join_snapshot()
             for table, scalar_type in zip(value["schema"]["tables"], (left_type, right_type)):

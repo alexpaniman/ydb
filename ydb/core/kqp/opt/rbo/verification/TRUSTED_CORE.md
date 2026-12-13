@@ -327,6 +327,13 @@ the value to `size_t` before the common hash combination and spreading steps.
 ColumnShardHashV1 retains its separate key representation. The native reader
 uses this rule both in the row evaluator and in partitioned join proofs.
 
+For Decimal, the row and block HashV2 implementations combine the two halves
+of the stored coefficient. Precision is absent from both halves. At a fixed
+scale, equal keys have identical codes, including null-equal NaN. Across
+scales, numerical equality does not imply co-location. The row encoder uses
+separate functions by scale and the physical join proof requires the same
+scale for corresponding shuffle keys. See [the two-task check](FINDINGS.md#equal-decimal-values-can-reach-different-tasks-before-a-semi-join).
+
 
 ## Symbolic query inputs
 
@@ -1002,8 +1009,13 @@ requires both rows and the residual predicate. This follows the per-key
 `MakeNullSafeJoinKeys` choice between native null matching and StablePickle.
 
 Admission requires identical fixed-width integer, Bool, String, Utf8, Date,
-Datetime or Timestamp types, with at most one Optional layer. Decimal, floating
-point and cross-type null-equal comparisons remain unsupported. Existing compact
+Datetime, Timestamp or Decimal types, with at most one Optional layer.
+For Decimal this includes identical precision and scale. The block join builder
+turns NaN into a nonmatching NULL key only for ordinary equality. With
+`EqualNulls`, the DQ layout converters retain the stored coefficient and match
+equal NaN codes. Ordinary equality cannot reattach a copied Decimal key even
+when required. See `key_matches_itself` and the correlated EXISTS controls.
+Floating point and cross-type null-equal comparisons remain unsupported. Existing compact
 join admission still requires a nonnullable complete catalog key on the RHS.
 The concrete oracle covers all ten join kinds over 256 two-slot bag pairs each;
 native mutation checks remove the flag and must expose lost NULL matches.
