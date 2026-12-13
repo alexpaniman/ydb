@@ -16,7 +16,7 @@ from .ir import (
 )
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names, grouped_aggregate,
-    is_key_only_group, is_scalar_group, positive_prefix, projection_chain, subquery_form,
+    is_key_only_group, is_scalar_group, positive_prefix, projection_chain, repeatable_lookup_group, subquery_form,
 )
 from .types import INTEGER_TYPES, STRING_TYPES
 
@@ -424,9 +424,13 @@ def _lateral_aggregate(apply, nodes, schemas, fresh, closed_right):
     if not is_scalar_group(group):
         return ()
     outer = nodes[apply.left]
-    unique = (isinstance(outer, Aggregate) and outer.phase == "undefined" and not outer.aggregates
-              and not outer.distinct_all and set(outer.keys) <= {d for _, d in apply.bindings})
-    if not _closed_probe_input(outer.input if unique else outer.id, nodes, {}):
+    unique = is_key_only_group(outer) and set(outer.keys) <= {d for _, d in apply.bindings}
+    if unique:
+        # A domain of distinct parameters can itself come from GROUP BY.
+        # It is read once for the lookup and again to restore empty groups.
+        if not _closed_group_input(nodes[outer.input], nodes, lambda key: repeatable_lookup_group(nodes[key])):
+            return ()
+    elif not _closed_probe_input(outer.id, nodes, {}):
         return ()
     parsed = lateral_body(apply, nodes[group.input], nodes, closed_right=closed_right)
     if parsed is None:

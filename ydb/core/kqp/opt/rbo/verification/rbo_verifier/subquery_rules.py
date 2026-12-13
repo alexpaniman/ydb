@@ -102,6 +102,20 @@ def is_key_only_group(node):
             and not node.aggregates and not node.distinct_all)
 
 
+def repeatable_lookup_group(group: Aggregate) -> bool:
+    """Reductions that preserve a key's result under any visit order.
+
+    Fixed-width SUM wraps modulo the output width, so reordering or
+    evaluating another parameter's group cannot affect its result.
+    Decimal SUM and rounded reductions need separate arithmetic proofs.
+    """
+    return (group.phase == "undefined" and not group.distinct_all
+            and all(not t.unwrap and t.state is None
+                    and (t.function in {"count", "min", "max"}
+                         or t.function == "sum" and t.output_type in INTEGER_TYPES)
+                    for t in group.aggregates))
+
+
 def is_scalar_group(group):
     return (isinstance(group, Aggregate) and not group.keys and group.phase == "undefined" and not group.distinct_all
             and all(not t.unwrap and t.function in {"count", "sum", "avg", "min", "max"}
