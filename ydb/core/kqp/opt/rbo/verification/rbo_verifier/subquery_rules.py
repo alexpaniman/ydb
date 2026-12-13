@@ -96,6 +96,12 @@ def empty_group_columns(traits, domain_fields):
     return tuple(columns)
 
 
+def is_key_only_group(node):
+    """Nonempty GROUP BY with no reductions. It preserves empty input."""
+    return (isinstance(node, Aggregate) and node.phase == "undefined" and bool(node.keys)
+            and not node.aggregates and not node.distinct_all)
+
+
 def is_scalar_group(group):
     return (isinstance(group, Aggregate) and not group.keys and group.phase == "undefined" and not group.distinct_all
             and all(not t.unwrap and t.function in {"count", "sum", "avg", "min", "max"}

@@ -50,12 +50,29 @@ def propose_dependencies(before, limits):
     return _with_dependencies(limits, dependencies)
 
 
+def _grouped_dependencies(snapshot, group, table, names):
+    """COUNT over GROUP BY (k, v) only needs one distinct v per k."""
+    columns = table.column_map()
+    if not group.keys or not names or any(columns[c].type not in INTEGER_TYPES for c in names):
+        return ()
+    try:
+        lookup = source_lookup(snapshot, group.input)
+    except ValueError:
+        return ()
+    return tuple(FunctionalDependency(table.name, names, c) for c in lookup.group_columns or () if c not in names)
+
+
 def propose_guard_limits(before, after, bound):
-    """Suggest one domain for all checked lookups. The complete pair must still prove."""
+    """Try constraints on grouped values before restricting raw row counts.
+
+    Every suggestion covers the complete pair and needs a fresh proof.
+    """
     limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
     caps = dict(limits.caps)
     per_key = {(k.table, k.columns): k.maximum for k in limits.key_row_bounds}
     dependencies = set(limits.dependencies)
+    grouped = set()
+    by_value = set()
     for snapshot in (before, after):
         nodes = snapshot.plan.node_map()
         tables = snapshot.table_map()
@@ -89,10 +106,27 @@ def propose_guard_limits(before, after, bound):
             columns = table.column_map()
             if names and all(columns[c].type in INTEGER_TYPES | STRING_TYPES for c in names):
                 key = table.name, names
-                per_key[key] = min(1, per_key.get(key, 1))
-    keys = tuple(sorted(KeyRowBound(t, cols, n) for (t, cols), n in per_key.items()))
-    candidate = replace(_with_dependencies(limits, dependencies), caps=caps, key_row_bounds=keys)
-    return candidate if candidate != limits else None
+                if proposed := _grouped_dependencies(snapshot, group, table, names):
+                    grouped.add(key)
+                    by_value.update(proposed)
+                else:
+                    per_key[key] = min(1, per_key.get(key, 1))
+
+    def candidate(required):
+        keys = tuple(sorted(KeyRowBound(t, cols, n) for (t, cols), n in per_key.items()))
+        return replace(_with_dependencies(limits, required), caps=caps, key_row_bounds=keys)
+
+    if grouped:
+        weaker = candidate(dependencies | by_value)
+        if weaker != limits:
+            yield weaker
+        # A nullable determinant, another guard or a native join obligation
+        # can still require the stronger NULL-safe row cap.
+        for key in grouped:
+            per_key[key] = min(1, per_key.get(key, 1))
+    by_count = candidate(dependencies)
+    if by_count != limits:
+        yield by_count
 
 
 def _group_sources(expr, inputs):

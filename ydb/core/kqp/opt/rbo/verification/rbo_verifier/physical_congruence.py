@@ -7,7 +7,7 @@ from .aggregate_inputs import fold_argument_deduplication
 from .analysis import ValidatedPlan, _order_insensitive_limits, _project_effects, analyze_validated
 from .bounds import table_rows
 from .subquery_congruence import subquery_observation
-from .subquery_rules import simplify_probe_inputs
+from .subquery_rules import is_key_only_group, simplify_probe_inputs
 from .distinct_unwrap import common_success
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
@@ -596,7 +596,7 @@ def bounded_scalar_guards(snapshot, guards, row_bound):
         # Other aggregates can change filter values with task visitation order.
         for node_id in _plan_descendants(nodes, source):
             node = nodes[node_id]
-            if isinstance(node, Aggregate) and node.distinct_all:
+            if is_key_only_group(node) or (isinstance(node, Aggregate) and node.distinct_all):
                 continue
             if not isinstance(node, (EmptySource, Scan, Filter, Project)):
                 return False

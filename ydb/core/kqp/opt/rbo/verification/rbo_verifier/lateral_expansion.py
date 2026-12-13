@@ -16,7 +16,7 @@ from .ir import (
 )
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names, grouped_aggregate,
-    is_scalar_group, positive_prefix, projection_chain, subquery_form,
+    is_key_only_group, is_scalar_group, positive_prefix, projection_chain, subquery_form,
 )
 from .types import INTEGER_TYPES, STRING_TYPES
 
@@ -40,13 +40,8 @@ def _presence_probes(nodes, schemas):
         if not isinstance(apply, LateralApply) or any(k.right not in schemas[apply.left] for k in join.keys):
             continue
         root = nodes[apply.right]
-        if positive_prefix(root) or _key_only_group(root):
+        if positive_prefix(root) or is_key_only_group(root):
             yield apply.id
-
-
-def _key_only_group(node):
-    return (isinstance(node, Aggregate) and node.phase == "undefined" and bool(node.keys)
-            and not node.aggregates and not node.distinct_all)
 
 
 def _closed_join_input(validated, nodes, root, row_bound):
@@ -382,7 +377,7 @@ def _lateral_union(apply, nodes, schemas, fresh):
     """
     union = nodes[apply.right]
     left = nodes[apply.left]
-    source = left.input if _key_only_group(left) else left.id
+    source = left.input if is_key_only_group(left) else left.id
     columns = tuple(schemas[apply.left])
     if union.ordered or set(columns).intersection(union.output) or not _closed_probe_input(source, nodes, {}):
         return ()
