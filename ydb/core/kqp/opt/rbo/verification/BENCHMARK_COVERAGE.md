@@ -60,6 +60,12 @@ include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
 `d701ccd8600f7205641172541a2a5d587ea7e3e4306bb060592c256f650c1e6f`.
 
+The [rule-wide explicit row check](offline/README.md#check-window-expansion)
+at source SHA-256
+`1abec856aa8f0d38cce6e05b0eae2a2cc759ef15f52e2e364fa8cb09da88b7e4`
+matched all 23 two-row expansion verdicts from the standalone verifier.
+The runner also reproduced all 886 frozen verdicts in the ordinary mode.
+
 The [archive reader](native_adapter/archive.py) at `5f154ae09a4`
 validates opaque hex without materializing unused bytes and reuses
 the expected field sets for type annotations. It still checks every

@@ -70,6 +70,8 @@ def parser():
     mode = run.add_mutually_exclusive_group()
     mode.add_argument("--emit-smt", action="store_true", help="optional canonical formulas; counts against output and wall budgets")
     mode.add_argument("--search-scalar-witness", action="store_true", help="try a smaller scalar counterexample search on inconclusive native pairs")
+    run.add_argument("--explicit-rows", action="store_true",
+                     help="check the original plans with symbolic rows, bypassing structural proofs and saved links")
     defaults = Limits()
     for field in fields(Limits):
         run.add_argument("--" + field.name.replace("_", "-"), type=int, default=getattr(defaults, field.name))
@@ -125,7 +127,7 @@ def main(arguments=None):
             limits = Limits(**{field.name: getattr(options, field.name) for field in fields(Limits)})
             result = run_corpus(options.corpus, options.output, options.solver, verifier_root=options.verifier_root,
                                 limits=limits, selected=options.selected, emit_smt=options.emit_smt,
-                                search_scalar_witness=options.search_scalar_witness,
+                                search_scalar_witness=options.search_scalar_witness, explicit_rows=options.explicit_rows,
                                 assume_total_udfs=options.assume_total_udfs, shard=options.shard)
         else:
             result = compare_runs(options.before, options.after)

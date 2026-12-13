@@ -197,6 +197,28 @@ class OfflineWorkflowTest(unittest.TestCase):
         self.fake_verifier(status="UNKNOWN", code=0)
         self.assertEqual(self.run_fake("bad")["counts"], {"INFRA_ERROR": 1})
 
+    def test_explicit_run_rejects_missing_marker_and_structural_proof(self):
+        self.add()
+        self.fake_verifier()
+        self.assertEqual(self.run_fake("ordinary")["counts"], {"VERIFIED_BOUNDED": 1})
+        self.assertEqual(self.run_fake("ignored", explicit_rows=True)["counts"], {"INFRA_ERROR": 1})
+        for method, expected in (("logical_bag_congruence", "INFRA_ERROR"), ("smt", "VERIFIED_BOUNDED")):
+            answer = {"status": "VERIFIED_BOUNDED", "row_bound": 2, "task_bound": 2,
+                      "explicit_rows": True, "proof_method": method}
+            self.fake_verifier(extra=f"assert '--explicit-rows' in sys.argv\nprint(json.dumps({answer!r}))\nsys.exit(0)")
+            self.assertEqual(self.run_fake(method, explicit_rows=True)["counts"], {expected: 1})
+        with self.assertRaisesRegex(OfflineError, "different cases"):
+            compare_runs(self.root / "ordinary", self.root / "smt")
+        with self.assertRaisesRegex(OfflineError, "search-scalar-witness"):
+            self.run_fake("search", explicit_rows=True, search_scalar_witness=True)
+
+    def test_explicit_run_rejects_prefix_before_launch(self):
+        self.add(scope="prefix")
+        self.fake_verifier()
+        with self.assertRaisesRegex(OfflineError, "prefix"):
+            self.run_fake("prefix", explicit_rows=True)
+        self.assertFalse((self.root / "prefix").exists())
+
     def test_same_size_source_edit_cannot_reuse_stale_bytecode(self):
         self.add()
         source = self.fake_verifier()

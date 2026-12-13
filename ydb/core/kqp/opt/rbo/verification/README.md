@@ -197,6 +197,8 @@ the cross-check open.
 For example, the [window expansion walkthrough](offline/README.md#check-window-expansion)
 checks integer AVG over grouped sums. At three rows a singleton range
 on a nullable grouping column lets the verifier rule out regrouping errors.
+To check every saved example of a rule, add `--explicit-rows` to
+`python3 -m offline run` with the same `--rule` selection.
 
 For ordered results, Z3 may first check a
 [proposed ordering](TRUSTED_CORE.md#checking-a-proposed-ordering). One
