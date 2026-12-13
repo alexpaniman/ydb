@@ -8,7 +8,7 @@ possible count or probe cannot stand in for all executions.
 
 from dataclasses import dataclass
 
-from .ir import EmptySource, Expr, Filter, Join, Project, ScalarSubplan, Scan, Snapshot, SnapshotError
+from .ir import EmptySource, Expr, Filter, Join, Limit, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import _plain_projection, comparison_input, comparison_probe
 from .physical_congruence import (
@@ -61,12 +61,16 @@ def _checked_use(nodes, schemas, site, checked, column) -> tuple[str, str] | Non
 
 def direct_comparison(snapshot: Snapshot, schemas) -> Comparison | None:
     """Recognize one scalar call or its checked COUNT/MIN expansion."""
-    if snapshot.semantic_mode or snapshot.stage_graph:
+    if snapshot.semantic_mode or snapshot.stage_graph or not _has_only_blocking_limits(snapshot):
         return None
     plan = snapshot.plan
     nodes = plan.node_map()
     site = nodes[plan.root]
-    while _plain_projection(site):
+    # Explicit row evaluation retains terminal operators. A full sort or
+    # positive TopSort must finish its input, so every candidate reaches
+    # the comparison. The blocking check above rejects a streaming or
+    # zero Take, which could skip a comparison.
+    while _plain_projection(site) or isinstance(site, (Sort, Limit)):
         site = nodes[site.input]
     guards = [(n, c) for n in plan.nodes if isinstance(n, Project)
               for c in n.columns if c.require_at_most_one is not None]

@@ -547,7 +547,11 @@ two rows across all tables together. The nested `sample_bounds`
 and `witness` describe that input. Each entry in `failed_guards` gives
 the plan `side`, the `node` and the failed `condition`. A `producer_count`
 exceeds one. An `unprobed_group` exceeds one for a key without a matching
-probe. The conditional proof still covers
+probe or for a global scalar with an empty probe input. For example, in
+`WHERE t1.c > (SELECT t2.c FROM t2)`, two rows of `t2` cause an error
+when a required `t1.c` reaches the comparison. With an empty `t1`, the
+result depends on whether the producer checks the count eagerly.
+The conditional proof still covers
 the requested `row_bound`. The example does not establish that the plans
 behave differently. To investigate when the plans demand the value, use
 [`find-scalar-input`](#checking-when-a-logical-rewrite-demands-a-scalar).
