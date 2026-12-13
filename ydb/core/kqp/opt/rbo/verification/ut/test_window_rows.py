@@ -8,9 +8,10 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt, window
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation as relation_model
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    CountFrame,
     Expr,
     Project,
     Projection,
@@ -24,6 +25,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
     RelationError,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import MAX_TIMESTAMP
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_problem,
     solve,
@@ -570,6 +572,66 @@ def _concrete_values(windows, slots):
     evaluator.scalar = Encoder(script)
     evaluator.choice_scope = "test"
     return evaluator._window_rows_values(node, source, windows, 0)
+
+
+class ExplicitWindowKernelTest(unittest.TestCase):
+    def setUp(self):
+        self.encoder = Encoder(smt.Script())
+
+    def test_range_uses_wide_offsets_and_null_peers(self):
+        low, high = -(1 << 63), (1 << 63) - 1
+        keys = (low, low + 1, high, None, None, low, low, low, low)
+        partitions = (None,) * 8 + (1,)
+        inputs = (1, 1, 1, 1, 1, None, 1, 1, 1)
+
+        def counts(preceding, following, ascending=True):
+            values = window.frame_counts(
+                CountFrame(preceding, following),
+                tuple(smt.bool_value(i != 6) for i in range(len(keys))),
+                tuple(_value("Int64", x, nullable=True) for x in inputs),
+                tuple((_value("Int64", x, nullable=True),) for x in partitions),
+                tuple(_value("Int64", x, nullable=True) for x in keys),
+                self.encoder.not_distinct, ascending=ascending, nulls_first=ascending,
+            )
+            self.assertTrue(all(v.type == "Uint64" and not _ground(v.is_null) for v in values))
+            return [_ground(v.value) for v in values]
+
+        # Two live non-NULL inputs have the lowest key in the NULL partition.
+        self.assertEqual(counts(1, 0), [2, 3, 1, 2, 2, 2, 2, 2, 1])
+        self.assertEqual(counts(1, 0, False), [3, 1, 1, 2, 2, 3, 3, 3, 1])
+        self.assertEqual(counts(None, 0), [4, 5, 6, 2, 2, 4, 4, 4, 1])
+        self.assertEqual(counts(0, None, False), counts(None, 0))
+        self.assertEqual(counts(None, 0, False), [4, 2, 1, 6, 6, 4, 4, 4, 1])
+        self.assertEqual(counts(0, None), counts(None, 0, False))
+
+    def test_rows_null_argument_still_occupies_a_position(self):
+        results = window.frame_counts(
+            CountFrame(1, 0), (smt.TRUE,) * 3,
+            tuple(_value("Int64", x, nullable=True) for x in (4, None, 5)),
+            ((),) * 3, tuple(_value("Uint64", i) for i in (1, 2, 3)), self.encoder.not_distinct,
+        )
+        self.assertEqual([_ground(v.value) for v in results], [1, 1, 1])
+
+    def test_whole_frame_sums_wrap_integers_and_cast_intervals_once(self):
+        limit = MAX_TIMESTAMP - 1
+        for dtype, inputs, expected in (
+            ("Int64", ((1 << 63) - 1, None, 1), -(1 << 63)),
+            ("Uint64", ((1 << 64) - 1, 1), 0),
+            ("Interval", (None, None), None),
+            ("Interval", (limit, 1), None),
+            ("Interval", (-limit, -1), None),
+            ("Interval", (limit, 1, -1), limit),
+            ("Interval", (-limit, None), -limit),
+        ):
+            with self.subTest(dtype=dtype, inputs=inputs):
+                result = window.whole_partition(
+                    "window_sum", dtype, True, tuple(_value(dtype, x, nullable=True) for x in inputs),
+                    (smt.TRUE,) * len(inputs), ((),) * len(inputs), (),
+                    self.encoder.not_distinct, self.encoder.integral_integer_average,
+                )
+                self.assertEqual(_ground(result.is_null), expected is None)
+                if expected is not None:
+                    self.assertEqual(_ground(result.value), expected)
 
 
 class WindowRowsTest(unittest.TestCase):

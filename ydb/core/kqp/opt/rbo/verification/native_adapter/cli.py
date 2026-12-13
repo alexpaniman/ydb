@@ -17,7 +17,7 @@ INPUT_CHECKS = (
 
 
 def load_for_verification(path, *, endpoint=False, observation=False, allow_native_context=False, assumed_udfs=None,
-                          window_program=False):
+                          window_program=False, explicit_rows=False):
     from rbo_verifier.ir import SnapshotError
     try:
         archive, digest = load_archive(path, with_digest=True)
@@ -25,17 +25,17 @@ def load_for_verification(path, *, endpoint=False, observation=False, allow_nati
             from .window_context import read_program
             require(allow_native_context and not endpoint and not assumed_udfs, "expected logical window context")
             return read_program(archive), digest
-        lowerer = Lowerer(archive, endpoint=endpoint, assumed_udfs=assumed_udfs)
+        lowerer = Lowerer(archive, endpoint=endpoint, assumed_udfs=assumed_udfs, explicit_rows=explicit_rows)
         if observation:
             try:
                 return lowerer.sorted_observation(), digest
             except (ValueError, KeyError, TypeError):
                 # Other output operators may need the full logical evaluation.
-                lowerer = Lowerer(archive, endpoint=endpoint, assumed_udfs=assumed_udfs)
+                lowerer = Lowerer(archive, endpoint=endpoint, assumed_udfs=assumed_udfs, explicit_rows=explicit_rows)
         try:
             return lowerer.run(parsed=True, allow_native_context=allow_native_context), digest
         except ValueError:
-            if not allow_native_context or endpoint or assumed_udfs:
+            if explicit_rows or not allow_native_context or endpoint or assumed_udfs:
                 raise
             from .window_context import read_program
             program = read_program(archive)
@@ -93,6 +93,7 @@ def main(arguments=None):
         from .contracts import load_assumptions
         return verify([*arguments[1:], "--diagnostic-transformation-pair"],
                       native_loader=partial(load_for_verification, allow_native_context=True),
+                      native_explicit_loader=partial(load_for_verification, allow_native_context=True, explicit_rows=True),
                       native_observation_loader=partial(load_for_verification, observation=True),
                       native_context_prover=check_files, native_contract_loader=load_assumptions)
     if arguments[:1] == ["verify-endpoint"]:

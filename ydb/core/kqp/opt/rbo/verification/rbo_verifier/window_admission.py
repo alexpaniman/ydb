@@ -16,6 +16,7 @@ from .ir import (
     MAX_WINDOW_ROWS_PER_PROJECT, MAX_WINDOW_ROWS_PER_SNAPSHOT,
     MAX_WINDOW_ROWS_PROJECTS_PER_SNAPSHOT, Q51_PRICE_TYPE, Q51_WINDOW_NAMES,
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
+    WINDOW_FRAME_COUNTS, WINDOW_ORDERED_KINDS,
     _expression_kind_count, _fail, _node_expressions, _plan_descendants,
     plan_node_inputs,
 )
@@ -92,9 +93,20 @@ def _validate_logical_window(snapshot, node, input_columns):
                 if not isinstance(parent, (Project, Filter, Join)) and not _permutation_invariant_group(parent):
                     _fail(path, "staged Window order can be observed before a fresh sort")
                 pending.append(parent.id)
-    if any(f.kind in WINDOW_RANKING_KINDS for f in functions):
-        if any(f.kind not in WINDOW_RANKING_KINDS or (f.partition_by, f.order_by) != (first.partition_by, first.order_by) for f in functions):
+    ranks = [f for f in functions if f.kind in WINDOW_RANKING_KINDS]
+    if any(f.kind in WINDOW_FRAME_COUNTS for f in functions):
+        if any(f.kind != first.kind or (f.partition_by, f.order_by, f.window_frame) !=
+               (first.partition_by, first.order_by, first.window_frame) for f in functions):
+            _fail(path, "frame counts must share a single definition")
+    elif ranks:
+        # ANSI Rank and whole-frame reductions can read the same input
+        # independently. Neither uses a ROW_NUMBER peer permutation.
+        if any(f.partition_by != first.partition_by for f in functions) or any(
+                r.order_by != ranks[0].order_by for r in ranks):
             _fail(path, "logical ranks must share a partition and order")
+        if len(ranks) != len(functions) and any(
+                f.kind not in WINDOW_PARTITION_KINDS | {"window_rank"} for f in functions):
+            _fail(path, "only RANK can share a Window with whole-partition reductions")
     elif first.kind in WINDOW_ROWS_KINDS:
         if any(f.kind not in WINDOW_ROWS_KINDS or f.partition_by != first.partition_by or f.order_by != first.order_by
                or f.window_frame != first.window_frame or f.execution_order != i for i, f in enumerate(functions)):
@@ -163,6 +175,8 @@ def _validate_partition_projects(
         return
     if any(kind == "window_count" for kind, _ in owners):
         _fail("snapshot.plan", "window_count requires a logical_window")
+    if any(kind in {"window_min", "window_max"} for kind, _ in owners):
+        _fail("snapshot.plan", "integer extrema require a logical_window")
     if predicate_windows or any(not isinstance(node, Project) for _kind, node in owners):
         _fail("snapshot.plan", "whole-partition windows require main-plan Projects")
     if len(owners) > MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT:
@@ -235,6 +249,8 @@ def _validate_whole_partition_decimal_window_corridor(
         return matches[0]
 
     window = find(expressions[0])
+    if window.result_type in INTEGER_TYPES | {"Double", "Interval"}:
+        _fail(f"node {project.id!r}", "integer and Interval reductions require a logical_window")
     assert window.window_input is not None and window.partition_by is not None
     argument = window.window_input
     partitions = window.partition_by
@@ -365,7 +381,7 @@ def _validate_window_rank_dataflow(
     """
 
     def ranking_count(expr):
-        return int(expr.kind in WINDOW_RANKING_KINDS) + sum(ranking_count(arg) for arg in expr.args)
+        return int(expr.kind in WINDOW_ORDERED_KINDS) + sum(ranking_count(arg) for arg in expr.args)
 
     ranks_by_project: dict[str, list[Expr]] = {}
     rank_count = 0
@@ -374,8 +390,10 @@ def _validate_window_rank_dataflow(
             count = ranking_count(expr)
             if not count:
                 continue
-            if not isinstance(node, Project) or count != 1 or expr.kind not in WINDOW_RANKING_KINDS:
+            if not isinstance(node, Project) or count != 1 or expr.kind not in WINDOW_ORDERED_KINDS:
                 _fail(f"node {node.id!r}.expression[{index}]", "ranking windows require one complete top-level Project expression")
+            if expr.kind in WINDOW_FRAME_COUNTS and (not node.logical_window or snapshot.stage_graph is not None):
+                _fail(f"node {node.id!r}", "frame counts require a logical Window without stage assignments")
             if expr.kind == "window_row_number" and not node.logical_window:
                 _fail(f"node {node.id!r}", "ROW_NUMBER requires a logical Window")
             if expr.kind == "window_rank" and not expr.order_by and not node.logical_window:

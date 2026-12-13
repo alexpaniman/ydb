@@ -77,10 +77,12 @@ MAX_WINDOW_RANKS_PER_PROJECT = 2
 MAX_WINDOW_RANKS_PER_SNAPSHOT = 6
 MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT = 3
 WINDOW_RANKING_KINDS = frozenset({"window_rank", "window_row_number"})
+WINDOW_FRAME_COUNTS = frozenset({"window_rows_count", "window_range_count"})
+WINDOW_ORDERED_KINDS = WINDOW_RANKING_KINDS | WINDOW_FRAME_COUNTS
 WINDOW_ROWS_KINDS = frozenset({"window_rows_sum", "window_rows_max"})
-WINDOW_PARTITION_KINDS = frozenset({"window_sum", "window_avg", "window_count"})
-WINDOW_KINDS = WINDOW_RANKING_KINDS | WINDOW_ROWS_KINDS | WINDOW_PARTITION_KINDS
-WINDOW_PEER_ORDER_KINDS = WINDOW_ROWS_KINDS | {"window_row_number"}
+WINDOW_PARTITION_KINDS = frozenset({"window_sum", "window_avg", "window_count", "window_min", "window_max"})
+WINDOW_KINDS = WINDOW_ORDERED_KINDS | WINDOW_ROWS_KINDS | WINDOW_PARTITION_KINDS
+WINDOW_PEER_ORDER_KINDS = WINDOW_ROWS_KINDS | {"window_row_number", "window_rows_count"}
 WINDOW_ROWS_PARTITION_TYPE = "Int64"
 WINDOW_ROWS_ORDER_TYPE = DATE
 Q51_PRICE_TYPE = "Decimal(7,2)"
@@ -173,6 +175,14 @@ class UniqueKey:
 
 
 @dataclass(frozen=True, slots=True)
+class CountFrame:
+    """Inclusive bounds around the current row. None means unbounded."""
+
+    preceding: int | None
+    following: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class Expr:
     kind: str
     args: tuple[Expr, ...] = ()
@@ -193,7 +203,7 @@ class Expr:
     window_name: str | None = None
     execution_order: int | None = None
     order_by: tuple[SortOrder, ...] | None = None
-    window_frame: str | None = None
+    window_frame: str | CountFrame | None = None
     parameter: str | None = None
     parameter_type: str | None = None
     ansi: bool | None = None
@@ -993,7 +1003,8 @@ def _parse_expr(
             window_frame=frame,
         )
 
-    if kind in WINDOW_RANKING_KINDS:
+    if kind in WINDOW_ORDERED_KINDS:
+        counted = kind in WINDOW_FRAME_COUNTS
         _keys(
             obj,
             {
@@ -1005,7 +1016,7 @@ def _parse_expr(
                 "frame",
                 "type",
                 "nullable",
-            },
+            } | ({"input"} if counted else set()),
             path,
         )
         window_name = _string(obj["window_name"], f"{path}.window_name")
@@ -1028,12 +1039,17 @@ def _parse_expr(
                 f"{path}.order_by",
                 f"{kind} requires at most two untagged direct order keys",
             )
-        frame = _string(obj["frame"], f"{path}.frame")
-        if frame != WINDOW_RANK_FRAME:
-            _fail(
-                f"{path}.frame",
-                f"{kind} frame must be {WINDOW_RANK_FRAME!r}",
-            )
+        if counted:
+            extent = _object(obj["frame"], f"{path}.frame")
+            _keys(extent, {"preceding", "following"}, f"{path}.frame")
+            for name, distance in extent.items():
+                if distance is not None:
+                    _index(distance, f"{path}.frame.{name}")
+            frame = CountFrame(extent["preceding"], extent["following"])
+        else:
+            frame = _string(obj["frame"], f"{path}.frame")
+            if frame != WINDOW_RANK_FRAME:
+                _fail(f"{path}.frame", f"{kind} frame must be {WINDOW_RANK_FRAME!r}")
         result_type = _scalar_type(obj["type"], f"{path}.type")
         nullable = _bool(obj["nullable"], f"{path}.nullable")
         if result_type != WINDOW_RANK_RESULT_TYPE or nullable:
@@ -1042,6 +1058,7 @@ def _parse_expr(
             kind=kind,
             result_type=result_type,
             nullable=nullable,
+            window_input=_string(obj["input"], f"{path}.input") if counted else None,
             partition_by=partition_by,
             window_name=window_name,
             execution_order=_index(
@@ -2170,12 +2187,15 @@ def _infer_expr(
         window_input = columns.get(expr.window_input)
         if window_input is None:
             _fail(path, f"window input column {expr.window_input!r} is not available")
-        reduction = partition_reduction_type(expr.kind.removeprefix("window_"), window_input.type, window_input.nullable)
+        reduction = partition_reduction_type(expr.kind.removeprefix("window_"), window_input.type, window_input.nullable,
+                                             explicit_frame=True)
         if reduction is None:
             if expr.kind == "window_count":
                 _fail(path, "window_count requires a supported scalar or COUNT(*) carrier")
-            _fail(path, f"{expr.kind} needs a Decimal argument")
+            _fail(path, f"unsupported {expr.kind} input type {window_input.type!r}")
         expected = ValueType(*reduction)
+        if expected.name == DOUBLE and not binary64_mode:
+            _fail(path, "integer window AVG requires binary64 semantics")
         if ValueType(expr.result_type, expr.nullable) != expected:
             result_type, _ = reduction
             description = f"Optional<{result_type}>" if expected.nullable else result_type
@@ -2234,7 +2254,25 @@ def _infer_expr(
             _fail(path, f"{expr.kind} order key must be Optional<Date>, Optional<String> or Optional<Utf8>")
         return ValueType(WHOLE_PARTITION_DECIMAL_SUM_TYPE, True)
 
-    if expr.kind in WINDOW_RANKING_KINDS:
+    if expr.kind in WINDOW_ORDERED_KINDS:
+        if expr.kind in WINDOW_FRAME_COUNTS:
+            frame = expr.window_frame
+            if not isinstance(frame, CountFrame) or any(
+                n is not None and (type(n) is not int or not 0 <= n < 1 << 63)
+                for n in (frame.preceding, frame.following)
+            ):
+                _fail(path, "frame counts require nonnegative offsets below 2^63 or unbounded ends")
+            argument = columns.get(expr.window_input)
+            if argument is None or partition_reduction_type("count", argument.type, argument.nullable) is None:
+                _fail(path, "invalid COUNT window argument")
+            if not expr.order_by:
+                _fail(path, "frame counts require ORDER BY")
+            if expr.kind == "window_range_count":
+                key = columns.get(expr.order_by[0].column)
+                if len(expr.order_by) != 1 or key is None or key.type not in INTEGER_TYPES:
+                    _fail(path, "RANGE count requires a single integer order key")
+        elif expr.window_frame != WINDOW_RANK_FRAME:
+            _fail(path, "invalid ranking frame")
         if (
             expr.result_type != WINDOW_RANK_RESULT_TYPE
             or expr.nullable is not False
@@ -2245,7 +2283,6 @@ def _infer_expr(
             or expr.execution_order is None
             or expr.order_by is None
             or len(expr.order_by) > 2
-            or expr.window_frame != WINDOW_RANK_FRAME
         ):
             _fail(path, f"{expr.kind} must carry a valid ranking window definition")
         for order in expr.order_by:
@@ -4031,7 +4068,7 @@ def expression_columns(expression: Expr) -> frozenset[str]:
             (
                 expression.window_input
                 if expression.kind
-                in WINDOW_PARTITION_KINDS | WINDOW_ROWS_KINDS
+                in WINDOW_PARTITION_KINDS | WINDOW_ROWS_KINDS | WINDOW_FRAME_COUNTS
                 else None
             ),
         )
@@ -4039,7 +4076,7 @@ def expression_columns(expression: Expr) -> frozenset[str]:
     )
     if expression.kind in WINDOW_PARTITION_KINDS:
         columns |= frozenset(expression.partition_by or ())
-    if expression.kind in WINDOW_RANKING_KINDS or expression.kind in WINDOW_ROWS_KINDS:
+    if expression.kind in WINDOW_ORDERED_KINDS or expression.kind in WINDOW_ROWS_KINDS:
         columns |= frozenset(expression.partition_by or ())
         columns |= frozenset(
             item.column for item in expression.order_by or ()
@@ -4536,13 +4573,14 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         source is None
                         or (source.type != "String" and not (column.require_total and
                             (source.type == "Utf8" or source.type in INTEGER_TYPES
-                             or decimal.is_type(source.type) or source.integral_avg_rank)))
+                             or decimal.is_type(source.type) or source.integral_avg_rank
+                             or binary64_mode and source.type == DOUBLE)))
                         or not source.nullable
                     ):
                         _fail(
                             expression_path,
                             "error_on_null requires one direct nullable "
-                            "String input column or a total Utf8, integer or Decimal unwrap",
+                            "String input column or a total Utf8, integer, Double or Decimal unwrap",
                         )
                 if column.expression.kind == "void":
                     value_type = ValueType(VOID, False)
@@ -4773,6 +4811,11 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 elif trait.function == "count":
                     if trait.output_type != "Uint64" or trait.output_nullable:
                         _fail(trait_path, "count output must be non-nullable Uint64")
+                elif trait.function == "sum" and input_column.type == "Interval":
+                    if (node.phase != "undefined" or snapshot.stage_graph is not None or trait.distinct
+                            or trait.unwrap or trait.state is not None or trait.output_type != "Interval"
+                            or not trait.output_nullable):
+                        _fail(trait_path, "Interval SUM must be a complete logical Optional<Interval> reduction")
                 elif trait.function == "sum":
                     expected_type = sum_result_type(input_column.type)
                     if expected_type is None:

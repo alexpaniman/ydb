@@ -13,13 +13,14 @@ from typing import Callable
 from . import decimal, floating, smt
 from .errors import DecimalAccumulatorLimit, RelationError
 from .ir import AggregateTrait
-from .types import integer_bounds
+from .types import MAX_TIMESTAMP, integer_bounds
 from .scalar import (
     DecimalAverageState,
     DecimalSumState,
     IntegralAverageCertificate,
     IntegralAverageState,
     Value,
+    date_domain,
 )
 
 
@@ -136,6 +137,14 @@ def reduce(
             maximum=trait.function == "max",
         )
     if trait.function == "sum":
+        if trait.output_type == "Interval":
+            # Both native SUM factories widen microseconds to Decimal(35,0)
+            # before addition. Only the final cast can return an out-of-range
+            # NULL. No individual update may wrap or clip the running sum.
+            _require_sum_headroom(len(values) * (MAX_TIMESTAMP - 1), "Decimal(35,0)", "Interval sum")
+            total = smt.add(*(smt.ite(g, v.value, smt.ZERO) for g, v in zip(guards, values)))
+            valid = smt.and_(smt.or_(*guards), date_domain(total, "Interval"))
+            return Value("Interval", smt.not_(valid), total)
         if decimal.is_type(trait.output_type):
             return decimal_sum(
                 tuple(

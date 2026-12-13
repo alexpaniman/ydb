@@ -13,7 +13,7 @@ from native_adapter import AdapterError, NativeArchive
 from native_adapter.cli import main
 from native_adapter.lower import Lowerer, lower
 from native_adapter.window_context import read_program
-from rbo_verifier.ir import parse_snapshot
+from rbo_verifier.ir import SnapshotError, parse_snapshot
 from rbo_verifier.verify import (
     VerificationError, build_transformation_pair_problem, native_context_requirement, solve,
 )
@@ -347,6 +347,77 @@ class AssignedWindowTest(unittest.TestCase):
                          "native_scalar_product_pruning")
         with self.assertRaisesRegex(VerificationError, "may round differently"):
             build_transformation_pair_problem(a, b, 3, **args)
+
+
+class ExplicitWindowTest(unittest.TestCase):
+    @staticmethod
+    def lower(raw):
+        return Lowerer(raw, explicit_rows=True).run(parsed=True, allow_native_context=True)
+
+    def compare(self, original, expanded, rows=2, **limits):
+        from rbo_verifier.bounds import resolve_table_bounds
+
+        before, after = map(self.lower, (original, expanded))
+        bound = resolve_table_bounds(rows, [], before.tables, **limits)
+        problem = build_transformation_pair_problem(
+            before, after, bound, 10000, observation_snapshot=before, explicit_rows=True)
+        self.assertIsNone(problem.proof_method)
+        return problem, solve(problem, SOLVER, bound, 10000)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_integer_reductions_and_dropped_null_partitions(self):
+        for function in ("sum", "min", "max"):
+            with self.subTest(function=function):
+                before, after = partition_pair(function=function)
+                self.assertEqual(self.compare(before, after)[1].status, "VERIFIED_BOUNDED")
+                after["operators"][-2]["fields"]["keys"][0]["equal_nulls"] = False
+                _, result = self.compare(before, after)
+                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                self.assertIsNotNone(result.witness)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_integer_avg_observes_both_window_and_group_before_join(self):
+        before, after = partition_pair(function="avg")
+        for raw in before, after:
+            raw["catalog"]["tables"][0]["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
+        problem, result = self.compare(before, after)
+        self.assertEqual(result.status, "VERIFIED_BOUNDED")
+        self.assertCountEqual([e.name.split(":")[0] for e in problem.soundness_exclusions], ["before", "after"])
+        _, result = self.compare(before, after, 3)
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertIn("may round differently", result.reason)
+        for limits in ({"integer_ranges": ["T.x=-7..7"]}, {"key_row_bounds": ["T:y=2"]}):
+            with self.subTest(limits=limits):
+                self.assertEqual(self.compare(before, after, 3, **limits)[1].status, "VERIFIED_BOUNDED")
+        after["operators"][-2]["fields"]["keys"][0]["equal_nulls"] = False
+        _, result = self.compare(before, after)
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertIn("binary64", result.reason)
+        self.assertIsNone(result.witness)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_ordered_count_observes_frame_offsets(self):
+        for kind in ("Rows", "Range"):
+            with self.subTest(kind=kind):
+                before = count_pipeline(assigned=False)
+                before["operators"][-2]["fields"]["frame"]["type"] = kind
+                after = copy.deepcopy(before)
+                after["operators"][-2]["fields"]["frame"]["begin_value"] = 0
+                self.assertEqual(self.compare(before, after)[1].status, "COUNTEREXAMPLE")
+
+    def test_reject_unmodeled_count_frames(self):
+        for changes in ({"begin_value": -1}, {"end": "Preceding"}, {"begin_value": 1 << 63}, {"type": "Groups"}):
+            with self.subTest(changes=changes):
+                raw = count_pipeline(assigned=False)
+                raw["operators"][-2]["fields"]["frame"].update(changes)
+                with self.assertRaises((AdapterError, SnapshotError)):
+                    self.lower(raw)
+        raw = count_pipeline(assigned=False)
+        fields = raw["operators"][-2]["fields"]
+        fields["frame"]["type"] = "Range"
+        fields["order"].append(dict(fields["order"][0], column="1"))
+        with self.assertRaisesRegex((AdapterError, SnapshotError), "single integer order key"):
+            self.lower(raw)
 
 
 class PartitionExpansionTest(unittest.TestCase):

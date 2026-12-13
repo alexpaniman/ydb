@@ -17,7 +17,7 @@ from .distinct_unwrap import demanded_keys
 from .physical_scalar import broadcast_guard
 from .ir import (
     Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, OuterBind, PlanNode, Project,
-    PointLookup, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_PARTITION_KINDS, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
+    PointLookup, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_PARTITION_KINDS, WINDOW_ORDERED_KINDS, WINDOW_ROWS_KINDS,
     _plan_descendants, has_bound_body, plan_node_inputs, stage_input_slots, stage_task_counts, validate_snapshot,
 )
 
@@ -203,7 +203,7 @@ def _project_effects(node: Project, *, demanded=False) -> ProjectEffects:
         assert (len(counts) == 1 and not unwrap) or (not counts and unwrap)
     return ProjectEffects(
         tuple(_partition_windows(expressions)),
-        tuple(expression for expression in expressions if expression.kind in WINDOW_RANKING_KINDS),
+        tuple(expression for expression in expressions if expression.kind in WINDOW_ORDERED_KINDS),
         tuple(expression for expression in expressions if expression.kind in WINDOW_ROWS_KINDS),
         (bool(counts) or unwrap) and not demanded,
         tuple(column.expression.column for column in node.columns if column.error_on_null),

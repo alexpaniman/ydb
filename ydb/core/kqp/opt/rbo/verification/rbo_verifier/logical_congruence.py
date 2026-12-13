@@ -35,7 +35,8 @@ from .types import (
 )
 from .ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, OuterBind, Project, Projection,
-    ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS,
+    ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll, WINDOW_FRAME_COUNTS, WINDOW_KINDS,
+    WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS,
     _closed_probe_input, _conjuncts, _disjuncts,
     _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns, has_bound_body, plan_node_inputs,
     snapshot_expressions,
@@ -1242,6 +1243,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     # The folded lookup saw the unit on the grouped side only.
                     argument = scalar(_VOID, {})
                 whole_partition = expr.kind in WINDOW_PARTITION_KINDS
+                if expr.kind in WINDOW_FRAME_COUNTS or (
+                        whole_partition and expr.result_type in {DOUBLE, "Interval"}):
+                    # Keep frame membership, exactness and accumulator
+                    # obligations in the row evaluator.
+                    raise _OutsideAlgebra
                 # Rank, row numbers and COUNT restart in each partition. Even a
                 # large join can have a small bound once these keys are fixed.
                 if (before_evaluation and (not whole_partition or expr.kind == "window_count") and source.max_rows >= 1 << 64
