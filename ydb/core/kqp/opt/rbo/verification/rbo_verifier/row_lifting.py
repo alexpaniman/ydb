@@ -1,18 +1,31 @@
-"""Reduce a pair of bag observations to zero or one row of one base table.
+"""Reduce matching observations to zero or one row of one base table.
 
 The body is an independent map/filter on each occurrence. A common outer
 DISTINCT on exactly the visible tuple, followed by a common unordered TAKE,
-preserves equality of the complete bags. On a singleton both are identities,
-so every distinguishing singleton is still an actual counterexample.
+preserves equality of the complete bags. A common visible sort and positive
+prefix also preserve equality, including every choice of tie order.
+On a singleton these suffixes are identities.
 """
 from dataclasses import dataclass
 
-from .ir import Aggregate, Filter, Limit, Project, Scan, Snapshot, _total_probe_expression
+from .ir import Aggregate, Filter, Limit, Project, Scan, Snapshot, Sort, _total_probe_expression
 from .output_contract import without_optional_lift
+
+
+def _pure_project(node, total):
+    return not node.logical_window and all(
+        not c.error_on_null and not c.require_total and c.require_at_most_one is None and total(c.expression)
+        for c in node.columns)
+
+
+def _base_scan(snapshot, node, total):
+    return (node.pushed_limit is None and not snapshot.table_map()[node.table].derived_from
+            and (node.predicate is None or total(node.predicate)))
 
 
 @dataclass(frozen=True, slots=True)
 class BagShape:
+    method = "single_row_bag_smt"
     table: str
     distinct: bool
     limit: int | None
@@ -38,8 +51,7 @@ def bag_shape(snapshot: Snapshot, *, plain_only=False) -> BagShape | None:
 
     while not isinstance(node, Scan):
         if isinstance(node, Project):
-            if node.logical_window or any(c.error_on_null or c.require_total or c.require_at_most_one is not None
-                                          or not total(c.expression) for c in node.columns):
+            if not _pure_project(node, total):
                 return None
             if visible is not None:
                 fields = [without_optional_lift(c.expression) for c in node.columns if c.output in visible]
@@ -74,10 +86,73 @@ def bag_shape(snapshot: Snapshot, *, plain_only=False) -> BagShape | None:
             return None
         node = nodes[node.input]
 
-    if (node.pushed_limit is not None or snapshot.table_map()[node.table].derived_from
-            or node.predicate is not None and not total(node.predicate)):
+    return BagShape(node.table, distinct, limit) if _base_scan(snapshot, node, total) else None
+
+
+@dataclass(frozen=True, slots=True)
+class OrderedShape:
+    method = "single_row_ordered_smt"
+    table: str
+    order: tuple[tuple[int, bool, bool, str | None], ...]
+    limit: int | None
+
+
+def ordered_shape(snapshot: Snapshot) -> OrderedShape | None:
+    """Trace the full comparator to positions in the observed tuple.
+
+    A total map may move across a sort or prefix when the ordering fields
+    are still visible. A filter may not move across a prefix. Reject every
+    filter in the suffix and every cap below the sort.
+    """
+    if snapshot.stage_graph is not None or snapshot.plan.subplans:
         return None
-    return BagShape(node.table, distinct, limit)
+    nodes = snapshot.plan.node_map()
+    node = nodes[snapshot.plan.root]
+    visible = list(snapshot.plan.output)
+    limit = order = None
+
+    def total(expr):
+        return _total_probe_expression(expr, native_udfs=True)
+
+    while not isinstance(node, Scan):
+        count = None
+        if isinstance(node, Project):
+            if not _pure_project(node, total):
+                return None
+            if order is None:
+                # Only a direct copy witnesses a visible sort key. Other
+                # results may be computed from the selected input row.
+                copies = {c.output: c.expression.column for c in node.columns if c.expression.kind == "column"}
+                visible = [copies.get(name) for name in visible]
+        elif isinstance(node, Limit):
+            if order is not None or node.phase != "undefined" or node.ensure_at_most_one or node.offset is not None:
+                return None
+            count = node.count
+        elif isinstance(node, Sort):
+            if (order is not None or node.phase != "undefined" or not node.order
+                    or any(key.column not in visible for key in node.order)):
+                return None
+            order = tuple((visible.index(k.column), k.ascending, k.nulls_first, k.comparison) for k in node.order)
+            count = node.limit
+        elif not (isinstance(node, Filter) and order is not None and total(node.predicate)):
+            return None
+        if count is not None:
+            if count.kind != "literal" or count.result_type != "Uint64" or count.value <= 0:
+                return None
+            limit = count.value if limit is None else min(limit, count.value)
+        node = nodes[node.input]
+    if order is None or not _base_scan(snapshot, node, total):
+        return None
+    return OrderedShape(node.table, order, limit)
+
+
+SINGLE_ROW_METHODS = frozenset({BagShape.method, OrderedShape.method})
+
+
+def single_row_shape(snapshot: Snapshot, *, allow_bag=True) -> BagShape | OrderedShape | None:
+    if allow_bag and (shape := bag_shape(snapshot)) is not None:
+        return shape
+    return ordered_shape(snapshot)
 
 
 def _visible_call(snapshot):
