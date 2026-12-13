@@ -12,7 +12,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import com
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import expand_lateral_joins
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
     _distinct_lateral_probes, _grouped_lateral_lookups, _inline_sibling_probes, membership_values,
-    correlated_bag_observation,
+    correlated_bag_observation, ordered_membership_lookups, subquery_observation,
     domain_exists_probes, grouped_boolean_observation, grouped_scalar_lookups, restricted_membership,
     scalar_domain_lookups, singleton_scalar_lookups,
 )
@@ -705,6 +705,45 @@ class LogicalCongruenceTest(unittest.TestCase):
             bad = replace(right, plan=replace(right.plan, nodes=nodes))
             self.assertIsNone(correlated_bag_observation(checked, ValidatedPlan(bad), 10**18))
             raw_solve(left, bad, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_ordered_membership_requires_repeatable_values_at_the_cut(self):
+        source = parse_snapshot(_bound_boolean_snapshot("in", limited=True))
+        outer, project, inner, bind, where, limit = source.plan.nodes
+        sub, = source.plan.subplans
+        selected = Filter(project.id, project.input, Expr("column", column=sub.binding))
+
+        def ordered(field, count=1):
+            sort = Sort("sorted", where.id, (SortOrder(field, False, False),), None, "undefined")
+            top = replace(limit, input=sort.id, count=replace(limit.count, value=count))
+            nodes = (outer, selected, inner, bind, where, sort, top)
+            return replace(source, plan=replace(source.plan, nodes=nodes, output=("outer.k",)))
+
+        # Ordering by the member itself permits ties. Ordering by the
+        # correlation key alone can choose different members on each call.
+        tied = ordered("inner.k", 2)
+        self.assertFalse(list(ordered_membership_lookups(ValidatedPlan(tied))))
+        table = replace(tied.tables[1], unique_keys=(UniqueKey(("k",), False),))
+        unique = replace(tied, tables=(tied.tables[0], table))
+        self.assertTrue(list(ordered_membership_lookups(ValidatedPlan(unique))))
+        before = ordered("inner.v")
+        initial = ValidatedPlan(before)
+        form, = ordered_membership_lookups(initial)
+        after = form.snapshot
+        join, = (n for n in after.plan.nodes if isinstance(n, Join) and n.kind == "left_semi")
+        parameter, member = join.keys
+        self.assertTrue(parameter.equal_nulls)
+        self.assertFalse(member.equal_nulls)
+        wrong = replace(join, keys=(parameter, replace(member, equal_nulls=True)))
+        bad = replace(after, plan=replace(after.plan, nodes=tuple(wrong if n == join else n for n in after.plan.nodes)))
+        for target, proof, status in ((after, "bag", "VERIFIED_BOUNDED"), (bad, None, "COUNTEREXAMPLE")):
+            result = subquery_observation(initial, target, ValidatedPlan(target).schemas, 10**18)
+            self.assertEqual(result, proof)
+            # One NULL on each side suffices for the false positive. Check
+            # the valid rewrite with two rows to exercise the ordered cut.
+            rows = 2 if proof else 1
+            problem = build_logical_kernel_problem_for_tests(before, target, rows, 10000)
+            self.assertEqual(solve(problem, SOLVER, rows, 10000).status, status)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_boolean_probe_domain_requires_complete_keys_and_compatible_choices(self):

@@ -270,12 +270,13 @@ def _orders_by_unique_key(selection, nodes, catalog):
                for key in table.unique_keys)
 
 
-def ordered_scalar_slice(validated, sub, nodes):
-    """Admit one position only when repeating the lookup cannot change the value."""
+def repeatable_ordered_slice(validated, sub, nodes):
+    """Every selected position must return the same value on repeated invocations."""
     limit = nodes[sub.root]
+    if not isinstance(limit, Limit):
+        return None
     selection = _InvocationSlice.parse(limit, nodes, validated.schemas)
-    if (selection is None or not selection.order or limit.count.value != 1
-            or sub.output.type not in INTEGER_TYPES):
+    if selection is None or not selection.order or sub.output.type not in INTEGER_TYPES:
         return None
     field = sub.output.column
     for project in reversed(selection.copies):
@@ -288,11 +289,11 @@ def ordered_scalar_slice(validated, sub, nodes):
     return selection
 
 
-def scalar_invocations(validated, sub, consumer, nodes, fresh):
+def parameter_invocations(validated, sub, consumer, nodes, fresh):
     """Run a repeatable body once per DISTINCT parameter tuple.
 
     The attachment compares nullable parameters with NULL-safe equality.
-    Callers must justify scalarization and retain any cardinality error.
+    Callers must justify sharing the result and retain any cardinality error.
     """
     if not _closed_probe_input(consumer.input, nodes, {}):
         return None
@@ -321,8 +322,8 @@ def ordered_scalar_lookup(validated, sub, consumer, selection):
     snapshot, output = validated.snapshot, sub.output
     nodes = snapshot.plan.node_map()
     fresh = fresh_names(validated)
-    invocation = scalar_invocations(validated, sub, consumer, nodes, fresh)
-    if invocation is None or selection.limit.id != sub.root:
+    invocation = parameter_invocations(validated, sub, consumer, nodes, fresh)
+    if invocation is None or selection.limit.id != sub.root or selection.limit.count.value != 1:
         return None
     params, domain, apply, match = invocation
     # MIN of a nonempty singleton returns its value, including NULL.
@@ -331,6 +332,11 @@ def ordered_scalar_lookup(validated, sub, consumer, selection):
     grouped = Aggregate(fresh("scalar"), apply.id, domain.keys, (value,), "undefined", False)
     attach = Join(fresh("attach"), consumer.input, grouped.id, "left", match, _TRUE)
     steps = (params, domain, apply, grouped, attach, replace(consumer, input=attach.id))
+    return expand_ordered_lookup(snapshot, nodes, steps)
+
+
+def expand_ordered_lookup(snapshot, nodes, steps):
+    """Require the full domain and lateral body to validate and expand together."""
     nodes.update((n.id, n) for n in steps)
     try:
         form = ValidatedPlan(subquery_form(snapshot, nodes, _plan_descendants(nodes, snapshot.plan.root), ()))
