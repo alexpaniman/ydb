@@ -204,7 +204,10 @@ class SharedSubtreeTests(unittest.TestCase):
         g2 = replace(group, id="g2", input=s2.id)
         after = snapshot((t,), s, group, s2, g2, union(group.id, g2.id, "y", "y"))
         self.assertProof(before, after, True, 10)
-        self.assertProof(before, after, False, 11)
+        # Ten full-width inputs fit. With eleven, only the final addition
+        # can overflow. A twelfth input could cancel an earlier overflow.
+        self.assertProof(before, after, True, 11)
+        self.assertProof(before, after, False, 12)
         self.assertKernel(before, after, "VERIFIED_BOUNDED")
 
     def test_retained_scalar_check_before_sum_of_copied_join(self):
@@ -237,7 +240,8 @@ class SharedSubtreeTests(unittest.TestCase):
         # The proof needs the same check and headroom on successful inputs.
         a, b = case(False), case(True)
         self.assertProof(a, b, True, 10)
-        self.assertProof(a, b, False, 11)
+        self.assertProof(a, b, True, 11)
+        self.assertProof(a, b, False, 12)
         self.assertProof(a, case(True, checked=False), False, 10)
         self.assertKernel(case(False, explicit=True), case(True, explicit=True), "VERIFIED_BOUNDED")
         self.assertKernel(case(False, explicit=True), case(True, checked=False), "COUNTEREXAMPLE")
@@ -253,7 +257,7 @@ class SharedSubtreeTests(unittest.TestCase):
         before = snapshot((t,), s, reduction, cross)
         for group, join in ((replace(reduction, input=other.id), cross), (reduction, replace(cross, left=other.id))):
             after = snapshot((t,), s, other, group, join)
-            self.assertProof(before, after, True, 11)
+            self.assertProof(before, after, True, 12)
             self.assertKernel(before, after, "VERIFIED_BOUNDED")
 
         # Both SUMs can observe visitation above the headroom bound.
@@ -263,7 +267,8 @@ class SharedSubtreeTests(unittest.TestCase):
         coupled = snapshot((t,), s, reduction, other_sum, both)
         independent = snapshot((t,), s, other, reduction, replace(other_sum, input=other.id), both)
         self.assertProof(coupled, independent, True, 10)
-        self.assertProof(coupled, independent, False, 11)
+        self.assertProof(coupled, independent, True, 11)
+        self.assertProof(coupled, independent, False, 12)
 
     def test_one_sensitive_copy_cannot_hide_a_second_ordered_dependency(self):
         t = table("t", ("v", "Uint64", False))

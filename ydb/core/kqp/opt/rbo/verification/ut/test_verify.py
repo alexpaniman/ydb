@@ -8809,16 +8809,16 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
             ScalarEncoder(one_row_script),
         ).root()
 
-        two_row_script = smt.Script()
-        two_row_database = Database(snapshot, 2, two_row_script)
+        script = smt.Script()
+        database = Database(snapshot, 3, script)
         with self.assertRaisesRegex(
             RelationError,
             "non-associative overflow is not modeled",
         ):
             RelationEvaluator(
                 snapshot,
-                two_row_database,
-                ScalarEncoder(two_row_script),
+                database,
+                ScalarEncoder(script),
             ).root()
 
     def test_decimal_avg_fails_closed_when_sum_overflow_can_depend_on_order(self):
@@ -8947,7 +8947,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
             same_decimal_script = smt.Script()
             RelationEvaluator(
                 same_decimal_snapshot,
-                Database(same_decimal_snapshot, 2, same_decimal_script),
+                Database(same_decimal_snapshot, 3, same_decimal_script),
                 ScalarEncoder(same_decimal_script),
             ).root()
 
@@ -9035,7 +9035,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                         Counter({(expected,): 1}),
                     )
 
-    def test_full_domain_projected_decimal_bound_still_fails_closed(self):
+    def test_full_domain_projected_decimal_pair_saturates_once(self):
         scalar_type = "Decimal(35,0)"
         expression = {
             "kind": "add",
@@ -9061,18 +9061,18 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
             10**35 - 1,
         )
 
-        two_row_script = smt.Script()
-        with self.assertRaisesRegex(
-            RelationError,
-            "non-associative overflow is not modeled",
-        ):
-            RelationEvaluator(
-                snapshot,
-                Database(snapshot, 2, two_row_script),
-                ScalarEncoder(two_row_script),
-            ).root()
+        script = smt.Script()
+        database = Database(snapshot, 2, script)
+        pair = RelationEvaluator(snapshot, database, ScalarEncoder(script)).root().certain()
+        self.assertEqual(pair.rows[0].values["result"].decimal_finite_abs_bound, decimal.INF - 1)
+        # A finite sum can numerically collide with the NaN sentinel.
+        for sign in (-1, 1):
+            high = sign * (decimal.INF - 1)
+            for other, expected in ((2 * sign, sign * decimal.INF), (-high, 0), (0, high)):
+                self.assertEqual(self._symbolic_bag(pair, self._constants(database, ((0, high), (0, other)))),
+                                 Counter({(expected,): 1}))
 
-    def test_decimal_sum_rejects_the_exact_headroom_limit(self):
+    def test_decimal_sum_saturates_at_the_exact_headroom_limit(self):
         half_limit = 5 * 10**34
         snapshot = projected_decimal_sum_snapshot(
             {
@@ -9093,16 +9093,11 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
             half_limit,
         )
 
-        two_row_script = smt.Script()
-        with self.assertRaisesRegex(
-            RelationError,
-            "non-associative overflow is not modeled",
-        ):
-            RelationEvaluator(
-                snapshot,
-                Database(snapshot, 2, two_row_script),
-                ScalarEncoder(two_row_script),
-            ).root()
+        script = smt.Script()
+        database = Database(snapshot, 2, script)
+        pair = RelationEvaluator(snapshot, database, ScalarEncoder(script)).root().certain()
+        for rows, expected in (((None, None), None), ((None, (0, 0)), half_limit), (((0, 0), (0, 0)), decimal.INF)):
+            self.assertEqual(self._symbolic_bag(pair, self._constants(database, rows)), Counter({(expected,): 1}))
 
     @staticmethod
     def _constants(database, rows):

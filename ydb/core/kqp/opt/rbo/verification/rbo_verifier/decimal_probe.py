@@ -148,10 +148,11 @@ def restricted_sums(before, bound, prove):
 
     proofs = {"decimal_abs_sums": proof}
     # First try one contribution per row, then a two-table product.
-    # Recheck the larger candidate before falling back to the square root.
+    # The final addition can saturate after an exact proper subtotal.
+    # Recheck each candidate, since extra terms or groups can invalidate it.
     capacity = min(maximum // (divisor * magnitude) for (table, _), (magnitude, maximum) in amounts.items()
                    if table in selected)
-    for uniform in dict.fromkeys((capacity, isqrt(capacity))):
+    for uniform in dict.fromkeys((capacity + 1, capacity, isqrt(capacity + 1), isqrt(capacity))):
         if 0 < uniform < domain.default:
             smaller = prove(replace(domain, default=uniform))
             if smaller:
