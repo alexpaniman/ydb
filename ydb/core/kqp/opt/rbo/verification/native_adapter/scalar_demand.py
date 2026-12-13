@@ -7,7 +7,7 @@ from rbo_verifier import smt, verify
 from rbo_verifier.analysis import ValidatedPlan, analyze_validated
 from rbo_verifier.bounds import TableRowBounds, bound_json, table_rows
 from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
-from rbo_verifier.global_scalar import global_scalar_equivalent
+from rbo_verifier.global_scalar import global_scalar_equivalent, global_use
 from rbo_verifier.ir import (
     Aggregate, Expr, Filter, InSubplan, Join, PointLookup, Project, Scan, expression_columns, plan_node_inputs, query_parameters,
 )
@@ -114,6 +114,7 @@ class _Site:
 def _sites(validated):
     context = analyze_validated(validated)
     sites = {}
+    use = global_use(validated.snapshot, validated.schemas)
     for node, c in guarded_columns(validated.snapshot.plan):
         counted = _counted_scalar(context.nodes, node, c, context.schemas, allow_group_keys=True)
         if counted is None or node.id in sites:
@@ -123,6 +124,10 @@ def _sites(validated):
             if probe is None:
                 raise ValueError(f"cannot trace the checked group to a single left join at {node.id}")
             sites[node.id] = _Site(c.output, {probe.consumer: (probe.join.id,)}, probe)
+        elif use is not None and use.guard == node.id and use.returned:
+            # Every returned occurrence carries the same scalar. Even a
+            # positive top prefix keeps a copy if the probe is nonempty.
+            sites[node.id] = _Site(c.output, {validated.snapshot.plan.root: (use.probe.plan.root,)})
         else:
             sites[node.id] = _Site(c.output, _uses(context, node.id, c.output))
     return sites
@@ -216,7 +221,7 @@ def _evaluate(plans, sites, database, scalar):
                 reached = smt.or_(*(smt.and_(r.present, smt.not_(r.values[count].is_null)) for r in joined.rows))
                 consumed = report((side, node, "matched_failure"), matched_failure(joined, count))
             else:
-                # A global scalar is demanded by any filter input or join pair.
+                # The consuming filter, join or direct result has input.
                 def populated(i):
                     return smt.or_(*(r.present for r in inputs[side, i].rows))
 

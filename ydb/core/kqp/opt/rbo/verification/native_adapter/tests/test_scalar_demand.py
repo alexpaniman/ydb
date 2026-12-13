@@ -404,6 +404,75 @@ class ScalarTimingTests(unittest.TestCase):
 
 
 class GlobalScalarTests(unittest.TestCase):
+    @staticmethod
+    def returned_pair():
+        for snapshot in pair():
+            *prefix, test = snapshot.plan.nodes
+            result = Project(test.id, test.input, (Projection("p", col("p")), Projection("result", col("s"))), False)
+            yield replace(snapshot, plan=replace(snapshot.plan, nodes=(*prefix, result), output=("p", "result")))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_returned_scalar_can_have_a_guaranteed_probe(self):
+        for use in (self.same_table, self.singleton):
+            raw, checked = map(use, self.returned_pair())
+            for left, right in ((raw, checked), (checked, raw)):
+                proof = verify.build_transformation_pair_problem(
+                    left, right, 10**18, observation_snapshot=left, structural_only=True)
+                self.assertEqual(proof.proof_method, "logical_global_scalar_congruence")
+                self.assertFalse(proof.soundness_exclusions)
+                self.assertEqual(self.solve(left, right, explicit=True).status, "VERIFIED_BOUNDED")
+            *prefix, result = checked.plan.nodes
+            three = Expr("literal", result_type="Int64", nullable=False, value=3)
+            wrong = replace(result, columns=(Projection("p", three), Projection("result", col("s"))))
+            changed = replace(checked, plan=replace(checked.plan, nodes=(*prefix, wrong)))
+            for explicit in (False, True):
+                mismatch = self.solve(raw, changed, explicit=explicit)
+                self.assertEqual(mismatch.status, "COUNTEREXAMPLE")
+                self.assertIsNone(mismatch.witness_error_side)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_returned_scalar_with_independent_probe_needs_a_timing_contract(self):
+        raw, checked = self.returned_pair()
+        self.assertEqual(search(raw, checked)["status"], "CANDIDATE")
+        for explicit in (False, True):
+            self.assertEqual(self.solve(raw, checked, explicit=explicit).status, "UNKNOWN")
+        for timing, expected in (("producer", "COUNTEREXAMPLE_CONDITIONAL"),
+                                 ("consumer", "VERIFIED_BOUNDED_CONDITIONAL")):
+            result = verify_timing(raw, checked, raw, 10**18, SOLVER, 5000, 5000, timing)
+            self.assertEqual(result["status"], expected)
+            if timing == "consumer":
+                self.assertEqual(result["proof_method"], "scalar_demand_congruence")
+            else:
+                self.assertFalse(result["witness"]["P"])
+                self.assertEqual(len(result["witness"]["T"]), 2)
+            with mock.patch("native_adapter.scalar_timing._structural", return_value=False):
+                small = verify_timing(raw, checked, raw, 2, SOLVER, 5000, 5000, timing)
+                self.assertEqual(small["status"], expected)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_a_visible_copy_must_survive_the_limit_to_force_an_error(self):
+        _, returned = self.returned_pair()
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        order = (SortOrder("p", True, True),)
+        top = Sort("sorted", returned.plan.root, order, one, "undefined")
+        take = Limit("take", top.id, one, one, "undefined")
+        for suffix, visible in (((), True), ((top,), True), ((replace(top, limit=replace(one, value=0)),), False),
+                                ((top, take), False), ((replace(take, input=returned.plan.root, offset=None),), False)):
+            nodes = (*returned.plan.nodes, *suffix)
+            side = replace(returned, unordered_result=not suffix,
+                           plan=replace(returned.plan, nodes=nodes, root=nodes[-1].id))
+            for explicit in (False, True):
+                result = self.solve(side, self.dedup(side), explicit=explicit)
+                if visible:
+                    self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
+                    self.assertTrue(result.witness["P"])
+                else:
+                    self.assertEqual(result.status, "UNKNOWN")
+        hidden = replace(returned, plan=replace(returned.plan, output=("p",)))
+        self.assertEqual(self.solve(hidden, self.dedup(hidden)).status, "UNKNOWN")
+        no_rows = TableRowBounds(2, {"P": 0})
+        self.assertEqual(self.solve(returned, self.dedup(returned), no_rows).status, "UNKNOWN")
+
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_follow_the_checked_field_through_copies_after_the_cross(self):
         left, right = map(self.same_table, pair())
@@ -524,18 +593,36 @@ class GlobalScalarTests(unittest.TestCase):
         *prefix, test = s.plan.nodes
         false = replace(TRUE, value=False)
         lazy = replace(test, predicate=Expr("and", (false, test.predicate)))
-        t, p, a = s.tables
-        nullable = replace(p, columns=(replace(p.columns[0], nullable=True),))
         zero = Expr("literal", result_type="Uint64", nullable=False, value=0)
         stop = Sort("sorted", test.id, (SortOrder("p", True, True),), zero, "undefined")
         take = Limit("take", test.id, replace(zero, value=1), None, "undefined")
         for before in (replace(s, plan=replace(s.plan, nodes=(*prefix, lazy))),
-                       replace(s, tables=(t, nullable, a)),
                        replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, take), root=take.id)),
                        replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, stop), root=stop.id))):
             for explicit in (False, True):
                 result = self.solve(before, self.dedup(before), explicit=explicit)
                 self.assertEqual(result.status, "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_only_a_present_comparison_operand_forces_the_check(self):
+        filtered, joined = ScalarTimingTests.joined_pair()
+        *prefix, test = filtered.plan.nodes
+        negative = replace(test, predicate=Expr("not", (test.predicate,)))
+        negated = replace(filtered, plan=replace(filtered.plan, nodes=(*prefix, negative)))
+        *prefix, join = joined.plan.nodes
+        keyed = replace(join, keys=(JoinKey("p", "s"),), predicate=TRUE)
+        for original in (filtered, negated, joined, replace(joined, plan=replace(joined.plan, nodes=(*prefix, keyed)))):
+            t, p, a = original.tables
+            nullable = replace(p, columns=(replace(p.columns[0], nullable=True),))
+            source = replace(original, tables=(t, nullable, a))
+            only_null = Expr("not", (Expr("exists", (col("p"),)),))
+            nodes = tuple(replace(n, predicate=only_null) if n.id == "probe" else n for n in source.plan.nodes)
+            masked = replace(source, plan=replace(source.plan, nodes=nodes))
+            for explicit in (False, True):
+                result = self.solve(source, self.dedup(source), explicit=explicit)
+                self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
+                self.assertTrue(any(row["p"] is not None for row in result.witness["P"]))
+                self.assertEqual(self.solve(masked, self.dedup(masked), explicit=explicit).status, "UNKNOWN")
 
 
 class ScalarDemandTests(unittest.TestCase):

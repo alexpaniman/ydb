@@ -130,7 +130,7 @@ def matched_failure(relation: Relation, count: str, *, nonnull_probe: str | None
 
 def _can_avoid_failure(evaluator, checked, side, complete_output):
     """Return a successful escape condition, or None without a demand proof."""
-    from .global_scalar import direct_comparison
+    from .global_scalar import global_use
     from .physical_congruence import _counted_scalar
 
     nodes = evaluator.nodes
@@ -138,14 +138,19 @@ def _can_avoid_failure(evaluator, checked, side, complete_output):
     if len(values) != 1 or not _counted_scalar(nodes, checked, values[0], evaluator.schemas, allow_group_keys=True):
         return None
     if not nodes[checked.input].keys:
-        comparison = direct_comparison(evaluator.snapshot, evaluator.schemas)
-        if comparison is not None and comparison.guard == checked.id:
-            # The closed input fixes the count. Given a failing count, only
-            # an empty probe can avoid reading the single checked row.
-            probe = comparison.probe.plan.root
+        use = global_use(evaluator.snapshot, evaluator.schemas)
+        if use is not None and use.guard == checked.id:
+            probe = use.probe.plan.root
+
+            def no_read(relation):
+                return smt.not_(smt.or_(*(smt.and_(
+                    row.present,
+                    smt.not_(row.values[use.nullable_operand].is_null) if use.nullable_operand is not None else smt.TRUE,
+                ) for row in relation.rows)))
+
             return successful_family_reachable(
                 evaluator.node(probe), evaluator.scalar.script, f"{side}:empty_probe:{probe}",
-                lambda relation: smt.not_(smt.or_(*(row.present for row in relation.rows))),
+                no_read,
             )
     value, count = values[0].output, values[0].require_at_most_one
     if not any(c.output == count and c.expression.kind == "column" and c.expression.column == count
