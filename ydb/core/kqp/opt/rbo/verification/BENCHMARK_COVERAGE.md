@@ -26,20 +26,21 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `acb2fc15086` reproduced all 886 frozen two-row
-JSON verdicts in 69.4 seconds with 18 workers. The same run took 105.2
+The standalone binary at `1c8367b95e0` reproduced all 886 frozen two-row
+JSON verdicts in 91.1 seconds with 18 workers alongside the other suites.
+For comparison, `acb2fc15086` took 69.4 seconds in isolation and 105.2
 seconds alongside the other suites. The executable ran outside the
 source tree with `PYTHONPATH` unset. The full 4,302-comparison replay
 gave 4,152 proofs, nine counterexample results and 141 unknowns. The same
 three counterexamples appear at three bounds. All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
-All 3,343 comparisons in the four suites below matched `c303ea4f8a9` at
+All 3,343 comparisons in the four suites below matched `acb2fc15086` at
 both bounds. The same five [capture gaps](#offline-rule-coverage) remain.
 The 2,304 generated results also matched at two rows.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`63305420dbad2c71d9b3e3aead8579d3bea593b8bda20a7213a2ae8c55417939`.
+`3f99636d7cf77f416f294f613ad0bc82ccf822a39826ce3dd49850c2fda28ec5`.
 
 On `1c095d8800a` against `a70f308cafd`, only JsonValueDistinct 01 event 8 changed in
 the four suites below. It now identifies the missing equality between
@@ -670,7 +671,7 @@ cannot identify which intermediate rewrite caused the difference.
 
 ### Additional physical endpoints
 
-The Initial-to-Final audit at `acb2fc15086` used the standalone verifier,
+The Initial-to-Final audit at `1c8367b95e0` used the standalone verifier,
 Z3 4.16.0 and two modeled tasks. These comparisons are separate from
 the frozen rule and benchmark counts. Each row bound ran independently.
 
@@ -683,21 +684,31 @@ the frozen rule and benchmark counts. Each row bound ran independently.
 
 The [explicit two-row audit](README.md#cross-check-a-structural-proof-with-z3)
 used the same archive digests and checked all 597 endpoints. With a
-10-second solver budget, it confirmed 479 proofs and reproduced all
-100 counterexamples. Retrying all 15 deadline failures with 60 seconds
-added 10 proofs. There were no conflicting verdicts.
+10-second solver budget, it confirmed 486 proofs and reproduced all
+100 counterexamples. All six deadline failures proved with a 60-second
+budget. There were no conflicting verdicts.
 
 | Input set | Matching proofs | Matching counterexamples | Inconclusive cross-checks |
 |---|---:|---:|---:|
 | Generated scalar lookups | 288 | 96 | 0 |
-| Four additional suites | 201 | 4 | 8 |
+| Four additional suites | 204 | 4 | 5 |
 
-Aggregation 25, 57, 58 and 71 reached the solver deadline.
-Aggregation 06, 69 and 70 needed the structural argument for integral
-reductions because the direct binary64 model admits more schedules.
+Aggregation 06, 69, 70 and 71 needed the structural argument. The
+[explicit binary64 check](TRUSTED_CORE.md#structural-proofs-and-binary64)
+requires agreement for every pair of independent schedules. All four
+returned an abstract mismatch within the first deadline.
 JsonValueDistinct 01 remained unknown in both modes. The two paths
 share the adapter, type checks and scalar model. A matching two-row
 check provides no independent evidence for larger inputs.
+
+Aggregation 25, 57 and 58 previously timed out after 60 seconds. The
+[integer SUM encoding](rbo_verifier/aggregate.py) now postpones wrapping
+selected partial sums until the final addition. All three proved within
+the first deadline. As a control, changing the last final SUM to MAX in
+copies of the translated plans for Aggregation 22, 25, 42, 44, 46, 47,
+57 and 58 produced eight two-row counterexamples. For every witness,
+the rows shared a group and an independent calculation confirmed that
+the wrapped sum differed from the maximum of the two singleton partials.
 
 At `8580a375b15` the same budgets left 28 explicit checks inconclusive.
 The [staged lookup check](TRUSTED_CORE.md#unique-lookups-across-tasks)
