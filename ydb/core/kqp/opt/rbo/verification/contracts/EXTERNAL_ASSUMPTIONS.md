@@ -306,9 +306,16 @@ context. Invalid assumptions can make a proof unsound.
 
 The JSON model assumes that a captured short literal SafeCast to optional
 JsonDocument and a static single-member JsonValue with NULL on empty and
-error are total and deterministic. It also recognizes a single ColumnShard
-JSON projection with an unfiltered input. The two extractors have distinct
-function identities. Path and document are both arguments. Stored documents
+error are total and deterministic. A SafeCast from Utf8 to optional Double
+has a separate total deterministic interpretation including NULL and the
+result bits. This assumption supplies no parser or rounding identities.
+The ColumnShard program can filter the stored row and then extract several
+members. Every extraction sees the same original document. The adapter
+checks the input and output flow types and requires the program to define
+each computed field exactly once. An ordered shard prefix needs an unchanged
+integer primary key and a matching local sort within the prefix.
+The scalar and storage extractors have distinct function identities.
+Path and document are both arguments. Stored documents
 use opaque values with separate presence bits. An abstract mismatch cannot
 be decoded as a concrete JSON counterexample.
 The [native JSON replay](../FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns)
