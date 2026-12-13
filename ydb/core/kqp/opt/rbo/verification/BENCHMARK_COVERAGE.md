@@ -26,9 +26,9 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `6798b77d8c0` reproduced all 886 frozen two-row
+The standalone binary at `abe56b6d15a` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 81.69 seconds alongside other suites. Of the 886
+It took 79.45 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns.
@@ -39,8 +39,11 @@ filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
-and 2,304 generated checks at two rows gives 13,302 verdicts. All 13,302
-matched the JSON verdicts from `3f34a2f57ee`. The [reverse comparisons](#checking-both-rewrite-directions)
+and 2,304 generated checks at two rows gives 13,302 verdicts. Against
+`6798b77d8c0` every existing field matched, including all verdicts and witnesses.
+The only JSON change was a new `restricted_proofs` field on
+[70 AVG reports](#replaying-integral-avg-restrictions).
+The [reverse comparisons](#checking-both-rewrite-directions)
 exercise the same proof rules with the plans exchanged. Both bounds for Decorrelation 68
 events 7 and 14 retain
 the [weaker sufficient restriction](#diagnosing-scalar-cardinality-gaps)
@@ -86,7 +89,7 @@ the verifier added
 [proofs under scalar lookup restrictions](#diagnosing-scalar-cardinality-gaps)
 to 134 reports and replay arguments to 27 more. All 161 still report
 `UNKNOWN` on the original inputs. The standalone command verified all
-190 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
+260 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
 against the same plan hashes. On 29 physical comparisons the standalone
 replay omitted the per-result summaries. Rechecking those summaries
 directly with the endpoint verifier matched all 31 result slots.
@@ -99,7 +102,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`e602be8317581b2dbec06b9dc176be015b5d8395c050f652ad9e20bfeee0ed2d`.
+`f180ee71b5837bae93630118485d6a5e3e29d5f84c37787a460c65c45582125b`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -1650,6 +1653,46 @@ a row update. Of these 528 choices, 96 gave the lower sample deviation
 on all three fields and 432 gave the higher value on all three.
 These counts describe the enumerated trees. They give no probabilities
 or evidence that a specific executable plan admits each tree.
+
+### Replaying integral AVG restrictions
+
+At `abe56b6d15a` every comparison with a `rounding_example` also had
+a replayable proof under additional input restrictions. There were 29
+distinct pairs across 70 checks. Every original comparison stayed
+`UNKNOWN`. See [the Q17 commands](native_adapter/README.md#understanding-an-avg-rounding-example)
+for a two-row example and a large-bound replay.
+
+| Rows per table | Checks | Proofs with additional restrictions |
+|---|---:|---:|
+| 2 | 2 | 2 |
+| 3 | 9 | 9 |
+| 10 | 15 | 15 |
+| 10⁶ | 15 | 15 |
+| 10¹⁸ | 29 | 29 |
+
+Fifteen checks used limits on rows with the same key. The other 55 used
+integer ranges, sometimes combined with a cap on one contributing table.
+The four Aggregation 10 and 62 checks include both expansion and
+subsequent copying of the DISTINCT arms. A range of −134,217,727 through
+134,217,727 on each argument sufficed at 10¹⁸ rows with no additional
+row cap. The sum of the positive integers in this range is below 2⁵³.
+The negative subtotal has the same magnitude bound. Duplicates contribute
+only once to each DISTINCT aggregate.
+
+An independent enumeration of binary addition trees reproduced both
+reported means on all 70 histograms. Each example database violated at
+least one proposed restriction. Removing one replay argument at a time
+gave 129 control checks. At `f8094d3bbf7` 43 controls reached a construction
+limit and 86 stayed unknown. At `abe56b6d15a` all 129 returned `UNKNOWN`
+and recovered the complete checked restriction. Of these, 110 included a
+rounding example and 19 retained the construction limit. These experiments
+establish sufficient conditions. They leave open whether the restrictions
+are necessary or the intended data satisfies them.
+
+Eight workers ran both standalone binaries on each of the 70 original
+inputs, alternating which ran first. Median CPU time including the solver
+was 2.548 seconds at `6798b77d8c0` and 2.639 seconds at `abe56b6d15a`.
+Total CPU time rose by 2.9% from 230.59 to 237.26 seconds on this sample.
 
 ### Small examples of integral AVG rounding
 
