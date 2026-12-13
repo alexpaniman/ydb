@@ -1022,7 +1022,29 @@ target descriptor, literal range and closed scalar-source audits still apply.
 Native positives compare pre/post constant-folding forms, and altered fallbacks
 must produce counterexamples. General integer casts do not gain new admission.
 
-### StablePickle text equality
+### StablePickle equality
+
+The [packing kernel](rbo_verifier/stable_pickle.py) uses a separate function
+for each exact source type. Its arguments are the NULL flag and the value,
+with a fixed dummy value for NULL. The same arguments always produce the
+same bytes. Two left inverses recover both arguments from each observed
+encoding, including after rebinding a row choice. Equal bytes therefore
+imply equal arguments within one type. This adds two constraints per use.
+
+For Decimal, MiniKQL passes the scaled integer code to
+[`NDecimal::Serialize`](../../../../../../yql/essentials/public/decimal/yql_decimal_serialize.cpp).
+The finite encoding retains the significant bytes with a sign and length
+prefix. NaN and the two infinities have dedicated tags outside that range.
+As a result, two identical NaN codes pack identically. Ordinary SQL
+equality on those values is false. The [join tests](ut/test_stable_pickle.py)
+require a counterexample with two required NaN values when one side uses
+ordinary equality. This rule leaves native `EqualNulls` admission unchanged.
+
+The [runtime tests](packing_ut/stable_pickle_ut.cpp) exercise the production
+MiniKQL packer independently of the optimizer. They check round trips,
+NULL separation, required versus present Optional bytes and collisions.
+Decimal checks cover both signs around byte boundaries, extrema, scale
+and repeated NaNs.
 
 String and Utf8 use the same typed injectivity abstraction as other admitted
 StablePickle scalars. `ScanTypeProperties` unwraps one Optional and sets
@@ -1887,12 +1909,23 @@ residual filters still require a model of their evaluation.
 [Physical join builder](../physical_conversion/kqp_rbo_physical_join_builder.cpp)
 
 The independent row interpretation requires total row expressions and
-bag-determined operators throughout. The final sort
+bag-determined operators throughout. An empty null-safe unique key at the
+root proves there is at most one row. This permits an unsorted result
+such as a scalar COUNT. Every operator below it still passes the same
+checks, including limits, error guards and reductions. Otherwise the final sort
 must determine every visible value in a tie or cover a null-safe unique
 key. A projection can forward such a key, a grouped aggregate supplies its
 grouping key, and a join can preserve a key when every preserved occurrence
 has at most one partner. A nullable NULLS DISTINCT key alone cannot
 establish uniqueness in a sort tie.
+
+For [set operations](native_adapter/tests/test_set_operations.py), a direct
+packed column is a total projection. The join compares String keys.
+The original Decimal may travel beside the packed key and feed a
+`DistinctAll` that only aliases group keys. Every peer then has the same
+scaled code or is NULL, so changing the order cannot change the chosen
+value. The projection check rejects a failing child of the packer.
+Ordinary joins and sorts on Decimal remain outside this CBO proof.
 
 On an inner join, sorting by one of two equal integer keys also fixes
 the other key. A NULL-safe match can have two NULLs. A fixed key that

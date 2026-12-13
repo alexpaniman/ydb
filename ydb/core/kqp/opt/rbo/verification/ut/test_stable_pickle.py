@@ -11,7 +11,7 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.stable_pickle import Kernel, TYPES
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_logical_kernel_problem_for_tests, solve
@@ -51,7 +51,7 @@ def snapshot(source_type="Int32", nullable=(True, True), *, encoded=False,
 
 class StablePickleTest(unittest.TestCase):
     def test_parser_accepts_only_reviewed_exact_source_and_result_types(self):
-        for source_type in TYPES:
+        for source_type in (*TYPES, "Decimal(1,0)", "Decimal(15,4)", "Decimal(35,35)"):
             for optional in (False, True):
                 parse_snapshot(snapshot(source_type, (optional, optional), encoded=True))
         base = snapshot(encoded=True)
@@ -68,13 +68,35 @@ class StablePickleTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
     def test_encoded_joins_match_null_safe_equality(self):
         for source_type, nullable, kind in product(
-                ("Bool", "Int32", "Date", "String", "Utf8"), product((False, True), repeat=2),
+                ("Bool", "Int32", "Date", "String", "Utf8", "Decimal(1,0)", "Decimal(15,4)", "Decimal(35,35)"),
+                product((False, True), repeat=2),
                 ("inner", "left", "full")):
             with self.subTest(type=source_type, nullable=nullable, kind=kind):
                 initial = parse_snapshot(snapshot(source_type, nullable, kind=kind))
                 final = parse_snapshot(snapshot(source_type, nullable, kind=kind, encoded=True))
                 problem = build_logical_kernel_problem_for_tests(initial, final, 2, 2000)
                 self.assertEqual(solve(problem, SOLVER, 2, 2000).status, "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
+    def test_packed_decimal_nan_is_a_peer_but_sql_equality_is_false(self):
+        # Required keys exclude NULL as an alternative explanation.
+        args = ("Decimal(15,4)", (False, False))
+        ordinary = parse_snapshot(snapshot(*args, null_safe=False))
+        encoded = parse_snapshot(snapshot(*args, encoded=True))
+        problem = build_logical_kernel_problem_for_tests(ordinary, encoded, 1, 2000)
+        result = solve(problem, SOLVER, 1, 2000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual(result.witness, {name: [{"key": decimal.NAN}] for name in ("L", "R")})
+
+    def test_decimal_precision_and_scale_must_be_valid_and_exact(self):
+        for source in ("Decimal(36,4)", "Decimal(0,0)", "Decimal(3,4)", "Double", "Optional<Decimal(15,4)>"):
+            with self.subTest(source=source), self.assertRaises(smt.SmtError):
+                Kernel(smt.Script(timeout_ms=2000)).encode(source, smt.FALSE, smt.ZERO)
+        for source in ("Decimal(14,4)", "Decimal(15,3)"):
+            changed = snapshot("Decimal(15,4)", encoded=True)
+            changed["plan"]["nodes"][-1]["predicate"]["left"]["source_type"] = source
+            with self.subTest(source=source), self.assertRaisesRegex(SnapshotError, "disagrees"):
+                parse_snapshot(changed)
 
     @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
     def test_encoded_nulls_are_not_ordinary_sql_join_nulls(self):

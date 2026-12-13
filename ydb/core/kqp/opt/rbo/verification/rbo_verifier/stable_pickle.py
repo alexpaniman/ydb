@@ -8,7 +8,7 @@ Every inverse constraint covers all legal rebound relational choices.
 """
 from dataclasses import dataclass
 from . import smt
-from .types import STABLE_PICKLE_TYPES
+from .types import STABLE_PICKLE_TYPES, supports_stable_pickle
 
 TYPES = STABLE_PICKLE_TYPES
 
@@ -26,8 +26,11 @@ class Kernel:
         self.functions = {}
 
     def encode(self, scalar_type, is_null, value):
-        if scalar_type not in TYPES:
+        if not supports_stable_pickle(scalar_type):
             raise smt.SmtError("StablePickle requires a reviewed scalar")
+        # Decimal packing serializes the scaled integer code. In particular
+        # the same NaN tag packs identically even though SQL NaN = NaN is false.
+        # Keep each (precision, scale) in its own function family.
         sort = smt.BOOL if scalar_type == "Bool" else smt.INT
         if is_null.sort != smt.BOOL or value.sort != sort:
             raise smt.SmtError("StablePickle source terms have inconsistent sorts")

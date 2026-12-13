@@ -18,6 +18,7 @@ RECURSE_FOR_TESTS(
     inspect_ut
     integration_ut
     native_cpp_ut
+    packing_ut
     prefix_capture/ut
     replay_ut
     ut
