@@ -1931,6 +1931,13 @@ on each update and merge. Induction gives identical final states, even if
 another schedule would round differently. Duplicated identical traits at
 one site always agree. Non-moment traits retain their usual checks.
 
+The complete input predicate can also establish that two integer arguments
+of the same type agree at every visit. For example, `WHERE v = w` requires
+both values to be present and equal. The checker follows chains of ordinary
+equalities required by the conjunction. An equality inside one alternative
+of an OR is insufficient. The substitution applies to the accumulator
+arguments in that group alone. It leaves keys and the input predicate intact.
+
 The checker pairs the sites one to one and compares all uses, including
 the order of the traits at repeated uses. This prevents a shared result
 from matching two independent evaluations. The direct check declines

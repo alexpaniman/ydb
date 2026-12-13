@@ -1600,17 +1600,25 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             if stable_variance_domain(allowed, copies, maximum):
                                 continue
                     raise _OutsideAlgebra
+            arguments = source.columns
             if scheduled:
                 # All lanes see the same row at each visit. Keep the complete
                 # unlifted input bag, with every field bound to the same
                 # factor occurrences. Identical lanes share all state updates.
-                def field(name):
+                def field(name, values):
                     info = schemas[node.input][name]
-                    return source.columns[name], info.type, info.nullable
+                    return values[name], info.type, info.nullable
 
                 domain, moved = source.bag(), ()
-                lanes = tuple((replace(t, input="", output=""), field(t.input)) for t in node.aggregates)
-                group = intern(("scheduled group", domain, tuple(map(field, node.keys)), frozenset(lanes)))
+                # The complete predicate remains part of this group. If it
+                # requires v = w, both inputs are present and identical at
+                # every visit. Never transfer this fact above the group.
+                leaders = conditions.integer_representatives(source.predicates)
+                if leaders:
+                    arguments = {name: leaders.get(value, value) for name, value in source.columns.items()}
+                lanes = tuple((replace(t, input="", output=""), field(t.input, arguments)) for t in node.aggregates)
+                key_fields = tuple(field(k, source.columns) for k in node.keys)
+                group = intern(("scheduled group", domain, key_fields, frozenset(lanes)))
                 if group in joint_reductions:
                     raise _OutsideAlgebra
                 joint_reductions[group] = node.id, lanes
@@ -1660,7 +1668,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         and trait.state.kind == "binary64_variance_v1")
                 ):
                     spec = replace(trait, input="", output="")
-                    output = intern(("aggregate", group, spec, source.columns[trait.input]))
+                    output = intern(("aggregate", group, spec, arguments[trait.input]))
                     columns[trait.output] = output
                     if trait.function == "count":
                         counts.required_values.add(output)
