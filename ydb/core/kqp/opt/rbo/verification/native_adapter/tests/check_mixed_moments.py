@@ -30,7 +30,30 @@ def reverse_presence(snapshot):
     return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(map(change, snapshot.plan.nodes))))
 
 
+def check_witness(path, left, right, observation, solver, rows):
+    def problem(explicit):
+        return verify.build_transformation_pair_problem(
+            left, right, rows, 10000, observation_snapshot=observation, explicit_rows=explicit)
+
+    result = verify.solve(problem(False), solver, rows, 10000)
+    if result.status != "COUNTEREXAMPLE" or result.witness_method != "disjoint_outcomes":
+        raise AssertionError((path, rows, result.to_json()))
+    # Rebuild from the captures, keeping only the reported database.
+    replay = problem(True)
+    bind_witness(replay, result.witness)
+    checks = [MismatchBranch("feasible", smt.TRUE), MismatchBranch("overlap", replay.disjointness_blocker)]
+    if replay.soundness_exclusion is not None:
+        checks.append(replay.soundness_exclusion)
+    actual = [r.status for r in verify.query_diagnostic_obligations(replay, checks, solver, 10000)]
+    if actual != ["sat"] + ["unsat"] * (len(checks) - 1):
+        raise AssertionError((path, rows, result.witness, actual))
+
+
 def check_mutation(path, before, wrong, solver):
+    for rows in (1, 2):
+        for left, right in ((before, wrong), (wrong, before)):
+            check_witness(path, left, right, before, solver, rows)
+
     # One row and a unique dimension match leave no ties or alternative
     # visits. Both a singleton NaN deviation and a singleton AVG are present.
     for value in (None, 3):

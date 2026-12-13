@@ -51,6 +51,19 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `24d8e8813e2` all 13,302 prior verdicts matched field for field.
+All 1,970 verifier tests and 61 inspector tests passed with Z3 4.16.0
+and no skips. The standalone two-row rewrite batch took 36.46 seconds
+with 18 workers while other checks ran. The offline source SHA-256 was
+`32087321b931b857ee5fc88ef41ab85245d45387e9137262f4a22413c9ccd3c7`.
+
+The separate set of 2,304 generated pairs gave 2,144 proofs, 96
+unresolved scalar checks and 64 output type mismatches at two rows.
+For all 64, widening the required output to the original optional
+type restored value equivalence. The ordinary verdict retains the
+schema difference. The [mixed aggregate mutations](#mixed-integral-aggregates)
+also exercise the new [binary64 witness check](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions).
+
 At `94a592e065d` all 13,302 prior verdicts matched field for field.
 The [mixed integral aggregates](#mixed-integral-aggregates) add 36
 queries outside the baseline. All 1,964 verifier tests and 61 inspector
@@ -1032,7 +1045,13 @@ operations can distinguish reversed updates. The structural proof
 uses the squared difference of the two integers after conversion.
 
 Reversing the presence checks produced 48 changed pairs. No changed
-pair got a structural proof. For each pair, the explicit model fixed
+pair got a structural proof. The verifier found a counterexample for
+each pair in both directions at one and two rows. All 192 reported
+databases replayed in fresh explicit models. Z3 confirmed feasibility
+and ruled out exclusions, empty execution languages and shared outcomes
+without fixing the arithmetic functions or execution orders.
+
+As a separate check, for each pair the explicit model fixed
 one fact row and one matching dimension row, first with a NULL argument
 and then with the value 3. Z3 confirmed feasibility, ruled out every
 exclusion and ruled out equality on both inputs.
