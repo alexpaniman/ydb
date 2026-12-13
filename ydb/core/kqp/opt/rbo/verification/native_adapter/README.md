@@ -308,8 +308,9 @@ external parameters, SQL IN collections and checked casts. Normalized DateTime2
 operations validate the UDF signature and options. A literal Date cast uses
 MiniKQL's numeric field widths. Binary64, symbolic byte operations and dynamic
 date parsing use the kernel's abstractions. A proof must hold for every admitted
-interpretation. An abstract mismatch or reachable string-length exclusion
-returns `UNKNOWN`.
+interpretation. A mismatch that could depend on an abstract value needs
+[additional replay](#read-a-function-independent-witness). An unresolved
+mismatch or reachable string-length exclusion returns `UNKNOWN`.
 
 At the logical pair boundary, catalog keys and grouping keys can establish that
 a join has at most one matching row on one side. The verifier then allocates
@@ -828,6 +829,23 @@ a mismatch for every implementation satisfying the contract. For example,
 dropping a filter can add a row regardless of the digest in its output.
 Changing a hash argument may have no effect if the two inputs collide.
 Unrecognized calls still produce `UNSUPPORTED` without a matching contract.
+
+### Read a function-independent witness
+
+When a counterexample has `"witness_method": "function_independent"`, the
+verifier checked the reported rows and scalar parameters against every
+allowed interpretation of the calls. You can use those inputs directly.
+The witness gives no particular return value for a UDF. The direction of a
+success-versus-error difference can depend on the implementation, so this
+method leaves out `witness_error_side`.
+
+Suppose two filters both require `x = "café"`.
+If one requires `EndsWith(x, "é")` and the other requires its negation,
+one row with that value distinguishes them regardless of the answer.
+If the second predicate instead negates `EndsWith(x, "a")`, the calls
+can return different answers. The shared-function model alone then
+leaves the comparison open. See the [native example](tests/test_contracts.py)
+and [replay checks](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions).
 
 ## Adding an API in Python
 

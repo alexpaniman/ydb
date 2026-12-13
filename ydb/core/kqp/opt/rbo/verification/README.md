@@ -258,12 +258,17 @@ python3 ydb/core/kqp/opt/rbo/verification/dev.py --suite workflow \
   --solver /existing/path/z3 --require-solver
 ```
 
-`dev.py` uses one CPU and the offline runner's allocation, address-space,
-process-tree RSS and wall-time limits. `--filter '*Name*'` narrows the test
-selection; `--artifacts NEW_DIRECTORY` retains logs and a process receipt.
+`dev.py` uses the lowest numbered CPU in its affinity mask and the offline
+runner's allocation, address-space, process-tree RSS and wall-time limits.
+`--filter '*Name*'` narrows the test selection. `--artifacts NEW_DIRECTORY`
+retains logs and a process receipt. If you run multiple filtered suites at
+once, give each a different available CPU with `taskset -c`. Otherwise the
+suites share one CPU and can exhaust solver deadlines. Check the `cpu`
+field in each `test-process.json` receipt.
+
 `--suite all` adds the full Python semantic suite. Without an explicit solver
-or `RBO_Z3`, solver-dependent tests are reported as skipped; they are not proofs.
-This command never invokes `ya` or downloads dependencies.
+or `RBO_Z3`, the runner skips solver-dependent tests. This command never
+invokes `ya` or downloads dependencies.
 
 For structures rejected by the native semantic exporter, the optional
 `--native-structure` capture sidecar preserves typed expression DAGs independently
