@@ -51,6 +51,20 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `22ef07c48fb` all 13,302 prior verdicts matched field for field.
+The [filtered scalar checks](#filtered-global-scalars) added 24
+large-bound proofs on 12 new queries outside that baseline. All 1,961
+verifier tests and 61 inspector tests passed with Z3 4.16.0 and no skips.
+The offline source SHA-256 was
+`f51cfb4217ac7043c8294f829239342bd5e514fbc8cd81978e1b4b8890670094`.
+
+Two consecutive runs of the 886 two-row checks took 32.81 seconds
+for the previous binary and 37.27 seconds for the new one. Reversing
+the order gave 34.35 seconds for the new binary and 31.49 seconds for
+the previous one. All four runs used 18 workers on the same CPUs. The
+new binary was slower in both comparisons. The cutoff runs only above
+two rows, and these timings do not identify the cause of the difference.
+
 At `2e28a9beba4` all 13,302 prior verdicts matched field for field.
 The [explicit integer average checks](#three-row-integer-averages)
 add 18 generated queries outside that baseline. All 1,957 verifier
@@ -514,6 +528,42 @@ capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.s
 "${capture[@]}" --rbo-stop-after-stage 'Inline scalar subplans' --rbo-transformation-prefix-output "$work/inline"
 "${capture[@]}" --rbo-stop-after-stage 'Inline duplicated definitions' --rbo-transformation-prefix-output "$work/stages"
 PYTHONPATH="$v" python3 -m native_adapter.tests.check_global_results "$work/inline" "$work/stages" --solver "$RBO_Z3"
+```
+
+### Filtered global scalars
+
+These 27 additional queries use the same table for the probe and the
+lookup. They produce 54 comparisons across the two stages above. In
+the previous binary, 24 comparisons proved at two rows and exceeded
+the construction limit at 10¹⁸. The other 30 were inconclusive.
+
+| Probe or lookup condition | Comparisons | Ordinary verdict at 10¹⁸ |
+|---|---:|---|
+| Return the scalar except on one primary key | 12 | Proved |
+| Compare x with a scalar whose lookup requires a present x | 12 | Proved |
+| Skip two keys or filter out all probes with NULL x | 24 | Unknown |
+| Compare x with a scalar whose lookup checks only id | 6 | Unknown |
+
+The [cutoff](TRUSTED_CORE.md#two-rows-for-an-unread-global-scalar)
+lets the solver check unread failures with two input rows. The
+[replay](native_adapter/tests/check_global_results.py) checks both
+directions and compares the large-bound result with explicit SMT at
+two and three rows. All 324 results agreed with the expected verdicts.
+The installed Z3 also returned UNSAT on the emitted formula for case
+01 and SAT on case 04, where two keys can be hidden.
+
+From the repository root, reuse the prefix capture binary from the
+preceding example.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite filtered-scalars
+capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql"
+         --query-dir "$work/queries" --query-mode generic --native-structure)
+"${capture[@]}" --rbo-stop-after-stage 'Inline scalar subplans' --rbo-transformation-prefix-output "$work/inline"
+"${capture[@]}" --rbo-stop-after-stage 'Inline duplicated definitions' --rbo-transformation-prefix-output "$work/stages"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_global_results "$work/inline" "$work/stages" --filtered --solver "$RBO_Z3"
 ```
 
 ### Remaining logical inputs

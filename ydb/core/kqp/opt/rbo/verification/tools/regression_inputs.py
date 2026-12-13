@@ -227,6 +227,20 @@ def global_scalar_examples():
                 yield prefix + select + suffix + ";"
 
 
+def filtered_scalar_examples():
+    """A missing probe can hide a scalar error only if it can miss two lookup rows."""
+    for field in ("id", "x"):
+        scalar = f"(SELECT {field} FROM `/Root/rhs`)"
+        for gate in ("id != 7l", "id != 7l AND id != 8l", "x IS NOT NULL"):
+            for suffix in ("", " ORDER BY k", " ORDER BY k LIMIT 1"):
+                yield ("PRAGMA YqlSelect = 'force';\n"
+                       f"SELECT id AS k, {scalar} AS v FROM `/Root/rhs` WHERE {gate}{suffix};")
+    for gate in ("x IS NOT NULL", "x > 0l", "id > 0l"):
+        for op in ("=", "!=", "<"):
+            yield ("PRAGMA YqlSelect = 'force';\n"
+                   f"SELECT id AS k FROM `/Root/rhs` WHERE x {op} (SELECT id FROM `/Root/rhs` WHERE {gate});")
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -247,8 +261,11 @@ def prepare(directory, suite="subqueries"):
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
-    if suite == "global-scalars":
-        add("GeneratedGlobal", None, global_scalar_examples())
+    if suite in ("global-scalars", "filtered-scalars"):
+        if suite == "global-scalars":
+            add("GeneratedGlobal", None, global_scalar_examples())
+        else:
+            add("GeneratedFiltered", None, filtered_scalar_examples())
         return finish([f"CREATE TABLE `/Root/{table}` (id Int64 NOT NULL, x Int64, PRIMARY KEY (id)) "
                        "PARTITION BY HASH(id) WITH (STORE=COLUMN);" for table in ("lhs", "rhs")])
 
@@ -440,7 +457,7 @@ if __name__ == "__main__":
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
-                                            "decimal-boundaries", "integer-averages"),
+                                            "filtered-scalars", "decimal-boundaries", "integer-averages"),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)
