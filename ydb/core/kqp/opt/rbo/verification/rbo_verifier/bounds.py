@@ -65,6 +65,66 @@ def table_rows(bound: RowBound, table: Table) -> int:
     return rows_with_fixed_columns(bound, table, frozenset())
 
 
+def _fixed_by_dependencies(bound, table, columns, fixed):
+    """Close a set of fixed fields under dependencies with present determinants."""
+    if isinstance(bound, int) or not bound.dependencies:
+        return fixed
+    known = set(fixed)
+    waiting = {}
+    remaining = {}
+    for dep in set(table_dependencies(bound, table)):
+        # A fixed NULL does not activate a dependency. A nullable result
+        # can be fixed (including to NULL) but cannot start the next link.
+        if any(columns[c].nullable for c in dep.columns):
+            continue
+        remaining[dep] = len(dep.columns)
+        for c in dep.columns:
+            waiting.setdefault(c, []).append(dep)
+            interval = column_integer_range(bound, table, c)
+            if interval and interval[0] == interval[1]:
+                known.add(c)
+    pending = list(known)
+    while pending:
+        field = pending.pop()
+        for dep in waiting.get(field, ()):
+            remaining[dep] -= 1
+            if not remaining[dep] and dep.dependent not in known:
+                known.add(dep.dependent)
+                pending.append(dep.dependent)
+    return known
+
+
+def _tuple_count(bound, table, columns, fixed, key, maximum):
+    """Upper bound on distinct storage tuples, counting NULL as one value."""
+    count = 1
+    for name in key:
+        if name in fixed:
+            continue
+        column = columns[name]
+        interval = column_integer_range(bound, table, name)
+        if interval is not None:
+            size = interval[1] - interval[0] + 1
+        elif (domain := integer_bounds(column.type)) is not None:
+            size = domain[1] - domain[0]
+        elif column.type == "Bool":
+            size = 2
+        else:
+            return maximum
+        count *= size + int(column.nullable)
+        if count >= maximum:
+            return maximum
+    return min(count, maximum)
+
+
+def distinct_group_bound(bound, table, fixed, key, maximum):
+    """Count groups of base rows agreeing on a partition's direct copies."""
+    if table.derived_from:
+        return maximum
+    columns = table.column_map()
+    fixed = _fixed_by_dependencies(bound, table, columns, fixed)
+    return _tuple_count(bound, table, columns, fixed, key, maximum)
+
+
 def rows_with_fixed_columns(bound: RowBound, table: Table, fixed: set[str] | frozenset[str]) -> int:
     """Maximum occurrences agreeing on the named storage columns, including NULL."""
     maximum = bound.caps.get(table.derived_from or table.name, bound.default) if isinstance(bound, TableRowBounds) else bound
@@ -75,34 +135,15 @@ def rows_with_fixed_columns(bound: RowBound, table: Table, fixed: set[str] | fro
     if not limits:
         return maximum
     columns = table.column_map()
+    fixed = _fixed_by_dependencies(bound, table, columns, fixed)
     for key, nulls_distinct, copies in limits:
-        # A per-key cap covers NULL as one value. A nullable UNIQUE key
-        # with NULLS DISTINCT permits arbitrarily many rows with NULL.
+        # A fixed NULL may still occur arbitrarily often on a UNIQUE key
+        # with NULLS DISTINCT. Explicit per-key caps include the NULL group.
+        if nulls_distinct and any(columns[k].nullable for k in key):
+            continue
         if not copies:
             return 0
-        capacity = copies
-        for name in key:
-            column = columns[name]
-            if nulls_distinct and column.nullable:
-                break
-            # A fixed field has just one possible value. Check the NULL
-            # policy first: a fixed NULL can still occur arbitrarily often.
-            if name in fixed:
-                continue
-            interval = column_integer_range(bound, table, name)
-            if interval is not None:
-                size = interval[1] - interval[0] + 1
-            elif (domain := integer_bounds(column.type)) is not None:
-                size = domain[1] - domain[0]
-            elif column.type == "Bool":
-                size = 2
-            else:
-                break
-            capacity *= size + int(column.nullable)
-            if capacity >= maximum:
-                break
-        else:
-            maximum = min(maximum, capacity)
+        maximum = min(maximum, copies * _tuple_count(bound, table, columns, fixed, key, maximum))
     return maximum
 
 
