@@ -1026,6 +1026,14 @@ class Evaluator:
                 return self._floating_aggregate_family(node, self._input(node.id, 0, node.input))
             source = self._input(node.id, 0, node.input)
             if any(trait.function == "some" for trait in node.aggregates):
+                if node.phase == "intermediate":
+                    from .some_reduction import selection
+                    selected = selection(self.snapshot)
+                    assert selected is not None  # Checked by stage admission.
+                    size = len(self.database.relations[selected.table.name].rows)
+                    if selected.needs_schedule(size):
+                        raise RowConstructionLimit(
+                            "split SOME with nullable arguments exceeds the two-row shared order audit bound")
                 # All lanes see the same visit order. Enumerate tiny bags and
                 # use bounded symbolic ordinals for larger ones, as for LIMIT.
                 source = _as_sequence_family(source, self.scalar.script, f"{self.choice_scope}:some:{node.id}")

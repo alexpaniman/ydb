@@ -1578,6 +1578,9 @@ def _checked_text_endpoint(plan):
 
 def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact_avg_inputs=False, exact_moment_inputs=False):
     """Both inputs are validated. Row-locality, totality and headroom are checked again on the folded plan."""
+    from .some_reduction import equivalent, staged_some
+    if staged_some(after.snapshot):
+        return equivalent(before.snapshot, after.snapshot, row_bound)
     candidate = _logical_endpoint(after.snapshot, after.schemas, row_bound=row_bound)
     if candidate is None:
         candidate = _grouped_union_replacement(before, after, row_bound, initial_group_limit, exact_avg_inputs, exact_moment_inputs)

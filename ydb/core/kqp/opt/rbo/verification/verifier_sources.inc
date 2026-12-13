@@ -49,6 +49,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/scan_matching.py
     rbo_verifier/shared_subtrees.py
     rbo_verifier/smt.py
+    rbo_verifier/some_reduction.py
     rbo_verifier/stable_pickle.py
     rbo_verifier/sort_network.py
     rbo_verifier/sort_strategy.py
