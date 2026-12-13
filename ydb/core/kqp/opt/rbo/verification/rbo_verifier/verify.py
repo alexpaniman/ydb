@@ -468,6 +468,7 @@ def build_transformation_pair_problem(
     boundary_observer: BoundaryObserver | None = None,
     native_context_prover: Callable[[], str | None] | None = None,
     required_native_context: str | None = None,
+    native_boundaries: tuple[NativeContextBoundary, ...] = (),
     structural_only: bool = False,
     explicit_rows: bool = False,
 ) -> Problem | None:
@@ -512,6 +513,7 @@ def build_transformation_pair_problem(
             left, right, row_bound, timeout_ms, None, None, None, boundary_observer, None,
             separate_stage_choices=True, observed_order=order, result_observation=result_observation,
             native_context_prover=native_context_prover, required_native_context=required_native_context,
+            native_boundaries=native_boundaries,
             allow_logical_proofs=not explicit_rows, allow_endpoint_bag_probe=not explicit_rows,
             structural_only=structural_only,
         )
@@ -535,7 +537,7 @@ def build_transformation_pair_problem(
             # with the original output was validated above; materializing the
             # anchor just to choose one of the two would add no obligation.
             problem = _native_context_problem(before, after, row_bound, timeout_ms, native_context_prover,
-                                              "bag_and_sequence")
+                                              "bag_and_sequence", native_boundaries)
             if problem is not None:
                 return problem
             if required_native_context is not None:
@@ -927,6 +929,7 @@ def _build_problem(
     allow_endpoint_bag_probe: bool = False,
     native_context_prover: Callable[[], str | None] | None = None,
     required_native_context: str | None = None,
+    native_boundaries: tuple[NativeContextBoundary, ...] = (),
     structural_only: bool = False,
 ) -> Problem | None:
     before, after = _problem_snapshots((before, after), required_mode=result_observation.semantic_mode if result_observation else None)
@@ -937,7 +940,8 @@ def _build_problem(
         # Only the native proof interprets the retained implementation choices.
         # The typed interfaces above establish compatibility with the anchor.
         observation = "bag_and_sequence" if observed_order is None else ("sequence" if observed_order else "bag")
-        problem = _native_context_problem(before, after, row_bound, timeout_ms, native_context_prover, observation)
+        problem = _native_context_problem(before, after, row_bound, timeout_ms, native_context_prover,
+                                          observation, native_boundaries)
         if problem is None and not structural_only:
             raise VerificationError(f"native contexts differ: {required_native_context}")
         return problem
@@ -1075,17 +1079,24 @@ def _build_problem(
     return problem
 
 
-def _native_context_problem(before, after, row_bound, timeout_ms, prover, observation):
+def _same_native_shape(before, after):
     if len(before.plan.nodes) != len(after.plan.nodes) or before.plan.root != after.plan.root:
-        return None
+        return False
     right = after.plan.node_map()
     for node in before.plan.nodes:
         other = right.get(node.id)
         if type(node) is not type(other) or plan_node_inputs(node) != plan_node_inputs(other):
-            return None
-    method = prover()
+            return False
+    return True
+
+
+def _native_context_problem(before, after, row_bound, timeout_ms, prover, observation, boundaries=()):
+    method = prover() if _same_native_shape(before, after) else None
     if method not in {"native_archive_identity", "native_expression_congruence"}:
-        return None
+        from . import grouped_join
+        if not boundaries or not grouped_join.matches(before, after, boundaries, row_bound):
+            return None
+        method = "native_grouped_join_congruence"
     script = smt.Script(timeout_ms)
     scalar = ScalarEncoder(script, semantic_mode=before.semantic_mode)
     scalar.register_parameters(query_parameters(before))
