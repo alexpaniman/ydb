@@ -26,10 +26,10 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `b9b3d316d72` reproduced all 886 frozen two-row
+The standalone binary at `24fb3db67e0` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 71.6 seconds, compared with 71.2 seconds at `5f154ae09a4`.
-Both measurements ran separately from the other sweeps. Of the 886
+It took 76.3 seconds alongside other checks. Previous runs in isolation
+took 71.6 seconds at `b9b3d316d72` and 71.2 at `5f154ae09a4`. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns.
@@ -40,9 +40,10 @@ filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,343 comparisons in the four suites below at both bounds
-and 2,304 generated checks at two rows, all 13,292 results preserved
-every previous verdict field from `5f154ae09a4`. The same five
-[capture gaps](#offline-rule-coverage) remain. The verifier added
+and 2,304 generated checks at two rows, all 13,292 results matched
+`b9b3d316d72` on every verdict field. The same five
+[capture gaps](#offline-rule-coverage) remain. Compared with
+`5f154ae09a4`, the verifier added
 [proofs under scalar lookup restrictions](#diagnosing-scalar-cardinality-gaps)
 to 134 reports and replay arguments to 27 more. All 161 still report
 `UNKNOWN` on the original inputs. The standalone command verified all
@@ -52,11 +53,11 @@ against the same plan hashes.
 The [Decimal sums across joins](#decimal-sums-across-joins) suite
 adds 207 adjacent checks outside these totals. The standalone binary
 reproduced 207 proofs at two rows and 203 at 10¹⁸ rows. It also proved
-all 207 with explicit rows at two and all six restricted alternatives.
+all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`a39c00a43916e010ba49e4a332cd782aac937a65523c18ae0147f5d735cffbcf`.
+`1e9c1692ee23e735a4fdb0f3bba298df88294bd918bf9cd8d223bc939eccb074`.
 
 The [archive reader](native_adapter/archive.py) at `5f154ae09a4`
 validates opaque hex without materializing unused bytes and reuses
@@ -570,6 +571,35 @@ and requires finite values. Alternatively, limiting the relevant
 partitions to two rows for AVG or 10¹³ rows for Decimal still works.
 Both checks in 74 have one global partition.
 
+At `24fb3db67e0` the standalone verifier reproduced all 1,041 two-row
+proofs and 1,031 proofs at 10¹⁸. A fresh export of all 81 SQL inputs with
+the native exporter from `5448b2a426a` produced the same input hashes
+for every comparison, including the observation. The ten large checks
+above again proved with the listed conditions. Increasing each limiting
+value by one left all ten open.
+
+For 03, 53, 58 and 59, `--integer-range /Root/t1.c=7..7` alone also
+proves the expansion at 10¹⁸. These queries group by the partition
+fields and `c` before averaging the sums. Each partition has at most
+two groups, one for 7 and one for NULL. The stored rows per group and
+the values of `e` need no further restriction. Allowing 7 and 8,
+restricting `d` instead or declaring `b` determines `c` left all four
+open. A NULL `b` exempts that row from the dependency. All 24 mutations
+of storage, frame, join kind, NULL matching or DISTINCT were rejected
+under the new condition. See the [replay command](offline/README.md#check-window-expansion).
+
+These four comparisons use the [structural window proof](TRUSTED_CORE.md#whole-partition-expansion).
+Their native programs have no explicit row evaluator. In a separate
+arithmetic check, Z3 ruled out different means for two arbitrary Int64
+totals when the binary64 addition was expressed as one rounding of
+the exact sum of the converted operands. The direct symbolic `fp.add`
+check timed out at 20 seconds. On 3,025 concrete ordered pairs including
+integer extrema and rounding boundaries, Z3's `fp.add` and division
+agreed bit for bit with the exact-sum calculation. For three group
+totals of 1, 1 and 2⁵³, Z3 gave means of 3002399751580330.5 and
+3002399751580331.5 under two addition orders. This illustrates the
+arithmetic obstacle. It leaves the plans' actual schedules open.
+
 ### Later roots without an adjacent capture
 
 The five missing first events still allow a cumulative check. For each
@@ -709,7 +739,7 @@ and three whole logical plans. They overlap the totals above. All 220
 unrestricted checks stayed `UNKNOWN`. Of these, 218 returned a
 `restricted_proofs.scalar_lookups` proof. At 10¹⁸ rows Q54 scalar inlining
 and the whole Q54 plan each needed a calendar dependency together with one
-of three [Decimal restrictions](#sufficient-conditions-for-the-open-logical-comparisons).
+of three [Decimal restrictions](#current-results).
 All 224 alternatives verified when replayed with the standalone command.
 
 For each of the 218 lookup proofs we changed a one-row limit to two,
