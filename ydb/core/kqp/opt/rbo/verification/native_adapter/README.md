@@ -61,7 +61,11 @@ can replay a typed pipeline without evaluating individual frames.
 `native_window_congruence` matches the operations after resolving column
 origins. `native_partition_expansion` checks the rewrite into a complete
 grouping and a join back to the original rows. It also checks numerical
-limits at the requested bound. These proof records cannot be exported as
+limits at the requested bound. A later change to the join can use
+`native_grouped_join_congruence` if both plans keep the same private
+reduction and the adapter verifies routing and visible sort ties.
+This proof preserves the reduction's possible rounded results. It
+does not justify the original expansion. These proof records cannot be exported as
 row snapshots. An explicit row check needs the independent interpreter.
 
 When a base read has a range outside the C++ predicate exporter's vocabulary,
