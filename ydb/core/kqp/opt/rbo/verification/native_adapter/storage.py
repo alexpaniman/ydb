@@ -143,8 +143,52 @@ def _decimal_range(reader, wrapper, union, dtype, binding):
     return {"kind": "not", "arg": comparison} if op == "!=" else comparison
 
 
-def computed_range(reader, node, scan, table):
-    """Interpret GetRanges() only where the physical source uses it."""
+def _row_literal_range(reader, root, key, catalog, used, scan_columns):
+    """Recognize a point prefix followed by an interval on one field."""
+    nodes = reader.archive.expressions
+    pair = nodes[root]
+    reader.safe(pair)
+    require(pair["kind"] == "List" and pair["type"] is None and len(pair["children"]) == 2,
+            "expected an unannotated pair of literal row boundaries")
+    require(all(catalog[k]["type"] in {"Int32", "Int64"} for k in key),
+            "unsupported literal override for row key")
+
+    def boundary(root):
+        bound = nodes[root]
+        reader.safe(bound)
+        name = unhex(bound["content_hex"])
+        require(bound["kind"] == "Callable" and bound["type"] is None and name in {"KqlKeyInc", "KqlKeyExc"}
+                and len(bound["children"]) == used, "unexpected row boundary shape")
+        values = []
+        for field, term in zip(key, bound["children"]):
+            dtype = catalog[field]["type"]
+            require(unhex(nodes[term]["content_hex"]) in {dtype, "Parameter"}, "unsupported row boundary expression")
+            value = reader.scalar(term, None, {})
+            require(value.signature == (dtype, False) and value.expression["kind"] in {"literal", "parameter"},
+                    "row boundary has to match its required key type")
+            values.append(value.expression)
+        return values, name == "KqlKeyInc"
+
+    lo, lo_inclusive = boundary(pair["children"][0])
+    hi, hi_inclusive = boundary(pair["children"][1])
+    require(lo[:-1] == hi[:-1], "row interval needs an identical point prefix")
+
+    # MakeKeyRange pads an inclusive lower or exclusive upper prefix with
+    # NULL. The other prefixes end at +infinity. For required keys this
+    # compares exactly the supplied prefix, leaving the suffix unrestricted.
+    def compare(field, op, value):
+        bindings = [c["output"] for c in scan_columns if c["source"] == field]
+        require(len(bindings) == 1, "row range key needs a unique binding")
+        return {"kind": op, "left": {"kind": "column", "column": bindings[0]}, "right": value}
+
+    terms = [compare(k, "eq", x) for k, x in zip(key, lo[:-1])]
+    terms.append(compare(key[used - 1], "gte" if lo_inclusive else "gt", lo[-1]))
+    terms.append(compare(key[used - 1], "lte" if hi_inclusive else "lt", hi[-1]))
+    return {"kind": "and", "args": terms}
+
+
+def storage_range(reader, node, scan, table):
+    """Choose the physical source's range, then interpret its membership test."""
     fields = node["fields"]
     keys(fields, {"storage_type", "sort_direction", "table_identity", "columns", "has_range_info",
                   "range_key_columns_hex", "range_used_prefix_len", "range_point_prefix_len", "range_expected_max_ranges",
@@ -166,9 +210,18 @@ def computed_range(reader, node, scan, table):
     roles = reader.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
     require(roles["ranges"] is not None, "missing range computation")
     if storage == 1:
-        require(decimal_key and not table.get("derived_from") and roles["literal_range"] is None
-                and roles["limit"] is None and roles["olap_filter"] is None and fields["sort_direction"] == 0,
-                "unsupported computed row range or literal override")
+        require(not table.get("derived_from") and roles["table"] is not None and roles["limit"] is None
+                and roles["olap_filter"] is None and fields["sort_direction"] == 0, "unsupported ranged row read")
+        source = nodes[roles["table"]]
+        reader.safe(source)
+        require(source["kind"] == "Callable" and unhex(source["content_hex"]) == "KqpTable"
+                and len(source["children"]) == 4 and reader.atom(source["children"][2]) == "",
+                "expected a row table without a system view")
+        if roles["literal_range"] is not None:
+            require(not decimal_key and fields["range_expected_max_ranges"] == 1,
+                    "unsupported literal override on row read")
+            return _row_literal_range(reader, roles["literal_range"], key, catalog, used, scan_columns)
+        require(decimal_key, "unsupported computed row range")
 
     def wrapper(root, name, minimum, maximum):
         term = nodes[root]

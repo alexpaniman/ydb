@@ -1703,7 +1703,7 @@ class SnapshotTest(unittest.TestCase):
         row_source["stage_graph"]["stages"][0]["nodes"] = ["scan"]
         row_source["stage_graph"]["stages"][0]["outputs"][0]["node"] = "scan"
         row_source["stage_graph"]["stages"][0]["source_storage"] = "row"
-        with self.assertRaisesRegex(SnapshotError, "single-column primary key"):
+        with self.assertRaisesRegex(SnapshotError, "physical primary key"):
             parse_snapshot(row_source)
         row_source["schema"]["tables"][0]["unique_keys"] = [
             {"columns": ["k"], "nulls_distinct": False}]
@@ -1787,6 +1787,47 @@ class SnapshotTest(unittest.TestCase):
         for candidate in mutations:
             with self.subTest(candidate=candidate), self.assertRaises(SnapshotError):
                 parse_snapshot(candidate)
+
+    def test_row_range_stage_checks_decimal_membership_and_composite_key_order(self):
+        value = minimal_snapshot()
+        table = value["schema"]["tables"][0]
+        scan = value["plan"]["nodes"][0]
+        value["plan"].update(nodes=[scan], root="scan")
+        value["stage_graph"] = {
+            "root_stage": "source", "edges": [], "assumptions": [],
+            "stages": [{"id": "source", "nodes": ["scan"], "inputs": [],
+                        "outputs": [{"index": 0, "node": "scan"}], "source_storage": "row"}],
+        }
+
+        def compare(kind, column, dtype):
+            return {"kind": kind, "left": {"kind": "column", "column": "a." + column},
+                    "right": {"kind": "parameter", "type": dtype, "name": "$" + column, "nullable": False}}
+
+        table["columns"][0]["type"] = "Decimal(10,0)"
+        table["primary_key"] = ["k"]
+        table["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
+        for kind in ("eq", "lt", "gt", "lte", "gte"):
+            scan["predicate"] = compare(kind, "k", "Decimal(10,0)")
+            parse_snapshot(value)
+        scan["predicate"] = {"kind": "not", "arg": compare("eq", "k", "Decimal(10,0)")}
+        parse_snapshot(value)
+        scan["predicate"]["arg"]["null_safe"] = True
+        with self.assertRaises(SnapshotError):
+            parse_snapshot(value)
+
+        table["columns"][0]["type"] = "Int64"
+        table["columns"][1].update(type="Int32", nullable=False)
+        table["primary_key"].append("flag")
+        table["unique_keys"][0]["columns"].append("flag")
+        prefix = compare("eq", "k", "Int64")
+        lower = compare("gt", "flag", "Int32")
+        upper = compare("lt", "flag", "Int32")
+        scan["predicate"] = {"kind": "and", "args": [prefix, lower, upper]}
+        parse_snapshot(value)
+        for terms in ([lower, upper], [prefix, upper, lower], [prefix, prefix, upper]):
+            scan["predicate"]["args"] = terms
+            with self.assertRaises(SnapshotError):
+                parse_snapshot(value)
 
     def test_ordered_comparison_requires_supported_scalar_families(self):
         value = minimal_snapshot()

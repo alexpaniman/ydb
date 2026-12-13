@@ -15,7 +15,7 @@ from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, key
 from . import cbo, decimal_states, relational
 from .contracts import dynumber_equal, json_member, total_call
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
-from .storage import check_ordered_reads, computed_range, olap_filter, olap_json_projection, storage_predicate
+from .storage import check_ordered_reads, storage_range, olap_filter, olap_json_projection, storage_predicate
 from .subplans import Subplans
 from .udfs import UdfCalls
 
@@ -873,7 +873,7 @@ class Lowerer:
                         "invalid native range reference")
                 semantic = dict(semantic)
                 del semantic["native_range"]
-                ranges = computed_range(self, node, semantic, self.tables[semantic["table"]])
+                ranges = storage_range(self, node, semantic, self.tables[semantic["table"]])
                 residual = semantic.get("predicate")
                 semantic["predicate"] = ranges if residual is None else {"kind": "and", "args": [ranges, residual]}
         elif kind == "Read":
@@ -886,7 +886,7 @@ class Lowerer:
                     "ordered native reads need a separate contract")
             roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
             if filtered:
-                # OriginalPredicate is diagnostic. computed_range checks which
+                # OriginalPredicate is diagnostic. storage_range checks which
                 # source actually consumes GetRanges(), including overrides.
                 require((fields["storage_type"] == 2 or ranged) and roles["limit"] is None and "require_sorted_read" not in fields
                         and ranged == (roles["ranges"] is not None) and (ranged or roles["literal_range"] is None)
@@ -922,7 +922,7 @@ class Lowerer:
                               enumerate(table.get("primary_key", [])[:uint(fields["range_used_prefix_len"])]) if key not in first]
                     if hidden:
                         semantic["predicate_columns"] = hidden
-                    predicates.append(computed_range(self, node, semantic, table))
+                    predicates.append(storage_range(self, node, semantic, table))
                 root = roles["olap_filter"]
                 projection = olap_json_projection(self, root, schema) if root is not None and not ranged else None
                 if projection is not None:

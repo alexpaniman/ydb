@@ -5150,18 +5150,33 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
             options.UpperInclusive = lower;
             UNIT_ASSERT(!NativeRowLiteralRange(options, true, true).IsSupported());
         }
-        const TNativeRowRangeOptions exclusivePoint{
-            .Lower = TString("42"), .Upper = TString("42"), .LowerInclusive = false, .UpperInclusive = false};
-        const auto rejected = NativeRowLiteralRange(exclusivePoint, true, true);
-        UNIT_ASSERT(!rejected.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(rejected.UnsupportedReason, "identical exclusive bounds");
         for (const auto& value : TVector<TString>{"2147483648", "-2147483649"}) {
             TNativeRowRangeOptions options{.Lower = value};
             UNIT_ASSERT(!NativeRowLiteralRange(options, true, true).IsSupported());
         }
     }
 
-    // Requires the scalar-parameter support patch and its annotation/replay companion.
+    Y_UNIT_TEST(NativeRowEqualExclusiveBoundsStayEmpty) {
+        for (const TString& keyType : TVector<TString>{"Int32", "Int64"}) {
+            for (bool parameter : {false, true}) {
+                const TString key = parameter ? "$p" : "42";
+                const TNativeRowRangeOptions empty{
+                    .KeyType = keyType, .Lower = key, .Upper = key,
+                    .LowerInclusive = false, .UpperInclusive = false, .Parameters = parameter};
+                auto point = empty;
+                point.LowerInclusive = point.UpperInclusive = true;
+                const auto before = NativeRowLiteralRange(empty, false, false);
+                const auto after = NativeRowLiteralRange(empty, true, true);
+                const auto changed = NativeRowLiteralRange(point, true, true);
+                Parse(before);
+                Parse(after);
+                Parse(changed);
+                UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, after.Json), "VERIFIED_BOUNDED");
+                UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, changed.Json), "COUNTEREXAMPLE");
+            }
+        }
+    }
+
     Y_UNIT_TEST(NativeRowRangeRequiredParametersShareLogicalInputs) {
         const TNativeRowRangeOptions options{
             .Lower = TString("$lower"), .Upper = TString("$upper"), .Parameters = true};
@@ -5182,10 +5197,6 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         auto internal = options;
         internal.Lower = TString("%kqp_physical_tx_param_binding_0");
         UNIT_ASSERT(!NativeRowLiteralRange(internal, true, true).IsSupported());
-        auto exclusive = options;
-        exclusive.Upper = exclusive.Lower;
-        exclusive.LowerInclusive = exclusive.UpperInclusive = false;
-        UNIT_ASSERT(!NativeRowLiteralRange(exclusive, true, true).IsSupported());
     }
 
     Y_UNIT_TEST(NativeReadPointRangesRespectInt32Keys) {

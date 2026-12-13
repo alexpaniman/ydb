@@ -8686,12 +8686,13 @@ NJson::TJsonValue ExportReadPredicate(
         try {
             predicates.push_back(TExactReadRangePredicateExporter(read, table, *read.RangeInfo, columns).Export());
         } catch (const TUnsupportedSnapshot&) {
-            // TPhysicalSourceBuilder uses the computed range on both stores
-            // unless a row read supplies an overriding LiteralRange. Keep
-            // the complete DAG and stage graph for the native interpreter.
-            const bool computedRowRange = read.StorageType == NYql::EStorageType::RowStorage &&
-                !table.DerivedFrom && read.GetRanges() && !read.GetLiteralRange();
-            if (!deferred || (read.StorageType != NYql::EStorageType::ColumnStorage && !computedRowRange)) {
+            // Preserve both range expressions and the execution route. The
+            // native reader selects LiteralRange only for row storage, just
+            // like TPhysicalSourceBuilder.
+            const bool rowRange = read.StorageType == NYql::EStorageType::RowStorage &&
+                !table.DerivedFrom && read.GetRanges() &&
+                TKqpTable(read.TableCallable).SysView().StringValue().empty();
+            if (!deferred || (read.StorageType != NYql::EStorageType::ColumnStorage && !rowRange)) {
                 throw;
             }
             deferred->Range = true;
