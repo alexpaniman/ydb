@@ -4117,6 +4117,26 @@ class SnapshotTest(unittest.TestCase):
         value["plan"]["nodes"][1]["columns"].append({"output": "_unused_count_input", "expression": {"kind": "void"}})
         self.assertEqual(parse_snapshot(value).output_schema()[0].type, "Uint64")
 
+    def test_window_count_keeps_its_unit_private_and_result_required(self):
+        data = count_star_snapshot()
+        expr = {"kind": "window_count", "type": "Uint64", "nullable": False,
+                "partition_by": [], "input": "_count_input"}
+        window = {"id": "window", "op": "logical_window", "input": "count_input", "ordered": False,
+                  "columns": [{"output": "_count_input", "expression": {"kind": "column", "column": "_count_input"}},
+                              {"output": "n", "expression": expr}]}
+        result = {"id": "aggregate", "op": "project", "input": "window", "ordered": False,
+                  "columns": [{"output": "result", "expression": {"kind": "column", "column": "n"}}]}
+        data["plan"]["nodes"][-1:] = [window, result]
+        self.assertEqual(parse_snapshot(data).output_schema()[0].type, "Uint64")
+        for change in ({"type": "Int64"}, {"nullable": True}, {"partition_by": ["_count_input"]}, {"input": "missing"}):
+            with self.subTest(change=change), self.assertRaises(SnapshotError):
+                window["columns"][1]["expression"] = expr | change
+                parse_snapshot(data)
+        window["columns"][1]["expression"] = expr
+        window["op"] = "project"
+        with self.assertRaisesRegex(SnapshotError, "window_count requires a logical_window"):
+            parse_snapshot(data)
+
     def test_void_is_rejected_outside_a_canonical_count_input(self):
         root_void = count_star_snapshot()
         root_void["plan"]["nodes"] = root_void["plan"]["nodes"][:2]

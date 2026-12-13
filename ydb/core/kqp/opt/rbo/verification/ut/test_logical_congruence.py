@@ -2035,6 +2035,47 @@ class LogicalCongruenceTest(unittest.TestCase):
                         self.assertIn("unwrap may receive NULL", verdict.reason)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_partition_count_over_separately_pruned_scans(self):
+        table = Table("t", (Column("k", "Decimal(10,0)", False), Column("v", "Int64", True)), ())
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        unit = Expr("void", result_type="Void", nullable=False)
+        scan = Scan("scan", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        key = Projection("k", Expr("column", column="k"))
+        detail = replace(scan, columns=scan.columns[:1])
+
+        def direct(star):
+            arg = Projection("arg", unit if star else Expr("column", column="v"))
+            inputs = Project("map", scan.id, (key, arg), False)
+            expr = Expr("window_count", result_type="Uint64", nullable=False, window_input="arg", partition_by=("k",))
+            window = Project("window", inputs.id, (key, Projection("arg", Expr("column", column="arg")),
+                                                   Projection("n", expr)), False, True)
+            result = Project("out", window.id, (key, Projection("n", Expr("column", column="n"))), False)
+            return Snapshot((table,), Plan((scan, inputs, window, result), result.id, ("k", "n"), ()))
+
+        def joined(star, identity):
+            other = replace(scan, id="other", columns=(ScanColumn("k", "g"), ScanColumn("v", "v")))
+            arg = Projection("a", unit if star else Expr("column", column="v"))
+            inputs = Project("map", other.id, (Projection("g", Expr("column", column="g")), arg), False)
+            trait = AggregateTrait("a", "count", "n", "Uint64", False, False, False)
+            group = Aggregate("group", inputs.id, ("g",), (trait,), "undefined", False)
+            join = Join("attach", detail.id, group.id, "inner", (JoinKey("k", "g", identity),), true)
+            return Snapshot((table,), Plan((detail, other, inputs, group, join), join.id, ("k", "n"), ()))
+
+        for star in (True, False):
+            for same, identity in ((True, True), (False, True), (True, False)):
+                with self.subTest(star=star, same=same, identity=identity):
+                    left, right = direct(star), joined(star == same, identity)
+                    proof = proven_observation(left, right, before_evaluation=True, row_bound=10**18,
+                                               schemas=(ValidatedPlan(left).schemas, ValidatedPlan(right).schemas))
+                    self.assertEqual(proof, "bag" if same and identity else None)
+                    raw = build_logical_kernel_problem_for_tests(left, right, 2, 5000)
+                    self.assertIsNone(raw.proof_method)
+                    result = solve(raw, SOLVER, 2, 5000)
+                    self.assertEqual(result.status, "VERIFIED_BOUNDED" if same and identity else "COUNTEREXAMPLE")
+                    if not identity:
+                        self.assertIn(decimal.NAN, [r["k"] for r in result.witness["t"]])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_partition_aggregate_join_preserves_duplicates_and_null_groups(self):
         raw = window_sum_spec()
         raw["schema"]["tables"][0]["columns"][1].update(type="String", nullable=True)
@@ -2671,6 +2712,31 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertEqual(reference(left, after), "COUNTEREXAMPLE")
         # The second branch can observe whichever value arrives first.
         self.assertIsNone(certificate(finish(call, cap=True), finish(joined, cap=True)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_decimal_parameter_domain_keeps_required_nan_matches(self):
+        for negated in (False, True):
+            data = _exists_snapshot(negate=negated)
+            for column in data["schema"]["tables"][0]["columns"]:
+                column.update(type="Decimal(10,0)", nullable=False)
+            sub, = data["plan"]["subplans"]
+            sub["predicate"] = {"kind": "not", "arg": sub["predicate"]}
+            before = parse_snapshot(data)
+            after, = domain_exists_probes(ValidatedPlan(before))
+            attach = next(n for n in after.plan.nodes if isinstance(n, Join) and n.kind.startswith("left_"))
+            key, = attach.keys
+            self.assertTrue(key.equal_nulls)
+            for identity in (True, False):
+                changed = replace(attach, keys=(replace(key, equal_nulls=identity),))
+                nodes = tuple(changed if n == attach else n for n in after.plan.nodes)
+                candidate = replace(after, plan=replace(after.plan, nodes=nodes))
+                proof = correlated_bag_observation(ValidatedPlan(before), ValidatedPlan(candidate), 10**18)
+                self.assertEqual(proof, "bag" if identity else None)
+                raw = build_logical_kernel_problem_for_tests(before, candidate, 1, 5000)
+                result = solve(raw, SOLVER, 1, 5000)
+                self.assertEqual(result.status, "VERIFIED_BOUNDED" if identity else "COUNTEREXAMPLE")
+                if not identity:
+                    self.assertEqual(result.witness["A"][0]["x"], decimal.NAN)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_parameter_domains_match_row_invocations_and_retain_nulls(self):

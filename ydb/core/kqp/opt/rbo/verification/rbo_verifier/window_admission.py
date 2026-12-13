@@ -15,7 +15,7 @@ from .ir import (
     MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT,
     MAX_WINDOW_ROWS_PER_PROJECT, MAX_WINDOW_ROWS_PER_SNAPSHOT,
     MAX_WINDOW_ROWS_PROJECTS_PER_SNAPSHOT, Q51_PRICE_TYPE, Q51_WINDOW_NAMES,
-    WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
+    WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
     _expression_kind_count, _fail, _node_expressions, _plan_descendants,
     plan_node_inputs,
 )
@@ -28,7 +28,7 @@ def validate_window_dataflow(snapshot: Snapshot, schemas: Mapping[str, Mapping[s
         if isinstance(node, Project) and node.logical_window:
             _validate_logical_window(snapshot, node, schemas[node.input])
     _validate_window_rows_dataflow(snapshot, schemas)
-    _validate_whole_partition_decimal_window_dataflow(snapshot, schemas)
+    _validate_partition_projects(snapshot, schemas)
     _validate_window_rank_dataflow(snapshot, schemas)
 
 
@@ -44,7 +44,7 @@ def _validate_logical_window(snapshot, node, input_columns):
             _fail(path, "logical_window cannot contain a scalar guard")
         if c.output in input_columns and c.expression.kind == "column" and c.expression.column == c.output:
             carried.add(c.output)
-        elif c.output not in input_columns and c.expression.kind in {"window_sum", "window_avg"} | WINDOW_RANKING_KINDS | WINDOW_ROWS_KINDS:
+        elif c.output not in input_columns and c.expression.kind in WINDOW_KINDS:
             functions.append(c.expression)
         else:
             _fail(path, "logical_window requires input columns and fresh aggregate window outputs")
@@ -124,13 +124,13 @@ def _validate_window_subplan_separation(
     _fail(f"node {project.id!r}", "window Project must be separate from subplan evaluation")
 
 
-def _validate_whole_partition_decimal_window_dataflow(
+def _validate_partition_projects(
     snapshot: Snapshot,
     schemas: Mapping[str, Mapping[str, Column]],
 ) -> None:
-    """Admit bounded, independently private grouped-SUM window corridors."""
+    """Outside a logical Window, admit only the private Decimal aggregate paths."""
 
-    window_kinds = ("window_sum", "window_avg")
+    window_kinds = sorted(WINDOW_PARTITION_KINDS)
     owners: list[tuple[str, PlanNode]] = []
     for node in snapshot.plan.nodes:
         if isinstance(node, Project) and node.logical_window:
@@ -149,6 +149,8 @@ def _validate_whole_partition_decimal_window_dataflow(
     )
     if not owners and not predicate_windows:
         return
+    if any(kind == "window_count" for kind, _ in owners):
+        _fail("snapshot.plan", "window_count requires a logical_window")
     if predicate_windows or any(not isinstance(node, Project) for _kind, node in owners):
         _fail("snapshot.plan", "whole-partition windows require main-plan Projects")
     if len(owners) > MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT:

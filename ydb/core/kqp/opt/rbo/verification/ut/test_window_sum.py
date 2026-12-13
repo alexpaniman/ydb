@@ -438,7 +438,7 @@ class WindowSumTest(unittest.TestCase):
             return Evaluator(snapshot, Database(snapshot, 2, script), Encoder(script)).root()
 
         kernel = relation_model.window_kernel
-        with (mock.patch.object(kernel, "whole_partition_decimal", wraps=kernel.whole_partition_decimal) as reduction,
+        with (mock.patch.object(kernel, "whole_partition", wraps=kernel.whole_partition) as reduction,
               mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 1)):
             evaluate()
             self.assertEqual(reduction.call_count, 1)

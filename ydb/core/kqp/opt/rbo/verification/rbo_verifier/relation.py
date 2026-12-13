@@ -837,7 +837,7 @@ class Evaluator:
                         # Every row sees the same global aggregate, including
                         # its NULL result when every input value is absent.
                         if relation.rows:
-                            value = self._whole_partition_decimal_window_value(window, relation, relation.rows[0])
+                            value = self._whole_partition_value(window, relation, relation.rows[0])
                             for values in relational_values:
                                 values[window] = value
                         continue
@@ -850,11 +850,11 @@ class Evaluator:
                     if comparisons > 5 * MAX_RELATION_ROW_PAIRS:
                         raise RelationError(f"{operation} requires {comparisons} partition-key comparisons, "
                                             f"exceeding the {5 * MAX_RELATION_ROW_PAIRS} comparison construction bound")
-                    # Whole-partition AVG/SUM and ANSI Rank are deterministic
+                    # Whole-partition reductions and ANSI Rank are deterministic
                     # over the same source outcome; neither can overwrite the
                     # other's relational values or skip its bound checks.
                     for values, row in zip(relational_values, relation.rows):
-                        values[window] = self._whole_partition_decimal_window_value(window, relation, row)
+                        values[window] = self._whole_partition_value(window, relation, row)
                 rows = []
                 for row_index, row in enumerate(relation.rows):
                     values = dict(row.values) | bindings(row_index, row)
@@ -1269,18 +1269,17 @@ class Evaluator:
             choices,
         )
 
-    def _whole_partition_decimal_window_value(
+    def _whole_partition_value(
         self,
         expression: Expr,
         source: Relation,
         candidate: Row,
     ) -> Value:
-        assert expression.kind in {"window_sum", "window_avg"}
         assert expression.window_input is not None
         assert expression.partition_by is not None
         assert expression.result_type is not None
         assert expression.nullable is not None
-        return window_kernel.whole_partition_decimal(
+        return window_kernel.whole_partition(
             expression.kind,
             expression.result_type,
             expression.nullable,

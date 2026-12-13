@@ -6,14 +6,11 @@ from dataclasses import replace
 from .analysis import AnalysisError, analyze_validated
 from .ir import (
     Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
-    ScalarSubplan, Scan, Sort, UnionAll, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS, _closed_probe_input, _plan_descendants,
+    ScalarSubplan, Scan, Sort, UnionAll, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
     _total_probe_expression, expression_columns, plan_node_inputs,
 )
 from .logical_congruence import _PURE, input_cardinality_bound, proven_observation
 from .types import STRING_TYPES
-
-
-_WINDOWS = {"window_sum", "window_avg"} | WINDOW_RANKING_KINDS | WINDOW_ROWS_KINDS
 
 
 class _OutsideProjectionProof(Exception):
@@ -327,7 +324,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
             input_can_fail = not partial.isdisjoint(scope.values())
             for p in node.columns:
                 expr = p.expression
-                if node.logical_window and expr.kind in _WINDOWS:
+                if node.logical_window and expr.kind in WINDOW_KINDS:
                     value = window(expr, inputs)
                 else:
                     value = scalar(expr, scope)

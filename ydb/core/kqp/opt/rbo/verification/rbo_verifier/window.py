@@ -2,7 +2,7 @@
 
 Callers validate the window shape, admit construction bounds, and allocate
 constrained ordinals only for ROWS frames. ANSI Rank and whole-partition
-SUM/AVG are independent of peer order. These kernels consume aligned values,
+SUM/AVG/COUNT are independent of peer order. These kernels consume aligned values,
 row presence, and (where needed) ordinals;
 they neither choose task routing nor publish an observable output sequence.
 """
@@ -50,7 +50,7 @@ def rank_values(
     return tuple(result)
 
 
-def whole_partition_decimal(
+def whole_partition(
     kind: str,
     output_type: str,
     output_nullable: bool,
@@ -60,9 +60,8 @@ def whole_partition_decimal(
     candidate_partition: tuple[Value, ...],
     not_distinct: ValueComparison,
 ) -> Value:
-    """Unordered SUM/AVG over the candidate's complete null-safe partition."""
+    """Reduce present, non-NULL inputs in the candidate's complete partition."""
 
-    assert kind in {"window_sum", "window_avg"}
     guarded_values = tuple(
         (
             smt.and_(
@@ -77,10 +76,13 @@ def whole_partition_decimal(
         )
         for value, row_present, partition in zip(values, present, partitions)
     )
+    if kind == "window_count":
+        return aggregate.count(tuple(guard for guard, _ in guarded_values))
     if kind == "window_sum":
         return aggregate.decimal_sum(
             guarded_values, output_type, output_nullable, "Decimal window sum",
         )
+    assert kind == "window_avg"
     accumulator = decimal.sum_type(output_type)
     assert accumulator is not None
     return aggregate.finish_decimal_average(

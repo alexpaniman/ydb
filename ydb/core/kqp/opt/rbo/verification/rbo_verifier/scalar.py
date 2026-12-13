@@ -7,7 +7,7 @@ from typing import Mapping, TypeAlias
 
 from . import decimal, floating, smt, stable_pickle
 from .arithmetic_proof import ArithmeticProof
-from .ir import NATIVE_UDF_FINGERPRINT_PREFIX, Expr, ValueType
+from .ir import NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS, Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
 from .types import (
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, OPAQUE_INPUT_TYPES, VOID,
@@ -311,14 +311,7 @@ class Encoder:
             assert expression.result_type is not None
             return self.null(expression.result_type)
 
-        if expression.kind in {
-            "window_sum",
-            "window_avg",
-            "window_rank",
-            "window_row_number",
-            "window_rows_sum",
-            "window_rows_max",
-        }:
+        if expression.kind in WINDOW_KINDS:
             try:
                 return relational_values[expression]
             except KeyError as error:

@@ -108,22 +108,24 @@ def render_expression(expression: ir.Expr) -> str:
             f"partition_by={_quote(partition_by)}, type={_quote(scalar_type)}, "
             f"nullable={_boolean(nullable)})"
         )
-    if kind == "window_avg":
+    if kind in {"window_avg", "window_count"}:
         window_input = str(_required(expression.window_input, "input"))
         partition_by = _required(expression.partition_by, "partition_by")
         if (
             not isinstance(partition_by, tuple)
-            or not 1 <= len(partition_by) <= 5
+            or (kind == "window_avg" and not 1 <= len(partition_by) <= 5)
             or any(not isinstance(column, str) or not column for column in partition_by)
             or len(set(partition_by)) != len(partition_by)
         ):
-            raise InspectionError("window_avg must have between one and five partition columns")
+            if kind == "window_avg":
+                raise InspectionError("window_avg must have between one and five partition columns")
+            raise InspectionError("window_count requires distinct partition columns")
         scalar_type = str(_required(expression.result_type, "type"))
         nullable = _required(expression.nullable, "nullable")
         if not isinstance(nullable, bool):
             raise InspectionError("expression field 'nullable' is not Boolean")
         return (
-            f"window_avg(input={_quote(window_input)}, "
+            f"{kind}(input={_quote(window_input)}, "
             f"partition_by={_list(partition_by, _quote)}, "
             f"type={_quote(scalar_type)}, nullable={_boolean(nullable)})"
         )
