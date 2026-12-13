@@ -384,12 +384,17 @@ join predicates require the selected BlockHashJoin implementation. The reader
 also checks each Replicate stage output against the producer port index.
 
 Use `--row-bounds 1 2 4 10 1000000` in place of `--rows 1000` to check a
-series of bounds on the same Final capture or a transformation pair. For a
-rule pair, supply the original observation along with both snapshots.
+series of bounds on the same Final capture, two endpoint archives or a
+transformation pair. For a rule pair, supply the original observation along
+with both snapshots. The endpoint command reads both archives once and
+attaches their hashes to the results. A large bound can reuse a concrete
+mismatch at a smaller cap, recorded in `witness_row_bound`.
 
 ```bash
 python3 -m native_adapter verify before.json after.json --observation initial.json \
   --row-bounds 2 1000000 1000000000000000000 --solver /path/to/z3
+python3 -m native_adapter verify-endpoint initial.json final.json \
+  --row-bounds 1 2 1000000000000000000 --solver /path/to/z3
 ```
 
 To prove through saved logical intermediates, add one `--via PLAN` per

@@ -102,7 +102,7 @@ def parser(*, native=False, native_endpoints=False, contracts=False) -> argparse
     bounds.add_argument("--rows", type=int, default=2, help="symbolic row slots per table")
     add_input_restrictions(result)
     if native or native_endpoints:
-        bounds.add_argument("--row-bounds", type=int, nargs="+", help="check several upper bounds on one native capture or transformation pair")
+        bounds.add_argument("--row-bounds", type=int, nargs="+", help="check several upper bounds on one capture or pair of native archives")
     else:
         result.set_defaults(row_bounds=None)
     if native and not native_endpoints:
@@ -216,7 +216,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         return _error("INVALID_ARGUMENT", "--search-scalar-witness requires a native transformation pair", comparison_scope)
     if options.row_bounds is not None or options.search_scalar_witness or options.via:
         requested = options.row_bounds or [options.rows]
-        if ((options.capture is None and not options.diagnostic_transformation_pair)
+        if ((not native_endpoints and not options.diagnostic_transformation_pair)
                 or min(requested) < 0 or options.solver is None
                 or options.emit_smt is not None or options.diagnose_nonempty_output):
             return _error("INVALID_ARGUMENT", "a bound sweep, witness search or proof chain requires a native pair or capture, a solver, nonnegative bounds and verdict-only output", comparison_scope)
@@ -227,7 +227,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         # A long chain needs only the two neighboring plans in memory. Its
         # byte digests establish continuity even if an older entry is evicted.
         pair_cache = lru_cache(maxsize=3) if options.via else cache
-        pair_once = pair_cache(native_loader) if options.diagnostic_transformation_pair else None
+        pair_once = pair_cache(native_loader) if options.capture is None else None
         observation_once = cache(native_observation_loader) if native_observation_loader is not None else None
 
         @cache
@@ -272,7 +272,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
             if not options.explicit_rows and verdict["status"] == "COUNTEREXAMPLE" and "witness" in verdict:
                 witness = verdict
             elif (witness is not None and bound >= witness["row_bound"] and verdict["status"] in {"UNKNOWN", "UNSUPPORTED"}
-                  and (not options.diagnostic_transformation_pair or
+                  and (options.capture is not None or
                        verdict.get("native_structure_sha256") == witness["native_structure_sha256"])
                   and (not options.table_rows or "table_row_bounds" in verdict)
                   and all(not requested or (field in witness and verdict.get(field) == witness[field])
