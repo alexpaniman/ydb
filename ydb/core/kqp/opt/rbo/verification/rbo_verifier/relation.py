@@ -1735,7 +1735,7 @@ class Evaluator:
             non_null = smt.and_(match, smt.not_(value.is_null))
             if non_null != smt.FALSE:
                 guarded_states.append((non_null, state))
-        return aggregate_kernel.combine_decimal_sum(
+        return aggregate_kernel.try_combine_decimal_sum(
             tuple(guarded_states), trait.output_type, trait.output_nullable,
         )
 

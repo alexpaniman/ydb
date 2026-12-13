@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Callable, TypeAlias
 
-from . import smt
+from . import aggregate, decimal, smt
 from . import keys as key_facts
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import (
@@ -554,12 +554,25 @@ def _gather(
                         and len(rows) * len(columns)
                         > compact_exclusive_task_copy_cell_limit
                     )
+                    or _copies_may_exhaust_decimal_headroom(rows, columns)
                 ),
             ),
             null_safe_unique_key=_gathered_unique_key(relations),
         )
 
     return combine_families(families, gather)
+
+
+def _copies_may_exhaust_decimal_headroom(rows: tuple[Row, ...], columns: tuple[Column, ...]) -> bool:
+    """Prefer fewer slots when counting both task copies could block a SUM.
+
+    This only selects a representation. Compaction still has to establish
+    pairwise exclusivity for every occurrence it merges.
+    """
+    return any(
+        sum(aggregate.decimal_finite_abs_bound(row.values[column.name]) for row in rows) >= decimal.INF
+        for column in columns if decimal.is_type(column.type)
+    )
 
 
 def _compact_exclusive_rows(

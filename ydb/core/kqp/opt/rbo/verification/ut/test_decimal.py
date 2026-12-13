@@ -601,6 +601,22 @@ class DecimalKernelTest(unittest.TestCase):
                 self.assertEqual(_ground(result.value), expected, pair)
             self.assertIsNone(result.decimal_sum_state)
 
+    def test_split_sum_preserves_saturation_before_cancellation(self):
+        kind = "Decimal(35,0)"
+
+        def leaf(value):
+            return smt.TRUE, Value(kind, smt.FALSE, smt.int_value(value))
+
+        for sign in (-1, 1):
+            edge = sign * (decimal.INF - 1)
+            partial = aggregate.decimal_sum((leaf(edge), leaf(sign)), kind, True, "partial", carry_state=True)
+            self.assertIsNone(partial.decimal_sum_state)
+            result = aggregate.decimal_sum(((smt.TRUE, partial), leaf(-sign)), kind, True, "final")
+            self.assertEqual(_ground(result.value), sign * decimal.INF)
+            # Flattening the two tasks would permit the other order.
+            with self.assertRaises(DecimalAccumulatorLimit):
+                aggregate.decimal_sum((leaf(edge), leaf(sign), leaf(-sign)), kind, True, "flat")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_only_the_last_decimal_addition_can_overflow(self):
         kind = "Decimal(35,0)"
@@ -622,12 +638,15 @@ class DecimalKernelTest(unittest.TestCase):
                 slots.append((guard, Value(kind, smt.FALSE, v, decimal_finite_abs_bound=bound)))
                 terms.append(smt.ite(guard, v, smt.ZERO))
             sums = [decimal.add(decimal.add(x, y, kind), z, kind) for x, y, z in permutations(terms)]
-            with self.assertRaises(DecimalAccumulatorLimit):
-                aggregate.decimal_sum(tuple(slots), kind, True, "partial", carry_state=True)
             if expected == "unsat":
                 result = aggregate.decimal_sum(tuple(slots), kind, True, "final")
+                partial = aggregate.decimal_sum(tuple(slots), kind, True, "partial", carry_state=True)
+                self.assertIsNone(partial.decimal_sum_state)
+                self.assertEqual(partial, result)
                 sums.append(result.value)
             else:
+                with self.assertRaises(DecimalAccumulatorLimit):
+                    aggregate.decimal_sum(tuple(slots), kind, True, "partial", carry_state=True)
                 with self.assertRaises(DecimalAccumulatorLimit):
                     aggregate.decimal_sum(tuple(slots), kind, True, "final")
             script.assert_obligation(smt.or_(*(smt.not_(smt.eq(sums[0], x)) for x in sums[1:])))

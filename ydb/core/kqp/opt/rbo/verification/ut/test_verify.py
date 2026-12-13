@@ -7302,7 +7302,21 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                     Counter({(expected,): 1}),
                 )
 
-    def test_decimal_sum_state_rejects_exact_combined_headroom_limit(self):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_split_decimal_sum_matches_two_full_precision_inputs(self):
+        for grouped in (False, True):
+            with self.subTest(grouped=grouped):
+                initial, final = (
+                    aggregate_stage_snapshot("sum", grouped, staged, nullable_input=True,
+                                             nullable_key=True, input_type="Decimal(35,2)")
+                    for staged in (False, True)
+                )
+                problem = build_problem(initial, final, 2, 10000, explicit_rows=True)
+                self.assertIsNone(problem.proof_method)
+                result = solve(problem, SOLVER, 2, 10000)
+                self.assertEqual(result.status, "VERIFIED_BOUNDED", result.to_json())
+
+    def test_decimal_sum_state_falls_back_to_scalars_at_combined_headroom_limit(self):
         snapshot = aggregate_stage_snapshot(
             "sum",
             False,
@@ -7318,11 +7332,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
         )
         half_limit = 5 * 10**34
 
-        def source(right_bound):
-            states = (
-                self._sum_state(smt.ONE, half_limit),
-                self._sum_state(smt.ONE, right_bound),
-            )
+        def source(*states):
             return relation_model.Relation(
                 (Column("_state", "Decimal(35,0)", True),),
                 tuple(
@@ -7334,22 +7344,33 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                 ),
             )
 
-        below = evaluator._aggregate(
-            evaluator.nodes["final"],
-            source(half_limit - 1),
-        )
+        def finite(value):
+            return self._sum_state(smt.int_value(value), abs(value))
+
+        final = evaluator.nodes["final"]
+        half = finite(half_limit)
+        below = evaluator._aggregate(final, source(half, finite(half_limit - 1)))
         self.assertEqual(
             below.rows[0].values["result"].decimal_finite_abs_bound,
             10**35 - 1,
         )
+        for left, right, expected in (
+            (half, half, REFERENCE_DECIMAL_INF),
+            (finite(-half_limit), finite(-half_limit), -REFERENCE_DECIMAL_INF),
+            (half, finite(-half_limit), 0),
+            (replace(half, has_pos_inf=smt.TRUE), replace(half, has_neg_inf=smt.TRUE), REFERENCE_DECIMAL_NAN),
+        ):
+            with self.subTest(expected=expected):
+                result = evaluator._aggregate(final, source(left, right))
+                self.assertIsNone(result.rows[0].values["result"].decimal_sum_state)
+                self.assertEqual(self._symbolic_bag(result, {}), Counter({(expected,): 1}))
+
+        # A third partial permits cancellation on either side of overflow.
         with self.assertRaisesRegex(
             RelationError,
             "non-associative overflow is not modeled",
         ):
-            evaluator._aggregate(
-                evaluator.nodes["final"],
-                source(half_limit),
-            )
+            evaluator._aggregate(final, source(half, half, finite(-1)))
 
     def test_decimal_sum_state_avoids_redecoding_finalized_partial_scalars(self):
         snapshot = aggregate_stage_snapshot(

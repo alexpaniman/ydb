@@ -211,9 +211,13 @@ flattening their guarded original input bags: presence and special predicates
 compose by disjunction and finite totals by addition. Finishing then applies
 the existing NaN/opposing-infinity/single-infinity/finite precedence once.
 The combined finite bound must stay strictly below the maximum-precision
-accumulator limit. Any missing certificate, malformed reconstruction, lineage
-near miss, or insufficient headroom retains the established scalar path or
-fails closed. No ghost state enters result equality or the snapshot wire.
+accumulator limit. When only the last addition in a task can overflow,
+its scalar includes that saturation and the task emits no private state.
+The final reduction can apply the same last-addition check to the
+materialized scalars. Missing or invalid certificates, unmatched lineage
+or insufficient headroom for state composition all require the scalar
+path to establish its own safety. No ghost state enters result equality
+or the snapshot wire.
 
 Some admitted operations require separate model-domain proofs. The raw
 assertion is their disjunction with the semantic mismatch:
