@@ -26,6 +26,35 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
+All 160 frozen queries enter verification. The two-row run decides
+881 of 886 rewrites, including three counterexamples. These are the
+first unresolved obligations reported by the ordinary logical checks.
+One comparison can require more than one condition.
+
+| Comparison | Rows per table | Integral AVG or deviation | Scalar error | Decimal SUM | Concat | Total unknown |
+|---|---:|---:|---:|---:|---:|---:|
+| Rewrite | 2 | 1 | 4 | 0 | 0 | 5 |
+| Rewrite | 10¹⁸ | 16 | 3 | 6 | 1 | 26 |
+| Whole logical result | 2 | 1 | 3 | 0 | 0 | 4 |
+| Whole logical result | 10¹⁸ | 11 | 2 | 3 | 1 | 17 |
+
+The [schedule check](native_adapter/README.md#comparing-possible-rounded-results)
+also proved six of Q17's fifteen columns together without a scheduling
+premise for both filter pushdown and the whole logical result. It
+preserved positions 0, 1, 2, 3, 7 and 11 at 2, 10 and 1,000,000 rows
+per table. At 10¹⁸ the group bound no longer establishes Uint64 count
+headroom. The full results stay unknown at all four bounds. In a separate
+test, limiting the observed filter pushdown result to those six positions
+gave a complete structural proof at two and one million rows. Adding
+back just the first average, sample deviation or coefficient of variation
+blocked that proof in each case.
+
+At `a8d5d9124ae` the full replay matched all 13,302 previous verdicts
+field for field. The standalone two-row rewrite batch took 44.58 seconds
+with 18 workers while other suites ran. All 1,931 Python tests passed
+with Z3 4.16.0 and no skips. The offline source SHA-256 was
+`40a713bd0ed1bcde8e7d8edfa850c2865a67f13237f7ad3d21bae3ff3bcbd368`.
+
 The [batch bound sweep](offline/README.md#quick-batch-check) at
 `f92266a1272` checked 886 frozen rewrites at three bounds in one
 invocation. It reproduced all 2,658 statuses. The sweep reused larger
@@ -46,7 +75,7 @@ The separate two-row batch took 49 seconds under concurrent regression
 load. Replaying all 13,302 records using the original commands matched
 the baseline field for field. All 1,926 Python tests passed with the
 solver enabled. The native exporter suite passed 148 tests at the
-row-stage change. The offline source SHA-256 for the latest replay was
+row-stage change. The offline source SHA-256 for that replay was
 `140672e770a247bbc07c6702555aad8f3efd45eada9741d61a3ce3bbbc411bb8`.
 
 The grouping changes at `77bef682894` reproduced all 13,302 verdicts
