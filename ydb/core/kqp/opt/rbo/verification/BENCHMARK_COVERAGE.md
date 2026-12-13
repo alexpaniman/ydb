@@ -51,6 +51,15 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `84934c333c1` all 13,302 prior verdicts matched. All 1,989 verifier
+tests and 61 inspector tests passed with Z3 4.16.0 and no skips. The
+standalone two-row rewrite batch took 36.36 seconds with 18 workers
+while other checks ran. Outside that baseline, literal byte facts
+closed 44 [suffix checks](#checking-witnesses-across-function-interpretations)
+and confirmed 144 [changed separators](#combined-byte-limits).
+The offline source SHA-256 was
+`69b4b7f6e9e1ca6d854684cc58006c04f103a1bbe64ff777be5929479a68e569`.
+
 At `ddf6b4247b7` all 13,302 prior verdicts matched field for field.
 The [many-to-many joins](#aggregate-presence-after-a-many-to-many-join)
 add 36 queries outside that baseline. All 1,985 verifier tests and
@@ -1059,14 +1068,16 @@ They test the verifier and make no claim about an optimizer rule.
 | Remove a filter | 44 | 44 counterexamples |
 | Include the endpoint of a strict comparison | 22 | 22 counterexamples |
 | Negate a shared suffix test | 44 | 44 counterexamples |
-| Negate a suffix test with a different suffix | 44 | 44 unknowns |
+| Negate a suffix test with a different suffix | 44 | 44 proofs |
 | Keep both tests the same | 44 | 44 proofs |
 
 For the last three groups, conjoin the original filter with
 `$text = "café" AND EndsWith($text, "é")`. On the other side keep the
 equality and replace the suffix test with its negation, with
-`NOT EndsWith($text, "a")`, or with itself. The different suffixes can
-return different answers. All 198 verdicts matched between the normal
+`NOT EndsWith($text, "a")`, or with itself. On the only admitted string,
+the original test and the negated test for `"a"` are both true. Before
+the [literal byte checks](rbo_verifier/text_facts.py) these 44 comparisons
+were inconclusive. All 198 verdicts matched between the normal
 and explicit evaluators. All 110 witnesses replayed in fresh models with
 the input rows and scalar parameters bound.
 
@@ -2676,9 +2687,17 @@ addition at each node and tracks NULL separately from zero length.
 All 22 large-bound proofs exclude overflow. In the other 14 cases a pair
 can exceed the limit in the model. This alone does not establish a
 difference in observable errors. The verifier returns `UNKNOWN` for those
-cases. At two rows the limit cannot discard a matching pair. Changing
-only one plan's separator blocked all 36 proofs. The check runs both
-directions for the original and changed plans.
+cases. At two rows the limit cannot discard a matching pair.
+
+Changing the separator in one plan from comma-space to semicolon-space
+creates 36 deliberately incorrect rewrites. At one and two rows in both
+directions, all 144 comparisons went from `UNKNOWN` at `30195be51c2` to
+confirmed counterexamples. Each witness was feasible in a fresh explicit
+row model. Both agreement and overflow were impossible on the pinned rows.
+An independent SQLite check also ran the two projections on the reported
+rows using the generated WHERE clause, a byte-counting LENGTH and inputs
+small enough to exclude integer wraparound. These mutations test the
+verifier. The unrestricted Q84 result remains open.
 
 To reproduce from the repository root with `RBO_Z3` set to the solver path,
 run

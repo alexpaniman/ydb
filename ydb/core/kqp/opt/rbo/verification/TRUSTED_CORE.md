@@ -82,7 +82,7 @@ check that the formula through `check-sat` stays byte-identical.
 
 A satisfying abstract mismatch gives a candidate input. The
 [verifier](rbo_verifier/verify.py) can confirm it without implementing
-the called function. It asks whether **any** interpretation allows the
+the called function. It asks whether **any** allowed interpretation lets the
 plans to agree or reach a model exclusion on that input. Confirmation
 requires UNSAT. An exclusion reachable elsewhere still blocks a proof.
 
@@ -96,14 +96,33 @@ requires UNSAT. An exclusion reachable elsewhere still blocks a proof.
   [order constraints](rbo_verifier/smt.py) equate ties and compare adjacent
   distinct values. Transitivity supplies every other comparison.
 * For `function_independent`, agreement is the negation of the original
-  full mismatch. Leave the functions free. Every actual execution on the decoded input
+  full mismatch. Keep all interpretations consistent with the contracts
+  and [byte facts](rbo_verifier/text_facts.py) below. Every actual execution on the decoded input
   admits such a ranking by the [string order argument](rbo_verifier/string_order.py).
   Other inputs can share this ranking, which can make confirmation harder.
-* If the first candidate cannot be confirmed, the verifier can ask for one
-  more that changes a direct input comparison with a literal. This search
-  skips quantifiers, limits its graph walk to 16,384 nodes and shares the
-  original solver deadline. The search constraint appears only in the
-  candidate query. Failure to find a witness never proves equivalence.
+* For text calls, first try assigning the shortest literal or NULL to
+  string fields and parameters. If needed, try unrestricted inputs, then
+  change a direct input comparison with a literal. This last search skips
+  quantifiers and limits its graph walk to 16,384 nodes. All attempts share
+  the original solver deadline. Search constraints apply only to candidate
+  queries. Failure to find a witness never proves equivalence.
+
+The [byte facts](rbo_verifier/text_facts.py) use up to 16 literal atoms
+of at most 1,024 code points each. This bounds pairwise checks at 256 per
+function. Each atom has known UTF-8 bytes, even for a `String` constant.
+Use those bytes for length, validity, prefix, suffix and containment tests.
+Fix a concatenated result only when its bytes also appear in the selected
+set. Skipping literals admits extra interpretations. A representative
+chosen to display a string rank supplies no such facts.
+
+For each present, successful `Concat(x, y)`, the byte length is the sum
+of the operand lengths. Given the result and either operand, removing
+that prefix or suffix recovers the other operand. The result alone cannot
+recover the split. These identities use one length function per problem,
+before local size clamps, and hold across all bounded execution choices.
+The verifier checks the original overflow exclusion separately. If some
+input could overflow, a different input can still be a witness when
+agreement and all exclusions are impossible on that input.
 
 For `disjoint_outcomes`, consider two nonempty execution languages.
 The original binary64 obligation asks whether **some** pair differs.
