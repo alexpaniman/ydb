@@ -558,6 +558,10 @@ why the explicit row model could not finish the comparison.
   restrictions in that entry. Entries are alternatives. For example, the
   `key_rows` proof permits 10¹⁸ rows per table if each RegionID occurs
   at most 274,877,906,945 times. The cap includes NULL as a key.
+  For multiple integer AVG or STDDEV_SAMP results on one group, the
+  verifier tries a common cap and checks the original endpoints again.
+  With an unrestricted Int64 argument this can be two rows per key.
+  A `uniform_rows` proof limits every table, including unrelated inputs.
 * A `conditional_proof` establishes equivalence if the listed Initial
   groups, lookups or strings meet the stated condition. The `results`
   array covers every slot. A `compact_rounding_example` gives two ways to

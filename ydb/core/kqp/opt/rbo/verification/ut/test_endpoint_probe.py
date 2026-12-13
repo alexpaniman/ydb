@@ -85,6 +85,35 @@ class EndpointProbeTest(unittest.TestCase):
             {"table": "A", "columns": ["k", "x"], "max": 10**17},
         ])
 
+    def test_key_cap_covers_every_moment_and_includes_the_null_group(self):
+        def combined(staged):
+            dev = aggregate_stage_snapshot("stddev_samp", True, staged, nullable_input=True, nullable_key=True)
+            avg = aggregate_stage_snapshot("avg", True, staged, nullable_input=True, nullable_key=True)
+            traits = avg.plan.node_map()
+            nodes = []
+            for node in dev.plan.nodes:
+                if isinstance(node, Aggregate):
+                    mean, = traits[node.id].aggregates
+                    mean = replace(mean, input="mean_state" if node.phase == "final" else mean.input,
+                                   output="mean_state" if node.phase == "intermediate" else "mean")
+                    node = replace(node, aggregates=(*node.aggregates, mean))
+                nodes.append(node)
+            return replace(dev, plan=replace(dev.plan, nodes=tuple(nodes), output=(*dev.plan.output, "mean")))
+
+        pair = combined(False), combined(True)
+        limits = TableRowBounds(BOUND, {}, integer_ranges={("A", "x"): (0, 100)})
+        report = endpoint_probe.explain((pair,), limits)
+        self.assertEqual(report["status"], "UNKNOWN")
+        proof = report["restricted_proofs"]["key_rows"]
+        self.assertEqual(proof["row_bound"], BOUND)
+        self.assertEqual(proof["key_row_bounds"], [{"table": "A", "columns": ["k"], "max": 2}])
+        self.assertEqual(proof["integer_ranges"], report["integer_ranges"])
+        self.assertEqual(report["restricted_proofs"]["uniform_rows"]["row_bound"], 2)
+        for size in (2, 3):
+            restricted = replace(limits, key_row_bounds=(KeyRowBound("A", ("k",), size),))
+            slot, = bundle.verify_endpoint_congruence((pair,), restricted)
+            self.assertEqual(slot["proved"], size == 2)
+
     def test_one_unproved_slot_rejects_all_suggestions(self):
         left, right = average(False), average(True)
         changed = average(True, duplicate=True)
