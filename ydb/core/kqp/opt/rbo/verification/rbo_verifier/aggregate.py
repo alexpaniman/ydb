@@ -295,17 +295,47 @@ def integral_extremum(
 
 
 def unwrap_sum(value: Value) -> smt.Term:
-    """Recognize the exact modular encoding of a nested partial integer sum."""
+    """Return a congruent addend for a sum that will wrap modulo 2**64.
 
+    Gathering exclusive task copies selects one partial sum with ITE.
+    Either payload can be replaced by its raw sum, since that changes
+    the selected integer by a multiple of the modulus. The selector and
+    the outer membership guard must still inspect the original values.
+    """
+    root = value.value
+    if value.type not in {"Int64", "Uint64"} or root.operation != "ite":
+        return _unwrap_sum_leaf(root, value.type)
+
+    # Visit a shared selection DAG once without recursing down long chains.
+    lifted: dict[int, smt.Term] = {}
+    pending = [root]
+    while pending:
+        term = pending[-1]
+        if id(term) in lifted:
+            pending.pop()
+            continue
+        if term.operation != "ite":
+            lifted[id(term)] = _unwrap_sum_leaf(term, value.type)
+            continue
+        condition, yes, no = term.arguments
+        if id(yes) not in lifted or id(no) not in lifted:
+            pending.extend(child for child in (yes, no) if id(child) not in lifted)
+            continue
+        left, right = lifted[id(yes)], lifted[id(no)]
+        lifted[id(term)] = term if left is yes and right is no else smt.ite(condition, left, right)
+    return lifted[id(root)]
+
+
+def _unwrap_sum_leaf(term: smt.Term, scalar_type: str) -> smt.Term:
+    """Recognize only the exact modular encoding emitted by wrap_sum."""
     modulus = smt.int_value(1 << 64)
-    term = value.value
     if (
-        value.type == "Uint64"
+        scalar_type == "Uint64"
         and term.operation == "mod"
         and term.arguments[1] == modulus
     ):
         return term.arguments[0]
-    if value.type != "Int64" or term.operation != "+" or len(term.arguments) != 2:
+    if scalar_type != "Int64" or term.operation != "+" or len(term.arguments) != 2:
         return term
     sign = smt.int_value(1 << 63)
     wrapped, offset = term.arguments
