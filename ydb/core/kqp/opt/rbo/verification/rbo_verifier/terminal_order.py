@@ -366,6 +366,55 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False, allow_
     return LogicalTerminal(bag, tuple(signature), limit, start)
 
 
+def _complete(terminal, family):
+    from . import smt
+
+    if terminal.start:
+        return False
+    if terminal.limit is None:
+        return True
+    return all(sum(row.present != smt.FALSE for row in outcome.relation.rows) <= terminal.limit
+               for outcome in family.outcomes)
+
+
+def complete_order_mismatch(terminals, families, scalar):
+    """Compare two complete sorted languages without constructing permutations.
+
+    Every sequence recovers its bag. On equal bags, the strict comparisons
+    on visible values determine all possible sequences. Test both directions
+    of each pair so a tie becoming strict is observable too. A difference
+    on either side suffices, so we can use the smaller bag for this check.
+    """
+    from . import smt
+    from .ir import SortOrder
+    from .observation import bag_equal
+    from .outcomes import FamilyMismatch, MismatchBranch
+    from .relation import MAX_RELATION_ROW_PAIRS, _row_less
+
+    bags = []
+    for terminal, family in zip(terminals, families, strict=True):
+        if not _complete(terminal, family) or len(family.outcomes) != 1:
+            return None
+        outcome, = family.outcomes
+        if outcome.enabled != smt.TRUE or outcome.error != smt.FALSE or outcome.choices or outcome.decisions:
+            return None
+        bags.append(outcome.relation)
+    if sum(len(r.rows) for r in bags) ** 2 > MAX_RELATION_ROW_PAIRS:
+        return None
+    source = min(bags, key=lambda r: len(r.rows))
+    rows = [r for r in source.rows if r.present != smt.FALSE]
+    orders = [tuple(SortOrder(source.columns[i].name, asc, nulls) for i, asc, nulls in t.order)
+              for t in terminals]
+    def changes_order(a, b):
+        x, y = (_row_less(a, b, order) for order in orders)
+        return smt.and_(a.present, b.present, smt.not_(smt.eq(x, y)))
+
+    changed = smt.or_(*(changes_order(a, b) for a in rows for b in rows if a is not b))
+    different = smt.not_(bag_equal(*bags, scalar))
+    branches = (MismatchBranch("different_order", changed), MismatchBranch("different_bags", different))
+    return FamilyMismatch(smt.or_(changed, different), branches)
+
+
 def observed_slices(terminals, families):
     """Return exact output bags under a common visible order, or request full evaluation.
 
@@ -374,22 +423,13 @@ def observed_slices(terminals, families):
     payload unless *every* output column is a sort key. In that case the
     selected bag determines the entire observed sequence, even with duplicates.
     """
-    from . import smt
     from .ir import SortOrder
     from .relation import ordered_slice_bag
 
     left, right = terminals
     if left.order != right.order:
         return None
-    def unchanged(terminal, family):
-        if terminal.start:
-            return False
-        if terminal.limit is None:
-            return True
-        return all(sum(row.present != smt.FALSE for row in outcome.relation.rows) <= terminal.limit
-                   for outcome in family.outcomes)
-
-    if all(unchanged(t, f) for t, f in zip(terminals, families, strict=True)):
+    if all(_complete(t, f) for t, f in zip(terminals, families, strict=True)):
         return families
     if {i for i, _, _ in left.order} != set(range(len(left.bag.output_schema))):
         return None

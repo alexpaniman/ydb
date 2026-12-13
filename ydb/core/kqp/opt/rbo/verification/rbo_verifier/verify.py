@@ -1055,6 +1055,9 @@ def _build_problem(
                     # exclusions still go to the solver in _finish_problem.
                     branch = MismatchBranch(proof_method, smt.FALSE)
                     mismatch = FamilyMismatch(smt.FALSE, (branch,), (branch,))
+            if terminals is not None and mismatch is None and terminals[0].order != terminals[1].order:
+                from .terminal_order import complete_order_mismatch
+                mismatch = complete_order_mismatch(terminals, (before_family, after_family), scalar)
             if terminals is not None and mismatch is None:
                 from .terminal_order import observed_slices
                 sliced = observed_slices(terminals, (before_family, after_family))
