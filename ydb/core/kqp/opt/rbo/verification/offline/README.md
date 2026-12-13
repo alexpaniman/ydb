@@ -42,6 +42,43 @@ IDs. Give both output directories to `report`. Shards must be disjoint and
 agree on verifier, solver, Python, assumptions and budgets. Check `not_run`
 when interpreting a partial report.
 
+### Quick batch check
+
+For repeated checks during development, use a previously imported
+`native-pair` corpus. These two commands run the same comparison.
+The standalone binary also works outside the checkout.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+"$v/bin/kqp_rbo_verify" --native-corpus "$corpora/subqueries" \
+  --rule 'Push filter into join' --rows 2 --solver "$solver" --workers 8
+PYTHONPATH="$v" python3 -m native_adapter verify-corpus "$corpora/subqueries" \
+  --rule 'Push filter into join' --rows 2 --solver "$solver" --workers 8
+```
+
+Omit the rule to check the whole corpus. You can combine `--rule`,
+`--stage`, `--changed-only` and repeated `--case ID` filters. The stage
+can also come from the frozen benchmark provenance. Use
+`--search-scalar-witness` for the extra small-input search. Use
+`--explicit-rows` separately to cross-check a small bound with all
+structural shortcuts and intermediate proof chains disabled.
+
+Read `counts` first. Each element of `results` contains `case_id`,
+`case_sha256` and the same `verdict` as a single rewrite check. Results
+follow manifest order. The exit code is the largest individual exit code.
+Zero means all proved. One indicates a counterexample or schema mismatch.
+Two means at least one check was inconclusive or an error occurred, so
+also check for counterexamples in the report. An invalid corpus or an
+empty selection fails without a results list.
+
+The command validates the corpus and groups cases by their original
+observation. Each worker keeps at most four decoded plans for its current
+group, rechecking the file digest on reuse. Every comparison constructs
+its own proof. Solver and construction timeouts apply per check. The
+default is one worker. Parallel workers use POSIX fork. For per-case
+memory limits, process isolation and persistent receipts, use
+[`offline run`](#check-a-rule-across-queries).
+
 ### Prepare a rule corpus once
 
 This step needs a native build and starts the local YDB preparation harness.

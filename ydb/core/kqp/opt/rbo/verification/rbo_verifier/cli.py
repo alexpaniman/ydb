@@ -154,9 +154,20 @@ def parser(*, native=False, native_endpoints=False, contracts=False, rewrites=Fa
     return result
 
 
-def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_capture_loader=None,
-         native_observation_loader=None, native_context_prover=None, native_contract_loader=None,
-         native_explicit_loader=None, native_rewrite_loader=None, native_function_example=None) -> int:
+def main(arguments: Sequence[str] | None = None, **loaders) -> int:
+    return report(*run(arguments, **loaders))
+
+
+def report(code, verdict):
+    error = verdict.get("status") in {"INVALID_ARGUMENT", "UNSUPPORTED", "SOLVER_ERROR"}
+    print(json.dumps(verdict, sort_keys=True), file=sys.stderr if error else sys.stdout)
+    return code
+
+
+def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_capture_loader=None,
+        native_observation_loader=None, native_context_prover=None, native_contract_loader=None,
+        native_explicit_loader=None, native_rewrite_loader=None, native_function_example=None) -> tuple[int, dict]:
+    """Run one CLI request. Batch callers consume the same verdict before JSON rendering."""
     native_endpoints = native_capture_loader is not None
     options = parser(native=native_loader is not None, native_endpoints=native_endpoints,
                      contracts=native_contract_loader is not None, rewrites=native_rewrite_loader is not None).parse_args(arguments)
@@ -310,9 +321,10 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
                     results[bound]["table_row_bounds"] = verdict["table_row_bounds"]
                 codes[bound] = 1
         if options.row_bounds is not None:
-            print(json.dumps({"comparison_scope": comparison_scope,
-                              "results": [{**results[n], **verdict_metadata} for n in dict.fromkeys(requested)]}, sort_keys=True))
-            return max(codes.values())
+            return max(codes.values()), {
+                "comparison_scope": comparison_scope,
+                "results": [{**results[n], **verdict_metadata} for n in dict.fromkeys(requested)],
+            }
         code, verdict = codes[options.rows], results[options.rows]
     else:
         code, verdict = _check(options, native_loader, native_capture_loader, bundled, comparison_scope,
@@ -321,9 +333,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
             # As in a sweep, retain the requested bound even if loading or
             # solving failed before a bounded result could be constructed.
             verdict["row_bound"] = options.rows
-    stream = sys.stderr if verdict["status"] in {"INVALID_ARGUMENT", "UNSUPPORTED", "SOLVER_ERROR"} else sys.stdout
-    print(json.dumps({**verdict, **verdict_metadata}, sort_keys=True), file=stream)
-    return code
+    return code, {**verdict, **verdict_metadata}
 
 
 def _chain_proof(options, original, load, direct):
@@ -983,10 +993,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
     return code, verdict
 
 
-def _error(status: str, reason: str, comparison_scope: str | None = None) -> int:
-    verdict = _scoped({"status": status, "reason": reason}, comparison_scope)
-    print(json.dumps(verdict, sort_keys=True), file=sys.stderr)
-    return 2
+def _error(status: str, reason: str, comparison_scope: str | None = None) -> tuple[int, dict]:
+    return 2, _scoped({"status": status, "reason": reason}, comparison_scope)
 
 
 def _scoped(

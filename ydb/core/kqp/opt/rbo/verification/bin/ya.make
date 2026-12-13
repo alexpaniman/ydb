@@ -38,8 +38,11 @@ PY_SRCS(
     native_adapter/storage.py
     native_adapter/subplans.py
     native_adapter/udfs.py
+    native_adapter/verify_corpus.py
     native_adapter/window_context.py
     native_adapter/window_partition.py
+    offline/__init__.py
+    offline/corpus.py
 )
 
 END()
