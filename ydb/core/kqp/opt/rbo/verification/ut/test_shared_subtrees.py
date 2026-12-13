@@ -3,11 +3,14 @@
 from dataclasses import replace
 import unittest
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection, Scan,
     ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType, BINARY64_SEMANTIC_MODE,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import input_cardinality_bound
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.shared_subtrees import shared_subtree_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
@@ -94,6 +97,45 @@ class SharedSubtreeTests(unittest.TestCase):
         independent = snapshot((t,), s, order, take, f, again, order2, take2, replace(f2, input=take2.id), both)
         self.assertProof(before, independent, False)
         self.assertKernel(before, independent, "COUNTEREXAMPLE")
+
+    def test_copying_decimal_sum_at_the_saturation_boundary(self):
+        # SUM of A x B copies of +1 and one -1. A shared SUM returns
+        # two identical values. Two separate SUMs can visit -1 at
+        # different points and produce both infinity and a finite value.
+        tables = tuple(table(name, ("k", "Int64", False)) for name in ("a", "b", "c"))
+        kind = "Decimal(35,0)"
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+        def branch(prefix):
+            def project(name, source, sign):
+                value = Expr("literal", result_type=kind, nullable=False, value=decimal.Literal(decimal.FINITE, sign))
+                return Project(prefix + name, source, (Projection("v", value),), False)
+
+            a, b, c = (scan(t, prefix + t.name, t.name) for t in tables)
+            pairs = Join(prefix + "product", a.id, b.id, "cross", (), truth)
+            plus = project("plus", pairs.id, 1)
+            minus = project("minus", c.id, -1)
+            inputs = replace(union(plus.id, minus.id, "v", "v"), id=prefix + "inputs")
+            trait = AggregateTrait("out", "sum", "s", kind, True, False, False)
+            total = Aggregate(prefix + "sum", inputs.id, (), (trait,), "undefined", False)
+            return a, b, c, pairs, plus, minus, inputs, total
+
+        shared = snapshot(tables, *branch(""), union("sum", "sum", "s", "s"))
+        copied = snapshot(tables, *branch(""), *branch("copy."), union("sum", "copy.sum", "s", "s"))
+        schemas = ValidatedPlan(shared).schemas
+        # Collapse the first 10**35 - 1 positive leaves to their exact subtotal.
+        subtotal, plus, minus = map(smt.int_value, (decimal.INF - 1, 1, -1))
+        self.assertEqual(decimal.add(decimal.add(subtotal, plus, kind), minus, kind), smt.int_value(decimal.INF))
+        self.assertEqual(decimal.add(decimal.add(subtotal, minus, kind), plus, kind), subtotal)
+        for width, extra, safe in ((10**17 - 1, 1, True), (10**17, 0, True), (10**17, 1, False)):
+            bound = TableRowBounds(10**18, {"b": width, "c": extra})
+            with self.subTest(width=width, extra=extra):
+                self.assertEqual(input_cardinality_bound(shared, "inputs", bound, schemas), 10**18 * width + extra)
+                self.assertProof(shared, copied, safe, bound)
+                for left, right in ((shared, copied), (copied, shared)):
+                    proof = build_transformation_pair_problem(
+                        left, right, bound, observation_snapshot=left, structural_only=True)
+                    self.assertEqual(proof is not None, safe)
 
     def test_consuming_rank_preserves_bag_observation_but_row_number_needs_an_order_proof(self):
         t = table("t", ("k", "Int64", False))

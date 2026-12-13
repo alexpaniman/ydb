@@ -2820,6 +2820,21 @@ input could itself be infinite or NaN. A group SUM may supply a known finite
 value to a later aggregate only when its input is finite and it has strict
 headroom before any group-key filters are moved.
 
+Row counts in this argument can exceed the Decimal range. The signature
+adds UNION ALL sizes and multiplies join sizes using arbitrary-precision
+integers. A visit budget limits the number of input occurrences in these
+products. When the [shared-subtree check](rbo_verifier/shared_subtrees.py)
+exceeds that budget it can still use identities valid at every cardinality.
+It cannot assume a finite row bound from the budget.
+
+The [copying regression](ut/test_shared_subtrees.py) joins $10^{18}$ rows
+with $10^{17}$ rows, assigning +1 to each pair, then adds a row worth −1.
+Adding the negative last gives positive infinity. Adding it before the
+last positive gives $10^{35}-1$. A shared SUM must supply the same value
+to both consumers. Proving that two copies can replace it would require
+accounting for their joint visitation choices. Capping the row count at
+$10^{35}$ would lose the final row and incorrectly prove order independence.
+
 Decimal SUM also admits a proof when the non-NULL inputs in each group
 all have one sign, allowing zero and NaN. On either half of the Decimal
 domain, addition is closed, commutative and associative. A subtotal

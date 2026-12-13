@@ -65,7 +65,7 @@ class _Rows:
     factors: frozenset[int]
     predicates: frozenset[int]
     columns: dict[str, int]
-    max_rows: int = decimal.INF
+    max_rows: int
     order: tuple | None = None
     limit: tuple | None = None
     exactly_one: bool = False
@@ -475,6 +475,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     # Each input reference binds its own row occurrence. Allow for explicit
     # fan-out while keeping visits linear in the stored graph, even if a
     # chain of shared producers would expand into an exponential tree.
+    # This also bounds the bit length of exact products of scan limits.
+    # Never clamp a cardinality at Decimal infinity. A SUM certificate
+    # distinguishes an absolute bound of exactly 10**35 from larger bounds.
     input_count = sum(len(plan_node_inputs(n)) for n in nodes.values())
     remaining_visits = max(128, 8 * max(len(nodes), 1 + input_count))
 
@@ -555,7 +558,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 if amount is not None:
                     # In a product each occurrence can repeat at most once
                     # per tuple of rows from the other factors.
-                    copies = prod(counts.factor_bounds.get(f, decimal.INF) for f in source.factors if f != factor)
+                    copies = prod(counts.factor_bounds.get(f, source.max_rows) for f in source.factors if f != factor)
                     if before_evaluation and copies > 1 and len(source.factors) > 1 and source.predicates:
                         # Fix the contributing row. Joins to unique keys
                         # still supply at most one copy through each lookup.
@@ -1300,7 +1303,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         finite_decimals.add(columns[name])
                     finite_totals[union, columns[name]] = sum(finite_sum_bound(source, arm.node, arm.columns[i])
                                                               for arm, source in zip(node.inputs, sources))
-            rows = _Rows(frozenset((union,)), frozenset(), columns, min(decimal.INF, sum(s.max_rows for s in sources)))
+            rows = _Rows(frozenset((union,)), frozenset(), columns, sum(s.max_rows for s in sources))
         elif isinstance(node, Join):
             left, right = visit(node.left), visit(node.right)
             lvars, lp = left.bag()
@@ -1341,7 +1344,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             keys = frozenset(join_key(k) for k in node.keys)
             matches = keys | conjuncts(node.predicate, columns)
             if node.kind in {"cross", "inner"}:
-                maximum = min(decimal.INF, left.max_rows * right.max_rows)
+                maximum = left.max_rows * right.max_rows
                 if before_evaluation and node.keys:
                     if unique_join_side(node, right, False):
                         maximum = min(maximum, left.max_rows)
@@ -1413,7 +1416,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     bound = lmax + rmax
                 lifted = (projected_predicates(moved, {v: projected[n] for n, v in preserved_columns.items()})
                           if moved else frozenset())
-                rows = _Rows(frozenset((join,)), lifted, projected, min(decimal.INF, bound))
+                rows = _Rows(frozenset((join,)), lifted, projected, bound)
                 for side in (left, right):
                     for name, value in side.columns.items():
                         if value in finite_decimals:

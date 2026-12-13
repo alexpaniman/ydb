@@ -41,7 +41,11 @@ def order_independent_groups(context, bound, work_limit):
         visits[key] = min(work_limit + 1, 1 + sum(visits[k] for k in plan_node_inputs(nodes[key])))
 
     @cache
-    def max_rows(key):
+    def max_rows(key) -> int | None:
+        # A compact self-join DAG can square its row count at each node.
+        # An excessive count is unknown, never a smaller finite bound.
+        if visits[key] > work_limit:
+            return None
         n = nodes[key]
         if isinstance(n, Scan):
             return table_rows(bound, tables[n.table])
@@ -51,19 +55,23 @@ def order_independent_groups(context, bound, work_limit):
         if isinstance(n, (Project, Filter, Sort, Aggregate, OuterBind)):
             return max_rows(n.input)
         if isinstance(n, Limit):
-            return min(n.count.value, max_rows(n.input))
+            rows = max_rows(n.input)
+            return n.count.value if rows is None else min(n.count.value, rows)
         if isinstance(n, UnionAll):
-            return min(decimal.INF, sum(max_rows(a.node) for a in n.inputs))
+            sizes = [max_rows(a.node) for a in n.inputs]
+            return None if None in sizes else sum(sizes)
         if isinstance(n, Join):
             left, right = max_rows(n.left), max_rows(n.right)
             if n.kind in ("left_semi", "left_anti"):
                 return left
             if n.kind in ("right_semi", "right_anti"):
                 return right
+            if left is None or right is None:
+                return None
             unmatched = (left if n.kind in {"full", "left", "exclusion"} else 0) + (
                 right if n.kind in {"full", "right", "exclusion"} else 0)
-            return min(decimal.INF, left * right + unmatched)
-        return decimal.INF
+            return left * right + unmatched
+        return None
 
     @cache
     def stable_group(key):
@@ -84,7 +92,7 @@ def order_independent_groups(context, bound, work_limit):
                         and trait.output_type == "Uint64" and schema[trait.input].type == "Uint64"):
                     trait = replace(trait, unwrap=False)  # fixed empty-input coalesce
                 dtype = decimal.parse_type(schema[trait.input].type)
-                magnitude = rows * (10**dtype.precision - 1) if dtype is not None else None
+                magnitude = rows * (10**dtype.precision - 1) if dtype is not None and rows is not None else None
                 units = aggregate_units(trait, magnitude=None, divisor=1, converted=None)
                 facts = AggregateFacts(finite_sum_bound=magnitude, units=units)
                 if not stable_aggregate(trait, rows, facts):
