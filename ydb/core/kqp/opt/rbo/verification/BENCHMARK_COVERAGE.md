@@ -38,6 +38,15 @@ One comparison can require more than one condition.
 | Whole logical result | 2 | 1 | 3 | 0 | 0 | 4 |
 | Whole logical result | 10¹⁸ | 11 | 2 | 3 | 1 | 17 |
 
+At `1db0b5a10da` the new ordered singleton check and JSON adapter
+reproduced the previous 13,302 verdicts field for field. The independent
+[JSON projection run](#checking-json-storage-projections) adds ten inputs
+outside that baseline. The frozen two-row rewrite batch took 36.87 seconds
+with 18 workers while other checks ran. All 1,943 Python tests passed with
+Z3 4.16.0 and no skips. All 148 native snapshot tests passed.
+The offline source SHA-256 was
+`5001066178101abe6ddc26201899408b87745bba178b4bc13779032c79977af7`.
+
 At `a8d2e034e75` all 13,302 statuses, proofs and witnesses matched the
 previous run. The reason and the guard condition changed on 96 generated
 lookups. Their remaining uncertainty concerns groups that no result or
@@ -449,6 +458,49 @@ separate from the mutation suite below.
 | JsonValueDistinct 01 | 8 | The [native replay](FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns) finds different strings on subcolumns. The capture leaves the storage accessor unspecified. |
 
 ### Checking JSON storage projections
+
+The `json-reads` suite contains seven existing RBO queries and three
+generated controls. At two and 10¹⁸ rows per table, all ten initial
+comparisons through Inline duplicated definitions proved equivalent.
+The query returning the original document kept scalar extraction throughout
+and proved equivalent through Physical rewrites I and Final at both bounds.
+For the other nine queries, both later comparisons reached SMT and returned
+`UNKNOWN` at both bounds. The two extractors remain independent.
+
+The [focused test](native_adapter/tests/check_json_reads.py) disables
+structural reductions and uses two row slots with exactly one present.
+The row has `a=1`, `b=11`, `timestamp=3000001` in microseconds, one
+document with a numeric member equal to 10000000001 and a NULL second
+document. The selected field is `jsonDoc1` for the two [cast queries](FINDINGS.md#the-difference-can-survive-a-cast-to-double)
+and `jsonDoc` for the other seven. The test binds only the selected
+member extraction and any corresponding Double conversion to measured
+results. Across the 18 logical and physical comparisons, Z3 admitted
+disagreement and ruled out agreement with the subcolumn values. Using
+the scalar value on both sides allowed agreement in all 18 controls.
+The separate live-document query passed both explicit checks.
+
+Capture once from the repository root. The helper uses a local test cluster
+for plan capture only. Set `RBO_Z3` to the absolute path of the solver.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin" "$v/json_replay"
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite json-reads
+capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql"
+         --query-dir "$work/queries" --query-mode generic --native-structure)
+"${capture[@]}" --rbo-stop-after-stage 'Inline duplicated definitions' --rbo-transformation-prefix-output "$work/stages"
+"${capture[@]}" --rbo-stop-after-stage 'Physical rewrites I' --rbo-transformation-prefix-output "$work/push"
+"${capture[@]}" --rbo-final --rbo-transformation-prefix-output "$work/final"
+```
+
+Repeat the focused check offline. The optional output directory contains
+54 standalone SMT files. Only `subcolumn-agreement.smt2` should be UNSAT.
+
+```bash
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_json_reads "$work/push" "$work/final" \
+  --solver "$RBO_Z3" --replay "$v/json_replay/kqp_rbo_json_replay" --emit-directory "$work/formulas"
+```
 
 JsonValueDistinct 01 event 8 returns `UNKNOWN` at both bounds.
 The [one-row check](TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit)
