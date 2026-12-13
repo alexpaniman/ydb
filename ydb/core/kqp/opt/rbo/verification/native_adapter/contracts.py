@@ -109,12 +109,32 @@ def dynumber_equal(left: Scalar, right: Scalar) -> Scalar:
     return _just("Just", [result])
 
 
+JSON_SCALAR = "builtin:JsonValue.NullOnEmptyOrError"
+JSON_STORAGE = "storage:KqpOlapJsonValue"
+
+
+def json_member_name(path):
+    """Recognize one static member without evaluating JSONPath escapes."""
+    if not isinstance(path, str) or not path.startswith("$."):
+        return None
+    name = path[2:]
+    # In JsonPath.g, UNDERSCORE precedes IDENTIFIER. The single character
+    # ties on length and is not an identifier. Longer identifiers can use
+    # underscores, and ID_CORE also includes a dollar sign.
+    if name != "_" and re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9$]*", name):
+        return name
+    if len(name) > 2 and name[0] in ('"', "'") and name[-1] == name[0]:
+        value = name[1:-1]
+        if value.isprintable() and name[0] not in value and "\\" not in value:
+            return value
+    return None
+
+
 def json_member(document, key, *, storage=False):
     require(document.type == "JsonDocument" and key.signature == ("Utf8", False)
             and key.expression["kind"] == "literal"
-            and re.fullmatch(r'\$\.(?:[A-Za-z_][A-Za-z_0-9]*|"[.A-Za-z_0-9-]+")', key.expression["value"]),
+            and json_member_name(key.expression["value"]) is not None,
             "JsonValue requires a static single-member path")
     # A storage kernel can implement different path or output conversions.
     # Sharing a function with YQL would assume the very rewrite under test.
-    identity = "storage:KqpOlapJsonValue" if storage else "builtin:JsonValue.NullOnEmptyOrError"
-    return total_call(identity, [document, key], "Utf8?")
+    return total_call(JSON_STORAGE if storage else JSON_SCALAR, [document, key], "Utf8?")
