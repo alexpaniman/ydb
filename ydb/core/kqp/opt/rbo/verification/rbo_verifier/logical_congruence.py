@@ -134,13 +134,17 @@ def _padding_filters(plan, schemas):
             and _total_probe_expression(f.predicate) and _rejects_padding(joins[f.input], f.predicate, schemas)}
 
 
-def _rejects_padding(join, predicate, schemas):
-    # A direct operand of a strict comparison must be present for TRUE.
+def required_filter_columns(predicate):
+    """Direct operands of strict conjuncts must be present for TRUE."""
     # OR, NULL-safe equality and expressions like COALESCE cannot supply
     # this fact about a column nested inside them.
-    required = {a.column for term in _conjuncts(predicate)
-                if term.kind in {"eq", "lt", "lte", "gt", "gte"} and not term.null_safe
-                for a in term.args if a.kind == "column"}
+    return {a.column for term in _conjuncts(predicate)
+            if term.kind in {"eq", "lt", "lte", "gt", "gte"} and not term.null_safe
+            for a in term.args if a.kind == "column"}
+
+
+def _rejects_padding(join, predicate, schemas):
+    required = required_filter_columns(predicate)
     return ((join.kind == "left" or not required.isdisjoint(schemas[join.left]))
             and (join.kind == "right" or not required.isdisjoint(schemas[join.right])))
 

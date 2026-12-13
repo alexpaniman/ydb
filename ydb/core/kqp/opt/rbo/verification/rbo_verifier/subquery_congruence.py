@@ -10,7 +10,7 @@ from .ir import (
     _plan_descendants, _total_probe_expression, expression_columns, query_parameters, snapshot_expressions,
 )
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, is_decimal_type, key_matches_itself
-from .logical_congruence import input_cardinality_bound, proven_observation
+from .logical_congruence import input_cardinality_bound, proven_observation, required_filter_columns
 from .shared_subtrees import order_independent_groups
 from .group_cardinality import singleton_numbered_group
 from .lateral_expansion import (
@@ -1593,6 +1593,26 @@ def grouped_scalar_lookups(validated, row_bound):
         yield from _grouped_scalar_lookups(sibling, remaining, row_bound, bindings)
 
 
+def _retained_boolean_filter(call, where, inner_fields, nodes, sites):
+    """The same total probe still runs on each inner row at the original Filter."""
+    if (not isinstance(call, (InSubplan, ExistsSubplan)) or call.bound_body or call.consumers != (where.id,)
+            or not set(call.dependencies) <= inner_fields or not _closed_probe_input(call.root, nodes, sites)
+            or call.predicate is not None and not _total_probe_expression(call.predicate)):
+        return False
+    return (not isinstance(call, InSubplan) or call.lookup.column in inner_fields
+            and (call.element is None or _total_probe_expression(call.element)))
+
+
+def _rejects_empty_summary(sub, group, consumer, nodes, schemas):
+    """Missing scalar groups give NULL only for a direct non-COUNT result."""
+    if (not isinstance(consumer, Filter) or not bag_consumer(consumer)
+            or sub.binding not in required_filter_columns(consumer.predicate)):
+        return False
+    origin, names = copy_origins(nodes[sub.root], nodes, schemas)
+    return origin == group.id and any(t.output == names[sub.output.column] and t.function != "count"
+                                      for t in group.aggregates)
+
+
 def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
     snapshot = validated.snapshot
     plan = snapshot.plan
@@ -1604,10 +1624,6 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
     if not isinstance(consumer, (Filter, Project)) or any(
             schemas[consumer.input][d].type not in INTEGER_TYPES | STRING_TYPES for d in sub.dependencies):
         return
-    if other_subplans:
-        copied = _plan_descendants(nodes, consumer.input) | _plan_descendants(nodes, sub.root)
-        if any(c in copied for s in other_subplans for c in s.consumers):
-            return
     output_projects, group = projection_chain(nodes, nodes[sub.root])
     if not is_scalar_group(group):
         return
@@ -1620,6 +1636,13 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
     if bindings is None:
         return
     inner, local_columns = bindings
+    if other_subplans:
+        copied = _plan_descendants(nodes, consumer.input) | _plan_descendants(nodes, sub.root)
+        sites = {c for s in plan.subplans for c in s.consumers}
+        for call in other_subplans:
+            if (not copied.isdisjoint(call.consumers)
+                    and not _retained_boolean_filter(call, where, schemas[inner.id].keys(), nodes, sites)):
+                return
     # A bounded read, ordering choice or ordered union in the shared input
     # needs a separate proof before evaluating the aggregate by groups.
     for ident in _plan_descendants(nodes, inner.id):
@@ -1711,6 +1734,11 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
             # inner join may attach it, including with a superset of the keys.
             candidate[attach.id] = replace(attach, kind="inner")
             yield subquery_form(snapshot, candidate, keep, other_subplans)
+            if not other_subplans and _rejects_empty_summary(sub, group, consumer, nodes, schemas):
+                # Rejecting NULL removes every unmatched group even across
+                # the alias projections between the two lookup joins.
+                matched = candidate | {lookup.id: replace(lookup, kind="inner")}
+                yield subquery_form(snapshot, matched, keep, other_subplans)
             if outer_terms and not use_parameters:
                 candidate[eligible.id] = replace(eligible, predicate=_TRUE)
                 yield subquery_form(snapshot, candidate, keep, other_subplans)
