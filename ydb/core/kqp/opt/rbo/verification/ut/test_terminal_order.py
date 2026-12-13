@@ -12,7 +12,8 @@ from unittest import mock
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Limit, Project, SnapshotError, Sort, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_proofs import LogicalComparison
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order import certify, logical_terminal
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order import certify, complete_order_mismatch, logical_terminal
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, SortOrder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
@@ -175,6 +176,25 @@ class LogicalProofObservationTest(unittest.TestCase):
             for observed in (None, True):
                 self.assertIsNone(LogicalComparison(roots, 2, observed).prove_layout())
             self.assertEqual(LogicalComparison(roots, 2, False).prove_layout().observation, "bag")
+
+    def test_changed_sort_needs_both_comparators_and_keeps_binding_prefixes(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem
+
+        for limit in (None, 0, 1, 100):
+            with self.subTest(limit=limit):
+                raw = _raw()
+                sort = next(n for n in raw["plan"]["nodes"] if n["op"] == "sort")
+                if limit is not None:
+                    sort["limit"] = {"kind": "literal", "type": "Uint64", "value": limit}
+                before = parse_snapshot(raw)
+                sort["order"][0].update(ascending=False, nulls_first=False)
+                after = parse_snapshot(raw)
+                problem = build_transformation_pair_problem(before, after, 2, 5000, observation_snapshot=before)
+                self.assertIsNone(problem.proof_method)
+                self.assertEqual(problem.observation_kind, "sequence")
+                self.assertEqual(problem.compared_terminal_inputs, limit in (None, 100))
+                if problem.compared_terminal_inputs:
+                    self.assertEqual([b.name for b in problem.mismatch_branches], ["different_order", "different_bags"])
 
 
 class TerminalOrderAdmissionTest(unittest.TestCase):
@@ -472,6 +492,44 @@ def _merged(rows, route, order):
 
 
 class TerminalOrderLanguageReferenceTest(unittest.TestCase):
+    def test_compare_different_orders_against_all_peer_permutations(self):
+        columns = (Column("k", "Int64", True), Column("v", "Int64", False))
+        script = smt.Script()
+        scalar = Encoder(script)
+        present = [script.fresh_constant("present", smt.BOOL) for _ in range(3)]
+        orders = (((0, True, True),), ((0, False, False),), ((0, True, False),),
+                  ((1, False, False),), ((0, True, True), (1, True, True)))
+
+        def terminal(order, limit=3):
+            return SimpleNamespace(start=0, limit=limit, order=order)
+
+        def family(rows):
+            return single(Relation(columns, tuple(Row(p, {
+                "k": Value("Int64", smt.TRUE if k is None else smt.FALSE, smt.int_value(k or 0)),
+                "v": Value("Int64", smt.FALSE, smt.int_value(v)),
+            }) for p, (k, v) in zip(present, rows, strict=True))))
+
+        for keys in product((None, 0, 1), repeat=3):
+            rows = tuple(zip(keys, (1, 0, 1)))
+            source = family(rows)
+            for other in orders[1:]:
+                pair = terminal(orders[0]), terminal(other)
+                diff = complete_order_mismatch(pair, (source, source), scalar)
+                for mask in product((False, True), repeat=3):
+                    bag = tuple(r for r, keep in zip(rows, mask) if keep)
+                    expected = _global(bag, orders[0]) != _global(bag, other)
+                    values = {p.atom: keep for p, keep in zip(present, mask)}
+                    self.assertEqual(_ground(diff.counterexample, values), expected, (rows, mask, other))
+
+        # A change in duplicate counts can matter even if all rows tie.
+        pair = terminal(orders[0]), terminal(orders[1])
+        a = family(((1, 0), (1, 1), (1, 0)))
+        b = family(((1, 0), (1, 1), (1, 1)))
+        diff = complete_order_mismatch(pair, (a, b), scalar)
+        self.assertTrue(_ground(diff.counterexample, {p.atom: True for p in present}))
+        for limited in (terminal(orders[0], 2), SimpleNamespace(start=1, limit=None)):
+            self.assertIsNone(complete_order_mismatch((limited, pair[1]), (a, b), scalar))
+
     def test_exhaustive_small_integer_null_bags_and_all_routes(self):
         for size in range(5):
             for keys in product((None, 0, 1), repeat=size):

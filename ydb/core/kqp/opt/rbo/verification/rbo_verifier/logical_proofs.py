@@ -54,11 +54,17 @@ class LogicalComparison:
 
     def __post_init__(self):
         left, right = (logical_terminal(v, allow_offset=True) for v in self.roots)
-        # Different upper bounds still allow an exact rank comparison in the
-        # row evaluator. They forbid lifting equality of the unsliced bags.
-        if (left is not None and right is not None
-                and left.order == right.order and left.start == right.start):
-            object.__setattr__(self, "terminals", (left, right))
+        if left is None or right is None or left.start != right.start:
+            return
+        # A different order requires an explicit comparison of both
+        # comparators on the output. Only try that for complete sequences.
+        if left.order != right.order:
+            if left.start or any(v.snapshot.semantic_mode is not None for v in self.roots):
+                return
+            if self.ordered is False or (self.ordered is None
+                                         and not analyze_validated(self.roots[0]).logical_result_ordered()):
+                return
+        object.__setattr__(self, "terminals", (left, right))
 
     @property
     def inputs(self) -> tuple[ValidatedPlan, ValidatedPlan]:
@@ -72,8 +78,11 @@ class LogicalComparison:
         return self.ordered if self.terminals is None else False
 
     @property
-    def same_slice(self) -> bool:
-        return self.terminals is None or self.terminals[0].limit == self.terminals[1].limit
+    def can_lift_bag_proof(self) -> bool:
+        if self.terminals is None:
+            return True
+        left, right = self.terminals
+        return left.order == right.order and left.limit == right.limit
 
     def _root_proof(self, method: str, observation: str | None) -> Proof | None:
         if observation not in ("bag", "sequence"):
@@ -88,7 +97,7 @@ class LogicalComparison:
     def _input_proof(self, method: str, observation: str | None) -> Proof | None:
         if self.terminals is None:
             return self._root_proof(method, observation)
-        if not self.same_slice or observation not in ("bag", "sequence"):
+        if not self.can_lift_bag_proof or observation not in ("bag", "sequence"):
             return None
         # The same bag permits exactly the same peer permutations. Applying
         # the same interval preserves equality of the resulting languages.
@@ -96,7 +105,7 @@ class LogicalComparison:
 
     def prove_algebra(self) -> Proof | None:
         """Check equality of the inputs before attempting native identity."""
-        if not self.same_slice:
+        if not self.can_lift_bag_proof:
             return None
 
         from .logical_congruence import proven_observation
@@ -183,7 +192,7 @@ class LogicalComparison:
             if result is not None:
                 return self._root_proof("logical_bag_congruence", result)
 
-        if not self.same_slice:
+        if not self.can_lift_bag_proof:
             return None
         from .split_aggregate import split_aggregate_observation
         result = split_aggregate_observation(*self.inputs, bound)
@@ -201,7 +210,7 @@ class LogicalComparison:
         covers only unconsumed failures. Neither proves a producer total.
         """
         left, right = self.inputs
-        if not self.same_slice or left.snapshot.stage_graph is not None or right.snapshot.stage_graph is not None:
+        if not self.can_lift_bag_proof or left.snapshot.stage_graph is not None or right.snapshot.stage_graph is not None:
             return None
         originals = self.roots[0].snapshot, self.roots[1].snapshot
         if not ordered and guarded_inputs(left, right, self.row_bound, originals, exclusions):
