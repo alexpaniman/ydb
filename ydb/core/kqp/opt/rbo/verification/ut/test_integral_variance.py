@@ -142,6 +142,19 @@ class IntegralVarianceTest(unittest.TestCase):
             self.assertFalse(result["admitted"])
             self.assertEqual((result["min_stddev_hex"], result["max_stddev_hex"]), (low, high))
 
+    def test_repeated_triples_across_the_exact_pair_mean_boundary(self):
+        # Check the arithmetic lemma against every row order and binary
+        # merge, including differences whose squares need rounding.
+        boundary = 1 << 52
+        points = (-boundary, -boundary + 1, -3, 0, 1, 2**27 - 1, boundary - 1, boundary)
+        for x in points:
+            for y in points:
+                for scale in (1, 1024):
+                    profile = deviation_profile("Int64", [(scale * x, 2), (scale * y, 1)])
+                    self.assertTrue(profile["admitted"], (x, y, scale, profile))
+        for runs in ([(boundary, 2), (boundary + 1, 1)], [(1, 1), (2, 1), (4, 1)], [(7, 2), (9, 2)]):
+            self.assertFalse(deviation_profile("Int64", runs)["admitted"], runs)
+
     def test_q39_second_coefficient_threshold(self):
         for last, expected in [(422, (False, False)), (423, (False, True)), (424, (True, True))]:
             result = deviation_profile("Int64", [(7, 2), (91, 1), (last, 1)])

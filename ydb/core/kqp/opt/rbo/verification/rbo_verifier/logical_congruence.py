@@ -1522,6 +1522,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             facts = replace(facts, constant_input=True)
                         if stable_aggregate(t, group_maximum, facts):
                             continue
+                    maximum = source.max_rows if group_maximum is None else group_maximum
+                    if (maximum == 3 and integral_deviation_input(t)
+                            and counts.distinct_nonnull_bound(source, keys, value) <= 2):
+                        facts = replace(facts, at_most_two_values=True)
+                        if stable_aggregate(t, maximum, facts):
+                            continue
                     if unstable is not None and (integral_average_input(t) or integral_deviation_input(t)):
                         unstable.add(t.output)
                         continue
@@ -1534,7 +1540,6 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         # before conversion. Different integers can still round
                         # to the same Double and must contribute separately.
                         per_value = 1 if t.distinct else counts.joined_row_bound(source, keys | {value}, nonnull=(value,))
-                        maximum = source.max_rows if group_maximum is None else group_maximum
                         choices = integer_choices(value, source.predicates)
                         if choices is not None and snapshot.semantic_mode is not None:
                             lo, end = integer_bounds(t.state.source_type)
@@ -1550,8 +1555,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                                 continue
                     if not t.unwrap and not t.distinct:
                         if rejected is None:
-                            limit = source.max_rows if group_maximum is None else group_maximum
-                            rejected = rejected_variance_group(node, source, intervals, limit, group_constants)
+                            rejected = rejected_variance_group(node, source, intervals, maximum, group_constants)
                         if rejected:
                             continue
                     if node.id not in companion_bounds:
@@ -1576,7 +1580,6 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             choices = range(low, high + 1)
                         if choices is not None and len(choices) <= 8:
                             allowed = tuple(sorted(x for x in choices if low <= x <= high and x % divisor == 0))
-                            maximum = source.max_rows if group_maximum is None else group_maximum
                             if observable is not None:
                                 maximum = min(maximum, observable)
                             copies = counts.joined_row_bound(source, keys | {value}, nonnull=(value,))
