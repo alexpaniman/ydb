@@ -15,8 +15,8 @@ from typing import Sequence
 
 from .analysis import source_table_sets
 from .ir import (
-    Aggregate, Join, NativeContextBoundary, NativeWindowProgram, ResultObservation, ScalarSubplan, SnapshotError,
-    load_snapshot, parse_snapshot, query_parameters,
+    Aggregate, Join, NativeContextBoundary, NativeWindowProgram, Project, ResultObservation, ScalarSubplan, SnapshotError,
+    Snapshot, load_snapshot, parse_snapshot, query_parameters,
 )
 from .bounds import bound_json, resolve_table_bounds
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
@@ -454,26 +454,48 @@ def load_native_pair(before, after, observation, native_loader, observation_load
     return snapshots[before][0], snapshots[after][0], definition, digests
 
 
-def _replay_scalar_products(options, native_loader, digests, inputs, observation, bound, solver_ms):
-    """Retry a row allocation failure after global windows have become joins.
+def _partition_expansion(inputs):
+    """A cheap dispatch check. The native reader validates both complete pipelines."""
+    def window(plan):
+        return any(isinstance(n, Project) and n.logical_window for n in plan.nodes)
 
-    Both sides now lower as ordinary plans. Reuse the window proof only
-    with a checked terminal observation and two complete native programs.
-    """
-    if not isinstance(observation, ResultObservation) or getattr(options, "assume_total_udfs", None) is not None:
+    def lookup(plan):
+        return any(isinstance(n, Aggregate) for n in plan.nodes) and any(isinstance(n, Join) for n in plan.nodes)
+
+    a, b = inputs
+    if not isinstance(a, Snapshot) or not isinstance(b, Snapshot):
+        return False
+    return (window(a.plan) and lookup(b.plan)) or (window(b.plan) and lookup(a.plan))
+
+
+def _replay_windows(options, native_loader, digests, observation, bound, solver_ms):
+    """Require a checked terminal observation and two digest-pinned native programs."""
+    if getattr(options, "assume_total_udfs", None) is not None:
         return None
-    for snapshot in inputs:
-        if not (any(isinstance(n, Join) and n.kind == "cross" for n in snapshot.plan.nodes)
-                and any(isinstance(n, Aggregate) and not n.keys for n in snapshot.plan.nodes)):
-            return None
+    # load_native_pair reuses an ordinary Snapshot for an identical anchor.
+    # Its ordered interface can come from the same bytes in the window reader.
+    anchor = next((role for role in ("before", "after") if digests[role] == digests.get("observation")), None)
+    if not isinstance(observation, ResultObservation) and not (isinstance(observation, Snapshot) and anchor):
+        return None
     left = _pinned_window(options.before, native_loader, digests["before"])
     if left is None:
         return None
     right = _pinned_window(options.after, native_loader, digests["after"])
     if right is None:
         return None
+    if isinstance(observation, Snapshot):
+        observation = (left if anchor == "before" else right).observation
+    return build_transformation_pair_problem(left, right, bound, solver_ms, observation_snapshot=observation)
+
+
+def _replay_scalar_products(options, native_loader, digests, inputs, observation, bound, solver_ms):
+    """Retry a row allocation failure after global windows have become joins."""
+    for snapshot in inputs:
+        if not (any(isinstance(n, Join) and n.kind == "cross" for n in snapshot.plan.nodes)
+                and any(isinstance(n, Aggregate) and not n.keys for n in snapshot.plan.nodes)):
+            return None
     try:
-        return build_transformation_pair_problem(left, right, bound, solver_ms, observation_snapshot=observation)
+        return _replay_windows(options, native_loader, digests, observation, bound, solver_ms)
     except VerificationError:
         return None  # Keep the original row diagnostic when the proof does not apply.
 
@@ -597,8 +619,17 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                                 and "observation_snapshot" in observation_options
                                 and "required_native_context" not in observation_options and observer is None
                                 and options.emit_smt is None and options.solver is not None)
-            problem = probe = None
-            try_example = pair_diagnostics and options.rows >= 2 and solver_ms >= 1000
+            problem = probe = window_error = None
+            if pair_diagnostics and native_loader is not None and not boundaries and _partition_expansion(inputs):
+                # Both plans may have row semantics as well as a native proof.
+                # Preserve the latter's per-partition bounds. A rejected proof
+                # must still allow explicit comparison of a changed kernel.
+                try:
+                    problem = _replay_windows(options, native_loader, digests, observation_options["observation_snapshot"],
+                                              bound, solver_ms)
+                except VerificationError as error:
+                    window_error = error
+            try_example = problem is None and pair_diagnostics and options.rows >= 2 and solver_ms >= 1000
             if try_example:
                 from . import average_probe, guard_probe
                 search = (guard_probe if options.rows > 2 and guard_probe.applicable(*inputs)
@@ -618,6 +649,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 except VerificationError as error:
                     if not pair_diagnostics or not isinstance(error.__cause__, RowConstructionLimit):
                         raise
+                    if window_error is not None:
+                        raise window_error
                     if native_loader is not None and not boundaries:
                         problem = _replay_scalar_products(options, native_loader, digests, inputs,
                                                           observation_options["observation_snapshot"], bound, solver_ms)
