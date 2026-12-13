@@ -226,7 +226,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
     def window(expr, columns):
         # The input stream, its partition and the peer-order choices belong
         # to this operator. Preserve name sharing and execution order.
-        if expr.args or expr.column is not None:
+        if expr.args or expr.column is not None or expr.result_type in {"Double", "Interval"}:
             raise _OutsideProjectionProof
         value = columns[expr.window_input] if expr.window_input is not None else None
         partition = tuple(columns[n] for n in expr.partition_by)

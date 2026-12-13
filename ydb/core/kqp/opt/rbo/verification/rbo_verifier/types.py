@@ -101,11 +101,21 @@ def is_scalar_type(scalar_type: str) -> bool:
     return scalar_type in FIXED_SCALAR_TYPES or is_decimal_type(scalar_type)
 
 
-def partition_reduction_type(function: str, dtype: str, nullable: bool) -> tuple[str, bool] | None:
+def partition_reduction_type(function: str, dtype: str, nullable: bool, *, explicit_frame=False) -> tuple[str, bool] | None:
     """Whole frames include the current row. COUNT is required even on all-NULL input."""
     if function == "count":
         if (dtype == VOID and not nullable) or (is_scalar_type(dtype) and dtype not in OPAQUE_INPUT_TYPES):
             return "Uint64", False
+        return None
+    if explicit_frame and function == "sum" and dtype == "Interval":
+        return "Interval", True
+    if explicit_frame and dtype in INTEGER_TYPES:
+        if function in {"min", "max"}:
+            return dtype, nullable
+        if function == "avg":
+            return DOUBLE, nullable
+        if function == "sum":
+            return sum_result_type(dtype), nullable
         return None
     result = decimal.window_type(function, dtype)
     return (result, nullable) if result is not None else None

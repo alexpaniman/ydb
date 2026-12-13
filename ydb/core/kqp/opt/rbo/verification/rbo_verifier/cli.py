@@ -151,11 +151,14 @@ def parser(*, native=False, native_endpoints=False, contracts=False) -> argparse
 
 
 def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_capture_loader=None,
-         native_observation_loader=None, native_context_prover=None, native_contract_loader=None) -> int:
+         native_observation_loader=None, native_context_prover=None, native_contract_loader=None,
+         native_explicit_loader=None) -> int:
     native_endpoints = native_capture_loader is not None
     options = parser(native=native_loader is not None, native_endpoints=native_endpoints,
                      contracts=native_contract_loader is not None).parse_args(arguments)
     verdict_metadata = {}
+    if options.explicit_rows and native_explicit_loader is not None:
+        native_loader = native_explicit_loader
     if native_contract_loader is not None and options.assume_total_udfs is not None:
         from functools import partial
         try:

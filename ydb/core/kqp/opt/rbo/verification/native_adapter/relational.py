@@ -311,9 +311,25 @@ def window_specification(node, source):
     return frame, order, partition, functions
 
 
-def window(node, source, *, staged=False):
+def _count_extent(frame):
+    require(frame["begin"] in {"UnboundedPreceding", "Preceding", "CurrentRow"}
+            and frame["end"] in {"CurrentRow", "Following", "UnboundedFollowing"},
+            "frame count requires a frame containing the current row")
+
+    def distance(side):
+        if frame[side].startswith("Unbounded"):
+            return None
+        return 0 if frame[side] == "CurrentRow" else frame[side + "_value"]
+
+    return {"preceding": distance("begin"), "following": distance("end")}
+
+
+def window(node, source, *, staged=False, explicit_rows=False):
     frame, order, partition, functions = window_specification(node, source)
     has_number = any(f["kind"] == "Native" and f["function"] == "rownumber" for f in functions)
+    full = frame["begin"] == "UnboundedPreceding" and frame["end"] == "UnboundedFollowing"
+    explicit_frame = explicit_rows and not staged and frame["type"] in {"Rows", "Range"}
+    rank_index = 0
     columns = [column(name, name) for name in source]
     for index, item in enumerate(functions):
         keys(item, {"output", "kind", "function", "arguments"})
@@ -323,17 +339,24 @@ def window(node, source, *, staged=False):
             require(not args, f"{function} requires a zero-argument ranking function")
             # YDB rank compares all ordering keys for peer equality regardless of its frame.
             expression = ({"kind": "window_rank" if function == "rank" else "window_row_number", "window_name": f"native_rank_{node['id']}",
-                           "execution_order": index, "partition_by": partition, "order_by": order,
+                           "execution_order": rank_index, "partition_by": partition, "order_by": order,
                            "frame": "rows_unbounded_preceding_current_row", "type": "Uint64", "nullable": False}
                           if order or has_number else {"kind": "literal", "type": "Uint64", "value": 1})
+            rank_index += 1
+        elif explicit_frame and not full and order and item["kind"] == "Aggregate" and function == "count":
+            require(len(args) == 1, "frame count requires one argument")
+            expression = {"kind": "window_" + frame["type"].lower() + "_count", "input": string(args[0]),
+                          "window_name": node["id"], "execution_order": index, "partition_by": partition,
+                          "order_by": order, "frame": _count_extent(frame),
+                          "type": "Uint64", "nullable": False}
         else:
             require(item["kind"] == "Aggregate" and len(args) == 1 and frame["begin"] == "UnboundedPreceding",
                     "unsupported aggregate window")
             expression = {"input": string(args[0]), "type": "Decimal(35,2)", "nullable": True}
-            if frame["end"] == "UnboundedFollowing" and not order:
+            if full and (not order or explicit_frame):
                 require(expression["input"] in source, "unknown window aggregate argument")
                 dtype, nullable = source[expression["input"]]
-                result = partition_reduction_type(function, dtype, nullable)
+                result = partition_reduction_type(function, dtype, nullable, explicit_frame=explicit_frame)
                 require(result is not None, "unsupported whole-partition window aggregate or argument type")
                 result_type, nullable = result
                 keys_value = partition[0] if function == "sum" and len(partition) == 1 else partition

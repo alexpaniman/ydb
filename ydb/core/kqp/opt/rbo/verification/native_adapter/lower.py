@@ -94,11 +94,12 @@ def struct_type(raw, carriers=None, repeated=()):
 
 
 class Lowerer:
-    def __init__(self, archive, scalar_handlers=None, *, endpoint=False, assumed_udfs=None):
+    def __init__(self, archive, scalar_handlers=None, *, endpoint=False, assumed_udfs=None, explicit_rows=False):
         self.archive = archive if isinstance(archive, NativeArchive) else NativeArchive(archive)
         self.assumed_udfs = assumed_udfs or {}
         self.raw = self.archive.raw
         self.endpoint = endpoint
+        self.explicit_rows = explicit_rows
         self.execution = self.raw.get("execution") if endpoint else None
         self.unstaged_filtered_reads = set()
         self.unstaged_joins = set()
@@ -527,8 +528,8 @@ class Lowerer:
             require(len(expression["children"]) in (1, 2), "Unwrap requires a value and optional literal message")
             value = self.scalar(expression["children"][0], argument["id"], scope)
             require(value.expression["kind"] == "column" and value.nullable
-                    and self.checked_unwrap_type(value.type),
-                    "expected direct nullable text, integer or Decimal for checked Unwrap")
+                    and (self.checked_unwrap_type(value.type) or self.explicit_rows and value.type == "Double"),
+                    "expected a supported direct nullable column for checked Unwrap")
             if len(expression["children"]) == 2:
                 message = self.scalar(expression["children"][1], argument["id"], scope)
                 require(message.expression["kind"] == "literal" and message.signature == ("String", False),
@@ -686,7 +687,11 @@ class Lowerer:
         if kind in {"Window", "Replicate"}:
             self.roles(node, set())
             if kind == "Window":
-                return relational.window(node, sources[0], staged=self.execution is not None)
+                result = relational.window(node, sources[0], staged=self.execution is not None,
+                                           explicit_rows=self.explicit_rows)
+                if any(c["expression"].get("type") == "Double" for c in result["columns"]):
+                    self.uses_binary64 = True
+                return result
             return relational.replicate(node, sources[0], self.archive.registry)
         if kind == "UnionAll":
             keys(fields, {"columns", "ordered"})

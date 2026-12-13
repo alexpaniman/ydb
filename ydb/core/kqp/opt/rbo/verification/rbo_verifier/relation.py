@@ -1134,9 +1134,13 @@ class Evaluator:
         smt.Term,
         tuple[BoundedChoice, ...],
     ]:
-        """Rank counts preceding keys. ROW_NUMBER also orders the peers of one Window."""
+        """ROW_NUMBER and ROWS counts share one ordering of the peers of a Window."""
         _require_relation_row_pairs(
-            len(source.rows) ** 2 * sum(max(1, len(r.order_by or ())) + len(r.partition_by or ()) for r in ranks),
+            len(source.rows) ** 2 * sum(
+                max(1, len(r.order_by or ())) + len(r.partition_by or ())
+                + (1 + len(r.partition_by or ()) if r.kind == "window_rows_count" else 0)
+                for r in ranks
+            ),
             "window rank",
         )
         present = tuple(row.present for row in source.rows)
@@ -1152,7 +1156,13 @@ class Evaluator:
             # out peers. ROW_NUMBER then counts exactly the same predecessors as RANK.
             no_peers = len(source.rows) <= 1 or key_facts.covers_unique_key(
                 source, set(rank.partition_by).union(k.column for k in order))
-            if rank.kind == "window_row_number" and not no_peers:
+            if rank.kind == "window_range_count":
+                key, = order
+                values = window_kernel.frame_counts(
+                    rank.window_frame, present, tuple(r.values[rank.window_input] for r in source.rows),
+                    partitions, tuple(r.values[key.column] for r in source.rows), self.scalar.not_distinct,
+                    ascending=key.ascending, nulls_first=key.nulls_first)
+            elif rank.kind in {"window_row_number", "window_rows_count"} and not no_peers:
                 if numbers is None:
                     if not order and not rank.partition_by and source.sequence:
                         # With no sort keys the native ChainMap sees its input sequence directly.
@@ -1172,6 +1182,12 @@ class Evaluator:
                 keys = tuple(tuple(row.values[item.column] for item in order) for row in source.rows)
                 values = window_kernel.rank_values(
                     present, keys, partitions, lambda left, right: _key_less(left, right, order), self.scalar.not_distinct)
+            if rank.kind == "window_rows_count":
+                # Count actual positions, including rows with NULL arguments.
+                # COUNT's non-NULL check happens after selecting the frame.
+                values = window_kernel.frame_counts(
+                    rank.window_frame, present, tuple(r.values[rank.window_input] for r in source.rows),
+                    partitions, values, self.scalar.not_distinct)
             for row_values, value in zip(relational_values, values):
                 row_values[rank] = value
         return (
@@ -1296,6 +1312,7 @@ class Evaluator:
             ),
             tuple(candidate.values[key] for key in expression.partition_by),
             self.scalar.not_distinct,
+            self.scalar.integral_integer_average,
         )
 
     def _floating_aggregate_family(self, node: Aggregate, source: RelationFamily) -> RelationFamily:

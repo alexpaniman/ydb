@@ -9,10 +9,13 @@ they neither choose task routing nor publish an observable output sequence.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable, TypeVar
 
 from . import aggregate, decimal, smt
+from .ir import AggregateTrait, CountFrame, INTEGRAL_DOUBLE_AVERAGE_STATE
 from .scalar import Value
+from .types import INTEGER_TYPES
 
 
 ValueComparison = Callable[[Value, Value], smt.Term]
@@ -50,6 +53,43 @@ def rank_values(
     return tuple(result)
 
 
+def frame_counts(
+    frame: CountFrame,
+    present: tuple[smt.Term, ...],
+    arguments: tuple[Value, ...],
+    partitions: tuple[tuple[Value, ...], ...],
+    positions: tuple[Value, ...],
+    not_distinct: ValueComparison,
+    *,
+    ascending: bool = True,
+    nulls_first: bool = True,
+) -> tuple[Value, ...]:
+    """ROWS uses consecutive partition positions. RANGE uses integer sort keys."""
+    def inside(center, other):
+        # MiniKQL widens both operands before applying a RANGE offset.
+        # Mathematical integers also preserve differences at the type limits.
+        delta = smt.sub(other.value, center.value) if ascending else smt.sub(center.value, other.value)
+        lower = smt.TRUE if frame.preceding is None else smt.not_(smt.lt(delta, smt.int_value(-frame.preceding)))
+        upper = smt.TRUE if frame.following is None else smt.not_(smt.lt(smt.int_value(frame.following), delta))
+        # NULLs are peers. A mixed pair spans an unbounded end only.
+        before, after = (other, center) if nulls_first else (center, other)
+        return smt.or_(
+            smt.and_(other.is_null, center.is_null),
+            before.is_null if frame.preceding is None else smt.FALSE,
+            after.is_null if frame.following is None else smt.FALSE,
+            smt.and_(smt.not_(other.is_null), smt.not_(center.is_null), lower, upper),
+        )
+
+    return tuple(
+        aggregate.count(tuple(
+            smt.and_(active, smt.not_(value.is_null), inside(center, position),
+                     *(not_distinct(a, b) for a, b in zip(partition, keys)))
+            for active, value, position, keys in zip(present, arguments, positions, partitions)
+        ))
+        for center, partition in zip(positions, partitions)
+    )
+
+
 def whole_partition(
     kind: str,
     output_type: str,
@@ -59,6 +99,7 @@ def whole_partition(
     partitions: tuple[tuple[Value, ...], ...],
     candidate_partition: tuple[Value, ...],
     not_distinct: ValueComparison,
+    integral_average: aggregate.IntegralAverage,
 ) -> Value:
     """Reduce present, non-NULL inputs in the candidate's complete partition."""
 
@@ -78,6 +119,16 @@ def whole_partition(
     )
     if kind == "window_count":
         return aggregate.count(tuple(guard for guard, _ in guarded_values))
+    if output_type == "Interval" or values[0].type in INTEGER_TYPES:
+        # Select the partition directly for this occurrence, without a
+        # grouped relation or a join. Use the same typed reduction as GROUP BY.
+        state = None
+        if kind == "window_avg":
+            state = replace(INTEGRAL_DOUBLE_AVERAGE_STATE, source_type=values[0].type, nullable=output_nullable)
+        trait = AggregateTrait("argument", kind.removeprefix("window_"), "result", output_type, output_nullable,
+                               distinct=False, unwrap=False, state=state)
+        return aggregate.reduce(trait, "undefined", values, tuple(g for g, _ in guarded_values),
+                                integral_average=integral_average)
     if kind == "window_sum":
         return aggregate.decimal_sum(
             guarded_values, output_type, output_nullable, "Decimal window sum",

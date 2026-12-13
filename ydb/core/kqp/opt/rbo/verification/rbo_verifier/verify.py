@@ -597,24 +597,21 @@ def _integral_average_observer(
     soundness_exclusions: list[MismatchBranch],
     external: NodeObserver | None,
 ) -> NodeObserver | None:
-    traits_by_node = {
-        node.id: tuple(
-            trait
-            for trait in node.aggregates
-            if (
-                trait.state is not None
-                and trait.state.kind == INTEGRAL_DOUBLE_AVERAGE_STATE.kind
-            )
-        )
-        for node in snapshot.plan.nodes
-        if isinstance(node, Aggregate) and node.phase != "intermediate"
-    }
-    traits_by_node = {
-        node_id: traits
-        for node_id, traits in traits_by_node.items()
-        if traits
-    }
-    if external is None and not traits_by_node:
+    outputs_by_node = {}
+    for node in snapshot.plan.nodes:
+        if isinstance(node, Aggregate) and node.phase != "intermediate":
+            outputs = tuple(t.output for t in node.aggregates
+                            if t.state is not None and t.state.kind == INTEGRAL_DOUBLE_AVERAGE_STATE.kind)
+        elif isinstance(node, Project) and node.logical_window:
+            # A complete frame produces its own certificate for each row.
+            # Observe it before the Project's consumers can discard that row.
+            outputs = tuple(c.output for c in node.columns
+                            if c.expression.kind == "window_avg" and c.expression.result_type == "Double")
+        else:
+            continue
+        if outputs:
+            outputs_by_node[node.id] = outputs
+    if external is None and not outputs_by_node:
         return None
 
     def observe(
@@ -624,9 +621,9 @@ def _integral_average_observer(
     ) -> None:
         if external is not None:
             external(scope, node_id, family)
-        traits = traits_by_node.get(node_id, ())
-        if traits:
-            outputs = ":".join(trait.output for trait in traits)
+        names = outputs_by_node.get(node_id, ())
+        if names:
+            outputs = ":".join(names)
             # One source outcome is shared by every trait. Existential
             # reachability distributes over their disjunction, so audit its
             # full choice/state DAG once, not once per AVG output.
@@ -638,8 +635,8 @@ def _integral_average_observer(
                     f"{scope}:{node_id}:{outputs}"
                 ),
                 lambda relation: smt.or_(*(
-                    _inexact_integral_average(relation, trait.output)
-                    for trait in traits
+                    _inexact_integral_average(relation, name)
+                    for name in names
                 )),
             )
             soundness_exclusions.append(
