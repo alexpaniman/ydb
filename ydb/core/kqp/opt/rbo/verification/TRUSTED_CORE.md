@@ -894,6 +894,23 @@ disables the limit. The bounded stage evaluator applies that effective limit
 independently to each modeled source partition. The original 64-bit cap
 remains on the read in the archive and on a separate final SQL LIMIT.
 
+An [ordered read](native_adapter/storage.py) can lose this cap in the
+model when a direct local sort uses the complete required integer primary
+key in the scan direction. A row outside a shard's prefix of J has at least
+J better rows in the same task. It cannot reach a local top K with K ≤ J.
+The pushed filter must be total, including both branches of IfPresent.
+The [merge proof](rbo_verifier/physical_congruence.py) checks sort keys
+through column copies. A reviewed pure UDF in a different column can move
+across the local prefix if all arguments are total. The result comparison
+still checks the fingerprint, argument values and types.
+
+The [native reader](native_adapter/lower.py) splits an unrestricted
+ColumnShard JSON projection into a scan of the stored JsonDocument and
+a projection in the same stage. The catalog determines the input type,
+and the captured flow and Read annotations must agree on the Utf8
+result. The storage and scalar extraction functions retain different
+identities. An abstract mismatch needs [native replay](FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns).
+
 Selecting a key twice under different names can repeat its column ID
 in the grouping tuple. In a key-only grouping, including each phase of
 a split aggregate, the [native adapter](native_adapter/lower.py) keeps

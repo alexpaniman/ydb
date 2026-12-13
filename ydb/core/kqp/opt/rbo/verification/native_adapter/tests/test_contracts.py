@@ -192,6 +192,40 @@ class ContractTest(unittest.TestCase):
             lower(raw)
 
     @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
+    def test_routed_json_projection_keeps_the_storage_function_distinct(self):
+        from rbo_verifier.ir import SnapshotError, parse_snapshot
+        from rbo_verifier.verify import build_problem, solve
+
+        raw = stored_json("$.item")
+        root, read = raw["operators"]
+        read["stage_id"] = 5
+        raw["catalog"]["tables"][0]["columns"].append(dict(name="extra", type="Int32", nullable=False))
+        raw.update(stage_graph_present=True)
+        raw["stage_graph"]["stage_ids"] = [5]
+        scan = dict(id=read["id"], op="scan", table="T", storage="column", native_olap_filter=True,
+                    columns=[dict(source="k", output="0")], predicate=None, pushed_limit=None,
+                    predicate_columns=[dict(source="extra", output="hidden")])
+        stage = dict(id="s0", nodes=[read["id"], root["id"]], inputs=[], source_storage="column",
+                     outputs=[dict(index=0, node=root["id"])])
+        raw["execution"] = {"reads": {read["id"]: scan}, "graph": {
+            "assumptions": [], "root_stage": "s0", "stages": [stage], "edges": []}}
+        final = parse_snapshot(lower(raw))
+        stored, projected, _ = final.plan.nodes
+        self.assertEqual(final.stage_graph.stages[0].nodes[:2], (stored.id, projected.id))
+        self.assertTrue(projected.columns[0].expression.fingerprint.endswith("KqpOlapJsonValue"))
+        initial = project_json("$.item", stored_column=True)
+        initial["catalog"] = raw["catalog"]
+        problem = build_problem(parse_snapshot(lower(initial)), final, 2, 5000)
+        self.assertEqual(solve(problem, fixtures.SOLVER, 2, 5000).status, "UNKNOWN")
+        scan["pushed_limit"] = {"kind": "literal", "type": "Uint64", "value": 1}
+        with self.assertRaisesRegex(AdapterError, "unrestricted read"):
+            lower(raw)
+        scan["pushed_limit"] = None
+        scan["predicate_columns"][0]["source"] = "missing"
+        with self.assertRaisesRegex(SnapshotError, "unknown predicate source"):
+            lower(raw)
+
+    @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
     def test_json_projection_exposes_the_missing_function_equality(self):
         for path in ("$.item", '$."a.b"'):
             scalar = project_json(path, stored_column=True)
