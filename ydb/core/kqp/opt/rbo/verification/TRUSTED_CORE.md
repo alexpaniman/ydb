@@ -1661,6 +1661,21 @@ NULL-safe comparison fixes the other field to the same value, possibly
 NULL. A unique key that allows repeated NULLs needs separate evidence
 that every component is present. Ordinary equality supplies this evidence.
 
+The [join bound](rbo_verifier/row_cardinality.py) combines unique-key
+lookups with the rows eligible under the filters and grouping keys.
+Compute each factor's limit before choosing a particular row. Three
+qualifying facts and two matching dimension keys give at most three
+joined rows if each fact looks up a unique dimension record. Starting
+with the two keys and allowing three matches per key would give the
+weaker bound of six. The checker also keeps the independent bound from
+choosing rows successively and fixing their fields.
+
+For a direct integer argument from one factor, count participating rows
+of that factor before multiplying by later matches. Each row contributes
+at most one distinct value. This bounds the number of different inputs
+even when a join repeats one of them. The bound applies only to the
+factor that owns the argument in this product.
+
 When the lookup side can match at most one row, a left or right outer join
 preserves each occurrence of the other side. Lookup columns depend on the
 complete lookup relation and match predicate. Fixing a single preserved row
@@ -1726,6 +1741,34 @@ keys bound the number of copies of each. The bounds on proper sums hold
 for every subbag of that envelope, as does the exhaustive subbag check.
 Only predicates retained in a grouped key's normalized input give that key
 a reusable restriction on its values.
+### Three contributors with a repeated value
+
+The [sample deviation rule](rbo_verifier/aggregate_stability.py) accepts
+at most three contributors and at most two distinct non-NULL inputs.
+After removing a common power of two, the absolute integer coordinates
+must be at most $2^{52}$. This makes both pair differences and pair
+means exact, including the mean computed by a sequential update. A
+mean beyond this range can fail even on two copies of $2^{52}$ and
+one copy of $2^{52}+1$.
+
+For a nonconstant triple, write $x,x,y$ for its members and let
+$s$ be the rounded square of $x-y$. Write $R$ for binary64 round to
+nearest, ties to even. Processing the equal pair first gives a final
+second moment of $R(2s/3)$. Starting with a mixed pair gives
+$R(s/2+R(s/6))$. Squaring half the difference scales the rounded
+square by exactly one quarter. Merging a singleton with a pair gives
+the same two cases as a row update. The last mean is unused.
+
+Let $u$ be the spacing in the binade of $2s/3$. Then $s$ is an integer
+multiple of $u$. In these units $2s/3$ has fractional part 0, 1/3 or
+2/3, at least 1/6 from a rounding midpoint. Rounding $s/6$ introduces
+at most $u/8$ of error. At an exact power of two the scaling is exact.
+The two second moments therefore agree, as do the final division and
+square root. The [generated checks](native_adapter/tests/check_repeated_triples.py)
+exercise the argument and both ways its cardinality hypotheses can fail.
+
+### Other aggregate input bounds
+
 Constant-input sample variance additionally needs exact counts and weighted
 means when a partial state can feed another merge.
 These restrictions come from the query itself and apply only to the rows it

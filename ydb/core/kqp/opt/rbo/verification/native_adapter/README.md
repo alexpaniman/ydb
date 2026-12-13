@@ -1650,9 +1650,10 @@ showing that the plans can return different results.
 After structural proofs decline a logical pair in binary64 mode, the
 verifier can check whether stable AVG and sample deviation would suffice.
 If so, it searches the before plan for a small group feeding an Int64 or
-Uint64 AVG. If a column's integer range excludes the sample values, it can
-try a different aggregate. It uses at most five rows per table for grouping keys and
-three otherwise. It preserves tighter caps and other restrictions. The requested
+Uint64 AVG or an integral sample deviation. It can skip a stable aggregate
+and try another one. It uses at most five rows per table for an AVG of
+a grouping key, four for a deviation with up to two scans and three
+otherwise. It preserves tighter caps and other restrictions. The requested
 bound stays at the top level and `sample_bounds` records the smaller
 search. A miss falls back to general verification with the remaining
 time budget. If explicit rows would exceed the construction budget, the
@@ -1661,6 +1662,34 @@ This diagnostic contains no claim that an actual group rounds differently.
 With `--via`, a successful proof through the intermediate
 plans takes priority. Formula emission and output diagnostics still
 use the full verification path.
+
+### Checking small quantities in Q17
+
+Restrict all three quantities to 1 through 100. At two rows per table
+the sums for AVG are exact. The sample deviation can still depend on
+the order of four joined rows. Use the same `plans` as above.
+
+```bash
+quantities=(--integer-range=/Root/test/ds/store_sales.ss_quantity=1..100
+            --integer-range=/Root/test/ds/store_returns.sr_return_quantity=1..100
+            --integer-range=/Root/test/ds/catalog_sales.cs_quantity=1..100)
+python3 -m native_adapter verify "${plans[@]}" --rows 2 --solver "$z3" "${quantities[@]}"
+python3 -m native_adapter verify-group-bound "${plans[@]}" --rows 2 --max-group-rows 3 "${quantities[@]}"
+```
+
+The first command returns `UNKNOWN`. Look for `stddev_samp` in
+`rounding_example.group.function`. The two entries in `reductions`
+give the visits in `values` and the deviation in `result` and
+`result_hex`. With two copies each of 7 and 9, visiting the sevens
+first gives 1.1547005383792515. Visiting the nines first gives
+1.1547005383792517. These are arithmetic possibilities on one group.
+The example does not assign either order to a plan.
+
+The second command proves equivalence under a limit of three joined
+rows per group. Only two distinct values of each quantity are possible
+because each source has at most two rows. A three-member group therefore
+repeats a value or has fewer than three non-NULL members. See the
+[rounding argument](../TRUSTED_CORE.md#three-contributors-with-a-repeated-value).
 
 ### Reading a large AVG group without enumerating its rows
 
