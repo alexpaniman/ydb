@@ -4,7 +4,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,10 +49,11 @@ class LogicalConcatTest(unittest.TestCase):
             return self.plans[path.name], hashlib.sha256(path.name.encode()).hexdigest()
 
         cmd = "verify" if ordinary else "verify-concat-inputs"
-        with patch("native_adapter.cli.load_for_verification", side_effect=load), redirect_stdout(io.StringIO()) as out:
+        output = redirect_stderr if status == "UNSUPPORTED" else redirect_stdout
+        with patch("native_adapter.cli.load_for_verification", side_effect=load), output(io.StringIO()) as out:
             code = main([cmd, "before", after, "--observation", "before", "--rows", str(10**18), *args])
         report = json.loads(out.getvalue())
-        self.assertEqual((code, report["status"]), (2 if status == "UNKNOWN" else 0, status), report)
+        self.assertEqual((code, report["status"]), (2 if status in {"UNKNOWN", "UNSUPPORTED"} else 0, status), report)
         return report
 
     def test_logical_byte_limit_and_row_budget_report_use_the_same_plan_and_premise(self):
@@ -69,6 +70,28 @@ class LogicalConcatTest(unittest.TestCase):
         self.run_pair("--rows", "2", status="VERIFIED_BOUNDED")
         self.run_pair("--max-text-bytes", "customer.first=2147483646", status="VERIFIED_BOUNDED")
         self.run_pair(status="UNKNOWN", after="changed")
+
+    def test_replay_preserves_limits_and_checks_the_last_byte(self):
+        def verify(*args, status="UNKNOWN", **kwargs):
+            return self.run_pair("--solver", "unused", *args, status=status, ordinary=True, **kwargs)
+
+        report = verify("--integer-range=customer.id=1..99", "--max-text-bytes=customer.first=2147483647")
+        proof = report["restricted_proofs"]["max_text_bytes"]
+        self.assertEqual(proof["replay_bounds"], [
+            f"--rows={10**18}", "--integer-range=customer.id=1..99", "--max-text-bytes=customer.first=2147483646",
+        ])
+        replay = verify(*proof["replay_bounds"], status="VERIFIED_BOUNDED")
+        self.assertEqual(replay["native_structure_sha256"], report["native_structure_sha256"])
+        for key in ("proof_method", "observation_kind", "max_text_bytes", "integer_ranges"):
+            self.assertEqual(proof[key], replay[key])
+        self.assertNotIn("restricted_proofs", verify(after="changed", status="UNSUPPORTED"))
+        self.assertNotIn("restricted_proofs", verify("--explicit-rows", status="UNSUPPORTED"))
+
+    def test_failed_byte_recheck_keeps_only_the_conditional_proof(self):
+        with patch("rbo_verifier.restricted_proof.prove_restricted_pair", side_effect=ValueError("ineligible")):
+            report = self.run_pair("--solver", "unused", status="UNKNOWN", ordinary=True)
+        self.assertIn("conditional_proof", report)
+        self.assertNotIn("restricted_proofs", report)
 
     def test_logical_byte_check_discharges_only_measured_source_conditions(self):
         with tempfile.TemporaryDirectory() as work:

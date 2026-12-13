@@ -389,6 +389,14 @@ class LogicalCongruenceTest(unittest.TestCase):
             self.assertEqual(small["row_bound"], limit)
             self.assertEqual(grouped["row_bound"], 10**18)
             self.assertEqual(grouped["key_row_bounds"], [{"table": "t", "columns": ["k"], "max": limit}])
+            proofs = report["restricted_proofs"]
+            self.assertEqual(proofs["uniform_rows"], {
+                **small, "observation_kind": report["observation_kind"], "replay_bounds": [f"--rows={limit}"],
+            })
+            self.assertEqual(proofs["key_rows"], {
+                **grouped, "observation_kind": report["observation_kind"],
+                "replay_bounds": [f"--rows={10**18}", f"--max-key-rows=t:k={limit}"],
+            })
             recipe = report["compact_rounding_example"]
             self.assertEqual(recipe["constants"], {"k": 0})
             self.assertEqual(recipe["zero_based_row_number"], ["x"])
@@ -398,6 +406,19 @@ class LogicalCongruenceTest(unittest.TestCase):
             bulk = -float(2**53)
             sums = (bulk - 2 * 32767, bulk - 32767 - 32767)
             self.assertEqual([r["mean_hex"] for r in recipe["reductions"]], [(s / (limit + 1)).hex() for s in sums])
+
+    def test_compact_average_replay_keeps_explicit_table_limits(self):
+        before, after = split_distinct_pair(True, average=True, source_type="Int16")
+        limit = 2**38 + 1
+        bound = TableRowBounds(10**18, {"t": limit + 1})
+        probe = average_probe.prepare(before, after, before, bound, 1000)
+        report = average_probe.check(probe, "unused", bound, 1000)
+        self.assertEqual(report["status"], "UNKNOWN")
+        proofs = report["restricted_proofs"]
+        self.assertEqual(proofs["uniform_rows"]["replay_bounds"], [f"--rows={limit}", f"--table-rows=t={limit}"])
+        self.assertEqual(proofs["key_rows"]["replay_bounds"], [
+            f"--rows={10**18}", f"--table-rows=t={limit + 1}", f"--max-key-rows=t:k={limit}",
+        ])
 
     def test_split_aggregate_compact_rounding_all_narrow_widths(self):
         for width in (8, 16, 32):

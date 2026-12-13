@@ -7,7 +7,7 @@ the caller's unrestricted obligation. Never build another explicit database.
 
 from dataclasses import replace
 
-from . import bundle, decimal_probe
+from . import average_limits, bundle, decimal_probe
 from .aggregate_inputs import moment_requirements
 from .bounds import KeyRowBound, TableRowBounds
 from .integral_average import AVG_INPUT_CONDITION
@@ -90,23 +90,6 @@ def _moment_candidates(snapshot, terms, limits):
             yield "key_rows", replace(limits, key_row_bounds=caps)
 
 
-def _text_limits(slots, limits):
-    """Share the available bytes among the source fields, including repeated uses."""
-    caps = dict(limits.text_byte_limits)
-    for slot in slots:
-        for term in slot["initial_concat_inputs"]:
-            source = term.get("source_utf8_row")
-            if not source or not source["columns"]:
-                return None
-            width = (term["max_bytes"] - term["literal_bytes"]) // len(source["columns"])
-            if width <= 0:
-                return None
-            for column in source["columns"]:
-                field = source["table"], column
-                caps[field] = min(width, caps.get(field, width))
-    return replace(limits, text_byte_limits=caps)
-
-
 def explain(pairs, bound):
     """Return only checked restrictions. Leave the original failure alone if none work."""
     limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
@@ -172,6 +155,15 @@ def explain(pairs, bound):
                 elif not deviation and len(moments) == 1:
                     if example := compact_scan_example(initial[0], bound):
                         report["compact_rounding_example"] = example
+            if "restricted_proofs" not in report:
+                # The final stages may expose join keys hidden in the initial
+                # query. A candidate from one result must work for all slots.
+                snapshots = (s for pair in pairs for s in pair)
+                try:
+                    if proofs := average_limits.first_proof(snapshots, limits, prove):
+                        report["restricted_proofs"] = proofs
+                except ValueError:
+                    pass  # Keep the checked arithmetic premise.
             return report
 
     if any(isinstance(sub, ScalarSubplan) for snapshot in initial for sub in snapshot.plan.subplans):
@@ -197,7 +189,8 @@ def explain(pairs, bound):
             "cannot rule out a Concat result exceeding the byte limit",
             slots, "initial_concat_inputs", "verify-concat-inputs", input_condition="concat_row_bytes_v1")
         if report:
-            if proof := prove(_text_limits(slots, limits)):
+            terms = (term for slot in slots for term in slot["initial_concat_inputs"])
+            if proof := prove(bundle.concat_limits(terms, limits)):
                 report["restricted_proofs"] = {"max_text_bytes": proof}
             return report
 

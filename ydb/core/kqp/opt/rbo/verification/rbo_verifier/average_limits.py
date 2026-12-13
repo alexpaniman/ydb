@@ -150,17 +150,26 @@ def _candidates(snapshot, limits):
         yield "key_rows", _key_limits(limits, plan, nodes, group, driver)
 
 
-def restricted_proof(before, after, observation, bound, timeout_ms, solver, boundaries):
-    """Try each distinct domain once, starting with the usual expanded join."""
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+def first_proof(snapshots, limits, prove):
+    """Use either side as a hint, but check each domain on the full comparison."""
     seen = [limits]
-    for snapshot in (after, before):
+    for snapshot in snapshots:
         for kind, candidate in _candidates(snapshot, limits):
             if candidate is None or candidate in seen:
                 continue
             seen.append(candidate)
-            proof = prove_restricted_pair(before, after, observation, candidate, timeout_ms, solver,
-                                          boundaries=boundaries)
+            proof = prove(candidate)
             if proof is not None:
                 return {kind: proof}
     return None
+
+
+def restricted_proof(before, after, observation, bound, timeout_ms, solver, boundaries):
+    """Start with the expanded join where grouping keys are usually visible."""
+    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+
+    def prove(candidate):
+        return prove_restricted_pair(before, after, observation, candidate, timeout_ms, solver,
+                                     boundaries=boundaries)
+
+    return first_proof((after, before), limits, prove)
