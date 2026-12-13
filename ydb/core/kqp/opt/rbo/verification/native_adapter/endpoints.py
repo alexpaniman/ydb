@@ -53,6 +53,22 @@ def load_capture(path, load_endpoint):
         raise SnapshotError(f"{path}: {error}") from error
 
 
+def _source_failure(checked, command, size_only):
+    """Identify the first unmet premise for either a pair or a buffered endpoint."""
+    count = "row_upper_bound" if size_only else "rows"
+    if any(t[count] > t["row_bound"] for t in checked["tables"]):
+        return ("source CSV size cannot establish the declared table bound" if size_only else
+                "source CSV row count exceeds the declared table bound")
+    if command == "verify-concat-inputs":
+        return "source CSV cannot establish the concat byte limit"
+    if command == "verify-group-bound":
+        return "source CSV group size estimate exceeds --max-group-rows"
+    if command == "verify-scalar-lookups":
+        return "source CSV cannot establish at most one row per scalar lookup"
+    failed = next(c for c in checked["checks"] if not c["satisfied"])
+    return f"source CSV cannot establish reduction stability for {failed.get('function', 'avg')} at {failed['node']}"
+
+
 def check_input_condition(arguments, load_endpoint, command, load_logical):
     from functools import partial
     from rbo_verifier.bounds import bound_json, resolve_table_bounds
@@ -205,6 +221,10 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                 premise = None
             if not logical:
                 report["results"] = slots
+                failed = [str(s["result_ordinal"]) for s in slots if not s["proved"]]
+                if failed:
+                    report["reason"] = ("physical congruence could not establish equality under the "
+                                        "reported condition for result ordinals " + ", ".join(failed))
             report["status"] = "VERIFIED_BOUNDED_CONDITIONAL" if all(s["proved"] for s in slots) else "UNKNOWN"
             if premise is not None and all(s["proved"] and s[premise] == [] for s in slots):
                 report["status"] = "VERIFIED_BOUNDED"
@@ -228,20 +248,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
             report["source_csv_check"] = checked
             if not checked["satisfied"]:
                 report["status"] = "UNKNOWN"
-                if logical:
-                    count = "row_upper_bound" if concat and options.csv_size_only else "rows"
-                    if any(t[count] > t["row_bound"] for t in checked["tables"]):
-                        report["reason"] = ("source CSV size cannot establish the declared table bound"
-                                            if count == "row_upper_bound" else
-                                            "source CSV row count exceeds the declared table bound")
-                    elif concat:
-                        report["reason"] = "source CSV cannot establish the concat byte limit"
-                    elif group_rows:
-                        report["reason"] = "source CSV group size estimate exceeds --max-group-rows"
-                    else:
-                        failed = next(c for c in checked["checks"] if not c["satisfied"])
-                        report["reason"] = (f"source CSV cannot establish reduction stability for "
-                                            f"{failed.get('function', 'avg')} at {failed['node']}")
+                report["reason"] = _source_failure(checked, command, concat and options.csv_size_only)
             elif any((options.integer_range, options.determines, options.max_text_bytes,
                       options.max_key_rows, options.max_decimal_abs_sum)):
                 report["status"] = "VERIFIED_BOUNDED_CONDITIONAL"
