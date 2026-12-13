@@ -281,7 +281,8 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
                                                    (options.max_key_rows, "key_row_bounds"),
                                                    (options.max_decimal_abs_sum, "max_decimal_abs_sum"),
                                                    (options.determines, "functional_dependencies")))):
-                results[bound] = {**witness, "row_bound": bound, "witness_row_bound": witness["row_bound"]}
+                results[bound] = {**witness, "row_bound": bound,
+                                  "witness_row_bound": witness.get("witness_row_bound", witness["row_bound"])}
                 if options.table_rows:
                     results[bound]["table_row_bounds"] = verdict["table_row_bounds"]
                 codes[bound] = 1
@@ -619,6 +620,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                             and options.emit_smt is None and options.solver is not None)
             pair_diagnostics = explain_pair and "required_native_context" not in observation_options
             problem = probe = window_error = None
+            endpoint_sample = None
             if (explain_pair and not pair_diagnostics and options.rows >= 2 and solver_ms >= 1000
                     and boundaries and all(b.only_scalar_guards for b in boundaries)):
                 # Preserve an exact native proof first. The fallback can
@@ -671,11 +673,21 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                         if report is not None:
                             report["construction_limit"] = str(error)
                             return 2, _scoped(report, comparison_scope, observation_metadata)
-                    if not pair_diagnostics:
+                        # The large endpoint could not be constructed. A
+                        # smaller, complete comparison can still refute it.
+                        from .physical_scalar import witness_bound
+                        sample = witness_bound(pairs, bound)
+                        if sample is not None and options.solver is not None:
+                            try:
+                                problem = builder(*inputs, sample, solver_ms, **observation_options)
+                                endpoint_sample = sample, str(error)
+                            except ValueError:
+                                pass  # Preserve the original construction limit.
+                    if problem is None and not pair_diagnostics:
                         raise
                     if window_error is not None:
                         raise window_error
-                    if native_loader is not None and not boundaries:
+                    if problem is None and native_loader is not None and not boundaries:
                         problem = _replay_scalar_products(options, native_loader, digests, inputs,
                                                           observation_options["observation_snapshot"], bound, solver_ms)
                     if problem is None:
@@ -736,6 +748,15 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             if problem is None:
                 with _construction_deadline(remaining):
                     problem = builder(*inputs, bound, solver_ms, **observation_options)
+        if endpoint_sample is not None:
+            # Never lift an UNSAT, exclusion or failed model extraction.
+            # The witness must distinguish the complete original endpoints.
+            sample, limit = endpoint_sample
+            result = solve(problem, options.solver, sample, solver_ms)
+            if result.status != "COUNTEREXAMPLE" or result.witness is None:
+                raise VerificationError(limit)
+            verdict = {**result.to_json(), **bound_json(bound), "witness_row_bound": bound_json(sample)["row_bound"]}
+            return 1, _scoped(verdict, comparison_scope, observation_metadata)
         if problem.observation_kind is not None:
             observation_metadata["observation_kind"] = problem.observation_kind
         if problem.proof_method is not None:

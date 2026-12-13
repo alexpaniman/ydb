@@ -19,6 +19,7 @@ from .ir import (
     _expression_kind_count, _fail, _node_expressions, _plan_descendants,
     plan_node_inputs,
 )
+from .types import INTEGER_TYPES
 
 
 def validate_window_dataflow(snapshot: Snapshot, schemas: Mapping[str, Mapping[str, Column]]) -> None:
@@ -30,6 +31,13 @@ def validate_window_dataflow(snapshot: Snapshot, schemas: Mapping[str, Mapping[s
     _validate_window_rows_dataflow(snapshot, schemas)
     _validate_partition_projects(snapshot, schemas)
     _validate_window_rank_dataflow(snapshot, schemas)
+
+
+def _permutation_invariant_group(node):
+    """A count or integer reduction cannot expose the preceding sort order."""
+    return (isinstance(node, Aggregate) and not node.distinct_all
+            and all(t.function in {"count", "min", "max", "sum"} and t.output_type in INTEGER_TYPES
+                    and not t.distinct and not t.unwrap and t.state is None for t in node.aggregates))
 
 
 def _validate_logical_window(snapshot, node, input_columns):
@@ -53,8 +61,12 @@ def _validate_logical_window(snapshot, node, input_columns):
     _validate_window_subplan_separation(snapshot, node, allow_closed_in_rank=all(f.kind == "window_rank" for f in functions))
     first = functions[0]
     if snapshot.stage_graph is not None:
-        if first.kind not in WINDOW_ROWS_KINDS:
-            _fail(path, "only a native running Window may use logical_window in a stage")
+        numbered = any(f.kind == "window_row_number" for f in functions)
+        if numbered:
+            if not (first.partition_by or first.order_by):
+                _fail(path, "staged ROW_NUMBER requires partition or order keys")
+        elif first.kind not in WINDOW_ROWS_KINDS:
+            _fail(path, "only a running Window or ROW_NUMBER may use logical_window in a stage")
         # A physical Window sorts by partition and order within one task. The
         # evaluator uses that order for the frames and publishes the rows as a
         # bag. No downstream selector can observe the incidental output order
@@ -73,12 +85,12 @@ def _validate_logical_window(snapshot, node, input_columns):
                 continue
             seen.add(current)
             if current in merged or (current == snapshot.plan.root and not snapshot.unordered_result):
-                _fail(path, "staged running Window needs a fresh result sort or bag observation")
+                _fail(path, "staged Window needs a fresh result sort or bag observation")
             for parent in consumers.get(current, ()):
                 if isinstance(parent, Sort):
                     continue
-                if not isinstance(parent, (Project, Filter, Join)):
-                    _fail(path, "staged running Window order can be observed before a fresh sort")
+                if not isinstance(parent, (Project, Filter, Join)) and not _permutation_invariant_group(parent):
+                    _fail(path, "staged Window order can be observed before a fresh sort")
                 pending.append(parent.id)
     if any(f.kind in WINDOW_RANKING_KINDS for f in functions):
         if any(f.kind not in WINDOW_RANKING_KINDS or (f.partition_by, f.order_by) != (first.partition_by, first.order_by) for f in functions):
@@ -364,8 +376,8 @@ def _validate_window_rank_dataflow(
                 continue
             if not isinstance(node, Project) or count != 1 or expr.kind not in WINDOW_RANKING_KINDS:
                 _fail(f"node {node.id!r}.expression[{index}]", "ranking windows require one complete top-level Project expression")
-            if expr.kind == "window_row_number" and (not node.logical_window or snapshot.stage_graph is not None):
-                _fail(f"node {node.id!r}", "ROW_NUMBER requires a logical Window without a stage graph")
+            if expr.kind == "window_row_number" and not node.logical_window:
+                _fail(f"node {node.id!r}", "ROW_NUMBER requires a logical Window")
             if expr.kind == "window_rank" and not expr.order_by and not node.logical_window:
                 _fail(f"node {node.id!r}", "transported Rank requires direct order keys")
             rank_count += count

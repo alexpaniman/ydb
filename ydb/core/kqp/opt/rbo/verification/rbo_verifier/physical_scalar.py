@@ -1,6 +1,20 @@
 """Recognize a compulsory scalar check at a physical broadcast boundary."""
 
-from .ir import Filter, Join, Project, Snapshot, stage_input_slots
+from dataclasses import replace
+
+from .bounds import RowBound
+from .ir import Filter, Join, Project, Snapshot, Sort, stage_input_slots
+
+
+def witness_bound(pairs, bound: RowBound) -> RowBound | None:
+    """Two rows can violate a count guard. Keep all stricter input restrictions."""
+    if (bound if isinstance(bound, int) else bound.default) <= 2:
+        return None
+    for _, after in pairs:
+        if broadcast_guard(after, after.plan.node_map()) is not None:
+            # TableRowBounds clips every table cap to the new default.
+            return 2 if isinstance(bound, int) else replace(bound, default=2)
+    return None
 
 
 def broadcast_guard(snapshot: Snapshot, nodes) -> str | None:
@@ -17,13 +31,28 @@ def broadcast_guard(snapshot: Snapshot, nodes) -> str | None:
 
     # A buffered root of copies and one optional comparison must pull the
     # join to completion. A LIMIT or an unused output needs separate proof.
-    result = nodes[snapshot.plan.root]
-    if (not isinstance(result, Project) or result.logical_window or any(
-            c.expression.kind != "column" or c.error_on_null or c.require_total or c.require_at_most_one is not None
-            for c in result.columns)):
+    stages = graph.stage_map()
+    stage = stages[graph.root_stage]
+    join = nodes[snapshot.plan.root]
+    live = set(snapshot.plan.output)
+    while isinstance(join, Project):
+        if join.logical_window or any(
+                c.expression.kind != "column" or c.error_on_null or c.require_total or c.require_at_most_one is not None
+                for c in join.columns):
+            return None
+        live = {c.expression.column for c in join.columns if c.output in live}
+        join = nodes[join.input]
+    if isinstance(join, Sort):
+        # A buffered Merge drains all sorted streams. A TopSort or a
+        # result LIMIT could allow the reader to stop early.
+        incoming = [edge for edge in graph.edges if edge.consumer == stage.id]
+        if (join.limit is not None or len(incoming) != 1 or incoming[0].kind != "merge"
+                or stage.inputs != (join.id,)):
+            return None
+        stage = stages[incoming[0].producer]
+        join = nodes[join.input]
+    if len(stage.outputs) != 1:
         return None
-    live = {c.expression.column for c in result.columns if c.output in snapshot.plan.output}
-    join = nodes[result.input]
     if isinstance(join, Filter):
         predicate = join.predicate
         if (predicate.kind not in {"eq", "gt", "gte", "lt", "lte"}
@@ -35,11 +64,9 @@ def broadcast_guard(snapshot: Snapshot, nodes) -> str | None:
             or join.kind != "left" or not join.keys
             or join.predicate.kind != "literal" or join.predicate.value is not True):
         return None
-    stages = graph.stage_map()
-    root = stages[graph.root_stage]
-    if stage_input_slots(snapshot.plan, root) != ((join.id, 0, join.left), (join.id, 1, join.right)):
+    if stage_input_slots(snapshot.plan, stage) != ((join.id, 0, join.left), (join.id, 1, join.right)):
         return None
-    inputs = {edge.consumer_input: edge for edge in graph.edges if edge.consumer == root.id}
+    inputs = {edge.consumer_input: edge for edge in graph.edges if edge.consumer == stage.id}
     if inputs[0].kind != "map" or inputs[1].kind != "broadcast":
         return None
     producer = stages[inputs[1].producer]
