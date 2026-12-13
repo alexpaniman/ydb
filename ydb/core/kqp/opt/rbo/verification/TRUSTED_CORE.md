@@ -607,9 +607,27 @@ The empty leaf still computes 0/0 under the NULL flag. Dividing a singleton
 sum by one preserves every finite value, both infinities and NaN. An
 intermediate aggregate still exports its original guarded sum and count.
 
-Otherwise the verifier enumerates constant divisors from zero through the
-independently derived count bound when that bound is at most eight. A
-partial count can represent many inputs. Larger bounds use general division.
+When a final AVG has only one possible partial after removing statically
+absent inputs, its guard selects the entire computation. If selected,
+folding the partial into an empty accumulator leaves both lanes unchanged.
+This holds for finite sums, NaN and either infinity. Otherwise the lanes
+are zero and zero. The result uses the original nullability and the NaN
+payload of 0/0. Headroom and count checks still apply.
+
+The [finalizer](rbo_verifier/aggregate.py) always uses the physical sum
+and count. It ignores the intermediate scalar payload. To share the
+small-group calculation, the intermediate state may also retain its two
+or three inputs. The finalizer reconstructs both lanes from those inputs
+and checks term equality against the actual lanes before using them.
+Sorting or compaction can discard this hint. If either check fails,
+division uses the actual sum and count. Both paths narrow to the final
+output type. The [differential tests](ut/test_encoding_strategies.py)
+compare this with the guarded fold and deliberately corrupt each lane.
+
+For a count-based calculation the verifier enumerates constant divisors
+from zero through the independently derived count bound if it is at most
+eight. A partial count can represent many inputs. Larger bounds use
+general division.
 For a positive constant divisor $d$, SMT floors $(n + \lfloor d/2\rfloor)/d$
 for either sign of $n$. This rounds to nearest with ties upward. When $d$
 is even, subtracting one exactly when $n \bmod (2d) = d/2$ selects the
@@ -1208,6 +1226,27 @@ SAT-to-UNKNOWN rules apply to standalone SMT as well.
 Do not broaden an admission gate, replace a certificate with an unchecked flag,
 erase an opaque fingerprint detail, or change a runtime/hash/solver assumption
 as an incidental file split. Such changes require a new semantic review.
+
+### Trying one row per table
+
+If the caller requests a witness and all model exclusions have been ruled
+out, one extra query can look for a small counterexample. It conjoins
+the **original mismatch** with the absence of every input slot after the
+first in each table. All declared slots, row constraints, shared choices
+and model parameters stay
+in the formula. Thus SAT with a model supplies a witness at the requested
+bound. The [solver driver](rbo_verifier/verify.py) checks it in the usual
+way. An unsuccessful search, including UNSAT, discharges no obligation.
+The normal solver still sees the entire input space.
+
+This search targets explicit arithmetic comparisons with at least four
+slots in one table and at most 256 across all tables. A bounded walk looks
+for two distinct divisions by the same constant or two symbolic divisions.
+The heuristic skips abstract mismatches, structural reductions and list
+parameters. Search and model extraction together receive at most 500 ms
+and a fifth of the remaining budget. The main deadline keeps running.
+The [protocol tests](ut/test_verify.py) include a difference that requires
+two rows, a timeout and an unresolved model exclusion.
 
 ### Null-equal join keys
 

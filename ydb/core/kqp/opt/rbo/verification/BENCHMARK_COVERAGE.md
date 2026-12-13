@@ -26,9 +26,9 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `8a944a266c7` reproduced all 886 frozen two-row
+The standalone binary at `f70ae7a0a50` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 76.09 seconds alongside other suites. Of the 886
+It took 111.25 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns. All 141 now have at least one
@@ -41,18 +41,27 @@ All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
 and 2,304 generated checks at two rows gives 13,302 verdicts. Every verdict
-field matched `7fa1e036680`. The [function checks](#checking-witnesses-across-function-interpretations)
+field matched `8a944a266c7`. The [function checks](#checking-witnesses-across-function-interpretations)
 also tested deliberately broken plans and cases where the calls can mask
 a difference. A [separate Decimal AVG check](#explicit-decimal-averages)
 measures solver performance on the original plans.
 
-All 1,897 tests across 74 modules passed with Z3 enabled and no skips.
+All 1,902 tests across 74 modules passed with Z3 enabled and no skips.
 The [test runner](README.md#develop-from-exports) used 16 groups with
-distinct CPUs. During overlapping runs a split Decimal AVG test returned
-`UNKNOWN` once. It passed five isolated runs in 0.63–0.70 seconds at its
-original two-second deadline. Launching all groups with the same affinity
-mask put them all on CPU 0 and caused further failures. The passing run
-used the original deadlines throughout.
+distinct CPUs. At `8a944a266c7` a split Decimal AVG test had returned
+`UNKNOWN` once during overlapping runs. The [split AVG comparison](#split-decimal-avg-and-small-counterexamples)
+below measures the change on the original test plans at seven bounds.
+
+For a timing comparison we assigned each frozen case to one of 36 CPUs,
+ran both standalone binaries on that CPU and alternated which went first.
+All 886 JSON verdicts matched on both binaries. Total CPU time changed
+by less than 0.1%. The speedup for split Decimal AVG applies to the
+explicit row test. All 878 proofs in this frozen run use structural rules.
+
+| Revision | Median CPU seconds | 95th percentile | Total CPU seconds |
+|---|---:|---:|---:|
+| `8a944a266c7` | 1.125 | 3.462 | 1,292.61 |
+| `f70ae7a0a50` | 1.109 | 3.533 | 1,291.52 |
 
 Of the 257 `UNKNOWN` results across all suites, 255 have replayable
 restricted proofs and two JsonValueDistinct 01 results have a
@@ -116,7 +125,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`b913934c9c9c0d19a79b12f5262ad68be534cfd892a2e1b669d2c950878ed5cb`.
+`4aa54b4906be91643c8fb5f2b1e5062da76e247aabfe0df2d3851b668a13cd18`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -967,6 +976,55 @@ Dropping a key or changing its NULL handling gave counterexamples in
 every run at both bounds. The membership expansion stops at three slots.
 An exploratory four-slot expansion usually timed out even at 30 seconds.
 The integral AVG rounding issue in TPC-DS Q17 is separate.
+
+### Split Decimal AVG and small counterexamples
+
+The [native test](native_adapter/tests/test_adapter.py)
+`test_split_decimal_avg_with_tuple_padding_and_alias` compares a direct
+Decimal AVG with a partial AVG, an alias, a NULL-padded UNION ALL and a
+final AVG. We repeated it with an extra filter `k > 10` before the
+partial aggregate. This is a deliberately broken rewrite. For example,
+the single row `k = 0, x = 99999.99` gives the original value on one
+side and NULL on the other.
+
+The standalone binaries at `8a944a266c7` and `f70ae7a0a50` checked each
+pair three times at each of seven bounds, alternating which binary ran
+first. We used `--explicit-rows`
+and a 2.5-second solver deadline. Times are median wall seconds for
+the whole command, including startup and timeouts. Successful results
+in a cell have the indicated count out of three. All other runs returned
+`UNKNOWN`. We checked every reported witness by computing the two means
+with rational arithmetic and Decimal special-value rules.
+
+| Rows | Previous proofs (s) | New proofs (s) | Previous witnesses (s) | New witnesses (s) |
+|---:|---:|---:|---:|---:|
+| 2 | 3 (1.036) | 3 (0.552) | 3 (1.308) | 3 (0.694) |
+| 3 | 3 (1.949) | 3 (0.668) | 3 (1.403) | 3 (0.888) |
+| 4 | 3 (1.515) | 3 (0.590) | 3 (1.506) | 3 (0.564) |
+| 5 | 3 (1.864) | 3 (0.661) | 3 (1.495) | 3 (0.584) |
+| 8 | 0 (2.976) | 3 (0.736) | 0 (3.001) | 3 (0.597) |
+| 9 | 0 (3.008) | 3 (1.112) | 3 (2.102) | 3 (0.626) |
+| 16 | 0 (3.022) | 3 (1.086) | 3 (1.707) | 3 (0.661) |
+
+The [single-partial calculation](rbo_verifier/aggregate.py) in `e48f077410d`
+already proved all 21 unchanged cases in a separate run. Its eight-row
+filter mutation remained unresolved even at a 15-second solver deadline.
+The [one-row search](TRUSTED_CORE.md#trying-one-row-per-table) found
+a witness at every bound, including eight.
+
+Two independent checks exercised the boundary of these optimizations.
+
+* For one to four Decimal inputs, a ground evaluator checked 187,884
+  combinations against arithmetic on exact fractions rounded to even.
+  The cases include NULL, both infinities, NaN, signed ties, an excluded
+  partial and calculation with and without the small-group hint.
+* For 84 integer division comparisons we enumerated all 781 sequences of
+  up to four integers from −2 through 2. Let `s` be the sum plus an offset
+  of −1, 0 or 1. For each divisor `d` from 2 through 8, the verifier proved
+  `floor(s/d) = floor((s+d)/d) − 1`. We also compared `floor(s/d)` with
+  `floor((s+1)/d)` on sequences of at least one, two or four rows. All 63
+  witnesses belonged to the enumerated differences, including 42 that
+  required more than one row.
 
 ### Checking the original plans with explicit rows
 

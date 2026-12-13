@@ -456,7 +456,13 @@ See the [build-side demand check](../TRUSTED_CORE.md#scalar-timing-and-complete-
 Use `--explicit-rows` on a small bound to [audit the result](../README.md#cross-check-a-structural-proof-with-z3).
 It evaluates all result slots with the captured routes and original sorts.
 Each requested bound gets a separate SMT obligation. Structural proofs,
-one-row reductions, proof reuse and witness reuse are disabled. An explicit
+one-row reductions, proof reuse and witness reuse are disabled. For some
+arithmetic comparisons the verifier can first
+[look for a small witness](../TRUSTED_CORE.md#trying-one-row-per-table)
+by requiring every slot after the first in each table to be absent.
+It checks the original formula at the requested bound, so the resulting
+counterexample still reports that bound. Failure to find a difference
+leaves the full check to run. An explicit
 request above the row construction limit returns `UNSUPPORTED`.
 The default checker reports `solver_row_bound: 1` when it can justify
 [one-row SMT](../TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit)
