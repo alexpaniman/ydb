@@ -2311,6 +2311,31 @@ expression sites. A failed contextual check yields an unsupported result.
 Only an independently interpretable boundary can supply a row-level witness
 or a nonempty-output diagnostic. [Offline join checks](native_adapter/cbo.py)
 
+### Checked DISTINCT keys
+
+A direct Unwrap can fail on a present NULL. The
+[demand check](rbo_verifier/distinct_unwrap.py) follows each checked
+output from a full scan through DISTINCT keys to a returned column.
+It allows copies, complete sorts and routes that consume all occurrences.
+Every occurrence needs a key, including rows that will be duplicates.
+A hidden checked key, filter, limit, other aggregate or non-total sibling
+expression blocks this inference. The [row evaluator](rbo_verifier/relation.py)
+includes the NULL error in the result of each task that sees it.
+
+The structural proof checks the original endpoints and the folded
+physical plan. They must all fail for the same set of stored table and
+column pairs. A NULL in any checked column makes both endpoints fail.
+Otherwise a filter testing the presence of all those columns passes
+every row. Insert that filter before each checked projection, retain
+the Unwrap, revalidate the two logical plans and compare their complete
+results. The ordinary proof now sees each Unwrap's non-NULL input.
+Together the two cases cover every legal database.
+
+The [tests](ut/test_physical_congruence.py) compare the proof to
+explicit SMT. Checking an extra column changes just the failure case.
+Changing a default changes successful values. Removing a shuffle can
+produce duplicate groups even with identical checked columns.
+
 ### One-row SMT for DISTINCT and LIMIT
 
 [The reduction](rbo_verifier/row_lifting.py) checks both plans on one
@@ -2343,6 +2368,15 @@ Conversely, agreement on all legal singletons gives equal input bags
 for the two steps and hence equal result languages. [Tests](ut/test_row_lifting.py)
 compare this argument with the full evaluator and exercise pairs that
 first disagree on two or three rows.
+
+For a physical endpoint the [stage proof](rbo_verifier/physical_congruence.py)
+first checks placement and any pushed limits at the **original** bound.
+It must reconstruct the same row-local bag shape, visible grouping
+keys and global limit. The solver then evaluates the original Initial
+and staged Final on a singleton. An undersized local cap and an
+incorrectly partitioned DISTINCT can each agree on all singleton
+inputs. The tests show the first differences with two rows and check
+that neither case uses the reduction.
 
 For a single projected pure call on an unfiltered stored column, the
 [diagnostic](rbo_verifier/row_lifting.py) traces aliases back to the

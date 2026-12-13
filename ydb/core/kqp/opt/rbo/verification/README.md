@@ -169,6 +169,16 @@ python3 -m native_adapter verify before.json after.json --observation initial.js
   --emit-smt check.smt2
 ```
 
+To audit a physical rewrite, pass the Initial and routed Final archives
+or the complete capture. Both commands keep the actual two-task routing.
+
+```bash
+"$v/bin/kqp_rbo_verify" --native-endpoint initial.json final.json \
+  --explicit-rows --rows 2 --solver /path/to/z3 --timeout-ms 60000
+"$v/bin/kqp_rbo_verify" --native-endpoint --capture attempt.json \
+  --explicit-rows --row-bounds 1 2 --solver /path/to/z3 --timeout-ms 60000
+```
+
 Look for `"explicit_rows": true` and, on success, `"proof_method": "smt"`.
 This mode evaluates both original plans, including their sorts, without
 the structural proof or a reduced row bound. It can expose a mistake in

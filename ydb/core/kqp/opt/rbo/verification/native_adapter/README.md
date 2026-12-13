@@ -432,6 +432,17 @@ with up to two rows per table, retaining every input restriction.
 Only a concrete counterexample carries over to the requested bound.
 See the [build-side demand check](../TRUSTED_CORE.md#scalar-timing-and-complete-results).
 
+Use `--explicit-rows` on a small bound to [audit the result](../README.md#cross-check-a-structural-proof-with-z3).
+It evaluates all result slots with the captured routes and original sorts.
+Each requested bound gets a separate SMT obligation. Structural proofs,
+one-row reductions, proof reuse and witness reuse are disabled. An explicit
+request above the row construction limit returns `UNSUPPORTED`.
+The default checker reports `solver_row_bound: 1` when it can justify
+[one-row SMT](../TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit)
+for an entire bag, including a supported physical DISTINCT and LIMIT.
+For opaque calls, `equivalence_condition` can name the function results
+that still need comparison if the solver returns `UNKNOWN`.
+
 ```bash
 python3 -m native_adapter verify before.json after.json --observation initial.json \
   --row-bounds 2 1000000 1000000000000000000 --solver /path/to/z3
