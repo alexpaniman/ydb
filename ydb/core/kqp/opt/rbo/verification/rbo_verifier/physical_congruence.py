@@ -8,6 +8,7 @@ from .analysis import ValidatedPlan, _order_insensitive_limits, _project_effects
 from .bounds import table_rows
 from .subquery_congruence import subquery_observation
 from .subquery_rules import simplify_probe_inputs
+from .distinct_unwrap import common_success
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
@@ -1657,6 +1658,13 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact
                                 initial_group_limit=initial_group_limit, exact_avg_inputs=exact_avg_inputs, exact_moment_inputs=exact_moment_inputs)
     if proved is None and _returned_scalar(before, candidate, schemas, row_bound):
         proved = "bag"
+    if proved is None and (success := common_success(before.snapshot, after.snapshot, candidate)):
+        try:
+            success_schemas = tuple(ValidatedPlan(s).schemas for s in success)
+        except SnapshotError:
+            return False
+        proved = proven_observation(*success, before_evaluation=True, row_bound=row_bound,
+                                    schemas=success_schemas, preserve_scan_order=False)
     if proved is None and before.snapshot.plan.subplans and _membership_scalars(before, after, candidate, schemas, row_bound):
         proved = "bag"
     if proved is None and before.snapshot.plan.subplans:

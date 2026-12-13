@@ -218,6 +218,36 @@ def staged_distinct_average(grouped, argument_type):
     return before, replace(split, plan=replace(split.plan, nodes=nodes), stage_graph=StageGraph("root", stages, edges))
 
 
+def distinct_unwrap_pair(*, second=False, fallback=0, mapped=False):
+    """Deduplicate a checked column and a nullable payload, optionally checking both."""
+    table = Table("T", (Column("a", "Int64", True), Column("b", "Int64", True)), ())
+    scan = Scan("read", "T", (ScanColumn("a", "x"), ScanColumn("b", "y")), None, None, storage="column")
+
+    def unwrap(name, source):
+        return Projection(name, Expr("column", column=source), error_on_null=True, require_total=True)
+
+    otherwise = Expr("literal", result_type="Int64", nullable=False, value=fallback)
+    args = Expr("column", column="y"), Expr("bound", depth=0), otherwise
+    payload = unwrap("v", "y") if second else Projection(
+        "v", Expr("if_present", args, result_type="Int64", nullable=False))
+    checked = Project("keys", scan.id, (unwrap("k", "x"), payload), False)
+    traits = tuple(AggregateTrait(k, "distinct", k + "1", "Int64", False, False, False) for k in ("k", "v"))
+    logical = Aggregate("groups", checked.id, ("k", "v"), traits, "undefined", True)
+    before = Snapshot((table,), Plan((scan, checked, logical), logical.id, ("k1", "v1"), ()))
+    partial = replace(logical, id="partial", phase="intermediate",
+                      aggregates=tuple(replace(t, output=t.input + "0") for t in traits))
+    final = replace(logical, input=partial.id, phase="final", keys=("k0", "v0"),
+                    aggregates=tuple(replace(t, input=t.input + "0") for t in traits))
+    stages = (stage("src", [scan.id, checked.id, partial.id], storage="column"),
+              stage("out", [final.id], [partial.id]))
+    edge = StageEdge("route", "src", "out", 0, 0, 0, "hash_shuffle", ("k0",), "HashV2")
+    if mapped:
+        edge = replace(edge, kind="map", keys=(), hash_function=None)
+    after = replace(before, plan=replace(before.plan, nodes=(scan, checked, partial, final)),
+                    stage_graph=StageGraph("out", stages, (edge,)))
+    return before, after
+
+
 @unittest.skipUnless(SOLVER, "requires Z3")
 class EndpointCongruenceTest(unittest.TestCase):
     def test_checked_range_counts_null_groups_and_preserves_errors(self):
@@ -771,6 +801,36 @@ class EndpointCongruenceTest(unittest.TestCase):
             problem.witness["L"]
         with self.assertRaisesRegex(verify.VerificationError, "row construction audit bound"):
             verify.build_problem(before, after, 1_000_000)
+
+    def test_returned_distinct_keys_compare_both_unwrap_failure_and_success(self):
+        before, after = distinct_unwrap_pair()
+        self.compare((before, after), "VERIFIED_BOUNDED", proved=True)
+        self.assertTrue(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18))
+        both = distinct_unwrap_pair(second=True)
+        self.compare(both, "VERIFIED_BOUNDED", proved=True)
+        # One more checked column changes only failures. One changed default
+        # instead preserves all failures and changes a successful result.
+        self.compare((before, both[1]), "COUNTEREXAMPLE", proved=False)
+        self.compare((before, distinct_unwrap_pair(fallback=1)[1]), "COUNTEREXAMPLE", proved=False)
+        # A map can leave equal occurrences on separate tasks.
+        self.compare(distinct_unwrap_pair(mapped=True), "COUNTEREXAMPLE", proved=False)
+
+    def test_unwrap_demand_requires_a_returned_distinct_key_and_complete_drain(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.distinct_unwrap import demanded_keys
+
+        before, _ = distinct_unwrap_pair()
+        logical = before.plan.nodes[-1]
+        hidden = replace(before, plan=replace(before.plan, output=("v1",)))
+        one = Expr("literal", value=1, result_type="Uint64", nullable=False)
+        limit = Limit("take", logical.id, one, None, "undefined")
+        take = replace(before, plan=replace(before.plan, nodes=(*before.plan.nodes, limit), root=limit.id))
+        keep = Filter("keep", logical.id, Expr("literal", value=True, result_type="Bool", nullable=False))
+        filtered = replace(before, plan=replace(before.plan, nodes=(*before.plan.nodes, keep), root=keep.id))
+        for s in (hidden, take, filtered):
+            ValidatedPlan(s)
+            self.assertIsNone(demanded_keys(s, s.plan.node_map()))
+            result = verify.solve(verify.build_logical_kernel_problem_for_tests(s, s, 1, 4000), SOLVER, 1, 4000)
+            self.assertEqual(result.status, "UNKNOWN")
 
     def test_distinct_across_map_needs_ownership_of_nullable_key(self):
         base = _snapshot()
