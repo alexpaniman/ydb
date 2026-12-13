@@ -1525,8 +1525,11 @@ every possible result, including overflow.
 For Q17 the report also contains `schedule_independent_projection`.
 It proves that the item ID, description, state and three counts agree
 together, including which groups reach the output. The zero-based
-positions are `[0, 1, 2, 3, 7, 11]`. This claim holds without the
-matching-schedule premise. The nine averages, sample deviations and
+positions are `[0, 1, 2, 3, 7, 11]`. This claim holds at both two and
+10¹⁸ rows per table without the matching-schedule premise.
+The [projection check](../TRUSTED_CORE.md#outputs-independent-of-rounding)
+keeps those counts even when the join could supply 2⁶⁴ contributors to
+an average. The nine averages, sample deviations and
 coefficients of variation still need it. Always check the top-level
 verdict for the complete result.
 
