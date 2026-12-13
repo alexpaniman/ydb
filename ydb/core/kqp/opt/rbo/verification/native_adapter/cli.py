@@ -10,6 +10,12 @@ from .archive import AdapterError, MAX_BYTES, load_archive, require
 from .lower import Lowerer, SCOPE, lower
 
 
+INPUT_CHECKS = (
+    "verify-group-bound", "verify-scalar-lookups", "verify-avg-inputs",
+    "verify-moment-inputs", "verify-concat-inputs", "verify-reduction-schedules",
+)
+
+
 def load_for_verification(path, *, endpoint=False, observation=False, allow_native_context=False, assumed_udfs=None,
                           window_program=False):
     from rbo_verifier.ir import SnapshotError
@@ -62,8 +68,7 @@ def archive_digest(path):
 
 def main(arguments=None):
     arguments = list(sys.argv[1:] if arguments is None else arguments)
-    if arguments and arguments[0] in {"verify-group-bound", "verify-scalar-lookups", "verify-avg-inputs",
-                                     "verify-moment-inputs", "verify-concat-inputs", "verify-reduction-schedules"}:
+    if arguments and arguments[0] in INPUT_CHECKS:
         from functools import partial
         from .endpoints import check_input_condition
         return check_input_condition(arguments[1:], partial(load_for_verification, endpoint=True), arguments[0], load_for_verification)
