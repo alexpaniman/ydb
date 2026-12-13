@@ -668,7 +668,7 @@ cannot identify which intermediate rewrite caused the difference.
 
 ### Additional physical endpoints
 
-The Initial-to-Final audit at `3b50a6245b3` used the standalone verifier,
+The Initial-to-Final audit at `8580a375b15` used the standalone verifier,
 Z3 4.16.0 and two modeled tasks. These comparisons are separate from
 the frozen rule and benchmark counts. Each row bound ran independently.
 
@@ -676,8 +676,26 @@ the frozen rule and benchmark counts. Each row bound ran independently.
 |---|---:|---:|---:|---:|---:|
 | Generated scalar lookups | 2 | 288 | 96 | 0 | 0 |
 | Generated scalar lookups | 10¹⁸ | 288 | 96 | 0 | 0 |
-| Four additional suites | 2 | 207 | 4 | 2 | 0 |
-| Four additional suites | 10¹⁸ | 197 | 4 | 10 | 2 |
+| Four additional suites | 2 | 208 | 4 | 1 | 0 |
+| Four additional suites | 10¹⁸ | 198 | 4 | 11 | 0 |
+
+The [explicit two-row audit](README.md#cross-check-a-structural-proof-with-z3)
+used the same archive digests and checked all 597 endpoints. With a
+10-second solver budget, it confirmed 456 proofs and reproduced all
+100 counterexamples. Retrying all 38 deadline failures with 60 seconds
+added 13 proofs. There were no conflicting verdicts.
+
+| Input set | Matching proofs | Matching counterexamples | Inconclusive cross-checks |
+|---|---:|---:|---:|
+| Generated scalar lookups | 288 | 96 | 0 |
+| Four additional suites | 181 | 4 | 28 |
+
+Of the 28 inconclusive explicit checks, 24 reached the solver deadline.
+Aggregation 06, 69 and 70 needed the structural argument for integral
+reductions because the direct binary64 model admits more schedules.
+JsonValueDistinct 01 remained unknown in both modes. The two paths
+share the adapter, type checks and scalar model. A matching two-row
+check provides no independent evidence for larger inputs.
 
 All 384 scalar queries come from the `scalar` family of
 [generate_rules.py](tools/generate_rules.py). The exporter SHA-256 was
@@ -726,9 +744,20 @@ At two rows, `--max-key-rows /Root/t2:b=1` proved 67 through 69.
 At 10¹⁸ this restriction proved 67 and 69. The grouped version still
 exceeded the construction limit.
 
-All 207 proofs in the two-row replay used physical plan congruence.
-Aggregation 63 can unwrap a NULL. JsonValueDistinct 01 needs exact
-replay with a storage accessor. Both remain unknown at two rows.
+All 208 proofs in the two-row replay used physical plan congruence.
+Aggregation 63 now proves at both bounds. Both plans must evaluate
+the [same checked DISTINCT key](TRUSTED_CORE.md#checked-distinct-keys).
+The explicit SMT model confirmed the result at one and two rows.
+
+The sole two-row unknown is JsonValueDistinct 01. At both bounds the
+[one-row proof](TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit)
+reports the exact function equality needed for the plan comparison.
+Across 12 paths the standalone endpoint checker identified that
+condition on 24 pairs with matching path arguments and withheld it
+on all 24 pairs with different paths. The original two-row model
+also returned UNKNOWN in all 24 two-row cases. The native accessor
+replay reproduced the [numeric collision](FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns)
+on all 12 paths.
 
 Nine queries that required explicit SMT at two rows on `7cd4cbfd417`
 now prove structurally at both bounds. The table lists the additional
@@ -743,13 +772,13 @@ checks that let the verifier compare those plans.
 | Decorrelation 65 | Bound the scalar inside IN to at most one row per tuple. |
 | SubqueryInProjection 10 | Per-shard limits preserve the count of a gathered prefix. |
 
-The 12 remaining cases at 10¹⁸ are as follows.
+The 11 remaining cases at 10¹⁸ are as follows.
 
 | Verdict | Cases | Reason |
 |---|---|---|
 | Unknown | Aggregation 05, 06, 10, 29, 30, 62, 69, 70, 71 | Integral reductions may round differently across tasks. |
 | Unknown | Aggregation 07 | [Shared visit order for SOME](TRUSTED_CORE.md). A two-row table cap suffices. |
-| Unsupported | Aggregation 63, JsonValueDistinct 01 | Both explicit models exceed the row construction limit. |
+| Unknown | JsonValueDistinct 01 | The capture leaves the JSON storage accessor unspecified. |
 
 ## V2.1 verifier results
 

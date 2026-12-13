@@ -220,13 +220,19 @@ search establishes agreement only on those inputs. The overall verdict
 remains `UNKNOWN`. Standalone `SAT` of the raw disjunction does not identify
 which disjunct fired and cannot establish a counterexample.
 
-For a checked String `Unwrap` projection marked `require_total`, the exclusion
+For a checked `Unwrap` projection marked `require_total`, the default exclusion
 is an enabled, successful input execution containing a present row whose source
 column is NULL. It is observed at the actual Project input, including stage-edge
 overrides, and existentially binds all carried choices. Discharging it makes
 eager evaluation harmless regardless of downstream demand. The unmarked form
 retains its existing physical-storage and result-root/private-keyed-LeftSemi
 error-demand contract. Neither form is admitted inside a relational subplan.
+
+If a complete scan must evaluate every checked column as a returned
+[DISTINCT key](../TRUSTED_CORE.md#checked-distinct-keys), the NULL failure
+is observable directly. The row evaluator compares those errors. A
+structural proof must establish equal failure sets as well as equality
+of all successful results. No input is assumed to be free of NULLs.
 
 A projection marked `require_at_most_one` carries the name of a physical,
 non-null `Uint64` input column. Its value is a direct physical input column.
