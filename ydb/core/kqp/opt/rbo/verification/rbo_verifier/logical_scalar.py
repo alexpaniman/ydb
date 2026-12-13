@@ -32,10 +32,13 @@ def _bag_input(node: PlanNode) -> str | None:
     return None
 
 
+def _plain_value(c: Projection) -> bool:
+    return (c.expression.kind in {"column", "literal"} and not c.error_on_null
+            and not c.require_total and c.require_at_most_one is None)
+
+
 def _plain_projection(node: PlanNode) -> bool:
-    return isinstance(node, Project) and not node.logical_window and all(
-        c.expression.kind in {"column", "literal"} and not c.error_on_null
-        and not c.require_total and c.require_at_most_one is None for c in node.columns)
+    return isinstance(node, Project) and not node.logical_window and all(map(_plain_value, node.columns))
 
 
 def unordered_inputs(validated: ValidatedPlan) -> ValidatedPlan:
@@ -71,8 +74,9 @@ def unordered_inputs(validated: ValidatedPlan) -> ValidatedPlan:
 def result_source(nodes, plan, *, through_computed=False):
     """Trace visible copies to the operator that supplies every result row.
 
-    The evaluator can look through a computed map for an earlier filter
-    that must run. It cannot infer that the map reads a particular field.
+    In demand analysis, a computed sibling cannot hide a direct copy.
+    Never infer a read from an argument inside a computed expression.
+    Structural comparison still stops at the entire computed map.
     """
     node = nodes[plan.root]
     visible = set(plan.output)
@@ -80,13 +84,10 @@ def result_source(nodes, plan, *, through_computed=False):
     while ((isinstance(node, Project) and not node.logical_window)
            or (isinstance(node, Sort) and node.limit is None)):
         if isinstance(node, Project):
-            if _plain_projection(node):
-                visible = {c.expression.column for c in node.columns
-                           if c.output in visible and c.expression.kind == "column"}
-            elif through_computed:
-                visible.clear()
-            else:
+            if not through_computed and not _plain_projection(node):
                 break
+            visible = {c.expression.column for c in node.columns
+                       if c.output in visible and _plain_value(c) and c.expression.kind == "column"}
             consumer = node.id
         node = nodes[node.input]
     return node, visible, consumer
