@@ -16,6 +16,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     UnionInput, UniqueKey, parse_snapshot,
 )
 from .test_join import SOLVER, _snapshot
+from .test_logical_congruence import split_distinct_pair
 from .test_verify import aggregate_stage_snapshot, passive_double_snapshot, passthrough_stage_snapshot
 from .test_window_rank import _snapshot as rank_spec, _staged_snapshot as staged_rank_spec
 from .test_window_sum import _snapshot as window_sum_spec
@@ -167,6 +168,27 @@ def split_scalar_pair(table):
     edges = tuple(StageEdge(table + str(i), a, b, 0, 0, k, "union_all", parallel=False) for i, (a, b, k) in enumerate(routing))
     plan = replace(before.plan, nodes=(scan, partial, x, copy, other, y, union, end))
     return before, replace(before, plan=plan, stage_graph=StageGraph(end.id, stages, edges))
+
+
+def staged_distinct_average(grouped, argument_type):
+    """Split the DISTINCT key reduction across tasks, then gather both partials."""
+    before, split = split_distinct_pair(grouped, distinct="avg", argument_type=argument_type)
+    scan, a, b, pairs, left, right, *tail = split.plan.nodes
+    scan = replace(scan, storage="column")
+    copy = replace(scan, id="copy")
+    local = replace(pairs, id="local", phase="intermediate")
+    pairs = replace(pairs, input=local.id, phase="final")
+    nodes = (scan, a, local, pairs, left, copy, replace(b, input=copy.id), right, *tail)
+    x, y, *root = tail
+    stages = (stage("keys", [scan.id, a.id, local.id], storage="column"),
+              stage("avg", [pairs.id, left.id], [local.id]),
+              stage("sum", [copy.id, b.id, right.id], storage="column"),
+              stage("x", [x.id], [left.id]), stage("y", [y.id], [right.id]),
+              stage("root", [n.id for n in root], [x.id, y.id]))
+    routes = (("keys", "avg", 0), ("avg", "x", 0), ("sum", "y", 0), ("x", "root", 0), ("y", "root", 1))
+    edges = tuple(StageEdge(f"edge{i}", src, dst, 0, 0, pos, "union_all", parallel=False)
+                  for i, (src, dst, pos) in enumerate(routes))
+    return before, replace(split, plan=replace(split.plan, nodes=nodes), stage_graph=StageGraph("root", stages, edges))
 
 
 @unittest.skipUnless(SOLVER, "requires Z3")
@@ -1156,6 +1178,28 @@ class EndpointCongruenceTest(unittest.TestCase):
             mutant = replace(after, plan=replace(plan, nodes=tuple(changed if n.id == changed.id else n for n in plan.nodes)))
             self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(mutant), 2))
         self.compare((before, mutant), "COUNTEREXAMPLE", proved=False)
+
+    def test_padded_distinct_average_rechecks_arithmetic_after_routing(self):
+        for grouped in (False, True):
+            with self.subTest(grouped=grouped):
+                before, after = staged_distinct_average(grouped, "Int64")
+                pair = ValidatedPlan(before), ValidatedPlan(after)
+                self.assertTrue(physical_congruence.proves_endpoint(*pair, 2))
+                self.assertFalse(physical_congruence.proves_endpoint(*pair, 3))
+                report, = bundle.verify_average_inputs([(before, after)], 10**18)
+                self.assertTrue(report["proved"])
+                self.assertTrue(report["initial_average_inputs"][0]["distinct"])
+                scan, group = before.plan.nodes
+                avg, total = group.aggregates
+                ordinary = replace(group, aggregates=(replace(avg, distinct=False), total))
+                mutant = replace(before, plan=replace(before.plan, nodes=(scan, ordinary)))
+                self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(mutant), pair[1], 10**18,
+                                                                     exact_avg_inputs=True))
+
+    def test_padded_decimal_average_requires_accumulator_headroom(self):
+        for dtype, safe in (("Decimal(12,2)", True), ("Decimal(30,2)", False)):
+            endpoints = map(ValidatedPlan, staged_distinct_average(False, dtype))
+            self.assertEqual(physical_congruence.proves_endpoint(*endpoints, 10**18), safe)
 
     def test_padded_nullable_sum_preserves_an_all_null_group(self):
         before, after = self.padded_lanes(AggregateTrait("v", "sum", "m", "Int64", True, False, False))
