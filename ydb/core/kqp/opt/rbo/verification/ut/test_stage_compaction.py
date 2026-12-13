@@ -1,5 +1,5 @@
 import unittest
-from itertools import product
+from itertools import permutations, product
 from unittest.mock import patch
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
@@ -10,6 +10,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column,
+    Expr,
     SortOrder,
     StageEdge,
     parse_snapshot,
@@ -25,6 +26,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
     Relation,
     RelationFamily,
     Row,
+    limit_family,
     single,
     sort_family,
 )
@@ -1309,6 +1311,37 @@ class DerivedUniqueStageGraphTest(unittest.TestCase):
                         )
                         self.assertEqual(dict(outcome.decisions)["producer"], index)
                         self.assertEqual(outcome.choices, (choice,))
+
+    def test_terminal_sort_can_choose_each_peer_prefix_after_any_gather(self):
+        # A join can visit a different payload first or send it to a
+        # different task. Compare the staged sort to the two possible
+        # peer orders, including a cut in the middle of the tied group.
+        columns = (Column("k", "Int64", True), Column("v", "Int64", False))
+        edge = StageEdge("gather", "join", "sort", 0, 0, 0, "union_all")
+        evaluator = object.__new__(stages.Evaluator)
+
+        def part(items):
+            return single(Relation(columns, tuple(Row(smt.TRUE, {
+                "k": Value("Int64", smt.TRUE if k is None else smt.FALSE, smt.int_value(k or 0)),
+                "v": Value("Int64", smt.FALSE, smt.int_value(v)),
+            }) for k, v in items)))
+
+        for key in (None, 1):
+            a, b, c = (key, 7), (key, 8), (2, 9)
+            for ascending in (False, True):
+                order = (SortOrder("k", ascending, ascending),)
+                expected = {(a, b, c), (b, a, c)} if ascending else {(c, a, b), (c, b, a)}
+                for rows in permutations((a, b, c)):
+                    for cut in range(4):
+                        parts = stages.Partitions((part(rows[:cut]), part(rows[cut:])))
+                        gathered, = evaluator._connect(edge, parts, 1, 0).relations
+                        script = smt.Script()
+                        ordered = sort_family(gathered, order, script, "sort")
+                        self.assertEqual(_family_sequences(ordered, {}, None), expected)
+                        for k in (1, 2):
+                            cap = Expr("literal", result_type="Uint64", nullable=False, value=k)
+                            top = limit_family(ordered, cap, None, script, "top")
+                            self.assertEqual(_family_sequences(top, {}, None), {r[:k] for r in expected})
 
     def test_gather_drops_task_local_key_when_cross_task_duplicates_are_possible(self):
         columns = (Column("k", "Int64", True),)

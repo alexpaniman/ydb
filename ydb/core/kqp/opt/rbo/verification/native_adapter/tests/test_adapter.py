@@ -2635,6 +2635,12 @@ class SolverTest(unittest.TestCase):
             lower(f.raw)
         join["fields"]["keys"][0]["equal_nulls"] = False
         sort["fields"]["order"] = order[:1]
+        # A visible sort key admits the full language of peer orders.
+        # When it is hidden the independent uniqueness test still applies.
+        lower(f.raw)
+        outputs = f.raw["operators"][0]["fields"]
+        key, value = outputs["columns"]
+        outputs["columns"] = [value]
         with self.assertRaisesRegex(AdapterError, "visible result"):
             lower(f.raw)
         table = f.raw["catalog"]["tables"][0]
@@ -2642,6 +2648,7 @@ class SolverTest(unittest.TestCase):
         lower(f.raw)
         table["unique_keys"] = [{"columns": ["x"], "nulls_distinct": True}]
         sort["fields"]["order"] = order[1:]
+        outputs["columns"] = [key]
         with self.assertRaisesRegex(AdapterError, "visible result"):
             lower(f.raw)
         table["unique_keys"][0]["nulls_distinct"] = False
@@ -2758,10 +2765,28 @@ class SolverTest(unittest.TestCase):
         join.update(complete=False, physical_properties_present=True, unstaged_properties={"join_algo": 3})
         return before, f, order
 
-    def test_unstaged_join_rechecks_ties_at_each_bound_and_each_endpoint(self):
+    def test_unstaged_join_preserves_all_visible_peer_choices(self):
         for limited in (False, True):
             with self.subTest(limited=limited):
                 before, after, order = self.sorted_join(limited=limited)
+                for left, right in ((before, after.raw), (after.raw, before)):
+                    verdict = self.check_native_pair(before, left, right, "--rows", str(10**18))
+                    self.assertEqual(verdict["status"], "VERIFIED_BOUNDED")
+                    self.assertEqual(verdict["observation_kind"], "sequence")
+                    explicit = self.check_native_pair(before, left, right, "--rows", "2", "--explicit-rows")
+                    self.assertEqual(explicit["status"], "VERIFIED_BOUNDED")
+                    self.assertEqual(explicit["proof_method"], "smt")
+                order[0].update(ascending=False, nulls_first=False)
+                for extra in ((), ("--explicit-rows",)):
+                    changed = self.check_native_pair(before, before, after.raw, "--rows", "2", *extra)
+                    self.assertEqual(changed["status"], "COUNTEREXAMPLE")
+
+    def test_unstaged_join_rechecks_hidden_ties_at_each_bound_and_each_endpoint(self):
+        for limited in (False, True):
+            with self.subTest(limited=limited):
+                before, after, order = self.sorted_join(limited=limited)
+                for raw in (before, after.raw):
+                    raw["operators"][0]["fields"]["columns"].pop(0)
 
                 def check(*extra):
                     return self.check_native_pair(before, before, after.raw, *extra)
@@ -2913,7 +2938,8 @@ class SolverTest(unittest.TestCase):
         f.raw["logical_complete"] = False
         f.wrap("Sort", scope, {"phase": "Undefined", "order": [{"column": "0", "ascending": True, "nulls_first": True}]},
                [{"role": "limit", "root": None}])
-        f.raw["operators"][0]["fields"]["columns"][1]["id"] = "2"
+        outputs = f.raw["operators"][0]["fields"]
+        outputs["columns"] = [{"id": "2", "label_hex": hx("k")}]
         lower(f.raw)
         # Two equal right.x values can join to one left row and expose two
         # different right.k values within a terminal sort tie.
@@ -2923,7 +2949,7 @@ class SolverTest(unittest.TestCase):
         # A many-to-many self-join can repeat each input key, but not a pair
         # of input keys. Keep different payloads visible inside potential ties.
         fields["keys"][0]["left"] = "1"
-        f.raw["operators"][0]["fields"]["columns"] = [{"id": k, "label_hex": hx(k)} for k in scope]
+        outputs["columns"] = [{"id": k, "label_hex": hx(k)} for k in ("1", "3")]
         order = f.raw["operators"][-1]["fields"]["order"]
         order.append({"column": "2", "ascending": True, "nulls_first": True})
         lower(f.raw)
