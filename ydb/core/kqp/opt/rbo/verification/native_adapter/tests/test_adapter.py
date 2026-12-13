@@ -1739,12 +1739,16 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(output.read_bytes(), previous)
 
 
+def solve_pair(before, after):
+    initial, final = parse_snapshot(lower(before)), parse_snapshot(lower(after))
+    problem = build_transformation_pair_problem(initial, final, 2, 2000, observation_snapshot=initial)
+    return solve(problem, SOLVER, 2, 2000)
+
+
 @unittest.skipUnless(SOLVER, "set RBO_Z3 to an existing executable; no native build is needed")
 class SolverTest(unittest.TestCase):
     def verdict(self, before, after):
-        initial, final = parse_snapshot(lower(before)), parse_snapshot(lower(after))
-        problem = build_transformation_pair_problem(initial, final, 2, 2000, observation_snapshot=initial)
-        return solve(problem, SOLVER, 2, 2000).status
+        return solve_pair(before, after).status
 
     def test_terminal_observation_keeps_direction_selection_and_endpoint_checks(self):
         original = Fixture(nullable=True)
@@ -2045,7 +2049,10 @@ class SolverTest(unittest.TestCase):
                           data_type("Bool", True))
         f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(substring, data_type("Bool", True))
         self.assertEqual(self.verdict(f.raw, f.raw), "VERIFIED_BOUNDED")
-        self.assertEqual(self.verdict(f.drop_filter(), f.raw), "UNKNOWN")
+        # A NULL input cannot pass this filter for any substring function.
+        result = solve_pair(f.drop_filter(), f.raw)
+        self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "function_independent"))
+        self.assertIn(None, [row["x"] for row in result.witness["T"]])
 
     def test_nullable_parsed_dates_with_total_fallback_and_static_membership(self):
         f = Fixture(nullable=True)

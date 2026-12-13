@@ -1420,6 +1420,10 @@ class Script:
         self._string_atom_values[id(result)] = value
         return result
 
+    def literal_atoms(self) -> Iterator[tuple[str, Term]]:
+        """Only actual string constants have fixed bytes in every order model."""
+        return iter(self._string_literals.items())
+
     def known_string_atom_equality(
         self,
         left: Term,

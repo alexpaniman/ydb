@@ -271,7 +271,9 @@ class UdfTest(unittest.TestCase):
         before = deepcopy(f.raw)
         f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(valid, u.annotation("Bool"))
         self.assertEqual(fixtures.SolverTest.verdict(self, before, f.raw), "VERIFIED_BOUNDED")
-        self.assertEqual(fixtures.SolverTest.verdict(self, before, f.drop_filter()), "UNKNOWN")
+        result = fixtures.solve_pair(before, f.drop_filter())
+        self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "function_independent"))
+        self.assertIn(None, [row["x"] for row in result.witness["T"]])
 
     def test_storage_cell_limit_controls_reachability_of_concat_overflow(self):
         f = fixtures.Fixture()
