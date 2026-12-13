@@ -18,6 +18,30 @@ SOLVER = os.environ.get("RBO_Z3")
 PROVENANCE = {"export_kind": "synthetic", "description": "illustrative rule events"}
 
 
+class DecimalSumInputTest(unittest.TestCase):
+    def test_outer_side_controls_and_shared_reductions(self):
+        from tools.regression_inputs import prepare
+
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            prepare(path, "decimal-sums")
+            inputs = read_json(path / "inputs.json")
+            self.assertEqual(len(inputs), 15)
+            for name, metadata in inputs.items():
+                self.assertEqual(metadata["sha256"], digest(path / "queries" / name))
+
+            def query(family, number):
+                return (path / "queries" / f"Generated{family}Sum-{number:02}.sql").read_text()
+
+            self.assertIn("AS a LEFT JOIN `/Root/b`", query("Outer", 1))
+            self.assertIn("AS b LEFT JOIN `/Root/a`", query("Outer", 3))
+            self.assertIn("AS b RIGHT JOIN `/Root/a`", query("Outer", 7))
+            self.assertIn("AS b FULL JOIN `/Root/a`", query("Outer", 11))
+            self.assertEqual(query("Shared", 2).count("SUM(v)"), 1)
+            self.assertEqual(query("Shared", 2).count("FROM $s"), 2)
+            self.assertEqual(query("Shared", 3).count("SUM(v)"), 2)
+
+
 class SetOperationInputTest(unittest.TestCase):
     def test_literal_and_concatenated_queries_keep_sql_operators(self):
         from tools.regression_inputs import set_operation_examples

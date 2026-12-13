@@ -97,6 +97,47 @@ for every parameter. For a negative control keep the Initial archive
 from case 05 and use the Final archive from case 06, which includes
 both endpoints. One row with `k = $p` distinguishes the plans.
 
+### Check Decimal sums across joins
+
+Use `decimal-sums` in the [preparation loop](#prepare-a-rule-corpus-once).
+The 15 generated queries include a cross product worth +1 per pair and
+a separate input worth −1 per row. Case 02 returns the same SUM twice.
+Case 03 computes the SUM separately in each arm of a UNION ALL.
+Compare their Initial plans with the first plan's output contract.
+
+```bash
+history="$work/captures/decimal-sums/history"
+shared="$history/GeneratedSharedSum-02.sql/native-structure-0.json"
+copied="$history/GeneratedSharedSum-03.sql/native-structure-0.json"
+"$v/bin/kqp_rbo_verify" --native "$shared" "$copied" --observation "$shared" \
+  --solver "$solver" --rows 1000000000000000000 --table-rows /Root/c=1 \
+  --table-rows /Root/b=100000000000000000
+```
+
+Expect `UNKNOWN` and a proof at a smaller bound. The product can supply
+exactly 10³⁵ positive terms. Adding −1 last can leave positive infinity.
+Adding it before the last +1 leaves a finite sum. These orders explain
+the [arithmetic restriction](../native_adapter/README.md#bounding-decimal-sums-across-joins).
+Proving a plan difference would also require evidence about which orders
+each plan permits. Change the cap on `/Root/b` to `99999999999999999`
+and the original comparison proves.
+
+For a two-row control compare the Initial plan of `GeneratedOuterSum-01`
+with cases 07 and 03. Case 07 swaps LEFT to RIGHT while exchanging inputs.
+Case 03 exchanges only the inputs, so unmatched rows can change the sum.
+
+```bash
+before="$history/GeneratedOuterSum-01.sql/native-structure-0.json"
+for id in 07 03; do
+  after="$history/GeneratedOuterSum-$id.sql/native-structure-0.json"
+  "$v/bin/kqp_rbo_verify" --native "$before" "$after" --observation "$before" \
+    --solver "$solver" --rows 2 --explicit-rows
+done
+```
+
+The second check should return a counterexample. Both checks use Z3
+on the saved plans with structural shortcuts disabled.
+
 ### Check Decimal joins
 
 Use `decimal-joins` as the suite in the [preparation loop](#prepare-a-rule-corpus-once).

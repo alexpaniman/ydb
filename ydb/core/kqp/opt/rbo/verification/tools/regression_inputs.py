@@ -144,6 +144,29 @@ def decimal_join_examples(source):
     return schema, queries
 
 
+def decimal_sum_examples():
+    """Compare preserved sides and copying a shared mixed-sign Decimal SUM."""
+    tables = [f"CREATE TABLE `/Root/{name}` (id Int64 NOT NULL, k Int64, v Decimal(34, 0), "
+              "PRIMARY KEY(id)) WITH (Store = COLUMN);" for name in ("a", "b", "c")]
+    prefix = "PRAGMA ydb.CostBasedOptimizationLevel='0';\nPRAGMA ydb.HashJoinMode='grace';\n"
+    a, b = "`/Root/a` AS a", "`/Root/b` AS b"
+    joins = [
+        prefix + f"SELECT {result} FROM {left} {kind} JOIN {right} ON a.k = b.k;"
+        for kind in ("LEFT", "RIGHT", "FULL")
+        for left, right in ((a, b), (b, a))
+        for result in ("SUM(a.v) AS x", "a.v AS x, b.v AS y")
+    ]
+    terms = (f"SELECT CAST(1 AS Decimal(35,0)) AS v FROM {a} CROSS JOIN {b} "
+             "UNION ALL SELECT CAST(-1 AS Decimal(35,0)) AS v FROM `/Root/c`")
+    reduction = f"SELECT SUM(v) AS x FROM ({terms})"
+    shared = [
+        prefix + reduction + ";",
+        prefix + f"$s = ({reduction});\nSELECT x FROM $s UNION ALL SELECT x FROM $s;",
+        prefix + f"{reduction} UNION ALL {reduction};",
+    ]
+    return tables, joins, shared
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -176,6 +199,12 @@ def prepare(directory, suite="subqueries"):
         table, examples = decimal_range_examples(path.read_text(), column_store=suite == "decimal-ranges-column")
         add("DecimalRange", path, examples)
         return finish([table])
+
+    if suite == "decimal-sums":
+        schema, joins, shared = decimal_sum_examples()
+        add("GeneratedOuterSum", None, joins)
+        add("GeneratedSharedSum", None, shared)
+        return finish(schema)
 
     if suite == "decimal-joins":
         path = RBO / "kqp_rbo_decimal_join_ut.cpp"
@@ -297,7 +326,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "windows", "joins", "functions",
-                                            "grouped-distinct", "sets", "decimal-joins", "decimal-ranges-row",
+                                            "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges"), default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)
