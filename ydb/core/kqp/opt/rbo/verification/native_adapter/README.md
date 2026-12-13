@@ -1487,12 +1487,28 @@ matching-schedule premise. The nine averages, sample deviations and
 coefficients of variation still need it. Always check the top-level
 verdict for the complete result.
 
+The verifier checks stability separately for each argument. For example,
+if the three quantity fields really are in the range 0–100, run
+
+```bash
+python3 -m native_adapter verify-reduction-schedules "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --rows 2 \
+  --integer-range /Root/test/ds/store_sales.ss_quantity=0..100 \
+  --integer-range /Root/test/ds/store_returns.sr_return_quantity=0..100 \
+  --integer-range /Root/test/ds/catalog_sales.cs_quantity=0..100
+```
+
+The projection then includes the three averages at positions 4, 8 and
+12. The deviations and coefficients still depend on the scheduling
+premise. These ranges are example restrictions on the input database.
+
 The [projection proof](../TRUSTED_CORE.md#outputs-independent-of-rounding)
 requires every sort key to survive. It declines when a rounded result
 can affect row selection, trigger an error or overflow a reduction count.
 Ordinary `verify` can use `logical_reduction_projection` to prove the
 complete pair when every observed field survives. This includes rewrites
-that prune an unused aggregate.
+that prune an unused aggregate and checks that read only whether a raw
+aggregate is NULL. See the [mixed aggregate cases](../BENCHMARK_COVERAGE.md#mixed-integral-aggregates).
 
 The report names the assumption in `schedule_condition`, pairs the
 aggregate node IDs in `matched_reductions` and records how often each
