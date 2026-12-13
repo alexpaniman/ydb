@@ -77,7 +77,7 @@ class AggregateFacts:
     finite_inputs: bool = False
 
 
-def stable_aggregate(trait, max_rows, facts: AggregateFacts, *, single_scan=False):
+def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts, *, single_scan=False):
     """Check that matching input bags suffice for a completed aggregate.
 
     Only a caller that preserves the visitation choices of one scan may
@@ -95,6 +95,8 @@ def stable_aggregate(trait, max_rows, facts: AggregateFacts, *, single_scan=Fals
         return trait.state is None and trait.output_type == "Uint64"
     if trait.function == "sum" and trait.state is None and trait.output_type in INTEGER_TYPES:
         return True  # Fixed-width addition is associative modulo 2**64.
+    if max_rows is None:
+        return False  # Only the preceding arguments work for arbitrary cardinalities.
     if trait.state is not None and trait.state.kind in {"binary64_variance_v1", "integral_double_v1"}:
         if units is None:
             return False

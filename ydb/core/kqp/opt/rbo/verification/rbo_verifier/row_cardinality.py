@@ -14,7 +14,6 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from math import prod
 
-from . import decimal
 from .predicate_facts import PredicateFacts
 
 
@@ -47,7 +46,7 @@ def _product_row_bound(source, unique_keys, owners, equalities, factor_bounds):
     # Eliminate expensive dimensions first; for equal bounds prefer simple
     # keys, retaining fact rows which can determine several other tables.
     def priority(factor):
-        return -factor_bounds.get(factor, decimal.INF), min(map(len, determinants[factor])), factor
+        return -factor_bounds.get(factor, source.max_rows), min(map(len, determinants[factor])), factor
 
     for candidate in sorted(determinants, key=priority):
         known = seeds - {candidate}
@@ -60,7 +59,7 @@ def _product_row_bound(source, unique_keys, owners, equalities, factor_bounds):
             known.update(more)
         if candidate in known:
             seeds.remove(candidate)
-    return min(source.max_rows, prod(factor_bounds.get(f, decimal.INF) for f in seeds))
+    return min(source.max_rows, prod(factor_bounds.get(f, source.max_rows) for f in seeds))
 
 
 @dataclass(slots=True)
