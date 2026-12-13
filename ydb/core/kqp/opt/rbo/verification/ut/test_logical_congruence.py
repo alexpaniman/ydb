@@ -228,6 +228,26 @@ class LogicalCongruenceTest(unittest.TestCase):
                     self.assertIsNone(problem.proof_method)
                     self.assertEqual(solve(problem, SOLVER, bound, 10000).status, "VERIFIED_BOUNDED")
 
+    def test_two_distinct_means_cannot_assume_independent_scan_orders(self):
+        # If both DISTINCTs emit groups in first-visit order and the
+        # columns agree, one scan gives the same mean twice. Separate
+        # scans can give different means on the same three rows. This
+        # illustrates the missing premise, not a runtime schedule claim.
+        large = float(2**53)
+        self.assertNotEqual(((1.0 + 5.0) + large) / 3, ((1.0 + large) + 5.0) / 3)
+        for grouped in (False, True):
+            _, shared = split_distinct_pair(grouped, average=True, distinct="avg", required_value=True)
+            nodes = shared.plan.node_map()
+            right = nodes["right"]
+            distinct = Aggregate("other_pairs", right.input, right.keys + ("value",), (), "undefined", False)
+            nodes[distinct.id] = distinct
+            nodes["right"] = replace(right, input=distinct.id)
+            shared = replace(shared, plan=replace(shared.plan, nodes=tuple(nodes.values())))
+            copied = self._copy_second_scan(shared)
+            for a, b in ((shared, copied), (copied, shared)):
+                self.assertIsNone(build_transformation_pair_problem(
+                    a, b, 3, observation_snapshot=a, structural_only=True))
+
     def test_shared_scan_requires_private_padding_and_unobserved_group_order(self):
         def proof(a, b):
             return shared_subtree_observation(ValidatedPlan(a), ValidatedPlan(b), 10**18)
