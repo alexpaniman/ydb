@@ -781,6 +781,9 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             )
             return 0, verdict
         result = solve(problem, options.solver, bound, solver_ms)
+        if (result.status == "COUNTEREXAMPLE" and result.witness is not None
+                and problem.proof_method == "single_row_bag_smt"):
+            observation_metadata["witness_row_bound"] = 1
         if (result.status == "UNKNOWN" and problem.proof_method == "single_row_bag_smt"
                 and problem.abstract_udf and not problem.soundness_exclusions):
             from .row_lifting import function_condition
