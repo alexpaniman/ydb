@@ -1,4 +1,4 @@
-"""Find sufficient input bounds for a logical comparison with Decimal sums.
+"""Find sufficient input bounds for comparisons with Decimal sums.
 
 The estimates here only propose inputs for the existing proof checker.
 Every reported result must prove the original pair at its stated limits.
@@ -9,9 +9,9 @@ from math import isqrt
 
 from . import decimal, smt, verify
 from .analysis import ValidatedPlan
-from .bounds import FunctionalDependency, TableRowBounds, table_rows
-from .ir import Aggregate, Filter, Join, Project, ScalarSubplan, Scan
-from .scalar_lookup import source_lookup
+from .bounds import TableRowBounds, table_rows
+from .ir import Aggregate, Filter, Join, Project, Scan
+from .scalar_lookup import propose_dependencies
 
 
 def _sum_columns(snapshot):
@@ -53,35 +53,9 @@ def _sum_columns(snapshot):
     return amounts
 
 
-def _lookup_dependencies(before, limits):
-    """Suggest an explicit dependency for a DISTINCT lookup at fixed keys."""
-    dependencies = set(limits.dependencies)
-    for sub in before.plan.subplans:
-        if not isinstance(sub, ScalarSubplan):
-            continue
-        try:
-            lookup = source_lookup(before, sub.root)
-        except ValueError:
-            continue
-        fixed = tuple(c for c, values in lookup.filters if len(values) == 1 and values[0] is not None)
-        if fixed and lookup.group_columns:
-            dependencies.update(FunctionalDependency(lookup.table, fixed, c)
-                                for c in lookup.group_columns if c not in fixed)
-    return replace(limits, dependencies=tuple(sorted(dependencies, key=lambda d: (d.table, d.columns, d.dependent))))
-
-
 def explain(before, after, observation, bound, timeout_ms, solver):
     """Retry a row-budget failure with a few bounded structural checks."""
-    if (before.stage_graph is not None or after.stage_graph is not None
-            or not any(t.function == "sum" and decimal.parse_type(t.output_type)
-                       for n in before.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates)):
-        return None
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
-    amounts = _sum_columns(before)
-    names = sorted({table for table, _ in amounts})
-    # Keep search linear in the number of source tables and independent
-    # of the requested row count. Never suggest an empty input domain.
-    if not names or len(names) > 8 or limits.default < 2:
+    if before.stage_graph is not None or after.stage_graph is not None:
         return None
 
     def prove(candidate):
@@ -93,6 +67,22 @@ def explain(before, after, observation, bound, timeout_ms, solver):
         result = verify.solve(problem, solver, candidate, timeout_ms)
         if result.status == "VERIFIED_BOUNDED":
             return {**result.to_json(), "proof_method": problem.proof_method, "observation_kind": problem.observation_kind}
+        return None
+
+    return restricted_sums(before, bound, prove)
+
+
+def restricted_sums(before, bound, prove):
+    """Use one Initial plan to generate candidates. Prove the full comparison for each."""
+    if not any(t.function == "sum" and decimal.parse_type(t.output_type)
+               for n in before.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates):
+        return None
+    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    amounts = _sum_columns(before)
+    names = sorted({table for table, _ in amounts})
+    # Keep search linear in the number of source tables and independent
+    # of the requested row count. Never suggest an empty input domain.
+    if not names or len(names) > 8 or limits.default < 2:
         return None
 
     def absolute_sums(domain, divisor, selected):
@@ -116,7 +106,7 @@ def explain(before, after, observation, bound, timeout_ms, solver):
     domain = limits
     found = find_domain(domain)
     if not found:
-        domain = _lookup_dependencies(before, limits)
+        domain = propose_dependencies(before, limits)
         if domain.dependencies == limits.dependencies or prove(domain):
             return None
         found = find_domain(domain)
@@ -161,5 +151,6 @@ def explain(before, after, observation, bound, timeout_ms, solver):
     mode = proof.get("input_semantic_mode", proof.get("semantic_mode"))
     return {
         **verify.Result("UNKNOWN", bound, reason=reason, semantic_mode=mode).to_json(),
-        "observation_kind": proof["observation_kind"], "restricted_proofs": proofs,
+        **({"observation_kind": proof["observation_kind"]} if "observation_kind" in proof else {}),
+        "restricted_proofs": proofs,
     }

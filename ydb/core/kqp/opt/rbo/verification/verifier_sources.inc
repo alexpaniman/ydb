@@ -15,6 +15,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/decimal_probe.py
     rbo_verifier/dependent_domain.py
     rbo_verifier/diagnostics.py
+    rbo_verifier/endpoint_probe.py
     rbo_verifier/errors.py
     rbo_verifier/floating.py
     rbo_verifier/full_join.py

@@ -25,6 +25,7 @@ TEST_SRCS(
     test_diagnostics.py
     test_encoding_strategies.py
     test_endpoint_bag_probe.py
+    test_endpoint_probe.py
     test_limit.py
     test_lateral_expansion.py
     test_logical_reference.py

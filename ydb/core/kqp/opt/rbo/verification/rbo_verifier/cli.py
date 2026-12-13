@@ -658,7 +658,19 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 try:
                     problem = builder(*inputs, bound, solver_ms, **observation_options)
                 except VerificationError as error:
-                    if not pair_diagnostics or not isinstance(error.__cause__, RowConstructionLimit):
+                    if not isinstance(error.__cause__, RowConstructionLimit):
+                        raise
+                    if ((native_loader is not None or native_capture_loader is not None)
+                            and observation_options.get("use_physical_congruence")):
+                        from . import endpoint_probe
+                        try:
+                            report = endpoint_probe.explain(pairs, bound)
+                        except ValueError:
+                            report = None  # Retain the original construction failure.
+                        if report is not None:
+                            report["construction_limit"] = str(error)
+                            return 2, _scoped(report, comparison_scope, observation_metadata)
+                    if not pair_diagnostics:
                         raise
                     if window_error is not None:
                         raise window_error

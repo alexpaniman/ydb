@@ -1,0 +1,100 @@
+"""An endpoint diagnostic must prove the whole query under its stated restrictions."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+import io
+import json
+import unittest
+
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, endpoint_probe
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Aggregate, BINARY64_SEMANTIC_MODE
+from .test_checked_concat import _logical_snapshot, _native_concat, _staged_top_snapshot
+from .test_verify import aggregate_stage_snapshot
+
+BOUND = 10**18
+
+
+def average(staged, *, duplicate=False, kind="Int16"):
+    plan = aggregate_stage_snapshot("avg", False, staged, nullable_input=True, duplicate_input=duplicate)
+    table, = plan.tables
+    key, value = table.columns
+    table = replace(table, columns=(key, replace(value, type=kind)))
+    nodes = []
+    for node in plan.plan.nodes:
+        if isinstance(node, Aggregate):
+            trait, = node.aggregates
+            trait = replace(trait, state=replace(trait.state, source_type=kind))
+            node = replace(node, aggregates=(trait,))
+        nodes.append(node)
+    return replace(plan, tables=(table,), semantic_mode=BINARY64_SEMANTIC_MODE,
+                   plan=replace(plan.plan, nodes=tuple(nodes)))
+
+
+class EndpointProbeTest(unittest.TestCase):
+    def test_strict_bound_and_conditional_mean_are_separate(self):
+        pair = average(False), average(True)
+        limits = TableRowBounds(BOUND, {}, integer_ranges={("A", "k"): (1, 7)})
+        report = endpoint_probe.explain((pair,), limits)
+        self.assertEqual((report["status"], report["row_bound"]), ("UNKNOWN", BOUND))
+        self.assertNotIn("proof_method", report)
+        self.assertNotIn("witness", report)
+        proof = report["restricted_proofs"]["uniform_rows"]
+        cap = (1 << 38) + 1
+        self.assertEqual(proof["row_bound"], cap)
+        self.assertEqual(proof["integer_ranges"], report["integer_ranges"])
+        self.assertEqual(proof["proof_obligation"], "outcome_language_equality")
+        for size, expected in ((cap, True), (cap + 1, False)):
+            slot, = bundle.verify_endpoint_congruence((pair,), replace(limits, default=size))
+            self.assertEqual(slot["proved"], expected)
+        condition = report["conditional_proof"]
+        self.assertEqual(condition["proof_obligation"], "outcome_language_equality")
+        self.assertEqual(condition["row_bound"], BOUND)
+        self.assertEqual(condition["integer_ranges"], report["integer_ranges"])
+        self.assertEqual(condition["command"], "verify-avg-inputs")
+        self.assertEqual(condition["results"][0]["initial_average_inputs"][0]["type"], "Int16")
+
+    def test_one_unproved_slot_rejects_all_suggestions(self):
+        left, right = average(False), average(True)
+        changed = average(True, duplicate=True)
+        for pairs in (((left, changed),), ((left, right), (left, changed)), ((left, changed), (left, right))):
+            self.assertIsNone(endpoint_probe.explain(pairs, BOUND))
+
+    def test_deviation_condition_covers_every_slot(self):
+        deviation = tuple(aggregate_stage_snapshot("stddev_samp", False, side, nullable_input=True)
+                          for side in (False, True))
+        mean = tuple(average(side, kind="Int64") for side in (False, True))
+        report = endpoint_probe.explain((mean, deviation), BOUND)
+        self.assertNotIn("restricted_proofs", report)
+        condition = report["conditional_proof"]
+        self.assertEqual(condition["command"], "verify-moment-inputs")
+        self.assertEqual([(s["result_ordinal"], s["initial_moment_inputs"][0]["function"])
+                          for s in condition["results"]], [(0, "avg"), (1, "stddev_samp")])
+
+    def test_concat_condition_cannot_hide_a_changed_delimiter(self):
+        left = _native_concat(_logical_snapshot(), "é").snapshot
+        right = _native_concat(_staged_top_snapshot(), "é").snapshot
+        other = _native_concat(_staged_top_snapshot(), "; ").snapshot
+        report = endpoint_probe.explain(((left, right),), BOUND)
+        self.assertEqual(report["conditional_proof"]["command"], "verify-concat-inputs")
+        self.assertIsNone(endpoint_probe.explain(((left, other),), BOUND))
+
+    def test_native_cli_rechecks_each_bound_and_keeps_archive_identity(self):
+        pair = average(False), average(True)
+
+        def load(path):
+            return (pair,), {"native_capture_sha256": "a" * 64}
+
+        args = ["--solver", "unused", "--row-bounds", str(BOUND), "1000000"]
+        for inputs in (["--capture", "attempt.json"], ["before", "after"]):
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(out):
+                status = cli.main([*inputs, *args], native_capture_loader=load,
+                                  native_loader=lambda path: (pair[path.name == "after"], path.name))
+            large, small = json.loads(out.getvalue())["results"]
+            self.assertEqual((status, large["status"], small["status"]), (2, "UNKNOWN", "VERIFIED_BOUNDED"))
+            self.assertIn("construction_limit", large)
+            self.assertIn("conditional_proof", large)
+            self.assertNotIn("conditional_proof", small)
+            self.assertNotIn("implied_by_row_bound", small)
+            key = "native_capture_sha256" if inputs[0] == "--capture" else "native_structure_sha256"
+            self.assertEqual(large[key], small[key])
