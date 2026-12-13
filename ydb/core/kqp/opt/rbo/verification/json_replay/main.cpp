@@ -22,15 +22,15 @@ namespace {
 
 using namespace NKikimr;
 namespace NS = NArrow::NAccessor::NSubColumns;
-constexpr TStringBuf Path = R"($."a.b.c")";
+constexpr TStringBuf DefaultPath = R"($."a.b.c")";
 
-TString ScalarValue(const NBinaryJson::TBinaryJson& binary, NMiniKQL::THolderFactory& factory) {
+TString ScalarValue(const NBinaryJson::TBinaryJson& binary, NMiniKQL::THolderFactory& factory, TStringBuf source) {
     using namespace NYql::NUdf;
     using TExtract = NJson2Udf::TSqlValue<EDataSlot::JsonDocument, TUtf8, true>;
 
     NMiniKQL::TDefaultValueBuilder builder(factory);
     NYql::TIssues issues;
-    const auto path = NYql::NJsonPath::ParseJsonPath(Path, issues, 10);
+    const auto path = NYql::NJsonPath::ParseJsonPath(source, issues, 10);
     Y_ENSURE(issues.Empty(), issues.ToString());
     const TUnboxedValue extract = TUnboxedValuePod(new TExtract(TSourcePosition{}));
     const TUnboxedValue args[] = {
@@ -45,11 +45,11 @@ TString ScalarValue(const NBinaryJson::TBinaryJson& binary, NMiniKQL::THolderFac
     return TString(value.AsStringRef());
 }
 
-std::vector<TString> Project(const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& input, NS::EValueType format) {
+std::vector<TString> Project(const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& input, NS::EValueType format,
+                             const NS::TParsedJsonPath& path) {
     NS::TSettings settings(4, 1024, 0, 0, NS::TDataAdapterContainer::GetDefault());
     settings.SetEnableNativeColumns(format == NS::EValueType::Double);
     auto columns = NArrow::NAccessor::TSubColumnsArray::Make(input, settings, input->GetDataType()).DetachResult();
-    const auto path = NS::ParseJsonPath(Path).DetachResult();
     auto accessor = columns->GetPathAccessor(path, columns->GetRecordsCount()).DetachResult();
     Y_ENSURE(accessor && accessor->IsValid() && accessor->GetValueType() == format);
     // TGetJsonPath::ExtractArray visits values only after ruling out direct
@@ -70,23 +70,44 @@ size_t Distinct(const std::vector<TString>& values) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+    if (argc > 2) {
+        Cerr << "Usage: kqp_rbo_json_replay [single-member-path]" << Endl;
+        return 2;
+    }
+    const TStringBuf source = argc == 2 ? TStringBuf(argv[1]) : DefaultPath;
+    auto parsed = NS::ParseJsonPath(source);
+    if (parsed.IsFail()) {
+        Cerr << "Invalid JSON path" << Endl;
+        return 2;
+    }
+    const auto path = parsed.DetachResult();
+    if (path.Items.PathTypes.size() != 1 || path.Items.PathTypes.front() != NYql::NJsonPath::EJsonPathItemType::MemberAccess) {
+        Cerr << "Expected one JSON object member" << Endl;
+        return 2;
+    }
+    const TString& member = path.Items.PathItems.front();
+    if (member.empty() || member.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != TString::npos) {
+        Cerr << "Unsupported JSON member name" << Endl;
+        return 2;
+    }
+    const TString key = NS::QuoteJsonItem(member);
     NMiniKQL::TMemoryUsageInfo memory("JSON_VALUE replay");
     NMiniKQL::THolderFactory factory(alloc.Ref(), memory, nullptr);
     NArrow::NAccessor::TTrivialArray::TPlainBuilder<arrow::BinaryType> input;
     const std::vector<TString> numbers = {"1", "2.5", "10000000000", "10000000001", "9007199254740991"};
     std::vector<TString> scalar;
     for (ui32 i = 0; i < numbers.size(); ++i) {
-        const TString document = TStringBuilder() << R"({"a.b.c":)" << numbers[i] << "}";
+        const TString document = TStringBuilder() << "{" << key << ":" << numbers[i] << "}";
         auto serialized = NBinaryJson::SerializeToBinaryJson(document);
         const auto& binary = std::get<NBinaryJson::TBinaryJson>(serialized);
         input.AddRecord(i, std::string_view(binary.data(), binary.size()));
-        scalar.push_back(ScalarValue(binary, factory));
+        scalar.push_back(ScalarValue(binary, factory, source));
     }
     const auto rows = input.Finish(numbers.size());
-    const auto binary = Project(rows, NS::EValueType::BinaryJson);
-    const auto native = Project(rows, NS::EValueType::Double);
+    const auto binary = Project(rows, NS::EValueType::BinaryJson, path);
+    const auto native = Project(rows, NS::EValueType::Double, path);
     Cout << "number\tscalar\tbinary subcolumn\tnative subcolumn" << Endl;
     for (ui32 i = 0; i < numbers.size(); ++i) {
         Cout << numbers[i] << '\t' << scalar[i] << '\t' << binary[i] << '\t' << native[i] << Endl;
