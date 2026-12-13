@@ -9,7 +9,9 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.integral_variance import (
     _rounded_sqrt, deviation_profile, sequential_sample_deviation, stable_variance_domain,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, Project, Projection, VarianceStateType, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    Column, Expr, Filter, Project, Projection, ScanColumn, VarianceStateType, parse_snapshot,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem
 from .test_integral_average import snapshot
@@ -63,6 +65,36 @@ class IntegralVarianceTest(unittest.TestCase):
                             replace(scan, storage="column"), *original.plan.nodes[1:])))):
             self.assertIsNone(proof(original, changed))
             self.assertIsNone(proof(changed, original))
+
+    def test_reduction_arguments_may_agree_only_on_selected_rows(self):
+        base = parse_snapshot(snapshot("Int64", True, grouped=True, binary64=True))
+        scan, group = base.plan.nodes
+        mean, = group.aggregates
+        deviation = replace(mean, function="stddev_samp", output="sd", state=VarianceStateType("Int64", True))
+        table, = base.tables
+        extra = ("w", "z")
+        table = replace(table, columns=(*table.columns, *(Column(c, "Int64", True) for c in extra)))
+        scan = replace(scan, columns=(*scan.columns, *(ScanColumn(c, c) for c in extra)))
+        v, w, z = (Expr("column", column=c) for c in ("v", "w", "z"))
+        same = Expr("eq", (v, w))
+        positive = Expr("gt", (v, Expr("literal", result_type="Int64", value=0, nullable=False)))
+        transitive = Expr("and", (Expr("eq", (v, z)), Expr("eq", (z, w))))
+
+        def plan(predicate, column):
+            selected = Filter("selected", scan.id, predicate)
+            traits = (replace(mean, input=column), replace(deviation, input=column))
+            result = replace(group, input=selected.id, aggregates=traits)
+            return ValidatedPlan(replace(base, tables=(table,), plan=replace(
+                base.plan, nodes=(scan, selected, result), output=("k", "avg", "sd"))))
+
+        for predicate, expected in ((same, "bag"), (transitive, "bag"), (Expr("and", (same, positive)), "bag"),
+                                    (Expr("or", (same, positive)), None), (Expr("not", (same,)), None),
+                                    (Expr("eq", (v, z)), None), (replace(same, null_safe=True), None)):
+            for left, right in (("v", "w"), ("w", "v")):
+                a, b = plan(predicate, left), plan(predicate, right)
+                with self.subTest(predicate=predicate, left=left):
+                    self.assertEqual(proven_observation(a.snapshot, b.snapshot, before_evaluation=True,
+                                                        schemas=(a.schemas, b.schemas), row_bound=10**18), expected)
 
     def test_subbags_respect_observed_multiplicities_and_every_reduction(self):
         examples = [

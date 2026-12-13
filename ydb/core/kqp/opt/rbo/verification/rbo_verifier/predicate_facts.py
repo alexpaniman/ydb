@@ -124,20 +124,28 @@ class PredicateFacts:
                     movable[p] = test
         return (factors, predicates.difference(movable)), movable.values()
 
+    def _typed_equalities(self, predicates):
+        # Only ordinary equality in a transitive type establishes presence.
+        # Keep NULL-safe and mixed-type equalities as independent predicates.
+        for p in predicates:
+            if p in self.equalities:
+                a, b = self.equalities[p]
+                if a in self.equality_types and self.equality_types[a] == self.equality_types.get(b):
+                    yield p, (a, b)
+
+    def integer_representatives(self, predicates):
+        """Identify equal present integers only on rows satisfying this conjunction."""
+        leaders, _ = _components((a, b) for _, (a, b) in self._typed_equalities(predicates)
+                                 if self.equality_types[a] in INTEGER_TYPES)
+        return leaders
+
     def normalize(self, predicates, call, *, propagate_ranges):
         # A disjunction is implied when the conjunction requires one full arm.
         redundant = {p for p in predicates & self.disjunctions.keys()
                      if any(arm <= predicates for arm in self.disjunctions[p])}
         predicates = predicates - redundant
 
-        # Only ordinary equality in a transitive type establishes presence.
-        # Keep NULL-safe and mixed-type equalities as independent predicates.
-        edges = {}
-        for p in predicates:
-            if p in self.equalities:
-                a, b = self.equalities[p]
-                if a in self.equality_types and self.equality_types[a] == self.equality_types.get(b):
-                    edges[p] = a, b
+        edges = dict(self._typed_equalities(predicates))
         if not edges:
             return predicates
         leaders, groups = _components(edges.values())
