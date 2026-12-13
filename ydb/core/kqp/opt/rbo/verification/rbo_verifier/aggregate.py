@@ -108,6 +108,12 @@ def non_null_membership(
     )
 
 
+def count(guards: tuple[smt.Term, ...]) -> Value:
+    # Each explicit slot adds at most one. Even the largest admitted row
+    # list fits in Uint64, so this sum already equals the modular count.
+    return Value("Uint64", smt.FALSE, smt.add(*(smt.ite(guard, smt.ONE, smt.ZERO) for guard in guards)))
+
+
 def reduce(
     trait: AggregateTrait,
     phase: str,
@@ -120,13 +126,7 @@ def reduce(
     """Reduce one selected group; phase describes physical AVG state lanes."""
 
     if trait.function == "count":
-        # Each explicit slot adds at most one. Even the largest admitted row
-        # list fits in Uint64, so this sum already equals the modular count.
-        return Value(
-            trait.output_type,
-            smt.FALSE,
-            smt.add(*(smt.ite(guard, smt.ONE, smt.ZERO) for guard in guards)),
-        )
+        return count(guards)
     if trait.function in {"max", "min"}:
         return extremum(
             values,

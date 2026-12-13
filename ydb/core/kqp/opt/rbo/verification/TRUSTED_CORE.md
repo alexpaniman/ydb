@@ -899,12 +899,13 @@ choices. Reordered self-joins over these ports bind independent row
 occurrences even when both branches refer to one scan node.
 An observer requesting task
 values uses the explicit row evaluator, as does canonical SMT export.
-For a whole-partition Decimal SUM or AVG lowered to a grouped lookup, the
+For a whole-partition COUNT, Decimal SUM or AVG lowered to a grouped lookup, the
 logical proof checks that both ports see the same rows, that the join tests
 every partition key, and that the grouped argument and accumulator match the
 window. Full reads of the same table and storage can supply different columns
 of those rows. Filtered or limited reads need independent justification. A
-nullable partition key requires NULL-safe equality. A global group attaches
+nullable or Decimal partition key requires identity equality, since ordinary
+equality loses NULL or NaN. A global group attaches
 through a cross join. With a required argument, each detail row contributes
 to its own summary, so the checked Unwrap on that row succeeds. On empty
 input no such row exists. A separate physical proof can also compare the
@@ -912,6 +913,15 @@ projected input bags of a NULL-safe keyed lookup. Bounds on the sum of
 absolute values rule out finite accumulator overflow. For AVG, the number
 of contributing rows in any partition must also fit Uint64. A unique key
 can bound each partition even when the table as a whole is much larger.
+
+The explicit COUNT kernel counts present rows in the same partition whose
+argument is present. For COUNT(*) that argument is a required Void unit.
+The result is always a required Uint64. The lookup proof follows only
+direct column copies and the unit through projections. It rejects changes
+to the input bag, partition, argument, modifiers or join predicate, and
+requires the partition size to fit Uint64. A COUNT window must be a fresh
+result of a logical Window. The routed interpreter handles the grouped
+implementation with the actual channels and aggregate phases.
 
 At 16 or more table slots, each unique key uses one SMT DISTINCT over tuples.
 Present rows subject to the constraint have tag zero. Each absent or NULL-exempt
@@ -2074,7 +2084,8 @@ R6 retains the exact Void unit carrier for COUNT(*) when auditing a
 GroupingSets aggregate template. Ordinary aggregate admission and the private
 Void lineage audit run first; only COUNT on exact Void bypasses the scalar
 input-nullability lookup. Passive Replicate ports may copy exact Void to exact
-Void; the parser still requires every such path to terminate in canonical COUNT.
+Void. A projection may discard an unused copy, including the detail branch
+of a partition lookup. Only canonical COUNT may consume its value.
 Grouping keys, result types, grouping indicators
 and duplicate grouping-set multiplicity retain their existing checks.
 This admission does not make Void a general scalar or result type.

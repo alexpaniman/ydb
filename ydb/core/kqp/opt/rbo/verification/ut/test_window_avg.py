@@ -437,7 +437,7 @@ def _concrete_window_average(rows):
     )
     evaluator = object.__new__(Evaluator)
     evaluator.scalar = Encoder(smt.Script())
-    return evaluator._whole_partition_decimal_window_value(
+    return evaluator._whole_partition_value(
         expression,
         source,
         relation_rows[0],

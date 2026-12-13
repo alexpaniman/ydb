@@ -28,6 +28,7 @@ from .types import (
     is_ordered_type,
     is_scalar_type,
     ordering_comparison_compatible,
+    partition_reduction_type,
     static_in_comparison_compatible,
     sum_result_type,
     supports_null_equal_join,
@@ -77,6 +78,8 @@ MAX_WINDOW_RANKS_PER_SNAPSHOT = 6
 MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT = 3
 WINDOW_RANKING_KINDS = frozenset({"window_rank", "window_row_number"})
 WINDOW_ROWS_KINDS = frozenset({"window_rows_sum", "window_rows_max"})
+WINDOW_PARTITION_KINDS = frozenset({"window_sum", "window_avg", "window_count"})
+WINDOW_KINDS = WINDOW_RANKING_KINDS | WINDOW_ROWS_KINDS | WINDOW_PARTITION_KINDS
 WINDOW_PEER_ORDER_KINDS = WINDOW_ROWS_KINDS | {"window_row_number"}
 WINDOW_ROWS_PARTITION_TYPE = "Int64"
 WINDOW_ROWS_ORDER_TYPE = DATE
@@ -898,7 +901,7 @@ def _parse_expr(
             nullable=True,
         )
 
-    if kind in {"window_sum", "window_avg"}:
+    if kind in WINDOW_PARTITION_KINDS:
         _keys(obj, {"kind", "input", "partition_by", "type", "nullable"}, path)
         result_type = _scalar_type(obj["type"], f"{path}.type")
         nullable = _bool(obj["nullable"], f"{path}.nullable")
@@ -2149,19 +2152,20 @@ def _infer_expr(
                 infer(arg, columns, f"{path}.args[{index}]", bindings)
         return ValueType(expr.result_type, expr.nullable)
 
-    if expr.kind in {"window_sum", "window_avg"}:
+    if expr.kind in WINDOW_PARTITION_KINDS:
         if expr.window_input is None or expr.partition_by is None:
             _fail(path, f"{expr.kind} must name its argument and partition")
         window_input = columns.get(expr.window_input)
         if window_input is None:
             _fail(path, f"window input column {expr.window_input!r} is not available")
-        result_type = decimal.window_type(expr.kind.removeprefix("window_"), window_input.type)
-        if result_type is None:
+        reduction = partition_reduction_type(expr.kind.removeprefix("window_"), window_input.type, window_input.nullable)
+        if reduction is None:
+            if expr.kind == "window_count":
+                _fail(path, "window_count requires a supported scalar or COUNT(*) carrier")
             _fail(path, f"{expr.kind} needs a Decimal argument")
-        # The whole frame includes the current row. A required argument
-        # therefore supplies a value for every observable output row.
-        expected = ValueType(result_type, window_input.nullable)
+        expected = ValueType(*reduction)
         if ValueType(expr.result_type, expr.nullable) != expected:
+            result_type, _ = reduction
             description = f"Optional<{result_type}>" if expected.nullable else result_type
             _fail(path, f"{expr.kind} result must be {description}")
         for name in expr.partition_by:
@@ -3437,7 +3441,7 @@ def _validate_void_dataflow(
     snapshot: Snapshot,
     schemas: Mapping[str, Mapping[str, Column]],
 ) -> None:
-    """Keep the unit carrier on passive paths that terminate in COUNT(*)."""
+    """Allow a unit carrier to be copied, projected away or counted."""
 
     message = "void may only flow transparently to a canonical count aggregate"
     root_voids = _void_columns(schemas[snapshot.plan.root])
@@ -3448,19 +3452,9 @@ def _validate_void_dataflow(
         if isinstance(node, (EmptySource, Scan, PointLookup)):
             continue
 
-        if isinstance(node, Project):
-            input_voids = _void_columns(schemas[node.input])
-            passed = {
-                column.expression.column
-                for column in node.columns
-                if column.expression.kind == "column"
-                and column.expression.column in input_voids
-            }
-            if passed != input_voids:
-                _fail(f"node {node.id!r}", message)
-            continue
-
-        if isinstance(node, (Filter, OuterBind, Limit, Sort, LateralApply)):
+        # Project typing rejects any scalar use of Void. The detail side of
+        # a replicated COUNT(*) may still carry an unused copy to a projection.
+        if isinstance(node, (Project, Filter, OuterBind, Limit, Sort, LateralApply)):
             continue
 
         if isinstance(node, Aggregate):
@@ -4008,13 +4002,13 @@ def expression_columns(expression: Expr) -> frozenset[str]:
             (
                 expression.window_input
                 if expression.kind
-                in {"window_sum", "window_avg"} | WINDOW_ROWS_KINDS
+                in WINDOW_PARTITION_KINDS | WINDOW_ROWS_KINDS
                 else None
             ),
         )
         if column is not None
     )
-    if expression.kind in {"window_sum", "window_avg"}:
+    if expression.kind in WINDOW_PARTITION_KINDS:
         columns |= frozenset(expression.partition_by or ())
     if expression.kind in WINDOW_RANKING_KINDS or expression.kind in WINDOW_ROWS_KINDS:
         columns |= frozenset(expression.partition_by or ())

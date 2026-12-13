@@ -9,7 +9,7 @@ from .ir import (
     ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
     _plan_descendants, _total_probe_expression, expression_columns, query_parameters, snapshot_expressions,
 )
-from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, key_matches_itself
+from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, is_decimal_type, key_matches_itself
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .shared_subtrees import order_independent_groups
 from .group_cardinality import singleton_numbered_group
@@ -1310,7 +1310,8 @@ def domain_exists_probes(validated, sub=None, *, inner_keys=False):
     if not (_closed_boolean_input(validated, consumer.input, nodes, sites) and _closed_boolean_input(validated, sub.root, nodes, sites)):
         return
     columns = validated.schemas[consumer.input]
-    if any(columns[d].type not in INTEGER_TYPES | STRING_TYPES for d in sub.dependencies):
+    if any(columns[d].type not in INTEGER_TYPES | STRING_TYPES and not is_decimal_type(columns[d].type)
+           for d in sub.dependencies):
         return
     terms = _conjuncts(consumer.predicate) if isinstance(consumer, Filter) else ()
     uses = [term for term in terms if sub.binding in expression_columns(term)]
@@ -1325,7 +1326,10 @@ def domain_exists_probes(validated, sub=None, *, inner_keys=False):
     if steps is None:
         return
     matched = steps[-1]
-    attach_keys = tuple(JoinKey(d, k, inner_keys or columns[d].nullable) for d, k in names.items())
+    # A domain is grouped by identity. Even required Decimal keys need
+    # identity equality here when the parameter is NaN.
+    attach_keys = tuple(JoinKey(d, k, inner_keys or not key_matches_itself(
+        columns[d].type, columns[d].nullable, equal_nulls=False)) for d, k in names.items())
     if direct_test:
         attach = Join(fresh("attach"), consumer.input, matched.id, "left_semi" if uses[0] == binding else "left_anti",
                       attach_keys, _TRUE)

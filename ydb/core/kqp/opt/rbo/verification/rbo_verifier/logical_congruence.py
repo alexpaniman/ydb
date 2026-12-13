@@ -31,11 +31,12 @@ from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral
 from .scan_matching import match_scan_occurrences, scan_labels_for_aliases
 from .types import (
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_ordered_type,
-    key_matches_itself,
+    VOID, key_matches_itself, partition_reduction_type,
 )
 from .ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, OuterBind, Project, Projection,
-    ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll, WINDOW_PEER_ORDER_KINDS, _closed_probe_input, _conjuncts, _disjuncts,
+    ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS,
+    _closed_probe_input, _conjuncts, _disjuncts,
     _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns, has_bound_body, plan_node_inputs,
     snapshot_expressions,
 )
@@ -54,6 +55,7 @@ _PURE = frozenset({
     "cast_decimal", "utc_year", "to_timestamp", "stable_pickle", "cast_double", "sqrt_double", "is_nan_double", "opaque_double",
 })
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
+_VOID = Expr("void", result_type=VOID, nullable=False)
 _FALSE = replace(_TRUE, value=False)
 _TRANSITIVE_TYPES = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys()
 
@@ -231,18 +233,21 @@ def _partition_window_join(join, group, row_input, aliases, schemas):
                 or not key_matches_itself(column.type, column.nullable, equal_nulls=link.equal_nulls)):
             return None
     partition = tuple(grouped[key] for key in group.keys)
-    columns = {name: Expr("column", column=value) for name, value in rows.items()}
+    columns = {name: _VOID if value is None else Expr("column", column=value) for name, value in rows.items()}
     columns.update((key, Expr("column", column=grouped[key])) for key in group.keys)
     for trait in group.aggregates:
         column = schemas[group.input][trait.input]
-        dtype = decimal.window_type(trait.function, column.type)
-        if (dtype is None or trait.output_type != dtype or trait.output_nullable != (column.nullable or not group.keys)
-                or trait.distinct or trait.unwrap):
+        result = partition_reduction_type(trait.function, column.type, column.nullable)
+        if result is None or trait.distinct or trait.unwrap:
+            return None
+        dtype, nullable = result
+        widened = not group.keys and trait.function != "count"
+        if trait.output_type != dtype or trait.output_nullable != (nullable or widened):
             return None
         state = AverageStateType(decimal.sum_type(dtype), "Uint64", column.nullable) if trait.function == "avg" else None
         if trait.state != state:
             return None
-        columns[trait.output] = Expr("window_" + trait.function, result_type=dtype, nullable=column.nullable,
+        columns[trait.output] = Expr("window_" + trait.function, result_type=dtype, nullable=nullable,
                                      window_input=grouped[trait.input], partition_by=partition)
     return Project(join.id, source, tuple(Projection(name, expr) for name, expr in columns.items()), False, True)
 
@@ -728,7 +733,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     unfiltered_text = (((), {}),)
 
     def scalar(expr, columns, project_window=None, input_schema=None, contexts=unfiltered_text):
-        if project_window is not None and expr.kind in {"window_rank", "window_sum", "window_avg"}:
+        if project_window is not None and expr.kind in WINDOW_PARTITION_KINDS | {"window_rank"}:
             return project_window(expr)
         if expr.kind == "column":
             return columns[expr.column]
@@ -1014,6 +1019,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     # forwards its fields. Only the names are reusable: a repeated visit of
     # the underlying relation must still bind fresh row occurrences.
     alias_chains = {}
+    # On a separately pruned COUNT(*) branch, a Map can attach a constant
+    # unit to each row. None denotes that unit in this private lineage map.
+    # Every actual column name is a string, and a unit cannot be a key.
+    aliases = {"column", "void"} if fold_partition_joins else {"column"}
     bag_sources = set()
     for node in snapshot.plan.nodes:
         if (isinstance(node, (EmptySource, Scan, Join, Aggregate))
@@ -1022,14 +1031,14 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             bag_sources.add(node.id)
         if (not isinstance(node, Project) or (not node.ordered and node.input not in bag_sources)
                 or node.logical_window or node.id in bindings
-                or any(c.expression.kind != "column" or c.error_on_null or c.require_total
+                or any(c.expression.kind not in aliases or c.error_on_null or c.require_total
                        or c.require_at_most_one is not None for c in node.columns)):
             continue
         source = node.input
         names = {c.output: c.expression.column for c in node.columns}
         if source in alias_chains:
             source, previous = alias_chains[source]
-            names = {name: previous[k] for name, k in names.items()}
+            names = {name: previous[k] if k is not None else None for name, k in names.items()}
         alias_chains[node.id] = (source, names)
 
     def visit(node_id, *, matched_only=False):
@@ -1040,7 +1049,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             # the chain. Charge the ordinary visit in that case.
             if source not in alias_chains:
                 rows = visit(source)
-                return replace(rows, columns={name: rows.columns[k] for name, k in names.items()})
+                return replace(rows, columns={name: rows.columns[k] if k is not None else scalar(_VOID, {})
+                                              for name, k in names.items()})
         remaining_visits -= 1
         if remaining_visits < 0:
             raise _OutsideAlgebra
@@ -1206,7 +1216,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     # Every eligible argument tuple reaches the result at least
                     # once. Its value and failure share the same typed inputs.
                     return value
-                if expr.kind not in {"window_rank", "window_sum", "window_avg"} and expr.kind not in WINDOW_PEER_ORDER_KINDS:
+                if expr.kind not in WINDOW_KINDS:
                     return scalar(expr, inputs, project, schema, contexts)
                 if node.id in bindings:
                     raise _OutsideAlgebra
@@ -1214,10 +1224,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 partition = frozenset(source.columns[k] for k in expr.partition_by or ())
                 order = tuple((source.columns[k.column], k.ascending, k.nulls_first, k.comparison) for k in expr.order_by or ())
                 argument = source.columns[expr.window_input] if expr.window_input is not None else None
-                whole_partition = expr.kind in {"window_sum", "window_avg"}
-                # Rank and row numbers restart in each partition. Even a
+                if expr.kind == "window_count" and argument is None:
+                    # The folded lookup saw the unit on the grouped side only.
+                    argument = scalar(_VOID, {})
+                whole_partition = expr.kind in WINDOW_PARTITION_KINDS
+                # Rank, row numbers and COUNT restart in each partition. Even a
                 # large join can have a small bound once these keys are fixed.
-                if (before_evaluation and not whole_partition and source.max_rows >= 1 << 64
+                if (before_evaluation and (not whole_partition or expr.kind == "window_count") and source.max_rows >= 1 << 64
                         and counts.joined_row_bound(source, partition) >= 1 << 64):
                     raise _OutsideAlgebra
                 if before_evaluation and expr.kind in {"window_sum", "window_avg", "window_rows_sum"}:
@@ -1236,7 +1249,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         raise _OutsideAlgebra
                     if expr.kind == "window_avg" and members >= 1 << 64:
                         raise _OutsideAlgebra
-                # ANSI Rank gives ties one rank. Whole-partition SUM and AVG
+                # ANSI Rank gives ties one rank. Whole-partition reductions
                 # depend only on this input bag and the current row's keys.
                 spec = replace(expr, partition_by=None, order_by=None, window_input=None)
                 if expr.kind in WINDOW_PEER_ORDER_KINDS:
@@ -1865,7 +1878,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
     def has_window_lookup(window_plan, join_plan):
         groups = {n.id for n in join_plan.nodes if isinstance(n, Aggregate) and n.phase == "undefined"}
         return (groups and any(isinstance(n, Join) and (n.left in groups or n.right in groups) for n in join_plan.nodes)
-                and any(isinstance(n, Project) and any(c.expression.kind in {"window_sum", "window_avg"} for c in n.columns)
+                and any(isinstance(n, Project) and any(c.expression.kind in WINDOW_PARTITION_KINDS for c in n.columns)
                         for n in window_plan.nodes))
 
     if (before_evaluation and all(s is not None for s in schemas)

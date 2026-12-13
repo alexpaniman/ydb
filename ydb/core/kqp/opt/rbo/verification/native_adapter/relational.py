@@ -1,8 +1,7 @@
 """Logical operators whose implementations reuse semantic projections."""
 
-from rbo_verifier import decimal
-from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
-from rbo_verifier.types import INTEGER_TYPES, is_decimal_type, sum_result_type
+from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, WINDOW_PARTITION_KINDS
+from rbo_verifier.types import INTEGER_TYPES, is_decimal_type, partition_reduction_type, sum_result_type
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
 from .scalars import Scalar, _just
@@ -169,7 +168,7 @@ def infer_row(node, sources, registry):
             expr, output = projection["expression"], projection["output"]
             if expr["kind"] == "column":
                 continue
-            require(expr["kind"] in {"literal", "window_rank", "window_row_number", "window_sum", "window_avg"},
+            require(expr["kind"] in {"literal", "window_rank", "window_row_number"} | WINDOW_PARTITION_KINDS,
                     "untyped Window lacks an independent result rule for this frame")
             require(output not in result, "duplicate Window output IU")
             result[output] = expr["type"], expr.get("nullable", False)
@@ -335,8 +334,9 @@ def window(node, source, *, staged=False):
             if frame["end"] == "UnboundedFollowing" and not order:
                 require(expression["input"] in source, "unknown window aggregate argument")
                 dtype, nullable = source[expression["input"]]
-                result_type = decimal.window_type(function, dtype)
-                require(result_type is not None, "unsupported whole-partition window aggregate or argument type")
+                result = partition_reduction_type(function, dtype, nullable)
+                require(result is not None, "unsupported whole-partition window aggregate or argument type")
+                result_type, nullable = result
                 keys_value = partition[0] if function == "sum" and len(partition) == 1 else partition
                 expression.update(kind=f"window_{function}", type=result_type, nullable=nullable, partition_by=keys_value)
             else:

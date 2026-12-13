@@ -15,7 +15,7 @@ from typing import Mapping
 from . import decimal
 from .ir import (
     Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, OuterBind, PlanNode, Project,
-    PointLookup, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
+    PointLookup, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_PARTITION_KINDS, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
     _plan_descendants, has_bound_body, plan_node_inputs, stage_input_slots, stage_task_counts, validate_snapshot,
 )
 
@@ -198,7 +198,7 @@ def _project_effects(node: Project) -> ProjectEffects:
 
 def _partition_windows(expressions):
     for expression in expressions:
-        if expression.kind in {"window_sum", "window_avg"}:
+        if expression.kind in WINDOW_PARTITION_KINDS:
             yield expression
         else:
             yield from _partition_windows(expression.args)

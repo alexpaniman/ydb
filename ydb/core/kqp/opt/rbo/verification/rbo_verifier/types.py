@@ -101,6 +101,16 @@ def is_scalar_type(scalar_type: str) -> bool:
     return scalar_type in FIXED_SCALAR_TYPES or is_decimal_type(scalar_type)
 
 
+def partition_reduction_type(function: str, dtype: str, nullable: bool) -> tuple[str, bool] | None:
+    """Whole frames include the current row. COUNT is required even on all-NULL input."""
+    if function == "count":
+        if (dtype == VOID and not nullable) or (is_scalar_type(dtype) and dtype not in OPAQUE_INPUT_TYPES):
+            return "Uint64", False
+        return None
+    result = decimal.window_type(function, dtype)
+    return (result, nullable) if result is not None else None
+
+
 def integer_width(scalar_type: str) -> int | None:
     if scalar_type.startswith("Uint"):
         suffix = scalar_type[4:]
