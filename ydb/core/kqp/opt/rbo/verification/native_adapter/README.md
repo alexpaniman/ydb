@@ -71,7 +71,11 @@ limits at the requested bound. A later change to the join can use
 reduction and the adapter verifies routing and visible sort ties.
 This proof preserves the reduction's possible rounded results. It
 does not justify the original expansion. These proof records cannot be exported as
-row snapshots. An explicit row check needs the independent interpreter.
+row snapshots. With `--explicit-rows` the adapter lowers the original
+archives directly to the row interpreter. This includes whole-frame integer
+SUM, MIN, MAX and AVG, Interval SUM, and ordered COUNT over supported
+ROWS and RANGE frames. See the [Window 03 example](../offline/README.md#check-window-expansion)
+for a comparison with and without a range restriction.
 
 When a base read has a range outside the C++ predicate exporter's vocabulary,
 the native archive retains its execution route and marks the read with

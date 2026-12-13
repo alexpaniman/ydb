@@ -257,6 +257,20 @@ Changing the range to `7..8` allows three groups because `c` is nullable.
 The [window results](../BENCHMARK_COVERAGE.md#window-rewrites) describe
 other sufficient bounds for this comparison.
 
+To cross-check the same expansion with symbolic rows, keep the input
+restriction and use a small table. This exercises the partition membership,
+grouping and join in the original plans.
+
+```bash
+python3 -m native_adapter verify "$p/before.json" "$p/after.json" \
+  --observation "$p/observation.json" --solver "$solver" \
+  --explicit-rows --rows 3 --integer-range /Root/t1.c=7..7
+```
+
+Look for `VERIFIED_BOUNDED` and `"proof_method": "smt"`. Removing the range
+at three rows gives `UNKNOWN` because regrouping the AVG inputs can affect
+rounding. At two rows the explicit check needs no range.
+
 ### Recheck all captured events
 
 ```bash
