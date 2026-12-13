@@ -15,13 +15,14 @@ from .restricted_proof import prove_restricted_pair, restricted_report
 from .scalar_lookup import propose_dependencies
 
 
-def _sum_columns(snapshot):
-    """Find stored amounts feeding SUM through aliases and joins."""
+def _sum_inputs(snapshot):
+    """Find stored amounts, and a group-size candidate even for computed amounts."""
     plan = snapshot.plan
     nodes = plan.node_map()
     tables = snapshot.table_map()
     schemas = ValidatedPlan(snapshot).schemas
     amounts = {}
+    sizes = []
     for group in plan.nodes:
         if not isinstance(group, Aggregate):
             continue
@@ -29,6 +30,10 @@ def _sum_columns(snapshot):
             target = decimal.parse_type(trait.output_type)
             if trait.function != "sum" or target is None:
                 continue
+            argument = decimal.parse_type(schemas[group.input][trait.input].type)
+            if argument is not None:
+                # All proper subtotals fit if a group has this many rows.
+                sizes.append((10**target.precision - 1) // (10**argument.precision - 1) + 1)
             name, node = trait.input, nodes[group.input]
             while not isinstance(node, Scan):
                 if isinstance(node, Project):
@@ -51,7 +56,7 @@ def _sum_columns(snapshot):
             source = decimal.parse_type(table.column_map()[field].type)
             if source and source.scale == target.scale:
                 amounts[table.name, field] = (10**source.precision - 1, 10**target.precision - 1)
-    return amounts
+    return amounts, min(sizes, default=2)
 
 
 def explain(before, after, observation, bound, timeout_ms, solver):
@@ -75,13 +80,13 @@ def explain(before, after, observation, bound, timeout_ms, solver):
     return restricted_sums(before, bound, prove) or restricted_sums(after, bound, prove)
 
 
-def _row_limit_only(bound, limits, prove):
-    """Try a product and an extra UNION ALL arm when SUM has no stored amount."""
+def _row_limit_only(bound, limits, group_size, prove):
+    """Try a product with a UNION ALL arm and a direct group of computed values."""
     # For unit coefficients a product of n rows per side and a further
     # n rows can fit if n*n + n < 10**35. This is only a candidate.
     # Larger coefficients and other plan shapes need their own checks.
     product = (isqrt(4 * (decimal.INF - 1) + 1) - 1) // 2
-    for size in (product, 2):
+    for size in sorted({product, group_size, 2}, reverse=True):
         if size >= limits.default:
             continue
         proof = prove(replace(limits, default=size))
@@ -97,12 +102,12 @@ def restricted_sums(before, bound, prove):
                for n in before.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates):
         return None
     limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
-    amounts = _sum_columns(before)
+    amounts, group_size = _sum_inputs(before)
     names = sorted({table for table, _ in amounts})
     # Keep search linear in the number of source tables and independent
     # of the requested row count. Never suggest an empty input domain.
     if not names:
-        return _row_limit_only(bound, limits, prove)
+        return _row_limit_only(bound, limits, group_size, prove)
     if len(names) > 8 or limits.default < 2:
         return None
 

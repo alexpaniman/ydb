@@ -210,6 +210,28 @@ class SharedSubtreeTests(unittest.TestCase):
         self.assertProof(before, after, False, 12)
         self.assertKernel(before, after, "VERIFIED_BOUNDED")
 
+    def test_computed_decimal_sum_rechecks_the_proposed_group_size(self):
+        dtype = "Decimal(34,2)"
+        t = table("t", ("x", dtype, True))
+
+        def branch(prefix, op="add"):
+            source = scan(t, prefix + "read", "")
+            twice = Expr(op, (column("x"), column("x")), result_type=dtype, nullable=True)
+            project = Project(prefix + "twice", source.id, (Projection("v", twice),), False)
+            trait = AggregateTrait("v", "sum", "s", "Decimal(35,2)", True, False, False)
+            total = Aggregate(prefix + "sum", project.id, (), (trait,), "undefined", False)
+            return source, project, total
+
+        shared = snapshot((t,), *branch(""), union("sum", "sum", "s", "s"))
+        for op in ("add", "sub"):
+            copied = snapshot((t,), *branch(""), *branch("copy.", op), union("sum", "copy.sum", "s", "s"))
+            report = decimal_probe.explain(shared, copied, shared, 12, 5000, "unused")
+            if op == "sub":
+                self.assertIsNone(report)
+            else:
+                self.assertEqual(report["status"], "UNKNOWN")
+                self.assertEqual(report["restricted_proofs"]["uniform_rows"]["row_bound"], 11)
+
     def test_retained_scalar_check_before_sum_of_copied_join(self):
         source = table("t", ("k", "Uint64", False), ("x", "Decimal(34,2)", True))
         source = replace(source, unique_keys=(UniqueKey(("k",), False),))

@@ -1171,24 +1171,11 @@ def _parse_expr(
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
 
-    if kind == "integer_abs":
+    if kind in {"integer_abs", "decimal_abs"}:
         _keys(obj, {"kind", "arg", "type", "nullable"}, path)
         return Expr(kind=kind, args=(parse_child(obj["arg"], f"{path}.arg"),),
                     result_type=_scalar_type(obj["type"], f"{path}.type"),
                     nullable=_bool(obj["nullable"], f"{path}.nullable"))
-
-    if kind == "decimal_abs":
-        _keys(obj, {"kind", "arg", "type", "nullable"}, path)
-        result_type = _scalar_type(obj["type"], f"{path}.type")
-        nullable = _bool(obj["nullable"], f"{path}.nullable")
-        if result_type != WHOLE_PARTITION_DECIMAL_SUM_TYPE or not nullable:
-            _fail(path, "decimal_abs result must be Optional<Decimal(35,2)>")
-        return Expr(
-            kind=kind,
-            args=(parse_child(obj["arg"], f"{path}.arg"),),
-            result_type=result_type,
-            nullable=nullable,
-        )
 
     if kind == "stable_pickle":
         _keys(obj, {"kind", "arg", "source_type", "type", "nullable"}, path)
@@ -2568,14 +2555,10 @@ def _infer_expr(
         return argument
 
     if expr.kind == "decimal_abs":
-        assert expr.result_type is not None and expr.nullable is not None
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
-        expected = ValueType(WHOLE_PARTITION_DECIMAL_SUM_TYPE, True)
-        if ValueType(expr.result_type, expr.nullable) != expected:
-            _fail(path, "decimal_abs result must be Optional<Decimal(35,2)>")
-        if argument != expected:
-            _fail(path, "decimal_abs input must be Optional<Decimal(35,2)>")
-        return expected
+        if not decimal.is_type(argument.name) or argument != ValueType(expr.result_type, expr.nullable):
+            _fail(path, "decimal_abs must preserve the Decimal type and nullability")
+        return argument
 
     if expr.kind == "cast_decimal":
         assert expr.result_type is not None and expr.nullable is not None

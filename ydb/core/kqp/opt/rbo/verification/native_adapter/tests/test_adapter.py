@@ -1107,6 +1107,24 @@ class AdapterTest(unittest.TestCase):
             with self.assertRaises(AdapterError):
                 lower(f.raw)
 
+    def test_abs_retains_the_exact_decimal_signature(self):
+        from native_adapter.scalars import Scalar
+
+        absolute = DEFAULT_SCALAR_HANDLERS["Abs"]
+        for dtype in ("Decimal(1,0)", "Decimal(19,19)", "Decimal(34,2)", "Decimal(35,0)", "Int32"):
+            for nullable in (False, True):
+                source = Scalar({"kind": "column", "column": "v"}, dtype, nullable)
+                result = absolute("Abs", [source])
+                self.assertEqual(result.signature, source.signature)
+                self.assertEqual(result.expression, {
+                    "kind": "integer_abs" if dtype == "Int32" else "decimal_abs",
+                    "type": dtype, "nullable": nullable, "arg": source.expression,
+                })
+        for args in ([], [source, source], [Scalar(source.expression, "Decimal(36,2)", True)],
+                     [Scalar(source.expression, "Utf8", False)]):
+            with self.assertRaises(AdapterError):
+                absolute("Abs", args)
+
     def test_closed_scalar_arithmetic_keeps_date_domain_and_binary64_rounding(self):
         from native_adapter.scalars import Scalar, DEFAULT_SCALAR_HANDLERS, _normal_double_quotient
         from rbo_verifier.types import MAX_DATE, MICROS_PER_UNIT

@@ -275,10 +275,10 @@ def _deviation_snapshot():
     return snapshot
 
 
-def _decimal_abs_snapshot():
+def _decimal_abs_snapshot(dtype="Decimal(35,2)", nullable=True):
     snapshot = _snapshot()
     snapshot["schema"]["tables"][0]["columns"] = [
-        {"name": "value", "type": "Decimal(35,2)", "nullable": True}
+        {"name": "value", "type": dtype, "nullable": nullable}
     ]
     snapshot["plan"] = {
         "nodes": [
@@ -300,8 +300,8 @@ def _decimal_abs_snapshot():
                         "expression": {
                             "kind": "decimal_abs",
                             "arg": _column("value"),
-                            "type": "Decimal(35,2)",
-                            "nullable": True,
+                            "type": dtype,
+                            "nullable": nullable,
                         },
                     }
                 ],
@@ -648,6 +648,18 @@ class WindowAverageTest(unittest.TestCase):
             ),
         )
 
+    def test_decimal_abs_preserves_precision_scale_and_nullability(self):
+        for precision, scale in ((1, 0), (7, 2), (19, 19), (34, 2), (35, 0)):
+            edge = 10**precision - 1
+            for nullable in (False, True):
+                dtype = f"Decimal({precision},{scale})"
+                raw = _decimal_abs_snapshot(dtype, nullable)
+                inputs = [-edge, -1, 0, edge, -decimal.INF, decimal.INF, decimal.NAN]
+                if nullable:
+                    inputs.append(None)
+                expected = Counter((abs(v) if v is not None else None,) for v in inputs)
+                self.assertEqual(_evaluate(raw, [(v,) for v in inputs]), expected)
+
     def test_window_avg_and_decimal_abs_json_grammars_are_closed(self):
         mixed = parse_snapshot(_snapshot())
         self.assertEqual(
@@ -698,13 +710,10 @@ class WindowAverageTest(unittest.TestCase):
             parse_snapshot(raw)
 
         for field, value, message in (
-            ("nullable", False, "Optional<Decimal"),
-            ("type", "Decimal(34,2)", "Optional<Decimal"),
-            (
-                "arg",
-                {"kind": "null", "type": "Int64"},
-                "input must be Optional<Decimal",
-            ),
+            ("nullable", False, "must preserve the Decimal"),
+            ("type", "Decimal(34,2)", "must preserve the Decimal"),
+            ("type", "Decimal(35,3)", "must preserve the Decimal"),
+            ("arg", {"kind": "null", "type": "Int64"}, "must preserve the Decimal"),
         ):
             raw = _decimal_abs_snapshot()
             raw["plan"]["nodes"][1]["columns"][0]["expression"][field] = value
