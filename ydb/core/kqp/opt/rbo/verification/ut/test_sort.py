@@ -3447,8 +3447,8 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             Column("state", "Double", True),
         )
         payloads = (
-            (10, 1, -4, 8, 3),
-            (20, 2, -7, 9, -1),
+            (10, 1, 3, 3, 3, 3),
+            (20, 2, -7, 6, -1, 6),
         )
         rows = tuple(
             Row(
@@ -3465,11 +3465,12 @@ class SortingNetworkEncodingTest(unittest.TestCase):
                             smt.int_value(maximum),
                             count,
                             smt.int_value(total),
+                            smt.int_value(positive_total),
                         ),
                     ),
                 },
             )
-            for carrier, count, minimum, maximum, total in payloads
+            for carrier, count, minimum, maximum, total, positive_total in payloads
         )
         script = smt.Script()
         family = relation._sorting_network_family(
@@ -3502,6 +3503,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
                     _ground(state.minimum, constants, script),
                     _ground(state.maximum, constants, script),
                     _ground(state.total, constants, script),
+                    _ground(state.positive_total, constants, script),
                 ))
             observed.add(tuple(sequence))
         self.assertEqual(

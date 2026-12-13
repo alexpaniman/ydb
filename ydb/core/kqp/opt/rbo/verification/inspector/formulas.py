@@ -157,13 +157,14 @@ class TermDag:
                 "terms": {
                     "count": self.ref(average.count), "minimum": self.ref(average.minimum),
                     "maximum": self.ref(average.maximum), "total": self.ref(average.total),
+                    "positive_total": self.ref(average.positive_total),
                 },
                 "bounds": {"count": str(average.count_bound)},
             })
         elif isinstance(average, IntegralAverageCertificate):
             metadata.append({
                 "kind": "integral_average_certificate", "role": "proof_metadata",
-                "terms": {"count": self.ref(average.count), "exact_sum": self.ref(average.exact_sum)},
+                "terms": {"count": self.ref(average.count), "exact_proper_sums": self.ref(average.exact_proper_sums)},
             })
         elif average is not None:
             raise InspectionError(f"unknown average metadata {type(average).__name__!r}")

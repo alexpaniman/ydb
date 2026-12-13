@@ -1391,13 +1391,39 @@ AVG preserves source nullability. Exporter admission mirrors `GetAvgResultType`
 and RBO aggregate type annotation, and still requires one direct matching
 intermediate/final state edge with identical ordered grouping keys.
 
-The kernel carries the integer total, count and source extrema through partial
-states. A completed scalar AVG is NULL for zero contributors. For at most two
-contributors, count and extrema identify the input multiset. For larger groups,
-the verifier bounds the magnitude of every partial sum by the maximum possible
-number of contributors times the maximum absolute input. If this and the count
-fit in the exact integer range of binary64, all visits and merges produce the
-same integer total. An ordinary equality on every component of an integer
+The [explicit evaluator](rbo_verifier/aggregate.py) carries the count,
+source extrema, integer total $T$ and sum $P$ of the positive integers
+through partial states. These are proof terms for the original non-NULL
+members. In particular a partial with inputs 9 and −10 contributes 9
+to $P$ even though its total is −1. A completed scalar AVG is NULL
+for zero contributors. For one or two contributors, count and extrema
+identify the input multiset.
+
+For larger groups the [YQL AVG implementation](../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
+converts each member to Double, adds individual or partial sums and
+divides the final sum by the count. Every proper subtree of additions
+uses a proper subset of the non-NULL members. The largest possible
+positive subtotal is bounded by $P$. If all members are strictly
+positive, a proper subset must omit at least the minimum. Applying
+the same argument to the negated integers gives two bounds.
+
+* The upper bound is $P - \max(0, \min x)$.
+* The magnitude of a negative subtotal is at most
+  $P - T - \max(0, -\max x)$.
+
+If both bounds are at most $2^{53}$, all input conversions and all
+proper additions are exact. The two children at the root then have
+an integer sum of magnitude at most $2^{54}$. Converting this total
+from Int64 to Double rounds exactly as the root addition does, even
+when the source is Uint64. Division uses the same converted Uint64
+count. If the source type and slot count already imply these bounds,
+the evaluator can omit the symbolic tests. Otherwise it checks the
+condition at the producer for every present group and every routing.
+The [subset test](ut/test_integral_average.py) compares both the direct
+and split formulas against explicit enumeration of all proper subsets
+of four optional Int64 inputs for all assignments to two tasks.
+
+An ordinary equality on every component of an integer
 unique key permits at most one matching row per probe. The logical proof
 propagates that fact through inner joins to bound group size. A union adds the
 row bounds of its arms, and an outer join uses the bounds of its two inputs.

@@ -674,6 +674,24 @@ def _decimal_average_result(
     )
 
 
+def _positive_part(value: smt.Term) -> smt.Term:
+    return smt.ite(smt.lt(smt.ZERO, value), value, smt.ZERO)
+
+
+def _exact_proper_sums(
+    total: smt.Term, positive_total: smt.Term, minimum: smt.Term, maximum: smt.Term,
+) -> smt.Term:
+    """Bound both signs of every proper subtotal of the selected integers."""
+    # All positive members together maximize a subtotal. If they exhaust
+    # the group, omit the smallest one to make the subset proper. Reflect
+    # the same argument for the negative members.
+    negative_magnitude = smt.sub(positive_total, total)
+    upper = smt.sub(positive_total, _positive_part(minimum))
+    lower_magnitude = smt.sub(negative_magnitude, _positive_part(smt.sub(smt.ZERO, maximum)))
+    limit = smt.int_value(1 << 53)
+    return smt.and_(smt.not_(smt.lt(limit, upper)), smt.not_(smt.lt(limit, lower_magnitude)))
+
+
 def integral_average_value(
     trait: AggregateTrait,
     phase: str,
@@ -688,6 +706,7 @@ def integral_average_value(
     assert trait.state.exact_when_count_at_most == 2
     count_terms: list[smt.Term] = []
     sum_terms: list[smt.Term] = []
+    partial_positives: list[smt.Term] = []
     count_bound = 0
     assert trait.state.source_type is not None
     bounds = integer_bounds(trait.state.source_type)
@@ -706,6 +725,9 @@ def integral_average_value(
                 )
             member_count = state.count
             contribution = state.total
+            # A partial can already contain cancellation. Retain the
+            # positives from the original rows, even for a negative total.
+            partial_positives.append(smt.ite(guard, state.positive_total, smt.ZERO))
             member_minimum = state.minimum
             member_maximum = state.maximum
             count_bound += state.count_bound
@@ -734,31 +756,26 @@ def integral_average_value(
         )
     count = smt.add(*count_terms)
     total = smt.add(*sum_terms)
-    # Every integer through 2**53 is exactly representable in binary64.
-    # This bound covers every visitation order and partial-state merge, including
-    # cancellation. A small final total alone would say nothing about rounding.
-    limit = (1 << 53) // max(count_bound, 1)
-    if count_bound > 1 << 53:
-        exact_sum = smt.FALSE
-    elif max(-bounds[0], bounds[1] - 1) <= limit:
-        exact_sum = smt.TRUE
+    if phase == "intermediate":
+        metadata = IntegralAverageState(
+            count=count, minimum=minimum, maximum=maximum, count_bound=count_bound,
+            total=total, positive_total=smt.add(*map(_positive_part, sum_terms)),
+        )
     else:
-        exact_sum = smt.and_(smt.not_(smt.lt(minimum, smt.int_value(-limit))),
-                             smt.not_(smt.lt(smt.int_value(limit), maximum)))
+        # If all proper subtrees are exact, the root rounds the same
+        # integer once. Its two children also bound |total| by 2**54,
+        # so the encoder can use a signed Int64 conversion even for Uint64.
+        if max(0, count_bound - 1) * max(-bounds[0], bounds[1] - 1) <= 1 << 53:
+            exact = smt.TRUE
+        else:
+            positives = partial_positives if phase == "final" else map(_positive_part, sum_terms)
+            exact = _exact_proper_sums(total, smt.add(*positives), minimum, maximum)
+        metadata = IntegralAverageCertificate(count, exact)
     return Value(
         trait.output_type,
         # A required intermediate carrier is present even for an empty input;
         # final AVG nullness depends on its member count, not carrier presence.
         smt.eq(count, smt.ZERO) if trait.output_nullable else smt.FALSE,
         encode(count, minimum, maximum, trait.state.source_type, total if count_bound > 2 else None),
-        average_metadata=(
-            IntegralAverageState(
-                count=count,
-                minimum=minimum,
-                maximum=maximum,
-                count_bound=count_bound,
-                total=total,
-            )
-            if phase == "intermediate" else IntegralAverageCertificate(count, exact_sum)
-        ),
+        average_metadata=metadata,
     )

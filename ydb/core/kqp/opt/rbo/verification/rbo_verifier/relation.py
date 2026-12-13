@@ -3485,6 +3485,7 @@ class _IntegralAverageStateLayout:
     minimum_lane: int
     maximum_lane: int
     total_lane: int
+    positive_total_lane: int
     count_bound: int
 
 
@@ -3550,7 +3551,7 @@ class _SortingNetworkRowCodec:
                     raise RelationError(
                         "sorting network row lost its integral avg state"
                     )
-                lanes.extend((state.count, state.minimum, state.maximum, state.total))
+                lanes.extend((state.count, state.minimum, state.maximum, state.total, state.positive_total))
             if column.binary64_state is not None:
                 state = value.binary64_state
                 if not isinstance(state, floating.VarianceState):
@@ -3582,6 +3583,7 @@ class _SortingNetworkRowCodec:
                 minimum=self.product.select(payload, state_layout.minimum_lane),
                 maximum=self.product.select(payload, state_layout.maximum_lane),
                 total=self.product.select(payload, state_layout.total_lane),
+                positive_total=self.product.select(payload, state_layout.positive_total_lane),
                 count_bound=state_layout.count_bound,
             )
         binary64_state = None
@@ -3767,6 +3769,7 @@ def _sorting_network_layout(relation: Relation) -> _SortingNetworkLayout:
                         or state.minimum.sort != smt.INT
                         or state.maximum.sort != smt.INT
                         or state.total.sort != smt.INT
+                        or state.positive_total.sort != smt.INT
                         or type(state.count_bound) is not int
                         or state.count_bound < 0
                         for state in integral_states
@@ -3779,12 +3782,14 @@ def _sorting_network_layout(relation: Relation) -> _SortingNetworkLayout:
                 minimum_lane = count_lane + 1
                 maximum_lane = count_lane + 2
                 total_lane = maximum_lane + 1
-                lane_sorts.extend((smt.INT, smt.INT, smt.INT, smt.INT))
+                positive_total_lane = total_lane + 1
+                lane_sorts.extend((smt.INT,) * 5)
                 average_state_layout = _IntegralAverageStateLayout(
                     count_lane,
                     minimum_lane,
                     maximum_lane,
                     total_lane,
+                    positive_total_lane,
                     max(state.count_bound for state in integral_states),
                 )
             else:
