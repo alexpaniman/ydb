@@ -26,9 +26,9 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `48dd40e661f` reproduced all 886 frozen two-row
+The standalone binary at `9025219a8cd` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 78.58 seconds alongside other suites. Of the 886
+It took 76.48 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,153 proofs, nine counterexample
 results and 140 unknowns. All 140 have at least one
@@ -40,17 +40,20 @@ filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
-and 2,304 generated checks at two rows gives 13,302 verdicts. At
-`48dd40e661f`, 13,297 matched `4b60eea1bb3` field for field. All five
-changes concern [ClickBench Q10](#clickbench-q10-at-the-rounding-boundary)
-shared subtree expansion. It uses a different proof at the four smaller
-bounds and now also proves at 10¹⁸.
+and 2,304 generated checks at two rows gives 13,302 verdicts.
+All statuses matched `48dd40e661f`. The [single-scan proof](#checking-rounded-aggregates-over-one-scan)
+changed 47 proof methods in `a66da53d34c`. Forty comparisons now use
+projection or sort proofs, and seven use logical bag congruence in place
+of archive identity. The remaining fields agreed. All 13,302 verdicts at
+`9025219a8cd` matched `a66da53d34c` field for field. The offline verifier
+source SHA-256 for this replay was
+`f0179bc413b6445d2bf4ab1a79d9898421818faeaf313c2aa3493c3d635cfa36`.
 The [function checks](#checking-witnesses-across-function-interpretations)
 also tested deliberately broken plans and cases where the calls can mask
 a difference. A [separate Decimal AVG check](#explicit-decimal-averages)
 measures solver performance on the original plans.
 
-All 1,911 tests across 74 modules passed with Z3 enabled and no skips.
+All 1,913 tests across 74 modules passed with Z3 enabled and no skips.
 The [test runner](README.md#develop-from-exports) used 16 groups with
 distinct CPUs. At `8a944a266c7` a split Decimal AVG test had returned
 `UNKNOWN` once during overlapping runs. The [split AVG comparison](#split-decimal-avg-and-small-counterexamples)
@@ -137,8 +140,6 @@ reproduced 207 proofs at two rows and 203 at 10¹⁸ rows. It also proved
 all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
-The offline verifier source SHA-256 for this replay was
-`a09772fee9564767949f7bb732543a650db61aea4f7e45a62e8b73f26a01d55a`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -243,6 +244,30 @@ and consumer timing. Reversing the inequality gave a counterexample
 in all six checks. Event 2 still changes where the scalar is checked.
 The [structural proofs](TRUSTED_CORE.md#review-a-logical-proof) reason
 about whole operators without constructing 10¹⁸ rows.
+
+### Checking rounded aggregates over one scan
+
+The [scan proof](TRUSTED_CORE.md#matching-one-scan) can match each visit
+to a complete tuple of grouping keys and arguments. For example, take
+`AVG(v), STDDEV_SAMP(v)` grouped by `k` over nullable Int64 inputs.
+Splitting `k > 0 AND v > 0` into two filters went from unknown to proved
+at three rows and 10¹⁸ rows per table in `a66da53d34c`.
+
+The same check can now replace both uses of `v` by `w` under
+`v = w AND v > 0`. The standalone binary proved both directions at three
+and 10¹⁸ rows. With `--explicit-rows`, Z3 proved both at one row and
+returned unknown at two under the stronger independent-schedule check.
+Replacing AND with OR prevented the structural proof. That control gave
+unknown at three rows and exceeded the explicit row construction limit
+at 10¹⁸.
+
+Run the [finite reference check](native_adapter/tests/check_scan_reductions.py)
+from this directory with `python3 -m native_adapter.tests.check_scan_reductions`.
+It builds 96 plans and computes which rows survive and which values each
+accumulator receives for 300 input tuples. On 9,120 ordered pairs the
+scan check matched all 528 pairs with identical selections and arguments
+and declined the other 8,592. This tests the input correspondence. It
+does not check the runtime implementation of the arithmetic.
 
 ### Checking direct scalar comparisons
 
@@ -1773,7 +1798,7 @@ physical equivalence question open.
 
 ### Replaying the open comparisons
 
-The standalone verifier at `48dd40e661f` checked 171 sets of replacement
+The standalone verifier at `9025219a8cd` checked 171 sets of replacement
 bounds on the 140 open comparisons in the 4,302-comparison run. Each
 set is an independent sufficient condition. A replay proves equality
 under its own bounds and leaves the original verdict open.
