@@ -2662,6 +2662,28 @@ class LogicalCongruenceTest(unittest.TestCase):
         check(replace(after, plan=replace(after.plan, nodes=expanded)), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_sibling_filter_can_combine_a_domain_and_a_direct_semijoin(self):
+        source = parse_snapshot(_in_snapshot())
+        outer, inner, selected = source.plan.nodes
+        member, = source.plan.subplans
+        extra = replace(inner, id="other", table="Other", columns=(ScanColumn("k", "other.k"),))
+        tables = (*source.tables, replace(source.tables[1], name=extra.table))
+        predicate = Expr("lt", (Expr("column", column="other.k"), Expr("column", column="outer.k")))
+        absent = ExistsSubplan("found", extra.id, predicate, ("outer.k",), (selected.id,))
+        test = Expr("not", (Expr("column", column=absent.binding),))
+        both = replace(selected, predicate=Expr("and", (test, selected.predicate)))
+        plan = replace(source.plan, nodes=(outer, inner, extra, both), subplans=(absent, member))
+        initial = ValidatedPlan(replace(source, tables=tables, plan=plan))
+        partial, = domain_exists_probes(initial, absent)
+        direct = Join(selected.id, partial.plan.node_map()[selected.id].input, inner.id, "left_semi",
+                      (JoinKey("outer.k", "inner.k"),), Expr("literal", result_type="Bool", value=True, nullable=False))
+        nodes = tuple(direct if n.id == selected.id else n for n in partial.plan.nodes)
+        after = replace(partial, plan=replace(partial.plan, nodes=nodes, subplans=()))
+        changed = tuple(replace(n, kind="left_anti") if n == direct else n for n in nodes)
+        bad = replace(after, plan=replace(after.plan, nodes=changed))
+        self.check_bound_filter(initial, after, bad)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_sibling_memberships_retain_independent_nulls_and_sources(self):
         before = parse_snapshot(_in_snapshot(lookup_nullable=True, output_nullable=True))
         first = replace(before.plan.subplans[0], nullable=True)
@@ -2678,7 +2700,7 @@ class LogicalCongruenceTest(unittest.TestCase):
 
         def inline(left, survivors):
             target = replace(left.snapshot, plan=replace(left.snapshot.plan, subplans=survivors))
-            return _inline_sibling_probes(left, target, 10**18)
+            return (form.snapshot for form in _inline_sibling_probes(left, target, 10**18))
 
         def verdict(candidate):
             problem = build_logical_kernel_problem_for_tests(before, candidate, 1, 5000)
@@ -2688,7 +2710,8 @@ class LogicalCongruenceTest(unittest.TestCase):
         partial, = inline(validated, (second,))
         self.assertEqual(partial.plan.subplans, (second,))
         self.assertEqual(verdict(partial), "VERIFIED_BOUNDED")
-        after, = inline(validated, ())
+        first_step, after = inline(validated, ())
+        self.assertEqual(first_step, partial)
         self.assertEqual(verdict(after), "VERIFIED_BOUNDED")
         domains = [n for n in after.plan.nodes if isinstance(n, Aggregate) and not n.aggregates]
         # Both sets of lookup keys come directly from the original rows.

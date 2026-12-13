@@ -31,7 +31,7 @@ def subquery_observation(before, after, after_schemas, row_bound):
     for form in chain(grouped_scalar_lookups(before, row_bound), restricted_membership(before),
                       domain_exists_probes(before, inner_keys=True), domain_exists_probes(before),
                       membership_values(before, row_bound, inner_keys=True),
-                      membership_values(before, row_bound), _inline_sibling_probes(before, after, row_bound)):
+                      membership_values(before, row_bound)):
         try:
             schemas = ValidatedPlan(form).schemas
         except SnapshotError:
@@ -40,7 +40,8 @@ def subquery_observation(before, after, after_schemas, row_bound):
                                     schemas=(schemas, after_schemas), preserve_scan_order=False)
         if result is not None:
             return result
-    for form in chain(singleton_scalar_lookups(before, row_bound), bound_boolean_filters(before)):
+    for form in chain(_inline_sibling_probes(before, after, row_bound), singleton_scalar_lookups(before, row_bound),
+                      bound_boolean_filters(before)):
         result = proven_observation(form.snapshot, after, before_evaluation=True, row_bound=row_bound,
                                     schemas=(form.schemas, after_schemas), preserve_scan_order=False)
         if result is not None:
@@ -1136,8 +1137,9 @@ def _inline_sibling_probes(validated, after, row_bound):
             validated = ValidatedPlan(form)
         except SnapshotError:
             return
-    if len(validated.snapshot.plan.subplans) < len(plan.subplans):
-        yield validated.snapshot
+        # A later IN may already match a direct semijoin. Comparing here
+        # avoids building a second, unnecessary domain for that predicate.
+        yield validated
 
 
 def _matching_parameters(validated, sub, outer, names, fresh, *, inner_keys):
