@@ -35,8 +35,8 @@ _MIN_SCOPE_CACHE_DAG_NODES = 65_536
 _MAX_BINARY_SUBSTITUTION_NODES = 512
 # Limit the additional DAG built by an optional schedule proof.
 _MAX_CHOICE_SUBSTITUTION_NODES = 65_536
-# Keep optional witness descriptions smaller than the verification itself.
-_MAX_MODEL_FLAG_NODES = 16_384
+# Bound the graph walks used for optional witness flags and search hints.
+_MAX_WITNESS_WALK_NODES = 16_384
 
 
 class SmtError(ValueError):
@@ -1126,7 +1126,7 @@ def model_flags(predicates: Sequence[Term]) -> tuple[ModelFlag, ...]:
         term = pending.pop()
         if id(term) in seen:
             continue
-        if len(seen) >= _MAX_MODEL_FLAG_NODES or term.operation in {"exists", "forall"}:
+        if len(seen) >= _MAX_WITNESS_WALK_NODES or term.operation in {"exists", "forall"}:
             return ()
         seen.add(id(term))
         pending.extend(term.arguments)
@@ -1608,6 +1608,42 @@ class Script:
             if low not in fixed or high not in fixed:
                 constraints.append(lt(by_rank[low], by_rank[high]))
         return and_(*constraints)
+
+    def alternate_literal_comparison(self, root: Term, values: Mapping[str, bool | int | str]) -> Term:
+        """Suggest one more input by changing a comparison with a literal.
+
+        This is a search hint only. Visit direct input comparisons in the
+        mismatch, skipping binders and large graphs. Never add an assertion.
+        """
+        universe = self._string_universe
+        if universe is None:
+            raise SmtError("string order universe is not sealed")
+        literals = {term: universe.rank(text) for text, term in self._string_literals.items()}
+        changes = []
+        seen = set()
+        pending = [root]
+        while pending:
+            term = pending.pop()
+            if id(term) in seen or term.operation in {"exists", "forall"}:
+                continue
+            seen.add(id(term))
+            if len(seen) + len(pending) + len(term.arguments) > _MAX_WITNESS_WALK_NODES:
+                return FALSE
+            pending.extend(term.arguments)
+            if term.operation not in {"=", "<"}:
+                continue
+            left, right = term.arguments
+            for variable, literal in ((left, right), (right, left)):
+                if variable.operation != "symbol" or variable.atom not in values:
+                    continue
+                constant = literal.atom if literal.operation in {"int", "bool"} else literals.get(literal)
+                value = values[variable.atom]
+                if type(value) not in (int, bool) or type(value) is not type(constant):
+                    continue
+                a, b = (value, constant) if variable is left else (constant, value)
+                held = a == b if term.operation == "=" else a < b
+                changes.append(not_(term) if held else term)
+        return or_(*changes)
 
     @property
     def declarations(self) -> tuple[DeclarationRecord, ...]:

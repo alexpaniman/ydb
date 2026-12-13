@@ -4854,6 +4854,37 @@ class BundleContractTest(unittest.TestCase):
         self.assertIn("binary64", result.reason)
         self.assertNotIn("witness_method", result.to_json())
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_function_replay_matches_every_boolean_table_on_a_string_guard(self):
+        # Two input classes, each with two possible function answers. A
+        # witness is valid only when both answers force the mismatch on
+        # the same input. Exercise either class as the decisive one.
+        for mask in range(16):
+            script = smt.Script()
+            x = script.fresh_constant("parameter", smt.INT)
+            script.register_string_term(x)
+            at_literal = smt.eq(x, script.string_atom("é"))
+            answer = script.fresh_function("opaque", (smt.INT,), smt.BOOL)(x)
+
+            def branch(offset):
+                return smt.ite(answer, smt.bool_value(bool(mask & (2 << offset))),
+                               smt.bool_value(bool(mask & (1 << offset))))
+
+            test = smt.ite(at_literal, branch(2), branch(0))
+            mismatch = relation_model.FamilyMismatch(test, (relation_model.MismatchBranch("case", test),))
+            problem = verifier._finish_problem(script, {}, mismatch, [], abstract_udf=True,
+                                               parameters={"$x": Value("String", smt.FALSE, x)})
+            result = solve(problem, SOLVER, 1, 5000)
+            decisive = {is_literal for is_literal in (False, True)
+                        if all(mask & (1 << (2 * is_literal + bit)) for bit in (0, 1))}
+            with self.subTest(mask=mask):
+                if decisive:
+                    self.assertEqual(result.status, "COUNTEREXAMPLE")
+                    self.assertIn(result.parameters["$x"] == "é", decisive)
+                else:
+                    self.assertEqual(result.status, "UNKNOWN" if mask else "VERIFIED_BOUNDED")
+                    self.assertIsNone(result.witness)
+
     def test_many_result_slots_with_independent_choices(self):
         family = relation_model.RelationFamily(tuple(self._family([i]).outcomes[0] for i in range(2)))
         # 65,536 tuples on each side, four payload comparisons per slot.
