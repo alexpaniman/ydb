@@ -102,6 +102,14 @@ Different upper bounds still allow an explicit rank comparison.
 Different orders require an [explicit comparator check](#comparing-different-sort-keys)
 or evaluation of both original sorts.
 
+For a bag equality whose matcher expects a particular source shape,
+use `_prove_directed_bags`. The usual algebra tries the supplied direction
+first. If the fast paths fail, the same rules can match the expansion on
+the other side. Each input keeps its original enclosing limits for checking
+scalar demand. Both attempts use the original observation and row bound
+and go through `_input_proof`. The verifier never swaps the inputs of
+the row evaluator or the side labels on exclusions and witnesses.
+
 An unconditional rule must establish its own error and domain conditions.
 If the rule needs checks performed by the row evaluator, add it to
 `in_domain_method`. That method can discharge the semantic mismatch only.

@@ -103,6 +103,50 @@ class LogicalComparison:
         # the same interval preserves equality of the resulting languages.
         return self._root_proof(method, "sequence")
 
+    def _prove_directed_bags(self, *, reverse: bool) -> Proof | None:
+        """Match a source pattern and its expansion in either argument order.
+
+        Only the matcher changes direction. The comparison still owns the
+        original order requirement, interval, and bound. These rules prove
+        equality without assumptions about either side's evaluation.
+        """
+        if self.input_order is True or not self.can_lift_bag_proof:
+            return None
+        left, right = self.inputs[::-1] if reverse else self.inputs
+        if left.snapshot.stage_graph is not None or right.snapshot.stage_graph is not None:
+            return None
+        bound = self.row_bound
+        if self.input_order is False:
+            from .full_join import restore_full_join
+            from .logical_congruence import proven_observation
+            restored = restore_full_join(right)
+            if restored is not None and proven_observation(
+                    left.snapshot, restored.snapshot, before_evaluation=True, row_bound=bound,
+                    schemas=(left.schemas, restored.schemas), preserve_scan_order=False) == "bag":
+                return self._input_proof("logical_bag_congruence", "bag")
+
+            from .subquery_congruence import correlated_bag_observation
+            if correlated_bag_observation(left, right, bound) is not None:
+                return self._input_proof("logical_bag_congruence", "bag")
+            if self.terminals is None or not self.terminals[0].start:
+                from .projection_congruence import common_result_maps
+                limit = self.terminals[0].limit if self.terminals else None
+                if common_result_maps(left, right, bound, limit):
+                    return self._input_proof("logical_bag_congruence", "bag")
+
+            # Keep each input paired with its enclosing LIMIT when checking
+            # which scalar failures can reach the original result.
+            from .subquery_congruence import checked_filter_observation
+            first, second = self.roots[::-1] if reverse else self.roots
+            result = checked_filter_observation(left, right, bound, (first.snapshot, second.snapshot))
+            if result is not None:
+                return self._input_proof("logical_checked_filter_congruence", result)
+
+        from .dependent_domain import proves_domain_elimination
+        if proves_domain_elimination(left, right, bound):
+            return self._input_proof("logical_domain_congruence", "bag")
+        return None
+
     def prove_algebra(self) -> Proof | None:
         """Check equality of the inputs before attempting native identity."""
         if not self.can_lift_bag_proof:
@@ -119,27 +163,8 @@ class LogicalComparison:
         if result is not None:
             return self._input_proof("logical_bag_congruence", result)
 
-        if self.input_order is False and before.stage_graph is None and after.stage_graph is None:
-            from .full_join import restore_full_join
-            restored = restore_full_join(right)
-            if restored is not None and proven_observation(
-                    before, restored.snapshot, before_evaluation=True, row_bound=bound,
-                    schemas=(left.schemas, restored.schemas), preserve_scan_order=False) == "bag":
-                return self._input_proof("logical_bag_congruence", "bag")
-
-            from .subquery_congruence import correlated_bag_observation
-            if correlated_bag_observation(left, right, bound) is not None:
-                return self._input_proof("logical_bag_congruence", "bag")
-            if self.terminals is None or not self.terminals[0].start:
-                from .projection_congruence import common_result_maps
-                limit = self.terminals[0].limit if self.terminals else None
-                if common_result_maps(left, right, bound, limit):
-                    return self._input_proof("logical_bag_congruence", "bag")
-
-        if self.input_order is not True and before.stage_graph is None and after.stage_graph is None:
-            from .dependent_domain import proves_domain_elimination
-            if proves_domain_elimination(left, right, bound):
-                return self._input_proof("logical_domain_congruence", "bag")
+        if proof := self._prove_directed_bags(reverse=False):
+            return proof
 
         # Scalar errors may be hidden by an enclosing LIMIT. Check demand
         # against the original plans even when proving the inputs as bags.
@@ -149,10 +174,6 @@ class LogicalComparison:
         if result is not None:
             return self._input_proof("logical_membership_scalar_congruence", result)
         if self.input_order is False:
-            from .subquery_congruence import checked_filter_observation
-            result = checked_filter_observation(left, right, bound, originals)
-            if result is not None:
-                return self._input_proof("logical_checked_filter_congruence", result)
             from .keyed_scalar import keyed_scalar_equivalent
             if keyed_scalar_equivalent(left, right, bound, originals):
                 return self._input_proof("logical_keyed_scalar_congruence", "bag")
@@ -196,7 +217,10 @@ class LogicalComparison:
             return None
         from .split_aggregate import split_aggregate_observation
         result = split_aggregate_observation(*self.inputs, bound)
-        return self._input_proof("logical_split_aggregate_congruence", result)
+        if proof := self._input_proof("logical_split_aggregate_congruence", result):
+            return proof
+        # Defer the second orientation until the usual fast paths miss.
+        return self._prove_directed_bags(reverse=True)
 
     def in_domain_method(
         self,

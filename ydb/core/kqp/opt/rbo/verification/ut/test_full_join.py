@@ -50,12 +50,14 @@ def pair(*, key=("id",), nullable=False, equal_nulls=False, substitute_default=F
 
 class FullJoinTest(unittest.TestCase):
     def check(self, before, after, expected):
-        proof = build_transformation_pair_problem(before, after, 10**18, observation_snapshot=before,
-                                                 structural_only=True)
-        if expected == "VERIFIED_BOUNDED":
-            self.assertEqual(proof.proof_method, "logical_bag_congruence")
-        else:
-            self.assertIsNone(proof)
+        for left, right in ((before, after), (after, before)):
+            proof = build_transformation_pair_problem(
+                left, right, 10**18, observation_snapshot=before, structural_only=True,
+            )
+            if expected == "VERIFIED_BOUNDED":
+                self.assertEqual(proof.proof_method, "logical_bag_congruence")
+            else:
+                self.assertIsNone(proof)
         problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
         self.assertIsNone(problem.proof_method)
         self.assertEqual(solve(problem, SOLVER, 2, 10000).status, expected)

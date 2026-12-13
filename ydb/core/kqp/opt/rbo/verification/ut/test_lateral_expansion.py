@@ -342,9 +342,11 @@ class LateralExpansionTest(unittest.TestCase):
                 lookup = tuple(selector if isinstance(n, Limit) else n for n in body)
                 nodes = (left, right, probe, domain, *lookup, join)
                 after = replace(source, plan=Plan(nodes, join.id, ("p",), ()))
-                proof = build_transformation_pair_problem(before, after, 10**18, observation_snapshot=before,
-                                                          structural_only=True)
-                self.assertEqual(proof is not None, valid)
+                for lhs, rhs in ((before, after), (after, before)):
+                    proof = build_transformation_pair_problem(
+                        lhs, rhs, 10**18, observation_snapshot=before, structural_only=True,
+                    )
+                    self.assertEqual(proof is not None, valid)
                 reference = explicit(before, after, TableRowBounds(2, {"L": 1}))
                 self.assertEqual(reference, "VERIFIED_BOUNDED" if valid else "COUNTEREXAMPLE")
 
