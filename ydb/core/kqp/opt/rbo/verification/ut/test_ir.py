@@ -4252,7 +4252,7 @@ class SnapshotTest(unittest.TestCase):
         snapshot = parse_snapshot(value)
         self.assertEqual(snapshot.stage_graph.root_stage, "s0")
 
-    def test_row_storage_source_stage_must_contain_only_the_scan(self):
+    def test_row_source_runs_a_local_filter_and_checks_scan_storage(self):
         value = copy.deepcopy(minimal_snapshot())
         value["stage_graph"] = {
             "root_stage": "s0",
@@ -4268,10 +4268,13 @@ class SnapshotTest(unittest.TestCase):
             "edges": [],
             "assumptions": [],
         }
-        with self.assertRaisesRegex(SnapshotError, "row-storage source stage.*only its scan"):
+        value["plan"]["nodes"][0]["storage"] = "row"
+        parse_snapshot(value)
+        value["plan"]["nodes"][0]["storage"] = "column"
+        with self.assertRaisesRegex(SnapshotError, "source storage disagrees"):
             parse_snapshot(value)
 
-    def test_row_source_accepts_only_a_passive_result_projection(self):
+    def test_row_source_accepts_typed_computations_over_the_read(self):
         value = copy.deepcopy(minimal_snapshot())
         value["plan"]["nodes"] = [value["plan"]["nodes"][0], {
             "id": "result", "op": "project", "input": "scan", "ordered": True,
@@ -4287,10 +4290,13 @@ class SnapshotTest(unittest.TestCase):
         }
         parse_snapshot(value)
         for expression in ({"kind": "literal", "type": "Int64", "value": 1},
-                           {"kind": "add", "left": {"kind": "column", "column": "a.k"},
+                           {"kind": "add", "type": "Int64", "nullable": False,
+                            "left": {"kind": "column", "column": "a.k"},
                             "right": {"kind": "literal", "type": "Int64", "value": 1}}):
+            value["plan"]["nodes"][1]["columns"][0]["expression"] = expression
+            parse_snapshot(value)
             malformed = copy.deepcopy(value)
-            malformed["plan"]["nodes"][1]["columns"][0]["expression"] = expression
+            malformed["plan"]["nodes"][1]["columns"][0]["expression"]["type"] = "Bool"
             with self.assertRaises(SnapshotError):
                 parse_snapshot(malformed)
 

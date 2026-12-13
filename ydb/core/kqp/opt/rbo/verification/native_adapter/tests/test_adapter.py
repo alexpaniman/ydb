@@ -1841,7 +1841,7 @@ class SolverTest(unittest.TestCase):
         left = replace(left, tables=(table,))
         guard = replace(project, columns=(project.columns[0], replace(project.columns[1],
                         require_at_most_one=scan.columns[0].output)))
-        source = Stage("source", (scan.id,), (), (StageOutput(0, scan.id),), "column")
+        source = Stage("source", (scan.id,), (), (StageOutput(0, scan.id),), scan.storage)
         root = Stage("root", (project.id,), (scan.id,), (StageOutput(0, project.id),), None)
         edge = StageEdge("gather", source.id, root.id, 0, 0, 0, "union_all", parallel=False)
         right = replace(left, plan=replace(left.plan, nodes=(scan, guard)), stage_graph=StageGraph(root.id, (source, root), (edge,)))

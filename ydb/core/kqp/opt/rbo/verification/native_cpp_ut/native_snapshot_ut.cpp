@@ -5310,6 +5310,29 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         UNIT_ASSERT_STRING_CONTAINS(exported.UnsupportedReason, "invalid stage");
     }
 
+    Y_UNIT_TEST(RowSourceProofExecutesTheLocalFilter) {
+        TFixture fixture;
+        const auto pos = TPositionHandle();
+        auto read = fixture.Read();
+        TOpRoot initial(read, pos, {{fixture.Key, "key"}});
+        const auto before = fixture.Export(initial);
+        Parse(before);
+        for (bool pass : {true, false}) {
+            auto predicate = MakeConstant("Bool", pass ? "true" : "false", pos, &fixture.Expr);
+            predicate.GetExpressionBody()->SetTypeAnn(fixture.Expr.MakeType<TDataExprType>(NUdf::EDataSlot::Bool));
+            auto filter = MakeIntrusive<TOpFilter>(read, pos, predicate);
+            filter->Type = read->Type;
+            TOpRoot final(filter, pos, {{fixture.Key, "key"}});
+            const auto stage = final.PlanProps.StageGraph.AddSourceStage(NYql::EStorageType::RowStorage).Id();
+            read->Props.StageId = stage;
+            filter->Props.StageId = stage;
+            const auto after = fixture.Export(final);
+            Parse(after);
+            const TString expected = pass ? "VERIFIED_BOUNDED" : "COUNTEREXAMPLE";
+            UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, after.Json), expected);
+        }
+    }
+
     Y_UNIT_TEST(RowSourceProofObservesEveryResultPosition) {
         TFixture fixture;
         auto read = fixture.Read();

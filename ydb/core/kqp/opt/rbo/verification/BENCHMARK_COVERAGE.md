@@ -42,7 +42,7 @@ Z3 4.16.0 and the standalone verifier gave the following results.
 | Adjacent events, single bound | 2 | 364 | 3 | 0 |
 | Adjacent events, single bound | 10¹⁸ | 362 | 0 | 5 |
 | Initial to last logical plan, bound sweep | 2 and 10¹⁸ each | 21 | 3 | 0 |
-| Initial to physical endpoint, bound sweep | 2 and 10¹⁸ each | 15 | 3 | 6 |
+| Initial to physical endpoint, bound sweep with row-stage support | 2 and 10¹⁸ each | 21 | 3 | 0 |
 
 The three [COUNT DISTINCT witnesses](FINDINGS.md#count-distinct-can-overcount-a-grand-total)
 also refute the large bound. Rechecking event 2 of `GeneratedGroups-16`
@@ -51,8 +51,12 @@ two-row witness forward. The single-bound batch hits the explicit row
 limit instead. That leaves two large-bound event gaps, both in `Scope-02`.
 Event 7 pushes a dependent join through an aggregate and event 9 removes
 the dependent join domain. The full logical comparison proves directly.
-The physical exporter rejected the row-storage source stages in
-`Grouping-01`, `Grouping-02`, `GeneratedGroups-03`, `08`, `13` and `Scope-02`.
+The original physical exporter rejected the row-storage source stages
+in `Grouping-01`, `Grouping-02`, `GeneratedGroups-03`, `08`, `13` and
+`Scope-02`. After recapturing with the [row-stage program](contracts/THEOREM.md)
+enabled, all six proved by physical congruence at both bounds and
+independently with `--explicit-rows --rows 2`. The other 18 endpoint
+verdicts matched the original run at each bound.
 
 The [batch command](offline/README.md#quick-batch-check) at `a19a392782b`
 reproduced all 886 frozen two-row JSON verdicts. The standalone binary
