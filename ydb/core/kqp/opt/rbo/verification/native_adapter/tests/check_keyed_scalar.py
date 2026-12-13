@@ -16,7 +16,7 @@ from native_adapter.cli import load_for_verification
 from offline.corpus import load_corpus, relative_file, validate_case_artifacts
 from rbo_verifier import verify
 from rbo_verifier.bounds import base_table_resolver
-from rbo_verifier.ir import Aggregate
+from rbo_verifier.ir import Aggregate, Expr, NATIVE_UDF_FINGERPRINT_PREFIX, Project, Projection
 from tools.generate_rules import INNER, LINKS, OUTER, SCHEMA, examples
 
 
@@ -88,9 +88,32 @@ def cases(root):
         raise ValueError(f"missing {len(remaining)} scalar queries")
 
 
+def with_projection(snapshot, kind):
+    """Keep the original outputs and add a total expression on both sides."""
+    plan = snapshot.plan
+    root = plan.node_map()[plan.root]
+    if not isinstance(root, Project) or root.columns[0].output != "result[0]:id":
+        raise ValueError("expected a direct projection of the probe id")
+    if kind == "opaque":
+        expression = Expr("opaque", (root.columns[0].expression,), result_type="Uint64", nullable=False,
+                          fingerprint=NATIVE_UDF_FINGERPRINT_PREFIX + "test")
+    elif kind == "suffix":
+        text = Expr("parameter", parameter="$s", result_type="String", nullable=False)
+        suffix = Expr("literal", result_type="String", nullable=False, value="b")
+        expression = Expr("text_call", (text, suffix), result_type="Bool", nullable=False, fingerprint="EndsWith")
+    else:
+        raise ValueError(kind)
+    extra = Projection("extra", expression)
+    projected = replace(root, columns=(*root.columns, extra))
+    nodes = tuple(projected if n.id == root.id else n for n in plan.nodes)
+    return replace(snapshot, plan=replace(plan, nodes=nodes, output=(*plan.output, extra.output)))
+
+
 def check(inputs):
-    path, case, solver = inputs
+    path, case, solver, projection = inputs
     original, _ = load_for_verification(path, allow_native_context=True)
+    if projection != "original":
+        original = with_projection(original, projection)
     plan = original.plan
     group, = (n for n in plan.nodes if isinstance(n, Aggregate))
     count, minimum = group.aggregates
@@ -109,7 +132,13 @@ def check(inputs):
             raise AssertionError((path, case, explicit, result.to_json()))
         if result.status == "COUNTEREXAMPLE":
             left, right = (result.witness[table("/Root/" + name, "witness").name] for name in ("lhs", "rhs"))
-            if result.witness_error_side != "before" or not case.separates(left, right):
+            if projection == "original":
+                confirmed = result.witness_error_side == "before"
+            else:
+                # The solver leaves the direction open during universal
+                # replay. The SQL reference checks that direction below.
+                confirmed = result.to_json().get("witness_method") == "function_independent"
+            if not confirmed or not case.separates(left, right):
                 raise AssertionError((path, case, explicit, result.to_json()))
     return case.expected()
 
@@ -119,7 +148,9 @@ if __name__ == "__main__":
     parser.add_argument("corpus", type=Path)
     parser.add_argument("--solver", required=True)
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--projection", choices=("original", "opaque", "suffix"), default="original")
     args = parser.parse_args()
     with ProcessPoolExecutor(args.workers) as pool:
-        results = Counter(pool.map(check, ((path, case, args.solver) for path, case in cases(args.corpus))))
+        inputs = ((path, case, args.solver, args.projection) for path, case in cases(args.corpus))
+        results = Counter(pool.map(check, inputs))
     print(f"{results.total()} pairs checked both ways, {dict(results)}")

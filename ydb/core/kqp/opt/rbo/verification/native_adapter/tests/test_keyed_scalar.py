@@ -86,6 +86,13 @@ def change(snapshot, ident, **fields):
     return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes))
 
 
+def deduplicate_lookup(before):
+    group = before.plan.node_map()["group"]
+    dedup = Aggregate("dedup", group.input, (*group.keys, "v", "one"), (), "undefined", False)
+    after = change(before, "group", input=dedup.id)
+    return replace(after, plan=replace(after.plan, nodes=(*after.plan.nodes, dedup)))
+
+
 def proves(left, right, bound=10**18, timing=None):
     return keyed_scalar_equivalent(ValidatedPlan(left), ValidatedPlan(right), bound, (left, right), timing=timing)
 
@@ -732,10 +739,7 @@ class KeyedScalarTests(unittest.TestCase):
         use = before.plan.nodes[-1]
         before = change(before, "use", columns=(*use.columns, Projection("p", col("p"))))
         before = replace(before, plan=replace(before.plan, output=("p", "answer")))
-        group = before.plan.node_map()["group"]
-        dedup = Aggregate("dedup", group.input, (*group.keys, "v", "one"), (), "undefined", False)
-        after = change(before, "group", input=dedup.id)
-        after = replace(after, plan=replace(after.plan, nodes=(*after.plan.nodes, dedup)))
+        after = deduplicate_lookup(before)
 
         def sort(s, cap):
             node = Sort("sorted", s.plan.root, (SortOrder("p", True, True),), cap, "undefined")
@@ -757,6 +761,24 @@ class KeyedScalarTests(unittest.TestCase):
             self.assertEqual(limited.status, "UNKNOWN")
             dead = [replace(s, plan=replace(s.plan, output=("p",))) for s in (before, after)]
             self.assertEqual(check(*dead, explicit).status, "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_returned_copy_next_to_a_conditional_read(self):
+        _, before = pair(output=True)
+        # Only the copy needs s. The other output mentions it in a dead arm.
+        use = before.plan.nodes[-1]
+        other = Projection("other", Expr("if", (TRUE, col("p"), col("s")), result_type="Int64", nullable=True))
+        before = change(before, "use", columns=(*use.columns, other))
+        after = deduplicate_lookup(before)
+        for explicit in (True, False):
+            for output, expected in ((("answer", "other"), "COUNTEREXAMPLE"), (("other",), "UNKNOWN")):
+                left, right = (replace(s, plan=replace(s.plan, output=output)) for s in (before, after))
+                problem = verify.build_transformation_pair_problem(
+                    left, right, 2, 5000, observation_snapshot=left, explicit_rows=explicit)
+                result = verify.solve(problem, SOLVER, 2, 5000)
+                self.assertEqual(result.status, expected)
+                if expected == "COUNTEREXAMPLE":
+                    self.assertEqual(result.witness_error_side, "before")
 
     def test_null_rejection_must_be_proved(self):
         left, right = pair(nullable=True, null_safe=True)
