@@ -496,6 +496,13 @@ prove that its COUNT guard always passes. For example, a calendar dependency
 can bound the DISTINCT month lookup in [TPC-DS Q6](../BENCHMARK_COVERAGE.md#sufficient-conditions-for-the-open-logical-comparisons).
 Use `--determines` only when the data satisfies the stated dependency.
 
+After finding an example, the verifier can trace the checked lookup
+to its storage table. It tries a per-key row limit for a grouped lookup,
+a dependency for a filtered DISTINCT or unique key, or a single input
+row for an unkeyed lookup. If the full pair proves again, the verdict
+includes `restricted_proofs.scalar_lookups`. The top-level `UNKNOWN`
+still describes the original comparison.
+
 For logical pairs at two rows or more, `guard_example` can show an input on
 which a scalar cardinality check can fail. The search first tries at most
 two rows across all tables together. The nested `sample_bounds`
@@ -517,6 +524,36 @@ decoded counterexample carries over. Its `witness_table_row_bounds` records
 the search caps, while `row_bound` describes the requested domain. An
 unsuccessful search leaves the original verdict in place. The verifier skips
 this extra search when it has already proved agreement outside all exclusions.
+
+### Replaying a restricted proof
+
+Each entry in `restricted_proofs` is a separate sufficient condition.
+Use **all** the bounds in one entry together. The `replay_bounds` array
+replaces `--rows` or `--row-bounds` and all six input restriction options.
+It includes restrictions from the original command. Keep the same plan
+files, observation, solver and any UDF contract. Check the returned plan
+digests against the original verdict.
+
+For example, the generated `stage.00-scalar-13.sql.r0` pair can return
+`["--rows=2", "--max-key-rows=/Root/rhs:k=1"]`. With `pair` set to the
+case directory, replay it from the verifier directory.
+
+```bash
+python3 -m native_adapter verify "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/before.json" --solver "$z3" \
+  --rows=2 --max-key-rows=/Root/rhs:k=1
+```
+
+The proof applies only if each key in `rhs` occurs at most once.
+The cap groups NULLs together. A nullable UNIQUE constraint that permits
+multiple NULLs may be insufficient. Raise the cap to two to recover the
+original ambiguity.
+
+Pass each array element as one argument. The verifier uses a short
+table path only if it resolves unambiguously. It omits the array when
+the command-line syntax cannot express the exact proved bounds.
+
+### Choosing a smaller bound for one table
 
 Add a repeatable table cap when one input needs a smaller bound. For example,
 `--rows 1000000 --table-rows /Root/test/ds/date_dim=1` checks up to a million
