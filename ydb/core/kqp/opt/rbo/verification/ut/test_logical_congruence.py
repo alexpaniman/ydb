@@ -1117,6 +1117,33 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(proven_observation(snapshot, snapshot, before_evaluation=True, row_bound=bound,
                                                     schemas=(schemas, schemas), preserve_scan_order=False), expected)
 
+    def test_count_only_scan_can_swap_sides_but_must_keep_its_filter(self):
+        table = Table("items", (Column("k", "Int32", True),), ())
+        keys = Scan("read", table.name, (ScanColumn("k", "k"),), None, None)
+        group = Aggregate("groups", keys.id, ("k",), (), "undefined", False)
+        rows = Scan("rows", table.name, (), None, None)
+        unit = Project("unit", rows.id, (Projection("v", Expr("void")),), False)
+        trait = AggregateTrait("v", "count", "n", "Uint64", False, False, False)
+        count = Aggregate("count", unit.id, (), (trait,), "undefined", False)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        product = Join("pairs", group.id, count.id, "cross", (), truth)
+
+        def query(nodes):
+            return Snapshot((table,), Plan(nodes, product.id, ("k", "n"), ()), unordered_result=True)
+
+        before = query((keys, group, rows, unit, count, product))
+        swapped = replace(product, left=count.id, right=group.id)
+        for keep in (True, False):
+            source = (rows,) if keep else (rows, Filter("none", rows.id, replace(truth, value=False)))
+            after = query((*source, replace(unit, input=source[-1].id), count, keys, group, swapped))
+            schemas = tuple(ValidatedPlan(s).schemas for s in (before, after))
+            result = proven_observation(before, after, before_evaluation=True, row_bound=10**18, schemas=schemas)
+            self.assertEqual(result, "bag" if keep else None)
+            if SOLVER:
+                explicit = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
+                self.assertEqual(solve(explicit, SOLVER, 2, 10000).status,
+                                 "VERIFIED_BOUNDED" if keep else "COUNTEREXAMPLE")
+
     def test_self_join_observes_distinct_variance_groups(self):
         table = Table("items", (Column("k", "Int32", False), Column("v", "Int64", True)), ())
         scan = Scan("read", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)

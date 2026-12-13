@@ -63,6 +63,17 @@ def column_type(raw, name, carriers):
     return scalar_type(raw)
 
 
+def _key_only_group(fields):
+    """The same column ID can be selected under several result aliases.
+
+    GROUP BY (k, k) and GROUP BY k partition NULLs identically.
+    TPhysicalAggregationBuilder::GetKeyFields also emits the first
+    occurrence of each ID in the intermediate and final phases. Only
+    the grouping tuple is normalized. Result slots and routes are kept.
+    """
+    return fields.get("traits") == [] and fields.get("distinct_all") is False
+
+
 def row_type(raw, carriers=None, repeated=()):
     require(raw is not None and raw["kind"] == 5 and raw["item"]["kind"] == 3,
             "operator must carry List<Struct> annotation")
@@ -748,7 +759,7 @@ class Lowerer:
                 traits.append(semantic_trait)
             aggregate = {**result, "op": "aggregate", "keys": array(fields["keys"]), "aggregates": traits,
                          "distinct_all": boolean(fields["distinct_all"])}
-            if phase == "Undefined" and not traits and not aggregate["distinct_all"] and self.execution is None:
+            if _key_only_group(fields):
                 aggregate["keys"] = list(dict.fromkeys(aggregate["keys"]))
             checked = set()
             if phase == "Final" and aggregate["keys"]:
@@ -823,11 +834,7 @@ class Lowerer:
             require(kind == "Map" and pending <= {d["output"] for d in fields["definitions"]},
                     "Join has unexplained stale output columns")
             pending.clear()
-        if (kind == "Aggregate" and self.execution is None and fields.get("phase") == "Undefined"
-                and fields.get("traits") == [] and fields.get("distinct_all") is False):
-            # Decorrelation may group by both a correlation field and a
-            # selected value with the same IU. Repeating k in a grouping
-            # tuple leaves the partition unchanged, even for NULL.
+        if kind == "Aggregate" and _key_only_group(fields):
             counts = Counter(array(fields["keys"]))
             self.repeated_keys.update(k for k, n in counts.items() if n > 1 and k in source)
         if kind == "Read" and self.execution is not None:

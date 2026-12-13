@@ -1267,6 +1267,54 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "duplicate columns"):
             lower(f.raw)
 
+    def test_split_group_keeps_both_aliases_and_the_exact_shuffle(self):
+        f = Fixture(nullable=True)
+        f.raw = f.drop_filter()
+        root, read = f.raw["operators"]
+        read["fields"]["storage_type"] = 2
+        scan = lower(f.raw)["plan"]["nodes"][0]
+        root["fields"]["columns"][0]["id"] = "1"
+        groups = []
+        for phase in ("Intermediate", "Final"):
+            fields = {"keys": ["1", "1"], "traits": [], "phase": phase,
+                      "pushed_to_olap": False, "distinct_all": False}
+            group = f.wrap("Aggregate", {"1": f.scope["1"]}, fields)
+            items = group["type"]["item"]["items"]
+            items.append(copy.deepcopy(items[0]))
+            groups.append(group)
+        partial, final = groups
+        read["stage_id"] = partial["stage_id"] = 0
+        final["stage_id"] = 1
+        f.raw.update(stage_graph_present=True, logical_complete=False)
+        f.raw["stage_graph"].update(stage_ids=[0, 1], connections=[{
+            "from": 0, "to": 1, "output_index": 0, "kind": "HashShuffle", "hash_function": 2,
+            "keys": ["1"], "used_ids": ["1"], "use_spilling": False}])
+        for node in f.raw["operators"]:
+            node.update(complete=False, physical_properties_present=node is not root)
+        stages = [
+            {"id": "s0", "inputs": [], "nodes": [read["id"], partial["id"]], "source_storage": "column",
+             "outputs": [{"index": 0, "node": partial["id"]}]},
+            {"id": "s1", "inputs": [partial["id"]], "nodes": [final["id"], root["id"]], "source_storage": None,
+             "outputs": [{"index": 0, "node": root["id"]}]}]
+        edge = {"id": "e0", "producer": "s0", "consumer": "s1", "producer_output": 0, "consumer_input": 0,
+                "occurrence": 0, "kind": "hash_shuffle", "keys": ["1"], "hash_function": "HashV2", "use_spilling": False}
+        f.raw["execution"] = {"reads": {read["id"]: scan}, "graph": {
+            "assumptions": [], "root_stage": "s1", "stages": stages, "edges": [edge]}}
+        snapshot = parse_snapshot(lower(f.raw))
+        nodes = snapshot.plan.node_map()
+        for group in groups:
+            self.assertEqual(nodes[group["id"]].keys, ("1",))
+        result = nodes[root["id"]].columns
+        self.assertEqual([p.expression.column for p in result], ["1", "1"])
+        self.assertNotEqual(result[0].output, result[1].output)
+        edge["keys"].append("1")
+        with self.assertRaisesRegex(AdapterError, "routing|connections"):
+            lower(f.raw)
+        edge["keys"].pop()
+        items[1]["type"] = data_type("Int32", False)
+        with self.assertRaisesRegex(AdapterError, "duplicate columns"):
+            lower(f.raw)
+
     def test_stale_join_field_requires_parent_map_and_consistent_live_fields(self):
         f = Fixture()
         right = copy.deepcopy(f.raw["operators"][2])
