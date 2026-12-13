@@ -45,6 +45,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/predicate_facts.py
     rbo_verifier/projection_congruence.py
     rbo_verifier/list_parameters.py
+    rbo_verifier/reduction_projection.py
     rbo_verifier/relation.py
     rbo_verifier/restricted_proof.py
     rbo_verifier/row_cardinality.py

@@ -173,7 +173,9 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
             report.update(bound_json(bound))
             if schedules:
                 from rbo_verifier.bundle import verify_logical_reduction_schedules
-                sites, kind, mode = verify_logical_reduction_schedules(before, after, observation, bound)
+                sites, kind, mode, projection = verify_logical_reduction_schedules(before, after, observation, bound)
+                if projection is not None:
+                    report["schedule_independent_projection"] = projection
                 if mode is not None:
                     report["input_semantic_mode"] = mode
                 if sites:

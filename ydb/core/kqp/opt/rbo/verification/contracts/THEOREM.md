@@ -112,6 +112,13 @@ requires separate justification for a particular runtime. To check
 independent schedules on a captured binary64 pair, use
 [`verify --explicit-rows`](../README.md#cross-check-a-structural-proof-with-z3).
 
+An optional [`schedule_independent_projection`](../TRUSTED_CORE.md#outputs-independent-of-rounding)
+in the schedule report establishes equality of possible results projected
+to the listed positions without the joint schedule premise. This preserves
+row multiplicities and the original bag or sequence observation. It says
+nothing about values in omitted positions. A full
+`logical_reduction_projection` proof requires every position to survive.
+
 After ruling out model-domain exclusions, the ordinary row model may
 first try a sufficient proof for one symbolic outcome on each side.
 It can require agreement of every enabled pair or prove a bijection of

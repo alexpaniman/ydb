@@ -1455,6 +1455,21 @@ result on either side also occurs on the other. Two runs can return
 different values. A physical plan can restrict the schedules through its
 partitioning or input order, so this check only accepts logical plans.
 
+For Q17 the report also contains `schedule_independent_projection`.
+It proves that the item ID, description, state and three counts agree
+together, including which groups reach the output. The zero-based
+positions are `[0, 1, 2, 3, 7, 11]`. This claim holds without the
+matching-schedule premise. The nine averages, sample deviations and
+coefficients of variation still need it. Always check the top-level
+verdict for the complete result.
+
+The [projection proof](../TRUSTED_CORE.md#outputs-independent-of-rounding)
+requires every sort key to survive. It declines when a rounded result
+can affect row selection, trigger an error or overflow a reduction count.
+Ordinary `verify` can use `logical_reduction_projection` to prove the
+complete pair when every observed field survives. This includes rewrites
+that prune an unused aggregate.
+
 The report names the assumption in `schedule_condition`, pairs the
 aggregate node IDs in `matched_reductions` and records how often each
 pair is used. A changed filter, grouping argument, result expression,
