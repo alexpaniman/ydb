@@ -1,8 +1,9 @@
 import copy
 import os
+import subprocess
 import unittest
 from fractions import Fraction
-from itertools import product
+from itertools import permutations, product
 
 try:
     import yatest.common as yatest_common
@@ -10,6 +11,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, decimal, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import DecimalAccumulatorLimit
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr,
     SnapshotError,
@@ -582,6 +584,57 @@ def _ref_arithmetic(kind, left, right, scalar_type):
 
 
 class DecimalKernelTest(unittest.TestCase):
+    def test_two_row_sum_includes_nulls_specials_and_finite_overflow(self):
+        kind = "Decimal(35,2)"
+        dtype = decimal.parse_type(kind)
+        edge = decimal.INF - 1
+        domain = (None, decimal.NAN, -decimal.INF, -edge, -2, -1, 0, 1, 2, edge, decimal.INF)
+        for pair in product(domain, repeat=2):
+            members = tuple((smt.bool_value(v is not None),
+                             Value(kind, smt.bool_value(v is None), smt.int_value(v if v is not None else decimal.NAN)))
+                            for v in pair)
+            result = aggregate.decimal_sum(members, kind, True, "pair")
+            active = [v for v in pair if v is not None]
+            self.assertEqual(_ground(result.is_null), not active, pair)
+            if active:
+                expected = active[0] if len(active) == 1 else _ref_add(*(_ref_value(v, dtype) for v in pair), dtype)
+                self.assertEqual(_ground(result.value), expected, pair)
+            self.assertIsNone(result.decimal_sum_state)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_only_the_last_decimal_addition_can_overflow(self):
+        kind = "Decimal(35,0)"
+        half = decimal.INF // 2
+        # Unequal bounds force the evaluator to identify the largest
+        # possible proper subtotal. Increasing it by one admits cancellation
+        # after overflow in one order but before overflow in another.
+        for largest, expected in ((half + 1, "unsat"), (half + 2, "sat")):
+            script = smt.Script(5000)
+            slots = []
+            terms = []
+            for name, bound in zip("abc", (half - 2, largest, half - 2)):
+                guard = script.fresh_constant("use_" + name, smt.BOOL)
+                v = script.fresh_constant(name, smt.INT)
+                script.assert_global(smt.or_(
+                    smt.and_(smt.not_(smt.lt(v, smt.int_value(-bound))), smt.not_(smt.lt(smt.int_value(bound), v))),
+                    *(smt.eq(v, smt.int_value(x)) for x in (-decimal.INF, decimal.INF, decimal.NAN)),
+                ))
+                slots.append((guard, Value(kind, smt.FALSE, v, decimal_finite_abs_bound=bound)))
+                terms.append(smt.ite(guard, v, smt.ZERO))
+            sums = [decimal.add(decimal.add(x, y, kind), z, kind) for x, y, z in permutations(terms)]
+            with self.assertRaises(DecimalAccumulatorLimit):
+                aggregate.decimal_sum(tuple(slots), kind, True, "partial", carry_state=True)
+            if expected == "unsat":
+                result = aggregate.decimal_sum(tuple(slots), kind, True, "final")
+                sums.append(result.value)
+            else:
+                with self.assertRaises(DecimalAccumulatorLimit):
+                    aggregate.decimal_sum(tuple(slots), kind, True, "final")
+            script.assert_obligation(smt.or_(*(smt.not_(smt.eq(sums[0], x)) for x in sums[1:])))
+            answer = subprocess.run([SOLVER, "-in"], input=script.render(), text=True,
+                                    capture_output=True, check=True, timeout=15)
+            self.assertEqual(answer.stdout.strip(), expected)
+
     def test_sum_state_composition_matches_flattened_special_and_null_cases(self):
         scalar_type = "Decimal(35,0)"
 

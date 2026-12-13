@@ -3356,6 +3356,25 @@ input could itself be infinite or NaN. A group SUM may supply a known finite
 value to a later aggregate only when its input is finite and it has strict
 headroom before any group-key filters are moved.
 
+There is a separate argument when only the last addition can overflow.
+For at most $n$ inputs, each of finite magnitude at most $m$, every proper
+subtree sums at most $(n-1)m$ in absolute value. If that is strictly below
+$10^{35}$, every proper finite subtotal is exact. The root saturates the
+same signed total in every tree. If there is a special input, the finite
+inputs alone form a proper subset, so no finite overflow can create a
+second infinity. For example, eleven Decimal(34,2) values meet the test.
+Twelve allow eleven large positives followed by a cancelling negative.
+
+The [explicit evaluator](rbo_verifier/aggregate.py) knows individual
+magnitude bounds. It subtracts the smallest from their sum to bound
+every proper subset. When this fits, it can leave that input for the
+last addition, use the exact summary for the rest and apply the ordinary
+saturating Decimal add once. An absent input adds zero and contributes
+nothing to the presence test. Intermediate states retained for later
+combination still require strict headroom for the entire input.
+The [kernel tests](ut/test_decimal.py) cover NULLs, both infinities, NaN,
+finite overflow and all three-input orders at the boundary.
+
 Row counts in this argument can exceed the Decimal range. The signature
 adds UNION ALL sizes and multiplies join sizes using arbitrary-precision
 integers. A visit budget limits the number of input occurrences in these

@@ -94,9 +94,11 @@ def order_independent_groups(context, bound, work_limit):
                         and trait.output_type == "Uint64" and schema[trait.input].type == "Uint64"):
                     trait = replace(trait, unwrap=False)  # fixed empty-input coalesce
                 dtype = decimal.parse_type(schema[trait.input].type)
-                magnitude = rows * (10**dtype.precision - 1) if dtype is not None and rows is not None else None
+                amount = 10**dtype.precision - 1 if dtype is not None else None
+                magnitude = rows * amount if amount is not None and rows is not None else None
                 units = aggregate_units(trait, magnitude=None, divisor=1, converted=None)
-                facts = AggregateFacts(finite_sum_bound=magnitude, units=units)
+                facts = AggregateFacts(finite_sum_bound=magnitude, units=units,
+                                       finite_input_bound=amount if n.phase == "undefined" else None)
                 if not stable_aggregate(trait, rows, facts):
                     return False
             return True

@@ -244,12 +244,13 @@ class EndpointProbeTest(unittest.TestCase):
                                 native_loader=lambda path: (pair[path.name == "after"], path.name))
             return code, json.loads(out.getvalue())
 
-        code, report = check(11)
-        self.assertEqual((code, report["status"], report["row_bound"]), (2, "UNKNOWN", 11))
+        code, report = check(12)
+        self.assertEqual((code, report["status"], report["row_bound"]), (2, "UNKNOWN", 12))
         proof = report["restricted_proofs"]["uniform_rows"]
-        self.assertEqual((proof["status"], proof["row_bound"]), ("VERIFIED_BOUNDED", 10))
+        self.assertEqual((proof["status"], proof["row_bound"]), ("VERIFIED_BOUNDED", 11))
         self.assertEqual(check(10)[0], 0)
-        code, explicit = check(11, "--explicit-rows")
+        self.assertEqual(check(11)[0], 0)
+        code, explicit = check(12, "--explicit-rows")
         self.assertEqual((code, explicit["status"]), (2, "UNSUPPORTED"))
         self.assertEqual(explicit["reason"], report["construction_limit"])
         self.assertNotIn("restricted_proofs", explicit)

@@ -389,18 +389,38 @@ def decimal_sum(
     *,
     carry_state: bool = False,
 ) -> Value:
-    """Exact Decimal SUM, only where finite addition cannot overflow."""
+    """Reduce a Decimal SUM when no proper subtree can overflow."""
 
     finite_abs_bound = sum(
         decimal_finite_abs_bound(value) for _guard, value in guarded_values
     )
+    last = None
+    if finite_abs_bound >= decimal.INF and not carry_state and len(guarded_values) >= 2:
+        # The largest bound on any proper subset omits the smallest
+        # contribution. Require that subset to fit, then pick this leaf
+        # for the only addition that can saturate. A partial state might
+        # later receive more leaves, so it always needs full headroom.
+        index = min(range(len(guarded_values)), key=lambda i: decimal_finite_abs_bound(guarded_values[i][1]))
+        last = guarded_values[index]
+        finite_abs_bound -= decimal_finite_abs_bound(last[1])
+        guarded_values = guarded_values[:index] + guarded_values[index + 1:]
     _require_sum_headroom(finite_abs_bound, output_type, operation)
     state = decimal.summarize_sum_with_headroom(
         tuple((guard, value.value) for guard, value in guarded_values),
         output_type,
         finite_abs_bound,
     )
-    return finish_decimal_sum(state, output_nullable, carry_state=carry_state)
+    if last is None:
+        return finish_decimal_sum(state, output_nullable, carry_state=carry_state)
+    guard, value = last
+    # An empty subtotal has payload zero. A missing last leaf also adds
+    # zero. Presence is tracked separately to preserve an all-NULL SUM.
+    return Value(
+        output_type,
+        smt.not_(smt.or_(state.any_non_null, guard)) if output_nullable else smt.FALSE,
+        decimal.add(decimal.finish_sum_state(state), smt.ite(guard, value.value, smt.ZERO), output_type),
+        decimal_finite_abs_bound=decimal.INF - 1,
+    )
 
 
 def combine_decimal_sum(

@@ -3677,7 +3677,8 @@ class LogicalCongruenceTest(unittest.TestCase):
         group["aggregates"][0]["type"] = sub["type"]
         before, after = map(ValidatedPlan, scalar_apply_pair(raw))
         self.assertEqual(correlated_bag_observation(before, after, 10), "bag")
-        self.assertFalse(list(scalar_domain_lookups(before, after, 11)))
+        self.assertEqual(correlated_bag_observation(before, after, 11), "bag")
+        self.assertFalse(list(scalar_domain_lookups(before, after, 12)))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_scalar_domain_left_join_returns_null_when_the_body_has_no_row(self):
@@ -3733,7 +3734,8 @@ class LogicalCongruenceTest(unittest.TestCase):
         group["aggregates"][0]["type"] = sub["type"]
         before = parse_snapshot(raw)
         self.assertTrue(list(grouped_scalar_lookups(ValidatedPlan(before), 10)))
-        self.assertFalse(list(grouped_scalar_lookups(ValidatedPlan(before), 11)))
+        self.assertTrue(list(grouped_scalar_lookups(ValidatedPlan(before), 11)))
+        self.assertFalse(list(grouped_scalar_lookups(ValidatedPlan(before), 12)))
         nodes = before.plan.node_map()
         consumer = nodes[before.plan.root]
         one = Expr("literal", result_type="Uint64", nullable=False, value=1)

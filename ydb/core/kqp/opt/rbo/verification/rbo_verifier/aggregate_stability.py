@@ -65,13 +65,15 @@ def bounded_average_sums(low, high, rows, per_value):
 class AggregateFacts:
     """Bounds and properties established for the arguments in each group.
 
-    The finite sum bound covers absolute values of finite Decimal inputs.
+    The finite sum bound covers the total absolute contribution of all
+    finite Decimal inputs. The input bound covers one such contribution.
     Units bound a converted integer after removing its common power of two.
     None denotes an unavailable bound. Each Boolean needs positive evidence.
     """
 
     finite_sum_bound: int | None
     units: int | None
+    finite_input_bound: int | None = None
     constant_input: bool = False
     three_point_span: bool = False
     finite_inputs: bool = False
@@ -152,6 +154,12 @@ def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts):
     if target is None:
         return False
     limit = 10**target.precision
+    # Each proper subtree omits at least one leaf. If only the last
+    # addition can saturate, it saturates the same exact total in every
+    # tree. With a special input even the entire finite subset fits.
+    if (trait.function == "sum" and facts.finite_input_bound is not None
+            and max(0, max_rows - 1) * facts.finite_input_bound < limit):
+        return True
     # At exactly the limit, a subtree reaching signed infinity used every
     # nonzero finite input. All remaining additions are zeros or absent.
     # An explicit opposite infinity would invalidate that reasoning.

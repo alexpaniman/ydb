@@ -1526,6 +1526,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     three_point_span = domain_size is not None and domain_size - 1 <= 2 * divisor
                     facts = AggregateFacts(
                         finite_sum_bound=finite_sum_bound(source, node.input, t.input), units=units,
+                        finite_input_bound=finite_bound(source, node.input, t.input),
                         constant_input=constant, three_point_span=three_point_span, finite_inputs=value in finite_decimals,
                     )
                     if stable_aggregate(t, source.max_rows, facts):
@@ -1538,7 +1539,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                                 source, keys, infer_constants=snapshot.semantic_mode is not None)
                             if assumed_maximum is not None:
                                 group_maximum = min(group_maximum, assumed_maximum)
-                        amount = finite_bound(source, node.input, t.input)
+                        amount = facts.finite_input_bound
                         if amount is not None:
                             facts = replace(facts, finite_sum_bound=min(facts.finite_sum_bound, group_maximum * amount))
                         # The first trait that needs a tighter bound can
