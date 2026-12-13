@@ -2607,6 +2607,25 @@ disagree. The reported condition names the exact comparison left to
 check. The verdict remains `UNKNOWN` until the concrete functions are
 accounted for.
 
+The native adapter can [illustrate that condition](native_adapter/json_example.py)
+for JSON_VALUE. The adapter receives the checked function identities,
+column and arguments only after the comparison. It has no access to the
+solver's choice of opaque function results. Under the explicit subcolumn
+hypothesis it evaluates two exactly representable integers at the
+ten-significant-digit formatting boundary. The [native replay](json_replay/main.cpp)
+independently exercises both conversions on the same batch.
+
+The example uses a single base table. It assigns in-range values to
+unused integer fields and empty strings to unused text fields. A two-row
+candidate must satisfy every declared unique key, per-key limit and
+functional dependency on its concrete values. A nullable unique column
+with two equal non-NULL values still constrains the pair. The example
+stays within both the table bound and TAKE, so all rows survive selection.
+Only a matching DISTINCT can collapse equal strings. The adapter tries
+one row if it cannot use two and leaves the example out if neither fits.
+The [tests](native_adapter/tests/test_contracts.py) also check reversed
+calls, different paths, hidden predicates and a changed LIMIT.
+
 ### Private scan predicate inputs and logical pushdown
 
 A scan may bind catalog columns privately for its reviewed row-local predicate

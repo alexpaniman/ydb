@@ -26,9 +26,9 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `0af98618518` reproduced all 886 frozen two-row
+The standalone binary at `d3c0879ab37` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 70.92 seconds alongside other suites. Of the 886
+It took 69.72 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns. All 141 now have at least one
@@ -41,10 +41,10 @@ All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
 and 2,304 generated checks at two rows gives 13,302 verdicts. Against
-`abe56b6d15a` every verdict and witness matched. Only `restricted_proofs`
-changed. Twenty-four reports gained the field. Eight Q39 reports now
-allow four inventory rows per key instead of two. Two physical Q84
-reports now need a limit on just one column.
+`0af98618518` every existing field matched. The two JsonValueDistinct 01
+reports gained a [conditional counterexample](#checking-json-storage-projections).
+Of the 257 `UNKNOWN` results across all suites, 255 have replayable
+restricted proofs and two have this conditional example.
 The [reverse comparisons](#checking-both-rewrite-directions)
 exercise the same proof rules with the plans exchanged. Both bounds for Decorrelation 68
 events 7 and 14 retain
@@ -95,9 +95,7 @@ to 134 reports and replay arguments to 27 more. All 161 still report
 against the same plan hashes. On 47 physical replays the standalone
 replay omitted the per-result summaries. Rechecking those summaries
 directly with the endpoint verifier matched all 51 result slots.
-These conditional proofs leave the original verdicts unchanged. The
-only gap in replay coverage in the four regression suites is JsonValueDistinct 01
-event 8 at both bounds. Its capture leaves the storage accessor unspecified.
+These conditional proofs leave the original verdicts unchanged.
 
 The [Decimal sums across joins](#decimal-sums-across-joins) suite
 adds 207 adjacent checks outside these totals. The standalone binary
@@ -106,7 +104,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`885d360b956d41a405909349f8508a3d4def742ec0391482cc6a7209d6fab918`.
+`b9c80d16605863ed80ef0883942eea416c20d64d234ae6a96506cf3d6ab3bc81`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -249,14 +247,39 @@ separate from the mutation suite below.
 | Decorrelation 67, 68, 69 | 12, 14, 14 respectively | Multiple rows per key can trigger the scalar COUNT guard. All three prove at one row. |
 | JsonValueDistinct 01 | 8 | The [native replay](FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns) finds different strings on subcolumns. The capture leaves the storage accessor unspecified. |
 
-JsonValueDistinct 01 event 8 now returns `UNKNOWN` at both bounds.
-The [one-row check](TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit)
-gets past the previous construction limit at 10¹⁸ rows. The standalone
-and source commands agreed on 84 results across 12 member paths, including
-reversed plans, unequal paths and explicit two-row checks. The native
-replay reproduced the same collision for all 12 paths.
+### Checking JSON storage projections
 
-As a separate check, 144 integer filter pairs used six combinations of
+JsonValueDistinct 01 event 8 returns `UNKNOWN` at both bounds.
+The [one-row check](TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit)
+gets past the previous construction limit at 10¹⁸ rows. The native
+adapter now returns concrete rows under the explicit assumption that
+the storage projection uses the subcolumn accessor. The original
+capture does not identify which accessor handles the data.
+
+On 40 static member paths the standalone command checked both rewrite
+directions at zero, one, two and 10¹⁸ rows, both directions with two
+explicit rows and a control with a different path. The 440 results
+included 80 empty-input proofs and 240 conditional examples. Both
+subcolumn formats matched the predicted strings in all 80 native
+one- and two-row batches. The YQL parser rejected `$._`, which the old
+verifier had accepted. Both tools accept the quoted version `$."_"`.
+
+We also built the complete SMT comparison with structural reductions
+disabled for each direction, member and batch size. We pinned the
+input rows and constrained both function applications to their measured
+results. All 160 comparisons admitted a mismatch and ruled out agreement.
+With the scalar results on both sides, all 160 admitted agreement and
+ruled out a mismatch. This checks both plan roots under the two hypotheses.
+
+An independent enumeration tested the example generator on 9,216
+combinations of column types, nullability, unique keys, integer ranges,
+functional dependencies, per-key limits and table caps. It checked the
+returned values directly. There were 1,096 two-row and 3,512 one-row
+examples. The other 4,608 cases excluded every input row.
+
+### Additional one-row checks and open scalar comparisons
+
+The 144 integer filter pairs used six combinations of
 projection, grouping, DISTINCT and LIMIT. At 10¹⁸ rows the reduction
 proved 72 and found 72 single-row counterexamples. Explicit SMT at two
 and three rows agreed in every case. Seven digest mutations also have
@@ -1553,6 +1576,9 @@ The [ordinary command](native_adapter/README.md#replaying-a-restricted-proof)
 now suggests base table limits for all 18 remaining physical AVG and
 sample deviation checks. It also reports both ClickBench Q10 alternatives
 in the common format and supplies a byte limit for logical Q84.
+Compared with `abe56b6d15a`, 24 reports gained `restricted_proofs`.
+Eight Q39 reports now allow four inventory rows per key instead of
+two. Two physical Q84 reports now need a limit on just one column.
 
 In all ten open TPC-DS Q39 checks, four inventory rows per item and
 warehouse suffice. Two rows would exclude every qualifying pair of
