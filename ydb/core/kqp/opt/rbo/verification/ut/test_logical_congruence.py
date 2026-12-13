@@ -2241,6 +2241,42 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assert_agrees_with_rows(base, after, expected)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_outer_sum_uses_live_rows_and_preserves_null_matches(self):
+        tables = (
+            Table("a", (Column("k", "Int64", True), Column("v", "Decimal(34,0)", True)), ()),
+            Table("b", (Column("k", "Int64", True),), ()),
+        )
+        a = Scan("a", "a", (ScanColumn("k", "a.k"), ScanColumn("v", "v")), None, None)
+        b = Scan("b", "b", (ScanColumn("k", "b.k"),), None, None)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        trait = AggregateTrait("v", "sum", "s", "Decimal(35,0)", True, False, False)
+        total = Aggregate("total", "pairs", (), (trait,), "undefined", False)
+
+        def plan(kind, left, right, equal_nulls=False):
+            key = JoinKey(left.id + ".k", right.id + ".k", equal_nulls)
+            pairs = Join("pairs", left.id, right.id, kind, (key,), truth)
+            return Snapshot(tables, Plan((left, right, pairs, total), total.id, ("s",), ()))
+
+        for kind, swapped in (("left", "right"), ("full", "full"), ("exclusion", "exclusion")):
+            initial = plan(kind, a, b)
+            # Ten signed Decimal(34,0) values always fit in Decimal(35,0).
+            # With two left rows, ten outputs require five matching rows
+            # on the right, or eight unmatched rows for EXCLUSION.
+            width = 8 if kind == "exclusion" else 5
+            for equal_nulls in (False, True):
+                final = plan(swapped, b, a, equal_nulls)
+                with self.subTest(kind=kind, null_safe=equal_nulls):
+                    for n in (width, width + 1):
+                        bound = TableRowBounds(10, {"a": 2, "b": n})
+                        proof = build_transformation_pair_problem(
+                            initial, final, bound, observation_snapshot=initial, structural_only=True)
+                        self.assertEqual(proof is not None, n == width and not equal_nulls)
+                    explicit = build_logical_kernel_problem_for_tests(initial, final, 2, 5000)
+                    self.assertIsNone(explicit.proof_method)
+                    expected = "COUNTEREXAMPLE" if equal_nulls else "VERIFIED_BOUNDED"
+                    self.assertEqual(solve(explicit, SOLVER, 2, 5000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_strict_filter_moves_one_level_through_nested_outer_joins(self):
         tables = tuple(Table(t, (Column("k", "Int64", True),), ()) for t in ("a", "b", "c"))
         scans = tuple(Scan(t.name, t.name, (ScanColumn("k", t.name),), None, None) for t in tables)

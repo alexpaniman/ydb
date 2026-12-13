@@ -89,6 +89,22 @@ contributors. The [small-bag tests](ut/test_row_cardinality.py) compute
 these counts independently by enumerating tables of up to two rows over
 NULL, 0 and 1, with and without duplicates.
 
+For outer joins, count live outputs. A left occurrence produces its
+matches or one padded row. For FULL JOIN with $x$ matched left and $y$
+matched right occurrences out of $L$ and $R$, the total is at most
+$xy + (L-x) + (R-y)$. With a match this is at most $LR$. Without one
+there are $L+R$ outputs. EXCLUSION retains only unmatched rows.
+The [matrix test](ut/test_row_cardinality.py) checks every match pattern
+through three occurrences per side against the join kernel.
+
+Swapping the inputs of FULL JOIN or EXCLUSION preserves each match
+and each unmatched occurrence if the predicate, input filters and
+output bindings travel with them. The signature orders the two bags
+by their interned identifiers and labels every padded field with its
+side in that order. The [Decimal SUM tests](ut/test_logical_congruence.py)
+also change the NULL equality policy while swapping inputs. That edit
+can change a match and produces a counterexample.
+
 The [predicate facts](rbo_verifier/predicate_facts.py) describe expressions
 in a single signature. An equality becomes a constraint only within the
 conjunction that requires it to be TRUE. An ordinary equality on like

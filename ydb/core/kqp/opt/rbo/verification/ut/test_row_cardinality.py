@@ -4,12 +4,14 @@ import unittest
 from collections import Counter
 from itertools import combinations_with_replacement, product
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import join, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import input_cardinality_bound
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_cardinality import outer_join_bound
 
 
 def small_bags():
@@ -33,6 +35,17 @@ def maxima(left_bags, right_bags, equal_nulls, keep):
 
 
 class RowCardinalityTest(unittest.TestCase):
+    def test_outer_bounds_are_attainable_and_cover_every_small_match_matrix(self):
+        for kind, left, right in product(("left", "right", "full", "exclusion"), range(4), range(4)):
+            layout = join.shape(kind)
+            maximum = 0
+            for entries in product((smt.FALSE, smt.TRUE), repeat=left * right):
+                matches = tuple(entries[i * right:(i + 1) * right] for i in range(left))
+                rows = join.reference_rows(layout, (smt.TRUE,) * left, (smt.TRUE,) * right, matches)
+                maximum = max(maximum, sum(row.present == smt.TRUE for row in rows))
+            with self.subTest(kind=kind, left=left, right=right):
+                self.assertEqual(outer_join_bound(kind, left, right), maximum)
+
     def test_bounds_cover_every_two_row_bag_including_nulls_and_duplicates(self):
         bags = small_bags()
         columns = (Column("k", "Int32", True), Column("v", "Int32", True))

@@ -17,6 +17,23 @@ from math import prod
 from .predicate_facts import PredicateFacts
 
 
+def outer_join_bound(kind: str, left: int, right: int) -> int:
+    """Maximum live rows given the two input sizes, with no key information."""
+    # A preserved row either contributes its matches or one padded row.
+    if kind == "left":
+        return left * max(1, right)
+    if kind == "right":
+        return right * max(1, left)
+    if kind == "exclusion":
+        return left + right
+    if kind == "full":
+        # If x and y rows have matches, there are at most x*y pairs
+        # plus left-x and right-y padded rows. For x,y >= 1 this is
+        # maximized at x=left, y=right. Also allow no matches at all.
+        return max(left * right, left + right)
+    raise ValueError(f"unknown outer join kind {kind!r}")
+
+
 def _product_row_bound(source, unique_keys, owners, equalities, factor_bounds):
     # For a fixed row of the seed table, an ordinary equality on every
     # component of a unique key admits at most one matching row. Follow
