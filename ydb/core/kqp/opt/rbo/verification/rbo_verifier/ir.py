@@ -3839,29 +3839,8 @@ def _validate_stage_graph(
         if stage.source_storage is not None:
             if len(scans) != 1 or stage.inputs:
                 _fail(stage_path, "a source stage must contain one scan and have no inputs")
-            if stage.source_storage == "row" and len(stage.nodes) != 1:
-                # A result-boundary projection only copies typed fields. It
-                # commutes with source partitioning and preserves row order,
-                # multiplicity, and errors; arbitrary row-stage work does not.
-                projection = plan_nodes[stage.nodes[-1]]
-                passive_result = (
-                    len(stage.nodes) == 2
-                    and stage.id == graph.root_stage
-                    and stage.nodes[0] == scans[0].id
-                    and isinstance(projection, Project)
-                    and projection.input == scans[0].id
-                    and projection.ordered
-                    and projection.columns
-                    and all(column.expression.kind == "column"
-                            for column in projection.columns)
-                )
-                passive_ports = (
-                    port_input == scans[0].id
-                    and set(stage.nodes) == {scans[0].id, *sinks}
-                )
-                if not passive_result and not passive_ports:
-                    _fail(stage_path, "a row-storage source stage must contain only its scan "
-                          "and passive result or shared-producer projections")
+            if scans[0].storage is not None and scans[0].storage != stage.source_storage:
+                _fail(f"{stage_path}.source_storage", "source storage disagrees with the scan")
         if scans and scans[0].pushed_limit is not None and stage.source_storage != "column":
             _fail(f"{stage_path}.source_storage", "a pushed scan limit requires column storage")
         if scans and scans[0].predicate is not None and stage.source_storage == "row":

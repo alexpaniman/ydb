@@ -18,10 +18,15 @@ column order, types, and nullability are checked before the formula is built.
 Native snapshots use numeric plan-local IDs for internal bindings and an explicit
 ordered result projection. Its output names include the result position and
 client label; repeated bindings and labels therefore retain distinct tuple
-positions. A root row-storage source stage may contain this one passive
-projection of direct columns. It preserves multiplicity, order, and errors when
-applied inside each source task. Calculations and predicates inside row-storage
-source stages remain excluded.
+positions.
+
+Both row and column source stages have one scan and no incoming edges.
+The [physical builder](../../physical_conversion/kqp_rbo_physical_query_builder.cpp)
+feeds the row reader into the stage program. The [stage evaluator](../rbo_verifier/stages.py)
+partitions the scan first and evaluates the remaining operators on each
+task's own rows. For example, an intermediate COUNT sees only its local
+partition. Scan-internal predicates and limits retain their separate
+storage-specific checks. A filter above the reader is a stage operator.
 
 Native Sort and Merge ordering is exported from their reviewed physical
 lowering: ascending keys put NULL first and descending keys put it last.
@@ -36,7 +41,7 @@ A stage may also end in passive output ports of one shared local producer.
 Every port is a complete, ordered column bijection with no computation or error
 marker; each must be exported and connected exactly once. The producer is
 evaluated once per task, preserving its shared choices and errors across ports.
-Row-source stages admit these ports directly after the scan. Native export
+Native export
 checks the reachable port set and the physical output indices, including
 compaction after a port disappears. Nested native replication and work appended
 to ports inside their producer stage remain excluded.

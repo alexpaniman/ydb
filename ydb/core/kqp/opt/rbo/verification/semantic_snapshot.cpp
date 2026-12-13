@@ -14233,16 +14233,9 @@ private:
             {
                 Unsupported("StageGraph source stage membership is inconsistent");
             }
-            if (sourceStage &&
-                Graph.Stages()[stageId]->StorageType() == NYql::EStorageType::RowStorage &&
-                StageNodes[stageId].size() != 1 &&
-                !(portHub && portHub->GetInput()->GetKind() == EOperator::Source &&
-                  StageNodes[stageId].size() == 1 + portHub->GetOutputs().size()) &&
-                !(stageId == OperatorStage(*Root.GetInput()) &&
-                  StageNodes[stageId].size() == 2 && StageNodes[stageId].back() == &Root))
-            {
-                Unsupported("StageGraph row-storage source stage must contain only its Read");
-            }
+            // BuildPhysicalStageGraph passes the row reader as the input
+            // to the stage program. Its other nodes run locally just as
+            // they do above a column read. Neither source has input edges.
             if (sourceStage && !Graph.IncomingEdges(*Graph.Stages()[stageId]).empty()) {
                 Unsupported("StageGraph source stage unexpectedly has stage inputs");
             }
