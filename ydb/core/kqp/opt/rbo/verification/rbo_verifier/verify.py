@@ -148,6 +148,8 @@ class Problem:
     # A certified buffered result can still fail on both sides. Leaving it
     # out preserves UNSAT, but a witness must account for its shared error.
     omitted_text_error: bool = False
+    # Present when a reduction uses fewer rows than the requested domain.
+    solver_row_bound: int | None = None
 
     @property
     def requires_replay(self) -> bool:
@@ -1009,7 +1011,10 @@ def _build_problem(
             return None
         database_bound = row_bound
         folded = None
-        if (row_bound if isinstance(row_bound, int) else row_bound.default) > 1:
+        guard_sites = frozenset()
+        solver_row_bound = None
+        maximum = row_bound if isinstance(row_bound, int) else row_bound.default
+        if maximum > 1:
             if logical is not None:
                 # Check the original roots. Terminal stripping alone can
                 # hide a changed comparator, offset or top count.
@@ -1024,7 +1029,13 @@ def _build_problem(
             if proof_method is not None:
                 # The input restrictions hold on every singleton subset,
                 # and the common suffix is the identity on a singleton.
-                database_bound = 1 if isinstance(row_bound, int) else replace(row_bound, default=1)
+                solver_row_bound = 1
+            elif logical is not None and maximum > 2:
+                guard_sites = logical.two_row_guard_sites()
+                if guard_sites:
+                    solver_row_bound = 2
+        if solver_row_bound is not None:
+            database_bound = solver_row_bound if isinstance(row_bound, int) else replace(row_bound, default=solver_row_bound)
         database = Database(before, database_bound, script, logical_key_compaction=(
             separate_stage_choices and before.stage_graph is None and after.stage_graph is None))
         router = Router(script)
@@ -1064,9 +1075,18 @@ def _build_problem(
         else:
             mismatch = None
             if logical is not None and proof_method is None and observed_order is not None:
-                proof_method = logical.in_domain_method(
-                    (before_family, after_family), soundness_exclusions, observed_order,
-                )
+                if guard_sites:
+                    # The reduced database is complete only for these exact
+                    # unused-count checks. Never compare general results on it.
+                    actual = {(e.scalar_guard_side, e.matched_guard_node) for e in soundness_exclusions}
+                    if (observed_order or text_size_exclusions or len(soundness_exclusions) != len(guard_sites)
+                            or actual != guard_sites):
+                        raise VerificationError("two-row scalar guard obligations differ from the proved sites")
+                    proof_method = "logical_guarded_congruence"
+                else:
+                    proof_method = logical.in_domain_method(
+                        (before_family, after_family), soundness_exclusions, observed_order,
+                    )
                 if proof_method is not None:
                     # Discharge only the semantic disjunct. All domain
                     # exclusions still go to the solver in _finish_problem.
@@ -1104,6 +1124,8 @@ def _build_problem(
         abstract_text=bool(scalar.text_functions),
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
     )
+    if solver_row_bound is not None:
+        problem = replace(problem, solver_row_bound=solver_row_bound)
     if separate_stage_choices:
         sequence = observed_order or (terminals is not None and original_observed_order is not False)
         return replace(problem, observation_kind="sequence" if sequence else "bag",

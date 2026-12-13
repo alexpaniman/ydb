@@ -159,47 +159,69 @@ def _must_probe(comparison: GlobalUse, schemas, bound) -> bool:
         isinstance(probe, Scan) and _lookup_survives_probe(comparison.lookup, probe, (), schemas, bound))
 
 
-def global_scalar_equivalent(left, right, bound, originals, *, exclusions=()):
-    """Match both error domains before comparing successful bags.
-
-    With no exclusions every failing checked lookup must have a probe.
-    Otherwise a matched guard excludes precisely the case of an unused
-    failing count. The caller must retain those exclusions in the query.
-    """
+def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tuple[str, str], GlobalUse]:
+    """Prove equality at the requested bound, subject to the returned guard sites."""
     if not any(isinstance(n, Project) and any(c.require_at_most_one is not None for c in n.columns)
                for s in originals for n in s.plan.nodes):
-        return False
+        return {}
     if not all(_has_only_blocking_limits(s) for s in originals):
-        return False
+        return {}
     a = global_use(left.snapshot, left.schemas)
     if a is None:
-        return False
+        return {}
     b = global_use(right.snapshot, right.schemas)
     if b is None:
-        return False
-    checked = {(side, comp.guard) for side, comp in (("before", a), ("after", b)) if comp.guard is not None}
+        return {}
+    checked = {(side, comp.guard): comp for side, comp in (("before", a), ("after", b)) if comp.guard is not None}
     if not checked:
-        return False
-    if exclusions and {(e.scalar_guard_side, e.matched_guard_node) for e in exclusions} != checked:
-        return False
+        return {}
     try:
         for comp, plan in ((a, left), (b, right)):
             if comp.guard is None:
                 continue
             maximum = input_cardinality_bound(comp.lookup, comp.lookup.plan.root, bound, plan.schemas)
             if maximum is None or maximum >= 1 << 64:
-                return False
-            if not exclusions and (comp.nullable_operand is not None or not _must_probe(comp, plan.schemas, bound)):
-                return False
+                return {}
+            if require_probe and (comp.nullable_operand is not None or not _must_probe(comp, plan.schemas, bound)):
+                return {}
         # A raw call checks every probe. In the admitted domain, a
         # failing checked count with no required read is excluded.
         # Compare probe multiplicities and the actual lookup values.
         for x, y in ((a.probe, b.probe), (a.lookup, b.lookup)):
             if proven_observation(x, y, before_evaluation=True, row_bound=bound,
                                   schemas=(left.schemas, right.schemas), preserve_scan_order=False) != "bag":
-                return False
+                return {}
         # On success with any probes the lookup is empty or singleton.
         # Without probes the comparison returns no rows on either side.
-        return guarded_logical_bags(left, right, bound, checked)
+        return checked if guarded_logical_bags(left, right, bound, checked.keys()) else {}
     except SnapshotError:
-        return False
+        return {}
+
+
+def global_scalar_equivalent(left, right, bound, originals, *, exclusions=()):
+    """Without a static demand proof the caller must retain every unused-count exclusion."""
+    checked = _proved_guards(left, right, bound, originals, require_probe=not exclusions)
+    return bool(checked) and (not exclusions or checked.keys() == {
+        (e.scalar_guard_side, e.matched_guard_node) for e in exclusions
+    })
+
+
+def two_row_guard_sites(left, right, bound, originals) -> frozenset[tuple[str, str]]:
+    """Only the unused-count exclusions have a two-row cutoff.
+
+    Keep the two source occurrences producing any two lookup rows, even
+    if the values coincide. Delete all other rows, retaining parameters.
+    In a closed scan/filter/project chain those lookup rows survive and
+    no new probe or non-NULL operand can appear. EmptySource is constant.
+    Keys, dependencies and upper bounds are preserved by deletion.
+
+    The match, successful bags and Uint64 headroom use the original bound.
+    The evaluator must still emit each matched guard and SMT must rule
+    out every unconsumed failure before this becomes a proof.
+    """
+    checked = _proved_guards(left, right, bound, originals, require_probe=False)
+    for use in checked.values():
+        for fragment in (use.lookup, use.probe):
+            if any(not isinstance(node, (EmptySource, Scan, Project, Filter)) for node in fragment.plan.nodes):
+                return frozenset()
+    return frozenset(checked)
