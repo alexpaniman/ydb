@@ -534,6 +534,74 @@ class GlobalScalarTests(unittest.TestCase):
             self.assertEqual(self.solve(left, right, 3, explicit=True).status, "UNKNOWN")
             self.assertEqual(self.solve(left, right, 10**18).status, "UNKNOWN")
 
+    @staticmethod
+    def grouped_lookup(snapshot, *, hidden_key=False):
+        table, *rest = snapshot.tables
+        table = replace(table, columns=(*table.columns, Column("w", "Int64", False)))
+        lookup, probe, *tail = snapshot.plan.nodes
+        scan = replace(lookup, id="source", columns=(*lookup.columns, ScanColumn("w", "w")))
+        groups = Aggregate("groups", scan.id, ("v", "w"), (), "undefined", False)
+        if hidden_key:
+            # Two groups can return the same v after projecting w away.
+            second = Project(lookup.id, groups.id, (Projection("v", col("v")),), False)
+        else:
+            second = Aggregate(lookup.id, groups.id, ("v",), (), "undefined", False)
+        unique_probe = Aggregate(probe.id, "probes", ("p",), (), "undefined", False)
+        nodes = (scan, groups, second, replace(probe, id="probes"), unique_probe, *tail)
+        return replace(snapshot, tables=(table, *rest), plan=replace(snapshot.plan, nodes=nodes))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_distinct_lookup_cutoff_preserves_group_occurrences(self):
+        for hidden, skipped, expected in ((False, (7,), "VERIFIED_BOUNDED"),
+                                          (False, (7, 8), "UNKNOWN"), (True, (7,), "UNKNOWN")):
+            a, b = (self.grouped_lookup(self.filtered(s, *skipped, unique=False), hidden_key=hidden)
+                    for s in self.returned_pair())
+            for left, right in ((a, b), (b, a)):
+                p = verify.build_transformation_pair_problem(left, right, 10**18, observation_snapshot=a)
+                self.assertEqual(p.solver_row_bound, 2)
+                self.assertEqual(verify.solve(p, SOLVER, 10**18, 5000).status, expected)
+                self.assertEqual(self.solve(left, right, 3, explicit=True).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_projecting_out_a_key_cannot_replace_deduplication(self):
+        raw, expanded = (self.filtered(s, 7, unique=False) for s in self.returned_pair())
+        before = self.grouped_lookup(raw)
+        wrong = self.grouped_lookup(expanded, hidden_key=True)
+        for left, right, side in ((before, wrong, "after"), (wrong, before, "before")):
+            p = verify.build_transformation_pair_problem(left, right, 3, observation_snapshot=before)
+            self.assertIsNone(p.solver_row_bound)
+            result = verify.solve(p, SOLVER, 3, 5000)
+            self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", side))
+            rows = result.witness["T"]
+            values = {r["v"] for r in rows}
+            self.assertEqual(len(values), 1)
+            self.assertNotIn(7, values)
+            self.assertGreater(len({r["w"] for r in rows}), 1)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_distinct_only_demands_a_visible_scalar_alias(self):
+        from rbo_verifier.global_scalar import global_use
+
+        def result(s, visible=True):
+            aliases = (AggregateTrait("p", "distinct", "key", "Int64", False, False, False),
+                       AggregateTrait("result", "distinct", "value", "Int64", True, False, False))
+            group = Aggregate("unique", s.plan.root, ("p", "result"), aliases, "undefined", True)
+            output = ("key", "value") if visible else ("key",)
+            return replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, group), root=group.id, output=output))
+
+        a, b = (self.grouped_lookup(self.filtered(s, 7, unique=False)) for s in self.returned_pair())
+        self.assertEqual(self.solve(result(a), result(b), 10**18).status, "VERIFIED_BOUNDED")
+        for s in (a, b):
+            hidden = result(s, visible=False)
+            self.assertIsNone(global_use(hidden, ValidatedPlan(hidden).schemas))
+
+        # A global aggregate returns one row even on empty input. Reading
+        # its COUNT alone does not demand the checked field on any row.
+        count = Aggregate("count", b.plan.root, (), (
+            AggregateTrait("p", "count", "n", "Uint64", False, False, False),), "undefined", False)
+        counted = replace(b, plan=replace(b.plan, nodes=(*b.plan.nodes, count), root=count.id, output=("n",)))
+        self.assertIsNone(global_use(counted, ValidatedPlan(counted).schemas))
+
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_cutoff_cannot_discharge_a_changed_result_or_a_wrapping_count(self):
         a, b = (self.filtered(s, 7) for s in pair())
