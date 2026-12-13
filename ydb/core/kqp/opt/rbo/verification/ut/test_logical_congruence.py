@@ -18,7 +18,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
-    Scan, ScanColumn, Snapshot, SnapshotError, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
+    ResultObservation, Scan, ScanColumn, Snapshot, SnapshotError, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
     BINARY64_SEMANTIC_MODE, ExistsSubplan, InSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, input_cardinality_bound, proven_observation
@@ -708,8 +708,15 @@ class LogicalCongruenceTest(unittest.TestCase):
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_boolean_probe_domain_requires_complete_keys_and_compatible_choices(self):
-        def plans(kind, *, limited=False, unique=False, strict=False, null_match=False):
+        def plans(kind, *, limited=False, unique=False, strict=False, null_match=False, decimal_key=False):
             raw = _bound_boolean_snapshot(kind, limited=limited)
+            if decimal_key:
+                # The body can return a row for a NaN parameter. An ordinary
+                # probe cannot reattach it, even when both keys are required.
+                for table in raw["schema"]["tables"]:
+                    table["columns"][0].update(type="Decimal(10,0)", nullable=False)
+                bind = next(n for n in raw["plan"]["nodes"] if n["op"] == "outer_bind")
+                bind.update(type="Decimal(10,0)", nullable=False)
             if unique:
                 raw["schema"]["tables"][0]["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
             plan = raw["plan"]
@@ -734,6 +741,7 @@ class LogicalCongruenceTest(unittest.TestCase):
 
         for kind, options, matches in (
             ("exists", {}, True), ("in", {}, True), ("exists", {"strict": True}, False),
+            ("exists", {"decimal_key": True, "strict": True}, False),
             ("in", {"null_match": True}, False), ("in", {"limited": True, "unique": True}, True),
             ("in", {"limited": True}, False),
         ):
@@ -741,6 +749,15 @@ class LogicalCongruenceTest(unittest.TestCase):
                 left, right = plans(kind, **options)
                 proof = correlated_bag_observation(ValidatedPlan(left), ValidatedPlan(right), 10**18)
                 self.assertEqual(proof, "bag" if matches else None)
+                if options.get("decimal_key"):
+                    observation = ResultObservation(left.tables, left.output_schema(), False, {}, None)
+                    for explicit in (False, True):
+                        problem = build_transformation_pair_problem(
+                            left, right, 1, 10000, observation_snapshot=observation, explicit_rows=explicit)
+                        result = solve(problem, SOLVER, 1, 10000)
+                        self.assertEqual(result.status, "COUNTEREXAMPLE")
+                        self.assertEqual(result.witness["Outer"][0]["k"], decimal.NAN)
+                        self.assertEqual(result.witness["Inner"][0]["k"], decimal.NAN)
                 if options.get("limited"):
                     # Enumerate both result families on the same small database.
                     # Equal outer keys can independently keep zero, one or two

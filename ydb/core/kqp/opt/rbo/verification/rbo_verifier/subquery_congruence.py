@@ -9,7 +9,7 @@ from .ir import (
     ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
     _plan_descendants, _total_probe_expression, expression_columns, query_parameters, snapshot_expressions,
 )
-from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
+from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, key_matches_itself
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .shared_subtrees import order_independent_groups
 from .group_cardinality import singleton_numbered_group
@@ -643,7 +643,8 @@ def scalar_domain_lookups(before, after, row_bound):
         if (not isinstance(domain, Aggregate) or set(keys) != set(sub.dependencies)
                 or len(join.keys) != len(keys) or len(domain.keys) != len(keys)
                 or set(keys.values()) != set(domain.keys) or not set(keys.values()).isdisjoint(before.schemas[sub.root])
-                or any(outer[k.left].nullable and not k.equal_nulls for k in join.keys)
+                or any(not key_matches_itself(outer[k.left].type, outer[k.left].nullable, equal_nulls=k.equal_nulls)
+                       for k in join.keys)
                 or (join.keys, domain.keys) in tried):
             continue
         tried.add((join.keys, domain.keys))
@@ -703,8 +704,13 @@ def folded_boolean_probes(before, after, row_bound):
         base, inner = copy_origins(nodes[domain.input], nodes, after.schemas)
         if source != base or not _closed_probe_input(source, nodes, {}):
             continue
-        captures = {k.right: k.left for k in probe.keys if k.right in domain.keys
-                    and outer[k.left] == inner[k.right] and (k.equal_nulls or not after.schemas[probe.left][k.left].nullable)}
+        captures = {}
+        for key in probe.keys:
+            if key.right not in domain.keys or outer[key.left] != inner[key.right]:
+                continue
+            column = after.schemas[probe.left][key.left]
+            if key_matches_itself(column.type, column.nullable, equal_nulls=key.equal_nulls):
+                captures[key.right] = key.left
         if (captures.keys() != set(domain.keys) or set(captures.values()) != set(sub.dependencies)
                 or len(captures) != len(sub.dependencies) or set(dict(apply.bindings).values()) != captures.keys()):
             continue

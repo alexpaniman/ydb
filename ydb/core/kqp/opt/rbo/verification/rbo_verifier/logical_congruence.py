@@ -31,6 +31,7 @@ from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral
 from .scan_matching import match_scan_occurrences, scan_labels_for_aliases
 from .types import (
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_ordered_type,
+    key_matches_itself,
 )
 from .ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, OuterBind, Project, Projection,
@@ -227,7 +228,7 @@ def _partition_window_join(join, group, row_input, aliases, schemas):
     for (field, key), link in zip(links, join.keys):
         column = schemas[group.input][key]
         if (rows[field] != grouped[key] or not (column.type in _TRANSITIVE_TYPES | {"Bool"} or decimal.is_type(column.type))
-                or not link.equal_nulls and (column.nullable or decimal.is_type(column.type))):
+                or not key_matches_itself(column.type, column.nullable, equal_nulls=link.equal_nulls)):
             return None
     partition = tuple(grouped[key] for key in group.keys)
     columns = {name: Expr("column", column=value) for name, value in rows.items()}
