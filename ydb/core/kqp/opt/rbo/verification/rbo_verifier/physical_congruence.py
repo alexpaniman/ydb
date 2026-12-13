@@ -9,7 +9,7 @@ from .subquery_congruence import subquery_observation
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
-    _closed_probe_input, _conjuncts, _plan_descendants, column_shard_routes, plan_node_inputs, snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
+    _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, column_shard_routes, plan_node_inputs, snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
 from .logical_congruence import _padded_column, input_cardinality_bound, proven_observation
 from .types import INTEGER_TYPES, STRING_TYPES, is_decimal_type, is_ordered_type, shuffle_key_type
@@ -95,14 +95,11 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
 
     def total_projection(node):
         # A local limit changes how many rows evaluate these expressions.
-        # Admit aliases and total modular integer arithmetic in ordered maps.
-        def total(expr):
-            return expr.kind in {"column", "literal", "null"} or (
-                expr.kind in {"add", "sub", "mul"} and expr.result_type in INTEGER_TYPES
-                and all(total(arg) for arg in expr.args))
+        # A reviewed pure UDF can move with the selected row. Its arguments
+        # must also be total, and the merge keys still need direct aliases.
         return (isinstance(node, Project) and node.ordered and not node.logical_window
                 and all(not c.error_on_null and not c.require_total and c.require_at_most_one is None
-                        and total(c.expression) for c in node.columns))
+                        and _total_probe_expression(c.expression, native_udfs=True) for c in node.columns))
 
     merged_sources = {}
     routes = {}

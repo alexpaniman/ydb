@@ -21,8 +21,10 @@ def check_ordered_reads(snapshot, directions):
     tables = snapshot.table_map()
 
     def total(expr):
+        # A nullable pushed comparison is often wrapped in IfPresent
+        # with a false default. Check the optional and both branches.
         return expr.kind in {"column", "literal", "null", "eq", "ne", "lt", "lte", "gt", "gte", "in",
-                             "and", "or", "not", "exists"} and all(total(arg) for arg in expr.args)
+                             "and", "or", "not", "exists", "if", "if_present", "bound"} and all(total(arg) for arg in expr.args)
 
     for node_id, direction in directions.items():
         scan = nodes[node_id]

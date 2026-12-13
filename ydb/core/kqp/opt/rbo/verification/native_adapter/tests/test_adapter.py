@@ -721,6 +721,21 @@ class AdapterTest(unittest.TestCase):
             self.assertIsNone(lowered["o2"].pushed_limit)
             self.assertEqual(lowered["o1"].limit.value, 3)
             self.assertEqual(scan["pushed_limit"]["value"], n)
+        from dataclasses import replace
+        from native_adapter.storage import check_ordered_reads
+        from rbo_verifier.ir import Expr
+
+        def check_default(default):
+            snapshot = parse_snapshot(lower(f.raw))
+            key = Expr("column", column="0")
+            positive = Expr("gt", (key, Expr("literal", result_type="Int32", value=0)))
+            guarded = Expr("if_present", (positive, Expr("bound", depth=0), default), result_type="Bool", nullable=False)
+            nodes = tuple(replace(n, predicate=guarded) if n.id == "o2" else n for n in snapshot.plan.nodes)
+            check_ordered_reads(replace(snapshot, plan=replace(snapshot.plan, nodes=nodes)), {"o2": 1})
+
+        check_default(Expr("literal", result_type="Bool", value=False))
+        with self.assertRaisesRegex(AdapterError, "ordered read predicate may fail"):
+            check_default(Expr("opaque", result_type="Bool", nullable=False, fingerprint="unaudited"))
         for n in (2, 2**32 + 2):
             prefix(n)
             with self.assertRaisesRegex(AdapterError, "smaller than"):
