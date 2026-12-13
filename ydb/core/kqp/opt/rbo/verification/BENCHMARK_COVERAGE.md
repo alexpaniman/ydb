@@ -51,6 +51,15 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `b4cf1c88274` all 13,302 prior verdicts matched field for field.
+All 1,996 verifier tests and 61 inspector tests passed with Z3 4.16.0
+and no skips. The standalone two-row rewrite batch took 55.09 seconds
+alongside the other suites and 34.02 seconds in a separate run, both
+with 18 workers. Two [scalar mutation variants](#discarding-duplicate-lookup-rows)
+now each confirm 80 previously inconclusive differences. The offline
+source SHA-256 was
+`74a25ffea71070e16c76286cb50df8a1c6c64b4115e7c72cccc8391b25b77a89`.
+
 At `57590640ad1` all 13,302 prior verdicts matched field for field.
 All 1,993 verifier tests and 61 inspector tests passed with Z3 4.16.0
 and no skips. The standalone two-row rewrite batch took 36.25 seconds
@@ -2016,6 +2025,26 @@ established the 80 errors above. As a separate check on global scalars,
 set agreed with an independent evaluation on 100 databases per case
 for 1,440 comparisons. It found 312 proofs, 840 counterexamples and
 288 unknowns.
+
+To check a computed column alongside the existing outputs, repeat the
+mutation test with each of these projections.
+
+```bash
+for projection in opaque suffix; do
+  python3 -m native_adapter.tests.check_keyed_scalar "$corpus" --solver "$solver" \
+    --workers 18 --projection "$projection"
+done
+```
+
+The extra column is either an arbitrary total function of the probe ID
+or `EndsWith($s, "b")`. At `5d4cb3f4974` each variant left all 96
+nonunique cases open. At `96337425824` the [witness check](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
+confirmed 36 differences per variant where a filter reads the scalar.
+At `b4cf1c88274` following direct copies next to computed columns
+confirmed the other 44 where the query returns the scalar. Both variants now
+give the same counts as the table above in ordinary and explicit mode.
+Each witness passes the independent SQL predicate check. These are
+deliberate edits to the same 128 inputs, outside the frozen results.
 
 ### Additional physical endpoints
 

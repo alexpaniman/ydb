@@ -83,8 +83,15 @@ check that the formula through `check-sat` stays byte-identical.
 A satisfying abstract mismatch gives a candidate input. The
 [verifier](rbo_verifier/verify.py) can confirm it without implementing
 the called function. It asks whether **any** allowed interpretation lets the
-plans to agree or reach a model exclusion on that input. Confirmation
+plans agree or reach a model exclusion on that input. Confirmation
 requires UNSAT. An exclusion reachable elsewhere still blocks a proof.
+
+For example, an unrequested lookup key can have two matching rows.
+That makes scalar error timing relevant on some databases. The witness
+search can still select a database where the query actually reads the
+duplicate key. It checks the full exclusion again with the function
+results free. If a function could change which group is read and leave
+a failing group unprobed, that candidate cannot establish a difference.
 
 * Keep row presence, NULL flags, scalar parameters and non-NULL numeric
   and Boolean inputs. Decimal values retain their scaled codes, including
@@ -1938,6 +1945,11 @@ failure. A matched count above one forces an error in two cases.
   Even a NULL payload must pass the check to be returned. This argument
   requires the complete output. It stops at a slice even if the paired
   comparison has already moved below a common terminal sort and limit.
+  At each projection, follow visible direct copies individually. For
+  example, returning both `s` and `f(id)` requires reading `s`. Returning
+  only `IF(TRUE, id, s)` gives no such guarantee. Structural comparison
+  still stops at a projection that computes any expression beyond copies
+  and literals.
 
 If every successful join outcome requires a failing check, the query
 fails under both producer and consumer timing. Otherwise a possible
