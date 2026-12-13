@@ -3370,8 +3370,24 @@ magnitude bounds. It subtracts the smallest from their sum to bound
 every proper subset. When this fits, it can leave that input for the
 last addition, use the exact summary for the rest and apply the ordinary
 saturating Decimal add once. An absent input adds zero and contributes
-nothing to the presence test. Intermediate states retained for later
-combination still require strict headroom for the entire input.
+nothing to the presence test.
+
+A split SUM applies this argument separately to each task and to the
+final reduction. If the task's last addition can overflow, the task
+returns its materialized scalar without an exact-state hint. If all
+tasks provide hints but their combined bound reaches the limit, the
+consumer also uses the materialized scalars. This keeps saturation at
+the task boundary. A positive infinity there followed by a finite
+negative value must still yield positive infinity.
+
+The [task gather](rbo_verifier/stages.py) normally retains small sets
+of conditional values as separate slots. If their Decimal magnitude
+bounds sum to at least $10^{35}$, it tries to combine copies of the
+same occurrence. Each pair must have contradictory routing facts.
+Only one copy can contribute, and the selected scalar retains at most
+the largest of the copies' bounds. Broadcast copies without that
+evidence remain separate. The [gather tests](ut/test_stage_compaction.py)
+exercise both cases.
 The [kernel tests](ut/test_decimal.py) cover NULLs, both infinities, NaN,
 finite overflow and all three-input orders at the boundary.
 

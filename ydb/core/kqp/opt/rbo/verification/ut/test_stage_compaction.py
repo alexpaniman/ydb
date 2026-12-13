@@ -771,6 +771,27 @@ class StageCompactionTest(unittest.TestCase):
             1,
         )
 
+    def test_decimal_headroom_only_compacts_proven_exclusive_copies(self):
+        route = smt.symbol("decimal_route", smt.BOOL)
+        column = Column("state", "Decimal(35,0)", True)
+
+        def gather(bound, partitioned):
+            families = []
+            for task in (False, True):
+                value = Value(column.type, smt.FALSE, smt.int_value(1 if task else -1),
+                              decimal_finite_abs_bound=bound)
+                belongs = route if task else smt.not_(route)
+                facts = frozenset((PartitionFact(route, task),)) if partitioned else frozenset()
+                row = Row(belongs if partitioned else smt.TRUE, {"state": value}, self.OCCURRENCE, facts)
+                families.append(single(Relation((column,), (row,))))
+            return stages._gather(tuple(families)).certain().rows
+
+        half = decimal.INF // 2
+        self.assertEqual(len(gather(half - 1, True)), 2)
+        self.assertEqual(len(gather(half, False)), 2)
+        merged, = gather(half, True)
+        self.assertEqual(merged.values["state"].value, smt.ite(smt.not_(route), smt.int_value(-1), smt.ONE))
+
     def test_routing_connections_merge_small_exclusive_task_values(self):
         route = smt.symbol("source_route", smt.BOOL)
         columns = tuple(

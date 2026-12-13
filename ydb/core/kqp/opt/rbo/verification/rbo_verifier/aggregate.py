@@ -395,11 +395,10 @@ def decimal_sum(
         decimal_finite_abs_bound(value) for _guard, value in guarded_values
     )
     last = None
-    if finite_abs_bound >= decimal.INF and not carry_state and len(guarded_values) >= 2:
+    if finite_abs_bound >= decimal.INF and len(guarded_values) >= 2:
         # The largest bound on any proper subset omits the smallest
         # contribution. Require that subset to fit, then pick this leaf
-        # for the only addition that can saturate. A partial state might
-        # later receive more leaves, so it always needs full headroom.
+        # for the only addition that can saturate.
         index = min(range(len(guarded_values)), key=lambda i: decimal_finite_abs_bound(guarded_values[i][1]))
         last = guarded_values[index]
         finite_abs_bound -= decimal_finite_abs_bound(last[1])
@@ -413,6 +412,8 @@ def decimal_sum(
     if last is None:
         return finish_decimal_sum(state, output_nullable, carry_state=carry_state)
     guard, value = last
+    # A saturated partial must reach its consumer as a scalar. Never
+    # attach an exact-state hint for this branch, even for a split SUM.
     # An empty subtotal has payload zero. A missing last leaf also adds
     # zero. Presence is tracked separately to preserve an all-NULL SUM.
     return Value(
@@ -423,15 +424,17 @@ def decimal_sum(
     )
 
 
-def combine_decimal_sum(
+def try_combine_decimal_sum(
     guarded_states: tuple[tuple[smt.Term, DecimalSumState], ...],
     output_type: str,
     output_nullable: bool,
-) -> Value:
-    """Combine a complete lineage-admitted set of validated partial states."""
+) -> Value | None:
+    """Combine exact partial states only when their full total fits."""
 
     finite_abs_bound = sum(state.finite_abs_bound for _guard, state in guarded_states)
-    _require_sum_headroom(finite_abs_bound, output_type, "Decimal sum")
+    if finite_abs_bound >= decimal.INF:
+        # Let the ordinary SUM check the materialized partial values.
+        return None
     state = decimal.combine_sum_states_with_headroom(guarded_states, output_type)
     return finish_decimal_sum(state, output_nullable, carry_state=False)
 
