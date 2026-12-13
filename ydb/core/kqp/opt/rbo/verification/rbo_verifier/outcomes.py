@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 
 
 MAX_OUTCOME_COMPARISONS = 4096
+# Up to 64 response assignments. The separate DAG budget in binary_exists
+# applies at each step, including the results of earlier substitutions.
+MAX_BINARY_RESPONSE_CHOICES = 6
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,10 +78,10 @@ class FamilyMismatch:
 def possible(outcome: Outcome, condition: smt.Term = smt.TRUE) -> smt.Term:
     """Existence of a legal execution satisfying a test on the complete observation."""
     body = smt.and_(outcome.enabled, condition)
-    if 1 <= len(outcome.choices) <= 2 and all(c.bound == 2 for c in outcome.choices):
-        # The audit conjoins 0 <= c < 2 for each choice. Enumerate at most
-        # four assignments, including any dependencies between the choices.
-        # If either substitution declines, bind the entire original body.
+    if 1 <= len(outcome.choices) <= MAX_BINARY_RESPONSE_CHOICES and all(c.bound == 2 for c in outcome.choices):
+        # The audit conjoins 0 <= c < 2 for each choice. Enumerate the
+        # joint assignments so all dependencies between choices survive.
+        # If any substitution declines, bind the entire original body.
         expanded = body
         for choice in outcome.choices:
             expanded = smt.binary_exists(choice.term, expanded)
