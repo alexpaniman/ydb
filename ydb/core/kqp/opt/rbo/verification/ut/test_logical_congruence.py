@@ -22,6 +22,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     BINARY64_SEMANTIC_MODE, ExistsSubplan, InSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, input_cardinality_bound, proven_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.shared_subtrees import shared_subtree_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split_aggregate_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
@@ -192,6 +193,77 @@ def split_distinct_pair(grouped, average=False, required_value=False, source_typ
 
 
 class LogicalCongruenceTest(unittest.TestCase):
+    @staticmethod
+    def _copy_second_scan(split):
+        nodes = split.plan.node_map()
+        nodes["copy"] = replace(nodes["scan"], id="copy")
+        nodes["b"] = replace(nodes["b"], input="copy")
+        return replace(split, plan=replace(split.plan, nodes=tuple(nodes.values())))
+
+    def test_shared_scan_keeps_the_only_rounded_arm(self):
+        for grouped in (False, True):
+            for distinct in ("count", "sum", "min", "max"):
+                with self.subTest(grouped=grouped, distinct=distinct):
+                    unsplit, shared = split_distinct_pair(grouped, average=True, required_value=True, distinct=distinct)
+                    copied = self._copy_second_scan(shared)
+                    for a, b in ((shared, copied), (copied, shared)):
+                        proof = build_transformation_pair_problem(
+                            a, b, 10**18, observation_snapshot=a, structural_only=True)
+                        self.assertEqual(proof.proof_method, "logical_shared_subtree_congruence")
+                        verdict = solve(proof, "unused", 10**18, 1000).to_json()
+                        self.assertEqual(verdict["proof_obligation"], "outcome_language_equality")
+                    # The partial AVG still has to execute on both sides.
+                    self.assertIsNone(build_transformation_pair_problem(
+                        unsplit, copied, 10**18, observation_snapshot=unsplit, structural_only=True))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_shared_scan_against_explicit_split_rows(self):
+        for grouped in (False, True):
+            for distinct in ("count", "sum", "min", "max"):
+                _, shared = split_distinct_pair(grouped, average=True, required_value=True, distinct=distinct)
+                copied = self._copy_second_scan(shared)
+                for bound in (0, 2):
+                    problem = build_transformation_pair_problem(
+                        shared, copied, bound, observation_snapshot=shared, explicit_rows=True)
+                    self.assertIsNone(problem.proof_method)
+                    self.assertEqual(solve(problem, SOLVER, bound, 10000).status, "VERIFIED_BOUNDED")
+
+    def test_shared_scan_requires_private_padding_and_unobserved_group_order(self):
+        def proof(a, b):
+            return shared_subtree_observation(ValidatedPlan(a), ValidatedPlan(b), 10**18)
+
+        def change(s, key, **kwargs):
+            return replace(s, plan=replace(s.plan, nodes=tuple(
+                replace(n, **kwargs) if n.id == key else n for n in s.plan.nodes)))
+
+        _, shared = split_distinct_pair(True, average=True)
+        copied = self._copy_second_scan(shared)
+        nodes = copied.plan.node_map()
+        self.assertEqual(proof(shared, copied), "bag")
+        # If both visits can change rounding, keeping either order alone is insufficient.
+        _, two = split_distinct_pair(True, average=True, distinct="avg")
+        self.assertIsNone(proof(two, self._copy_second_scan(two)))
+        # A filter on the copied scan or a wider deduplication key can
+        # change rows even on exact inputs.
+        self.assertIsNone(proof(shared, change(copied, "copy", predicate=Expr(
+            "literal", result_type="Bool", nullable=False, value=False))))
+        self.assertIsNone(proof(shared, change(copied, "pairs", keys=("k", "x", "v"))))
+        y = nodes["y"]
+        non_null = Projection("zero", Expr("literal", result_type="Uint64", nullable=True, value=1))
+        wrong = change(shared, "y", columns=tuple(non_null if c.output == "zero" else c for c in y.columns))
+        self.assertIsNone(proof(wrong, self._copy_second_scan(wrong)))
+
+        def prefix(s, sorted_input):
+            one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+            if sorted_input:
+                root = Sort("sorted", s.plan.root, (SortOrder("k", True, True),), one, "undefined")
+            else:
+                root = Limit("take", s.plan.root, one, None, "undefined")
+            return replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, root), root=root.id))
+
+        self.assertIsNone(proof(prefix(shared, False), prefix(copied, False)))
+        self.assertEqual(proof(prefix(shared, True), prefix(copied, True)), "sequence")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_split_distinct_integral_average_requires_order_independent_mean(self):
         for grouped in (False, True):

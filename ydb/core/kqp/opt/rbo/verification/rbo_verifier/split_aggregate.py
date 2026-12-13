@@ -4,10 +4,11 @@ from collections import defaultdict
 from dataclasses import replace
 
 from .aggregate_inputs import fold_argument_deduplication
+from .aggregate_stability import AggregateFacts, stable_aggregate
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import Aggregate, Expr, Project, Projection, Scan, SnapshotError, UnionAll, plan_node_inputs
 from .logical_congruence import _padded_column, proven_observation
-from .types import INTEGER_TYPES
+from .types import DOUBLE, INTEGER_TYPES
 
 
 class _OutsideSplit(Exception):
@@ -35,7 +36,7 @@ def _combined_trait(start, end, grouped):
     return replace(start, output=end.output, output_nullable=start.output_nullable or (not grouped and not count))
 
 
-def _merge_arm(arm, union, final, nodes, take, merged, arm_input):
+def _padded_partial(arm, union, final, take):
     pad = take(arm.node, Project)
     if pad.logical_window or any(c.error_on_null or c.require_total or c.require_at_most_one is not None
                                  for c in pad.columns):
@@ -49,6 +50,71 @@ def _merge_arm(arm, union, final, nodes, take, merged, arm_input):
             or any(t.distinct for t in partial.aggregates)
             or tuple(lanes[k] for k in final.keys) != tuple(Expr("column", column=k) for k in partial.keys)):
         raise _OutsideSplit
+    return partial, lanes
+
+
+def _contributions(partial, lanes, final):
+    """Match every partial exactly once to a final input, skipping literal NULLs."""
+    starts = {t.output: t for t in partial.aggregates}
+    for end in final.aggregates:
+        lane = lanes[end.input]
+        if lane.kind == "null":
+            continue
+        start = starts.pop(lane.column, None)
+        if start is None:
+            raise _OutsideSplit
+        yield _combined_trait(start, end, bool(final.keys))
+    if starts:
+        raise _OutsideSplit
+
+
+def order_insensitive_split_arms(context, union: UnionAll) -> dict[str, Aggregate]:
+    """Map private union arms to the final group that absorbs their order.
+
+    Keep the original reduction trees. Permuting an arm with only counts,
+    integer sums or exact extrema preserves each of its final results.
+    Its rows contribute only NULLs to the other accumulators, which can
+    retain their exact visits, flushes and merge order. The caller must
+    still check uses of the resulting groups.
+    """
+    parents = context.parents[union.id]
+    if union.ordered or len(parents) != 1:
+        return {}
+    final = context.nodes[next(iter(parents))]
+    if (not isinstance(final, Aggregate) or final.phase != "final" or final.distinct_all
+            or any(context.schemas[union.id][key].type == DOUBLE for key in final.keys)):
+        return {}
+    seen = set()
+
+    def take(name, kind):
+        node = context.nodes[name]
+        if not isinstance(node, kind) or name in seen or len(context.parents[name]) != 1:
+            raise _OutsideSplit
+        seen.add(name)
+        return node
+
+    owners = set()
+    insensitive = {}
+    unknown = AggregateFacts(finite_sum_bound=None, units=None)
+    try:
+        for arm in union.inputs:
+            partial, lanes = _padded_partial(arm, union, final, take)
+            stable = True
+            for trait in _contributions(partial, lanes, final):
+                if trait.output in owners:
+                    return {}
+                owners.add(trait.output)
+                if not stable_aggregate(trait, None, unknown):
+                    stable = False
+            if stable:
+                insensitive[arm.node] = final
+    except _OutsideSplit:
+        return {}
+    return insensitive if len(owners) == len(final.aggregates) else {}
+
+
+def _merge_arm(arm, union, final, nodes, take, merged, arm_input):
+    partial, lanes = _padded_partial(arm, union, final, take)
 
     # Fold deduplication only for a single reduction on that exact value.
     # Independent lanes must retain their own multiplicities.
@@ -57,17 +123,10 @@ def _merge_arm(arm, union, final, nodes, take, merged, arm_input):
         take(partial.input, Aggregate)
     source, inputs = arm_input(folded.input)
     domain = source, tuple(inputs[k] for k in folded.keys)
-    starts = {t.output: t for t in folded.aggregates}
-    for end in final.aggregates:
-        lane = lanes[end.input]
-        if lane.kind == "null":
-            continue
-        start = starts.pop(lane.column, None)
-        if start is None or end.output in merged:
+    for trait in _contributions(folded, lanes, final):
+        if trait.output in merged:
             raise _OutsideSplit
-        merged[end.output] = _combined_trait(replace(start, input=inputs[start.input]), end, bool(final.keys))
-    if starts:
-        raise _OutsideSplit
+        merged[trait.output] = replace(trait, input=inputs[trait.input])
     return domain
 
 

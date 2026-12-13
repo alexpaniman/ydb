@@ -14,6 +14,7 @@ from .ir import (
 from .logical_congruence import input_cardinality_bound
 from .projection_congruence import projected_observation
 from .row_cardinality import outer_join_bound
+from .split_aggregate import order_insensitive_split_arms
 from .types import DOUBLE
 
 
@@ -146,6 +147,10 @@ def _copyable_nodes(context, bound, families, work_limit):
                 or isinstance(n, Aggregate) and n.phase == "undefined" and stable_group(n.id))
 
     @cache
+    def split_arms(key):
+        return order_insensitive_split_arms(context, nodes[key])
+
+    @cache
     def bag_observed(key):
         if key == snapshot.plan.root:
             return not context.logical_result_ordered()
@@ -155,6 +160,12 @@ def _copyable_nodes(context, bound, families, work_limit):
                 continue  # A fresh sort admits every ordering of its peers.
             if isinstance(n, Aggregate) and not n.keys and stable_group(parent):
                 continue  # A single group has no output visitation to preserve.
+            if isinstance(n, UnionAll) and (final := split_arms(parent).get(key)) is not None:
+                # This input contributes nothing to order-sensitive states.
+                # Encounter order can still affect which group is seen first.
+                if final.keys and not bag_observed(final.id):
+                    return False
+                continue
             # RANK counts strictly preceding occurrences in the partition.
             # Reordering peers cannot change it. ROW_NUMBER or an ordered
             # aggregate in the same window would invalidate this argument.
