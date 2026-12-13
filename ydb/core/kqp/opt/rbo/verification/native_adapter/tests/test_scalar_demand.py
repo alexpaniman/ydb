@@ -106,6 +106,45 @@ class ScalarTimingTests(unittest.TestCase):
                 self.assertEqual(result["proof_method"], "logical_checked_filter_congruence")
                 self.assertEqual(result["status"], "VERIFIED_BOUNDED_CONDITIONAL")
 
+    def test_decimal_sum_can_need_a_dependency_visible_only_before_inlining(self):
+        from rbo_verifier import decimal_probe
+
+        def with_sum(side):
+            # The scalar selects DISTINCT v for one year. An independent
+            # cross product can multiply each amount by the full row bound.
+            lookup_table, amounts, copies = side.tables
+            lookup_table = replace(lookup_table, columns=(*lookup_table.columns, Column("year", "Int64", False)))
+            amounts = replace(amounts, columns=(*amounts.columns, Column("amount", "Decimal(7,2)", True)))
+            lookup, probe, *rest = side.plan.nodes
+            year = Expr("literal", result_type="Int64", value=2020, nullable=False)
+            raw = replace(lookup, id="raw", columns=(*lookup.columns, ScanColumn("year", "year")),
+                          predicate=Expr("eq", (col("year"), year)))
+            distinct = Aggregate(lookup.id, raw.id, ("v",), (), "undefined", False)
+            probe = replace(probe, columns=(*probe.columns, ScanColumn("amount", "amount")))
+            repeat = Scan("copies", copies.name, (ScanColumn("k", "k"),), None, None)
+            join = Join("duplicate", side.plan.root, repeat.id, "cross", (), TRUE)
+            trait = AggregateTrait("amount", "sum", "total", "Decimal(35,2)", True, False, False)
+            total = Aggregate("total", join.id, (), (trait,), "undefined", False)
+            nodes = (raw, distinct, probe, *rest, repeat, join, total)
+            plan = replace(side.plan, nodes=nodes, root=total.id, output=("total",))
+            return replace(side, tables=(lookup_table, amounts, copies), plan=plan)
+
+        source, expanded = map(with_sum, pair())
+        with mock.patch.object(decimal_probe, "prove_restricted_pair",
+                               wraps=decimal_probe.prove_restricted_pair) as check:
+            report = decimal_probe.explain(expanded, source, source, 10**18, 5000, "unused")
+        self.assertEqual(report["status"], "UNKNOWN")
+        seen = []
+        for call in check.call_args_list:
+            self.assertEqual(call.args[:3], (expanded, source, source))
+            self.assertNotIn(call.args[3], seen)
+            seen.append(call.args[3])
+        proof = report["restricted_proofs"]["decimal_abs_sums"]
+        self.assertEqual(proof["replay_bounds"], [
+            f"--rows={10**18}", "--determines=T:year=v", f"--max-decimal-abs-sum=P.amount={10**17 - 1}",
+        ])
+        self.assertEqual(report, decimal_probe.explain(source, expanded, source, 10**18, 5000, "unused"))
+
     def test_checked_comparison_needs_private_uses_and_the_same_predicate(self):
         before, after = self.joined_pair()
 

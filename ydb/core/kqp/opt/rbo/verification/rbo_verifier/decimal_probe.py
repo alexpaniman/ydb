@@ -59,10 +59,20 @@ def explain(before, after, observation, bound, timeout_ms, solver):
     if before.stage_graph is not None or after.stage_graph is not None:
         return None
 
-    def prove(candidate):
-        return prove_restricted_pair(before, after, observation, candidate, timeout_ms, solver)
+    # Inlining can hide the lookup that suggests a functional dependency.
+    # Let either plan propose limits, but always check the original pair.
+    # The two searches often start with the same few Decimal limits.
+    rejected = []
 
-    return restricted_sums(before, bound, prove)
+    def prove(candidate):
+        if candidate in rejected:
+            return None
+        proof = prove_restricted_pair(before, after, observation, candidate, timeout_ms, solver)
+        if proof is None:
+            rejected.append(candidate)
+        return proof
+
+    return restricted_sums(before, bound, prove) or restricted_sums(after, bound, prove)
 
 
 def _restricted_report(bound, reason, proofs):
@@ -93,7 +103,7 @@ def _row_limit_only(bound, limits, prove):
 
 
 def restricted_sums(before, bound, prove):
-    """Use one Initial plan to generate candidates. Prove the full comparison for each."""
+    """Use one plan to generate candidates. Prove the full comparison for each."""
     if not any(t.function == "sum" and decimal.parse_type(t.output_type)
                for n in before.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates):
         return None
