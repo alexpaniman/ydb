@@ -13,6 +13,7 @@ from .ir import (
 )
 from .logical_congruence import input_cardinality_bound
 from .projection_congruence import projected_observation
+from .row_cardinality import outer_join_bound
 from .types import DOUBLE
 
 
@@ -68,9 +69,9 @@ def order_independent_groups(context, bound, work_limit):
                 return right
             if left is None or right is None:
                 return None
-            unmatched = (left if n.kind in {"full", "left", "exclusion"} else 0) + (
-                right if n.kind in {"full", "right", "exclusion"} else 0)
-            return left * right + unmatched
+            if n.kind in {"cross", "inner"}:
+                return left * right
+            return outer_join_bound(n.kind, left, right)
         return None
 
     @cache

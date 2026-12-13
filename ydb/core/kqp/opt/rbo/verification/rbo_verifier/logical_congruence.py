@@ -16,7 +16,7 @@ from math import prod
 from . import decimal, smt
 from .output_contract import without_optional_lift
 from .predicate_facts import PredicateFacts
-from .row_cardinality import RowCardinality
+from .row_cardinality import RowCardinality, outer_join_bound
 from .aggregate_inputs import fold_argument_deduplication, moment_kind
 from .aggregate_stability import (
     AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, power_of_two_divisor, stable_aggregate,
@@ -79,12 +79,15 @@ class _Rows:
 def _outer_join_fields(intern, kind, left, right, left_domain, right_domain, matches):
     """Name both relation instances and every padded output by its role.
 
-    RIGHT JOIN preserves the second input. Swapping both domains and
-    columns gives the same bag of matched and NULL-extended rows. The
-    caller has already separated ON conditions from preserved filters.
+    LEFT and RIGHT name the preserved input first. FULL and EXCLUSION
+    preserve unmatched rows from both inputs. Give them a common order
+    by input bag, carrying each padded field with its original side.
+    The match predicate retains the bindings of both inputs.
     """
-    if kind == "right":
-        kind = "left"
+    symmetric = kind in {"full", "exclusion"}
+    if kind == "right" or (symmetric and intern(("outer input", left_domain)) > intern(("outer input", right_domain))):
+        if kind == "right":
+            kind = "left"
         left, right = right, left
         left_domain, right_domain = right_domain, left_domain
     join = intern(("join", kind, left_domain, right_domain, matches))
@@ -1407,13 +1410,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     matches = conditions.normalize(matches, call, propagate_ranges=True)
                 join, projected = _outer_join_fields(intern, node.kind, left, right, left_domain, right_domain, matches)
                 lmax, rmax = counts.product_bound(left), counts.product_bound(right)
-                bound = lmax * rmax + lmax + rmax
+                bound = outer_join_bound(node.kind, lmax, rmax)
                 # With a unique left key each right row contributes at most
                 # once, even in a FULL JOIN. The unmatched left rows add at
                 # most lmax more. The symmetric bound holds for a unique right.
                 if (node.kind in {"left", "full"} and unique_join_side(node, left, True) or
                         node.kind in {"right", "full"} and unique_join_side(node, right, False)):
-                    bound = lmax + rmax
+                    bound = min(bound, lmax + rmax)
                 lifted = (projected_predicates(moved, {v: projected[n] for n, v in preserved_columns.items()})
                           if moved else frozenset())
                 rows = _Rows(frozenset((join,)), lifted, projected, bound)
