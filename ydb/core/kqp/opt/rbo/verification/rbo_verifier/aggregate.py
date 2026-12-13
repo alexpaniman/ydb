@@ -505,6 +505,38 @@ def _divide_decimal_average(
     return result
 
 
+def _decimal_average_by_membership(
+    guarded_sums: tuple[tuple[smt.Term, smt.Term], ...],
+    sum_type: str,
+    output_type: str,
+    finite_abs_bound: int,
+) -> smt.Term:
+    """Share the same rounded value across different lookups of a small group.
+
+    Every selected slot contributes exactly one to the count. Branching on
+    membership before arithmetic lets equal selections reuse the entire
+    calculation, including the final cast, even when their guards differ.
+    The caller limits the tree to eight leaves and checks sum headroom.
+    """
+    def select(index: int, members: tuple[tuple[smt.Term, smt.Term], ...]) -> smt.Term:
+        if index < len(guarded_sums):
+            guard, value = guarded_sums[index]
+            return smt.ite(
+                guard,
+                select(index + 1, (*members, (smt.TRUE, value))),
+                select(index + 1, members),
+            )
+        total = decimal.sum_with_headroom(members, sum_type, finite_abs_bound)
+        # A singleton sum is in range or a Decimal special, all fixed by
+        # division by one. The empty selection still uses the normal 0/0.
+        quotient = total if len(members) == 1 else decimal.divide(
+            total, smt.int_value(len(members)), sum_type, "Uint64",
+        )
+        return decimal.narrow_same_scale(quotient, sum_type, output_type)
+
+    return select(0, ())
+
+
 def finish_decimal_average(
     guarded_sums: tuple[tuple[smt.Term, smt.Term], ...],
     count_terms: tuple[smt.Term, ...],
@@ -532,12 +564,26 @@ def finish_decimal_average(
         )
     total = decimal.sum_with_headroom(guarded_sums, sum_type, finite_abs_bound)
     count = smt.add(*count_terms)
-    average = decimal.narrow_same_scale(
-        _divide_decimal_average(total, count, sum_type, count_type, count_bound), sum_type, output_type,
-    )
+    # A final-phase partial can contribute several rows. Require the exact
+    # guarded unit count for each sum before using membership as a divisor.
+    if (
+        2 <= len(guarded_sums) <= 3
+        and count_type == "Uint64"
+        and all(
+            term == smt.ite(guard, smt.ONE, smt.ZERO)
+            for (guard, _), term in zip(guarded_sums, count_terms)
+        )
+    ):
+        average = _decimal_average_by_membership(guarded_sums, sum_type, output_type, finite_abs_bound)
+        empty = smt.not_(smt.or_(*(guard for guard, _ in guarded_sums)))
+    else:
+        average = decimal.narrow_same_scale(
+            _divide_decimal_average(total, count, sum_type, count_type, count_bound), sum_type, output_type,
+        )
+        empty = smt.eq(count, smt.ZERO)
     return Value(
         output_type,
-        smt.eq(count, smt.ZERO) if output_nullable else smt.FALSE,
+        empty if output_nullable else smt.FALSE,
         average,
         decimal_finite_abs_bound=min(finite_abs_bound, 10**result.precision - 1),
         average_metadata=(

@@ -563,12 +563,32 @@ Decimal AVG transport may normalize its internal optional `(sum, count)` tuple
 only after certifying the entire single-consumer path, the exact widened sum and
 Uint64 count types, and the sole live AVG producer among UnionAll padding leaves.
 This normalization does not admit tuples as general scalar values.
-Decimal AVG enumerates constant divisors only when its independently derived
-count bound is at most eight. Counts are sums of guarded ones or certified
-partial counts; enumerating every integer from zero through that bound preserves
-rounding, infinities and NaN. Larger bounds retain general division. Twenty
-symbolic equivalence checks and 3,268 concrete signed/special-value cases compare
-this encoding with the general kernel and an independent runtime transcription.
+Decimal AVG checks sum headroom and the Uint64 count bound before choosing
+an encoding. For two or three slots, if each count term is exactly the same
+slot's membership guard selecting one or zero, the verifier branches on
+membership first. At each of the four or eight leaves, the selected values
+determine both the sum and the count. Two different lookups selecting the
+same values in the same slots can then share the entire rounded expression.
+The empty leaf still computes 0/0 under the NULL flag. Dividing a singleton
+sum by one preserves every finite value, both infinities and NaN. An
+intermediate aggregate still exports its original guarded sum and count.
+
+Otherwise the verifier enumerates constant divisors from zero through the
+independently derived count bound when that bound is at most eight. A
+partial count can represent many inputs. Larger bounds use general division.
+For a positive constant divisor $d$, SMT floors $(n + \lfloor d/2\rfloor)/d$
+for either sign of $n$. This rounds to nearest with ties upward. When $d$
+is even, subtracting one exactly when $n \bmod (2d) = d/2$ selects the
+even lower neighbor on those ties. Odd divisors have no ties. The general
+signed algorithm retains the runtime's asymmetric negative-divisor behavior.
+
+[Symbolic tests](ut/test_encoding_strategies.py) compare the membership
+and count encodings, exercise weighted partials, and check signed rounding
+against general division for every numerator at divisors 1 through 8 and
+all 35 positive powers of ten used in Decimal scaling. The
+[concrete tests](ut/test_decimal.py) also compare 3,268 signed and
+special-value combinations to an independent runtime transcription.
+
 Checked-concat results may cross pure column projections inside the final stage.
 An appended copy can retain the original identity column; every retained alias
 remains audited on later consumers. At most one fresh copy per projection is

@@ -5215,11 +5215,13 @@ def _evaluate_ground_term(term, constants, function_value=None):
         divisor = _evaluate_ground_term(
             term.arguments[1], constants, function_value
         )
-        if dividend < 0 or divisor <= 0:
-            raise AssertionError(
-                "the concrete test evaluator only admits nonnegative "
-                "division by a positive integer"
-            )
+        # smt.div allows signed dividends with a positive literal. Only
+        # div_nonnegative_by_positive requires the dividend to be nonnegative
+        # when the denominator is symbolic. Python // floors like SMT div.
+        if divisor <= 0:
+            raise AssertionError("the concrete test evaluator requires a positive divisor")
+        if term.arguments[1].operation != "int" and dividend < 0:
+            raise AssertionError("symbolic division requires a nonnegative dividend")
         return dividend // divisor
     if term.operation == "mod":
         return _evaluate_ground_term(

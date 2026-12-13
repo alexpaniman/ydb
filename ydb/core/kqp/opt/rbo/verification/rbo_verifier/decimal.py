@@ -809,22 +809,21 @@ def _add_or_subtract(
 
 
 def _round_divide(value: smt.Term, divisor: int) -> smt.Term:
-    """Divide by a positive constant, rounding to nearest with even ties."""
+    """Divide by a positive constant, rounding to nearest with even ties.
 
-    negative = smt.lt(value, smt.ZERO)
-    magnitude = smt.ite(negative, smt.sub(smt.ZERO, value), value)
-    quotient = smt.div(magnitude, divisor)
-    remainder = smt.mod(magnitude, divisor)
-    twice_remainder = smt.mul(remainder, smt.int_value(2))
-    round_up = smt.or_(
-        smt.lt(smt.int_value(divisor), twice_remainder),
-        smt.and_(
-            smt.eq(twice_remainder, smt.int_value(divisor)),
-            smt.eq(smt.mod(quotient, 2), smt.ONE),
-        ),
-    )
-    rounded = smt.add(quotient, smt.ite(round_up, smt.ONE, smt.ZERO))
-    return smt.ite(negative, smt.sub(smt.ZERO, rounded), rounded)
+    SMT div floors for either sign of the dividend. Adding half a divisor
+    before flooring rounds to nearest with ties toward positive infinity.
+    For even d, exactly the inputs 2*k*d + d/2 tie with an even lower
+    neighbor. SMT mod returns d/2 on these inputs even for negative k.
+    """
+    if divisor == 1:
+        return smt.div(value, divisor)
+    half = smt.int_value(divisor // 2)
+    nearest = smt.div(smt.add(value, half), divisor)
+    if divisor % 2:
+        return nearest
+    lower_even_tie = smt.eq(smt.mod(value, 2 * divisor), half)
+    return smt.sub(nearest, smt.ite(lower_even_tie, smt.ONE, smt.ZERO))
 
 
 def _round_ratio(numerator: smt.Term, denominator: smt.Term) -> smt.Term:
@@ -838,6 +837,11 @@ def _round_ratio(numerator: smt.Term, denominator: smt.Term) -> smt.Term:
     non-ties while retaining even-tie rounding.  The asymmetry here is therefore
     intentional rather than an algebraic sign simplification.
     """
+
+    if denominator.operation == "int":
+        assert isinstance(denominator.atom, int)
+        if denominator.atom > 0:
+            return _round_divide(numerator, denominator.atom)
 
     numerator_negative = smt.lt(numerator, smt.ZERO)
     denominator_negative = smt.lt(denominator, smt.ZERO)
