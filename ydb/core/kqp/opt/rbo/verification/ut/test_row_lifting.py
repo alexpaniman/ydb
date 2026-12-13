@@ -1,0 +1,115 @@
+"""Cross-check singleton SMT against evaluation of the original multi-row plans."""
+from dataclasses import replace
+import unittest
+
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    Aggregate, AggregateTrait, Column, Expr, Filter, Limit, Plan, Project, Projection,
+    Scan, ScanColumn, Snapshot, Table,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_lifting import bag_shape
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, solve
+from .test_join import SOLVER
+
+
+def col(name):
+    return Expr("column", column=name)
+
+
+def count(n):
+    return Expr("literal", result_type="Uint64", nullable=False, value=n)
+
+
+def plan(steps, *, kind="gt", value=10, pushed=False):
+    table = Table("items", (Column("x", "Int32", True), Column("y", "Int32", False)), ())
+    predicate = Expr(kind, (col("x"), Expr("literal", result_type="Int32", value=value, nullable=False)))
+    scan = Scan("s", table.name, (ScanColumn("x", "x"), ScanColumn("y", "y")), predicate if pushed else None, None)
+    nodes = [scan]
+    output = "x"
+    for step in steps:
+        key, src = f"n{len(nodes)}", nodes[-1].id
+        if step == "filter":
+            node = Filter(key, src, predicate)
+        elif step == "alias":
+            node = Project(key, src, (Projection("copy", col(output)),), False)
+            output = "copy"
+        elif step == "distinct":
+            trait = AggregateTrait(output, "distinct", "value", "Int32", True, False, False)
+            node = Aggregate(key, src, (output,), (trait,), "undefined", True)
+            output = "value"
+        elif step in ("group", "hidden"):
+            keys = (output,) if step == "group" else (output, "y")
+            node = Aggregate(key, src, keys, (), "undefined", False)
+        else:
+            node = Limit(key, src, count(step), None, "undefined")
+        nodes.append(node)
+    nodes.append(Project("out", nodes[-1].id, (Projection("result", col(output)),), False))
+    return Snapshot((table,), Plan(tuple(nodes), "out", ("result",), ()), unordered_result=True)
+
+
+@unittest.skipUnless(SOLVER, "requires Z3")
+class RowLiftingTest(unittest.TestCase):
+    def compare(self, a, b, bound, *, explicit=False):
+        problem = build_transformation_pair_problem(
+            a, b, bound, 5000, observation_snapshot=a, explicit_rows=explicit)
+        result = solve(problem, SOLVER, bound, 5000)
+        return problem, result
+
+    def test_equivalent_and_changed_filters_through_distinct_and_take(self):
+        for suffix, other in [
+            ((1,), (1,)), (("group",), ("distinct",)),
+            (("distinct", "alias", 2), ("group", 2)), (("group", 1), ("distinct", 1)),
+        ]:
+            left = plan(("filter", *suffix))
+            for threshold, expected in ((11, "VERIFIED_BOUNDED"), (10, "COUNTEREXAMPLE")):
+                right = plan(other, kind="gte", value=threshold, pushed=True)
+                with self.subTest(suffix=suffix, threshold=threshold):
+                    problem, result = self.compare(left, right, 10**18)
+                    self.assertEqual(problem.proof_method, "single_row_bag_smt")
+                    self.assertEqual(len(problem.witness["items"]), 1)
+                    self.assertEqual(result.status, expected)
+                    if threshold == 10:
+                        self.assertEqual([r["x"] for r in result.witness["items"]], [10])
+                    for cap in (2, 3):
+                        problem, direct = self.compare(left, right, cap, explicit=True)
+                        self.assertIsNone(problem.proof_method)
+                        self.assertEqual(direct.status, expected)
+
+    def test_caps_and_ranges_survive_the_reduction(self):
+        a = plan(("filter", "distinct", 2))
+        b = plan(("group", 2), kind="gte", value=10, pushed=True)
+        for bound in (TableRowBounds(10**18, {"items": 0}),
+                      TableRowBounds(10**18, {}, {("items", "x"): (11, 99)})):
+            _, result = self.compare(a, b, bound)
+            self.assertEqual(result.status, "VERIFIED_BOUNDED")
+
+    def test_singleton_agreement_can_hide_a_real_difference(self):
+        for a, b in [
+            (("distinct",), ("hidden",)), (("group",), ()), ((1,), (2,)),
+            (("filter", 1), (1, "filter")), (("distinct", 2), (2, "distinct")),
+        ]:
+            left, right = plan(a), plan(b)
+            with self.subTest(a=a, b=b):
+                self.assertEqual(self.compare(left, right, 1, explicit=True)[1].status, "VERIFIED_BOUNDED")
+                cap = 3 if a == ("distinct", 2) else 2
+                problem, result = self.compare(left, right, cap)
+                self.assertNotEqual(problem.proof_method, "single_row_bag_smt")
+                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                self.assertEqual(self.compare(left, right, cap, explicit=True)[1].status, "COUNTEREXAMPLE")
+
+    def test_checked_limits_and_hidden_grouping_keys_stay_out(self):
+        for steps in (("hidden",), (0,), (1, "filter"), (1, "group"), (1, 1)):
+            self.assertIsNone(bag_shape(plan(steps)))
+        snap = plan((1,))
+        scan, take, out = snap.plan.nodes
+        for other in (replace(take, offset=count(1)), replace(take, ensure_at_most_one=True)):
+            self.assertIsNone(bag_shape(replace(snap, plan=replace(snap.plan, nodes=(scan, other, out)))))
+
+    def test_native_identity_still_proves_both_observations(self):
+        pair = plan(("filter",))
+        for suffix in (("distinct",), (1,), ("group", 2)):
+            problem = build_transformation_pair_problem(
+                pair, pair, 10**18, 5000, observation_snapshot=plan(suffix),
+                native_context_prover=lambda: "native_archive_identity")
+            self.assertEqual(problem.proof_method, "native_archive_identity")
+            self.assertEqual(problem.observation_kind, "bag_and_sequence")
