@@ -71,6 +71,10 @@ balance ./ya make --build relwithdebinfo "$v/bin"
 
 Put `--native` first for a rewrite, or use `--native-endpoint --capture
 attempt.json` for [physical endpoints](native_adapter/README.md).
+With two archives, use `--native-endpoint initial.json final.json
+--row-bounds 1 2 1000000000000000000 --solver /path/to/z3`.
+The [Decimal join example](offline/README.md#check-decimal-joins) shows
+how routing can change a result after the logical checks pass.
 The default mode still reads semantic snapshots. The source command
 above picks up Python edits immediately. Rebuild the binary to include
 those edits.

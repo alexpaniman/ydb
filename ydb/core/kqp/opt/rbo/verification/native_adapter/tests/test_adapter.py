@@ -1736,6 +1736,33 @@ class SolverTest(unittest.TestCase):
         self.assertEqual([(r["row_bound"], r["table_row_bounds"]["T"], r.get("implied_by_row_bound")) for r in rows],
                          [(0, 0, 9), (9, 4, None), (2, 2, 9)])
 
+    def test_endpoint_pair_sweep_retains_witness_and_both_archive_digests(self):
+        f = Fixture()
+        f.raw["operators"][2]["fields"]["storage_type"] = 2
+        after = f.drop_filter()
+        scan = lower(after)["plan"]["nodes"][0]
+        after.update(stage_graph_present=True, logical_complete=False)
+        after["stage_graph"]["stage_ids"] = [5]
+        root, read = after["operators"]
+        root["complete"] = False
+        read.update(complete=False, stage_id=5)
+        stage = {"id": "s0", "inputs": [], "nodes": ["o2", "o0"],
+                 "outputs": [{"index": 0, "node": "o0"}], "source_storage": "column"}
+        after["execution"] = {"reads": {"o2": scan}, "graph": {
+            "assumptions": [], "root_stage": "s0", "stages": [stage], "edges": []}}
+        with tempfile.TemporaryDirectory() as temporary, redirect_stdout(io.StringIO()) as output:
+            paths = [Path(temporary) / role for role in ("before", "after")]
+            for path, plan in zip(paths, (f.raw, after)):
+                path.write_text(json.dumps(plan))
+            code = main(["verify-endpoint", *map(str, paths), "--solver", SOLVER, "--row-bounds", "1", str(10**18)])
+            digests = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+        small, large = json.loads(output.getvalue())["results"]
+        self.assertEqual(code, 1)
+        self.assertEqual([small["status"], large["status"]], ["COUNTEREXAMPLE"] * 2)
+        self.assertEqual(large["native_structure_sha256"], digests)
+        self.assertEqual((large["row_bound"], large["witness_row_bound"]), (10**18, 1))
+        self.assertEqual(large["witness"], small["witness"])
+
     def test_small_witness_refutes_a_larger_table_cap(self):
         from rbo_verifier import cli
         f = Fixture()
