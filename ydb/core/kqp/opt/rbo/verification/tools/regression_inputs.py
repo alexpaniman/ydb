@@ -209,6 +209,26 @@ def mixed_moment_examples():
                        f") AS g{gate}{suffix};")
 
 
+def joined_moment_examples():
+    """A many-to-many join can wrap a private count with 2**32 rows on each side."""
+    for aggregate in ("AVG", "STDDEV_SAMP"):
+        for observed, gate in (
+            ("n, m", ""),
+            ("n", ""),
+            ("n, m IS NULL AS missing", ""),
+            ("n, m IS NOT NULL AS present", ""),
+            ("n", " WHERE m IS NULL"),
+            ("n", " WHERE m IS NOT NULL"),
+        ):
+            for suffix in ("", " ORDER BY k", " ORDER BY k LIMIT 1"):
+                yield ("PRAGMA YqlSelect='force';\n"
+                       f"SELECT k, {observed} FROM (\n"
+                       f" SELECT d.k AS k, {aggregate}(f.v) AS m, COUNT(f.x) AS n\n"
+                       " FROM `/Root/facts` AS f JOIN `/Root/dims` AS d ON f.d = d.k\n"
+                       " WHERE d.k > 0 GROUP BY d.k\n"
+                       f") AS g{gate}{suffix};")
+
+
 def decimal_boundary_examples(precision):
     """Direct and shared SUMs, with and without a computed argument or group key."""
     for argument in ("v", "v + v", "ABS(v)"):
@@ -414,8 +434,11 @@ def prepare(directory, suite="subqueries"):
         add("DecimalRange", path, examples)
         return finish([table])
 
-    if suite == "mixed-moments":
-        add("GeneratedMixed", None, mixed_moment_examples())
+    if suite in ("mixed-moments", "joined-moments"):
+        if suite == "joined-moments":
+            add("GeneratedMany", None, joined_moment_examples())
+        else:
+            add("GeneratedMixed", None, mixed_moment_examples())
         return finish([
             "CREATE TABLE `/Root/facts` (id Int64 NOT NULL, d Int64, x Int16, v Int64, "
             "PRIMARY KEY(id)) WITH (Store = COLUMN);",
@@ -582,7 +605,7 @@ if __name__ == "__main__":
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
-                                            "decimal-boundaries", "integer-averages", "text-sizes"),
+                                            "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments"),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

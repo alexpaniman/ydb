@@ -317,6 +317,17 @@ missing slots. Use `--explicit-rows` to compare the original sort programs.
 
 ### Checking a proposed ordering
 
+One common [existence check](rbo_verifier/outcomes.py) needs no solver.
+For a free permutation of `n` input slots, the guard requires distinct
+integer ranks, each between zero and `n - 1`. Giving slot `i` rank `i`
+satisfies every clause. The checker compares the complete enabled
+predicate to this formula, including the bounds from the choice audit.
+It uses this shortcut only for a plain existence question with at least
+three choices. A producer order, an input-dependent guard or a requirement
+to match a particular result goes through the general check. The original
+ranks remain free in every comparison of two executions, so a different
+visitation can still change a rounded aggregate or a selected row.
+
 The [ordinal proof](rbo_verifier/ordinal_proof.py) suggests breaking sort
 ties by input slot. This gives one candidate vector of ordinals. Z3 must
 prove that substituting it into the original enabled predicate satisfies
@@ -2185,23 +2196,35 @@ The [group analysis](rbo_verifier/logical_congruence.py) uses the input
 predicates, integer ranges and per-key multiplicities to classify
 integral AVG and sample deviation separately for every argument.
 This analysis returns a row bound and the fields that might round
-differently. It cannot certify equality. The bound on input rows per
-group must fit in Uint64, including groups discarded later.
+differently. It cannot certify equality. A backward pass follows aliases
+to see which numeric values a consumer might need. A separate forward
+pass checks every use before accepting a proof.
 
-Keep certified numeric fields. Replace each remaining integral AVG or
-sample deviation with a private COUNT of the same argument. These
-reductions must have no DISTINCT or unwrap. The raw aggregate exists
-exactly when at least one member is non-NULL. A singleton sample gives
-a present NaN. A group with a required result has a key and at least
-one required member. The bound prevents COUNT from wrapping to zero.
-Group membership and multiplicity are unchanged.
+Keep certified numeric fields that can affect the observation. For each
+remaining integral AVG or sample deviation, use a private MIN of the
+same argument. These reductions must have no DISTINCT or unwrap.
+MIN has a value exactly when at least one group member supplies a
+non-NULL argument. It retains this property at every group size.
+Group membership and multiplicity are unchanged. Only direct aliases
+and presence tests can use the marker, including under Boolean operators
+and in HAVING. A computation that turns NaN into NULL ends this
+correspondence. Never expose the minimum as the original numeric value.
 
-A direct copy can carry the count under another name. A presence test
-on that name becomes `COUNT(argument) > 0`, including under Boolean
-operators and in HAVING. A computation that turns NaN into NULL ends
-this correspondence. Never expose a private count as the original
-numeric value. Only total consumers may disappear. A filter that needs
-a hidden number, an eager unwrap, or a lost sort key blocks the proof.
+The [sample deviation](../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
+has a Double count. Even a singleton sample gives a present NaN.
+AVG uses a Uint64 count. When the input bound reaches 2⁶⁴, a nonempty
+group might have a zero count. The [block implementation](../../../../../../yql/essentials/minikql/comp_nodes/mkql_block_agg_sum.cpp)
+can emit NULL in that case. The scalar implementation uses
+[floating division](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_div.cpp)
+even with a zero denominator. Both are total for an unused nullable
+result. The proof hides even the presence flag of such an AVG, and
+declines to erase a required AVG at that bound. This distinction lets
+the proof retain unrelated fields, including actual COUNT values with
+their ordinary modular arithmetic.
+
+Only total consumers may disappear. A filter that needs a hidden
+number or unavailable NULL flag, an eager unwrap, or a lost sort key
+blocks the proof.
 Revalidate each reduced
 plan and prove bag equality on the **joint tuple** of surviving
 positions, retaining duplicate rows and rechecking the stability of

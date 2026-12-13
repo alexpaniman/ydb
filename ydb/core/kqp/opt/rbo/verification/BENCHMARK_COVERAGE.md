@@ -51,6 +51,15 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `ddf6b4247b7` all 13,302 prior verdicts matched field for field.
+The [many-to-many joins](#aggregate-presence-after-a-many-to-many-join)
+add 36 queries outside that baseline. All 1,985 verifier tests and
+61 inspector tests passed with Z3 4.16.0 and no skips. In consecutive
+standalone runs with 18 workers the two-row batch took 31.78 seconds
+at this revision and 33.62 seconds at `c477e15a03e`. These are single
+measurements. The offline source SHA-256 was
+`971508e699ab4806d8597b13e2926ddc2ac6472c176d23b589183a8cd30dae48`.
+
 At `c477e15a03e` all 13,302 prior verdicts matched field for field.
 The [byte checks](#combined-byte-limits) add 36 queries outside that
 baseline. All 1,981 verifier tests and 61 inspector tests passed with
@@ -177,15 +186,15 @@ Z3 4.16.0 and no skips. The offline source SHA-256 was
 `7072b4209f3d4f03f6d1c7c5c8232b2c2ce2ae2b7d0500ff8ecf60d7997b0807`.
 
 The [schedule check](native_adapter/README.md#comparing-possible-rounded-results)
-also proved six of Q17's fifteen columns together without a scheduling
-premise for both filter pushdown and the whole logical result. It
-preserved positions 0, 1, 2, 3, 7 and 11 at 2, 10 and 1,000,000 rows
-per table. At 10¹⁸ the group bound no longer establishes Uint64 count
-headroom. The full results stay unknown at all four bounds. In a separate
-test, limiting the observed filter pushdown result to those six positions
-gave a complete structural proof at two and one million rows. Adding
-back just the first average, sample deviation or coefficient of variation
-blocked that proof in each case.
+proves six of Q17's fifteen columns together without a scheduling premise
+for both filter pushdown and the whole logical result. At `5e06f1cc973`
+the proof reached 10¹⁸ rows per table. In both directions at 2, 2³²−1,
+2³² and 10¹⁸ rows, observing just positions 0, 1, 2, 3, 7 and 11 gave
+a complete proof. Swapping the store sales and returns count values
+while keeping their labels blocked the proof. Adding back any one of
+the nine remaining outputs also blocked it. The standalone and Python
+schedule reports agree at 10¹⁸. The full unrestricted results stay
+unknown.
 
 At `a8d5d9124ae` the full replay matched all 13,302 previous verdicts
 field for field. The standalone two-row rewrite batch took 44.58 seconds
@@ -1199,6 +1208,56 @@ capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.s
 "${capture[@]}" --rbo-stop-after-stage 'Push filters before inlining' --rbo-transformation-prefix-output "$work/push"
 "${capture[@]}" --rbo-stop-after-stage 'Inline duplicated definitions' --rbo-transformation-prefix-output "$work/stages"
 PYTHONPATH="$v" python3 -m native_adapter.tests.check_mixed_moments "$work/push" "$work/stages" --solver "$RBO_Z3"
+```
+
+### Aggregate presence after a many-to-many join
+
+The [queries](tools/regression_inputs.py) join two nullable keys and
+group by the matching key. Every row on either side can have key 1.
+With 2³² rows on each side, one group can have 2⁶⁴ contributors.
+The [projection proof](TRUSTED_CORE.md#outputs-independent-of-rounding)
+separates the value of an aggregate from its NULL flag and from the
+other results in the group.
+
+| Rows per table | Proofs before `5e06f1cc973` | Proofs now | Unknown now |
+|---|---:|---:|---:|
+| 2 | 30 | 30 | 6 |
+| 2³²−1 | 30 | 30 | 6 |
+| 2³² | 0 | 18 | 18 |
+| 10¹⁸ | 0 | 18 | 18 |
+
+The six queries that expose a rounded value remain open. At the two
+highest bounds another twelve depend on the presence of AVG after a
+possible Uint64 wrap. The 18 proofs cover six unused reductions and
+twelve NULL tests on sample deviation. All 36 rewritten plans reached
+the verifier at both high bounds. Previously three were unsupported.
+
+The [replay](native_adapter/tests/check_joined_moments.py) checks both
+directions and changes every COUNT argument to the group key. It also
+reverses each of 24 NULL tests. All 60 changes gave one-row witnesses
+with disjoint outcomes in both directions. For the 30 queries hiding
+the numeric value, explicit SMT also checked two matching rows on each
+side. It tested both four NULLs and four copies of 3, including cases
+where a filter discards the group and masks the changed count.
+
+For `GeneratedMany-27.sql` on four NULLs, a separate timing check
+alternated three runs on the same CPU with and without the
+[permutation existence check](TRUSTED_CORE.md#checking-a-proposed-ordering).
+The quantified checks all reached the ten-second timeout. The optimized
+checks proved agreement in 0.68, 0.73 and 1.02 seconds, including
+construction and the feasibility check. This measures a fixed input.
+
+To reproduce the generated cases with the same capture tool and solver
+as above, run from the repository root
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite joined-moments
+"$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \
+  --query-dir "$work/queries" --query-mode generic --native-structure \
+  --rbo-stop-after-stage 'Push filters before inlining' --rbo-transformation-prefix-output "$work/push"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_joined_moments "$work/push" --solver "$RBO_Z3"
 ```
 
 ### Three-row integer averages
