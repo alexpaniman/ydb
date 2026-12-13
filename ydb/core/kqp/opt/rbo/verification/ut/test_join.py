@@ -141,6 +141,24 @@ class JoinKernelTest(unittest.TestCase):
 
 
 class JoinEncodingTest(unittest.TestCase):
+    def test_partition_key_needs_a_real_row_on_every_output(self):
+        for kind in KINDS:
+            _, _, evaluator, node = _evaluator(_snapshot(kind))
+            left, right = (evaluator.node(name).certain() for name in ("L", "R"))
+            for side, retained in (
+                ("L", {"inner", "cross", "left", "left_semi", "left_anti"}),
+                ("R", {"inner", "cross", "right", "right_semi", "right_anti"}),
+            ):
+                key = frozenset({f"{side}.k"})
+                lhs = replace(left, task_partition_key=key if side == "L" else None)
+                rhs = replace(right, task_partition_key=key if side == "R" else None)
+                encodings = ("baseline", "compact") if kind in {"inner", "left"} else ("baseline",)
+                for encoding in encodings:
+                    with self.subTest(kind=kind, side=side, encoding=encoding):
+                        result = evaluator._join(node, lhs, rhs, encoding=encoding)
+                        self.assertEqual(result.task_partition_key, key if kind in retained else None)
+                        self.assertIsNone(result.null_safe_unique_key)
+
     @unittest.skipUnless(SOLVER, "set RBO_Z3 to check symbolic encoding equivalence")
     def test_baseline_auto_and_forced_compact_share_symbolic_inputs(self):
         for kind in ("inner", "left"):
