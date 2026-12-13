@@ -954,6 +954,28 @@ class EndpointCongruenceTest(unittest.TestCase):
                 with self.subTest(pushed=pushed, cap=cap):
                     self.compare((before, after), "VERIFIED_BOUNDED" if cap >= 2 else "COUNTEREXAMPLE", proved=cap >= 2)
 
+    def test_global_count_of_gathered_prefix_requires_enough_rows_per_shard(self):
+        base = _snapshot(unique=False)
+        scan = base.plan.nodes[0]
+        two = Expr("literal", result_type="Uint64", nullable=False, value=2)
+        limit = Limit("take", scan.id, two, None, "undefined")
+        values = Project("values", limit.id, (Projection("k", Expr("column", column="L.k")),
+                                               Projection("unit", replace(two, value=1))), True)
+        count = AggregateTrait("unit", "count", "n", "Uint64", False, False, False)
+        total = Aggregate("total", values.id, (), (count,), "undefined", False)
+        before = replace(base, plan=Plan((scan, limit, values, total), total.id, ("n",), ()))
+        stages = (stage("read", [scan.id], storage="column"), stage("prefix", [limit.id, values.id], [scan.id]),
+                  stage("root", [total.id], [values.id]))
+        edges = (StageEdge("gather", "read", "prefix", 0, 0, 0, "union_all", parallel=False),
+                 StageEdge("finish", "prefix", "root", 0, 0, 0, "union_all", parallel=False))
+        for cap, field, safe in ((2, "unit", True), (2**32 + 1, "unit", False), (2, "k", False)):
+            read = replace(scan, pushed_limit=replace(two, value=cap))
+            final = replace(total, phase="final", aggregates=(replace(count, input=field),))
+            plan = replace(before.plan, nodes=(read, replace(limit, phase="final"), values, final))
+            after = replace(before, plan=plan, stage_graph=StageGraph("root", stages, edges))
+            self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18), safe)
+            self.compare((before, after), "VERIFIED_BOUNDED" if safe else "COUNTEREXAMPLE", proved=safe)
+
     def test_column_items_limit_uses_the_shard_reader_width(self):
         base = _snapshot(unique=False)
         scan = base.plan.nodes[0]

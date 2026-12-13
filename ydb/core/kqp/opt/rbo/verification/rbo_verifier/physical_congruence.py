@@ -57,6 +57,47 @@ def _combined_group(partial, final):
     return replace(final, input=partial.input, aggregates=tuple(traits), phase="undefined")
 
 
+def _counted_prefixes(nodes, schemas, uses, routes, locations, tasks):
+    """A serial COUNT of required values observes only the size of a prefix.
+
+    With a global cap K, each shard can keep any K or more qualifying
+    rows. Summing the retained counts and capping at K gives the same
+    count even if the global prefix draws all its rows from one shard.
+    """
+    admitted = set()
+    if schemas is None:
+        return admitted
+    for group in nodes.values():
+        if (not isinstance(group, Aggregate) or group.phase != "final" or group.keys or group.distinct_all
+                or not group.aggregates or any(t.function != "count" or t.distinct or t.unwrap or t.state
+                                              or schemas[group.input][t.input].nullable for t in group.aggregates)):
+            continue
+        prefix = nodes[group.input]
+        if (not isinstance(prefix, Project) or prefix.logical_window
+                or any(c.require_total or c.error_on_null or c.require_at_most_one is not None
+                       or not _total_probe_expression(c.expression) for c in prefix.columns)):
+            continue
+        limit = nodes[prefix.input]
+        if (not isinstance(limit, Limit) or limit.phase != "final" or limit.offset is not None
+                or limit.ensure_at_most_one or limit.count.kind != "literal" or limit.count.value <= 0):
+            continue
+        scan = nodes[limit.input]
+        if not isinstance(scan, Scan) or any(uses[n.id] != 1 for n in (scan, limit, prefix)):
+            continue
+        local = scan.column_items_limit
+        if local is not None and local.value < limit.count.value:
+            continue
+        # A local LIMIT or a per-task COUNT can multiply the cap. Require
+        # one gather before LIMIT and one copy all the way to COUNT.
+        if any(tasks[locations[n.id]] != 1 for n in (limit, prefix, group)):
+            continue
+        edge = routes.get((limit.id, 0))
+        if edge is None or edge.kind != "union_all" or edge.parallel:
+            continue
+        admitted.update((scan.id, limit.id, group.id))
+    return admitted
+
+
 def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None):
     graph = snapshot.stage_graph
     if graph is None or snapshot.plan.subplans:
@@ -303,6 +344,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
                     redundant.update(union_prefixes(top, union))
     result = []
     numbered = []
+    counted = _counted_prefixes(nodes, schemas, uses, routes, locations, tasks)
     skipped = _plan_descendants(nodes, group_cut[0]) if group_cut else set()
     for node in snapshot.plan.nodes:
         if node.id in skipped:
@@ -310,7 +352,9 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
                 result.extend(group_cut[1])
             continue
         count = tasks[locations[node.id]]
-        if node.id in redundant:
+        if node.id in counted:
+            node = replace(node, pushed_limit=None) if isinstance(node, Scan) else replace(node, phase="undefined")
+        elif node.id in redundant:
             node = identity_projection(node)
         elif isinstance(node, Aggregate):
             if node.phase == "intermediate":
