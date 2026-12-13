@@ -1395,7 +1395,28 @@ arguments in the group. Each argument takes the first non-null member
 and returns NULL if there is none, following the Coalesce reduction in
 `yql/essentials/mount/lib/yql/aggregate.yqls`. The evaluator enumerates
 small permutations and uses bounded symbolic ordinals for larger bags.
-Mixed aggregate functions and physical SOME states are outside this model.
+
+The [split SOME proof](rbo_verifier/some_reduction.py) covers a global
+integer reduction on an unfiltered scan, one intermediate stage and a
+serial gather into a final reduction. The [native update](../physical_conversion/kqp_rbo_physical_aggregation_builder.cpp)
+keeps the previous state for a required input and uses Coalesce on
+optional values. The proof traces direct copies through both phases to
+the source column of every returned value. Mixed aggregates are excluded.
+
+* With only required arguments the result is one whole input tuple.
+  Any row can be visited first. With one distinct argument, any present
+  non-NULL value can be first. An empty input gives one all-NULL result.
+* With two input occurrences, either they meet locally or their two
+  singleton states meet at the gather. In either case both orders are
+  possible and the fields share the same order.
+* With three occurrences, put (0, NULL) and (1, 1) on one task and
+  (2, 2) on another. A logical visit in order 0, 2, 1 can return (0, 2).
+  One partial per task cannot produce that pair. The capture leaves
+  intermediate flush timing open. The checker declines to infer a
+  concrete engine mismatch or equivalence from this schedule. It can
+  report a separate proof with a two-row cap on just the affected table.
+  The [permutation tests](ut/test_logical_reductions.py) exercise the
+  boundary independently of SMT.
 
 For integer `STDDEV_SAMP`, the physical congruence proof admits at most two
 contributing rows per group. With two present inputs, the sequential and

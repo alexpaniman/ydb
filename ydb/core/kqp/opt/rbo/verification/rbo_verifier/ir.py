@@ -4794,9 +4794,10 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         )
                 elif trait.function in {"max", "min", "some"}:
                     function = trait.function
-                    if function == "some" and (node.phase != "undefined" or input_column.type not in INTEGER_TYPES
+                    if function == "some" and ((node.phase != "undefined" and snapshot.stage_graph is None)
+                                               or input_column.type not in INTEGER_TYPES
                                                or any(t.function != "some" for t in node.aggregates)):
-                        _fail(trait_path, "some requires a logical reduction of integer inputs with shared visit order")
+                        _fail(trait_path, "some requires an integer reduction with shared visit order")
                     if input_column.type != BOOL and not is_ordered_type(input_column.type):
                         _fail(
                             trait_path,
@@ -5394,4 +5395,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
     validate_window_dataflow(snapshot, schemas)
     _validate_void_dataflow(snapshot, schemas)
     _validate_stage_graph(snapshot, schemas, average_state_carriers)
+    if snapshot.stage_graph is not None:
+        from .some_reduction import selection, staged_some
+        if staged_some(snapshot) and selection(snapshot) is None:
+            _fail("snapshot.stage_graph", "staged SOME requires a global reduction over a scan with one serial gather")
     return schemas

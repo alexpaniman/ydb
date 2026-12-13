@@ -122,6 +122,16 @@ def explain(pairs, bound):
         }
 
     initial = [left for left, _ in pairs]
+    from .some_reduction import selection, staged_some
+    caps = dict(limits.caps)
+    for _, after in pairs:
+        if staged_some(after) and (result := selection(after)) and result.needs_schedule(limits):
+            caps[result.table.name] = 2
+    if caps != limits.caps and (proof := prove(replace(limits, caps=caps))):
+        return {
+            **unknown("split SOME with nullable arguments can depend on the shared partial reduction order"),
+            "restricted_proofs": {"some_input_rows": proof},
+        }
     moments = [m for snapshot in initial for m in moment_requirements(snapshot, include_deviation=True)]
     if moments:
         deviation = any(m["function"] == "stddev_samp" for m in moments)
