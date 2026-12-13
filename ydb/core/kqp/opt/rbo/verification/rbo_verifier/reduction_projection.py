@@ -31,28 +31,45 @@ def _pure_consumer(expr: Expr) -> bool:
     pending = [expr]
     while pending:
         term = pending.pop()
-        if term.kind not in {"column", "bound", "null", "literal", "if", "if_present", "is_nan_double"} and not (
+        if term.kind not in {"column", "bound", "null", "literal", "if", "if_present", "is_nan_double", "exists"} and not (
                 term.kind in {"add", "sub", "mul", "div"} and term.result_type == DOUBLE):
             return False
         pending.extend(term.args)
     return True
 
 
-def _presence(expr: Expr, hidden: set[str], counts: set[str]) -> Expr | None:
-    """Only direct presence tests may consume the private non-NULL counts."""
-    if not hidden:
-        return expr
+def _value_columns(expr: Expr) -> frozenset[str]:
+    """Fields read for more than their presence in a supported Boolean tree."""
     if expr.kind in {"and", "or", "not"}:
-        args = tuple(_presence(a, hidden, counts) for a in expr.args)
-        return None if None in args else replace(expr, args=args)
-    if not hidden.intersection(expression_columns(expr)):
-        return expr
-    if expr.kind == "exists":
-        arg, = expr.args
-        if arg.kind == "column" and arg.column in counts:
-            zero = Expr("literal", result_type="Uint64", nullable=False, value=0)
-            return Expr("gt", (arg, zero))
-    return None
+        return frozenset().union(*map(_value_columns, expr.args))
+    if expr.kind == "exists" and expr.args[0].kind == "column":
+        return frozenset()
+    return expression_columns(expr)
+
+
+def _value_demand(outputs, consumers) -> set[str]:
+    """Prefer a presence marker even for a stable moment if its value is unused.
+
+    Walk from the result toward the group. This only selects candidates.
+    The forward pass must still check every use of a private field.
+    """
+    needed = set(outputs)
+    for node in consumers:
+        if isinstance(node, Filter):
+            needed.update(_value_columns(node.predicate))
+        else:
+            inputs = set()
+            for col in node.columns:
+                if col.expression.kind != "column" or col.output in needed:
+                    inputs.update(_value_columns(col.expression))
+            needed = inputs
+    return needed
+
+
+def _private_minimum(trait: AggregateTrait) -> AggregateTrait:
+    """Keep the original column's declared nullability, including keyless groups."""
+    return AggregateTrait(trait.input, "min", trait.output, trait.state.source_type,
+                          trait.output_nullable, False, False)
 
 
 def _erase(side: ValidatedPlan, bound: RowBound) -> _Projection | None:
@@ -78,25 +95,37 @@ def _erase(side: ValidatedPlan, bound: RowBound) -> _Projection | None:
         return _Projection(plan, frozenset(range(len(plan.output))), False)
     # Include every occurrence, even in groups discarded by a later consumer.
     summary = moment_summary(side, group, bound)
-    if summary is None or summary.maximum >= 1 << 64:
+    if summary is None:
         return None
-    hidden = set(summary.unstable)
+    hidden = summary.unstable | (moments - _value_demand(plan.output, consumers))
     if not hidden:
         return _Projection(plan, frozenset(range(len(plan.output))), True)
-    # Raw AVG and sample deviation exist iff a non-NULL member was seen.
-    # Required outputs come from nonempty groups of required members.
-    # A singleton deviation is a present NaN.
-    # Never infer presence through a computation such as NaN cleanup.
-    counts = hidden
+    # MIN sees a present integer iff the original reduction has a member.
+    # A singleton deviation is a present NaN. Its Double count cannot
+    # wrap to zero. AVG uses Uint64, and block finalization can emit NULL
+    # on wrap. An unused nullable AVG is still total in that case, but
+    # even its presence must stay private.
+    dropped = set()
+    if summary.maximum >= 1 << 64:
+        for trait in group.aggregates:
+            if trait.output in hidden and integral_average_input(trait):
+                if not trait.output_nullable:
+                    return None
+                dropped.add(trait.output)
+    markers = hidden - dropped
+
+    def safe_use(expr):
+        # A dropped computation has no surviving value or NULL flag.
+        # A private minimum exposes its NULL flag but never its number.
+        return ((not dropped or dropped.isdisjoint(expression_columns(expr)))
+                and (not markers or markers.isdisjoint(_value_columns(expr))))
+
     nodes[group.id] = replace(group, aggregates=tuple(
-        AggregateTrait(t.input, "count", t.output, "Uint64", False, False, False)
-        if t.output in hidden else t for t in group.aggregates))
+        _private_minimum(t) if t.output in hidden else t for t in group.aggregates))
     for node in reversed(consumers):
         if isinstance(node, Filter):
-            predicate = _presence(node.predicate, hidden, counts)
-            if predicate is None:
+            if not safe_use(node.predicate):
                 return None
-            nodes[node.id] = replace(node, predicate=predicate)
             continue
         if node.logical_window:
             return None
@@ -106,18 +135,19 @@ def _erase(side: ValidatedPlan, bound: RowBound) -> _Projection | None:
             if column.error_on_null or column.require_total or column.require_at_most_one is not None:
                 return None
             expr = column.expression
-            if expr.kind == "column" and expr.column in counts:
-                # The copy transports a count. Keep it private at this output too.
+            if expr.kind == "column" and expr.column in markers:
+                # Direct aliases transport presence. NaN cleanup and
+                # other computations may change it.
                 aliases.add(column.output)
                 keep.append(column)
-            elif (value := _presence(expr, hidden, counts)) is not None:
-                keep.append(replace(column, expression=value))
+            elif safe_use(expr):
+                keep.append(column)
             elif not _pure_consumer(expr):
                 return None
-        counts = aliases
-        hidden = aliases | ({c.output for c in node.columns} - {c.output for c in keep})
+        markers = aliases
+        dropped = {c.output for c in node.columns} - {c.output for c in keep}
         nodes[node.id] = replace(node, columns=tuple(keep))
-    visible = frozenset(i for i, name in enumerate(plan.output) if name not in hidden)
+    visible = frozenset(i for i, name in enumerate(plan.output) if name not in markers and name not in dropped)
     return _Projection(replace(plan, nodes=tuple(nodes.values())), visible, True)
 
 

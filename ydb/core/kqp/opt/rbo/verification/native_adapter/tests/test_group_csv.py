@@ -495,15 +495,14 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.plans["after"] = replace(self.after, plan=replace(self.after.plan, nodes=(*nodes[:-2], bad, nodes[-1])))
         self.check("verify-reduction-schedules", *self.args, status="UNKNOWN")
 
-    def test_schedule_independent_columns_require_bounded_denominators(self):
-        # All rows can have the same key on both sides of the join.
-        for rows in (2, (1 << 32) - 1):
+    def test_schedule_independent_keys_survive_a_wrapped_denominator(self):
+        # All rows can have the same key. At 2**32 rows on each side,
+        # the count can reach 2**64 but neither reduction controls k.
+        for rows in (2, (1 << 32) - 1, 1 << 32, 10**18):
             report = self.check("verify-reduction-schedules", *self.args, "--rows", str(rows))
             self.assertEqual(report["schedule_independent_projection"], {
                 "positions": [0], "columns": ["k"], "observation_kind": "sequence",
                 "proof_method": "logical_reduction_projection"})
-        report = self.check("verify-reduction-schedules", *self.args, "--rows", str(1 << 32))
-        self.assertNotIn("schedule_independent_projection", report)
 
     def test_rounding_projection_keeps_only_the_certified_means(self):
         from rbo_verifier.verify import build_transformation_pair_problem
@@ -560,6 +559,45 @@ class LogicalAggregateInputsTest(unittest.TestCase):
             self.assertIsNone(proof(7, negate=True))
             self.assertIsNone(proof(7, argument="ik"))
             self.assertIsNone(proof(7, computed=True))
+
+    def test_minimum_tracks_deviation_presence_beyond_count_wrap(self):
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        for having in (False, True):
+            for name in ("dev", "mean"):
+                left = self._presence_plan(self.before, name, having=having)
+                right = self._presence_plan(self.after, name, having=having)
+                *prefix, group, copy, use, sort = right.plan.nodes
+                minimum = AggregateTrait("v", "min", name, "Int64", True, False, False)
+                nodes = (*prefix, replace(group, aggregates=(minimum,)), copy, use, sort)
+                right = replace(right, plan=replace(right.plan, nodes=nodes))
+                for a, b in ((left, right), (right, left)):
+                    for rows in (1, 2, 2**32 - 1, 2**32, 10**18):
+                        with self.subTest(having=having, name=name, rows=rows, forward=a is left):
+                            p = build_transformation_pair_problem(
+                                a, b, rows, observation_snapshot=left, structural_only=True)
+                            if name == "mean" and rows >= 2**32:
+                                self.assertIsNone(p)
+                            else:
+                                self.assertEqual(p.proof_method, "logical_reduction_projection")
+
+    def test_large_group_projection_does_not_expose_a_hidden_value_or_its_null_flag(self):
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        def proof(a, b):
+            return build_transformation_pair_problem(
+                a, b, 10**18, observation_snapshot=a, structural_only=True)
+
+        left, right = [replace(s, plan=replace(s.plan, output=("k",))) for s in (self.before, self.after)]
+        self.assertEqual(proof(left, right).proof_method, "logical_reduction_projection")
+        for name in ("mean", "dev"):
+            observed = [replace(s, plan=replace(s.plan, output=("k", name))) for s in (left, right)]
+            self.assertIsNone(proof(*observed))
+            for having in (False, True):
+                a = self._presence_plan(self.before, name, having=having)
+                for change in ({"negate": True}, {"argument": "ik"}, {"computed": True}):
+                    b = self._presence_plan(self.after, name, having=having, **change)
+                    self.assertIsNone(proof(a, b))
 
     @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
     def test_presence_agrees_with_explicit_smt_including_a_singleton(self):
