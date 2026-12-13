@@ -239,12 +239,12 @@ class LogicalComparison:
         # Defer the second orientation until the usual fast paths miss.
         return self._prove_directed_bags(reverse=True)
 
-    def two_row_guard_sites(self) -> frozenset[tuple[str, str]]:
+    def guard_reduction(self) -> tuple[frozenset[tuple[str, str]], int] | None:
         """Check the original observation and any terminal before reducing a guard query."""
         if self.input_order is not False or self._input_proof("logical_guarded_congruence", "bag") is None:
-            return frozenset()
-        from .global_scalar import two_row_guard_sites
-        return two_row_guard_sites(*self.inputs, self.row_bound, tuple(root.snapshot for root in self.roots))
+            return None
+        from .global_scalar import guard_reduction
+        return guard_reduction(*self.inputs, self.row_bound, tuple(root.snapshot for root in self.roots))
 
     def in_domain_method(
         self,

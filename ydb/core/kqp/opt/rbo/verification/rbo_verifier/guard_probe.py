@@ -82,9 +82,20 @@ def prepare(before, after, observation, bound, timeout_ms):
     # Use the actual evaluator to distinguish complete producer checks from
     # checks of unused groups. A nested check cannot justify a substitution.
     # Preserve every smaller cap and input constraint.
-    if not applicable(before, after) or (bound if isinstance(bound, int) else bound.default) <= 2:
+    size = bound if isinstance(bound, int) else bound.default
+    if not applicable(before, after) or size <= 2:
         return None
-    sample = 2 if isinstance(bound, int) else replace(bound, default=2)
+    # A self-join can need several base rows to produce each of the
+    # two scalar values. Size the diagnostic for the checked side only.
+    from .global_scalar import global_use, unread_bound
+    width = 2
+    for snapshot in (before, after):
+        if not snapshot.plan.subplans:
+            use = global_use(snapshot, ValidatedPlan(snapshot).schemas)
+            if use is not None and use.guard is not None:
+                width = max(width, unread_bound(use) or 2)
+    width = min(size, width)
+    sample = width if isinstance(bound, int) else replace(bound, default=width)
     problem = verify.build_transformation_pair_problem(before, after, sample, timeout_ms,
                                                        observation_snapshot=observation)
     if not _guard_only(problem):
@@ -118,8 +129,8 @@ def restricted_proof(before, after, observation, bound, timeout_ms, solver, boun
 
 
 def check(probe, solver, bound, timeout_ms):
-    # SAT supplies a database in the larger domain. UNSAT at two rows
-    # cannot discharge a larger guard, so fall back to the full check.
+    # SAT supplies a database in the larger domain. A diagnostic alone
+    # cannot lift UNSAT, so fall back to the full check.
     if bound != probe.requested_bound:
         return None
     problem = probe.problem

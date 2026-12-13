@@ -15,7 +15,7 @@ from native_adapter.scalar_timing import verify_timing
 from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, EmptySource, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection,
-    ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table, UniqueKey,
+    ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table, UnionAll, UnionInput, UniqueKey,
 )
 from rbo_verifier import verify
 from rbo_verifier.analysis import ValidatedPlan
@@ -533,6 +533,76 @@ class GlobalScalarTests(unittest.TestCase):
             left, right = (self.filtered(s, *omitted, unique=unique) for s in pair())
             self.assertEqual(self.solve(left, right, 3, explicit=True).status, "UNKNOWN")
             self.assertEqual(self.solve(left, right, 10**18).status, "UNKNOWN")
+
+    @staticmethod
+    def joined_lookup(s):
+        # DISTINCT b.v from T a JOIN T b ON a.x=b.v WHERE a.v<0 AND b.v>0.
+        # Two different positive keys require two different negative sources.
+        table, *rest = s.tables
+        table = replace(table, columns=(*table.columns, Column("x", "Int64", False)),
+                        unique_keys=(UniqueKey(("v",), False),))
+        lookup, *tail = s.plan.nodes
+        zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+        a = Scan("a", "T", (ScanColumn("v", "k"), ScanColumn("x", "x")), Expr("lt", (col("k"), zero)), None)
+        b = replace(lookup, id="b", predicate=Expr("gt", (col("v"), zero)))
+        join = Join("pairs", "a", "b", "inner", (JoinKey("x", "v"),), TRUE)
+        distinct = Aggregate(lookup.id, join.id, ("v",), (), "undefined", False)
+        plan = replace(s.plan, nodes=(a, b, join, distinct, *tail))
+        return replace(s, tables=(table, *rest), plan=plan)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_self_join_needs_four_rows_for_an_unread_scalar(self):
+        from rbo_verifier import guard_probe
+
+        a, b = map(self.joined_lookup, pair())
+        for left, right in ((a, b), (b, a)):
+            for n in (3, 4):
+                result = self.solve(left, right, n, explicit=True)
+                self.assertEqual(result.status, "VERIFIED_BOUNDED" if n == 3 else "UNKNOWN")
+            for cap in (3, 4, 10**18):
+                bound = TableRowBounds(10**18, {"T": cap, "P": 0})
+                p = verify.build_transformation_pair_problem(left, right, bound, observation_snapshot=a)
+                self.assertEqual((p.solver_row_bound, len(p.witness["T"])), (4, min(4, cap)))
+                self.assertEqual(verify.solve(p, SOLVER, bound, 5000).status,
+                                 "VERIFIED_BOUNDED" if cap == 3 else "UNKNOWN")
+            sample = guard_probe.prepare(left, right, a, bound, 5000)
+            example = guard_probe.check(sample, SOLVER, bound, 5000)["guard_example"]
+            self.assertEqual(example["sample_bounds"]["row_bound"], 4)
+            rows = example["witness"]["T"]
+            self.assertEqual(len(rows), 4)
+            targets = {r["x"] for r in rows if r["v"] < 0}
+            self.assertEqual(len(targets & {r["v"] for r in rows if r["v"] > 0}), 2)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_union_occurrences_can_share_one_base_row(self):
+        def duplicate(s):
+            scan, *tail = s.plan.nodes
+            arm = UnionInput("source", ("v",))
+            union = UnionAll(scan.id, (arm, arm), ("v",), False)
+            return replace(s, plan=replace(s.plan, nodes=(replace(scan, id="source"), union, *tail)))
+
+        a, b = map(duplicate, pair())
+        bound = TableRowBounds(10**18, {"T": 1})
+        p = verify.build_transformation_pair_problem(a, b, bound, observation_snapshot=a)
+        self.assertEqual(p.solver_row_bound, 2)
+        self.assertEqual(verify.solve(p, SOLVER, bound, 5000).status, "UNKNOWN")
+        self.assertEqual(self.solve(a, b, 1, explicit=True).status, "UNKNOWN")
+
+    def test_outer_join_and_unbounded_product_do_not_use_the_cutoff(self):
+        from rbo_verifier.global_scalar import guard_reduction
+
+        for kind in ("left", "cross"):
+            def change(snapshot):
+                s = self.joined_lookup(snapshot)
+                a, b, join, distinct, *rest = s.plan.nodes
+                join = replace(join, kind=kind, keys=() if kind == "cross" else join.keys)
+                # Count a required field, including on a padded row. The
+                # product can exceed Uint64 before any guard can be checked.
+                value = Project(distinct.id, join.id, (Projection("v", col("k")),), False)
+                return replace(s, plan=replace(s.plan, nodes=(a, b, join, value, *rest)))
+
+            a, b = map(change, pair())
+            self.assertIsNone(guard_reduction(ValidatedPlan(a), ValidatedPlan(b), 10**18, (a, b)))
 
     @staticmethod
     def grouped_lookup(snapshot, *, hidden_key=False):
