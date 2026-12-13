@@ -15228,6 +15228,8 @@ void TSemanticSnapshotPairCaptureV1::CaptureInitial(
     InitialAttempted = true;
     Catalog.reset();
     NativeCatalog.reset();
+    PendingInput = {};
+    RootInput.reset();
     CatalogFailure.clear();
     TRBOContext* contextForMissingTypes = nullptr;
     TRBOSemanticSnapshotBoundaryResultV1 result{
@@ -15276,7 +15278,28 @@ void TSemanticSnapshotPairCaptureV1::CaptureInitial(
     }
 
     AttachNativeStructure(root, ctx, result, contextForMissingTypes);
+    if (!result.NativeStructureJson.empty()) {
+        PendingInput = {&root, &ctx};
+    }
     Deliver(std::move(result));
+}
+
+void TSemanticSnapshotPairCaptureV1::CaptureRootInput(TOpRoot& root, const TRBOContext& ctx) noexcept {
+    // Optimization has not stopped. Read the existing annotations without
+    // computing types, refreshing properties or changing the frozen catalog.
+    try {
+        const auto& catalog = Catalog ? Catalog : NativeCatalog;
+        if (!catalog) {
+            RootInput.emplace().UnsupportedReason = "Initial catalog unavailable for root input";
+            return;
+        }
+        TSnapshotOperatorViewScope viewScope;
+        RootInput = ExportNativeStructureSnapshotV1(root, ctx, &*catalog);
+    } catch (const std::exception& error) {
+        RootInput = TSemanticSnapshotExportResult{{}, error.what()};
+    } catch (...) {
+        RootInput = TSemanticSnapshotExportResult{{}, "Root input capture failed"};
+    }
 }
 
 void TSemanticSnapshotPairCaptureV1::CaptureFinal(
@@ -15287,6 +15310,8 @@ void TSemanticSnapshotPairCaptureV1::CaptureFinal(
         return;
     }
 
+    PendingInput = {};
+    RootInput.reset();
     TSnapshotOperatorViewScope viewScope;
     TRBOSemanticSnapshotBoundaryResultV1 result{
         ERBOSemanticSnapshotBoundaryV1::Final,
@@ -15334,6 +15359,7 @@ void TSemanticSnapshotPairCaptureV1::CaptureTransformationPrefix(
         return;
     }
 
+    PendingInput = {};
     TSnapshotOperatorViewScope viewScope;
     TRBOContext* contextForMissingTypes = nullptr;
     TRBOSemanticSnapshotBoundaryResultV1 result{
@@ -15346,6 +15372,10 @@ void TSemanticSnapshotPairCaptureV1::CaptureTransformationPrefix(
     };
 
     try {
+        if (completedStage.empty() && events.size() == 1 && events.front().Ordinal == 1) {
+            result.NativeRootInput = std::move(RootInput);
+        }
+        RootInput.reset();
         result.CompletedStage = completedStage;
         ValidateSnapshotTopology(root);
         bool validEvents = !result.TransformationEvents.empty() || !completedStage.empty();
@@ -15431,12 +15461,16 @@ void TSemanticSnapshotPairCaptureV1::AttachNativeStructure(
     }
 }
 
-std::optional<ui64> TSemanticSnapshotPairCaptureV1::GetTransformationPrefixTarget() const noexcept {
+std::optional<ui64> TSemanticSnapshotPairCaptureV1::GetTransformationPrefixTarget() noexcept {
     if (!Sink) {
         return std::nullopt;
     }
+    const auto input = std::exchange(PendingInput, {});
     try {
         const auto target = Sink->GetTransformationPrefixTarget();
+        if (target == 1 && input.Root) {
+            CaptureRootInput(*input.Root, *input.Context);
+        }
         return target && *target > 0 ? target : std::nullopt;
     } catch (...) {
         // Instrumentation configuration must not alter normal compilation.

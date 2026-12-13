@@ -88,10 +88,6 @@ def _collect(root, manifest, captures, queries, suite, provenance):
             physical |= event["stage"] in POST_LOGICAL
             case_id = f"{suite}.{name}.r{slot}.e{ordinal:03d}"
             try:
-                if slot and ordinal == 1:
-                    # An earlier root may have rewritten shared expressions
-                    # after Initial. There is no captured ordinal zero here.
-                    raise OfflineError("later root lacks a before-plan for its first event")
                 current = step(ordinal)
                 previous = step(ordinal - 1) if ordinal > 1 else None
                 record, current_sha = _attempt(current, name)

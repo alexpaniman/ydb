@@ -100,6 +100,7 @@ void ValidateNativeCapture(ERBOSemanticSnapshotBoundaryV1 expected, TStringBuf s
         if (initial.Boundary != ERBOSemanticSnapshotBoundaryV1::Initial ||
             candidate.Boundary != expected ||
             !initial.CompletedStage.empty() || candidate.CompletedStage != stage ||
+            initial.NativeRootInput || candidate.NativeRootInput ||
             initial.RootOrdinal != i || candidate.RootOrdinal != i ||
             initial.RootCount != roots || candidate.RootCount != roots ||
             initial.ResultCount != candidate.ResultCount || initial.ResultOrdinal != candidate.ResultOrdinal ||
@@ -150,6 +151,12 @@ void ValidateRootPrefixCapture(ui32 root, ui64 ordinal,
             !item.CompletedStage.empty() || item.NativeStructureJson.empty() || !item.NativeStructureError.empty())
         {
             ythrow yexception() << "inconsistent native boundary for root " << slot;
+        }
+        const bool needsInput = expected == EBoundary::TransformationPrefix && root != 0 && ordinal == 1;
+        if (needsInput != item.NativeRootInput.has_value() ||
+            (needsInput && (!item.NativeRootInput->IsSupported() || item.NativeRootInput->Json.empty())))
+        {
+            ythrow yexception() << "missing, invalid or unexpected native root input for root " << slot;
         }
         if (initial || slot != root) {
             ValidateEvents(item.TransformationEvents, 0);

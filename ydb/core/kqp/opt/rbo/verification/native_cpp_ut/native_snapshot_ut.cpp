@@ -592,6 +592,8 @@ public:
         Results.push_back(std::move(result));
     }
     bool CaptureNativeStructure() const override { return NativeStructure; }
+    std::optional<ui64> GetTransformationPrefixTarget() const override { return PrefixTarget; }
+    std::optional<ui64> PrefixTarget;
     bool NativeStructure = false;
     TVector<TRBOSemanticSnapshotBoundaryResultV1> Results;
 };
@@ -2944,6 +2946,51 @@ TSemanticSnapshotCatalogCaptureResult NativeUniqueConstraintCatalog(TStringBuf m
 } // namespace
 
 Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
+    Y_UNIT_TEST(RootInputFreezesExistingStateForFirstNativeEventOnly) {
+        TFixture f;
+        auto read = f.Read();
+        TOpRoot root(read, TPositionHandle(), {{f.Key, "key"}});
+        root.PlanProps.InfoUnitRegistry = f.Registry;
+        TNativeCaptureSink sink;
+        sink.NativeStructure = true;
+        sink.PrefixTarget = 1;
+        TSemanticSnapshotPairCaptureV1 capture(&sink);
+        capture.CaptureInitial(root, f.Rbo);
+        root.PlanProps.UnorderedResult = true;
+        UNIT_ASSERT_VALUES_EQUAL(capture.GetTransformationPrefixTarget().value_or(0), 1);
+        UNIT_ASSERT(root.PlanProps.UnorderedResult);
+        UNIT_ASSERT_VALUES_EQUAL(sink.Results.size(), 1);
+        root.PlanProps.UnorderedResult = false;
+        const TVector<TRBOTransformationEventV1> events{
+            {1, ERBOTransformationEventKindV1::AtomicStageCommit, "Pruning", "Prune"},
+        };
+        capture.CaptureTransformationPrefix(root, f.Rbo, events);
+        UNIT_ASSERT_VALUES_EQUAL(sink.Results.size(), 2);
+        const auto& input = sink.Results.back().NativeRootInput;
+        UNIT_ASSERT(input);
+        UNIT_ASSERT_C(input->IsSupported(), input->UnsupportedReason);
+        UNIT_ASSERT_STRING_CONTAINS(input->Json, "\"unordered_result\":true");
+        UNIT_ASSERT(!sink.Results.front().NativeRootInput);
+        for (const auto& boundary : sink.Results) {
+            UNIT_ASSERT_C(!boundary.NativeStructureJson.empty(), boundary.NativeStructureError);
+            UNIT_ASSERT(!boundary.NativeStructureJson.Contains("unordered_result"));
+        }
+        UNIT_ASSERT(capture.GetTransformationPrefixTarget());
+        capture.CaptureTransformationPrefix(root, f.Rbo, events);
+        UNIT_ASSERT(!sink.Results.back().NativeRootInput);
+        sink.PrefixTarget = 2;
+        capture.CaptureInitial(root, f.Rbo);
+        UNIT_ASSERT_VALUES_EQUAL(capture.GetTransformationPrefixTarget().value_or(0), 2);
+        capture.CaptureTransformationPrefix(root, f.Rbo, events);
+        UNIT_ASSERT(!sink.Results.back().NativeRootInput);
+        sink.PrefixTarget = 1;
+        sink.NativeStructure = false;
+        capture.CaptureInitial(root, f.Rbo);
+        UNIT_ASSERT(capture.GetTransformationPrefixTarget());
+        capture.CaptureTransformationPrefix(root, f.Rbo, events);
+        UNIT_ASSERT(!sink.Results.back().NativeRootInput);
+    }
+
     Y_UNIT_TEST(ColumnShardHashRequiresTheExecutorsOrderedUniformLayout) {
         NKikimrSchemeOp::TColumnTableDescription table;
         table.SetColumnShardCount(2);

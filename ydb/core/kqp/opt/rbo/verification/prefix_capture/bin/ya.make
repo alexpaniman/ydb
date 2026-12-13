@@ -11,6 +11,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/openssl
     library/cpp/getopt
     library/cpp/json
     library/cpp/resource

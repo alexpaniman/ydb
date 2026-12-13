@@ -207,7 +207,7 @@ class RuleTest(unittest.TestCase):
         self.assertEqual(result["imported"], 3)
         self.assertFalse(result["capture_gaps"])
 
-    def test_multi_root_requires_adjacent_captures_after_previous_root_finished(self):
+    def multi_root_capture(self):
         for path in self.captures.glob("*/*/attempt.json"):
             record = read_json(path)
             a, b = record["boundaries"]
@@ -228,9 +228,35 @@ class RuleTest(unittest.TestCase):
                     target = self.captures / f"root-{slot:02d}" / path.relative_to(self.captures)
                     write(target, at(a, 0), at(a, 1), *([complete] if slot else []), at(b, slot),
                           requested_root=slot, preparation_succeeded=False)
+        return self.captures / "root-01" / "step-01" / "sample.sql"
+
+    def test_multi_root_requires_adjacent_captures_after_previous_root_finished(self):
+        self.multi_root_capture()
         info = self.ingest()
         self.assertEqual(info["imported"], 3, info)
         self.assertEqual(list(info["capture_gaps"]), ["unit.sample.sql.r1.e001"])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_first_rule_uses_root_entry_even_if_initial_matches_prefix(self):
+        folder = self.multi_root_capture()
+        record = read_json(folder / "attempt.json")
+        entry = folder / "native-root-input-1.json"
+        atomic_json(entry, Fixture().drop_filter())
+        record["boundaries"][-1]["native_root_input"] = {"file": entry.name, "sha256": digest(entry)}
+        atomic_json(folder / "attempt.json", record)
+        info = self.ingest()
+        self.assertEqual(info["imported"], 4, info)
+        self.assertFalse(info["capture_gaps"])
+        cases = {case["id"]: case["inputs"] for case in load_corpus(self.corpus)["cases"]}
+        first = "unit.sample.sql.r1.e001"
+        self.assertEqual(cases[first]["before"]["sha256"], digest(entry))
+        self.assertEqual(cases[first]["observation"]["sha256"], cases[first]["after"]["sha256"])
+        self.assertEqual(cases["unit.sample.sql.r1.e002"]["before"]["sha256"], cases[first]["after"]["sha256"])
+        # Comparing Initial with Prefix would certify an identity. The
+        # actual first rewrite adds a filter and must produce a witness.
+        summary = run_corpus(self.corpus, self.root / "check", Path(SOLVER),
+                             verifier_root=Path(__file__).resolve().parents[2], limits=Limits(rows=2))
+        self.assertEqual(summary["counts"], {"COUNTEREXAMPLE": 1, "VERIFIED_BOUNDED": 3})
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_explicit_replay_compares_the_original_pair_and_records_the_mode(self):

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from .archive import MAX_REFERENCES, NativeArchive, array, load_archive, load_json_artifact, require, uint
+from .archive import AdapterError, MAX_REFERENCES, NativeArchive, array, load_archive, load_json_artifact, require, uint
 from .lower import Lowerer
 
 
@@ -145,6 +145,18 @@ def _archive(directory, boundary):
     return load_archive(directory / name, with_digest=True)
 
 
+def _root_input(directory, root, metadata):
+    """Read the selected root after its siblings finished, before its first event."""
+    name = f"native-root-input-{root}.json"
+    require(isinstance(metadata, dict) and metadata.keys() == {"file", "sha256"} and metadata["file"] == name,
+            "missing or invalid native root input")
+    path = directory / name
+    archive, digest = load_archive(path, with_digest=True)
+    require(metadata["sha256"] == digest, "native root input digest mismatch")
+    require(not archive.raw["stage_graph_present"], "root input already has physical stages")
+    return path, archive, digest
+
+
 def _events(path, boundary):
     result = boundary.get("events")
     legacy = path.with_name("capture.json")
@@ -177,6 +189,8 @@ def _selected_root(record, path):
         slot = i if initial else i - count
         origin = boundaries[slot]
         role = "Initial" if initial else "Prefix" if stopped and slot == root else "Final"
+        if "native_root_input" in item:
+            require(role == "Prefix" and root > 0 and ordinal == 1, "unexpected native root input")
         require(item["boundary"] == role and uint(item["root_count"]) == count and uint(item["root_ordinal"]) == slot
                 and item["result_ordinal"] == origin["result_ordinal"] and item["result_count"] == origin["result_count"]
                 and not item.get("completed_stage"), "inconsistent selected-root boundary")
@@ -204,6 +218,7 @@ def _by_root(record, path):
         return _selected_root(record, path)
     slots = defaultdict(dict)
     for boundary in record["boundaries"]:
+        require("native_root_input" not in boundary, "native root input requires a selected root")
         slot = slots[boundary["root_ordinal"]]
         side = "initial" if boundary["boundary"] == "Initial" else "candidate"
         require(boundary["boundary"] in {"Initial", "Prefix", "Final"} and side not in slot,
@@ -271,6 +286,8 @@ def inventory(path, previous=None, *, files_only=False):
         boundary = slot["candidate"]
         right, right_hash = _archive(path.parent, boundary)
         history = _events(path, boundary)
+        observation = path.parent / slot["initial"]["native_structure"]
+        before = observation
         left, left_hash = initial, initial_hash
         event = None
         if previous:
@@ -284,15 +301,23 @@ def inventory(path, previous=None, *, files_only=False):
             require(history and prior_history is not None and history[:-1] == prior_history,
                     "prefix histories missing or divergent")
             left, left_hash = _archive(previous.parent, prev)
+            before = previous.parent / prev["native_structure"]
             event = history[-1]
-        elif root == 0 and boundary["boundary"] == "Prefix" and record.get("requested_ordinal") == 1 and history:
-            event = history[0]
+        elif boundary["boundary"] == "Prefix" and record.get("requested_ordinal") == 1 and history:
+            if root == 0:
+                event = history[0]
+            elif "native_root_input" in boundary:
+                before, left, left_hash = _root_input(path.parent, root, boundary["native_root_input"])
+                event = history[0]
+            elif files_only:
+                # Legacy captures still permit a cumulative Initial-to-Prefix
+                # comparison, but cannot attribute the change to this event.
+                raise AdapterError("later root lacks a before-plan for its first event")
         if files_only:
             require(event and len(history) == record["requested_ordinal"], "missing adjacent event")
-            observation = path.parent / slot["initial"]["native_structure"]
             pairs.append({"root": root, "result": boundary["result_ordinal"], "event": event,
                           "paths": {"observation": observation, "after": path.parent / boundary["native_structure"],
-                                    "before": previous.parent / prev["native_structure"] if previous else observation},
+                                    "before": before},
                           "hashes": {"before": left_hash, "after": right_hash, "observation": initial_hash}})
             continue
         left_status, left_dispatch = _lower(left)

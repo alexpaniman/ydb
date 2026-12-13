@@ -94,6 +94,9 @@ struct TRBOSemanticSnapshotBoundaryResultV1 {
     TString NativeStructureJson = {};
     TString NativeStructureError = {};
     TString CompletedStage = {};
+    // First event on a native diagnostic prefix. Initial remains the observation
+    // and catalog anchor even when earlier roots have changed this input.
+    std::optional<TSemanticSnapshotExportResult> NativeRootInput = std::nullopt;
 };
 
 class IRBOSemanticSnapshotSink {
@@ -135,6 +138,8 @@ public:
     TSemanticSnapshotPairCaptureV1(const TSemanticSnapshotPairCaptureV1&) = delete;
     TSemanticSnapshotPairCaptureV1& operator=(const TSemanticSnapshotPairCaptureV1&) = delete;
 
+    // For native capture the root and context must stay alive through
+    // prefix selection. Optimize owns both for the entire capture.
     void CaptureInitial(TOpRoot& root, TRBOContext& ctx) noexcept;
     void CaptureFinal(TOpRoot& root, const TRBOContext& ctx) noexcept;
     void CaptureTransformationPrefix(
@@ -145,10 +150,13 @@ public:
 
     // Sink configuration is untrusted instrumentation.  Invalid values and
     // exceptions disable the debug hook without changing query compilation.
-    std::optional<ui64> GetTransformationPrefixTarget() const noexcept;
+    // Called at entry to this root, after optimizing all earlier roots.
+    // A request for event one also freezes the native input at this point.
+    std::optional<ui64> GetTransformationPrefixTarget() noexcept;
     TString GetTransformationStageTarget() const noexcept;
 
 private:
+    void CaptureRootInput(TOpRoot& root, const TRBOContext& ctx) noexcept;
     void Deliver(TRBOSemanticSnapshotBoundaryResultV1 result) noexcept;
     void AttachNativeStructure(
         TOpRoot& root, const TRBOContext& ctx,
@@ -158,6 +166,12 @@ private:
     IRBOSemanticSnapshotSink* Sink = nullptr;
     std::optional<TSemanticSnapshotCatalogV1> Catalog;
     std::optional<TSemanticSnapshotCatalogV1> NativeCatalog;
+    struct TNativeRootView {
+        TOpRoot* Root = nullptr;
+        const TRBOContext* Context = nullptr;
+    };
+    TNativeRootView PendingInput;
+    std::optional<TSemanticSnapshotExportResult> RootInput;
     TString CatalogFailure;
     bool InitialAttempted = false;
 };

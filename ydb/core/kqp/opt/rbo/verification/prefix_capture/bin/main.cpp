@@ -12,6 +12,8 @@
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 #include <yql/essentials/public/langver/yql_langver.h>
 
+#include <openssl/sha.h>
+
 #include <library/cpp/getopt/last_getopt.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/resource/resource.h>
@@ -21,6 +23,7 @@
 #include <util/stream/file.h>
 #include <util/stream/output.h>
 #include <util/stream/str.h>
+#include <util/string/hex.h>
 
 #include <algorithm>
 #include <cctype>
@@ -60,6 +63,10 @@ public:
     }
 
     void OnSemanticSnapshot(TRBOSemanticSnapshotBoundaryResultV1 result) override {
+        // No earlier root can have changed root zero since Initial.
+        if (result.RootOrdinal == 0) {
+            result.NativeRootInput.reset();
+        }
         std::lock_guard guard(Mutex);
         Results.push_back(std::move(result));
     }
@@ -480,6 +487,22 @@ void CaptureQuery(TKikimrRunner& runner, const TOptions& options, const TFsPath&
                 const TString filename = TStringBuilder() << "native-structure-" << boundaryIndex << ".json";
                 WriteNew(output / filename, boundary.NativeStructureJson);
                 item["native_structure"] = filename;
+            }
+            if (boundary.NativeRootInput) {
+                const auto& input = *boundary.NativeRootInput;
+                auto& metadata = item["native_root_input"];
+                if (!input.IsSupported()) {
+                    metadata["error"] = input.UnsupportedReason;
+                } else {
+                    const TString filename = TStringBuilder() << "native-root-input-" << boundary.RootOrdinal << ".json";
+                    unsigned char digest[SHA256_DIGEST_LENGTH];
+                    if (!SHA256(reinterpret_cast<const unsigned char*>(input.Json.data()), input.Json.size(), digest)) {
+                        ythrow yexception() << "cannot hash native root input";
+                    }
+                    WriteNew(output / filename, input.Json);
+                    metadata["file"] = filename;
+                    metadata["sha256"] = to_lower(HexEncode(digest, sizeof(digest)));
+                }
             }
         }
         attempt["boundaries"].AppendValue(std::move(item));

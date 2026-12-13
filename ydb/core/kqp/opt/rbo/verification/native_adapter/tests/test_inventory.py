@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -76,6 +77,33 @@ class InventoryTest(unittest.TestCase):
                 paths.append(path)
             # The frozen Initial predates earlier roots' rewrites to shared nodes.
             self.assertIsNone(inventory(paths[0])["pairs"][0]["event"])
+            with self.assertRaisesRegex(AdapterError, "lacks a before-plan"):
+                inventory(paths[0], files_only=True)
+            first = json.loads(paths[0].read_text())
+            entry = paths[0].parent / "native-root-input-1.json"
+            entry.write_text(json.dumps(Fixture().drop_filter()))
+            metadata = {"file": entry.name, "sha256": hashlib.sha256(entry.read_bytes()).hexdigest()}
+            for bad in ({"error": "missing catalog"}, {**metadata, "file": "native-structure-1.json"},
+                        {**metadata, "file": "../" + entry.name}, {**metadata, "sha256": "0" * 64}):
+                first["boundaries"][-1]["native_root_input"] = bad
+                paths[0].write_text(json.dumps(first))
+                with self.assertRaisesRegex(AdapterError, "native root input"):
+                    inventory(paths[0], files_only=True)
+            first["boundaries"][-1]["native_root_input"] = metadata
+            paths[0].write_text(json.dumps(first))
+            first_pair, = inventory(paths[0], files_only=True)["pairs"]
+            self.assertEqual(first_pair["event"], events[0])
+            self.assertEqual(first_pair["paths"]["before"], entry)
+            self.assertEqual(first_pair["paths"]["observation"].name, "native-structure-1.json")
+            self.assertNotEqual(first_pair["hashes"]["before"], first_pair["hashes"]["observation"])
+            self.assertEqual(inventory(paths[0])["pairs"][0]["before_sha256"], metadata["sha256"])
+            for original, index, path in ((first, 1, paths[0]), (record, -1, paths[1])):
+                changed = copy.deepcopy(original)
+                changed["boundaries"][index]["native_root_input"] = metadata
+                path.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(AdapterError, "unexpected native root input"):
+                    inventory(path)
+                path.write_text(json.dumps(original))
             pair, = inventory(paths[1], paths[0])["pairs"]
             self.assertEqual((pair["root"], pair["result"], pair["event"]), (1, 1, events[1]))
             for field, value in (("requested_root", 2), ("requested_ordinal", 3), ("preparation_succeeded", True)):
