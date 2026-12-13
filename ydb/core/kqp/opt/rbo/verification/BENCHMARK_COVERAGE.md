@@ -26,6 +26,29 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
+The [batch bound sweep](offline/README.md#quick-batch-check) at
+`f92266a1272` checked 886 frozen rewrites at three bounds in one
+invocation. It reproduced all 2,658 statuses. The sweep reused larger
+proofs for 1,720 smaller obligations. It retained the two-row witnesses
+for Q6, Q14 result 2 and Q54 at both larger bounds. As a result,
+62 proof method labels and six witness choices differed from running
+the two-row batch and the two large bounds separately.
+
+| Rows per table | Proved | Counterexample | Unknown |
+|---|---:|---:|---:|
+| 2 | 878 | 3 | 5 |
+| 1,000,000 | 863 | 3 | 20 |
+| 10¹⁸ | 857 | 3 | 26 |
+
+The standalone sweep took 52 seconds with 18 workers, Z3 4.16.0,
+60-second solver and construction budgets and `--search-scalar-witness`.
+The separate two-row batch took 49 seconds under concurrent regression
+load. Replaying all 13,302 records using the original commands matched
+the baseline field for field. All 1,926 Python tests passed with the
+solver enabled. The native exporter suite passed 148 tests at the
+row-stage change. The offline source SHA-256 for the latest replay was
+`140672e770a247bbc07c6702555aad8f3efd45eada9741d61a3ce3bbbc411bb8`.
+
 The grouping changes at `77bef682894` reproduced all 13,302 verdicts
 below field for field and passed 1,923 solver-enabled tests with no
 skips. The frozen two-row batch took 37.77 seconds while other batches
@@ -39,22 +62,24 @@ Z3 4.16.0 and the standalone verifier gave the following results.
 
 | Comparison | Bound per table | Proved | Counterexample | Unsupported |
 |---|---:|---:|---:|---:|
-| Adjacent events, single bound | 2 | 364 | 3 | 0 |
-| Adjacent events, single bound | 10¹⁸ | 362 | 0 | 5 |
+| Adjacent events, bound sweep | 2 and 10¹⁸ each | 364 | 3 | 0 |
 | Initial to last logical plan, bound sweep | 2 and 10¹⁸ each | 21 | 3 | 0 |
 | Initial to physical endpoint, bound sweep with row-stage support | 2 and 10¹⁸ each | 21 | 3 | 0 |
 
 The three [COUNT DISTINCT witnesses](FINDINGS.md#count-distinct-can-overcount-a-grand-total)
 also refute the large bound. Rechecking event 2 of `GeneratedGroups-16`
 through `18` with `--row-bounds 2 1000000000000000000` carries each
-two-row witness forward. The single-bound batch hits the explicit row
-limit instead. That leaves two large-bound event gaps, both in `Scope-02`.
-Event 7 pushes a dependent join through an aggregate and event 9 removes
-the dependent join domain. The full logical comparison proves directly.
+two-row witness forward. Using only `--rows 1000000000000000000` hits
+the explicit row limit on these three comparisons. The [grouped lookup
+checks](rbo_verifier/subquery_rules.py) at `07827a7bdab` prove both
+previously open large-bound comparisons in `Scope-02`. Event 7 pushes a
+dependent join through an aggregate and event 9 removes the dependent
+join domain.
+
 The original physical exporter rejected the row-storage source stages
 in `Grouping-01`, `Grouping-02`, `GeneratedGroups-03`, `08`, `13` and
 `Scope-02`. After recapturing with the [row-stage program](contracts/THEOREM.md)
-enabled, all six proved by physical congruence at both bounds and
+enabled at `6801c2f5470`, all six proved by physical congruence at both bounds and
 independently with `--explicit-rows --rows 2`. The other 18 endpoint
 verdicts matched the original run at each bound.
 
