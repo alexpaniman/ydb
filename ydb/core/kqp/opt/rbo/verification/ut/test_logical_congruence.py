@@ -1823,6 +1823,21 @@ class LogicalCongruenceTest(unittest.TestCase):
             changed = replace(after, plan=replace(after.plan, nodes=(*copies, missing_arm)))
             self.assertIsNone(proven_observation(before, changed, before_evaluation=True))
 
+    def test_distinct_expansion_under_rollup_requires_a_retained_key(self):
+        before, after = distinct_count_pair(inner_keys=("k", "x", "extra"))
+        for key, nulls_distinct, admitted in (
+            (("k", "x"), False, True),
+            (("x",), False, True),
+            (("k", "x", "extra"), False, False),
+            (("extra",), False, False),
+            (("k", "x"), True, False),  # k can be NULL for two rows with the same x
+        ):
+            table = replace(before.tables[0], unique_keys=(UniqueKey(key, nulls_distinct),))
+            left, right = (replace(s, tables=(table,)) for s in (before, after))
+            with self.subTest(key=key, nulls_distinct=nulls_distinct):
+                result = proven_observation(left, right, before_evaluation=True, row_bound=10**18)
+                self.assertEqual(result is not None, admitted)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_distinct_grouping_and_binding_limit(self):
         for options, status in (

@@ -2324,6 +2324,21 @@ class SolverTest(unittest.TestCase):
         group["fields"]["sets"].pop(0)
         self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
 
+    def test_grouping_sets_keep_duplicate_empty_sets_without_measures(self):
+        f = Fixture()
+        f.raw["registry"].append({"id": "3", "alias_hex": "", "column_hex": hx("3")})
+        f.wrap("Aggregate", {"0": ("Int32", False)}, {
+            "phase": "Undefined", "keys": ["0"], "pushed_to_olap": False, "distinct_all": False, "traits": []})
+        group = f.wrap("GroupingSets", {"2": ("Int32", True), "3": ("Uint64", False)}, {
+            "sets": [["0"], [], []], "columns": [{"id": "2", "value": "0"}],
+            "indicators": [{"id": "3", "value": "0"}]})
+        f.raw["operators"][0]["fields"]["columns"] = [{"id": n, "label_hex": hx(n)} for n in ("2", "3")]
+        before = copy.deepcopy(f.raw)
+        group["fields"]["sets"].reverse()
+        self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+        group["fields"]["sets"].pop(0)
+        self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
+
     def test_rank_without_order_and_private_void_count(self):
         f = Fixture()
         window = f.wrap("Window", {**f.scope, "2": ("Uint64", False)}, {

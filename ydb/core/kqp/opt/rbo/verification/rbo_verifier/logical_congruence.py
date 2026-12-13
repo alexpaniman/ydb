@@ -1421,12 +1421,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                                    if schemas[node.id][name].type in INTEGER_TYPES})
         elif isinstance(node, Aggregate) and node.phase in {"undefined", "final"}:
             if fold_distinct and node.phase == "undefined":
-                node = fold_argument_deduplication(node, nodes)
+                node = fold_argument_deduplication(node, nodes, catalog=catalog)
             counts_rows = (before_evaluation and schemas is not None and not node.keys and not node.distinct_all
                            and node.aggregates and all(t.function == "count" and not t.distinct and not t.unwrap and t.state is None
                                                        and not schemas[node.input][t.input].nullable for t in node.aggregates))
             if node.phase == "final" and not counts_rows:
                 raise _OutsideAlgebra
+            if not node.keys and not node.aggregates and _closed_probe_input(node.input, nodes, virtual_sites):
+                # The only result is one empty tuple, including on empty
+                # input. Erase only a total subtree, before numbering scans
+                # so the remaining UNION ALL arms still match their peers.
+                return _Rows(frozenset(), frozenset(), {}, 1, exactly_one=True)
             source = visit(node.input)
             if counts_rows and source.limit is not None and source.limit[1] is None:
                 prefix = nodes[node.input]
