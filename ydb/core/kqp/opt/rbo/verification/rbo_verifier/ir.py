@@ -4121,7 +4121,7 @@ def _closed_probe_input(root, nodes, virtual_columns):
     return True
 
 
-def _total_probe_expression(expression, *, decimal_arithmetic=False):
+def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs=False):
     pending = [expression]
     while pending:
         term = pending.pop()
@@ -4132,6 +4132,8 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False):
             term.kind == "text_call" and term.fingerprint in {"ParseDate", "ParseTimestamp"}
         ) and not (
             decimal_arithmetic and term.kind in {"add", "sub", "mul", "div"} and decimal.is_type(term.result_type)
+        ) and not (
+            native_udfs and term.kind == "opaque" and term.fingerprint.startswith(NATIVE_UDF_FINGERPRINT_PREFIX)
         ):
             return False
         pending.extend(term.args)

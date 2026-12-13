@@ -31,13 +31,21 @@ def filtered(name="Example.Score", different=False):
     return f.raw
 
 
-def project_json(path):
+def project_json(path, *, stored_column=False):
     f = fixtures.Fixture()
     u = Calls(f)
+    if stored_column:
+        f.scope = {"0": ("JsonDocument", True)}
+        root, _, read = f.raw["operators"]
+        root["children"] = [read["id"]]
+        f.raw["operators"] = [root, read]
+        f.raw["catalog"]["tables"][0]["columns"] = [dict(name="k", type="JsonDocument", nullable=True)]
+        read["type"] = fixtures.row_type(f.scope)
+        read["fields"].update(storage_type=2, columns=read["fields"]["columns"][:1])
 
     def extract(row):
-        data = f.call("SafeCast", [u.literal("String", '{"item":"v"}'), u.desc("JsonDocument?")],
-                      u.annotation("JsonDocument?"))
+        data = f.member(row, "0") if stored_column else f.call(
+            "SafeCast", [u.literal("String", '{"item":"v"}'), u.desc("JsonDocument?")], u.annotation("JsonDocument?"))
         parts = [data, u.literal("Utf8", path), f.call("JsonVariables", [], None)]
         for _ in range(2):
             parts.extend([u.atom("DefaultValue"), f.call("Null", [], None)])
@@ -46,7 +54,8 @@ def project_json(path):
     expr = f.lambda_(extract, u.annotation("Utf8?"))
     f.wrap("Map", {**f.scope, "2": ("Utf8", True)},
            {"need_to_push": False, "definitions": [{"expression": expr, "output": "2"}]})
-    f.raw["operators"][0]["fields"]["columns"] = [{"id": "2", "label_hex": fixtures.hx("json")}]
+    label = "key" if stored_column else "json"
+    f.raw["operators"][0]["fields"]["columns"] = [{"id": "2", "label_hex": fixtures.hx(label)}]
     return f.raw
 
 
@@ -181,3 +190,22 @@ class ContractTest(unittest.TestCase):
         op["type"] = fixtures.data_type("String", True)
         with self.assertRaises(AdapterError):
             lower(raw)
+
+    @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
+    def test_json_projection_exposes_the_missing_function_equality(self):
+        for path in ("$.item", '$."a.b"'):
+            scalar = project_json(path, stored_column=True)
+            for first, last in ((scalar, stored_json(path)), (stored_json(path), scalar)):
+                v = self.verify(first, last, "--rows", str(10**18))
+                self.assertEqual(v["status"], "UNKNOWN", v)
+                self.assertEqual(v["solver_row_bound"], 1)
+                self.assertNotIn("witness", v)
+                condition = v["equivalence_condition"]
+                self.assertEqual(condition["comparison"], "null_safe_equality")
+                self.assertEqual((condition["table"], condition["column"]), ("T", "k"))
+                self.assertEqual(condition["literal_arguments"], [{"type": "Utf8", "value": path}])
+                self.assertEqual(condition["before"].endswith("JsonValue.NullOnEmptyOrError"), first is scalar)
+                self.assertEqual(condition["after"].endswith("KqpOlapJsonValue"), first is scalar)
+            changed_path = self.verify(scalar, stored_json("$.other"), "--rows", "2")
+            self.assertEqual(changed_path["status"], "UNKNOWN")
+            self.assertNotIn("equivalence_condition", changed_path)

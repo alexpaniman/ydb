@@ -743,6 +743,12 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             )
             return 0, verdict
         result = solve(problem, options.solver, bound, solver_ms)
+        if (result.status == "UNKNOWN" and problem.proof_method == "single_row_bag_smt"
+                and problem.abstract_udf and not problem.soundness_exclusions):
+            from .row_lifting import function_condition
+            condition = function_condition(*inputs)
+            if condition is not None:
+                observation_metadata["equivalence_condition"] = condition
         if result.status == "UNKNOWN" and problem.proof_method == "logical_guarded_congruence":
             observation_metadata.pop("proof_method", None)
         if result.status == "UNKNOWN" and chain_failure is not None:

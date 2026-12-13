@@ -30,12 +30,12 @@ from .ir import (
     Snapshot,
     Sort,
     SortOrder,
-    _total_probe_expression,
     checked_concat_corridor,
     plan_node_inputs,
     query_parameters,
 )
 from .outcomes import ScheduleProof
+from .row_lifting import bag_shape
 from .relation import (
     Database,
     Evaluator,
@@ -411,26 +411,6 @@ def build_transformation_prefix_problem(
     )
 
 
-def _row_local_table(snapshot: Snapshot) -> str | None:
-    """A bag produced by independently filtering and mapping each row of one base table."""
-    if snapshot.stage_graph is not None or snapshot.plan.subplans:
-        return None
-    nodes = snapshot.plan.node_map()
-    node = nodes[snapshot.plan.root]
-    while isinstance(node, (Project, Filter)):
-        if isinstance(node, Project):
-            if node.logical_window or any(c.error_on_null or c.require_total or c.require_at_most_one is not None
-                                          or not _total_probe_expression(c.expression) for c in node.columns):
-                return None
-        elif not _total_probe_expression(node.predicate):
-            return None
-        node = nodes[node.input]
-    if (isinstance(node, Scan) and node.pushed_limit is None and not snapshot.table_map()[node.table].derived_from
-            and (node.predicate is None or _total_probe_expression(node.predicate))):
-        return node.table
-    return None
-
-
 def native_context_requirement(boundary: NativeContextBoundary, row_bound: RowBound) -> str | None:
     """Check the adapter's remaining obligations afresh for this row domain."""
     from .group_cardinality import scan_group_bound
@@ -547,7 +527,9 @@ def build_transformation_pair_problem(
     left, right, observation_validated = _validate_transformation(before, after, observation_snapshot, row_bound)
     before, after = left.snapshot, right.snapshot
     observed_order = False
-    if _row_local_table(observation_snapshot) is None:
+    # Keep the native proof of both observations ahead of any new
+    # singleton reduction for pure calls, DISTINCT or LIMIT.
+    if bag_shape(observation_snapshot, plain_only=True) is None:
         if boundary_observer is None and native_context_prover is not None:
             # Contextual equality preserves both observations. Compatibility
             # with the original output was validated above; materializing the
@@ -1010,12 +992,11 @@ def _build_problem(
         database_bound = row_bound
         if (logical is not None and terminals is None and observed_order is not True
                 and (row_bound if isinstance(row_bound, int) else row_bound.default) > 1):
-            table = _row_local_table(before)
-            if table is not None and table == _row_local_table(after):
-                # Both plans distribute over bag union. A differing singleton
-                # witnesses a real mismatch, and equality on all admissible
-                # singletons lifts to any bag. The input caps and catalog
-                # constraints hold on every singleton subset of a legal table.
+            shape = bag_shape(before)
+            if shape is not None and shape == bag_shape(after):
+                # The input restrictions hold on every singleton subset.
+                # The same optional DISTINCT and TAKE preserve equality and
+                # cannot mask a difference on a singleton.
                 database_bound = 1 if isinstance(row_bound, int) else replace(row_bound, default=1)
                 proof_method = "single_row_bag_smt"
         database = Database(before, database_bound, script, logical_key_compaction=(

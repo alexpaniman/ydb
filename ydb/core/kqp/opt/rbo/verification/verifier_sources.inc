@@ -40,6 +40,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/list_parameters.py
     rbo_verifier/relation.py
     rbo_verifier/row_cardinality.py
+    rbo_verifier/row_lifting.py
     rbo_verifier/scalar.py
     rbo_verifier/scalar_lookup.py
     rbo_verifier/scan_matching.py
