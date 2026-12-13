@@ -15,17 +15,15 @@ from .ir import (
     Aggregate, BINARY64_SEMANTIC_MODE, ExistsSubplan, Filter, Join, LateralApply, OuterBind, Project, Scan,
     Snapshot, plan_node_inputs, query_parameters,
 )
+from .moment_examples import DISTINCT_VALUES, average_block_size, compact_scan_example
 from .relation import Database, Evaluator, MismatchBranch
 from .scalar import Encoder
-from .types import INTEGER_TYPES, STRING_TYPES, integer_bounds
+from .types import INTEGER_TYPES, STRING_TYPES
 
 
 # The first positive integer whose five-copy sums can round to
 # different means under (4 + 1) and (3 + 2) partial reductions.
 _REPEATED_VALUE = (1 << 54) // 5 + 3
-# At 2**53, adding 5 then 1 rounds both additions down to the
-# same even significand. Adding 1 + 5 first preserves all six units.
-_DISTINCT_VALUES = (1, 5, 1 << 53)
 
 
 def applicable(before, after, bound):
@@ -34,7 +32,7 @@ def applicable(before, after, bound):
     def candidate(group, trait):
         if not integral_average_input(trait, allow_distinct=True):
             return False
-        block = _block_size(trait.state.source_type)
+        block = average_block_size(trait.state.source_type)
         if not block:  # Int64 and Uint64 use the small SMT probe.
             if group.phase == "undefined":
                 return True
@@ -50,107 +48,11 @@ def applicable(before, after, bound):
                     for t in g.aggregates))
 
 
-def _block_size(source_type):
-    low, high = integer_bounds(source_type)
-    return (1 << 53) // max(-low, high - 1)
-
-
-def _scan_average(snapshot):
-    """Resolve the actual leaves of one AVG, through aliases on a full read."""
-    if snapshot.plan.subplans or len(snapshot.tables) != 1 or snapshot.tables[0].derived_from:
-        return None
-    nodes = snapshot.plan.node_map()
-    targets = [(g, t) for g in nodes.values() if isinstance(g, Aggregate) and g.phase in {"undefined", "intermediate"}
-               for t in g.aggregates if integral_average_input(t)]
-    if len(targets) != 1:
-        return None
-    group, trait = targets[0]
-    fields = (*group.keys, trait.input)
-    node = nodes[group.input]
-    while isinstance(node, Project):
-        if node.logical_window or any(c.expression.kind not in {"column", "void"} or c.error_on_null
-                                      or c.require_total or c.require_at_most_one is not None for c in node.columns):
-            return None
-        aliases = {c.output: c.expression.column for c in node.columns}
-        fields = tuple(aliases[f] for f in fields)
-        if None in fields:
-            return None
-        node = nodes[node.input]
-    if not isinstance(node, Scan) or node.predicate is not None or node.pushed_limit is not None:
-        return None
-    columns = {c.output: c.source for c in node.columns}
-    keys = tuple(sorted({columns[k] for k in fields[:-1]}))
-    argument = columns[fields[-1]]
-    if argument in keys:
-        return None
-    return snapshot.tables[0], keys, argument, trait.state.source_type
-
-
-def _constant_group(table, keys, argument, rows):
-    """Use one independent integer sequence per unique key, reusing it where possible."""
-    constants = {}
-    for column in table.columns:
-        if column.name == argument:
-            continue
-        if column.type in INTEGER_TYPES or column.type in {"Date", "Datetime", "Timestamp"}:
-            constants[column.name] = 0
-        elif column.type in STRING_TYPES:
-            constants[column.name] = ""
-        elif column.type == "Bool":
-            constants[column.name] = False
-        elif column.nullable:
-            constants[column.name] = None
-        else:
-            return None
-    sequences = []
-    columns = table.column_map()
-    for key in table.unique_keys:
-        if any(c in key.columns for c in sequences):
-            continue
-        for name in key.columns:
-            domain = integer_bounds(columns[name].type)
-            if name not in keys and name != argument and domain and rows <= domain[1]:
-                sequences.append(name)
-                del constants[name]
-                break
-        else:
-            return None
-    return {"table": table.name, "rows": rows, "constants": constants, "zero_based_row_number": sequences}
-
-
 @dataclass(frozen=True)
 class CompactAverageProbe:
     observation: str
     proofs: tuple[tuple[str, RowBound, verify.Problem], ...]
     example: dict
-
-
-def compact_scan_example(before, bound, *, matching=None):
-    """Describe two reductions of one legal input group of an unfiltered AVG."""
-    # No extra promises about column ranges, multiplicities or dependencies
-    # may invalidate the generated rows.
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
-    if limits != TableRowBounds(limits.default, limits.caps):
-        return None
-    source = _scan_average(before)
-    if source is None or matching is not None and source != _scan_average(matching):
-        return None
-    table, keys, argument, source_type = source
-    block = _block_size(source_type)
-    if not block or block + 2 > table_rows(bound, table):
-        return None
-    recipe = _constant_group(table, keys, argument, block + 2)
-    if recipe is None:
-        return None
-    # For a group of block+1 leaves, every proper subtotal fits in 53
-    # bits of precision. Try two more leaves after the exact block.
-    low, high = integer_bounds(source_type)
-    runs = [[low, block], [low + 1, 2]] if low else [[high - 1, block], [high - 3, 2]]
-    reductions = group_profile(source_type, runs, compare_reductions=True)["reductions"]
-    if not reductions["different_means"]:
-        return None
-    return {**recipe, "keys": list(keys), "argument": argument, "source_type": source_type,
-            "counts": runs, "reductions": reductions["examples"]}
 
 
 def _compact_probe(before, after, observation, bound, timeout_ms):
@@ -311,8 +213,8 @@ def prepare(before, after, observation, bound, timeout_ms):
         # Require exactly these three non-NULL input rows. The reported
         # histogram then also describes the leaves after deduplication.
         four = None
-        histogram = smt.and_(smt.eq(copies(), smt.int_value(len(_DISTINCT_VALUES))),
-                             *(smt.eq(copies(value), smt.ONE) for value in _DISTINCT_VALUES))
+        histogram = smt.and_(smt.eq(copies(), smt.int_value(len(DISTINCT_VALUES))),
+                             *(smt.eq(copies(value), smt.ONE) for value in DISTINCT_VALUES))
     elif repeated:
         # Every member shares the representative's value by group equality.
         four = None
@@ -354,7 +256,7 @@ def check(probe, solver, bound, timeout_ms):
     if answer.status != "sat":
         return None
     if probe.group.get("distinct"):
-        runs = [[value, 1] for value in _DISTINCT_VALUES]
+        runs = [[value, 1] for value in DISTINCT_VALUES]
     elif probe.four is None:
         runs = [[_REPEATED_VALUE, 5]]
     else:

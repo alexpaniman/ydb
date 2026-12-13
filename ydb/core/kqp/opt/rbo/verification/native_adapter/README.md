@@ -567,6 +567,14 @@ why the explicit row model could not finish the comparison.
   array covers every slot. A `compact_rounding_example` gives two ways to
   reduce an Initial group. It leaves open which reductions the physical
   plan can realize.
+* For a direct read, `initial_rounding_example` can show three concrete
+  rows, the stored grouping columns, and the two orders of the argument
+  values in `reductions`. Each order has a decimal `result` and an exact
+  `result_hex` for the binary64 value. For example, sample deviation of
+  0, 1, 3 and of 1, 3, 0 differs by one binary64 step. This explains why
+  the order-independence condition failed. A plan counterexample would
+  also require proving that one plan excludes an observable result that
+  the other permits.
 
 Replay the per-key result, or use the reported `command` to check the
 AVG condition against a complete export. Keep any restrictions you supplied

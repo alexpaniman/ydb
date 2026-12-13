@@ -38,6 +38,19 @@ def _rounded_sqrt(value):
     return ldexp(float(lower), shift)
 
 
+def sequential_sample_deviation(values: tuple[int, ...]) -> float:
+    """Replay one order of non-NULL integer inputs for a diagnostic."""
+    if len(values) < 2:
+        raise ValueError("a finite sample deviation needs at least two values")
+    mean = float(values[0])
+    m2 = 0.0
+    for count, value in enumerate(values[1:], 1):
+        delta = float(value) - mean
+        mean += delta / (count + 1)
+        m2 += delta * delta * count / (count + 1)
+    return _rounded_sqrt(m2 / (len(values) - 1))
+
+
 class _StateBudgetExceeded(Exception):
     pass
 
