@@ -2606,6 +2606,10 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertEqual(verdict(partial), "VERIFIED_BOUNDED")
         after, = inline(validated, ())
         self.assertEqual(verdict(after), "VERIFIED_BOUNDED")
+        domains = [n for n in after.plan.nodes if isinstance(n, Aggregate) and not n.aggregates]
+        # Both sets of lookup keys come directly from the original rows.
+        self.assertEqual(sum(getattr(after.plan.node_map()[n.input], "input", None) == old.input
+                             for n in domains), 2)
         output = after.plan.node_map()[project.id]
         first_value, second_value = output.columns
         wrong = replace(output, columns=(first_value, replace(second_value, expression=first_value.expression)))
@@ -3649,6 +3653,26 @@ class LogicalCongruenceTest(unittest.TestCase):
                              "bag" if comparison == "lt" else None)
             reference = build_logical_kernel_problem_for_tests(before, after, 2, 4000)
             self.assertEqual(solve(reference, SOLVER, 2, 4000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_unused_membership_marker_does_not_merge_independent_scans(self):
+        table = Table("t", (Column("k", "Int64", True),), ())
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        a, b, extra = (Scan(n, "t", (ScanColumn("k", n),), None, None) for n in ("a", "b", "extra"))
+        product = Join("pair", a.id, b.id, "cross", (), true)
+        before = Snapshot((table,), Plan((a, b, product), product.id, ("a", "b"), ()))
+        keys = Aggregate("keys", extra.id, ("extra",), (), "undefined", False)
+        marker = Join("marked", a.id, keys.id, "left", (JoinKey("a", "extra"),), true)
+        pair = replace(product, left=marker.id)
+        for unique in (True, False):
+            middle = (keys, marker) if unique else (replace(marker, right=extra.id),)
+            after = replace(before, plan=replace(before.plan, nodes=(a, extra, *middle, b, pair)))
+            observed = proven_observation(before, after, before_evaluation=True, row_bound=10**18,
+                                          schemas=(ValidatedPlan(before).schemas, ValidatedPlan(after).schemas),
+                                          preserve_scan_order=False)
+            self.assertEqual(observed, "bag" if unique else None)
+            reference = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+            self.assertEqual(solve(reference, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED" if unique else "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_self_join_permutation_keeps_row_identity_and_nullable_string_equalities(self):

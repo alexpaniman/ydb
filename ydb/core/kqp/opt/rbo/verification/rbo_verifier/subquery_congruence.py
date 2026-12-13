@@ -1114,11 +1114,17 @@ def _inline_sibling_probes(validated, after, row_bound):
                 or isinstance(sub, InSubplan) and sub.element and not _total_probe_expression(sub.element)):
             return
     survivors = {s.binding for s in after.plan.subplans}
+    # Projecting each IN value attaches one marker and (for nullable IN)
+    # one count row without removing or duplicating outer rows. All siblings
+    # can therefore draw their lookup keys from the same original input.
+    consumer = nodes[next(iter(sites))]
+    domain = (consumer.input if isinstance(consumer, Project)
+              and all(isinstance(s, InSubplan) and not s.dependencies for s in plan.subplans) else None)
     for selected in plan.subplans:
         if selected.binding in survivors:
             continue
         sub = next(s for s in validated.snapshot.plan.subplans if s.binding == selected.binding)
-        forms = (membership_values(validated, row_bound, sub) if isinstance(sub, InSubplan)
+        forms = (membership_values(validated, row_bound, sub, domain_input=domain) if isinstance(sub, InSubplan)
                  else domain_exists_probes(validated, sub))
         form = next(forms, None)
         if form is None:
@@ -1164,7 +1170,7 @@ def _false_on_missing(optional):
     return Expr("if_present", branches, result_type=BOOL, nullable=False)
 
 
-def membership_values(validated, row_bound, sub=None, *, inner_keys=False):
+def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domain_input=None):
     """Compute SQL membership as a marker per match and NULL evidence per parameter tuple."""
     snapshot = validated.snapshot
     plan = snapshot.plan
@@ -1213,7 +1219,8 @@ def membership_values(validated, row_bound, sub=None, *, inner_keys=False):
     else:
         if inner_keys:
             return
-        params = Project(fresh("parameters"), consumer.input, tuple(copy_column(v, k) for k, v in names.items()), False)
+        source = consumer.input if domain_input is None else domain_input
+        params = Project(fresh("parameters"), source, tuple(copy_column(v, k) for k, v in names.items()), False)
         domain = Aggregate(fresh("domain"), params.id, keys, (), "undefined", False)
         steps = [params, domain]
         member = sub.output.column

@@ -52,26 +52,27 @@ def match_scan_occurrences(signature):
         pass
 
     keys, indices = [], {}
-    scans = [defaultdict(list), defaultdict(list)]
+    # A discarded marker can leave one plan with extra scans. Permute the
+    # union of the occurrence names, including the unused ones. Each plan
+    # still assigns a different variable to every visit to the same table.
+    scans = defaultdict(list)
 
-    def record(side, key):
+    def record(key):
         if key not in indices:
             indices[key] = Symbol(len(keys))
             keys.append(key)
-        if key[0] == "scan":
-            scans[side][key[1]].append(indices[key])
+            if key[0] == "scan":
+                scans[key[1]].append(indices[key])
         return indices[key]
 
     observations = []
     for side in (0, 1):
-        factors, predicates, columns, errors, order, _ = signature(side, lambda key: record(side, key))
+        factors, predicates, columns, errors, order, _ = signature(side, record)
         observations.append([("factor", f) for f in factors] + [("predicate", p) for p in predicates]
                             + [("scalar error", e) for e in errors]
                             + [(("column", i), c) for i, c in enumerate(columns)]
                             + [(("order", i), k[0]) for i, k in enumerate(order or ())])
-    if scans[0] != scans[1]:
-        return False
-    repeated = [group for group in scans[0].values() if len(group) > 1]
+    repeated = [group for group in scans.values() if len(group) > 1]
     # One pass over the interned DAG per distinguished occurrence. Decline
     # expensive searches before building the matrix of candidate pairings.
     if not repeated or len(keys) * sum(map(len, repeated)) > 250_000:
