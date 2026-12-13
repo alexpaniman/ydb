@@ -463,9 +463,11 @@ can rely on matching visit orders for rounded integral AVG.
 
 The logical congruence proof gives each scan occurrence an independent row
 variable. For reordered self-joins, [scan matching](rbo_verifier/scan_matching.py)
-can use the occurrences' contributions
-to result columns and predicates to propose a per-table permutation. The proof
-compares the full signatures again under that bijection. If the optimizer
+can use the occurrences' contributions to result columns and predicates
+to propose a per-table permutation. A scan that supplies only COUNT(*)
+can lose its last column. If surviving aliases identify every other pair,
+one pairing remains. The proof compares the full signatures again under
+that bijection, including filters on the scan without columns. If the optimizer
 inlines a shared subtree, surviving aliases in its first copy can suggest
 labels for subsequent copies. The verifier composes ordered column renames
 once and reuses their field mapping. Each visit still binds an independent row.
@@ -856,6 +858,15 @@ The scan request carries a 64-bit ItemsLimit. ColumnShard converts it to a
 disables the limit. The bounded stage evaluator applies that effective limit
 independently to each modeled source partition. The original 64-bit cap
 remains on the read in the archive and on a separate final SQL LIMIT.
+
+Selecting a key twice under different names can repeat its column ID
+in the grouping tuple. In a key-only grouping, including each phase of
+a split aggregate, the [native adapter](native_adapter/lower.py) keeps
+each ID once in first-occurrence order. The physical builder does this
+in [GetKeyFields](../physical_conversion/kqp_rbo_physical_aggregation_builder.cpp).
+Repeated annotations must agree on type and nullability. Each result slot
+still has its own label and position. Shuffle vectors must still match
+the captured routes exactly.
 
 Two DISTINCT phases can collapse into one when the final keys are aliases of
 partial grouping keys. The final output keeps its declared aliases. Combining

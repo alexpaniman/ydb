@@ -29,6 +29,14 @@ def scan_labels_for_aliases(before, after):
         columns = [set(n.columns + n.predicate_columns) for n in scans_left]
         matches = [[i for i, fields in enumerate(columns) if fields.intersection(n.columns + n.predicate_columns)]
                    for n in scans_right[:width]]
+        # A scan feeding COUNT(*) can have no surviving columns. When
+        # the other aliases already fix all but one pairing, complete the
+        # permutation by elimination. The full signatures still have to
+        # agree, including predicates on that last scan.
+        if matches.count([]) == 1:
+            unused = set(range(width)) - {m[0] for m in matches if len(m) == 1}
+            if len(unused) == 1:
+                matches[matches.index([])] = list(unused)
         if all(len(m) == 1 for m in matches) and len({m[0] for m in matches}) == width:
             labels[0].update((n.id, i) for i, n in enumerate(scans_left))
             # The optimizer may inline further copies with entirely fresh IUs.
