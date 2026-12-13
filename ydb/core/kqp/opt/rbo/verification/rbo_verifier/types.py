@@ -82,6 +82,16 @@ def supports_stable_pickle(scalar_type: str | None) -> bool:
     return isinstance(scalar_type, str) and (scalar_type in STABLE_PICKLE_TYPES or is_decimal_type(scalar_type))
 
 
+def key_matches_itself(scalar_type: str, nullable: bool, *, equal_nulls: bool) -> bool:
+    """Can a validated join always reattach a key to its exact copy?"""
+    # Grouping equality includes NULL and Decimal NaN. Ordinary equality
+    # misses either value, even when the Decimal column is required.
+    return equal_nulls or (not nullable and (
+        scalar_type in INTEGER_TYPES or scalar_type in STRING_TYPES
+        or scalar_type in DATE_TIME_BOUNDS or scalar_type == BOOL
+    ))
+
+
 def is_scalar_type(scalar_type: str) -> bool:
     return scalar_type in FIXED_SCALAR_TYPES or is_decimal_type(scalar_type)
 

@@ -1662,6 +1662,14 @@ when LIMIT can choose independently for duplicate outer rows. The
 verifier reconstructs the filter, validates it and compares the entire
 plan including its body and consumers under the required bag observation.
 
+The [reattachment check](rbo_verifier/types.py) asks whether every key
+matches an exact copy of itself. An ordinary equality can lose a NULL
+or a Decimal NaN. In the [negative control](ut/test_logical_congruence.py)
+the outer and inner tables each have one required Decimal NaN. The body
+uses grouping equality and finds the inner row. An ordinary semijoin on
+the parameter loses that result. Both the automatic bag comparison and
+explicit SMT must return this one-row counterexample.
+
 An EXISTS inside an OR can instead become a left join that marks matches
 with TRUE. Its right side uses LateralApply over distinct outer keys and
 keeps one copy of each key with a match. The prover traces both the probe
