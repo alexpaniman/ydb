@@ -113,6 +113,24 @@ Recapture the affected SQL to check the event. Import exits 1 for gaps and
 retains valid comparisons. Exit 2 indicates a failed import.
 Queries that never produce a plan do not count as proofs.
 
+### Check grouping sets
+
+Use `for suite in grouping` in the [preparation loop](#prepare-a-rule-corpus-once).
+The seven source queries exercise grouping masks, nested reductions
+and correlated HAVING. Another 18 vary the selected keys and measures
+for ROLLUP, CUBE and repeated empty sets. With the exporter at
+`b90a391da19`, `Grouping-03.sql` stopped before Initial at HAVING GROUPING
+with an invalid filter count. Import reports this gap and keeps 24 queries.
+
+```bash
+"$v/bin/kqp_rbo_verify" --native-corpus "$corpora/grouping" \
+  --rule 'Expand distinct aggregation rule' --solver "$solver" --rows 2
+```
+
+The three primary-key controls prove. The other three cases reproduce
+[overcounted totals](../FINDINGS.md#count-distinct-can-overcount-a-grand-total).
+Use the unfiltered command to check all adjacent events.
+
 ### Check key ranges
 
 Use `for suite in decimal-ranges-row decimal-ranges-column exclusive-ranges`
