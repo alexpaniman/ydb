@@ -3,7 +3,9 @@ import copy
 import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError, parse_snapshot
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_problem, query_solver
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
+    build_problem, build_transformation_pair_problem, query_solver,
+)
 if __package__:
     from .test_verify import SOLVER, SCAN_A, _edge, _snapshot_with_stage_graph, _stage, _stage_schema
 else:
@@ -31,11 +33,35 @@ def _snapshot(staged=False, *, type_name="Int64", extra_key=False):
     return _snapshot_with_stage_graph(schema, nodes, nodes[-1]["id"], ["a.k"], stages, edges)
 
 
+def _grand_total(*, bypass=False, checked=False):
+    raw = _snapshot()
+    nodes = raw["plan"]["nodes"]
+    group = nodes.pop()
+    if bypass:
+        nodes[:] = [{"id": "aggregate", "op": "empty_source"}]
+    else:
+        if checked:
+            nodes.append({"id": "guard", "op": "limit", "input": "a", "ensure_at_most_one": True,
+                          "count": {"kind": "literal", "type": "Uint64", "value": 2},
+                          "offset": None, "phase": "undefined"})
+        nodes.append(dict(group, keys=[], input=nodes[-1]["id"]))
+    nodes.append({"id": "project", "op": "project", "input": "aggregate", "ordered": False,
+                  "columns": [{"output": "mask", "expression": {"kind": "literal", "type": "Uint64", "value": 1}}]})
+    raw["plan"].update(root="project", output=["mask"])
+    return raw
+
+
 class KeyOnlyAggregateValidationTest(unittest.TestCase):
-    def test_keyless_empty_traits_are_rejected(self):
-        raw = _snapshot()
-        raw["plan"]["nodes"][-1]["keys"] = []
-        with self.assertRaisesRegex(SnapshotError, "nonempty grouping keys"):
+    def test_resultless_scalar_is_logical_only(self):
+        for phase in ("intermediate", "final"):
+            raw = _grand_total()
+            raw["plan"]["nodes"][-2]["phase"] = phase
+            with self.subTest(phase=phase), self.assertRaisesRegex(SnapshotError, "resultless scalar"):
+                parse_snapshot(raw)
+        raw = _grand_total()
+        raw["stage_graph"] = {"root_stage": "root", "edges": [], "assumptions": [],
+                              "stages": [_stage("root", ["a", "aggregate", "project"], [], ["project"], "column")]}
+        with self.assertRaisesRegex(SnapshotError, "resultless scalar"):
             parse_snapshot(raw)
 
     def test_distinct_all_requires_explicit_aliases(self):
@@ -54,6 +80,19 @@ class KeyOnlyAggregateValidationTest(unittest.TestCase):
 
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class KeyOnlyAggregateProofTest(unittest.TestCase):
+    def test_grand_total_returns_one_empty_tuple_but_keeps_input_errors(self):
+        after = parse_snapshot(_grand_total(bypass=True))
+        for checked in (False, True):
+            before = parse_snapshot(_grand_total(checked=checked))
+            for bound in (0, 1, 2):
+                with self.subTest(checked=checked, bound=bound):
+                    problem = build_transformation_pair_problem(before, after, bound, observation_snapshot=before)
+                    expected = "sat" if checked and bound == 2 else "unsat"
+                    self.assertEqual(query_solver(problem, SOLVER, timeout_ms=10_000).status, expected)
+        total = parse_snapshot(_grand_total())
+        proof = build_transformation_pair_problem(total, after, 10**18, observation_snapshot=total, structural_only=True)
+        self.assertIsNotNone(proof)
+
     def test_two_stage_deduplication_preserves_nullable_groups(self):
         for type_name in ("Int64", "String", "Utf8"):
             for bound in (0, 1, 2):

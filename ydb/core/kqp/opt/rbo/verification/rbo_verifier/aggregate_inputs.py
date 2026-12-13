@@ -8,12 +8,26 @@ from dataclasses import replace
 
 from .integral_average import integral_average_input
 from .integral_variance import integral_deviation_input
-from .ir import Aggregate, AggregateTrait, Snapshot
+from .ir import Aggregate, AggregateTrait, Filter, Project, Scan, Snapshot
+from .keys import scan_unique_key
 from .types import INTEGER_TYPES
 
 
-def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False) -> Aggregate:
-    """Recognize a single reduction over exactly (group keys, argument).
+def _contains_scan_key(source, columns, nodes, catalog):
+    """Follow only direct aliases through operators that cannot add copies."""
+    while isinstance(source, (Filter, Project)):
+        if isinstance(source, Project):
+            columns = {c.expression.column for c in source.columns
+                       if c.output in columns and c.expression.kind == "column" and not c.error_on_null}
+        source = nodes[source.input]
+    if not isinstance(source, Scan):
+        return False
+    key = scan_unique_key(source, catalog[source.table])
+    return key is not None and key <= columns
+
+
+def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False, catalog=None) -> Aggregate:
+    """Recognize a single reduction over distinct (group keys, argument).
 
     The inner group emits one representative per value, including NULL.
     Each admitted reduction ignores that NULL but retains the enclosing
@@ -39,8 +53,16 @@ def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False
     ):
         return node
     inner = nodes[node.input]
-    if (isinstance(inner, Aggregate) and inner.phase == "undefined" and not inner.distinct_all
-            and not inner.aggregates and set(inner.keys) == set(node.keys) | {trait.input}):
+    if (not isinstance(inner, Aggregate) or inner.phase != "undefined" or inner.distinct_all
+            or inner.aggregates):
+        return node
+    required = set(node.keys) | {trait.input}
+    # GROUPING SETS can drop keys *after* deduplication. Extra keys can
+    # split one value into multiple rows unless the retained tuple already
+    # identifies a single row. Never use uniqueness of the wider tuple.
+    if (required == set(inner.keys)
+            or (trait.function == "count" and catalog is not None and required < set(inner.keys)
+                and _contains_scan_key(nodes[inner.input], required, nodes, catalog))):
         return replace(node, input=inner.input, aggregates=(replace(trait, distinct=True),))
     return node
 

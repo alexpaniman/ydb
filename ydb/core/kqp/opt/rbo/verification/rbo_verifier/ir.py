@@ -1669,8 +1669,6 @@ def _parse_node(value: Any, path: str) -> PlanNode:
                     state=state,
                 )
             )
-        if not aggregates and (not keys or obj["distinct_all"] is not False):
-            _fail(f"{path}.aggregates", "empty traits require nonempty grouping keys and distinct_all:false")
         phase = _string(obj["phase"], f"{path}.phase")
         if phase not in OPERATOR_PHASES:
             _fail(f"{path}.phase", f"unsupported aggregate phase {phase!r}")
@@ -4740,9 +4738,13 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 key_type = input_schema[key].type
                 if key_type == DOUBLE or key_type in OPAQUE_INPUT_TYPES:
                     _fail(f"node {node.id!r}.keys", f"aggregate keys may not consume {key_type}")
-            if not node.aggregates and (not node.keys or node.distinct_all):
-                _fail(f"node {node.id!r}.aggregates",
-                      "empty traits require nonempty grouping keys and distinct_all:false")
+            if not node.aggregates:
+                if node.distinct_all:
+                    _fail(f"node {node.id!r}.aggregates", "empty traits require distinct_all:false")
+                # GROUPING SETS can expand () to a single zero-column row.
+                # Only the logical case has this unconditional cardinality.
+                if not node.keys and (node.phase != "undefined" or snapshot.stage_graph is not None):
+                    _fail(f"node {node.id!r}.aggregates", "resultless scalar aggregate must be logical and unstaged")
             if node.distinct_all and (
                 not node.keys or {trait.input for trait in node.aggregates} != set(node.keys)
             ):

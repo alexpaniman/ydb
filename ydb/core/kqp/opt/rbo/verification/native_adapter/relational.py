@@ -270,7 +270,8 @@ def grouping_sets(node, template, input_schema, template_schema, output_schema, 
             nullable = trait["function"] != "count" and (source_nullable or not group)
             traits.append({**trait, "nullable": nullable})
             schema[trait["output"]] = trait["type"], nullable
-        require(traits or group, "empty grouping set needs an aggregate")
+        # Each () gets its own scalar aggregate, even without result traits.
+        # Keep its input here so errors remain observable.
         aggregate = allocate({**template, "keys": [k for k in template["keys"] if k in group], "aggregates": traits}, schema)
         columns = []
         for target, source in mappings.items():
