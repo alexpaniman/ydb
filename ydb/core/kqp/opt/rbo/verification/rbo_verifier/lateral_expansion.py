@@ -169,7 +169,8 @@ def lateral_body(apply, inner, nodes, *, drop_sorts=False, stable_group=None, di
     return inner, local, reversed(body)
 
 
-def _carry_lateral_fields(steps, body, carry, fresh):
+def carry_lateral_fields(steps, body, carry, fresh):
+    """Keep invocation keys through maps, filters and nonempty grouping keys."""
     for node in body:
         if isinstance(node, Join):
             steps.append(replace(node, id=fresh("body"), left=steps[-1].id))
@@ -242,7 +243,7 @@ class _InvocationSlice:
             relative = Expr("sub", (index, offset), result_type="Uint64", nullable=False)
             selected = Expr("and", (Expr("gt", (index, offset)), Expr("lte", (relative, count))))
         steps.append(Filter(fresh("slice"), steps[-1].id, selected))
-        _carry_lateral_fields(steps, self.copies, carry, fresh)
+        carry_lateral_fields(steps, self.copies, carry, fresh)
 
 
 def _orders_by_unique_key(selection, nodes, catalog):
@@ -414,7 +415,7 @@ def _expand_rows(apply, parsed, schemas, fresh, outputs, selection=None):
     fields = tuple(copy_column(k, k) for k in schemas[inner.id])
     bound = tuple(copy_column(name, outer[d]) for name, d in local.items())
     steps = [saved, product, Project(fresh("bindings"), product.id, fields + bound + carry, False)]
-    _carry_lateral_fields(steps, body, carry, fresh)
+    carry_lateral_fields(steps, body, carry, fresh)
     if selection:
         selection.append_to(steps, schemas, carry, fresh)
     result = tuple(copy_column(d, outer.get(d, d)) for d in outputs)
@@ -451,7 +452,7 @@ def _lateral_aggregate(apply, nodes, schemas, fresh, closed_right):
     bound = tuple(copy_column(name, parameters[column]) for name, column in local.items())
     inner_fields = tuple(copy_column(k, k) for k in schemas[inner.id])
     steps.append(Project(fresh("bindings"), steps[-1].id, inner_fields + bound + carry, False))
-    _carry_lateral_fields(steps, body, carry, fresh)
+    carry_lateral_fields(steps, body, carry, fresh)
     grouped = grouped_aggregate(replace(group, id=fresh("group")), steps[-1].id, keys, schemas[group.input])
     outputs = tuple(output_projects)
     if not all(bag_consumer(p) for p in outputs):

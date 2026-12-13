@@ -758,6 +758,25 @@ class LogicalCongruenceTest(unittest.TestCase):
         bad = replace(after, plan=replace(after.plan, nodes=changed))
         self.check_bound_filter(initial, after, bad)
 
+        # Ordinary equality allows grouping the inner rows directly. The
+        # resulting semijoin loses the NULL group for null-safe correlation.
+        ordinary = replace(where, predicate=replace(where.predicate, null_safe=False))
+        strict = replace(before, plan=replace(plan, nodes=tuple(ordinary if n == where else n for n in nodes)))
+        left = ValidatedPlan(strict)
+        _, keyed = bound_boolean_filters(left)
+        target = keyed.snapshot
+        self.assertEqual(subquery_observation(left, target, keyed.schemas, 10**18), "bag")
+        self.assertIsNone(subquery_observation(initial, target, keyed.schemas, 10**18))
+        for original, status in ((strict, "VERIFIED_BOUNDED"), (before, "COUNTEREXAMPLE")):
+            explicit = build_logical_kernel_problem_for_tests(original, target, 2, 5000)
+            self.assertEqual(solve(explicit, SOLVER, 2, 5000).status, status)
+
+        # An alternative that admits other parameter tuples invalidates
+        # the direct grouping even when one disjunct supplies the equality.
+        either = replace(where, predicate=Expr("or", (ordinary.predicate, where.predicate)))
+        mixed = replace(before, plan=replace(plan, nodes=tuple(either if n == where else n for n in nodes)))
+        self.assertEqual(len(list(bound_boolean_filters(ValidatedPlan(mixed)))), 1)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_ordered_membership_requires_repeatable_values_at_the_cut(self):
         source = parse_snapshot(_bound_boolean_snapshot("in", limited=True))

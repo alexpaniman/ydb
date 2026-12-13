@@ -14,7 +14,7 @@ from .logical_congruence import input_cardinality_bound, proven_observation
 from .shared_subtrees import order_independent_groups
 from .group_cardinality import singleton_numbered_group
 from .lateral_expansion import (
-    expand_lateral_joins, expand_parameter_lookup, lateral_body, ordered_scalar_lookup, parameter_invocations,
+    carry_lateral_fields, expand_lateral_joins, expand_parameter_lookup, lateral_body, ordered_scalar_lookup, parameter_invocations,
     repeatable_ordered_slice, restore_lateral_groups,
 )
 from .subquery_rules import (
@@ -1359,6 +1359,36 @@ def domain_exists_probes(validated, sub=None, *, inner_keys=False):
     yield _inlined_probe(validated, sub, candidate, fresh, drop_binding=isinstance(consumer, Filter) and attach.kind == "left")
 
 
+def _inner_key_filter(validated, nodes, apply, attach, selected, fresh):
+    """Partition a Boolean body directly by the inner copies of all parameters."""
+    parsed = lateral_body(apply, nodes[apply.right], nodes, drop_sorts=True, distinct_outer=True)
+    if parsed is None:
+        return None
+    inner, local, body = parsed
+    where = next(body, None)
+    if not isinstance(where, Filter):
+        return None
+    # A true equality fixes the entire tuple before any aggregation.
+    # Keep the substituted equality (k = k) to reject NULL. Other inner
+    # tuples cannot affect this probe because every group keeps the tuple.
+    schema = validated.schemas[inner.id]
+    params = {k.right: validated.schemas[attach.left][k.left] for k in attach.keys}
+    keys = tuple(local.values())
+    if len(set(keys)) != len(keys) or set(keys) != {key for _, key in apply.bindings} or not set(keys) <= params.keys():
+        return None
+    captures = {name: _inner_group_key(where.predicate, name, schema, params[key].type)
+                for name, key in local.items()}
+    if None in captures.values():
+        return None
+    steps = _filtered_parameter_rows(where, (), schema, inner.id, captures, keys, fresh)
+    carry = tuple(copy_column(k, k) for k in keys)
+    carry_lateral_fields(steps, body, carry, fresh)
+    match = tuple(replace(k, equal_nulls=False) for k in attach.keys)
+    fields = tuple(copy_column(name, name) for name in params)
+    result = Project(apply.id, steps[-1].id, fields, False)
+    return expand_parameter_lookup(validated.snapshot, nodes, (*steps, result, replace(attach, keys=match), selected))
+
+
 def bound_boolean_filters(validated):
     """Share a repeatable IN or EXISTS body used as a positive filter conjunct."""
     snapshot = validated.snapshot
@@ -1402,10 +1432,14 @@ def bound_boolean_filters(validated):
     # separate membership comparison must be TRUE, so NULL never matches.
     params, domain, apply, match = invocation
     attach = Join(fresh("attach"), consumer.input, apply.id, "left_semi", match + member, _TRUE)
-    steps = (params, domain, apply, attach, replace(consumer, input=attach.id, predicate=_and(terms)))
-    expanded = expand_parameter_lookup(snapshot, nodes, steps)
+    selected = replace(consumer, input=attach.id, predicate=_and(terms))
+    steps = (params, domain, apply, attach, selected)
+    expanded = expand_parameter_lookup(snapshot, nodes.copy(), steps)
     if expanded is not None:
         yield expanded
+    keyed = _inner_key_filter(validated, nodes, apply, attach, selected, fresh)
+    if keyed is not None:
+        yield keyed
 
 
 def singleton_scalar_lookups(validated, row_bound):
