@@ -1932,6 +1932,25 @@ def joint_reduction_observation(left, right, row_bound):
     return None
 
 
+def _distinct_strategies(before, after, before_evaluation):
+    if not before_evaluation:
+        yield False
+    yield True
+    if before_evaluation:
+        # A standalone MIN over a key-only group can become MIN(DISTINCT x).
+        # The same MIN next to a COUNT keeps both groups. If normalization
+        # missed, compare the actual two layers on both plans as well.
+        for snapshot in (before, after):
+            if not any(isinstance(n, Aggregate) and n.keys and not n.aggregates for n in snapshot.plan.nodes):
+                continue
+            nodes = snapshot.plan.node_map()
+            catalog = snapshot.table_map()
+            if any(isinstance(n, Aggregate) and n.phase == "undefined"
+                   and fold_argument_deduplication(n, nodes, catalog=catalog) is not n for n in nodes.values()):
+                yield False
+                return
+
+
 def proven_observation(before, after, *, before_evaluation=False, row_bound=decimal.INF,
                        schemas=(None, None), preserve_scan_order=True, initial_group_limit=None, exact_avg_inputs=False,
                        bounded_concat_inputs=False, exact_moment_inputs=False, match_scalar_errors=False):
@@ -1946,7 +1965,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
     labels = scan_labels_for_aliases(before, after)
     strategies = (labels, (None, None)) if labels[0] else ((None, None),)
     try:
-        for fold_distinct in ((True,) if before_evaluation else (False, True)):
+        for fold_distinct in _distinct_strategies(before, after, before_evaluation):
             for label_pair in strategies:
                 group_limits = {} if initial_group_limit is not None else None
                 moment_inputs = set() if exact_avg_inputs or exact_moment_inputs else None

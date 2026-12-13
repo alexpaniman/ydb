@@ -8,7 +8,9 @@ be deterministic and total.
 
 from dataclasses import dataclass
 
-from .ir import EmptySource, Expr, Filter, Join, Limit, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort
+from .ir import (
+    Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort,
+)
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import _plain_projection, comparison_input
 from .physical_congruence import (
@@ -95,6 +97,16 @@ def _checked_use(nodes, schemas, site, visible, checked, column):
     return None
 
 
+def _deduplicates(node: PlanNode) -> bool:
+    """A validated key-only group emits each present key exactly once.
+
+    DistinctAll traits only rename keys. A keyless aggregate can create
+    a row on empty input, and a reduction can change when a row is deleted.
+    """
+    return (isinstance(node, Aggregate) and node.phase == "undefined" and bool(node.keys)
+            and (node.distinct_all or not node.aggregates))
+
+
 def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
     """Recognize one scalar call or its checked COUNT/MIN expansion."""
     if snapshot.semantic_mode or snapshot.stage_graph or not _has_only_blocking_limits(snapshot):
@@ -107,10 +119,17 @@ def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
     # copy here reads the very same scalar. Never cross an offset.
     visible = set(plan.output)
     consumers = {key for sub in plan.subplans for key in sub.consumers}
-    while site.id not in consumers and (_plain_projection(site) or isinstance(site, (Sort, Limit))):
-        if isinstance(site, Project):
+    while site.id not in consumers:
+        if _plain_projection(site):
             visible = {c.expression.column for c in site.columns
                        if c.output in visible and c.expression.kind == "column"}
+        elif _deduplicates(site):
+            # Removing duplicates preserves nonemptiness. A visible
+            # scalar key is still read even if only one group survives.
+            if site.distinct_all:
+                visible = {t.input for t in site.aggregates if t.output in visible}
+        elif not isinstance(site, (Sort, Limit)):
+            break
         site = nodes[site.input]
     guards = [(n, c) for n in plan.nodes if isinstance(n, Project)
               for c in n.columns if c.require_at_most_one is not None]
@@ -211,8 +230,11 @@ def two_row_guard_sites(left, right, bound, originals) -> frozenset[tuple[str, s
 
     Keep the two source occurrences producing any two lookup rows, even
     if the values coincide. Delete all other rows, retaining parameters.
-    In a closed scan/filter/project chain those lookup rows survive and
-    no new probe or non-NULL operand can appear. EmptySource is constant.
+    In a closed scan/filter/project chain those lookup rows survive.
+    For a key-only group retain one contributing row per required key.
+    No deletion can introduce a key or change its value, so the same
+    induction works through nested deduplication. No new probe or
+    non-NULL operand can appear. EmptySource is constant.
     Keys, dependencies and upper bounds are preserved by deletion.
 
     The match, successful bags and Uint64 headroom use the original bound.
@@ -222,6 +244,7 @@ def two_row_guard_sites(left, right, bound, originals) -> frozenset[tuple[str, s
     checked = _proved_guards(left, right, bound, originals, require_probe=False)
     for use in checked.values():
         for fragment in (use.lookup, use.probe):
-            if any(not isinstance(node, (EmptySource, Scan, Project, Filter)) for node in fragment.plan.nodes):
+            if any(not isinstance(node, (EmptySource, Scan, Project, Filter)) and not _deduplicates(node)
+                   for node in fragment.plan.nodes):
                 return frozenset()
     return frozenset(checked)

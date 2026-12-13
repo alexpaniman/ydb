@@ -1871,7 +1871,9 @@ equality key. A comparison with a literal can move into the scalar
 input of the product. The verifier follows direct aliases. It rejects
 extra predicates, offsets and streaming or zero limits. A complete sort
 and a positive TopSort read their entire input and keep at least one
-copy on nonempty input. A hidden column cannot establish a returned use.
+copy on nonempty input. Key-only grouping also preserves nonemptiness.
+The verifier follows each visible DISTINCT alias back to its input key.
+A hidden column cannot establish a returned use.
 
 1. Compare the deterministic probe multiplicities and full lookup bags.
    Prove that COUNT includes every row and fits in Uint64. A raw scalar
@@ -1937,12 +1939,18 @@ two rows without any probe having to read the scalar?
    lookup values at the requested bound. Check the original observation,
    any sort and slice, and that COUNT cannot reach 2⁶⁴.
 2. Require a closed, deterministic lookup and probe made only of scans
-   without limits, the constant empty tuple, total maps and filters.
-   Given an unread failure, retain the two source occurrences behind two
-   lookup rows. The values may coincide. Keep the parameters and delete
-   all other rows. Both occurrences survive. The probe can lose rows,
-   but cannot gain a row or change a NULL operand into a present one.
-   Keys, dependencies and the supported input upper bounds still hold.
+   without limits, the constant empty tuple, total maps, filters and
+   key-only groups. Given an unread failure, trace two lookup rows back
+   to source occurrences. For each group, keep one input with that key.
+   The [IR checks](rbo_verifier/ir.py) require DISTINCT aliases to cover
+   the full key and exclude Double and opaque keys. Every retained key
+   survives, including NULL, and deleting rows cannot introduce a key.
+   This argument applies recursively. A later projection can make two
+   groups look identical, so retain both occurrences even if the lookup
+   values coincide. Keep the parameters and delete all other rows.
+   The probe can lose rows, but cannot gain a row or change a NULL
+   operand into a present one. Keys, dependencies and the supported
+   input upper bounds still hold.
 3. [Evaluate](rbo_verifier/verify.py) at most two rows per table, preserving
    smaller caps. Require exactly one matched exclusion per expected site
    and no other exclusion. Only UNSAT proves that every failing count is
@@ -1953,6 +1961,12 @@ from the same table force at least one read. Dropping uniqueness or
 skipping two keys breaks this argument. The
 [controls](native_adapter/tests/test_scalar_demand.py) also change a
 predicate to check that ordinary result differences remain observable.
+
+The [bag comparison](rbo_verifier/logical_congruence.py) can normalize
+MIN over separate duplicate elimination to MIN(DISTINCT value). A
+neighboring COUNT can prevent the same normalization on the other side.
+If the normalized signatures differ, the verifier can also compare the
+original grouping layers. Each attempt must match the complete result.
 
 The [lookup analysis](rbo_verifier/scalar_lookup.py) proposes sufficient
 restrictions from checked groups on both sides. A witness can identify
