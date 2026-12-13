@@ -61,6 +61,21 @@ def source_identity():
     return {"sha256": hashlib.sha256(encoded).hexdigest(), "files": sources}
 
 
+def check_pair(arguments, loader):
+    from functools import partial
+    from rbo_verifier.cli import run
+    from .constant_context import check_files
+    from .contracts import load_assumptions
+    from .inventory import resolve_rewrite
+    from .json_example import subcolumn_example
+    return run([*arguments, "--diagnostic-transformation-pair"],
+               native_loader=partial(loader, allow_native_context=True),
+               native_explicit_loader=partial(loader, allow_native_context=True, explicit_rows=True),
+               native_observation_loader=partial(loader, observation=True),
+               native_rewrite_loader=resolve_rewrite, native_function_example=subcolumn_example,
+               native_context_prover=check_files, native_contract_loader=load_assumptions)
+
+
 def main(arguments=None):
     arguments = list(sys.argv[1:] if arguments is None else arguments)
     if arguments and arguments[0] in INPUT_CHECKS:
@@ -82,18 +97,11 @@ def main(arguments=None):
         return find(arguments[1:], partial(load_for_verification, endpoint=True),
                     logical, compare=compare)
     if arguments[:1] == ["verify"]:
-        from functools import partial
-        from rbo_verifier.cli import main as verify
-        from .constant_context import check_files
-        from .contracts import load_assumptions
-        from .inventory import resolve_rewrite
-        from .json_example import subcolumn_example
-        return verify([*arguments[1:], "--diagnostic-transformation-pair"],
-                      native_loader=partial(load_for_verification, allow_native_context=True),
-                      native_explicit_loader=partial(load_for_verification, allow_native_context=True, explicit_rows=True),
-                      native_observation_loader=partial(load_for_verification, observation=True),
-                      native_rewrite_loader=resolve_rewrite, native_function_example=subcolumn_example,
-                      native_context_prover=check_files, native_contract_loader=load_assumptions)
+        from rbo_verifier.cli import report
+        return report(*check_pair(arguments[1:], load_for_verification))
+    if arguments[:1] == ["verify-corpus"]:
+        from .verify_corpus import main as check
+        return check(arguments[1:])
     if arguments[:1] == ["verify-endpoint"]:
         from functools import partial
         from rbo_verifier.cli import main as verify
@@ -104,6 +112,7 @@ def main(arguments=None):
                       native_function_example=subcolumn_example)
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("verify-corpus", help="check imported native rewrites in a batch")
     commands.add_parser("inventory", help="compare typed expression shapes and operator sites across capture pairs")
     inspect = commands.add_parser("inspect", help="inventory captured structures, without claiming a proof")
     inspect.add_argument("input", type=Path)

@@ -55,10 +55,19 @@ To find what changed between two optimizer builds, use the
 It also runs on saved captures. See the [latest offline results](BENCHMARK_COVERAGE.md#current-offline-results)
 for the two-row coverage, remaining gaps and generated SQL cases.
 
-For a whole rule across many queries, follow the
-[offline rule workflow](offline/README.md#check-a-rule-across-queries).
-It imports adjacent optimizer events, selects by rule or stage and lists
-inconclusive comparisons by cause. The same captures can be used to
+To check a whole rule across queries in one run, use an
+[imported corpus](offline/README.md#prepare-a-rule-corpus-once).
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+"$v/bin/kqp_rbo_verify" --native-corpus "$corpora/subqueries" \
+  --rule 'Push filter into join' --rows 2 --solver "$solver" --workers 8
+```
+
+The [batch command](offline/README.md#quick-batch-check) prints a JSON
+summary and the individual verdicts. For isolated processes, saved receipts
+and a report by cause, use the [offline rule workflow](offline/README.md#check-a-rule-across-queries).
+The same captures can be used to
 [test the verifier with deliberate mistakes](offline/README.md#test-the-verifier-with-deliberate-mistakes).
 See the [UDF contract](native_adapter/README.md#check-a-new-pure-udf)
 when a rewrite transports an unfamiliar scalar function.
