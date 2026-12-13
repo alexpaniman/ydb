@@ -14,6 +14,7 @@ from native_adapter.scalar_demand import find_demand_input
 from native_adapter.scalar_timing import verify_timing
 from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import (
+    NATIVE_UDF_FINGERPRINT_PREFIX,
     Aggregate, AggregateTrait, Column, EmptySource, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection,
     ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table, UnionAll, UnionInput, UniqueKey,
 )
@@ -297,6 +298,44 @@ class ScalarTimingTests(unittest.TestCase):
         self.assertEqual(report["timing"], "producer")
         self.assertEqual(report["witness"]["P"], [])
         self.assertEqual(report["witness"]["A"], [])
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_abstract_projection_cannot_hide_a_scalar_filter_count_change(self):
+        digest = Expr("opaque", (col("p"),), result_type="Int64", nullable=False,
+                      fingerprint=NATIVE_UDF_FINGERPRINT_PREFIX + "test")
+        text = Expr("parameter", parameter="$s", result_type="String", nullable=False)
+        suffix = Expr("literal", result_type="String", nullable=False, value="b")
+        ends = Expr("text_call", (text, suffix), result_type="Bool", nullable=False, fingerprint="EndsWith")
+
+        def project(side, expression, negate=False):
+            *prefix, test = side.plan.nodes
+            if negate:
+                test = replace(test, predicate=Expr("not", (test.predicate,)))
+            result = Project("result", test.id, (Projection("x", expression),), False)
+            return replace(side, plan=replace(side.plan, nodes=(*prefix, test, result), root=result.id, output=("x",)))
+
+        before, after = pair()
+        for expression in (digest, ends):
+            left = project(before, expression)
+            for explicit in (False, True):
+                for negate in (False, True):
+                    with self.subTest(call=expression.kind, explicit=explicit, negate=negate):
+                        right = project(after, expression, negate)
+                        problem = verify.build_transformation_pair_problem(
+                            left, right, 2, observation_snapshot=left, explicit_rows=explicit)
+                        result = verify.solve(problem, SOLVER, 2, 5000)
+                        if not negate:
+                            self.assertEqual(result.status, "UNKNOWN")
+                            self.assertIn("scalar subquery cardinality", result.reason)
+                            continue
+                        self.assertEqual(result.status, "COUNTEREXAMPLE")
+                        self.assertEqual(result.to_json()["witness_method"], "function_independent")
+                        # Two lookup rows can trip the guard. On one row the
+                        # predicates are complementary, even if all outputs collide.
+                        lookup, = result.witness["T"]
+                        probes = result.witness["P"]
+                        matches = sum(row["p"] == lookup["v"] for row in probes)
+                        self.assertNotEqual(matches, len(probes) - matches)
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_ordinary_pair_reports_guard_sites_without_claiming_an_error(self):
