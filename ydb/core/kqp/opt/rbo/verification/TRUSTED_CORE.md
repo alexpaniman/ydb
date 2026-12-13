@@ -2827,6 +2827,13 @@ group, UNION ALL row or NULL-extended outer join row. Following true join
 equalities and unique keys then bounds how many copies of that row can
 contribute to a subsequent SUM. A self-join accounts for each occurrence.
 
+For an outer join without lifted filters, each side's total absolute
+contribution is at most its input bound times the larger of one and
+the opposite row count. The one accounts for a possible unmatched row.
+The other side of a padded row contributes NULL. EXCLUSION has no matched
+pairs, so it never repeats an input. An input bound that depends on a
+lifted predicate cannot be applied to the unfiltered join factor.
+
 With finite inputs, an absolute sum of exactly $10^{35}$ in scaled units
 also gives an order-independent Decimal SUM. If a partial sum reaches this
 limit in either sign, it has consumed all the nonzero inputs. The signed

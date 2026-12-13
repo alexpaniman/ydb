@@ -1420,12 +1420,20 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 lifted = (projected_predicates(moved, {v: projected[n] for n, v in preserved_columns.items()})
                           if moved else frozenset())
                 rows = _Rows(frozenset((join,)), lifted, projected, bound)
-                for side in (left, right):
+                for side, source_id, other_max in ((left, node.left, rmax), (right, node.right, lmax)):
+                    # A row supplies its value to each match or to a
+                    # single unmatched row. Padding on the other side
+                    # supplies NULL. EXCLUSION only emits unmatched rows.
+                    copies = 1 if node.kind == "exclusion" else max(1, other_max)
                     for name, value in side.columns.items():
                         if value in finite_decimals:
                             finite_decimals.add(projected[name])
                         if value in finite_bounds:
                             finite_bounds[projected[name]] = finite_bounds[value]
+                            # The join factor must keep a valid bound even
+                            # before a lifted preserved-side filter runs.
+                            if not moved and (total := finite_sum_bound(side, source_id, name)) is not None:
+                                finite_totals[join, projected[name]] = copies * total
                 # Each produced row fixes all its columns, including NULL extensions.
                 # Later joins to unique dimension keys can use those values without
                 # assuming that any key of either input survives the outer join.
