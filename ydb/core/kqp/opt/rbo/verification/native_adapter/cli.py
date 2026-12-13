@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from .archive import AdapterError, MAX_BYTES, load_archive, require
+from .archive import AdapterError, archive_digest, load_archive, require
 from .lower import Lowerer, SCOPE, lower
 
 
@@ -59,13 +59,6 @@ def source_identity():
             sources[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     encoded = json.dumps(sources, sort_keys=True, separators=(",", ":")).encode()
     return {"sha256": hashlib.sha256(encoded).hexdigest(), "files": sources}
-
-
-def archive_digest(path):
-    with path.open("rb") as source:
-        data = source.read(MAX_BYTES + 1)
-    require(len(data) <= MAX_BYTES, "archive byte budget exceeded")
-    return hashlib.sha256(data).hexdigest()
 
 
 def main(arguments=None):

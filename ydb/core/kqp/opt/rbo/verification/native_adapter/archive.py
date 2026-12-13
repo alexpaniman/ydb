@@ -102,14 +102,23 @@ def _json_object(pairs):
     return result
 
 
-def load_json_artifact(path):
+def _read_bytes(path):
     path = Path(path)
     require(path.is_file() and not path.is_symlink(), "archive must be a regular file")
     require(path.stat().st_size <= MAX_BYTES, "archive byte budget exceeded")
+    with path.open("rb") as source:
+        data = source.read(MAX_BYTES + 1)
+    require(len(data) <= MAX_BYTES, "archive byte budget exceeded")
+    return data
+
+
+def archive_digest(path):
+    return hashlib.sha256(_read_bytes(path)).hexdigest()
+
+
+def load_json_artifact(path):
+    data = _read_bytes(path)
     try:
-        with path.open("rb") as source:
-            data = source.read(MAX_BYTES + 1)
-        require(len(data) <= MAX_BYTES, "archive byte budget exceeded")
         raw = json.loads(data, object_pairs_hook=_json_object,
                          parse_constant=lambda value: (_ for _ in ()).throw(AdapterError(f"invalid JSON constant: {value}")))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
