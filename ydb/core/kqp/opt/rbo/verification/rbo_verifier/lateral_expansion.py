@@ -336,14 +336,14 @@ def ordered_scalar_lookup(validated, sub, consumer, selection):
     return expand_parameter_lookup(snapshot, nodes, steps)
 
 
-def expand_parameter_lookup(snapshot, nodes, steps):
+def expand_parameter_lookup(snapshot, nodes, steps, *, row_bound=None):
     """Require the full domain and lateral body to validate and expand together."""
     nodes.update((n.id, n) for n in steps)
     try:
         form = ValidatedPlan(subquery_form(snapshot, nodes, _plan_descendants(nodes, snapshot.plan.root), ()))
     except SnapshotError:
         return None
-    expanded = expand_lateral_joins(form)
+    expanded = expand_lateral_joins(form, row_bound=row_bound)
     if any(isinstance(n, LateralApply) for n in expanded.snapshot.plan.nodes):
         return None
     return expanded

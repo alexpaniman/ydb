@@ -1389,7 +1389,7 @@ def _inner_key_filter(validated, nodes, apply, attach, selected, fresh):
     return expand_parameter_lookup(validated.snapshot, nodes, (*steps, result, replace(attach, keys=match), selected))
 
 
-def bound_boolean_filters(validated):
+def bound_boolean_filters(validated, *, row_bound=None):
     """Share a repeatable IN or EXISTS body used as a positive filter conjunct."""
     snapshot = validated.snapshot
     plan = snapshot.plan
@@ -1434,7 +1434,7 @@ def bound_boolean_filters(validated):
     attach = Join(fresh("attach"), consumer.input, apply.id, "left_semi", match + member, _TRUE)
     selected = replace(consumer, input=attach.id, predicate=_and(terms))
     steps = (params, domain, apply, attach, selected)
-    expanded = expand_parameter_lookup(snapshot, nodes.copy(), steps)
+    expanded = expand_parameter_lookup(snapshot, nodes.copy(), steps, row_bound=row_bound)
     if expanded is not None:
         yield expanded
     keyed = _inner_key_filter(validated, nodes, apply, attach, selected, fresh)
@@ -1445,14 +1445,30 @@ def bound_boolean_filters(validated):
 def singleton_scalar_lookups(validated, row_bound):
     """Scalarize a row-valued lookup only after bounding its true rows per tuple."""
     snapshot = validated.snapshot
-    if snapshot.stage_graph or snapshot.semantic_mode or len(snapshot.plan.subplans) != 1:
+    calls = snapshot.plan.subplans
+    if snapshot.stage_graph or snapshot.semantic_mode or len(calls) not in (1, 2):
         return
-    sub, = snapshot.plan.subplans
+    if len(calls) == 1:
+        yield from _singleton_forms(validated, calls[0], row_bound)
+        return
+    # A nested scalar must be total even on keys that the enclosing
+    # Boolean call never requests. Only then can we share its result.
+    for sub, enclosing in (calls, calls[::-1]):
+        if (isinstance(sub, ScalarSubplan) and isinstance(enclosing, (InSubplan, ExistsSubplan))
+                and enclosing.bound_body and len(sub.consumers) == 1
+                and sub.consumers[0] in _plan_descendants(snapshot.plan.node_map(), enclosing.root)):
+            for form in _singleton_forms(validated, sub, row_bound, enclosing=enclosing):
+                yield from bound_boolean_filters(form, row_bound=row_bound)
+
+
+def _singleton_forms(validated, sub, row_bound, *, enclosing=None):
+    snapshot = validated.snapshot
     if not isinstance(sub, ScalarSubplan) or not sub.dependencies or len(sub.consumers) != 1:
         return
     nodes, schemas = snapshot.plan.node_map(), validated.schemas
     consumer = nodes[sub.consumers[0]]
-    if not bag_observed_nodes(validated, nodes).get(consumer.id) or not bag_consumer(consumer):
+    roots = (enclosing.root,) if enclosing else ()
+    if not bag_observed_nodes(validated, nodes, bag_roots=roots).get(consumer.id) or not bag_consumer(consumer):
         return
     outer = consumer.input
     parameters = sub.dependencies
@@ -1462,6 +1478,8 @@ def singleton_scalar_lookups(validated, row_bound):
     current = nodes[sub.root]
     selection = None
     if isinstance(current, Limit):
+        if enclosing:
+            return
         selection = repeatable_ordered_slice(validated, sub, nodes)
         if selection is None or selection.limit.count.value != 1:
             return
@@ -1488,7 +1506,7 @@ def singleton_scalar_lookups(validated, row_bound):
     direct = tuple(_inner_group_key(where.predicate, local, schemas[inner.id], schemas[outer][k].type)
                    for k, local in zip(parameters, local_columns))
     # The outer-domain form of an ordered slice was already tried above.
-    for use_domain in ((False,) if selection is not None else (False, True)):
+    for use_domain in ((False,) if selection is not None or enclosing else (False, True)):
         fresh = fresh_names(validated)
         keys = tuple(fresh("key") for _ in parameters)
         source, supplied, steps = inner.id, direct, []
@@ -1516,11 +1534,21 @@ def singleton_scalar_lookups(validated, row_bound):
         attach = Join(fresh("lookup"), outer, group.id, "left", match, _TRUE)
         steps.extend((group, attach, replace(consumer, input=attach.id)))
         candidate = nodes | {n.id: n for n in steps}
+        keep = _plan_descendants(candidate, snapshot.plan.root)
+        if enclosing:
+            keep |= _plan_descendants(candidate, enclosing.root)
         try:
-            form = ValidatedPlan(subquery_form(snapshot, candidate, _plan_descendants(candidate, snapshot.plan.root), ()))
+            form = ValidatedPlan(subquery_form(snapshot, candidate, keep, (enclosing,) if enclosing else ()))
+            producer = form
+            if enclosing:
+                # Check the independent inner bag without assuming any
+                # correlation predicates from the surrounding invocation.
+                body = subquery_form(snapshot, candidate, _plan_descendants(candidate, values), ())
+                plan = replace(body.plan, root=values, output=(*keys, output.column))
+                producer = ValidatedPlan(replace(body, plan=plan, unordered_result=True))
         except SnapshotError:
             continue
-        maximum = input_cardinality_bound(form.snapshot, values, row_bound, form.schemas, group_columns=keys)
+        maximum = input_cardinality_bound(producer.snapshot, values, row_bound, producer.schemas, group_columns=keys)
         # The cardinality walk checks Uint64 capacity before we rely on
         # ROW_NUMBER selecting at most one position in this partition.
         if maximum is not None and (maximum <= 1 or selection is not None and singleton_numbered_group(group, candidate)):

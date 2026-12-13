@@ -3514,6 +3514,40 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.check_bound_filter(initial, after, bad, valid_rows=1)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_nested_scalar_inside_membership_requires_one_value_per_key(self):
+        source = parse_snapshot(_bound_boolean_snapshot("in"))
+        member, = source.plan.subplans
+        outer, project, inner, bound, where = source.plan.nodes
+        root = Filter(project.id, project.input, Expr("column", column=member.binding))
+        items = replace(source.tables[1], name="Items", unique_keys=(UniqueKey(("k",), True),))
+        scan = Scan("items", items.name, (ScanColumn("k", "item.k"), ScanColumn("v", "item.v")), None, None)
+        parameter = OuterBind("param", scan.id, "inner.k", "Int64", True, "key")
+
+        def col(name):
+            return Expr("column", column=name)
+
+        lookup = Filter("value", parameter.id, Expr("eq", (col("item.k"), col("key"))))
+        scalar = ScalarSubplan("price", lookup.id, SubplanOutput("item.v", "Int64", True), (where.id,), ("inner.k",))
+        comparison = Expr("gte", (col("inner.v"), col(scalar.binding)))
+        both = replace(where, predicate=Expr("and", (where.predicate, comparison)))
+        plan = replace(source.plan, nodes=(outer, root, inner, bound, both, scan, parameter, lookup),
+                       subplans=(scalar, member), output=("outer.k",))
+        before = replace(source, tables=(*source.tables, items), plan=plan)
+        initial = ValidatedPlan(before)
+        form, = singleton_scalar_lookups(initial, 10**18)
+        after = form.snapshot
+        changed = tuple(replace(n, predicate=replace(n.predicate, value=False)) if isinstance(n, Join) and n.kind == "left" else n
+                        for n in after.plan.nodes)
+        bad = replace(after, plan=replace(after.plan, nodes=changed))
+        self.check_bound_filter(initial, after, bad)
+
+        # Two matches can fail the original scalar. MIN alone would erase
+        # that error, even if some outer invocations never reach the lookup.
+        no_key = replace(before, tables=(*source.tables, replace(items, unique_keys=())))
+        self.assertFalse(list(singleton_scalar_lookups(ValidatedPlan(no_key), 2)))
+        self.assertTrue(list(singleton_scalar_lookups(ValidatedPlan(no_key), 1)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_scalar_lookup_matches_each_correlated_invocation(self):
         def verdict(before, after):
             problem = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
