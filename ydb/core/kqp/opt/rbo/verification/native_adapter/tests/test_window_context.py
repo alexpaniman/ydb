@@ -13,7 +13,7 @@ from native_adapter import AdapterError, NativeArchive
 from native_adapter.cli import main
 from native_adapter.lower import Lowerer, lower
 from native_adapter.window_context import read_program
-from rbo_verifier.ir import SnapshotError, parse_snapshot
+from rbo_verifier.ir import Snapshot, SnapshotError, parse_snapshot
 from rbo_verifier.verify import (
     VerificationError, build_transformation_pair_problem, native_context_requirement, solve,
 )
@@ -350,6 +350,44 @@ class AssignedWindowTest(unittest.TestCase):
 
 
 class ExplicitWindowTest(unittest.TestCase):
+    def test_integer_abs_order_retains_large_bound_rank_proof(self):
+        def ranking(absolute):
+            f = Fixture(nullable=True)
+            f.raw = f.drop_filter()
+            f.expressions = f.raw["expressions"]
+            f.raw["registry"].append({"id": "3", "alias_hex": "", "column_hex": hx("number")})
+            dtype = data_type("Int32", True)
+
+            def sort_key(row):
+                x = f.member(row, "1")
+                return f.call("Abs", [x], dtype) if absolute else x
+
+            expr = f.lambda_(sort_key, dtype)
+            f.scope["2"] = f.scope["1"]
+            f.wrap("Map", f.scope, {"need_to_push": False, "definitions": [{"output": "2", "expression": expr}]})
+            f.scope["3"] = ("Uint64", False)
+            f.wrap("Window", f.scope, {
+                "frame": {"type": "Range", "begin": "UnboundedPreceding", "begin_value": 0,
+                          "end": "CurrentRow", "end_value": 0},
+                "order": [{"column": c, "ascending": True, "nulls_first": True} for c in ("2", "0")],
+                "partition": [],
+                "functions": [{"kind": "Native", "function": "rownumber", "output": "3", "arguments": []}],
+            })
+            f.raw["operators"][0]["fields"]["columns"][1]["id"] = "3"
+            return f.raw
+
+        original = ranking(True)
+        changed = copy.deepcopy(original)
+        changed["operators"][-1]["type"] = None
+        left, right = (Lowerer(plan).run(parsed=True) for plan in (original, changed))
+        proof = build_transformation_pair_problem(left, right, 10**18, observation_snapshot=left)
+        self.assertEqual(proof.proof_method, "logical_bag_congruence")
+        signed = Lowerer(ranking(False)).run(parsed=True)
+        self.assertIsNone(build_transformation_pair_problem(
+            left, signed, 10**18, observation_snapshot=left, structural_only=True))
+        if SOLVER:
+            self.assertEqual(self.compare(original, ranking(False))[1].status, "COUNTEREXAMPLE")
+
     @staticmethod
     def lower(raw):
         return Lowerer(raw, explicit_rows=True).run(parsed=True, allow_native_context=True)
@@ -405,8 +443,63 @@ class ExplicitWindowTest(unittest.TestCase):
                 after["operators"][-2]["fields"]["frame"]["begin_value"] = 0
                 self.assertEqual(self.compare(before, after)[1].status, "COUNTEREXAMPLE")
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_moving_sum_detects_changed_extent_and_numeric_gaps(self):
+        before = pipeline()
+        before["catalog"]["tables"][0]["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
+        self.assertEqual(self.compare(before, before)[1].status, "VERIFIED_BOUNDED")
+        for change in ({"begin_value": 0}, {"type": "Range"}, {"end": "Preceding", "end_value": 1}):
+            with self.subTest(change=change):
+                after = copy.deepcopy(before)
+                after["operators"][-2]["fields"]["frame"].update(change)
+                self.assertEqual(self.compare(before, after)[1].status, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_moving_average_checks_rounding_on_selected_inputs(self):
+        raw, _ = partition_pair(function="avg")
+        raw["operators"][-2]["fields"]["frame"].update(begin="Preceding", begin_value=2, end="CurrentRow")
+        raw["catalog"]["tables"][0]["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
+        self.assertEqual(self.compare(raw, raw)[1].status, "VERIFIED_BOUNDED")
+        _, result = self.compare(raw, raw, 3)
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertIn("may round differently", result.reason)
+        limited = self.compare(raw, raw, 3, integer_ranges=["T.x=-7..7"])[1]
+        self.assertEqual(limited.status, "VERIFIED_BOUNDED")
+        raw["operators"][-2]["fields"]["frame"]["begin_value"] = 1
+        self.assertEqual(self.compare(raw, raw, 3)[1].status, "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_double_range_current_row_uses_peer_groups(self):
+        raw = pipeline()
+        table = raw["catalog"]["tables"][0]
+        table["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
+        table["columns"][2]["type"] = "Double"
+        for node in raw["operators"][1:]:
+            for field in node["type"]["item"]["items"]:
+                if field["name_hex"] == hx("3"):
+                    field["type"] = data_type("Double", True)
+        fields = raw["operators"][-2]["fields"]
+        fields["partition"] = []
+        fields["order"][0]["column"] = "3"
+        fields["frame"].update(type="Range", begin="CurrentRow", begin_value=0, end="CurrentRow")
+        self.assertEqual(self.compare(raw, raw)[1].status, "VERIFIED_BOUNDED")
+        other = copy.deepcopy(raw)
+        other["operators"][-2]["fields"]["frame"]["begin"] = "UnboundedPreceding"
+        _, verdict = self.compare(raw, other)
+        self.assertEqual(verdict.status, "UNKNOWN")
+        self.assertIn("binary64", verdict.reason)
+
+    def test_join_assignment_needs_unique_positions_only_for_rows(self):
+        raw = count_pipeline()
+        fields = raw["operators"][-2]["fields"]
+        fields["order"][0]["column"] = "1"
+        self.assertIn("unreviewed evaluation", native_context_requirement(self.lower(raw), 2))
+        fields["frame"]["type"] = "Range"
+        self.assertIsInstance(self.lower(raw), Snapshot)
+
     def test_reject_unmodeled_count_frames(self):
-        for changes in ({"begin_value": -1}, {"end": "Preceding"}, {"begin_value": 1 << 63}, {"type": "Groups"}):
+        for changes in ({"begin_value": -1}, {"end": "Preceding", "end_value": 2}, {"begin_value": 1 << 63},
+                        {"type": "Range", "begin_value": 1 << 31}, {"type": "Groups"}):
             with self.subTest(changes=changes):
                 raw = count_pipeline(assigned=False)
                 raw["operators"][-2]["fields"]["frame"].update(changes)
@@ -416,7 +509,7 @@ class ExplicitWindowTest(unittest.TestCase):
         fields = raw["operators"][-2]["fields"]
         fields["frame"]["type"] = "Range"
         fields["order"].append(dict(fields["order"][0], column="1"))
-        with self.assertRaisesRegex((AdapterError, SnapshotError), "single integer order key"):
+        with self.assertRaisesRegex((AdapterError, SnapshotError), "single integer or Double order key"):
             self.lower(raw)
 
 

@@ -1,10 +1,10 @@
 """Task-local window values for admitted partitions and unstable sort choices.
 
 Callers validate the window shape, admit construction bounds, and allocate
-constrained ordinals only for ROWS frames. ANSI Rank and whole-partition
-SUM/AVG/COUNT are independent of peer order. These kernels consume aligned values,
-row presence, and (where needed) ordinals;
-they neither choose task routing nor publish an observable output sequence.
+constrained ordinals for ROWS frames and ROW_NUMBER. Rank, dense rank and
+RANGE membership are independent of peer order. These kernels consume aligned
+values, row presence and positions. They neither choose task routing nor
+publish an observable output sequence.
 """
 
 from __future__ import annotations
@@ -12,10 +12,10 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Callable, TypeVar
 
-from . import aggregate, decimal, smt
-from .ir import AggregateTrait, CountFrame, INTEGRAL_DOUBLE_AVERAGE_STATE
+from . import aggregate, decimal, floating, smt
+from .ir import AggregateTrait, AverageStateType, INTEGRAL_DOUBLE_AVERAGE_STATE, WindowFrame
 from .scalar import Value
-from .types import INTEGER_TYPES
+from .types import DOUBLE, INTEGER_TYPES
 
 
 ValueComparison = Callable[[Value, Value], smt.Term]
@@ -53,41 +53,91 @@ def rank_values(
     return tuple(result)
 
 
-def frame_counts(
-    frame: CountFrame,
+def first_peers(
     present: tuple[smt.Term, ...],
-    arguments: tuple[Value, ...],
+    keys: tuple[tuple[Value, ...], ...],
+    partitions: tuple[tuple[Value, ...], ...],
+    not_distinct: ValueComparison,
+) -> tuple[smt.Term, ...]:
+    """Choose one live slot per partition and peer key for DENSE_RANK."""
+    groups = tuple(partition + key for partition, key in zip(partitions, keys))
+    return tuple(
+        smt.and_(active, smt.not_(smt.or_(*(
+            smt.and_(present[j], *(not_distinct(a, b) for a, b in zip(group, groups[j])))
+            for j in range(i)
+        ))))
+        for i, (active, group) in enumerate(zip(present, groups))
+    )
+
+
+def frame_members(
+    frame: WindowFrame,
+    present: tuple[smt.Term, ...],
     partitions: tuple[tuple[Value, ...], ...],
     positions: tuple[Value, ...],
     not_distinct: ValueComparison,
     *,
     ascending: bool = True,
     nulls_first: bool = True,
-) -> tuple[Value, ...]:
-    """ROWS uses consecutive partition positions. RANGE uses integer sort keys."""
-    def inside(center, other):
-        # MiniKQL widens both operands before applying a RANGE offset.
-        # Mathematical integers also preserve differences at the type limits.
-        delta = smt.sub(other.value, center.value) if ascending else smt.sub(center.value, other.value)
-        lower = smt.TRUE if frame.preceding is None else smt.not_(smt.lt(delta, smt.int_value(-frame.preceding)))
-        upper = smt.TRUE if frame.following is None else smt.not_(smt.lt(smt.int_value(frame.following), delta))
-        # NULLs are peers. A mixed pair spans an unbounded end only.
-        before, after = (other, center) if nulls_first else (center, other)
+    binary64: floating.Kernel | None = None,
+) -> tuple[tuple[smt.Term, ...], ...]:
+    """Select all frames once, before inspecting any aggregate argument.
+
+    ROWS uses consecutive positions. RANGE with offsets uses the numeric
+    order key. Without offsets, peer ranks preserve every needed comparison.
+    """
+    def peer_block(center, other, first, ordinary):
+        # MiniKQL treats two NULLs (or two NaNs) as peers even if
+        # the numeric interval skips zero. A mixed pair needs an unbounded end.
+        before, after = (other, center) if first else (center, other)
         return smt.or_(
-            smt.and_(other.is_null, center.is_null),
-            before.is_null if frame.preceding is None else smt.FALSE,
-            after.is_null if frame.following is None else smt.FALSE,
-            smt.and_(smt.not_(other.is_null), smt.not_(center.is_null), lower, upper),
+            smt.and_(other, center),
+            before if frame.start is None else smt.FALSE,
+            after if frame.end is None else smt.FALSE,
+            smt.and_(smt.not_(other), smt.not_(center), ordinary),
         )
 
-    return tuple(
-        aggregate.count(tuple(
-            smt.and_(active, smt.not_(value.is_null), inside(center, position),
+    def select(center: Value, partition: tuple[Value, ...]) -> tuple[smt.Term, ...]:
+        if center.type == DOUBLE:
+            # Compare to the rounded boundary, never to a rounded difference.
+            assert binary64 is not None
+            x = floating.Binary64(center.value)
+
+            def bound(offset: int | None) -> floating.Binary64 | None:
+                if offset is None:
+                    return None
+                if offset == 0:
+                    return x
+                step = binary64.from_integer(smt.int_value(abs(offset)), "Int32")
+                shift = binary64.add if (offset > 0) == ascending else binary64.sub
+                return shift(x, step)
+
+            # One conversion and addition per nonzero endpoint per center.
+            low, high = (bound(frame.start), bound(frame.end)) if ascending else (bound(frame.end), bound(frame.start))
+
+            def inside(other):
+                y = floating.Binary64(other.value)
+                ordinary = smt.and_(
+                    smt.TRUE if low is None else smt.not_(floating.less(y, low)),
+                    smt.TRUE if high is None else smt.not_(floating.less(high, y)),
+                )
+                return peer_block(floating.is_nan(x), floating.is_nan(y), not ascending, ordinary)
+        else:
+            # MiniKQL widens integers before applying offsets. Mathematical
+            # integers preserve the difference even at opposite type limits.
+            def inside(other):
+                delta = smt.sub(other.value, center.value) if ascending else smt.sub(center.value, other.value)
+                lower = smt.TRUE if frame.start is None else smt.not_(smt.lt(delta, smt.int_value(frame.start)))
+                upper = smt.TRUE if frame.end is None else smt.not_(smt.lt(smt.int_value(frame.end), delta))
+                return smt.and_(lower, upper)
+
+        return tuple(
+            smt.and_(active, peer_block(center.is_null, position.is_null, nulls_first, inside(position)),
                      *(not_distinct(a, b) for a, b in zip(partition, keys)))
-            for active, value, position, keys in zip(present, arguments, positions, partitions)
-        ))
-        for center, partition in zip(positions, partitions)
-    )
+            for active, position, keys in zip(present, positions, partitions)
+        )
+
+    return tuple(select(center, partition) for center, partition in zip(positions, partitions))
 
 
 def whole_partition(
@@ -103,53 +153,35 @@ def whole_partition(
 ) -> Value:
     """Reduce present, non-NULL inputs in the candidate's complete partition."""
 
-    guarded_values = tuple(
-        (
-            smt.and_(
-                row_present,
-                *(
-                    not_distinct(candidate, key)
-                    for candidate, key in zip(candidate_partition, partition)
-                ),
-                smt.not_(value.is_null),
-            ),
-            value,
-        )
-        for value, row_present, partition in zip(values, present, partitions)
+    members = tuple(
+        smt.and_(active, *(not_distinct(a, b) for a, b in zip(candidate_partition, partition)))
+        for active, partition in zip(present, partitions)
     )
-    if kind == "window_count":
-        return aggregate.count(tuple(guard for guard, _ in guarded_values))
-    if output_type == "Interval" or values[0].type in INTEGER_TYPES:
-        # Select the partition directly for this occurrence, without a
-        # grouped relation or a join. Use the same typed reduction as GROUP BY.
-        state = None
-        if kind == "window_avg":
+    return reduce_frame(kind.removeprefix("window_"), output_type, output_nullable,
+                        values, members, integral_average)
+
+
+def reduce_frame(
+    function: str,
+    output_type: str,
+    output_nullable: bool,
+    values: tuple[Value, ...],
+    members: tuple[smt.Term, ...],
+    integral_average: aggregate.IntegralAverage,
+) -> Value:
+    """Apply the GROUP BY reduction to one selected frame, including an empty one."""
+    guards = tuple(smt.and_(selected, smt.not_(v.is_null)) for selected, v in zip(members, values))
+    state = None
+    if function == "avg":
+        if values[0].type in INTEGER_TYPES:
             state = replace(INTEGRAL_DOUBLE_AVERAGE_STATE, source_type=values[0].type, nullable=output_nullable)
-        trait = AggregateTrait("argument", kind.removeprefix("window_"), "result", output_type, output_nullable,
-                               distinct=False, unwrap=False, state=state)
-        return aggregate.reduce(trait, "undefined", values, tuple(g for g, _ in guarded_values),
-                                integral_average=integral_average)
-    if kind == "window_sum":
-        return aggregate.decimal_sum(
-            guarded_values, output_type, output_nullable, "Decimal window sum",
-        )
-    assert kind == "window_avg"
-    accumulator = decimal.sum_type(output_type)
-    assert accumulator is not None
-    return aggregate.finish_decimal_average(
-        tuple((guard, value.value) for guard, value in guarded_values),
-        tuple(smt.ite(guard, smt.ONE, smt.ZERO) for guard, _value in guarded_values),
-        sum_type=accumulator,
-        count_type="Uint64",
-        output_type=output_type,
-        output_nullable=output_nullable,
-        finite_abs_bound=sum(
-            aggregate.decimal_finite_abs_bound(value) for _guard, value in guarded_values
-        ),
-        count_bound=len(guarded_values),
-        carry_state=False,
-        operation="Decimal window avg",
-    )
+        else:
+            accumulator = decimal.sum_type(output_type)
+            assert accumulator is not None
+            state = AverageStateType(accumulator, "Uint64", output_nullable)
+    trait = AggregateTrait("argument", function, "result", output_type, output_nullable,
+                           distinct=False, unwrap=False, state=state)
+    return aggregate.reduce(trait, "undefined", values, guards, integral_average=integral_average)
 
 
 def rows_prefix_values(

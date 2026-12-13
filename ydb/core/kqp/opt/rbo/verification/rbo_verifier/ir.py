@@ -76,13 +76,13 @@ WINDOW_RANK_FRAME = "rows_unbounded_preceding_current_row"
 MAX_WINDOW_RANKS_PER_PROJECT = 2
 MAX_WINDOW_RANKS_PER_SNAPSHOT = 6
 MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT = 3
-WINDOW_RANKING_KINDS = frozenset({"window_rank", "window_row_number"})
-WINDOW_FRAME_COUNTS = frozenset({"window_rows_count", "window_range_count"})
-WINDOW_ORDERED_KINDS = WINDOW_RANKING_KINDS | WINDOW_FRAME_COUNTS
+WINDOW_RANKING_KINDS = frozenset({"window_rank", "window_dense_rank", "window_row_number"})
+WINDOW_FRAME_KINDS = frozenset("window_frame_" + name for name in ("count", "min", "max", "sum", "avg"))
+WINDOW_ORDERED_KINDS = WINDOW_RANKING_KINDS | WINDOW_FRAME_KINDS
 WINDOW_ROWS_KINDS = frozenset({"window_rows_sum", "window_rows_max"})
 WINDOW_PARTITION_KINDS = frozenset({"window_sum", "window_avg", "window_count", "window_min", "window_max"})
 WINDOW_KINDS = WINDOW_ORDERED_KINDS | WINDOW_ROWS_KINDS | WINDOW_PARTITION_KINDS
-WINDOW_PEER_ORDER_KINDS = WINDOW_ROWS_KINDS | {"window_row_number", "window_rows_count"}
+WINDOW_PEER_ORDER_KINDS = WINDOW_ROWS_KINDS | {"window_row_number"}
 WINDOW_ROWS_PARTITION_TYPE = "Int64"
 WINDOW_ROWS_ORDER_TYPE = DATE
 Q51_PRICE_TYPE = "Decimal(7,2)"
@@ -175,11 +175,32 @@ class UniqueKey:
 
 
 @dataclass(frozen=True, slots=True)
-class CountFrame:
-    """Inclusive bounds around the current row. None means unbounded."""
+class WindowFrame:
+    """Inclusive offsets in ORDER BY direction. Negative means preceding."""
 
-    preceding: int | None
-    following: int | None
+    unit: str
+    start: int | None
+    end: int | None
+
+    def valid(self) -> bool:
+        # The physical builder emits Int32 distances for finite RANGE
+        # bounds and unsigned row counts for ROWS.
+        limit = 1 << (31 if self.unit == "range" else 63)
+        return (self.unit in ("rows", "range")
+                and all(n is None or type(n) is int and abs(n) < limit for n in (self.start, self.end))
+                and (self.start is None or self.end is None or self.start <= self.end))
+
+    @property
+    def uses_key_distance(self) -> bool:
+        return self.unit == "range" and (self.start not in (0, None) or self.end not in (0, None))
+
+    def result_type(self, function: str, dtype: str, nullable: bool) -> tuple[str, bool] | None:
+        # A frame excluding its center can be empty even on required inputs.
+        empty = (self.start or 0) > 0 or (self.end or 0) < 0
+        result = partition_reduction_type(function, dtype, nullable, explicit_frame=True)
+        if result is None or function == "count":
+            return result
+        return result[0], result[1] or empty
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,7 +224,7 @@ class Expr:
     window_name: str | None = None
     execution_order: int | None = None
     order_by: tuple[SortOrder, ...] | None = None
-    window_frame: str | CountFrame | None = None
+    window_frame: str | WindowFrame | None = None
     parameter: str | None = None
     parameter_type: str | None = None
     ansi: bool | None = None
@@ -1003,8 +1024,9 @@ def _parse_expr(
             window_frame=frame,
         )
 
-    if kind in WINDOW_ORDERED_KINDS:
-        counted = kind in WINDOW_FRAME_COUNTS
+    legacy_count = kind in {"window_rows_count", "window_range_count"}
+    if kind in WINDOW_ORDERED_KINDS or legacy_count:
+        framed = kind in WINDOW_FRAME_KINDS or legacy_count
         _keys(
             obj,
             {
@@ -1016,7 +1038,7 @@ def _parse_expr(
                 "frame",
                 "type",
                 "nullable",
-            } | ({"input"} if counted else set()),
+            } | ({"input"} if framed else set()),
             path,
         )
         window_name = _string(obj["window_name"], f"{path}.window_name")
@@ -1033,32 +1055,41 @@ def _parse_expr(
         order_by = () if obj["order_by"] == [] else _parse_sort_order(obj["order_by"], f"{path}.order_by")
         if (
             len(order_by) > 2
-            or any(item.comparison is not None for item in order_by)
+            or any(item.comparison is not None for item in order_by) and not framed
         ):
             _fail(
                 f"{path}.order_by",
                 f"{kind} requires at most two untagged direct order keys",
             )
-        if counted:
+        if legacy_count:
             extent = _object(obj["frame"], f"{path}.frame")
             _keys(extent, {"preceding", "following"}, f"{path}.frame")
             for name, distance in extent.items():
                 if distance is not None:
                     _index(distance, f"{path}.frame.{name}")
-            frame = CountFrame(extent["preceding"], extent["following"])
+            start = extent["preceding"]
+            frame = WindowFrame("rows" if kind == "window_rows_count" else "range",
+                                None if start is None else -start, extent["following"])
+            kind = "window_frame_count"
+        elif framed:
+            extent = _object(obj["frame"], f"{path}.frame")
+            _keys(extent, {"unit", "start", "end"}, f"{path}.frame")
+            frame = WindowFrame(extent["unit"], extent["start"], extent["end"])
+            if not frame.valid():
+                _fail(path, "expected an ordered frame with ROWS offsets below 2^63 or RANGE offsets below 2^31")
         else:
             frame = _string(obj["frame"], f"{path}.frame")
             if frame != WINDOW_RANK_FRAME:
                 _fail(f"{path}.frame", f"{kind} frame must be {WINDOW_RANK_FRAME!r}")
         result_type = _scalar_type(obj["type"], f"{path}.type")
         nullable = _bool(obj["nullable"], f"{path}.nullable")
-        if result_type != WINDOW_RANK_RESULT_TYPE or nullable:
+        if not framed and (result_type != WINDOW_RANK_RESULT_TYPE or nullable):
             _fail(path, f"{kind} result must be non-null Uint64")
         return Expr(
             kind=kind,
             result_type=result_type,
             nullable=nullable,
-            window_input=_string(obj["input"], f"{path}.input") if counted else None,
+            window_input=_string(obj["input"], f"{path}.input") if framed else None,
             partition_by=partition_by,
             window_name=window_name,
             execution_order=_index(
@@ -1139,6 +1170,12 @@ def _parse_expr(
             result_type=_scalar_type(obj["type"], f"{path}.type"),
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
+
+    if kind == "integer_abs":
+        _keys(obj, {"kind", "arg", "type", "nullable"}, path)
+        return Expr(kind=kind, args=(parse_child(obj["arg"], f"{path}.arg"),),
+                    result_type=_scalar_type(obj["type"], f"{path}.type"),
+                    nullable=_bool(obj["nullable"], f"{path}.nullable"))
 
     if kind == "decimal_abs":
         _keys(obj, {"kind", "arg", "type", "nullable"}, path)
@@ -2255,28 +2292,27 @@ def _infer_expr(
         return ValueType(WHOLE_PARTITION_DECIMAL_SUM_TYPE, True)
 
     if expr.kind in WINDOW_ORDERED_KINDS:
-        if expr.kind in WINDOW_FRAME_COUNTS:
+        if expr.kind in WINDOW_FRAME_KINDS:
             frame = expr.window_frame
-            if not isinstance(frame, CountFrame) or any(
-                n is not None and (type(n) is not int or not 0 <= n < 1 << 63)
-                for n in (frame.preceding, frame.following)
-            ):
-                _fail(path, "frame counts require nonnegative offsets below 2^63 or unbounded ends")
+            if not isinstance(frame, WindowFrame) or not frame.valid() or not expr.order_by:
+                _fail(path, "moving windows require a valid frame and ORDER BY")
             argument = columns.get(expr.window_input)
-            if argument is None or partition_reduction_type("count", argument.type, argument.nullable) is None:
-                _fail(path, "invalid COUNT window argument")
-            if not expr.order_by:
-                _fail(path, "frame counts require ORDER BY")
-            if expr.kind == "window_range_count":
+            if argument is None:
+                _fail(path, "missing window argument")
+            reduction = frame.result_type(expr.kind.removeprefix("window_frame_"), argument.type, argument.nullable)
+            if reduction is None or reduction != (expr.result_type, expr.nullable):
+                _fail(path, "moving window result differs from the typed reduction")
+            if expr.result_type == DOUBLE and not binary64_mode:
+                _fail(path, "integer window AVG requires binary64 semantics")
+            if frame.uses_key_distance:
                 key = columns.get(expr.order_by[0].column)
-                if len(expr.order_by) != 1 or key is None or key.type not in INTEGER_TYPES:
-                    _fail(path, "RANGE count requires a single integer order key")
-        elif expr.window_frame != WINDOW_RANK_FRAME:
-            _fail(path, "invalid ranking frame")
+                if len(expr.order_by) != 1 or key is None or key.type not in INTEGER_TYPES | {DOUBLE}:
+                    _fail(path, "RANGE offsets require a single integer or Double order key")
+        elif (expr.window_frame != WINDOW_RANK_FRAME or expr.result_type != WINDOW_RANK_RESULT_TYPE
+              or expr.nullable is not False):
+            _fail(path, "invalid ranking frame or result")
         if (
-            expr.result_type != WINDOW_RANK_RESULT_TYPE
-            or expr.nullable is not False
-            or expr.partition_by is None
+            expr.partition_by is None
             or len(expr.partition_by) > 4
             or expr.window_name is None
             or not expr.window_name
@@ -2286,7 +2322,11 @@ def _infer_expr(
         ):
             _fail(path, f"{expr.kind} must carry a valid ranking window definition")
         for order in expr.order_by:
-            if order.comparison is not None:
+            # RANGE with no offset compares peer ranks. Rank ordering and
+            # numeric endpoints both use MiniKQL's binary64 order on keys.
+            if order.comparison is not None and not (
+                    expr.kind in WINDOW_FRAME_KINDS and expr.window_frame.unit == "range"
+                    and binary64_mode and order.comparison == BINARY64_ORDER_COMPARISON):
                 _fail(path, f"{expr.kind} requires untagged direct order keys")
             key = columns.get(order.column)
             if key is None:
@@ -2298,7 +2338,7 @@ def _infer_expr(
                 _fail(path, f"window rank partition column {partition!r} is not available")
             if not is_scalar_type(column.type) or column.type == DOUBLE or column.type in OPAQUE_INPUT_TYPES:
                 _fail(path, f"window rank partition type {column.type!r} is unsupported")
-        return ValueType(WINDOW_RANK_RESULT_TYPE, False)
+        return ValueType(expr.result_type, expr.nullable)
 
     if expr.kind == "checked_concat":
         if expr.result_type not in {"String", "Utf8"} or expr.nullable:
@@ -2522,6 +2562,12 @@ def _infer_expr(
         elif argument.name != DOUBLE:
             _fail(path, f"{expr.kind} requires a Double argument")
         return ValueType(expected_type, argument.nullable)
+
+    if expr.kind == "integer_abs":
+        argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
+        if argument.name not in INTEGER_TYPES or argument != ValueType(expr.result_type, expr.nullable):
+            _fail(path, "integer_abs must preserve the integer type and nullability")
+        return argument
 
     if expr.kind == "decimal_abs":
         assert expr.result_type is not None and expr.nullable is not None
@@ -4068,7 +4114,7 @@ def expression_columns(expression: Expr) -> frozenset[str]:
             (
                 expression.window_input
                 if expression.kind
-                in WINDOW_PARTITION_KINDS | WINDOW_ROWS_KINDS | WINDOW_FRAME_COUNTS
+                in WINDOW_PARTITION_KINDS | WINDOW_ROWS_KINDS | WINDOW_FRAME_KINDS
                 else None
             ),
         )

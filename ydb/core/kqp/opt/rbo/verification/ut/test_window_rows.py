@@ -1,5 +1,6 @@
 import copy
 import os
+import struct
 import unittest
 from unittest import mock
 
@@ -8,15 +9,15 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt, window
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, floating, smt, window
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation as relation_model
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    CountFrame,
     Expr,
     Project,
     Projection,
     SnapshotError,
     SortOrder,
+    WindowFrame,
     expression_columns,
     parse_snapshot,
 )
@@ -578,6 +579,16 @@ class ExplicitWindowKernelTest(unittest.TestCase):
     def setUp(self):
         self.encoder = Encoder(smt.Script())
 
+    def reduce(self, name, inputs, frames):
+        args = tuple(_value("Int64", x, nullable=True) for x in inputs)
+        dtype = "Uint64" if name == "count" else "Int64"
+        result = []
+        for selected in frames:
+            v = window.reduce_frame(name, dtype, name != "count", args, selected, self.encoder.integral_integer_average)
+            self.assertEqual(v.type, dtype)
+            result.append(None if _ground(v.is_null) else _ground(v.value))
+        return result
+
     def test_range_uses_wide_offsets_and_null_peers(self):
         low, high = -(1 << 63), (1 << 63) - 1
         keys = (low, low + 1, high, None, None, low, low, low, low)
@@ -585,16 +596,14 @@ class ExplicitWindowKernelTest(unittest.TestCase):
         inputs = (1, 1, 1, 1, 1, None, 1, 1, 1)
 
         def counts(preceding, following, ascending=True):
-            values = window.frame_counts(
-                CountFrame(preceding, following),
+            members = window.frame_members(
+                WindowFrame("range", None if preceding is None else -preceding, following),
                 tuple(smt.bool_value(i != 6) for i in range(len(keys))),
-                tuple(_value("Int64", x, nullable=True) for x in inputs),
                 tuple((_value("Int64", x, nullable=True),) for x in partitions),
                 tuple(_value("Int64", x, nullable=True) for x in keys),
                 self.encoder.not_distinct, ascending=ascending, nulls_first=ascending,
             )
-            self.assertTrue(all(v.type == "Uint64" and not _ground(v.is_null) for v in values))
-            return [_ground(v.value) for v in values]
+            return self.reduce("count", inputs, members)
 
         # Two live non-NULL inputs have the lowest key in the NULL partition.
         self.assertEqual(counts(1, 0), [2, 3, 1, 2, 2, 2, 2, 2, 1])
@@ -604,13 +613,74 @@ class ExplicitWindowKernelTest(unittest.TestCase):
         self.assertEqual(counts(None, 0, False), [4, 2, 1, 6, 6, 4, 4, 4, 1])
         self.assertEqual(counts(0, None), counts(None, 0, False))
 
+    def test_double_range_compares_with_a_rounded_boundary(self):
+        def encode(x):
+            return floating.literal_bits(struct.unpack(">Q", struct.pack(">d", x))[0])
+
+        def decode(x):
+            return struct.unpack(">d", struct.pack(">Q", _ground(x.bits)))[0]
+
+        # Instantiate the three uninterpreted primitives with host binary64.
+        kernel = mock.Mock(spec=floating.Kernel)
+        kernel.from_integer.side_effect = lambda value, dtype: encode(_ground(value))
+        kernel.add.side_effect = lambda x, y: encode(decode(x) + decode(y))
+        kernel.sub.side_effect = lambda x, y: encode(decode(x) - decode(y))
+        base = 2 ** 53
+        keys = (base, base + 2, base + 4, float("nan"), -float("nan"), -0., 0., None)
+        positions = tuple(Value("Double", smt.bool_value(x is None), encode(0 if x is None else x).bits)
+                          for x in keys)
+
+        def counts(ascending):
+            members = window.frame_members(
+                WindowFrame("range", 0, 1), (smt.TRUE,) * len(keys), ((),) * len(keys),
+                positions, self.encoder.not_distinct, ascending=ascending,
+                nulls_first=ascending, binary64=kernel,
+            )
+            return self.reduce("count", (1,) * len(keys), members)
+
+        # Adding or subtracting one rounds the middle key toward its neighbor,
+        # even though the two representable values are two units apart.
+        self.assertEqual(counts(True), [1, 2, 1, 2, 2, 2, 2, 1])
+        self.assertEqual(counts(False), [1, 2, 1, 2, 2, 2, 2, 1])
+
     def test_rows_null_argument_still_occupies_a_position(self):
-        results = window.frame_counts(
-            CountFrame(1, 0), (smt.TRUE,) * 3,
-            tuple(_value("Int64", x, nullable=True) for x in (4, None, 5)),
+        members = window.frame_members(
+            WindowFrame("rows", -1, 0), (smt.TRUE,) * 3,
             ((),) * 3, tuple(_value("Uint64", i) for i in (1, 2, 3)), self.encoder.not_distinct,
         )
-        self.assertEqual([_ground(v.value) for v in results], [1, 1, 1])
+        self.assertEqual(self.reduce("count", (4, None, 5), members), [1, 1, 1])
+
+    def test_following_range_includes_null_peers_and_can_be_empty(self):
+        keys = (None, None, 1, 5, 6, 8)
+        inputs = (4, 5, 2, 9, 3, 7)
+        members = window.frame_members(
+            WindowFrame("range", 5, 7), (smt.TRUE,) * 6, ((),) * 6,
+            tuple(_value("Int64", k, nullable=True) for k in keys), self.encoder.not_distinct,
+        )
+        self.assertEqual(self.reduce("count", inputs, members), [2, 2, 2, 0, 0, 0])
+        self.assertEqual(self.reduce("min", inputs, members), [4, 4, 3, None, None, None])
+        self.assertEqual(self.reduce("max", inputs, members), [5, 5, 7, None, None, None])
+        self.assertEqual(self.reduce("sum", inputs, members), [9, 9, 10, None, None, None])
+
+    def test_dense_rank_uses_one_live_occurrence_per_partition_and_key(self):
+        keys = tuple((_value("Int64", k, nullable=True),) for k in (3, 3, 3, None, None, 4, 2, 4))
+        groups = tuple((_value("Int64", k),) for k in (1, 1, 1, 1, 1, 1, 2, 2))
+        first = window.first_peers((smt.FALSE,) + (smt.TRUE,) * 7, keys, groups, self.encoder.not_distinct)
+        self.assertEqual(list(map(_ground, first)), [False, True, False, True, False, True, True, True])
+        ranks = window.rank_values(first, keys, groups,
+                                   lambda a, b: relation_model._key_less(a, b, (SortOrder("k", True, True),)),
+                                   self.encoder.not_distinct)
+        self.assertEqual([_ground(v.value) for v in ranks], [2, 2, 2, 1, 1, 3, 1, 2])
+
+    def test_integer_abs_keeps_signed_minimum_and_null(self):
+        for dtype, low, high in (("Int8", -128, 127), ("Int64", -(1 << 63), (1 << 63) - 1),
+                                 ("Uint64", 0, (1 << 64) - 1)):
+            expr = Expr("integer_abs", args=(Expr("column", column="x"),), result_type=dtype, nullable=True)
+            for x in (None, low, low + 1, 0, high):
+                result = self.encoder.evaluate(expr, {"x": _value(dtype, x, nullable=True)})
+                self.assertEqual(_ground(result.is_null), x is None)
+                if x is not None:
+                    self.assertEqual(_ground(result.value), x if x == low else abs(x))
 
     def test_whole_frame_sums_wrap_integers_and_cast_intervals_once(self):
         limit = MAX_TIMESTAMP - 1

@@ -35,7 +35,7 @@ from .types import (
 )
 from .ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, OuterBind, Project, Projection,
-    ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll, WINDOW_FRAME_COUNTS, WINDOW_KINDS,
+    ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS,
     WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS,
     _closed_probe_input, _conjuncts, _disjuncts,
     _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns, has_bound_body, plan_node_inputs,
@@ -52,7 +52,7 @@ class _OutsideAlgebra(Exception):
 _PURE = frozenset({
     "literal", "null", "void", "parameter", "bound", "exists", "not", "and", "or", "eq",
     "lt", "lte", "gt", "gte", "in", "add", "sub", "mul", "div", "if", "if_present",
-    "utf8_bytes", "widen_integral", "cast_integral", "decimal_to_int", "decimal_abs",
+    "utf8_bytes", "widen_integral", "cast_integral", "decimal_to_int", "decimal_abs", "integer_abs",
     "cast_decimal", "utc_year", "to_timestamp", "stable_pickle", "cast_double", "sqrt_double", "is_nan_double", "opaque_double",
 })
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
@@ -1243,7 +1243,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     # The folded lookup saw the unit on the grouped side only.
                     argument = scalar(_VOID, {})
                 whole_partition = expr.kind in WINDOW_PARTITION_KINDS
-                if expr.kind in WINDOW_FRAME_COUNTS or (
+                if expr.kind in WINDOW_FRAME_KINDS or expr.kind == "window_dense_rank" or (
                         whole_partition and expr.result_type in {DOUBLE, "Interval"}):
                     # Keep frame membership, exactness and accumulator
                     # obligations in the row evaluator.

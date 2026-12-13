@@ -66,8 +66,12 @@ def _exists(name, args):
 
 
 def _absolute(name, args):
+    if len(args) == 1 and args[0].type in INTEGER_TYPES:
+        arg = args[0]
+        return Scalar({"kind": "integer_abs", "arg": arg.expression, "type": arg.type,
+                       "nullable": arg.nullable}, *arg.signature)
     require(len(args) == 1 and args[0].signature == ("Decimal(35,2)", True),
-            "Abs requires Optional<Decimal(35,2)>")
+            "Abs requires an integer or Optional<Decimal(35,2)>")
     arg = args[0]
     return Scalar({"kind": "decimal_abs", "arg": arg.expression, "type": arg.type, "nullable": True}, *arg.signature)
 
