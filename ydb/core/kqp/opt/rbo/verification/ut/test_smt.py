@@ -1851,6 +1851,32 @@ class SmtTest(unittest.TestCase):
         nested = smt.exists((x,), condition)
         self.assertEqual(possible(outcome, nested), smt.exists((x, y), smt.and_(enabled, nested)))
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_small_response_vector_keeps_joint_guards_and_falls_back_as_a_unit(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import possible
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import BoundedChoice, Outcome, Relation
+
+        script = smt.Script()
+        target = script.fresh_constant("target", smt.INT)
+        variables = tuple(script.fresh_constant(str(i), smt.INT) for i in range(7))
+        for size in (6, 7):
+            xs = variables[:size]
+            bounds = smt.and_(*(smt.and_(smt.not_(smt.lt(x, smt.ZERO)), smt.lt(x, smt.int_value(2))) for x in xs))
+            enabled = smt.and_(bounds, smt.eq(xs[0], xs[-1]))
+            choices = tuple(BoundedChoice(x, 2) for x in xs)
+            outcome = Outcome(enabled, Relation((), ()), smt.FALSE, choices=choices)
+            condition = smt.eq(smt.add(*xs), target)
+            quantified = smt.exists(xs, smt.and_(enabled, condition))
+            result = possible(outcome, condition)
+            if size == 7:
+                self.assertEqual(result, quantified)
+            else:
+                self.assertNotIn("(exists ", result.render())
+                script.assert_obligation(smt.not_(smt.eq(result, quantified)))
+        solved = subprocess.run((SOLVER, "-in"), input=script.render(), text=True,
+                                capture_output=True, check=True, timeout=10)
+        self.assertEqual(solved.stdout.strip(), "unsat")
+
     def test_quantifier_rejects_invalid_or_duplicate_binders(self):
         value = smt.symbol("value", smt.INT)
         predicate = smt.Function("predicate", (smt.INT,), smt.BOOL)(value)
