@@ -2614,6 +2614,27 @@ class SolverTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "descriptor"):
             lower(wrong)
 
+        # A filter on the partial branch can change the mean. Retain all
+        # eight input slots in the comparison and check the returned row
+        # independently: the filtered aggregate is NULL, the original isn't.
+        f.scope = {"0": ("Int32", False), "1": (logical, True)}
+        predicate = f.lambda_(lambda a: f.call(
+            ">", [f.member(a, "0"), f.literal(10)], data_type("Bool"),
+        ), data_type("Bool"))
+        f.raw["operators"].append(f.op(
+            "keep", "Filter", ["o2"], row_type(f.scope), {"partially_pushed_down": False},
+            [{"role": "predicate", "root": predicate}],
+        ))
+        next(op for op in f.raw["operators"] if op["id"] == "partial")["children"] = ["keep"]
+        before, after = parse_snapshot(lower(expected)), parse_snapshot(lower(f.raw))
+        problem = build_transformation_pair_problem(before, after, 8, 5000, observation_snapshot=before)
+        verdict = solve(problem, SOLVER, 8, 5000)
+        self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+        self.assertEqual(verdict.row_bound, 8)
+        row, = verdict.witness["T"]
+        self.assertLessEqual(row["k"], 10)
+        self.assertIsNotNone(row["x"])
+
     def test_double_literal_cast_and_integral_average(self):
         f = Fixture()
         def floating_sum(row):

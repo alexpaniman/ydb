@@ -1118,6 +1118,33 @@ class ModelFlag:
         return f"rbo_model_{self.index}"
 
 
+def has_parallel_divisions(predicate: Term) -> bool:
+    """Search hint for two different quotients with comparable divisors.
+
+    An AVG on each side can produce a family of divisions by 2, 3, ...
+    or one symbolic division each. Skip a single shared family. This
+    test influences search order only, never the meaning of a formula.
+    """
+    pending = [predicate]
+    seen = set()
+    quotients = {}
+    while pending:
+        term = pending.pop()
+        if id(term) in seen:
+            continue
+        seen.add(id(term))
+        if (len(seen) + len(pending) + len(term.arguments) > _MAX_WITNESS_WALK_NODES
+                or term.operation in {"exists", "forall"}):
+            return False
+        if term.operation == "div":
+            divisor = term.arguments[1]
+            key = divisor.atom if divisor.operation == "int" else None
+            if quotients.setdefault(key, term) != term:
+                return True
+        pending.extend(term.arguments)
+    return False
+
+
 def model_flags(predicates: Sequence[Term]) -> tuple[ModelFlag, ...]:
     """Decline all optional observations if any might need quantified evaluation."""
     pending = list(predicates)

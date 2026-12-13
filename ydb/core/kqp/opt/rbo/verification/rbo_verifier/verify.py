@@ -1291,6 +1291,24 @@ def _function_independent_witness(problem, solver, requested, budget):
     return None
 
 
+def _single_row_candidate(problem: Problem) -> MismatchBranch | None:
+    """Restrict the original mismatch to at most one row in each table.
+
+    Keep the complete model, including its choices, keys and parameters.
+    SAT is a witness at the requested bound. UNSAT says nothing about
+    databases with more rows and must never discharge an obligation.
+    """
+    mismatch = problem.semantic_mismatch
+    if (mismatch is None or not problem.mismatch_branches or problem.requires_replay or problem.list_parameters
+            or problem.uses_structural_reduction or isinstance(problem.witness, _ProvenInputs)
+            or not any(len(rows) >= 4 for rows in problem.witness.values())
+            or sum(map(len, problem.witness.values())) > 256
+            or not smt.has_parallel_divisions(mismatch.predicate)):
+        return None
+    absent = [smt.not_(row.present) for rows in problem.witness.values() for row in rows[1:]]
+    return MismatchBranch("single_row_candidate", smt.and_(mismatch.predicate, *absent))
+
+
 def _schedule_residual(
     problem: Problem, solver: str | Path, budget: _SolverBudget,
 ) -> tuple[MismatchBranch, ...] | None:
@@ -1451,6 +1469,21 @@ def query_solver(
         # The certificate has discharged the mismatch. Any independent domain
         # obligations have already been checked above.
         return SolverQuery("unsat", {})
+
+    # Keep both the optional search and model extraction inside a short
+    # deadline. Even a solver that ignores its SMT timeout cannot consume
+    # the process grace period at the expense of the unrestricted query.
+    candidate = _single_row_candidate(problem) if requested else None
+    if candidate is not None:
+        remaining = budget.remaining_ms()
+        allowance = 500 if remaining is None else min(500, remaining // 5)
+        if allowance:
+            probe = _query_obligation(
+                replace(problem, semantic_mismatch=candidate), solver, exact_requested,
+                _SolverBudget.start(allowance), candidate, witness_errors=problem.witness_errors,
+            )
+            if probe.status == "sat" and budget.remaining_ms() != 0:
+                return classify_exact(probe)
 
     portfolio = problem.preferred_branches
     residual = _schedule_residual(problem, solver, budget)

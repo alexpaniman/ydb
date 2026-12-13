@@ -3979,6 +3979,68 @@ class SolverProtocolTest(unittest.TestCase):
             replace(exact, branches=exact.branches + (relation_model.MismatchBranch("extra", b),)),
         ))
 
+    @staticmethod
+    def _division_problem(needs_two):
+        script = smt.Script()
+        slots = tuple(relation_model.WitnessRow(
+            script.fresh_constant("present", smt.BOOL),
+            {"x": Value("Int64", smt.FALSE, script.fresh_constant("x", smt.INT))},
+        ) for _ in range(4))
+        x = slots[0].cells["x"].value
+        y = slots[1].cells["x"].value if needs_two else smt.add(x, smt.int_value(2))
+        predicate = smt.and_(
+            slots[0].present, slots[1].present if needs_two else smt.TRUE,
+            smt.not_(smt.eq(smt.div(x, 2), smt.div(y, 2))),
+        )
+        mismatch = relation_model.MismatchBranch("quotients", predicate)
+        script.assert_obligation(predicate)
+        return Problem(script, {"T": slots}, mismatch_branches=(mismatch,), semantic_mismatch=mismatch,
+                       preferred_branches=(mismatch,))
+
+    @unittest.skipUnless(SOLVER, "requires Z3 for one-row search and full fallback")
+    def test_single_row_search_cannot_prove_the_larger_bound(self):
+        for needs_two in (False, True):
+            problem = self._division_problem(needs_two)
+            original = problem.formula()
+            with mock.patch.object(verifier, "_query_obligation", wraps=verifier._query_obligation) as ask:
+                verdict = solve(problem, SOLVER, 4, 5000)
+            self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+            self.assertEqual(ask.call_args_list[0].args[4].name, "single_row_candidate")
+            self.assertEqual(problem.formula(), original)
+            rows = verdict.witness["T"]
+            if needs_two:
+                self.assertEqual(ask.call_count, 2)
+                self.assertIs(ask.call_args.args[4], problem.semantic_mismatch)
+                self.assertNotEqual(rows[0]["x"] // 2, rows[1]["x"] // 2)
+            else:
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(ask.call_count, 1)
+
+    def test_single_row_search_shares_deadline_and_respects_exclusions(self):
+        problem = self._division_problem(True)
+        self.assertIsNone(verifier._single_row_candidate(replace(problem, abstract_udf=True)))
+        self.assertIsNone(verifier._single_row_candidate(replace(problem, witness={"T": problem.witness["T"] * 65})))
+        unknown = subprocess.CompletedProcess(["solver"], 0, "unknown\n", "")
+        unsat = subprocess.CompletedProcess(["solver"], 0, "unsat\n", "")
+        # A status-only call should not materialize inputs or change the
+        # scheduling of the canonical check.
+        with mock.patch.object(verifier, "_run_solver", return_value=unknown) as run:
+            result = verifier.query_solver(problem, "solver", timeout_ms=1600)
+        run.assert_called_once()
+        self.assertEqual(result.status, "unknown")
+        with (mock.patch.object(verifier.time, "monotonic", return_value=100.0),
+              mock.patch.object(verifier, "_run_solver", side_effect=[unknown, unsat]) as run):
+            result = verifier.query_solver(problem, "solver", problem.witness_values(), timeout_ms=1600)
+        self.assertEqual(result.status, "unsat")
+        self.assertAlmostEqual(run.call_args_list[0].args[2], 0.32)
+        self.assertAlmostEqual(run.call_args_list[1].args[2], 1.6)
+        exclusion = relation_model.MismatchBranch("model_domain", smt.TRUE)
+        guarded = replace(problem, soundness_exclusion=exclusion, soundness_exclusions=(exclusion,))
+        with mock.patch.object(verifier, "_run_solver", return_value=unknown) as run:
+            result = verifier.query_solver(guarded, "solver", problem.witness_values(), timeout_ms=1600)
+        self.assertEqual(result.phase, "soundness")
+        run.assert_called_once()
+
     def test_singleton_portfolio_uses_whole_budget_without_canonical_restart(self):
         problem, _ = self._singleton_problem(changed=True)
         self.assertEqual(len(problem.preferred_branches), 1)
