@@ -70,6 +70,19 @@ reliable before-plan. It appears in `import.json` as a capture gap. Import
 exits 1 for gaps and retains valid comparisons. Exit 2 indicates a failed import.
 Queries that never produce a plan do not count as proofs.
 
+### Check grouped DISTINCT
+
+Use `grouped-distinct` as the suite in the preparation loop. It extracts
+the [grouped DISTINCT fixtures](../../../../ut/rbo/kqp_rbo_grouped_distinct_ut.cpp),
+including computed expressions, repeated aliases, hidden keys, scalar
+subqueries and the three ORDER BY variants. The input table uses column
+storage. Empty and populated executions share a symbolic database.
+
+```bash
+python3 -m offline sweep "$corpora/grouped-distinct" --solver "$solver" \
+  --rows 2 --output "$work/grouped-distinct-two" --workers 8
+```
+
 ### Check window expansion
 
 Use `windows` as the suite in the preparation loop above to capture the

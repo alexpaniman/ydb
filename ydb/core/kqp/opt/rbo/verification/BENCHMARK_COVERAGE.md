@@ -26,9 +26,10 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The rerun at `3484f426da0` reproduced every verdict from the four suites
+The rerun at `a44f45fc896` reproduced every verdict from the four suites
 below, the 2,304 generated comparisons at both bounds and all 4,302 frozen
-v1 checks. The [additional window suite](#window-rewrites) is tracked
+v1 checks. It also reproduced all 2,082 [window verdicts](#window-rewrites).
+The windows and [grouped DISTINCT](#grouped-distinct) suites are tracked
 separately so the existing denominators stay fixed.
 
 The [standalone program](README.md#check-a-captured-rule-change) built at
@@ -237,6 +238,33 @@ verdicts matched field by field, including the examples and witnesses.
 This covers 4,302 release records, 3,343 adjacent comparisons at two
 bounds and 2,304 generated pairs at two bounds. The extra assumption
 checks and mutation runs also matched.
+
+### Grouped DISTINCT
+
+The [grouped DISTINCT workflow](offline/README.md#check-grouped-distinct)
+prepared 23 distinct SQL inputs on column storage. All 23 reached new
+RBO. The native exporter at `64756bfd1d63` captured 269 adjacent comparisons
+with no capture gaps. Z3 4.16.0 and verifier `a44f45fc896` used the same
+45-second solver budget as the four suites above. The source digest was
+`9f48a2c9b5825e303d104512744709c6f88582ade33386f29d03cb201e3a53a3`.
+
+| Rows per table | Logical proofs | Changed logical proofs | Later proofs | Initial to Final |
+|---|---:|---:|---:|---:|
+| 2 | 165 / 165 | 49 / 49 | 104 / 104 | 23 / 23 |
+| 10¹⁸ | 165 / 165 | 49 / 49 | 104 / 104 | 23 / 23 |
+
+Input 04 selects one key twice under different aliases. The two-phase
+grouping uses that key once, while both result positions survive.
+In 17 and 18, join planning swaps an input carrying the group key with
+a scan feeding COUNT(*). Once the first input is identified, the
+[scan matcher](rbo_verifier/scan_matching.py) can pair the remaining
+scans even when neither scan has an output column.
+
+At two rows the explicit SMT model confirmed all 23 Initial to Final
+proofs with physical congruence disabled. It also confirmed both join
+swaps with logical shortcuts disabled. The mutation checks detected
+seven changes and found four equivalent mutations. The standalone
+binary and source command agreed on all 46 endpoint verdicts.
 
 ### Window rewrites
 
