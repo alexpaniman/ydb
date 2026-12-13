@@ -659,8 +659,9 @@ count lane and retains its separate headroom and rounding checks.
 The [aggregate checks](rbo_verifier/aggregate_stability.py) share named
 input facts between logical comparison and the shared subtree proof.
 The row limit comes from the caller. A bound on one group may be much
-smaller than the bound on its entire input. Only the single-scan caller
-can rely on matching visit orders for rounded integral AVG.
+smaller than the bound on its entire input. These arithmetic checks allow
+independent visit orders. The [single-scan proof](#matching-one-scan)
+checks visit order separately on both plans together.
 
 The logical congruence proof gives each scan occurrence an independent row
 variable. For reordered self-joins, [scan matching](rbo_verifier/scan_matching.py)
@@ -1548,12 +1549,8 @@ Each output row of a group or union can determine a unique dimension match.
 Decimal SUM and
 AVG use the resulting bound and the maximum finite argument magnitude to
 check accumulator headroom. One shared rounded division models integral AVG. A
-reachable unsafe sum yields UNKNOWN. For a matching single-phase AVG over a
-single scan, total row-local maps and filters preserve which scan rows
-contribute to each group. Matching
-the original visitation and partition choices proves the same result even for
-full-width inputs. The same argument applies in binary64 mode when integral
-AVG alone produces Double values and the output only aliases them.
+reachable unsafe sum yields UNKNOWN.
+
 For an integral AVG, comparisons in the aggregate's input can bound the
 absolute value of every contributor. The proof intersects ordinary integer
 inequalities and equalities in a conjunction. Across alternatives on the
@@ -1889,6 +1886,28 @@ mismatch survives a positive prefix over a blocking sort.
 Unequal successful bags below a prefix can still give
 equal prefixes, so this case stays inconclusive. The checker withholds
 witnesses that depend on abstract functions.
+
+### Matching one scan
+
+The [single-scan check](rbo_verifier/logical_congruence.py) handles
+integral AVG and sample standard deviation over one unchanged logical
+scan. Consider splitting a filter on `k > 0 AND v > 0` into two filters
+below `GROUP BY k`. Each occurrence of a scan row survives on both sides
+or neither. For surviving rows the ordered key tuple and the arguments of
+every accumulator must agree, including NULLs. A key with values 1, 9 and
+10 can give two different rounded deviations. Preserving each possible
+visit order keeps both possible answers.
+
+The check requires the same scan including storage, read columns and
+pushed predicate. It allows total filters and order-preserving row-local
+projections before one single-phase aggregate. Only aliases may follow.
+The signatures compare all input predicates before moving any above the
+group, and retain the order, type and multiplicity of the accumulator
+states. Consequently each visit, partition and merge can be repeated on
+the other plan with identical group membership and identical state at
+every step. The argument works in either direction. A join, window,
+subplan, unordered map below the aggregate or split reduction needs a
+separate proof. Physical comparisons disable this rule.
 
 ### Matching logical reduction schedules
 

@@ -167,7 +167,7 @@ def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors
     def signature(side, sites):
         try:
             return _signature(plans[side], intern, before_evaluation=True, fold_distinct=True, row_bound=row_bound,
-                              schemas=schemas[side], preserve_scan_order=False, padding_filters=sites,
+                              schemas=schemas[side], padding_filters=sites,
                               match_scalar_errors=match_scalar_errors)
         except _OutsideAlgebra:
             return None
@@ -260,33 +260,6 @@ def _partition_window_join(join, group, row_input, aliases, schemas):
     return Project(join.id, source, tuple(Projection(name, expr) for name, expr in columns.items()), False, True)
 
 
-def _single_scan_aggregate(nodes):
-    """Row-local maps and filters preserve the identity of each contributing scan row.
-
-    Equal grouping keys, arguments and predicates then admit the same visitations
-    and partition choices for the same single-phase aggregate on either side.
-    This includes rounded integral AVG and modular fixed-width SUM.
-    """
-    if (sum(isinstance(node, Scan) for node in nodes.values()) != 1
-            or not all(isinstance(node, (Scan, Filter, Project, Aggregate)) for node in nodes.values())):
-        return False
-    aggregates = [node for node in nodes.values() if isinstance(node, Aggregate)]
-    return len(aggregates) == 1 or (
-        len(aggregates) == 2
-        and any(fold_argument_deduplication(node, nodes) is not node for node in aggregates)
-    )
-
-
-def _only_integral_average_produces_double(snapshot, nodes):
-    """Only direct aliases may consume a Double produced by this aggregate."""
-    node = nodes[snapshot.plan.root]
-    while isinstance(node, Project):
-        if any(col.expression.kind != "column" for col in node.columns):
-            return False
-        node = nodes[node.input]
-    return isinstance(node, Aggregate) and any(t.function == "avg" for t in node.aggregates)
-
-
 def _passive_storage_double(nodes, schemas):
     """This fragment can copy stored IEEE payloads but never interprets them."""
     if schemas is None:
@@ -354,12 +327,12 @@ def _correlated_scalar_body(snapshot, nodes, subplan, sites, intern, bound, sche
     # Isolate all row, equality and numeric facts from the calling relation.
     # In particular, a filter in the body places no condition on an outer row.
     result, singleton = _signature(body, intern, before_evaluation=True, fold_distinct=True, row_bound=bound, schemas=schemas,
-                        preserve_scan_order=False, formal_bindings=formal)
+                        formal_bindings=formal)
     return intern(("scalar body", result, subplan.output.type)), singleton
 
 
 def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False, row_bound=decimal.INF,
-               schemas=None, preserve_scan_order=True, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
+               schemas=None, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
                group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
                concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False,
                formal_bindings=None, padding_filters=(), joint_reductions=None):
@@ -396,12 +369,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             raise _OutsideAlgebra
         for consumer in subplan.consumers:
             bindings[consumer].append(subplan)
-    single_scan = before_evaluation and preserve_scan_order and not bindings and _single_scan_aggregate(nodes)
     if snapshot.semantic_mode is not None:
         if not before_evaluation or (any(c.type == DOUBLE for t in snapshot.tables for c in t.columns)
                                      and not _passive_storage_double(nodes, schemas)):
             raise _OutsideAlgebra
-        single_scan = single_scan and _only_integral_average_produces_double(snapshot, nodes)
     literal_encoder = Encoder(smt.Script())
     conditions = PredicateFacts()
     counts = RowCardinality(conditions, before_evaluation)
@@ -1552,7 +1523,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         finite_sum_bound=finite_sum_bound(source, node.input, t.input), units=units,
                         constant_input=constant, three_point_span=three_point_span, finite_inputs=value in finite_decimals,
                     )
-                    if stable_aggregate(t, source.max_rows, facts, single_scan=single_scan):
+                    if stable_aggregate(t, source.max_rows, facts):
                         continue
                     if keys or assumed_maximum is not None:
                         if group_maximum is None:
@@ -1569,7 +1540,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         # discover a constant via a join or dependency.
                         if value in group_constants:
                             facts = replace(facts, constant_input=True)
-                        if stable_aggregate(t, group_maximum, facts, single_scan=single_scan):
+                        if stable_aggregate(t, group_maximum, facts):
                             continue
                     if (bound_root is not None or t.state is None or t.state.kind not in
                             {"binary64_variance_v1", "integral_double_v1"}):
@@ -1610,7 +1581,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             companion = max(0, capacity - reserve)
                         companion_bounds[node.id] = companion
                     observable = companion_bounds[node.id]
-                    if observable is not None and stable_aggregate(t, observable, facts, single_scan=single_scan):
+                    if observable is not None and stable_aggregate(t, observable, facts):
                         continue
                     if snapshot.semantic_mode is not None and integral_deviation_input(t):
                         lo, end = integer_bounds(t.state.source_type)
@@ -1789,10 +1760,64 @@ def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_colum
     identifiers = {}
     try:
         return _signature(snapshot, lambda k: identifiers.setdefault(k, len(identifiers)), before_evaluation=True,
-                          row_bound=row_bound, schemas=schemas, preserve_scan_order=False, bound_root=node,
+                          row_bound=row_bound, schemas=schemas, bound_root=node,
                           checked_columns=checked_columns, group_columns=group_columns)
     except _OutsideAlgebra:
         return None
+
+
+def _reduction_scan(plan):
+    """Find one complete scan feeding an aggregate through total row-local operations."""
+    if plan.subplans:
+        return None
+    nodes = plan.node_map()
+    node = nodes[plan.root]
+    while isinstance(node, Project):
+        if node.logical_window or any(c.expression.kind != "column" for c in node.columns):
+            return None
+        node = nodes[node.input]
+    if (not isinstance(node, Aggregate) or node.phase != "undefined" or node.distinct_all
+            or not any(integral_average_input(t) or integral_deviation_input(t) for t in node.aggregates)):
+        return None
+    node = nodes[node.input]
+    while isinstance(node, (Project, Filter)):
+        if isinstance(node, Filter):
+            if not _total_probe_expression(node.predicate):
+                return None
+        elif (node.logical_window or not node.ordered
+              or any(c.error_on_null or c.require_total or c.require_at_most_one is not None
+                     or not _total_probe_expression(c.expression) for c in node.columns)):
+            return None
+        node = nodes[node.input]
+    if isinstance(node, Scan) and node.pushed_limit is None:
+        return replace(node, id="")
+    return None
+
+
+def _matching_scan_reductions(before, after, schemas, row_bound, intern):
+    """Transport a single scan's choices in both directions, including duplicate rows.
+
+    The scan itself must match. For each scan occurrence the signatures must
+    select the same row and produce the same ordered key and argument tuple.
+    Keep the order and multiplicity of the accumulator states as well.
+    """
+    scan = _reduction_scan(before.plan)
+    if scan is None or scan != _reduction_scan(after.plan):
+        return False
+
+    def signature(snapshot, schema):
+        sites = {}
+        result = _signature(snapshot, intern, before_evaluation=True, row_bound=row_bound,
+                            schemas=schema, joint_reductions=sites)
+        if len(sites) != 1:
+            raise _OutsideAlgebra
+        (group, (_, lanes)), = sites.items()
+        return result, group, lanes
+
+    try:
+        return signature(before, schemas[0]) == signature(after, schemas[1])
+    except _OutsideAlgebra:
+        return False
 
 
 def joint_reduction_observation(left, right, row_bound):
@@ -1837,7 +1862,7 @@ def joint_reduction_observation(left, right, row_bound):
         try:
             first, second = (
                 _signature(side.snapshot, intern, before_evaluation=True, row_bound=row_bound,
-                           schemas=side.schemas, preserve_scan_order=False, scan_labels=names,
+                           schemas=side.schemas, scan_labels=names,
                            joint_reductions=matched)
                 for side, names, matched in zip((left, right), pair, (a, b))
             )
@@ -1879,7 +1904,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                 concat_inputs = set() if bounded_concat_inputs else None
                 left, right = (
                     _signature(snapshot, intern, before_evaluation=before_evaluation, fold_distinct=fold_distinct,
-                               row_bound=row_bound, schemas=schema, preserve_scan_order=preserve_scan_order,
+                               row_bound=row_bound, schemas=schema,
                                scan_labels=scan_labels, group_limits=group_limits,
                                initial_group_limit=initial_group_limit if side == 0 else None,
                                moment_inputs=moment_inputs, record_moment_inputs=moment_inputs is not None and side == 0,
@@ -1896,13 +1921,18 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                 k[0] == "scan" and k[2][1] > 0 for k in identifiers):
             def signature(side, symbols):
                 return _signature((before, after)[side], symbols, before_evaluation=True, fold_distinct=True,
-                                  row_bound=row_bound, schemas=schemas[side], preserve_scan_order=False,
+                                  row_bound=row_bound, schemas=schemas[side],
                                   match_scalar_errors=match_scalar_errors)
 
             if match_scan_occurrences(signature):
                 return "sequence" if left[-2] is not None else "bag"
     except _OutsideAlgebra:
         pass
+
+    if (before_evaluation and preserve_scan_order and all(s is not None for s in schemas)
+            and _matching_scan_reductions(before, after, schemas, row_bound, intern)):
+        return "bag"
+
     def has_window_lookup(window_plan, join_plan):
         groups = {n.id for n in join_plan.nodes if isinstance(n, Aggregate) and n.phase == "undefined"}
         return (groups and any(isinstance(n, Join) and (n.left in groups or n.right in groups) for n in join_plan.nodes)
@@ -1915,7 +1945,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
         # their shared bag interpretation only after the ordinary proof.
         try:
             left, right = (_signature(snapshot, intern, before_evaluation=True, fold_distinct=True, row_bound=row_bound,
-                                      schemas=schema, preserve_scan_order=False, fold_partition_joins=True,
+                                      schemas=schema, fold_partition_joins=True,
                                       match_scalar_errors=match_scalar_errors)
                            for snapshot, schema in zip((before, after), schemas))
             if left == right:
