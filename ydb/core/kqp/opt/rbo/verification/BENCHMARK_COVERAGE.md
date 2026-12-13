@@ -26,21 +26,24 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `1c8367b95e0` reproduced all 886 frozen two-row
-JSON verdicts in 91.1 seconds with 18 workers alongside the other suites.
-For comparison, `acb2fc15086` took 69.4 seconds in isolation and 105.2
-seconds alongside the other suites. The executable ran outside the
+The standalone binary at `9f94f7d7c4d` reproduced all 886 frozen two-row
+JSON verdicts in 87.0 seconds with 18 workers alongside the other suites.
+The previous run at `1c8367b95e0` took 91.1 seconds under concurrent
+load. The executable ran outside the
 source tree with `PYTHONPATH` unset. The full 4,302-comparison replay
 gave 4,152 proofs, nine counterexample results and 141 unknowns. The same
-three counterexamples appear at three bounds. All 36 [previously unsupported
+three counterexamples appear at three bounds. Only the two large-bound
+ClickBench Q4 physical reports changed. Both gained an example of rounding
+in AVG(UserID) and a checked two-row proof. All earlier fields matched.
+All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
-All 3,343 comparisons in the four suites below matched `acb2fc15086` at
+All 3,343 comparisons in the four suites below matched `1c8367b95e0` at
 both bounds. The same five [capture gaps](#offline-rule-coverage) remain.
 The 2,304 generated results also matched at two rows.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`3f99636d7cf77f416f294f613ad0bc82ccf822a39826ce3dd49850c2fda28ec5`.
+`01b27d7e942b4d92755c99f0d653e0d043c7ce2f55a4c8ab5c62e66667de3d9e`.
 
 On `1c095d8800a` against `a70f308cafd`, only JsonValueDistinct 01 event 8 changed in
 the four suites below. It now identifies the missing equality between
@@ -671,7 +674,7 @@ cannot identify which intermediate rewrite caused the difference.
 
 ### Additional physical endpoints
 
-The Initial-to-Final audit at `1c8367b95e0` used the standalone verifier,
+The Initial-to-Final audit at `9f94f7d7c4d` used the standalone verifier,
 Z3 4.16.0 and two modeled tasks. These comparisons are separate from
 the frozen rule and benchmark counts. Each row bound ran independently.
 
@@ -803,6 +806,21 @@ The 11 remaining cases at 10¹⁸ are as follows.
 | Unknown | Aggregation 05, 06, 10, 29, 30, 62, 69, 70, 71 | Integral reductions may round differently across tasks. |
 | Unknown | Aggregation 07 | [Shared visit order for SOME](TRUSTED_CORE.md). A two-row table cap suffices. |
 | Unknown | JsonValueDistinct 01 | The capture leaves the JSON storage accessor unspecified. |
+
+For the nine AVG and STDDEV_SAMP cases, fresh captures matched all 18
+original Initial and Final archive digests. Each report includes a checked
+two-row proof and three rows for which two visit orders give different
+results in the Initial group. An independent calculation reproduced both
+results in each case. This explains why the arithmetic condition matters.
+It does not establish a difference between the plans.
+
+The reported `--native-condition` command with `--source-utf8-csv` left
+all nine three-row examples `UNKNOWN`. With just the first two rows, all
+nine returned `VERIFIED_BOUNDED_FOR_SOURCE_CSV`. Four grouped cases also
+proved at the original 10¹⁸ table bound with at most two rows per key.
+Use `--max-key-rows /Root/t1:b=2` for Aggregation 30, 62 and 70, or
+`--max-key-rows /Root/t1:c=2` for 71. Raising only that limit to three
+returned `UNKNOWN` in all four cases.
 
 ## V2.1 verifier results
 
