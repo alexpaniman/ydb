@@ -63,11 +63,13 @@ result can change.
 ### Where to add a structural proof
 
 [LogicalComparison](rbo_verifier/logical_proofs.py) keeps the original
-roots separate from the inputs below a pair of matching terminal sorts.
+roots separate from the inputs below a pair of terminal sorts.
 For a rule about the complete plans, return the actual observation through
 `_root_proof`. For a rule about the inputs, use `_input_proof`. Only the
 latter can lift bag equality through a common sort and the same slice.
 Different upper bounds still allow an explicit rank comparison.
+Different orders require an [explicit comparator check](#comparing-different-sort-keys)
+or evaluation of both original sorts.
 
 An unconditional rule must establish its own error and domain conditions.
 If the rule needs checks performed by the row evaluator, add it to
@@ -173,6 +175,32 @@ solver paths in [outcomes.py](rbo_verifier/outcomes.py).
 * When both have choices, that test is sufficient. The ordinary model
   can also match choices as described below. The explicit binary64 row
   comparison retains its stronger all-schedules requirement throughout.
+
+### Comparing different sort keys
+
+Suppose one result orders by `a` and the other by `a, b`. Matching bags
+alone would miss a tie on `a` with different `b` values. If either order
+permits two visible values in a sequence that the other forbids, the
+sets of sorted results differ.
+
+[The SMT comparison](rbo_verifier/terminal_order.py) uses the following
+test for complete sequences with visible keys. Both inputs must produce
+one unconditionally successful bag without execution choices. A skipped
+row or potentially binding upper limit rules out the test.
+
+1. Compare both bags with NULL-safe equality including multiplicities.
+   A sequence recovers its entire bag, so different bags suffice.
+2. Compare the two strict order predicates on every **ordered pair** of
+   present rows in the smaller input. If the bags agree, each supports
+   the same pairs of visible values. A strict comparison on only one
+   side means the other can put those values in the opposite order.
+   Testing both directions catches both the creation and removal of ties.
+   Identical predicates give exactly the same allowed permutations.
+
+The disjunction of the two differences is the mismatch. The ordinary
+model exclusions still apply. The [reference test](ut/test_terminal_order.py)
+enumerates the allowed sequences with NULL keys, duplicate rows and
+missing slots. Use `--explicit-rows` to compare the original sort programs.
 
 ### Checking a proposed ordering
 
@@ -1958,12 +1986,32 @@ The independent row interpretation requires total row expressions and
 bag-determined operators throughout. An empty null-safe unique key at the
 root proves there is at most one row. This permits an unsorted result
 such as a scalar COUNT. Every operator below it still passes the same
-checks, including limits, error guards and reductions. Otherwise the final sort
-must determine every visible value in a tie or cover a null-safe unique
+checks, including limits, error guards and reductions.
+
+There are two ways to justify a terminal order. First, the order may
+determine every visible value in a tie or cover a null-safe unique
 key. A projection can forward such a key, a grouped aggregate supplies its
 grouping key, and a join can preserve a key when every preserved occurrence
 has at most one partner. A nullable NULLS DISTINCT key alone cannot
 establish uniqueness in a sort tie.
+
+Second, a complete logical Sort above an assigned join can preserve the
+entire set of peer orders. [AssignStage](../rules/assign_stages.cpp)
+gives Sort a separate stage with a serial UnionAll input. The
+[gather](rbo_verifier/stages.py) sends every occurrence to one task.
+The [sort evaluator](rbo_verifier/relation.py) permits every permutation
+within each peer group independently of the order in which the join
+visited those rows. Thus any allowed sequence can be reproduced after
+a change of join visitation. A literal TopSort observes the corresponding
+prefix, even if it splits a peer group. A particular execution can return
+a different peer.
+
+This second argument requires the other checks to have passed without
+additional group bounds. The [terminal check](rbo_verifier/terminal_order.py)
+requires visible keys and a private path of direct result projections,
+allowing optional lifts. The comparison retains the sort and its limit.
+The [stage test](ut/test_stage_compaction.py) varies task placement,
+visitation, NULLs and direction and checks every prefix of a tied group.
 
 An unproved scalar COUNT check on an assigned join still blocks the
 ordinary proof. If every remaining requirement is such a check, the
@@ -2006,7 +2054,8 @@ that jointly identify a stored occurrence. At the requested bound, all
 positions and counts must fit Uint64. Only after these checks may
 `native_window_count_order` replay the remaining operations.
 
-The [terminal sort check](native_adapter/cbo.py) follows direct and
+When the independent sort argument is unavailable, the
+[terminal sort check](native_adapter/cbo.py) follows direct and
 computed outputs back through projections. A full sort includes every
 peer, so a filter above it keeps the same number of peers regardless
 of their order. A literal TopSort can cut through a tie. Its peers

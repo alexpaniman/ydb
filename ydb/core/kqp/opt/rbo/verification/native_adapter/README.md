@@ -108,14 +108,25 @@ If an unused lookup group could fail the check, `verify` may report
 choices for when to check that group, use
 [`verify-scalar-timing`](#checking-when-a-logical-rewrite-demands-a-scalar).
 
-The same check applies when an assigned join could change the order
-of visible rows with equal sort keys. A terminal TopSort must also
-preserve the outcome of filters above its limit. If the verdict says
+Two different executions can return tied rows in different orders.
+When the assigned join preserves the input bag of a terminal Sort, the
+verifier can compare every legal peer order. A literal TopSort observes
+the corresponding prefixes. This proof requires visible sort keys and
+only direct result projections above the sort. It establishes equality
+of the sets of possible results. See the [staged sort argument](../TRUSTED_CORE.md#unstaged-cbo-joins).
+
+For a hidden order key or a filter above TopSort the verifier checks
+whether a choice of peers can affect the result. If the verdict says
 that a sort needs one row per key, try `--rows 1` to check the smallest
 input first. A known uniqueness constraint such as
 `--max-key-rows /Root/t1:c=1` may let the checker prove larger bounds.
 This option includes rows with NULL keys. The resulting proof is
 conditional on the declared constraint.
+
+When a rewrite changes the sort keys or directions, the verifier can
+compare [strict order on pairs of visible rows](../TRUSTED_CORE.md#comparing-different-sort-keys)
+alongside the result bags. This SMT check requires a complete result
+on each side. Use `--explicit-rows` to check the original sort programs.
 
 For a bag comparison of two filters and projections over the same base table,
 the verifier can discharge a large bound using one arbitrary input row. Each

@@ -26,12 +26,13 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `d470d0f881f` reproduced all 886 frozen two-row
-JSON verdicts in 59 seconds with 18 workers. The executable ran outside
+The standalone binary at `a70f308cafd` reproduced all 886 frozen two-row
+JSON verdicts in 66 seconds with 18 workers. The executable ran outside
 the source tree with `PYTHONPATH` unset. The source command reproduced
-all 4,302 frozen v1 verdicts. Against `fe7fba3946e`, only three
-post-logical comparisons in the four suites below changed at each
-bound. Each moved from `UNSUPPORTED` to `UNKNOWN` with a guard example.
+all 4,302 frozen v1 verdicts. Against `d470d0f881f`, four post-logical
+comparisons in the four suites below moved from `UNSUPPORTED` to
+`VERIFIED_BOUNDED` at each bound. Seven other comparisons now prove by
+bag congruence under a common terminal sort instead of archive identity.
 All 2,304 generated comparisons matched at both bounds. All 2,082 [window](#window-rewrites), 538
 [grouped DISTINCT](#grouped-distinct), 530 [set operations](#set-operations)
 and 1,132 [Decimal join](#decimal-joins) verdicts matched the previous run.
@@ -49,9 +50,9 @@ reproduced 32 explicit row results, and `--native-endpoint` matched the
 source command on the ClickBench 39 physical capture.
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`d470d0f881f` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`a70f308cafd` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`927919bfe8240d12c2946cea4996d1249533f4de0337788e28edde59c1f389a4`.
+`058060472eb0df56f4a61e3937858c78c7f7c20105930a67e8769cbbfa4a1f30`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -72,9 +73,9 @@ four exclusions are Decorrelation 66 event 2, 67 event 5, and
 68 and 69 event 7. A scalar cardinality check may run for an unused
 group. Each `UNKNOWN` result includes a `guard_example` and an
 `in_domain_proof_method`. See [how to review a proof](TRUSTED_CORE.md#review-a-logical-proof).
-Including post-logical events gives **3,331 / 3,343** proofs at two rows
-with eight unknowns and four unsupported comparisons. At 10¹⁸ rows the
-combined result is **3,327 / 3,343** with eleven unknowns and five unsupported.
+Including post-logical events gives **3,335 / 3,343** proofs at two rows
+with eight unknowns and no unsupported comparisons. At 10¹⁸ rows the
+combined result is **3,331 / 3,343** with eleven unknowns and one unsupported.
 
 Both bounds met the 95% target for changed logical comparisons. Both
 sweeps exited 1 because five first pruning events are missing a reliable
@@ -136,8 +137,6 @@ separate from the mutation suite below.
 
 | Open post-logical comparison | Events | Remaining issue |
 |---|---|---|
-| Aggregation 67 | 11 | A limit can cut a tie on a partial sort key. |
-| SubqueryInProjection 02 | 17, 18, 21 | A sort tie can contain different visible rows after join assignment. |
 | Decorrelation 67, 68, 69 | 12, 14, 14 respectively | Multiple rows per key can trigger the scalar COUNT guard. All three prove at one row. |
 | JsonValueDistinct 01 | 8 | The [native replay](FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns) finds different strings on subcolumns. The capture leaves the storage accessor unspecified. |
 
@@ -160,20 +159,28 @@ With `--max-key-rows /Root/t2:b=1`, all three ordinary comparisons proved
 at both bounds. Explicit two-row SMT confirmed all three. Restricting
 `t2.c` instead left all three unknown at both bounds.
 
-All four [sort checks](TRUSTED_CORE.md#unstaged-cbo-joins) proved at
-one row. They also proved at two and 10¹⁸ rows with the following
-additional assumptions. The cap counts NULLs together.
+The [terminal sort argument](TRUSTED_CORE.md#unstaged-cbo-joins) closed
+four post-logical comparisons at both bounds without per-key row caps.
+Aggregation 67 event 11 takes the first 100 rows ordered by `t1.b`.
+SubqueryInProjection 02 events 17, 18 and 21 sort by `t1.c`.
+Different visible rows can tie. On both sides a separate sort can
+produce every legal peer order from the same bag of joined results.
 
-| Post-logical comparison | Sufficient argument | Why ties disappear |
-|---|---|---|
-| Aggregation 67 event 11 | `--max-key-rows /Root/t2:b=1` | Fixing the joined `b` fixes `t2.c`, so there is at most one group per `b`. |
-| SubqueryInProjection 02 events 17, 18 and 21 | `--max-key-rows /Root/t1:c=1` | Each sort key identifies at most one probe and the lookup cannot multiply it. |
+Explicit two-row SMT confirmed all four proofs. Reversing the sort in
+each after-plan or changing a join key gave eight counterexamples in
+both the ordinary and explicit checks. For the reversed Aggregation 67
+sort, [comparing the two order predicates](TRUSTED_CORE.md#comparing-different-sort-keys)
+took 1.19 seconds and the full sort evaluation took 24.78 seconds in
+one parallel run. These times describe this input and machine.
+All 28 results for the originals and altered plans matched the standalone
+binary. The deliberate changes are separate from the totals above.
 
-Two-row explicit SMT confirmed all four results. Reversing the sort
-direction in each after-plan led to four counterexamples with the same
-caps in both the ordinary and explicit checks. A cap of two or a cap
-of one on `t1.b` left all four unsupported. The unrestricted totals
-above exclude the additional assumptions and the deliberate changes.
+An additional 100 generated comparisons used a left semi join, five
+orderings on two fields including a nullable payload, and either a full
+sort or a prefix of zero, one or two rows. At two rows the ordinary
+and explicit paths both proved 40 cases and found 60 counterexamples.
+The zero prefix hid all order differences. The standalone executable
+matched the source command on all 200 JSON verdicts.
 
 The [generated query set](#generated-query-checks) used 20 workers at
 two rows. A separate pass with nine workers checked the same pairs at 10¹⁸ rows.
