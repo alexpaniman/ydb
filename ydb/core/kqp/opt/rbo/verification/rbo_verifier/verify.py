@@ -879,6 +879,7 @@ def _evaluate_boundary(
     *,
     choice_scope: str | None = None,
     model_scalar_demand: bool = False,
+    complete_output: bool = True,
 ) -> RelationFamily:
     if model_scalar_demand and node_observer is None and snapshot.stage_graph is None:
         validated = logical_scalar.unordered_inputs(validated)
@@ -897,7 +898,7 @@ def _evaluate_boundary(
         )
         result = evaluator.root()
         if model_scalar_demand and totality is not None:
-            return logical_scalar.demanded_error(evaluator, result, exclusions, side)
+            return logical_scalar.demanded_error(evaluator, result, exclusions, side, complete_output=complete_output)
         return result
     return StageEvaluator(
         snapshot, database, scalar, router,
@@ -1030,7 +1031,10 @@ def _build_problem(
         router = Router(script)
         soundness_exclusions: list[MismatchBranch] = []
         model_demand = separate_stage_choices and before.stage_graph is None and after.stage_graph is None
-        if model_demand and terminals is not None and any(t.limit is not None for t in terminals):
+        # A positive TopSort still reads every filter input. Its output can
+        # omit a failing projected scalar, even after stripping the terminal.
+        complete_output = terminals is None or all(not t.start and t.limit is None for t in terminals)
+        if model_demand and not complete_output:
             # Stripping a zero Take can expose a comparison that never has
             # to execute. Only a blocking sort with positive caps is safe.
             from .physical_congruence import _has_only_blocking_limits
@@ -1040,6 +1044,7 @@ def _build_problem(
             soundness_exclusions, before_node_observer,
             choice_scope="before" if separate_stage_choices else None,
             model_scalar_demand=model_demand,
+            complete_output=complete_output,
         )
         if separate_stage_choices and observed_order is None:
             observed_order = before_family.sequence
@@ -1048,6 +1053,7 @@ def _build_problem(
             soundness_exclusions, after_node_observer, after_edge_observer,
             choice_scope="after" if separate_stage_choices else None,
             model_scalar_demand=model_demand,
+            complete_output=complete_output,
         )
         if boundary_observer is not None:
             boundary_observer("before", before_family)

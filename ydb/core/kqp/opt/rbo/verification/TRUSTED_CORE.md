@@ -1788,14 +1788,22 @@ on this shared input, respecting the original constraints. Only a decoded
 counterexample ends the search. Otherwise the ordinary comparison runs.
 
 For logical pairs, [the ordinary verifier](rbo_verifier/verify.py)
-recognizes a checked COUNT/MIN lookup on the right of a left join when
-a filter compares its value to a required left column. Between that
-join and the filter, [the trace](rbo_verifier/logical_scalar.py) can
-cross projections that keep or reorder fields under their original names.
-It rejects computed fields, renames, window outputs and checked copies.
-If every successful join outcome probes a failing group, the query
-fails under both producer and consumer timing. A failure confined to
-unmatched groups still blocks a proof. A plain unlimited integer sort
+recognizes a checked COUNT/MIN lookup on the right of a left join.
+[The trace](rbo_verifier/logical_scalar.py) follows direct copies,
+including simultaneous renames of the two comparison operands. It
+tests the count on the actual joined row. A padded row contributes no
+failure. A matched count above one forces an error in two cases.
+
+* A filter directly compares the checked field with a probe value that
+  is present on that row. A NULL probe may bypass the comparison.
+* The checked field reaches the result through copies and full sorts.
+  Even a NULL payload must pass the check to be returned. This argument
+  requires the complete output. It stops at a slice even if the paired
+  comparison has already moved below a common terminal sort and limit.
+
+If every successful join outcome requires a failing check, the query
+fails under both producer and consumer timing. Otherwise a possible
+producer failure still blocks a proof. A plain unlimited integer sort
 feeding only count or extrema through private copies or a lateral lookup
 can be omitted because those reductions observe only the bag.
 
@@ -1804,7 +1812,9 @@ derives the expected error and the remaining exclusion directly from
 pairs of base rows with equal keys. It checks both predicates with Z3
 on three symbolic rows per table. This permits an unused failing group
 beside a successful lookup. The test varies NULL matching, probe filters,
-the presence of a key domain and the use of the checked value.
+the presence of a key domain and the use of the checked value. The
+[generated cases](native_adapter/tests/check_keyed_scalar.py) also check
+the decoded witnesses against the original SQL predicates in Python.
 
 For `logical_global_scalar_congruence`, inspect the
 [direct comparison](rbo_verifier/global_scalar.py) and the original
@@ -1857,9 +1867,12 @@ For `logical_guarded_congruence`, retain the exclusions. A
 `logical_guard_node` excludes every failing group. A
 `matched_guard_node` records a mandatory probe error separately and
 excludes failures that no probe demands. On admitted inputs both rules
-therefore agree with testing the attached counts. Only the first rule
-can justify widening the count comparison to include probes that a
-filter discarded. That comparison leaves the result query unchanged.
+therefore agree with testing the attached counts. The count comparison
+can include extra probes discarded by a filter when it leaves the
+producer unchanged. If all producer counts pass, no additional probe
+can fail. Otherwise a retained probe must already force an error, and
+the larger set still includes it. Only the existence of a failure
+matters here. Successful result bags use the original filtered input.
 The [large-bound diagnostic](rbo_verifier/guard_probe.py) repeats the
 algebra at the requested bound, including capacity checks. A small SAT
 example establishes a reachable exclusion. An unsuccessful search at
