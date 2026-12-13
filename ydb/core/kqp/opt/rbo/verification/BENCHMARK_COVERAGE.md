@@ -26,15 +26,18 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `fe7fba3946e` reproduced all 886 frozen two-row
-JSON verdicts in 61 seconds with 18 workers. The executable ran outside
+The standalone binary at `d470d0f881f` reproduced all 886 frozen two-row
+JSON verdicts in 59 seconds with 18 workers. The executable ran outside
 the source tree with `PYTHONPATH` unset. The source command reproduced
-all 4,302 frozen v1 verdicts. It also matched the four suites below and
-2,304 generated comparisons at both bounds. All 2,082 [window](#window-rewrites), 538
+all 4,302 frozen v1 verdicts. Against `fe7fba3946e`, only three
+post-logical comparisons in the four suites below changed at each
+bound. Each moved from `UNSUPPORTED` to `UNKNOWN` with a guard example.
+All 2,304 generated comparisons matched at both bounds. All 2,082 [window](#window-rewrites), 538
 [grouped DISTINCT](#grouped-distinct), 530 [set operations](#set-operations)
 and 1,132 [Decimal join](#decimal-joins) verdicts matched the previous run.
-The [key range suites](#key-ranges) add 72 queries. They are tracked
-separately so the earlier denominators stay fixed.
+The [key range suites](#key-ranges) reproduced all 1,728 proofs across
+both bounds. Their 72 queries are tracked separately so the earlier
+denominators stay fixed.
 
 The [standalone program](README.md#check-a-captured-rule-change) built at
 `65e11987419` reproduced the JSON verdicts for all 886 frozen two-row
@@ -46,9 +49,9 @@ reproduced 32 explicit row results, and `--native-endpoint` matched the
 source command on the ClickBench 39 physical capture.
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`5e060ad6b8b` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`d470d0f881f` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`13e9be45027ec0076c76833f15a4cf56b86a16da3e12f63636a47ec360cec41a`.
+`927919bfe8240d12c2946cea4996d1249533f4de0337788e28edde59c1f389a4`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -70,8 +73,8 @@ four exclusions are Decorrelation 66 event 2, 67 event 5, and
 group. Each `UNKNOWN` result includes a `guard_example` and an
 `in_domain_proof_method`. See [how to review a proof](TRUSTED_CORE.md#review-a-logical-proof).
 Including post-logical events gives **3,331 / 3,343** proofs at two rows
-with five unknowns and seven unsupported comparisons. At 10¹⁸ rows the
-combined result is **3,327 / 3,343** with eight unknowns and eight unsupported.
+with eight unknowns and four unsupported comparisons. At 10¹⁸ rows the
+combined result is **3,327 / 3,343** with eleven unknowns and five unsupported.
 
 Both bounds met the 95% target for changed logical comparisons. Both
 sweeps exited 1 because five first pruning events are missing a reliable
@@ -138,9 +141,24 @@ separate from the mutation suite below.
 | Decorrelation 67, 68, 69 | 12, 14, 14 respectively | Multiple rows per key can trigger the scalar COUNT guard. All three prove at one row. |
 | JsonValueDistinct 01 | 8 | The [native replay](FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns) finds different strings on subcolumns. The capture leaves the storage accessor unspecified. |
 
-The three post-logical Decorrelation cases also proved at both bounds
-with `--max-key-rows /Root/t2:b=1`. Explicit two-row SMT confirmed all
-three. Restricting `t2.c` instead left them unsupported in all three runs.
+The three post-logical Decorrelation cases now return `UNKNOWN` at both
+bounds. Each example has an empty outer table and two lookup rows for
+the same key. Both plans agree when no unused group can fail the check.
+They also agree under each [fixed timing assumption](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar).
+Whether join assignment preserves the time of the check remains open.
+
+Explicit SMT compared errors and successful bags below the matching
+terminal sorts at two, three and four rows. All 18 comparisons passed
+across the three queries and two timings. Changing the attachment key
+from `t1.b` to `t1.c` gave 18 counterexamples. Under producer timing
+both plans succeeded with different results. At both two and 10¹⁸ rows
+the conditional command found a counterexample for each changed join
+under each timing. These diagnostic results are separate from the totals
+above.
+
+With `--max-key-rows /Root/t2:b=1`, all three ordinary comparisons proved
+at both bounds. Explicit two-row SMT confirmed all three. Restricting
+`t2.c` instead left all three unknown at both bounds.
 
 All four [sort checks](TRUSTED_CORE.md#unstaged-cbo-joins) proved at
 one row. They also proved at two and 10¹⁸ rows with the following

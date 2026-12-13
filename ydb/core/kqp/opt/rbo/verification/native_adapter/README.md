@@ -103,6 +103,10 @@ cannot fail. It checks the input per grouping key or, for a filter
 selecting one ROW_NUMBER, the capacity of the partition counter. Use
 `verify` directly on the native pair in this case. Standalone `lower`
 cannot export a plan whose interpretation still depends on the bound.
+If an unused lookup group could fail the check, `verify` may report
+`UNKNOWN` with a `guard_example` for both plans. To compare the two
+choices for when to check that group, use
+[`verify-scalar-timing`](#checking-when-a-logical-rewrite-demands-a-scalar).
 
 The same check applies when an assigned join could change the order
 of visible rows with equal sort keys. A terminal TopSort must also
@@ -805,10 +809,30 @@ The diagnostic finds an empty outer table and two inner rows with one
 key. Producer timing gives a conditional counterexample. Consumer timing
 proves this projection equivalent within the bound.
 
+For an example after join assignment, use the directory
+`subqueries.Decorrelation-67.sql.r0.e012` as `pair`. Keep the original
+observation even though the comparison starts later in the plan.
+
+```bash
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
+python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 2
+for timing in producer consumer; do
+  python3 -m native_adapter verify-scalar-timing "${plans[@]}" --solver "$z3" \
+    --rows 1000000000000000000 --timing "$timing"
+done
+```
+
+With an empty outer table, two lookup rows for the same key can fail
+the check on both sides. The ordinary verdict is `UNKNOWN` (exit 2).
+The conditional commands both prove equivalence because each applies
+the same timing to both plans. The optimizer might change that timing.
+Other unresolved requirements, such as a visible sort tie, still block
+the timing check.
+
 | Exit | Status | What to inspect |
 |---:|---|---|
 | 0 | `VERIFIED_BOUNDED_CONDITIONAL` | `proof_method`, `assumption`, the reported bounds and observation |
-| 1 | `COUNTEREXAMPLE_CONDITIONAL` | `witness`, `outcomes`, `guards` and `witness_error_side` (null for two different successful bags) |
+| 1 | `COUNTEREXAMPLE_CONDITIONAL` | `sample_bounds`, `witness`, `outcomes`, `guards` and `witness_error_side` (null for two different successful bags) |
 | 2 | `UNKNOWN` | `reason`, including unmatched ordering or a limit that might hide a bag difference |
 
 These are [conditional comparisons](../TRUSTED_CORE.md#scalar-timing-and-complete-results).

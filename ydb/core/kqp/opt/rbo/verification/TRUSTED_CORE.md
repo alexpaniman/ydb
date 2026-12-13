@@ -1380,7 +1380,10 @@ the final observation. [Implementation](rbo_verifier/group_cardinality.py)
 
 For logical pairs, [the ordinary verifier](rbo_verifier/verify.py)
 recognizes a checked COUNT/MIN lookup on the right of a left join when
-an immediate filter compares its value to a required left column.
+a filter compares its value to a required left column. Between that
+join and the filter, [the trace](rbo_verifier/logical_scalar.py) can
+cross projections that keep or reorder fields under their original names.
+It rejects computed fields, renames, window outputs and checked copies.
 If every successful join outcome probes a failing group, the query
 fails under both producer and consumer timing. A failure confined to
 unmatched groups still blocks a proof. A plain unlimited integer sort
@@ -1465,8 +1468,12 @@ The SMT fallback requires one unconditionally enabled outcome per side.
 On the shared database, check for different error bits and then for
 unequal bags when both sides succeed. Both obligations must be UNSAT at
 the requested bound to prove equivalence. Smaller searches can only
-supply witnesses. An error mismatch survives a positive prefix over a
-blocking sort. Unequal successful bags below a prefix can still give
+supply witnesses. The producer diagnostic first tries to expose an
+error on the lookup alone when only one side has a checked projection.
+With both tables available, the two-row search also checks successful
+bags unless a terminal limit could hide the difference. An error
+mismatch survives a positive prefix over a blocking sort.
+Unequal successful bags below a prefix can still give
 equal prefixes, so this case stays inconclusive. The checker withholds
 witnesses that depend on abstract functions.
 
@@ -1957,6 +1964,22 @@ key. A projection can forward such a key, a grouped aggregate supplies its
 grouping key, and a join can preserve a key when every preserved occurrence
 has at most one partner. A nullable NULLS DISTINCT key alone cannot
 establish uniqueness in a sort tie.
+
+An unproved scalar COUNT check on an assigned join still blocks the
+ordinary proof. If every remaining requirement is such a check, the
+[guard diagnostic](rbo_verifier/guard_probe.py) can explain the exclusion.
+The explicit evaluator must find exactly one matched check on each
+side, with every required projection accounted for by its node ID.
+The checker proves equivalence where the guards are safe at the requested
+bound, including COUNT capacity. A two-row witness for an unused failing
+group then gives `UNKNOWN`. Neither the witness nor the proof determines
+when the assigned join checks that group.
+
+The [timing command](native_adapter/scalar_diagnostic.py) may instead
+compare the plans under a stated producer or consumer assumption.
+Both paths require an independent logical observation. A sort tie,
+a possible partition counter overflow or any other unresolved native
+requirement blocks this treatment.
 
 For [set operations](native_adapter/tests/test_set_operations.py), a direct
 packed column is a total projection. The join compares String keys.
