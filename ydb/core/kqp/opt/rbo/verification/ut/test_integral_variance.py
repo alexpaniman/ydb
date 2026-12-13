@@ -7,14 +7,63 @@ import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.integral_variance import (
-    _rounded_sqrt, deviation_profile, stable_variance_domain,
+    _rounded_sqrt, deviation_profile, sequential_sample_deviation, stable_variance_domain,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, VarianceStateType, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, Project, Projection, VarianceStateType, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem
 from .test_integral_average import snapshot
 
 
 class IntegralVarianceTest(unittest.TestCase):
+    def test_scan_choices_match_after_splitting_a_filter(self):
+        # Both plans admit these two different answers for the same three rows.
+        self.assertNotEqual(sequential_sample_deviation((1, 9, 10)), sequential_sample_deviation((1, 10, 9)))
+        base = parse_snapshot(snapshot("Int64", True, grouped=True, binary64=True))
+        scan, group = base.plan.nodes
+        mean, = group.aggregates
+        deviation = replace(mean, function="stddev_samp", output="sd", state=VarianceStateType("Int64", True))
+        key, value = (Expr("gt", (Expr("column", column=c), Expr("literal", result_type=t, value=0, nullable=False)))
+                      for c, t in (("k", "Int32"), ("v", "Int64")))
+        both = Filter("both", scan.id, Expr("and", (key, value)))
+        first = Filter("first", scan.id, value)
+        last = Filter("last", first.id, key)
+        mapped = Project("map", last.id, tuple(Projection(c, Expr("column", column=c)) for c in ("v", "k")), True)
+
+        def plan(*inputs, traits=(mean, deviation), keys=("k",)):
+            result = replace(group, input=inputs[-1].id, aggregates=traits, keys=keys)
+            output = ("k", *(t.output for t in traits))
+            return replace(base, plan=replace(base.plan, nodes=(scan, *inputs, result), output=output))
+
+        def proof(a, b, allow_scan=True):
+            return proven_observation(a, b, before_evaluation=True, row_bound=10**18,
+                                      schemas=(ValidatedPlan(a).schemas, ValidatedPlan(b).schemas),
+                                      preserve_scan_order=allow_scan)
+
+        for traits in ((deviation,), (mean,), (mean, deviation)):
+            left = plan(both, traits=traits)
+            right = plan(first, last, mapped, traits=traits)
+            for a, b in ((left, right), (right, left)):
+                self.assertIsNone(proof(a, b, allow_scan=False))
+                self.assertEqual(proof(a, b), "bag")
+                problem = build_transformation_pair_problem(a, b, 10**18, 2000, observation_snapshot=a)
+                self.assertEqual(problem.proof_method, "logical_bag_congruence")
+
+        # Keep the visible column order when permuting or duplicating states.
+        original = plan(both)
+        permuted = plan(first, last, traits=(deviation, mean))
+        copied = plan(first, last, traits=(mean, deviation, replace(mean, output="copy")))
+        constant = Projection("v", Expr("literal", result_type="Int64", value=1, nullable=True))
+        for changed in (plan(first), plan(first, last, keys=("k", "v")),
+                        plan(first, last, replace(mapped, ordered=False)),
+                        plan(first, last, replace(mapped, columns=(constant, mapped.columns[1]))),
+                        replace(permuted, plan=replace(permuted.plan, output=original.plan.output)),
+                        replace(copied, plan=replace(copied.plan, output=original.plan.output)),
+                        replace(original, plan=replace(original.plan, nodes=(
+                            replace(scan, storage="column"), *original.plan.nodes[1:])))):
+            self.assertIsNone(proof(original, changed))
+            self.assertIsNone(proof(changed, original))
+
     def test_subbags_respect_observed_multiplicities_and_every_reduction(self):
         examples = [
             ([], True), ([None, 0, 0, 1, 1], True), ([0, 1, 1, 6], False),

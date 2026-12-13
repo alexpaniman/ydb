@@ -77,12 +77,8 @@ class AggregateFacts:
     finite_inputs: bool = False
 
 
-def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts, *, single_scan=False):
-    """Check that matching input bags suffice for a completed aggregate.
-
-    Only a caller that preserves the visitation choices of one scan may
-    request single_scan. This permits matching rounded AVG schedules.
-    """
+def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts):
+    """Check that matching bags suffice even with independent reduction orders."""
     finite_sum_bound, units = facts.finite_sum_bound, facts.units
     constant_input = facts.constant_input
     if trait.unwrap:
@@ -141,7 +137,7 @@ def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts, *, sing
         # If those sums are exact, the last addition in any reduction tree
         # rounds the same total once. Both plans divide by the same count.
         exact_children = (max_rows - 1) * units <= 1 << 53 and max_rows < 1 << 64
-        return single_scan or max_rows <= 2 or zero_only or exact_children
+        return max_rows <= 2 or zero_only or exact_children
     if finite_sum_bound is None:
         return False
     if trait.function == "avg" and trait.state is not None and trait.state.kind == "decimal" and max_rows < 1 << 64:
