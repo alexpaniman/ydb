@@ -1030,6 +1030,11 @@ def _build_problem(
         router = Router(script)
         soundness_exclusions: list[MismatchBranch] = []
         model_demand = separate_stage_choices and before.stage_graph is None and after.stage_graph is None
+        if model_demand and terminals is not None and any(t.limit is not None for t in terminals):
+            # Stripping a zero Take can expose a comparison that never has
+            # to execute. Only a blocking sort with positive caps is safe.
+            from .physical_congruence import _has_only_blocking_limits
+            model_demand = all(_has_only_blocking_limits(s) for s in originals)
         before_family = _evaluate_boundary(
             before, before_validated, database, scalar, router, "before",
             soundness_exclusions, before_node_observer,

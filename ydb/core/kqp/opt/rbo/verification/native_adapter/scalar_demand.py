@@ -7,6 +7,7 @@ from rbo_verifier import smt, verify
 from rbo_verifier.analysis import ValidatedPlan, analyze_validated
 from rbo_verifier.bounds import TableRowBounds, bound_json, table_rows
 from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
+from rbo_verifier.global_scalar import global_scalar_equivalent
 from rbo_verifier.ir import (
     Aggregate, Expr, Filter, InSubplan, Join, PointLookup, Project, Scan, expression_columns, plan_node_inputs, query_parameters,
 )
@@ -357,6 +358,8 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
         inputs = [term.bag if (term := logical_terminal(v)) else v for v in (left, right)]
         if keyed_scalar_equivalent(*inputs, bound, (before, after)):
             return {**report, "status": "NO_CANDIDATE", "proof_method": "logical_keyed_scalar_congruence"}
+        if global_scalar_equivalent(*inputs, bound, (before, after)):
+            return {**report, "status": "NO_CANDIDATE", "proof_method": "logical_global_scalar_congruence"}
         searches = [bound]
         if any(table_rows(bound, t) > 2 for t in before.tables if not t.derived_from):
             searches.insert(0, replace(bound, default=2))

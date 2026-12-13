@@ -195,7 +195,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
             before, after, bound, timeout_ms, observation_snapshot=observation, structural_only=True)
         if (strict is not None and strict.proof_method and not strict.soundness_exclusions
                 and (strict.proof_method in {"logical_membership_scalar_congruence", "logical_checked_filter_congruence",
-                                             "logical_keyed_scalar_congruence"}
+                                             "logical_keyed_scalar_congruence", "logical_global_scalar_congruence"}
                      or all(_bounded(v, columns, bound) for v, columns in checks))):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": strict.proof_method}
         a, b = logical_terminal(left), logical_terminal(right)

@@ -94,55 +94,71 @@ def matched_failure(relation: Relation, count: str):
                               smt.lt(smt.ONE, row.values[count].value)) for row in relation.rows))
 
 
-def demanded_error(
-    evaluator: Evaluator,
-    result: RelationFamily,
-    exclusions: list[MismatchBranch],
-    side: str,
-) -> RelationFamily:
-    """Turn a *matched* checked lookup into a query error, irrespective of timing.
-
-    A grouped COUNT/MIN lookup can also contain unused keys. On those
-    inputs the producer may enforce cardinality before the probe, so retain
-    the exclusion unless some failing lookup is unconditionally consumed.
-    """
+def _can_avoid_failure(evaluator, checked, side):
+    """Return a successful escape condition, or None without a demand proof."""
+    from .global_scalar import direct_comparison
     from .physical_congruence import _counted_scalar
 
-    relevant = [(i, b) for i, b in enumerate(exclusions)
-                if b.scalar_guard_side == side and b.logical_guard_node is not None]
-    if len(relevant) != 1 or evaluator.snapshot.plan.subplans:
-        return result
-    index, guard = relevant[0]
     nodes = evaluator.nodes
-    checked = nodes[guard.logical_guard_node]
     values = [c for c in checked.columns if c.require_at_most_one is not None]
     if len(values) != 1 or not _counted_scalar(nodes, checked, values[0], evaluator.schemas, allow_group_keys=True):
-        return result
+        return None
+    if not nodes[checked.input].keys:
+        comparison = direct_comparison(evaluator.snapshot, evaluator.schemas)
+        if comparison is not None and comparison.guard == checked.id:
+            # The closed input fixes the count. Given a failing count, only
+            # an empty probe can avoid reading the single checked row.
+            probe = comparison.probe.plan.root
+            return successful_family_reachable(
+                evaluator.node(probe), evaluator.scalar.script, f"{side}:empty_probe:{probe}",
+                lambda relation: smt.not_(smt.or_(*(row.present for row in relation.rows))),
+            )
     value, count = values[0].output, values[0].require_at_most_one
     if not any(c.output == count and c.expression.kind == "column" and c.expression.column == count
                for c in checked.columns):
-        return result
+        return None
     current = nodes[evaluator.snapshot.plan.root]
     while ((isinstance(current, Project) and not current.logical_window)
            or (isinstance(current, Sort) and current.limit is None)):
         current = nodes[current.input]
     if not isinstance(current, Filter):
-        return result
+        return None
     join = comparison_input(nodes, current)
     if not isinstance(join, Join) or join.kind != "left" or join.right != checked.id:
-        return result
+        return None
     # A nullable probe or a compound predicate can bypass the comparison.
     probe = comparison_probe(current.predicate, value, evaluator.schemas[join.left])
     if probe is None or probe.nullable:
-        return result
+        return None
 
     def safe_probe(relation: Relation):
         return smt.not_(matched_failure(relation, count))
 
     # A sort in the scalar input can introduce several possible visit orders.
     # Count the error as inevitable only if none can successfully avoid it.
-    safe = successful_family_reachable(evaluator.node(join.id), evaluator.scalar.script,
+    return successful_family_reachable(evaluator.node(join.id), evaluator.scalar.script,
                                        f"{side}:unconditional_probe:{join.id}", safe_probe)
+
+
+def demanded_error(
+    evaluator: Evaluator,
+    result: RelationFamily,
+    exclusions: list[MismatchBranch],
+    side: str,
+) -> RelationFamily:
+    """Turn a matched checked lookup into a query error, irrespective of timing.
+
+    The producer may also enforce cardinality before any probe, so retain
+    the exclusion unless some failing lookup is unconditionally consumed.
+    """
+    relevant = [(i, b) for i, b in enumerate(exclusions)
+                if b.scalar_guard_side == side and b.logical_guard_node is not None]
+    if len(relevant) != 1 or evaluator.snapshot.plan.subplans:
+        return result
+    index, guard = relevant[0]
+    safe = _can_avoid_failure(evaluator, evaluator.nodes[guard.logical_guard_node], side)
+    if safe is None:
+        return result
     demanded = smt.and_(guard.predicate, smt.not_(safe))
     # Do not let a conditional congruence assume a total producer from
     # discharging just the unused-key exclusion.
