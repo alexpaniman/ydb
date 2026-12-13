@@ -342,6 +342,7 @@ def build_problem(
     boundary_observer: BoundaryObserver | None = None,
     comparison_observer: ComparisonObserver | None = None,
     use_physical_congruence: bool = False,
+    explicit_rows: bool = False,
 ) -> Problem:
     """Build the canonical row encoding, or opt into the solver-only structural proof."""
     _check_boundary_roles(before, after)
@@ -355,9 +356,9 @@ def build_problem(
         after_edge_observer,
         boundary_observer,
         comparison_observer,
-        allow_physical_congruence=use_physical_congruence,
-        allow_terminal_order_certificate=True,
-        allow_endpoint_bag_probe=True,
+        allow_physical_congruence=use_physical_congruence and not explicit_rows,
+        allow_terminal_order_certificate=not explicit_rows,
+        allow_endpoint_bag_probe=not explicit_rows,
     )
 
 

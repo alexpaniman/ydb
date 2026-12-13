@@ -1917,6 +1917,18 @@ class SolverTest(unittest.TestCase):
                 path.write_text(json.dumps(plan))
             code = main(["verify-endpoint", *map(str, paths), "--solver", SOLVER, "--row-bounds", "1", str(10**18)])
             digests = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+            with redirect_stdout(io.StringIO()) as audit:
+                status = main(["verify-endpoint", *map(str, paths), "--solver", SOLVER, "--explicit-rows",
+                               "--row-bounds", "1", str(10**18)])
+            direct, too_large = json.loads(audit.getvalue())["results"]
+            self.assertEqual(status, 2)
+            self.assertEqual(direct["status"], "COUNTEREXAMPLE")
+            self.assertEqual(too_large["status"], "UNSUPPORTED")
+            self.assertNotIn("witness", too_large)
+            for entry in direct, too_large:
+                self.assertTrue(entry["explicit_rows"])
+                self.assertEqual(entry["native_structure_sha256"], digests)
+                self.assertNotIn("witness_row_bound", entry)
         small, large = json.loads(output.getvalue())["results"]
         self.assertEqual(code, 1)
         self.assertEqual([small["status"], large["status"]], ["COUNTEREXAMPLE"] * 2)

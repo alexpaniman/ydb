@@ -113,11 +113,8 @@ def parser(*, native=False, native_endpoints=False, contracts=False) -> argparse
     else:
         result.set_defaults(search_scalar_witness=False, via=[])
     result.add_argument("--timeout-ms", type=int, default=10_000)
-    if not native_endpoints:
-        result.add_argument("--explicit-rows", action="store_true",
-                            help="cross-check a transformation pair with the full row model at a small bound")
-    else:
-        result.set_defaults(explicit_rows=False)
+    result.add_argument("--explicit-rows", action="store_true",
+                        help="cross-check a transformation pair or physical endpoints with the full row model at a small bound")
     result.add_argument(
         "--construction-timeout-ms", type=int,
         help="POSIX deadline for loading, model construction and --emit-smt rendering; expiry is UNKNOWN",
@@ -181,8 +178,8 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
     if options.diagnostic_transformation_pair != (options.diagnostic_observation_snapshot is not None):
         return _error("INVALID_ARGUMENT", "--diagnostic-transformation-pair requires --diagnostic-observation-snapshot, which is only valid with pair", comparison_scope)
     if options.explicit_rows:
-        if not options.diagnostic_transformation_pair or options.via or options.search_scalar_witness:
-            return _error("INVALID_ARGUMENT", "--explicit-rows requires a direct pair without --via or --search-scalar-witness",
+        if options.diagnostic_transformation_prefix or options.via or options.search_scalar_witness:
+            return _error("INVALID_ARGUMENT", "--explicit-rows requires a direct pair or endpoints without --via or --search-scalar-witness",
                           comparison_scope)
         verdict_metadata["explicit_rows"] = True
     if bundled:
@@ -615,10 +612,13 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 builder = (build_transformation_pair_problem if options.diagnostic_transformation_pair
                            else build_transformation_prefix_problem if options.diagnostic_transformation_prefix else build_problem)
                 inputs = pairs[0]
-            if builder in (build_problem, build_bundle_problem) and observer is None and options.emit_smt is None:
-                observation_options["use_physical_congruence"] = True
             if options.explicit_rows:
-                observation_options["explicit_rows"] = True
+                # With no certificates a bundle already evaluates every
+                # result on the full shared database.
+                if builder is not build_bundle_problem:
+                    observation_options["explicit_rows"] = True
+            elif builder in (build_problem, build_bundle_problem) and observer is None and options.emit_smt is None:
+                observation_options["use_physical_congruence"] = True
             explain_pair = (options.diagnostic_transformation_pair and not options.explicit_rows
                             and not any(isinstance(p, NativeWindowProgram) for p in inputs)
                             and "observation_snapshot" in observation_options and observer is None

@@ -15,6 +15,31 @@ from .test_join import SOLVER
 
 class LoweredPlanDiagnosticsTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_explicit_capture_rechecks_every_bound_and_result(self):
+        from .test_row_lifting import plan, staged_distinct
+
+        before = plan(("filter", "distinct", 2))
+        for slots in (1, 2):
+            pair = before, staged_distinct()
+            loader = mock.Mock(return_value=((pair,) * slots, {"capture": "fixed"}))
+            output = io.StringIO()
+            args = ["--capture", "report", "--solver", str(SOLVER), "--explicit-rows",
+                    "--row-bounds", "1", "2", str(10**18)]
+            with redirect_stdout(output):
+                code = cli.main(args, native_loader=object(), native_capture_loader=loader)
+            self.assertEqual(code, 2)
+            loader.assert_called_once_with(Path("report"))
+            one, two, large = json.loads(output.getvalue())["results"]
+            for row in (one, two, large):
+                self.assertTrue(row["explicit_rows"])
+                self.assertNotIn("solver_row_bound", row)
+                self.assertNotIn("implied_by_row_bound", row)
+            self.assertEqual(large["status"], "UNSUPPORTED")
+            self.assertIn("candidate rows", large["reason"])
+            for row in (one, two):
+                self.assertEqual((row["status"], row.get("proof_method")), ("VERIFIED_BOUNDED", "smt"))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_rounding_example_for_saved_pair_respects_bound_and_formula_request(self):
         from .test_logical_congruence import split_distinct_pair
 

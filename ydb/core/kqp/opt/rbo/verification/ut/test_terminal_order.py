@@ -440,6 +440,7 @@ class TerminalOrderBuilderScopeTest(unittest.TestCase):
         class StopBeforeConstruction(Exception):
             pass
         builders = (
+            lambda: verify.build_problem(before, after, 2, use_physical_congruence=True, explicit_rows=True),
             lambda: bundle.build_bundle_problem(((before, after),), 2),
             lambda: bundle.build_bundle_problem(((before, after), (before, after)), 2),
             lambda: verify.build_transformation_prefix_problem(before, after, 2),
