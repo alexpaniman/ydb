@@ -281,12 +281,27 @@ class ScalarTimingTests(unittest.TestCase):
             self.assertEqual(example["sample_bounds"]["integer_ranges"], row["integer_ranges"])
             self.assertEqual(example["failed_guards"],
                              [{"side": "after", "node": "checked", "condition": "producer_count"}])
+            proof = row["restricted_proofs"]["scalar_lookups"]
+            self.assertEqual(proof["status"], "VERIFIED_BOUNDED")
+            self.assertEqual(proof["row_bound"], row["row_bound"])
+            self.assertEqual(proof["integer_ranges"], row["integer_ranges"])
+            self.assertEqual(proof["table_row_bounds"], {"T": 1})
+            self.assertEqual(proof["replay_bounds"], [
+                f"--rows={row['row_bound']}", "--table-rows=T=1", "--integer-range=T.v=7..7"])
+        # A failed optional recheck cannot erase the original exclusion.
+        from rbo_verifier.cli import _ConstructionTimeout
+        with mock.patch("rbo_verifier.guard_probe.restricted_proof", side_effect=_ConstructionTimeout):
+            code, result = check("--rows", "2")
+        self.assertEqual((code, result["status"]), (2, "UNKNOWN"))
+        self.assertIn("guard_example", result)
+        self.assertNotIn("restricted_proofs", result)
         code, result = check("--rows", "2", "--table-rows", "T=1")
         self.assertEqual((code, result["status"]), (0, "VERIFIED_BOUNDED"))
         self.assertNotIn("guard_example", result)
         code, result = check("--rows", "2", "--explicit-rows")
         self.assertEqual((code, result["status"]), (2, "UNKNOWN"))
         self.assertNotIn("guard_example", result)
+        self.assertNotIn("restricted_proofs", result)
         # A failed sample must fall back to the full check at this bound.
         with mock.patch("rbo_verifier.guard_probe.check", return_value=None) as diagnostic:
             code, result = check("--rows", "2")

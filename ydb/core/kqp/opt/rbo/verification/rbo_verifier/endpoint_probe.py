@@ -14,6 +14,7 @@ from .integral_average import AVG_INPUT_CONDITION
 from .integral_variance import DEVIATION_INPUT_CONDITION
 from .ir import Filter, Project, ScalarSubplan, Scan
 from .moment_examples import compact_scan_example, initial_rounding_example
+from .restricted_proof import with_replay_bounds
 from .scalar_lookup import propose_dependencies
 from .types import INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds
 from .verify import Result
@@ -120,7 +121,8 @@ def explain(pairs, bound):
         slots = bundle.verify_endpoint_congruence(pairs, candidate)
         if all(slot["proved"] for slot in slots):
             proof = Result("VERIFIED_BOUNDED", candidate, input_semantic_mode=mode).to_json()
-            return {**proof, "proof_method": "physical_plan_congruence", "results": slots}
+            verdict = {**proof, "proof_method": "physical_plan_congruence", "results": slots}
+            return with_replay_bounds(verdict, candidate, bundle._union_catalog(pairs))
         return None
 
     def conditional(reason, slots, premise, command, **conditions):

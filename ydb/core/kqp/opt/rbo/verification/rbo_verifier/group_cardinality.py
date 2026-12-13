@@ -9,25 +9,27 @@ from .ir import Aggregate, Filter, Join, Limit, Project, Scan, Sort, _conjuncts,
 from .types import DOUBLE, INTEGER_TYPES, integer_bounds
 
 
-def scan_group_bound(nodes, tables, limit, bound):
-    """Trace fixed group fields through a non-expanding logical pipeline.
-
-    Every surviving row has a distinct contributing scan occurrence.
-    Stop at a global aggregate (one result) or a possible fan-out.
-    """
-    fixed = set(limit.keys)
-    node = nodes[limit.input]
+def trace_group_input(nodes, input_id, keys):
+    """Follow fixed fields through aliases and non-expanding operators."""
+    fixed = set(keys)
+    node = nodes[input_id]
     while isinstance(node, (Project, Filter, Sort, Aggregate)):
         if isinstance(node, Project):
             fixed = {p.expression.column for p in node.columns
                      if p.output in fixed and p.expression.kind == "column"}
         elif isinstance(node, Aggregate):
-            if node.phase != "undefined":
-                return None
-            if not node.keys:
-                return 1
+            if node.phase != "undefined" or not node.keys:
+                break
             fixed.intersection_update(node.keys)
         node = nodes[node.input]
+    return node, fixed
+
+
+def scan_group_bound(nodes, tables, limit, bound):
+    """Each surviving row needs a distinct scan occurrence, except at a global aggregate."""
+    node, fixed = trace_group_input(nodes, limit.input, limit.keys)
+    if isinstance(node, Aggregate) and node.phase == "undefined" and not node.keys:
+        return 1
     if not isinstance(node, Scan) or tables[node.table].derived_from is not None:
         return None
     table = tables[node.table]

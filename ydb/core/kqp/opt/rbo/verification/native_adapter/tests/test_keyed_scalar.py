@@ -427,6 +427,13 @@ class AssignedScalarTests(unittest.TestCase):
             self.assertEqual(len(sample["witness"]["T"]), 2)
             self.assertEqual(sample["failed_guards"], [
                 {"side": side, "node": "checked", "condition": "unprobed_group"} for side in ("before", "after")])
+            proof = report["restricted_proofs"]["scalar_lookups"]
+            self.assertEqual(proof["replay_bounds"], [f"--rows={cap}", "--max-key-rows=T:k=1"])
+            replay = self.compare(*proof["replay_bounds"])
+            self.assertEqual(replay["status"], "VERIFIED_BOUNDED")
+            for field in ("row_bound", "key_row_bounds", "proof_method", "observation_kind"):
+                self.assertEqual(replay[field], proof[field])
+            self.assertNotIn("key_row_bounds", report)
         self.assertEqual(self.compare("--rows", "1")["status"], "VERIFIED_BOUNDED")
         self.assertEqual(self.compare("--rows", "2", "--explicit-rows")["status"], "UNSUPPORTED")
         self.assertEqual(self.compare("--rows", str(2**64))["status"], "UNSUPPORTED")
@@ -434,6 +441,16 @@ class AssignedScalarTests(unittest.TestCase):
                          "UNSUPPORTED")
         changed = change(self.after, "attach", keys=(JoinKey("z", "k"),))
         self.assertEqual(self.compare("--rows", "2", after=changed)["status"], "UNSUPPORTED")
+
+    def test_lookup_recheck_cannot_ignore_changed_join_or_another_native_obligation(self):
+        unknown_tie = RequiredGroupBound("attach", ("p",), 1, "tie")
+        blocked = NativeContextBoundary(self.after, "join", (self.guard, unknown_tie))
+        proof = guard_probe.restricted_proof(
+            self.before, self.after, self.anchor, 2, 5000, "unused", (blocked,))
+        self.assertIsNone(proof)
+        changed = change(self.after, "attach", keys=(JoinKey("z", "k"),))
+        proof = guard_probe.restricted_proof(self.before, changed, self.anchor, 2, 5000, "unused", ())
+        self.assertIsNone(proof)
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_changed_attachment_can_change_results_without_changing_producer_errors(self):
