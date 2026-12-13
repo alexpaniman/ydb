@@ -270,6 +270,11 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         witness = _scalar_witness(options, results, pair_once, check) if options.search_scalar_witness else None
         for bound, verdict in sorted(results.items()):
             if not options.explicit_rows and verdict["status"] == "COUNTEREXAMPLE" and "witness" in verdict:
+                # Preserve the actual witness size across a bound sweep.
+                # Single checks already carry solver_row_bound. Their
+                # witness_row_bound is reserved for a separate search.
+                if options.row_bounds is not None and verdict.get("solver_row_bound") == 1:
+                    verdict["witness_row_bound"] = 1
                 witness = verdict
             elif (witness is not None and bound >= witness["row_bound"] and verdict["status"] in {"UNKNOWN", "UNSUPPORTED"}
                   and (options.capture is not None or
@@ -781,9 +786,6 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             )
             return 0, verdict
         result = solve(problem, options.solver, bound, solver_ms)
-        if (result.status == "COUNTEREXAMPLE" and result.witness is not None
-                and problem.proof_method == "single_row_bag_smt"):
-            observation_metadata["witness_row_bound"] = 1
         if (result.status == "UNKNOWN" and problem.proof_method == "single_row_bag_smt"
                 and problem.abstract_udf and not problem.soundness_exclusions):
             from .row_lifting import function_condition
