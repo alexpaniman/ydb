@@ -64,9 +64,9 @@ grouping and a join back to the original rows. It also checks numerical
 limits at the requested bound. These proof records cannot be exported as
 row snapshots. An explicit row check needs the independent interpreter.
 
-When a column read has a range outside the C++ predicate exporter's vocabulary,
+When a base read has a range outside the C++ predicate exporter's vocabulary,
 the native archive retains its execution route and marks the read with
-`native_range`. The interpreter follows the serialized `RangeFinalize`,
+`native_range`. For column storage the interpreter follows the serialized `RangeFinalize`,
 `RangeMultiply`, `RangeUnion`, `RangeIntersect` and `RangeFor` nodes for
 bounded unions and intersections of literal intervals on a required integer
 key. Integral endpoints can have a different width or signedness from the
@@ -79,15 +79,23 @@ The adapter also recognizes a total Boolean test that chooses between
 the full first-key range and an empty range. It validates both branches
 even when the test has folded to a constant.
 It combines the resulting predicate with any pushed OLAP filter.
-Other marked range shapes require an offline handler before verification.
+
+On both stores a computed range can compare a required Decimal key
+with a literal or external parameter of the same precision and scale.
+The [source selection checks](../TRUSTED_CORE.md#row-and-column-key-ranges)
+reject a Decimal literal override on row storage. A row source with a
+literal range uses that range in preference to the computed expression.
+For required Int32 and Int64 keys, both boundaries may share a point
+prefix followed by one interval. The remaining fields are unrestricted.
+Use current captures for [range checks](../offline/README.md#check-key-ranges).
 
 The same native range program can occur before stage assignment. For an
-unordered ColumnShard read without a pushed limit, the adapter can interpret
+unordered read without a pushed limit, the adapter can interpret
 the range and the actual storage filter directly from an ordinal capture.
 It binds a pruned primary-key column privately to the scan when the range
 needs it. A storage filter can contain a scalar kernel or typed comparisons
 with a Boolean coalesce. An archived original SQL predicate is provenance.
-The verifier evaluates the program the column source consumes.
+The verifier evaluates the program the physical source consumes.
 
 For [unstaged CBO joins](../TRUSTED_CORE.md#unstaged-cbo-joins), `verify`
 can use the requested row bound to prove that a scalar COUNT guard

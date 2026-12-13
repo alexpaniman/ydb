@@ -70,6 +70,33 @@ reliable before-plan. It appears in `import.json` as a capture gap. Import
 exits 1 for gaps and retains valid comparisons. Exit 2 indicates a failed import.
 Queries that never produce a plan do not count as proofs.
 
+### Check key ranges
+
+Use `for suite in decimal-ranges-row decimal-ranges-column exclusive-ranges`
+in the [preparation loop](#prepare-a-rule-corpus-once). The two Decimal
+suites each cover 14 literal predicates from
+[`kqp_rbo_decimal_ranges_ut.cpp`](../../../../ut/rbo/kqp_rbo_decimal_ranges_ut.cpp)
+and six comparisons with a symbolic parameter. The integer suite covers
+32 distinct queries from
+[`kqp_rbo_exclusive_range_ut.cpp`](../../../../ut/rbo/kqp_rbo_exclusive_range_ut.cpp)
+using separate tables for each key width and layout. Its parameters
+range over the declared type, including equal and reversed endpoints.
+
+```bash
+python3 -m offline sweep "$corpora/decimal-ranges-row" "$corpora/decimal-ranges-column" \
+  "$corpora/exclusive-ranges" --solver "$solver" --rows 2 --output "$work/ranges-two" --workers 8
+
+plans="$work/captures/exclusive-ranges/history/ExclusiveRangeInt32-05.sql"
+"$v/bin/kqp_rbo_verify" --native-endpoint \
+  "$plans/native-structure-0.json" "$plans/native-structure-1.json" \
+  --solver "$solver" --row-bounds 2 1000000000000000000
+```
+
+The second command checks `k > $p AND k < $p`. The result must be empty
+for every parameter. For a negative control keep the Initial archive
+from case 05 and use the Final archive from case 06, which includes
+both endpoints. One row with `k = $p` distinguishes the plans.
+
 ### Check Decimal joins
 
 Use `decimal-joins` as the suite in the [preparation loop](#prepare-a-rule-corpus-once).

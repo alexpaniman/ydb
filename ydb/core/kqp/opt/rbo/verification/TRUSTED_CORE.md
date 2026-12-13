@@ -2055,6 +2055,36 @@ to predicate evaluation and cannot become downstream columns. Empty visible
 rows still retain their presence and bag multiplicity. Native and Python
 mutations change a private key predicate and must produce a counterexample.
 
+### Row and column key ranges
+
+The [physical source builder](../physical_conversion/kqp_rbo_physical_source_builder.cpp)
+chooses the row store's `LiteralRange` when present. Otherwise it uses
+`GetRanges()`. Column storage always takes the computed range.
+The [offline reader](native_adapter/storage.py) uses the same choice at
+logical rule boundaries and when replaying a staged native range.
+A missing execution graph in an older archive requires recapture.
+
+For one required Decimal key the reader accepts a single `RangeFor`
+under `RangeUnion`, `RangeMultiply` with cap 10,000 and `RangeFinalize`.
+The required literal or parameter and the descriptor must have the
+exact key type. The [YQL range expander](../../../../../../yql/essentials/core/yql_opt_range.cpp)
+turns `===` into ordinary equality and excludes NaN from ordered comparisons.
+Inequality includes the NaN point. These semantics justify using a scalar
+comparison for membership. The result does not generalize to a raw Decimal
+storage point, where a NaN key can identify a row.
+
+For row-store literal boundaries the native reader checks the key types,
+order, bindings and inclusive flags. Both ends must give the same number
+of fields and agree on every supplied field except possibly the last.
+That makes lexicographic membership a conjunction of prefix equalities
+and two comparisons on the last field. In [MakeKeyRange](../../../executer_actor/kqp_partition_helper.cpp)
+NULL padding is below any required suffix and missing cells are above it.
+Hence a pair of inclusive boundaries on the same prefix retains all its
+suffixes. [FillKeyRange](../../../query_compiler/kqp_query_compiler.cpp)
+requires both endpoints to be inclusive to mark a point. `ExtractRanges`
+also checks the full key length. Equal exclusive endpoints give an empty
+interval. This argument assumes the compiler fix in `ffdf5f19c42`.
+
 On column storage a composite primary-key read uses the computed range
 expression. For required integral and date/time keys the exporter follows
 typed equality and interval bounds through intersection and multiplication.
@@ -2069,23 +2099,25 @@ row-independent Boolean. These conditions justify using it for scan
 membership even though the range program may run on an empty table.
 The archived original SQL predicate cannot override this decision.
 
+### Pushed predicates and limits
+
 Closed And/Or/Not compositions of compiled LIKE leaves preserve the existing
 leaf audit, including matching member types, constant patterns and reviewed
 Re2 descriptors. String and Utf8 remain distinct typed inputs.
 
 R6 allows the same reviewed predicate before stage assignment, where it has
 ordinary row-local filter semantics. Column-storage predicates retain that
-admission. Row-storage predicates admit only the reviewed single nonnullable
-Int32/Int64 primary-key interval: exact same-type required literal or external
-parameter bounds, finite inclusive/exclusive ends or unbounded ends. The native
+admission. The C++ semantic exporter also handles a single required
+Int32/Int64 primary-key interval with exact same-type required literal or
+external parameter bounds, finite inclusive/exclusive ends or unbounded ends. The
 exporter audits the actual `LiteralRange` selected by physical conversion and
-rejects nullable/composite keys, system views, computed or optional bounds, empty
-exclusive boundaries and identical exclusive endpoints. Source partitioning
-intersects the already filtered row-presence bits without changing bag contents.
+rejects nullable keys, system views, computed or optional bounds and empty
+exclusive boundaries. Source partitioning intersects the already filtered
+row-presence bits without changing bag contents.
 Pushed limits still require a column-storage stage because their selection is
-task-local. Logical
-intermediate comparisons use the diagnostic transformation-prefix entrypoint;
-normal initial/final admission roles are unchanged.
+task-local. Logical intermediate comparisons use the diagnostic
+transformation-prefix entrypoint. Initial and Final keep their usual
+admission checks.
 
 ### GroupingSets COUNT(*) carriers
 

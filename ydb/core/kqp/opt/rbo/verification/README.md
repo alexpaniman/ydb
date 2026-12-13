@@ -75,6 +75,8 @@ With two archives, use `--native-endpoint initial.json final.json
 --row-bounds 1 2 1000000000000000000 --solver /path/to/z3`.
 The [Decimal join example](offline/README.md#check-decimal-joins) shows
 how routing can change a result after the logical checks pass.
+The [key range example](offline/README.md#check-key-ranges) shows how
+to check an empty interval and reproduce a one-row counterexample.
 The default mode still reads semantic snapshots. The source command
 above picks up Python edits immediately. Rebuild the binary to include
 those edits.
