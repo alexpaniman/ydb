@@ -38,6 +38,15 @@ One comparison can require more than one condition.
 | Whole logical result | 2 | 1 | 3 | 0 | 0 | 4 |
 | Whole logical result | 10¹⁸ | 11 | 2 | 3 | 1 | 17 |
 
+At `a8d2e034e75` all 13,302 statuses, proofs and witnesses matched the
+previous run. The reason and the guard condition changed on 96 generated
+lookups. Their remaining uncertainty concerns groups that no result or
+comparison must read. See the [duplicate removal audit](#discarding-duplicate-lookup-rows).
+The standalone batch of 886 rewrites took 36.88 seconds with 18 workers
+during concurrent regression runs. All 1,935 Python tests passed with
+Z3 4.16.0 and no skips. The offline source SHA-256 was
+`7072b4209f3d4f03f6d1c7c5c8232b2c2ce2ae2b7d0500ff8ecf60d7997b0807`.
+
 The [schedule check](native_adapter/README.md#comparing-possible-rounded-results)
 also proved six of Q17's fifteen columns together without a scheduling
 premise for both filter pushdown and the whole logical result. It
@@ -1376,6 +1385,43 @@ legacy returned an empty result and new RBO raised a scalar cardinality
 error on all 96 empty-probe examples and all 43 additional filtered
 examples. These executions compare complete optimizer modes. They
 cannot identify which intermediate rewrite caused the difference.
+
+### Discarding duplicate lookup rows
+
+The [mutation test](native_adapter/tests/check_keyed_scalar.py) takes the
+128 generated scalar queries without an inner ORDER BY. On a copy of
+each captured logical result it inserts a grouping step immediately
+before the COUNT/MIN lookup. Two rows with equal lookup key and payload
+now count as one. This can suppress the error for a scalar subquery
+returning two rows, even when both payloads are NULL. The change is
+deliberate and makes no claim about an actual optimizer rewrite.
+
+Run from the verifier directory with the [imported stage corpus](offline/README.md)
+from `tools.generate_rules`. The test verifies the SQL, schema and plan
+digests and modifies only the in-memory plans.
+
+```bash
+python3 -m native_adapter.tests.check_keyed_scalar "$corpus" --solver "$solver" --workers 18
+```
+
+Both ordinary verification and explicit row SMT at two rows per table
+gave the following results. The test independently checked each decoded
+witness against the generated SQL predicates.
+
+| Lookup | Cases | Result |
+|---|---:|---|
+| Unique lookup key | 32 | Proved equivalent |
+| Duplicate can reach a required comparison | 36 | Error before, success after |
+| Duplicate can reach a returned scalar | 44 | Error before, success after |
+| NULL can prevent a required comparison or a key match | 16 | Unknown |
+
+At `9f55582487a` both checks left all 96 nonunique cases unknown.
+At `a8d2e034e75` the [scalar demand check](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+established the 80 errors above. As a separate check on global scalars,
+`python3 -m native_adapter.tests.check_global_scalar` with `RBO_Z3`
+set agreed with an independent evaluation on 100 databases per case
+for 1,440 comparisons. It found 312 proofs, 840 counterexamples and
+288 unknowns.
 
 ### Additional physical endpoints
 
