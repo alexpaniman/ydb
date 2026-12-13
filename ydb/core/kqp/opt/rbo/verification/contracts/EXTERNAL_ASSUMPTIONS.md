@@ -313,6 +313,14 @@ be decoded as a concrete JSON counterexample.
 The [native JSON replay](../FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns)
 demonstrates why the separation matters. A numeric member can produce
 different strings through the scalar UDF and the subcolumn accessor.
+The optional `conditional_counterexample` assumes that ColumnShard reads
+the proposed documents through the specified `VisitValues` branch.
+It models only the displayed numeric inputs. The archive cannot establish
+this assumption. The two functions remain independent in the proof.
+The [path recognizer](../native_adapter/contracts.py) accepts a single
+identifier or an unescaped, nonempty printable quoted member. In the
+[YQL grammar](../../../../../../../yql/essentials/minikql/jsonpath/JsonPath.g)
+a bare underscore is a separate token. Use `$."_"` for that key.
 
 The same input and replay restrictions apply to DyNumber. A SafeCast from
 a String literal of at most 4096 bytes and equality of two optional

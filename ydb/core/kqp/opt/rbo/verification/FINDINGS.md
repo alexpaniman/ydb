@@ -72,8 +72,17 @@ Run the standalone replay from the repository root.
 
 ```bash
 balance ./ya make --build relwithdebinfo ydb/core/kqp/opt/rbo/verification/json_replay
-ydb/core/kqp/opt/rbo/verification/json_replay/kqp_rbo_json_replay '$."a.b.c"'
+replay=ydb/core/kqp/opt/rbo/verification/json_replay/kqp_rbo_json_replay
+"$replay" '$."a.b.c"'
+"$replay" --example-rows 1 '$."a.b.c"'
+"$replay" --example-rows 2 '$."a.b.c"'
 ```
+
+The two short runs use exactly the documents supplied by the
+[verifier diagnostic](native_adapter/json_example.py). The one-row run
+shows a changed string. With two rows the scalar result collapses to one
+distinct value and each subcolumn result retains two. The replay exits
+with code 1 if either conversion differs from the displayed example.
 
 The replay counts the distinct output strings locally. It does not run
 a database or establish that a specific table uses subcolumns. The
@@ -84,8 +93,10 @@ the two [function identities](native_adapter/contracts.py) separate.
 The [one-row comparison](TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit)
 therefore reports `UNKNOWN` even at 10¹⁸ rows per table. Its
 `equivalence_condition` identifies the two functions, the column
-and the path. Pass that path to the executable to check another single
-member. With no argument it uses the original quoted path.
+and the path. See `conditional_counterexample` for the required accessor,
+the complete rows, both output bags and arguments to replay the functions.
+Only the projection needs native code. The ordinary verifier stays offline
+and independent of the production libraries.
 
 ## Outer join output nullability
 

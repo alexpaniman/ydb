@@ -158,10 +158,19 @@ on the reported column and literal arguments. They must return the same
 value, including NULL, for every legal row.
 
 For example, JsonValueDistinct 01 event 8 compares scalar and storage
-extraction on `payload`. To test the reported path with native code,
-run the [offline JSON replay](../FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns).
-The capture omits the storage accessor, so the command keeps the two
-function identities separate.
+extraction on `payload`. The capture omits the storage accessor, so
+the ordinary verdict is `UNKNOWN`. Read `conditional_counterexample`
+when present. Its `condition` names the subcolumn implementation,
+`witness` gives the base rows and `output_bags` gives the visible strings
+before and after the rewrite. A positive LIMIT of one or a key constraint
+can leave room for only the one-row example.
+
+The `replay` array names the [offline JSON replay](../FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns)
+and its arguments. The helper calls the production functions with the
+same member path and documents. Pass each argument separately, including
+any quotes in the path. The default verifier never runs the helper.
+To apply the example to an actual execution, first establish that the
+read uses the stated accessor.
 
 <a id="logical-projection-congruence"></a>
 
