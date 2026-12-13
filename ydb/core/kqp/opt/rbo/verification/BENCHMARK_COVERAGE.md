@@ -26,9 +26,9 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `3f34a2f57ee` reproduced all 886 frozen two-row
+The standalone binary at `6798b77d8c0` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 73.25 seconds alongside other suites. Of the 886
+It took 81.69 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns.
@@ -39,9 +39,9 @@ filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
-and 2,304 generated checks at two rows gives 13,302 verdicts. The 13,292
-previously available JSON verdicts matched `63ea0bf277f`. All five new
-comparisons proved at both bounds. Both bounds for Decorrelation 68
+and 2,304 generated checks at two rows gives 13,302 verdicts. All 13,302
+matched the JSON verdicts from `3f34a2f57ee`. The [reverse comparisons](#checking-both-rewrite-directions)
+exercise the same proof rules with the plans exchanged. Both bounds for Decorrelation 68
 events 7 and 14 retain
 the [weaker sufficient restriction](#diagnosing-scalar-cardinality-gaps)
 added in `7ee59341a29`.
@@ -99,7 +99,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`640a189b99a2e42e3f2e10d5e0f5a8bc7610e489698f1db1c8e6460d71481f6f`.
+`e602be8317581b2dbec06b9dc176be015b5d8395c050f652ad9e20bfeee0ed2d`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -382,6 +382,77 @@ verdicts matched field by field, including the examples and witnesses.
 This covers 4,302 release records, 3,343 adjacent comparisons at two
 bounds and 2,304 generated pairs at two bounds. The extra assumption
 checks and mutation runs also matched.
+
+### Checking both rewrite directions
+
+The verifier can now match an expansion on either side of a logical
+comparison. The [admission check](TRUSTED_CORE.md#where-to-add-a-structural-proof)
+keeps the original query's observation fixed. To repeat a reverse check,
+exchange only the two plan files.
+
+```bash
+bin/kqp_rbo_verify --native after.json before.json --observation initial.json \
+  --row-bounds 2 1000000000000000000 --solver "$solver" --search-scalar-witness
+```
+
+At `3f34a2f57ee`, 1,064 logical pairs with a structural proof at two rows
+lost that proof when reversed. Some still proved through row evaluation.
+The table counts **only those pairs**. These checks are separate from the
+forward regression totals. The explicit column disables plan shortcuts
+with `--explicit-rows --rows 2`.
+
+| Reversed pairs | Pairs | Proved at 2 | Proved at 10¹⁸ | Explicit SMT proofs at 2 |
+|---|---:|---:|---:|---:|
+| Frozen rewrites | 23 | 23 | 22 | 15 |
+| Whole logical plans | 10 | 10 | 10 | 5 |
+| Additional regression suites | 71 | 71 | 71 | 70 |
+| Generated cases | 960 | 960 | 960 | 960 |
+| **Total** | **1,064** | **1,064** | **1,063** | **1,050** |
+
+With 4.5 seconds of solver time the explicit check confirmed 1,040
+proofs. Retrying all 24 open cases at 45 seconds added ten proofs.
+Nine ran out of solver time and five reached a scalar cardinality guard.
+There were no conflicting witnesses. Both paths share the scalar encoder.
+In eight separate controls the five open frozen comparisons stayed open
+and the three error witnesses now identified the failure on the second
+side, as expected.
+
+The sole large-bound gap above is TPC-DS Q54 Logical Rewrites I, where
+Decimal SUM order independence is unproved. In the separate Q54 scalar
+inlining control, only the unexpanded plan exposes the calendar lookup.
+Either plan can now suggest a sufficient restriction. All four suggestions
+across the two bounds replayed on the reversed pair. The unrestricted
+verdict stayed `UNKNOWN`.
+
+For the first two rows of the table, five workers ran the two standalone
+binaries once each per pair, alternating which ran first. Each command
+checked both bounds and included solver CPU time. The previous binary
+proved 29 of 33 at two rows and none at 10¹⁸. The new one proved 33 and
+32. Median CPU time fell from 4.657 to 0.980 seconds and total CPU time
+from 195.74 to 37.57 seconds. All 33 used less CPU. This sample selects
+cases that previously missed a structural proof.
+
+### Observed logical expressions
+
+The 886 frozen, 389 whole-plan, 2,097 logical regression and 2,304
+generated comparisons contained 7,371 distinct before or after archives
+by SHA-256. At `6798b77d8c0` the adapter lowered every archive. The
+[expression inventory](native_adapter/inventory.py) saw 15 operator
+kinds and 84 callable names. Counting each name with its argument and
+result annotations gives 9,237 signatures, including 39 with missing
+annotations. The inventory excludes the original translation and table
+declarations.
+
+* The scalar dispatcher interpreted 9,107 signatures at least once.
+* It represented 14 as opaque calls, covering Digest functions,
+  JsonValue and SafeCast.
+* The remaining 116 had no separate scalar dispatch. These include type
+  descriptors and calls consumed by larger patterns.
+
+These counts measure translation of the captured plans. They leave open
+the behavior of unfamiliar overloads, failure modes and new plan shapes.
+See the [pure UDF contract](native_adapter/README.md#check-a-new-pure-udf)
+before making assumptions about a new call.
 
 ### Key ranges
 
