@@ -179,6 +179,23 @@ def grouping_examples():
                f"FROM `/Root/GroupingKeys` GROUP BY {group};")
 
 
+def global_scalar_examples():
+    """Vary the source of the probe, the lookup's nullability and the observed prefix."""
+    for field in ("id", "x"):
+        scalar = f"(SELECT {field} FROM `/Root/rhs`)"
+        prefix = "PRAGMA YqlSelect = 'force';\nSELECT "
+        yield prefix + scalar + " AS k;"
+        for select in (
+            f"id AS k, {scalar} AS v FROM `/Root/lhs`",
+            f"id AS k, {scalar} AS v FROM `/Root/rhs`",
+            *(f"id AS k FROM `/Root/lhs` WHERE x {op} {scalar}" for op in ("=", "!=", "<")),
+            f"id AS k FROM `/Root/rhs` WHERE x = {scalar}",
+            f"k FROM (SELECT 1l AS k) AS t WHERE {scalar} = 7l",
+        ):
+            for suffix in ("", " ORDER BY k", " ORDER BY k LIMIT 1"):
+                yield prefix + select + suffix + ";"
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -198,6 +215,11 @@ def prepare(directory, suite="subqueries"):
             raise ValueError(f"no SQL fixtures for {suite}")
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if suite == "global-scalars":
+        add("GeneratedGlobal", None, global_scalar_examples())
+        return finish([f"CREATE TABLE `/Root/{table}` (id Int64 NOT NULL, x Int64, PRIMARY KEY (id)) "
+                       "PARTITION BY HASH(id) WITH (STORE=COLUMN);" for table in ("lhs", "rhs")])
 
     if suite == "json-reads":
         path = RBO / "reads/kqp_rbo_yql_reads_ut.cpp"
@@ -370,6 +392,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
-                                            "decimal-ranges-column", "exclusive-ranges", "json-reads"), default="subqueries")
+                                            "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars"),
+                        default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

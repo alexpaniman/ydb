@@ -38,6 +38,14 @@ One comparison can require more than one condition.
 | Whole logical result | 2 | 1 | 3 | 0 | 0 | 4 |
 | Whole logical result | 10¹⁸ | 11 | 2 | 3 | 1 | 17 |
 
+At `fec1805f277` all 13,302 prior verdicts matched field for field.
+The [global scalar replay](#returning-a-scalar-or-comparing-it-with-a-nullable-operand)
+adds 88 comparisons and 44 deliberately changed plans. The two-row
+rewrite batch took 42.37 seconds with 18 workers during concurrent
+regression runs. All 1,947 Python tests passed with Z3 4.16.0 and
+no skips. The offline source SHA-256 was
+`ae9430c86e2b47ba8453e8b42ace3153459c7243f5fb6bc11c704c22d46337e7`.
+
 At `1db0b5a10da` the new ordered singleton check and JSON adapter
 reproduced the previous 13,302 verdicts field for field. The independent
 [JSON projection run](#checking-json-storage-projections) adds ten inputs
@@ -417,6 +425,51 @@ sort or its first row. Both ordinary and explicit SMT checks agreed with
 312 proofs, 840 counterexamples and 288 inconclusive results. Each
 counterexample also had to reproduce a mismatch under both timings on
 the reported database.
+
+### Returning a scalar or comparing it with a nullable operand
+
+The [global scalar examples](tools/regression_inputs.py) use a required
+primary key and a nullable value. They return a scalar alone or alongside
+a scan, or compare it against a literal or a nullable column. Each
+multirow form also has a sorted version and a sorted first-row version.
+The 44 inputs produce 88 comparisons against Initial across two stages.
+These are supplemental inputs outside the frozen 886.
+
+| Reason | Comparisons | Ordinary verdict at 2 and 10¹⁸ rows |
+|---|---:|---|
+| A multirow scalar always reaches an output or required comparison | 28 | Proved |
+| The independent outer table may be empty | 48 | Unknown |
+| All comparisons against the same table may have a NULL operand | 12 | Unknown |
+
+All 88 were inconclusive before the [demand proof](rbo_verifier/global_scalar.py)
+was extended. Explicit two-row SMT agreed with the new results. At two
+rows, assuming a cardinality check on every consumer input proved all 88.
+Checking at the producer instead yielded 48 conditional counterexamples
+with an empty outer table and two lookup rows. The other 40 proved under
+that assumption. The ordinary check also allows a NULL operand to
+suppress a read when evaluating the comparison.
+
+In copies of the 44 plans selecting the nullable field, inserting
+duplicate elimination before COUNT/MIN hides a cardinality error. The
+[replay](native_adapter/tests/check_global_results.py) checks for equal
+lookup values, a required read and the correct error side. All 176
+checks found the difference across both argument orders and both
+ordinary and explicit evaluation.
+
+Capture from the repository root with a local test cluster. The final
+command runs offline and can be repeated after changing the verifier.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin"
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite global-scalars
+capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql"
+         --query-dir "$work/queries" --query-mode generic --native-structure)
+"${capture[@]}" --rbo-stop-after-stage 'Inline scalar subplans' --rbo-transformation-prefix-output "$work/inline"
+"${capture[@]}" --rbo-stop-after-stage 'Inline duplicated definitions' --rbo-transformation-prefix-output "$work/stages"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_global_results "$work/inline" "$work/stages" --solver "$RBO_Z3"
+```
 
 ### Remaining logical inputs
 
