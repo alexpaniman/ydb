@@ -26,11 +26,16 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `1c095d8800a` reproduced all 886 frozen two-row
-JSON verdicts in 58.8 seconds with 18 workers. The executable ran outside
-the source tree with `PYTHONPATH` unset. The source command reproduced
-all 4,302 frozen v1 verdicts, including the proof method and observation.
-Against `a70f308cafd`, only JsonValueDistinct 01 event 8 changed in
+The standalone binary at `cb3ba8e9e7c` reproduced all 886 frozen two-row
+JSON verdicts in 59.3 seconds with 18 workers. The executable ran outside
+the source tree with `PYTHONPATH` unset. The full 4,302-comparison replay
+gave 4,152 proofs, nine counterexample results and 141 unknowns. The same
+three counterexamples appear at three bounds. All 36 [previously unsupported
+physical comparisons](#physical-endpoint-results) now report checked conditions.
+All 3,343 comparisons in the four suites below matched `1c095d8800a` at
+both bounds. The 2,304 generated results also matched at two rows.
+
+On `1c095d8800a` against `a70f308cafd`, only JsonValueDistinct 01 event 8 changed in
 the four suites below. It now identifies the missing equality between
 two functions at both bounds. All 2,304 generated comparisons matched
 at both bounds. All 2,082 [window](#window-rewrites), 538
@@ -50,9 +55,9 @@ reproduced 32 explicit row results, and `--native-endpoint` matched the
 source command on the ClickBench 39 physical capture.
 
 The [offline rule sweep](offline/README.md#check-a-rule-across-queries) at
-`1c095d8800a` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
+`cb3ba8e9e7c` reused the [v2 captures](#offline-rule-coverage) and Z3 4.16.0.
 The verifier source SHA-256 was
-`8689de3a0697c3503d937d32c065f5e8488c9e95f04fa8e8002b7c8fff098cbe`.
+`2e33405228510794f2386cdf4d6d39e6b7017d8bf3ca4e5a95c9624471bf302e`.
 Each adjacent comparison had a 45-second solver budget. These counts
 include unchanged stages. The changed subset counts different archive
 bytes, including metadata. Bounds apply per base table. Proof counts
@@ -897,8 +902,8 @@ Q58 also proves from Initial to the last logical plan, without a calendar
 constraint or intermediate captures. Its proof covers the original
 sequence observation. With the whole-plan inputs below, 385 of 389
 logical slots and 382 of 386 queries prove at two rows. At 10¹⁸, 372
-slots and 370 queries prove. The routed Final results are unchanged
-at both large bounds.
+slots and 370 queries prove. The [routed Final proof counts](#physical-endpoint-results)
+are unchanged at both large bounds.
 
 On `dfe2227b2bc`, the two-row stage replay took a median of 1.28 seconds
 per case including startup. The 95th percentile was 2.40 seconds and
@@ -947,6 +952,51 @@ is the median of four fresh processes on one CPU, including startup.
 The sum of medians for seven controls changed by less than one percent
 at both bounds. The controls were TPC-DS Q5, Q12, Q14's first result
 with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
+
+### Physical endpoint results
+
+The [ordinary endpoint command](native_adapter/README.md#checking-a-large-physical-plan)
+at `cb3ba8e9e7c` checked 386 Initial-to-Final captures at two bounds.
+The [diagnostic](TRUSTED_CORE.md#checked-restrictions-on-a-large-physical-endpoint)
+now returns `UNKNOWN` with a checked restriction for each of the 36
+comparisons that used to stop at the construction limit. All other
+4,266 frozen verdicts matched `1c095d8800a` exactly.
+
+| Rows per base table | Proved as requested | UNKNOWN with a verified condition | Unsupported |
+|---|---:|---:|---:|
+| 1,000,000 | 372 | 14 | 0 |
+| 10¹⁸ | 364 | 22 | 0 |
+
+| Capture | Condition at 10¹⁸ rows |
+|---|---|
+| ClickBench Q3 | At most 274,877,906,945 rows, or a stable AVG on the whole group. |
+| ClickBench Q10, Q31, Q32, Q33 | At most 274,877,906,945 rows per grouping key, or stable means. |
+| ClickBench Q28 | At most 4,194,305 rows per CounterID, or stable means. The AVG argument is a stored string's byte length. |
+| ClickBench Q4 and TPC-DS Q7, Q13, Q22, Q26, Q27, Q35, Q85 | Stable integral AVG for each reported group. |
+| TPC-DS Q17 and Q39 | Stable AVG and sample deviation for the reported input groups. |
+| TPC-DS Q6 and Q14 | The fixed calendar fields determine the month sequence or date key. |
+| TPC-DS Q25, Q54, Q77 | A bound on fan-out or absolute Decimal totals. Q54 also requires the calendar dependency. |
+| TPC-DS Q84 | The concatenated names fit the byte limit. |
+
+At one million rows ClickBench Q3, Q10, Q28 and Q31–33 prove without
+extra conditions, as do TPC-DS Q25 and Q77. Q54 needs only the calendar
+dependency. Q14 and Q39 use the two-result spilling captures. These
+restrictions leave the separate stage counterexamples intact.
+
+The standalone binary matched all 22 affected queries at both bounds.
+Separate commands reproduced all 27 restricted proofs and 28 conditional
+proofs, including every result slot. Those counts overlap because some
+queries have several sufficient conditions. Suppressing rows at a Final
+scan in each slot separately defeated the proposed proofs in all 40
+altered comparisons. Increasing each of the six ClickBench table limits
+and five key limits by one left all eleven checks inconclusive.
+
+For ClickBench Q3, Q10 and Q33 the compressed Initial groups give the
+[two means below](#clickbench-q10-at-the-rounding-boundary). The source
+and packaged checkers accepted a synthetic three-row export for Q3, Q4,
+Q10 and Q33. With UserID values 1, 5 and 2⁵³, both reported the unstable
+AVG on Q4. These examples test the arithmetic premise. They leave the
+physical equivalence question open.
 
 ### Sufficient conditions for the open logical comparisons
 

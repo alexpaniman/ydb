@@ -126,6 +126,22 @@ For a Decimal SUM, check
 Each entry proves the same comparison under its own row or value bounds
 and any listed functional dependencies. The original verdict stays open.
 
+On a physical endpoint, a large comparison can also return a
+[`conditional_proof`](native_adapter/README.md#checking-a-large-physical-plan).
+Its `command` names the check to run with `--native-condition`. For example,
+to check an AVG premise against a table export, use the same capture
+and bound as the original comparison.
+
+```bash
+"$v/bin/kqp_rbo_verify" --native-condition verify-avg-inputs \
+  --capture attempt.json --rows 1000000000000000000 \
+  --source-utf8-csv /Root/hits hits.csv
+```
+
+Only a complete export of the required fields can establish the premise
+for that table. Without a file, the command checks the implication and
+lists the input groups it depends on.
+
 To try several caps on one pair, replace `--rows 2` with
 `--row-bounds 2 3 10`. A proof at a larger cap covers every smaller cap.
 A concrete witness at a smaller cap also fits every larger cap for the
