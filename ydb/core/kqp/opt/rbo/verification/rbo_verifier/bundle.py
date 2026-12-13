@@ -145,6 +145,11 @@ def build_bundle_problem(
 
 def build_scalar_guard_search(pairs: tuple[SnapshotPair, ...], row_bound: RowBound, timeout_ms: int) -> Problem:
     """Build a replay-input search over complete endpoints, including every buffered result."""
+    # The diagnostic asks whether a check can fail, including checks whose
+    # demand the ordinary evaluator already knows. Observe those sites too.
+    pairs = tuple((left, replace(right, stage_graph=replace(right.stage_graph, native_block_joins=frozenset())))
+                  if right.stage_graph and right.stage_graph.native_block_joins else (left, right)
+                  for left, right in pairs)
     return _build_bundle(pairs, row_bound, timeout_ms, None, False, guard_search=True)
 
 

@@ -2,6 +2,7 @@
 
 import re
 from collections import Counter
+from dataclasses import replace
 
 from rbo_verifier import decimal
 from rbo_verifier.ir import (
@@ -1247,6 +1248,11 @@ class Lowerer:
             if required:
                 require(parsed and allow_native_context, required[0].reason)
                 return NativeContextBoundary(validated, required[0].reason, required)
+        if parsed and validated.stage_graph is not None:
+            block_joins = frozenset(ident for ident, op in self.archive.operators.items()
+                                    if op["kind"] == "Join" and op["fields"].get("use_block_hash_join") is True)
+            if block_joins:
+                validated = replace(validated, stage_graph=replace(validated.stage_graph, native_block_joins=block_joins))
         return validated if parsed else snapshot
 
 
