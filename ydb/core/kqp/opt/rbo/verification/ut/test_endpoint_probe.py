@@ -4,11 +4,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 import io
 import json
+import math
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, endpoint_probe
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, endpoint_probe, moment_examples
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_inputs import moment_requirements
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Aggregate, BINARY64_SEMANTIC_MODE
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Aggregate, BINARY64_SEMANTIC_MODE, Expr, UniqueKey
 from .test_checked_concat import _logical_snapshot, _native_concat, _staged_top_snapshot
 from .test_verify import aggregate_stage_snapshot
 
@@ -32,6 +34,59 @@ def average(staged, *, grouped=False, duplicate=False, kind="Int16"):
 
 
 class EndpointProbeTest(unittest.TestCase):
+    def test_initial_example_is_a_group_in_both_orders_and_never_a_plan_witness(self):
+        for fn in ("avg", "stddev_samp"):
+            with self.subTest(fn=fn):
+                pair = tuple(
+                    average(side, grouped=True, kind="Int64") if fn == "avg"
+                    else aggregate_stage_snapshot(fn, True, side, nullable_input=True)
+                    for side in (False, True)
+                )
+                report = endpoint_probe.explain((pair,), BOUND)
+                self.assertEqual(report["status"], "UNKNOWN")
+                self.assertNotIn("witness", report)
+                example = report["initial_rounding_example"]
+                self.assertEqual(example["scope"], "initial_group_arithmetic")
+                self.assertEqual(example["function"], fn)
+                self.assertEqual(example["keys"], ["k"])
+                self.assertEqual(len({r["k"] for r in example["rows"]}), 1)
+                values = [r["x"] for r in example["rows"]]
+                first, second = example["reductions"]
+                self.assertNotEqual(first["result_hex"], second["result_hex"])
+                for result in (first, second):
+                    self.assertCountEqual(result["values"], values)
+                    x, y, z = map(float, result["values"])
+                    if fn == "avg":
+                        expected = ((x + y) + z) / 3
+                    else:
+                        mean = x + (y - x) / 2
+                        expected = math.sqrt(((y - x)**2 / 2 + (z - mean)**2 * 2 / 3) / 2)
+                    self.assertEqual((result["result"], result["result_hex"]), (expected, expected.hex()))
+
+    def test_example_obeys_distinct_keys_filters_and_input_limits(self):
+        before = average(False, kind="Int64")
+        scan, group = before.plan.nodes
+        trait, = group.aggregates
+        group = replace(group, aggregates=(replace(trait, distinct=True),))
+        table, = before.tables
+        table = replace(table, unique_keys=(UniqueKey(("x",), False), UniqueKey(("k",), False)))
+        before = replace(before, tables=(table,), plan=replace(before.plan, nodes=(scan, group)))
+
+        def example(plan, bound=TableRowBounds(BOUND, {})):
+            terms = moment_requirements(plan, include_deviation=True)
+            return moment_examples.initial_rounding_example(plan, terms, bound)
+
+        hit = example(before)
+        self.assertTrue(hit["distinct"])
+        for key in ("x", "k"):
+            self.assertEqual(len({r[key] for r in hit["rows"]}), 3)
+        self.assertIsNone(example(before, TableRowBounds(BOUND, {"A": 2})))
+        self.assertIsNone(example(before, TableRowBounds(BOUND, {}, {("A", "k"): (3, 10)})))
+        filtered = replace(scan, predicate=Expr("literal", result_type="Bool", value=False, nullable=False))
+        self.assertIsNone(example(replace(before, plan=replace(before.plan, nodes=(filtered, group)))))
+        keyed = replace(group, keys=("a.k",))
+        self.assertIsNone(example(replace(before, plan=replace(before.plan, nodes=(scan, keyed)))))
+
     def test_strict_bound_and_conditional_mean_are_separate(self):
         pair = average(False), average(True)
         limits = TableRowBounds(BOUND, {}, integer_ranges={("A", "k"): (1, 7)})

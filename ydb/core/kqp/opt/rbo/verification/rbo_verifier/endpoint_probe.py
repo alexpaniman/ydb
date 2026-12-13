@@ -9,11 +9,11 @@ from dataclasses import replace
 
 from . import bundle, decimal_probe
 from .aggregate_inputs import moment_requirements
-from .average_probe import compact_scan_example
 from .bounds import KeyRowBound, TableRowBounds
 from .integral_average import AVG_INPUT_CONDITION
 from .integral_variance import DEVIATION_INPUT_CONDITION
 from .ir import Filter, Project, ScalarSubplan, Scan
+from .moment_examples import compact_scan_example, initial_rounding_example
 from .scalar_lookup import propose_dependencies
 from .types import INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds
 from .verify import Result
@@ -165,11 +165,11 @@ def explain(pairs, bound):
                 for label, candidate in _moment_candidates(initial[0], moments, limits):
                     if proof := prove(candidate):
                         report.setdefault("restricted_proofs", {})[label] = proof
-            if not deviation and len(initial) == len(moments) == 1:
-                # Only a full, unfiltered scan supports an actual input recipe.
-                # It illustrates the Initial arithmetic, not the Final routing.
-                if example := compact_scan_example(initial[0], bound):
-                    report["compact_rounding_example"] = example
+                if example := initial_rounding_example(initial[0], moments, limits):
+                    report["initial_rounding_example"] = example
+                elif not deviation and len(moments) == 1:
+                    if example := compact_scan_example(initial[0], bound):
+                        report["compact_rounding_example"] = example
             return report
 
     if any(isinstance(sub, ScalarSubplan) for snapshot in initial for sub in snapshot.plan.subplans):

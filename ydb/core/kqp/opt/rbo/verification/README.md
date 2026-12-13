@@ -128,7 +128,11 @@ and any listed functional dependencies. The original verdict stays open.
 
 On a physical endpoint, a large comparison can also return a
 [`conditional_proof`](native_adapter/README.md#checking-a-large-physical-plan).
-Its `command` names the check to run with `--native-condition`. For example,
+Look for `initial_rounding_example` to see which input values make an
+AVG or sample deviation sensitive to order. A `restricted_proofs.key_rows`
+entry can keep the requested table bound while limiting only the rows
+with the same key.
+The `conditional_proof.command` field names the check to run with `--native-condition`. For example,
 to check an AVG premise against a table export, use the same capture
 and bound as the original comparison.
 
