@@ -14,7 +14,7 @@ from native_adapter.scalar_demand import find_demand_input
 from native_adapter.scalar_timing import verify_timing
 from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection,
+    Aggregate, AggregateTrait, Column, EmptySource, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection,
     ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table, UniqueKey,
 )
 from rbo_verifier import verify
@@ -321,7 +321,7 @@ class ScalarTimingTests(unittest.TestCase):
             self.assertEqual(example["sample_bounds"]["row_bound"], 2)
             self.assertEqual(example["sample_bounds"]["integer_ranges"], row["integer_ranges"])
             self.assertEqual(example["failed_guards"],
-                             [{"side": "after", "node": "checked", "condition": "producer_count"}])
+                             [{"side": "after", "node": "checked", "condition": "unprobed_group"}])
             proof = row["restricted_proofs"]["scalar_lookups"]
             self.assertEqual(proof["status"], "VERIFIED_BOUNDED")
             self.assertEqual(proof["row_bound"], row["row_bound"])
@@ -349,7 +349,7 @@ class ScalarTimingTests(unittest.TestCase):
         diagnostic.assert_called_once()
         self.assertEqual((code, result["status"]), (2, "UNKNOWN"))
         self.assertNotIn("guard_example", result)
-        self.assertIn("scalar subquery cardinality", result["reason"])
+        self.assertIn("unprobed scalar group", result["reason"])
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_guard_example_reports_both_sides_of_the_same_count_failure(self):
@@ -401,6 +401,106 @@ class ScalarTimingTests(unittest.TestCase):
         self.assertIsNone(reverse(sorted_prefix(joined, False)))
         self.assertIsNone(reverse(sorted_prefix(joined, limit=2)))
         self.assertIsNone(reverse(joined, filtered))
+
+
+class GlobalScalarTests(unittest.TestCase):
+    @staticmethod
+    def same_table(s, predicate=None):
+        lookup, probe, *tail = s.plan.nodes
+        probe = Scan(probe.id, "T", (ScanColumn("v", "p"),), predicate, None)
+        return replace(s, plan=replace(s.plan, nodes=(lookup, probe, *tail)))
+
+    @staticmethod
+    def singleton(s):
+        lookup, probe, *tail = s.plan.nodes
+        unit = EmptySource("unit")
+        one = Expr("literal", result_type="Int64", nullable=False, value=1)
+        probe = Project(probe.id, unit.id, (Projection("p", one),), False)
+        return replace(s, plan=replace(s.plan, nodes=(lookup, unit, probe, *tail)))
+
+    @staticmethod
+    def dedup(s):
+        """A wrong rewrite whose only possible difference is an error."""
+        lookup, *tail = s.plan.nodes
+        unique = Aggregate("dedup", lookup.id, ("v",), (), "undefined", False)
+        tail = [replace(n, input=unique.id) if n.id == "group" else n for n in tail]
+        return replace(s, plan=replace(s.plan, nodes=(lookup, unique, *tail)))
+
+    @staticmethod
+    def solve(left, right, bound=2, *, explicit=False):
+        problem = verify.build_transformation_pair_problem(
+            left, right, bound, 5000, observation_snapshot=left, explicit_rows=explicit)
+        return verify.solve(problem, SOLVER, bound, 5000)
+
+    def test_large_proof_requires_a_probe_for_every_failing_lookup(self):
+        for use in (self.same_table, self.singleton):
+            raw, checked = map(use, pair())
+            for left, right in ((raw, checked), (checked, raw)):
+                problem = verify.build_transformation_pair_problem(
+                    left, right, 10**18, observation_snapshot=left, structural_only=True)
+                self.assertEqual(problem.proof_method, "logical_global_scalar_congruence")
+                self.assertFalse(problem.soundness_exclusions)
+                self.assertEqual(search(left, right, 10**18)["status"], "NO_CANDIDATE")
+                self.assertIsNone(verify.build_transformation_pair_problem(
+                    left, right, 2**64, observation_snapshot=left, structural_only=True))
+        gate = Expr("eq", (col("p"), Expr("literal", result_type="Int64", nullable=False, value=1)))
+        for a, b in (pair(), tuple(self.same_table(s, gate) for s in pair())):
+            self.assertIsNone(verify.build_transformation_pair_problem(
+                a, b, 10**18, observation_snapshot=a, structural_only=True))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_small_proofs_use_the_original_plans(self):
+        for use in (self.same_table, self.singleton):
+            raw, checked = map(use, pair())
+            for left, right in ((raw, checked), (checked, raw)):
+                self.assertEqual(self.solve(left, right, explicit=True).status, "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_equal_error_domains_do_not_discharge_the_result_comparison(self):
+        raw, checked = map(self.singleton, pair())
+        *prefix, test = checked.plan.nodes
+        wrong = replace(test, predicate=replace(test.predicate, kind="lt"))
+        changed = replace(checked, plan=replace(checked.plan, nodes=(*prefix, wrong)))
+        for explicit in (False, True):
+            result = self.solve(raw, changed, explicit=explicit)
+            self.assertEqual(result.status, "COUNTEREXAMPLE")
+            self.assertIsNone(result.witness_error_side)
+            self.assertEqual(len(result.witness["T"]), 1)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_duplicate_elimination_changes_a_demanded_error(self):
+        filtered, joined = ScalarTimingTests.joined_pair()
+        *prefix, join = joined.plan.nodes
+        keyed = replace(join, keys=(JoinKey("p", "s"),), predicate=TRUE)
+        flipped = replace(keyed, left=keyed.right, right=keyed.left, keys=(JoinKey("s", "p"),))
+        for original in (filtered, joined, *(replace(joined, plan=replace(joined.plan, nodes=(*prefix, j)))
+                                             for j in (keyed, flipped))):
+            changed = self.dedup(original)
+            for left, right, side in ((original, changed, "before"), (changed, original, "after")):
+                for explicit in (False, True):
+                    result = self.solve(left, right, explicit=explicit)
+                    self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", side))
+                    v, w = result.witness["T"]
+                    self.assertEqual(v, w)
+                    self.assertTrue(result.witness["P"])
+            self.assertEqual(self.solve(original, changed, TableRowBounds(2, {"P": 0})).status, "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_suppressed_probe_keeps_the_count_exclusion(self):
+        _, s = pair()
+        *prefix, test = s.plan.nodes
+        false = replace(TRUE, value=False)
+        lazy = replace(test, predicate=Expr("and", (false, test.predicate)))
+        t, p, a = s.tables
+        nullable = replace(p, columns=(replace(p.columns[0], nullable=True),))
+        zero = Expr("literal", result_type="Uint64", nullable=False, value=0)
+        stop = Sort("sorted", test.id, (SortOrder("p", True, True),), zero, "undefined")
+        for before in (replace(s, plan=replace(s.plan, nodes=(*prefix, lazy))),
+                       replace(s, tables=(t, nullable, a)),
+                       replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, stop), root=stop.id))):
+            for explicit in (False, True):
+                result = self.solve(before, self.dedup(before), explicit=explicit)
+                self.assertEqual(result.status, "UNKNOWN")
 
 
 class ScalarDemandTests(unittest.TestCase):

@@ -609,7 +609,10 @@ class EndpointCongruenceTest(unittest.TestCase):
             self.assertNotEqual(problem.soundness_exclusion.predicate, smt.FALSE)
             verdict = verify.solve(problem, SOLVER, 2, 5000)
             self.assertEqual(verdict.status, "UNKNOWN")
-            self.assertIn("cardinality guard", verdict.reason)
+            self.assertIn("unprobed scalar group", verdict.reason)
+            guard, = problem.soundness_exclusions
+            self.assertEqual(guard.matched_guard_node, checked.id)
+            self.assertIsNone(guard.logical_guard_node)
             self.assertEqual(verdict.to_json()["in_domain_proof_method"], "logical_guarded_congruence")
         lhs, rhs = ValidatedPlan(initial), ValidatedPlan(inlined())
         checked_nodes = {("after", checked.id)}

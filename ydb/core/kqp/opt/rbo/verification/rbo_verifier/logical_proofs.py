@@ -40,7 +40,10 @@ def guarded_inputs(left, right, bound, originals, exclusions):
             return True
     if any(b.scalar_guard_side for b in exclusions):
         from .keyed_scalar import guarded_keyed_scalar
-        return guarded_keyed_scalar(left, right, bound, originals, exclusions)
+        if guarded_keyed_scalar(left, right, bound, originals, exclusions):
+            return True
+        from .global_scalar import global_scalar_equivalent
+        return global_scalar_equivalent(left, right, bound, originals, exclusions=exclusions)
     return False
 
 
@@ -177,6 +180,9 @@ class LogicalComparison:
             from .keyed_scalar import keyed_scalar_equivalent
             if keyed_scalar_equivalent(left, right, bound, originals):
                 return self._input_proof("logical_keyed_scalar_congruence", "bag")
+            from .global_scalar import global_scalar_equivalent
+            if global_scalar_equivalent(left, right, bound, originals):
+                return self._input_proof("logical_global_scalar_congruence", "bag")
         if (self.input_order is not True and before.semantic_mode is None
                 and guarded_logical_bags(left, right, bound)):
             return self._input_proof("logical_bag_congruence", "bag")
