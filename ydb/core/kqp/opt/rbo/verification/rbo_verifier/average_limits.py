@@ -12,7 +12,7 @@ from .aggregate_inputs import moment_requirements
 from .analysis import ValidatedPlan
 from .bounds import KeyRowBound, TableRowBounds, table_rows
 from .group_cardinality import trace_group_input
-from .ir import Join, Scan, _plan_descendants
+from .ir import Join, Scan, _plan_descendants, plan_node_inputs
 from .restricted_proof import prove_restricted_pair
 from .types import STRING_TYPES, integer_bounds
 
@@ -71,8 +71,8 @@ def _integer_limits(limits, tables, arguments, drivers, *, distinct):
     return replace(limits, integer_ranges=ranges, caps=caps)
 
 
-def _key_limits(limits, plan, nodes, group, driver):
-    """Try two contributors per group even for unrestricted integer values.
+def _key_limits(limits, plan, nodes, group, driver, maximum):
+    """Propose a cap on rows of the driving table that can meet in a group.
 
     A sample deviation can vary with just three small values. Look for
     many-to-one joins and a cap per group on the driving table. A dimension
@@ -116,13 +116,31 @@ def _key_limits(limits, plan, nodes, group, driver):
                         links[rhs[0]].add(lhs[1])
         for table, fields in lookup.items():
             suggest(table, fields, 1)
-    if table_rows(limits, tables[driver]) > 2:
+    if table_rows(limits, tables[driver]) > maximum:
         if not keys[driver] and links:
             dimension = min(links)
             suggest(dimension, keys[dimension], 1)
             keys[driver].update(links[dimension])
-        suggest(driver, keys[driver], 2)
+        suggest(driver, keys[driver], maximum)
     return replace(limits, key_row_bounds=tuple(KeyRowBound(t, c, m) for (t, c), m in sorted(caps.items())))
+
+
+def _feeds_both_join_inputs(nodes, group):
+    """Visit each consumer once. A second edge to a join reaches its other input."""
+    consumers = defaultdict(list)
+    for node in nodes.values():
+        for child in plan_node_inputs(node):
+            consumers[child].append(node)
+    reached = {group.id}
+    pending = [group.id]
+    while pending:
+        for node in consumers[pending.pop()]:
+            if node.id not in reached:
+                reached.add(node.id)
+                pending.append(node.id)
+            elif isinstance(node, Join) and node.kind in {"inner", "cross"}:
+                return True
+    return False
 
 
 def _candidates(snapshot, limits):
@@ -146,8 +164,15 @@ def _candidates(snapshot, limits):
     # The full proof must also cover every other group and aggregate.
     group = nodes[(deviation or inputs[0])["node"]]
     driver = scan_source(plan, nodes, group.input)
-    if driver and not tables[driver].derived_from:
-        yield "key_rows", _key_limits(limits, plan, nodes, group, driver)
+    if not driver or tables[driver].derived_from:
+        return
+    # When the same aggregate feeds both arms, a cap of two can exclude
+    # every match. Try reserving two rows or one for a distinct partner.
+    # Only the full comparison can establish that a partner is necessary
+    # and that both groups draw from the same capped key.
+    shared = deviation is not None and _feeds_both_join_inputs(nodes, group)
+    for maximum in ((4, 3, 2) if shared else (2,)):
+        yield "key_rows", _key_limits(limits, plan, nodes, group, driver, maximum)
 
 
 def first_proof(snapshots, limits, prove):
