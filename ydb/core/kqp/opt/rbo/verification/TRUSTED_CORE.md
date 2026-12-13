@@ -1786,16 +1786,29 @@ always bypasses this proof.
   keys back through [non-expanding operators](rbo_verifier/group_cardinality.py).
   A fixed nullable field can still be NULL, so nullable NULLS DISTINCT
   keys provide no bound. Explicit `--max-key-rows` includes the NULL
-  group. A global reduction fixes no fields. COUNT must fit
+  group. A global reduction fixes no fields by itself. A singleton
+  integer range fixes a required column. A functional dependency fixes
+  its result only once every determinant is fixed and required. The
+  result can be a fixed NULL. A nullable result cannot activate a
+  further dependency in this calculation. Cycles without a fixed
+  starting value establish no facts. COUNT must fit
   Uint64. Integer MIN, MAX and modular SUM are independent of visitation.
   Integer AVG uses Double. Two inputs need only one addition. For larger
   partitions the [integer bound](rbo_verifier/aggregate_stability.py)
   checks the largest positive and negative sums over all proper subtrees,
   taking account of the maximum multiplicity of each stored value.
   Exact conversion and exact proper sums leave only the common final
-  addition to round. For AVG over grouped Int64 SUMs, the groups are
-  disjoint. The checker bounds the absolute contribution of all their
-  stored rows together by 2⁵³. This excludes both Int64 wrap and rounding.
+  addition to round.
+* For AVG after an initial GROUP BY, each group supplies at most one
+  value. When every grouping field is a direct storage reference,
+  multiply the domain sizes of the fields left free in the partition.
+  Include one extra value per nullable field for NULL. The one-match
+  joins cannot duplicate a group. If at most two groups remain, both
+  implementations average the same zero, one or two values. Even a
+  wrapped Int64 SUM then gives the same input on both sides.
+  For more groups, the disjoint Int64 SUMs need a bound of 2⁵³ on the
+  absolute contribution of all their **source rows** together. The
+  number of groups cannot bound those contributions.
 * Decimal partial sums must fit the widened accumulator under any order.
   An explicit `--max-decimal-abs-sum` on a directly copied argument also
   bounds every subset of its contributing rows, including after grouping.

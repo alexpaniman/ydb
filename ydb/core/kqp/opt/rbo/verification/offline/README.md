@@ -241,6 +241,22 @@ python3 -m native_adapter verify "$p/before.json" "$p/after.json" \
   --max-key-rows /Root/t1:b=8589934593
 ```
 
+For AVG of grouped sums, the number of groups can be much smaller
+than the number of rows. Window 03 groups by `(b, c)` before averaging
+the sums within each `b`. This example allows `c` to be either 7 or
+NULL, so there are at most two sums per partition.
+
+```bash
+p="$corpora/windows/cases/windows.Window-03.sql.r0.e002"
+python3 -m native_adapter verify "$p/before.json" "$p/after.json" \
+  --observation "$p/observation.json" --solver "$solver" \
+  --rows 1000000000000000000 --integer-range /Root/t1.c=7..7
+```
+
+Changing the range to `7..8` allows three groups because `c` is nullable.
+The [window results](../BENCHMARK_COVERAGE.md#window-rewrites) describe
+other sufficient bounds for this comparison.
+
 ### Recheck all captured events
 
 ```bash
