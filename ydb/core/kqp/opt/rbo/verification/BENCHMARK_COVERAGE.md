@@ -51,6 +51,14 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `b757d3befe4` all 13,302 prior verdicts matched field for field.
+The [joined scalar checks](#joined-scalar-lookups) add 44 queries
+outside that baseline. All 1,979 verifier tests and 61 inspector tests
+passed with Z3 4.16.0 and no skips. The standalone two-row rewrite
+batch took 40.58 seconds with 18 workers while other checks ran.
+The offline source SHA-256 was
+`fc5cd83661d2330d051ca793ee3fc7702ddbe11c6b346753975515486bc3bbf9`.
+
 At `54482d6ed8c` all 13,302 prior verdicts matched field for field.
 The [Decimal schedule checks](#decimal-sums-under-matching-schedules)
 give conditional results for Q25, Q77 and one Q54 stage at 10¹⁸.
@@ -588,7 +596,7 @@ the construction limit at 10¹⁸. The other 30 were inconclusive.
 | Skip two keys or filter out all probes with NULL x | 24 | Unknown |
 | Compare x with a scalar whose lookup checks only id | 6 | Unknown |
 
-The [cutoff](TRUSTED_CORE.md#two-rows-for-an-unread-global-scalar)
+The [cutoff](TRUSTED_CORE.md#bounding-the-rows-needed-for-an-unread-global-scalar)
 lets the solver check unread failures with two input rows. The
 [replay](native_adapter/tests/check_global_results.py) checks both
 directions and compares the large-bound result with explicit SMT at
@@ -649,6 +657,58 @@ Use the [filtered scalar commands](#filtered-global-scalars) in a fresh
 directory, changing `--suite filtered-scalars` to `--suite distinct-scalars`
 and `--filtered` to `--distinct`. For an individual capture, case 38
 skips NULLs, case 42 uses `x != 7` and case 46 adds `OR x IS NULL`.
+
+### Joined scalar lookups
+
+The 44 [generated queries](tools/regression_inputs.py) use a join
+inside a global scalar, a join in the probe, or a UNION ALL in the
+scalar. The standalone binary checked each query against Initial at
+two stages. All 48 large-bound unknowns include an input on which the
+lookup returns multiple rows but no probe has to read the result.
+
+| Rows per table | Revision | Proved | Unknown | Above construction limit |
+|---|---|---:|---:|---:|
+| 2 | `54482d6ed8c` | 16 | 72 | 0 |
+| 2 | `b757d3befe4` | 46 | 42 | 0 |
+| 10¹⁸ | `54482d6ed8c` | 0 | 12 | 76 |
+| 10¹⁸ | `b757d3befe4` | 40 | 48 | 0 |
+
+Case 33 joins two copies of the same table and selects distinct
+positive keys. The probe reads only rows with key zero.
+
+```sql
+SELECT id AS k,
+       (SELECT DISTINCT b.id FROM `/Root/rhs` AS a
+        INNER JOIN `/Root/rhs` AS b ON a.x = b.id
+        WHERE a.id < 0l AND b.id > 0l) AS v
+FROM `/Root/rhs` WHERE id = 0l;
+```
+
+Two different positive keys require two negative rows pointing at
+them. The check proves equivalence through three rows. Four rows such
+as `(id, x) = (-2, 2), (-1, 1), (1, NULL), (2, NULL)` can leave a
+failing count unread. In contrast, case 42 reads a single row from
+both arms of a UNION ALL. Two lookup occurrences can come from just
+one base row.
+
+The [replay](native_adapter/tests/check_joined_scalars.py) runs the
+lookup and the probe separately in SQLite on representative small
+inputs. It checks both rewrite directions with explicit SMT at one
+through four rows and with the reduced proof at 10¹⁸. All 880 checks
+agreed. This finite search checks examples independently. The general
+proof uses the [source row bound](TRUSTED_CORE.md#bounding-the-rows-needed-for-an-unread-global-scalar).
+Deleting DISTINCT in 24 captures produced 96 counterexamples across
+both directions and both proof modes at four rows. SQLite confirmed
+that a probe read the scalar, the original lookup had one value and
+the changed lookup produced multiple copies.
+
+Use the [filtered scalar capture commands](#filtered-global-scalars)
+with `--suite joined-scalars` in a fresh directory. Run this final
+command from the repository root.
+
+```bash
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_joined_scalars "$work/inline" "$work/stages" --solver "$RBO_Z3"
+```
 
 ### Remaining logical inputs
 

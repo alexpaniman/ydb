@@ -481,11 +481,14 @@ request above the row construction limit returns `UNSUPPORTED`.
 The default checker reports `solver_row_bound: 1` when it can justify
 [one-row SMT](../TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit)
 for an entire bag, including a supported physical DISTINCT and LIMIT.
-For a global scalar, `solver_row_bound: 2` means the verifier established
-result equality at the requested bound subject to one remaining check.
-It proved that [two input rows suffice](../TRUSTED_CORE.md#two-rows-for-an-unread-global-scalar)
-to expose a scalar cardinality error that could go unread. The verdict
-depends on the solver ruling out that possibility.
+For a global scalar, `solver_row_bound` can describe a smaller check
+after proving successful result equality at the requested bound. The
+solver must rule out a scalar cardinality error that could go unread.
+The [bound](../TRUSTED_CORE.md#bounding-the-rows-needed-for-an-unread-global-scalar)
+counts the source rows needed to produce two lookup rows. A scan
+needs at most two. A [self-join](../BENCHMARK_COVERAGE.md#joined-scalar-lookups)
+can need four. An inner join of two different base tables can still
+use a bound of two per table.
 This also covers [DISTINCT scalar lookups](../BENCHMARK_COVERAGE.md#distinct-scalar-lookups).
 For example, two distinct values of a nullable column guarantee at least
 one non-NULL value. A probe of the same table that skips only NULLs
@@ -567,7 +570,9 @@ two identical values still count twice. Those lookups need the stronger
 
 For logical pairs at two rows or more, `guard_example` can show an input on
 which a scalar cardinality check can fail. The search first tries at most
-two rows across all tables together. The nested `sample_bounds`
+two rows across all tables together. If those do not suffice, the
+search can use the full sample, including several rows of a self-join.
+The nested `sample_bounds`
 and `witness` describe that input. Each entry in `failed_guards` gives
 the plan `side`, the `node` and the failed `condition`. A `producer_count`
 exceeds one. An `unprobed_group` exceeds one without a required read of

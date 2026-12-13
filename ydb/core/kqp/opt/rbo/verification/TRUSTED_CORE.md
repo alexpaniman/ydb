@@ -1929,7 +1929,7 @@ algebra at the requested bound, including capacity checks. A small SAT
 example establishes a reachable exclusion. The diagnostic alone cannot
 establish safety above two rows.
 
-#### Two rows for an unread global scalar
+#### Bounding the rows needed for an unread global scalar
 
 The [global scalar rule](rbo_verifier/global_scalar.py) can establish a
 cutoff for one remaining question. Can a checked lookup produce at least
@@ -1939,8 +1939,9 @@ two rows without any probe having to read the scalar?
    lookup values at the requested bound. Check the original observation,
    any sort and slice, and that COUNT cannot reach 2⁶⁴.
 2. Require a closed, deterministic lookup and probe made only of scans
-   without limits, the constant empty tuple, total maps, filters and
-   key-only groups. Given an unread failure, trace two lookup rows back
+   without limits, the constant empty tuple, total maps, filters, inner
+   joins, cross joins, UNION ALL and key-only groups. Given an unread
+   failure, trace two lookup rows back
    to source occurrences. For each group, keep one input with that key.
    The [IR checks](rbo_verifier/ir.py) require DISTINCT aliases to cover
    the full key and exclude Double and opaque keys. Every retained key
@@ -1951,8 +1952,20 @@ two rows without any probe having to read the scalar?
    The probe can lose rows, but cannot gain a row or change a NULL
    operand into a present one. Keys, dependencies and the supported
    input upper bounds still hold.
-3. [Evaluate](rbo_verifier/verify.py) at most two rows per table, preserving
-   smaller caps. Require exactly one matched exclusion per expected site
+3. Bound the number of source rows needed for one lookup occurrence,
+   separately for each base table. A scan needs one occurrence of its
+   base table, including when it reads an index. A join needs both input
+   occurrences, so add their counts, including both ports of a shared
+   input. A UNION ALL occurrence comes from one arm, so take the maximum
+   over arms for each table. A filter, map or key-only group needs one
+   input occurrence. The constant empty tuple needs none.
+4. [Evaluate](rbo_verifier/verify.py) at twice the largest such count
+   for any checked lookup, with a minimum of two and preserving smaller
+   input caps. The two retained derivations can overlap. They still
+   produce both lookup occurrences, including two copies of a row in
+   different UNION ALL arms. The bound covers a disjunction of unread
+   failures because a single failure at any site suffices.
+   Require exactly one matched exclusion per expected site
    and no other exclusion. Only UNSAT proves that every failing count is
    read. A reachable unread failure still leaves the verdict unknown.
 
@@ -1961,6 +1974,12 @@ from the same table force at least one read. Dropping uniqueness or
 skipping two keys breaks this argument. The
 [controls](native_adapter/tests/test_scalar_demand.py) also change a
 predicate to check that ordinary result differences remain observable.
+
+The [self-join example](BENCHMARK_COVERAGE.md#joined-scalar-lookups)
+needs four rows from one table. Deleting any one of them can hide
+the failing count. Outer joins and anti joins are excluded because
+deleting a match can introduce a probe. A nontrivial aggregate can
+change its output value when one of its input rows disappears.
 
 The [bag comparison](rbo_verifier/logical_congruence.py) can normalize
 MIN over separate duplicate elimination to MIN(DISTINCT value). A

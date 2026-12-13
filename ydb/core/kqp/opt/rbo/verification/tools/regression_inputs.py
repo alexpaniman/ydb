@@ -290,6 +290,31 @@ def filtered_scalar_examples(*, distinct=False):
     return (case.sql for case in filtered_scalar_cases(distinct=distinct))
 
 
+def joined_scalar_examples():
+    """Vary the rows needed to obtain two lookup occurrences without a probe."""
+    lhs, rhs = "`/Root/lhs`", "`/Root/rhs`"
+    prefix = "PRAGMA YqlSelect='force';\nSELECT "
+    for table in (lhs, rhs):
+        lookup = f"FROM {rhs} AS a INNER JOIN {table} AS b ON a.x = b.id"
+        for field in ("a.id", "DISTINCT b.id"):
+            for gate in ("x IS NOT NULL", "id != 7l", "id != 7l AND id != 8l", "id < 0l"):
+                yield f"{prefix}id AS k, (SELECT {field} {lookup}) AS v FROM {rhs} WHERE {gate};"
+        for suffix in ("", " ORDER BY k", " ORDER BY k LIMIT 1"):
+            yield f"{prefix}id AS k FROM {rhs} WHERE x = (SELECT a.id {lookup}){suffix};"
+        for gate in ("a.x IS NOT NULL", "a.id > 0l", "a.id > 0l AND b.id > 0l"):
+            yield f"{prefix}a.id AS k, (SELECT id FROM {rhs} WHERE id > 0l) AS v {lookup} WHERE {gate};"
+
+    lookup = f"FROM {rhs} AS a INNER JOIN {rhs} AS b ON a.x = b.id WHERE a.id < 0l AND b.id > 0l"
+    for field in ("a.id", "DISTINCT b.id"):
+        for gate in ("id = 0l", "id > 0l AND id != 7l", "id < 0l AND id != -7l", "x IS NOT NULL"):
+            yield f"{prefix}id AS k, (SELECT {field} {lookup}) AS v FROM {rhs} WHERE {gate};"
+
+    for table in (lhs, rhs):
+        union = f"SELECT id FROM {rhs} WHERE id > 0l UNION ALL SELECT id FROM {table} WHERE id > 0l"
+        for gate in ("x IS NOT NULL", "id != 7l", "id != 7l AND id != 8l", "id > 0l"):
+            yield f"{prefix}id AS k, ({union}) AS v FROM {rhs} WHERE {gate};"
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -310,9 +335,11 @@ def prepare(directory, suite="subqueries"):
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
-    if suite in ("global-scalars", "filtered-scalars", "distinct-scalars"):
+    if suite in ("global-scalars", "filtered-scalars", "distinct-scalars", "joined-scalars"):
         if suite == "global-scalars":
             add("GeneratedGlobal", None, global_scalar_examples())
+        elif suite == "joined-scalars":
+            add("GeneratedJoined", None, joined_scalar_examples())
         else:
             add("GeneratedFiltered", None, filtered_scalar_examples(distinct=suite == "distinct-scalars"))
         return finish([f"CREATE TABLE `/Root/{table}` (id Int64 NOT NULL, x Int64, PRIMARY KEY (id)) "
@@ -514,7 +541,7 @@ if __name__ == "__main__":
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
-                                            "filtered-scalars", "distinct-scalars", "mixed-moments",
+                                            "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
                                             "decimal-boundaries", "integer-averages"),
                         default="subqueries")
     options = parser.parse_args()
