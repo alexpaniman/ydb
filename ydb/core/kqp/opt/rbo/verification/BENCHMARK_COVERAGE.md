@@ -51,6 +51,14 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `c477e15a03e` all 13,302 prior verdicts matched field for field.
+The [byte checks](#combined-byte-limits) add 36 queries outside that
+baseline. All 1,981 verifier tests and 61 inspector tests passed with
+Z3 4.16.0 and no skips. The standalone two-row rewrite batch took
+37.78 seconds with 18 workers while other checks ran. The offline source
+SHA-256 was
+`4ee8e5e313211cc9174e040d259ecaba423d9ba6397f7f815a22abaa2181be95`.
+
 At `b757d3befe4` all 13,302 prior verdicts matched field for field.
 The [joined scalar checks](#joined-scalar-lookups) add 44 queries
 outside that baseline. All 1,979 verifier tests and 61 inspector tests
@@ -2590,6 +2598,42 @@ proved for this export with arbitrary data in the other five tables
 within the bound. The size-only check also sufficed. The export with
 header had 13,214,443 bytes and SHA-256
 `a3eb0402dee7a7a718dec98a16d63176e166189227df12adf5ba69c4c7d657c7`.
+
+### Combined byte limits
+
+The [generator](tools/regression_inputs.py) puts a two-byte separator
+between nullable strings, then orders by key and takes five rows.
+It varies the byte checks before the projection, including the integer
+width of each addition. On these 36 captured filter pushdowns the
+standalone verifier went from 34 to 36 proofs at two rows and from
+zero to 22 at 10¹⁸. Two of the gains at each bound also needed the
+deduction that `a.id = b.id AND a.id != 7` implies `b.id != 7`.
+
+The [independent check](native_adapter/tests/check_text_sizes.py) encodes
+the captured predicates on one candidate join pair in Z3. It tests that
+both plans admit exactly the same pairs. It then asks whether any admitted
+pair exceeds the native byte limit. The calculation uses modular integer
+addition at each node and tracks NULL separately from zero length.
+All 22 large-bound proofs exclude overflow. In the other 14 cases a pair
+can exceed the limit in the model. This alone does not establish a
+difference in observable errors. The verifier returns `UNKNOWN` for those
+cases. At two rows the limit cannot discard a matching pair. Changing
+only one plan's separator blocked all 36 proofs. The check runs both
+directions for the original and changed plans.
+
+To reproduce from the repository root with `RBO_Z3` set to the solver path,
+run
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin"
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite text-sizes
+"$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \
+  --query-dir "$work/queries" --query-mode generic --native-structure \
+  --rbo-stop-after-stage 'Push filters before inlining' --rbo-transformation-prefix-output "$work/inline"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_text_sizes "$work/inline" --solver "$RBO_Z3"
+```
 
 ### ClickBench Q10 at the rounding boundary
 

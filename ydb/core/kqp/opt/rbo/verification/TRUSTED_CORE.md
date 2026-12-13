@@ -205,6 +205,13 @@ group, every input in the group must give the same answer. A global group
 can exist even on empty input, so it admits no such movement. At an outer
 join only the preserved side retains its original values on a miss.
 
+The same conjunction can substitute equal keys in a negated ordinary
+equality. With `a = b` required, `a != 7` and `b != 7` are redundant
+copies of one test. The proof retains the positive equalities that
+establish presence and identity. A negated comparison supplies no
+equality, and an equality inside one arm of an OR cannot justify the
+substitution outside that arm.
+
 Two local simplifications matter when moving a filter into a scan.
 For integer operands, `NOT (a > b)` and `a <= b` both yield UNKNOWN
 on a NULL operand. The same holds for the other three order comparisons.
@@ -1095,6 +1102,20 @@ and checks each intermediate result. A conditional takes the larger of its
 branch bounds, including the fallback of an optional stored field. Two
 column-store strings of at most 2³¹−1 bytes each leave room for a one-byte
 separator in a result of at most 2³²−1 bytes.
+
+A [combined byte bound](rbo_verifier/text_bounds.py) can use a filter
+that every row reaching the expression satisfies. Each term in a sum
+of sizes is nonnegative. Before using a sum the proof checks that the
+largest possible value of **every** addition fits its result type.
+Widening after an overflow cannot restore a lost carry. An empty
+fallback for a missing field contributes zero bytes. For a required
+sum of at most `n` bytes, any subset of its terms costs at most `n`.
+The proof counts occurrences, charges each unmatched occurrence and
+separator separately and checks every alternative of a disjunction.
+For example, a bound on `Size(x) + Size(y)` cannot pay for two copies
+of `x` without a separate bound for the second copy. The
+[independent replay](BENCHMARK_COVERAGE.md#combined-byte-limits)
+checks the arithmetic and both rewrite directions.
 
 For a physical endpoint the partition proof checks that the union of task
 bags contains each row with its original multiplicity. Matching pairs meet
