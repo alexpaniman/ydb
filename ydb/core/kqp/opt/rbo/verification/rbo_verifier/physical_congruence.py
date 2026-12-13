@@ -607,7 +607,7 @@ def bounded_scalar_guards(snapshot, guards, row_bound):
     return True
 
 
-def _closed_lookup(snapshot, nodes, root, column=None):
+def _closed_lookup(snapshot, nodes, root, column=None, *, allow_branches=False):
     """Extract a deterministic, total lookup. Omit the column for a row-count comparison."""
     ids = _plan_descendants(nodes, root)
     if any(ids.intersection(s.consumers) for s in snapshot.plan.subplans):
@@ -624,6 +624,11 @@ def _closed_lookup(snapshot, nodes, root, column=None):
         elif isinstance(node, Scan):
             if node.pushed_limit is not None:
                 return None
+        elif allow_branches and isinstance(node, Join):
+            if node.kind not in {"inner", "cross"}:
+                return None
+        elif allow_branches and isinstance(node, UnionAll):
+            continue
         elif not isinstance(node, (EmptySource, Filter)):
             return None
     output = () if column is None else (column,)
@@ -637,7 +642,7 @@ def _closed_lookup(snapshot, nodes, root, column=None):
     return fragment
 
 
-def guarded_logical_bags(before, after, row_bound, checked=frozenset()):
+def guarded_logical_bags(before, after, row_bound, checked=frozenset(), *, allow_branches=False):
     """Use statically bounded lookups or count exclusions retained by the row evaluator."""
     lookups = []
     removable = set()
@@ -659,7 +664,7 @@ def guarded_logical_bags(before, after, row_bound, checked=frozenset()):
                 if counted is None:
                     continue
                 group, sole = counted
-                lookup = _closed_lookup(snapshot, nodes, group.input, sole.input)
+                lookup = _closed_lookup(snapshot, nodes, group.input, sole.input, allow_branches=allow_branches)
                 if lookup is None:
                     continue
                 maximum = input_cardinality_bound(lookup, group.input, row_bound, validated.schemas)
@@ -690,7 +695,7 @@ def guarded_logical_bags(before, after, row_bound, checked=frozenset()):
                 # closed lookup. Its global group exists even on empty input.
                 # On this domain MIN is NULL or the scalar's only value.
                 value = sub.output.column
-                source = _closed_lookup(snapshot, original, sub.root, value)
+                source = _closed_lookup(snapshot, original, sub.root, value, allow_branches=allow_branches)
                 if source is not None and any(
                     sub.output.type == kind and proven_observation(
                         source, target, before_evaluation=True, row_bound=row_bound,

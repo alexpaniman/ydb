@@ -1038,9 +1038,9 @@ def _build_problem(
                 # and the common suffix is the identity on a singleton.
                 solver_row_bound = 1
             elif logical is not None and maximum > 2:
-                guard_sites = logical.two_row_guard_sites()
-                if guard_sites:
-                    solver_row_bound = 2
+                reduction = logical.guard_reduction()
+                if reduction is not None and reduction[1] < maximum:
+                    guard_sites, solver_row_bound = reduction
         if solver_row_bound is not None:
             database_bound = solver_row_bound if isinstance(row_bound, int) else replace(row_bound, default=solver_row_bound)
         database = Database(before, database_bound, script, logical_key_compaction=(
@@ -1088,7 +1088,7 @@ def _build_problem(
                     actual = {(e.scalar_guard_side, e.matched_guard_node) for e in soundness_exclusions}
                     if (observed_order or text_size_exclusions or len(soundness_exclusions) != len(guard_sites)
                             or actual != guard_sites):
-                        raise VerificationError("two-row scalar guard obligations differ from the proved sites")
+                        raise VerificationError("reduced scalar guard obligations differ from the proved sites")
                     proof_method = "logical_guarded_congruence"
                 else:
                     proof_method = logical.in_domain_method(

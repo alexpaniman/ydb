@@ -6,10 +6,12 @@ comparison against a present operand forces the check. Both inputs must
 be deterministic and total.
 """
 
+from collections import Counter
 from dataclasses import dataclass
+from functools import cache
 
 from .ir import (
-    Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort,
+    Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort, UnionAll,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import _plain_projection, comparison_input
@@ -160,8 +162,8 @@ def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
         return None
     if use is None:
         return None
-    outer = _closed_lookup(snapshot, nodes, use.probe)
-    inner = _closed_lookup(snapshot, nodes, lookup, output)
+    outer = _closed_lookup(snapshot, nodes, use.probe, allow_branches=True)
+    inner = _closed_lookup(snapshot, nodes, lookup, output, allow_branches=True)
     if outer is None or inner is None:
         return None
     return GlobalUse(outer, inner, guard, use.nullable_operand, use.returned)
@@ -212,7 +214,7 @@ def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tupl
                 return {}
         # On success with any probes the lookup is empty or singleton.
         # Without probes the comparison returns no rows on either side.
-        return checked if guarded_logical_bags(left, right, bound, checked.keys()) else {}
+        return checked if guarded_logical_bags(left, right, bound, checked.keys(), allow_branches=True) else {}
     except SnapshotError:
         return {}
 
@@ -225,26 +227,70 @@ def global_scalar_equivalent(left, right, bound, originals, *, exclusions=()):
     })
 
 
-def two_row_guard_sites(left, right, bound, originals) -> frozenset[tuple[str, str]]:
-    """Only the unused-count exclusions have a two-row cutoff.
+def _row_support(fragment: Snapshot) -> Counter[str] | None:
+    """Bound the base rows needed to preserve one occurrence in a closed lookup.
 
-    Keep the two source occurrences producing any two lookup rows, even
-    if the values coincide. Delete all other rows, retaining parameters.
-    In a closed scan/filter/project chain those lookup rows survive.
-    For a key-only group retain one contributing row per required key.
-    No deletion can introduce a key or change its value, so the same
-    induction works through nested deduplication. No new probe or
-    non-NULL operand can appear. EmptySource is constant.
-    Keys, dependencies and upper bounds are preserved by deletion.
+    Every accepted node is monotone under deletion. Keep a derivation of
+    the occurrence and it survives in any subset containing that derivation.
+    """
+    tables = fragment.table_map()
+    nodes = fragment.plan.node_map()
+
+    @cache
+    def support(key):
+        node = nodes[key]
+        if isinstance(node, EmptySource):
+            return Counter()
+        if isinstance(node, Scan) and node.pushed_limit is None:
+            table = tables[node.table]
+            return Counter({table.derived_from or table.name: 1})
+        if isinstance(node, (Project, Filter)) or _deduplicates(node):
+            # One representative suffices for a key-only group.
+            return support(node.input)
+        if isinstance(node, Join) and node.kind in {"inner", "cross"}:
+            # Both ports contribute even when they read a shared node.
+            a, b = support(node.left), support(node.right)
+            return a + b if a is not None and b is not None else None
+        if isinstance(node, UnionAll):
+            # One result occurrence belongs to just one arm.
+            maximum = Counter()
+            for arm in node.inputs:
+                rows = support(arm.node)
+                if rows is None:
+                    return None
+                maximum |= rows
+            return maximum
+        return None
+
+    return support(fragment.plan.root)
+
+
+def unread_bound(use: GlobalUse) -> int | None:
+    """Keep two derivations per failing lookup. Probe rows need no witnesses."""
+    rows = _row_support(use.lookup)
+    if rows is None or _row_support(use.probe) is None:
+        return None
+    return 2 * max(rows.values(), default=1)
+
+
+def guard_reduction(left, right, bound, originals) -> tuple[frozenset[tuple[str, str]], int] | None:
+    """Reduce only the unused-count exclusions.
+
+    Keep the derivations of any two lookup occurrences, even if the
+    values coincide. Deleting all other rows cannot create a new probe
+    or non-NULL operand. Keys, dependencies and upper bounds survive.
 
     The match, successful bags and Uint64 headroom use the original bound.
     The evaluator must still emit each matched guard and SMT must rule
     out every unconsumed failure before this becomes a proof.
     """
     checked = _proved_guards(left, right, bound, originals, require_probe=False)
+    if not checked:
+        return None
+    maximum = 0
     for use in checked.values():
-        for fragment in (use.lookup, use.probe):
-            if any(not isinstance(node, (EmptySource, Scan, Project, Filter)) and not _deduplicates(node)
-                   for node in fragment.plan.nodes):
-                return frozenset()
-    return frozenset(checked)
+        limit = unread_bound(use)
+        if limit is None:
+            return None
+        maximum = max(maximum, limit)
+    return frozenset(checked), maximum
