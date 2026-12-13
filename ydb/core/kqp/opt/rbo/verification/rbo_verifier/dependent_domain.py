@@ -24,7 +24,7 @@ from .ir import (
     _conjuncts, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .logical_congruence import proven_observation
-from .subquery_rules import bag_observed_nodes, copy_origins
+from .subquery_rules import bag_observed_nodes, copy_origins, repeatable_lookup_group
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 
 
@@ -87,9 +87,7 @@ def _trace(path, cross, probe, nodes, schemas):
                 if bindings is None:
                     return None
         elif isinstance(node, Aggregate):
-            if (bindings is None or node.phase != "undefined" or node.distinct_all or not covers(node.keys)
-                    or any(t.function not in {"count", "min", "max"} or t.unwrap or t.state
-                           for t in node.aggregates)):
+            if bindings is None or not covers(node.keys) or not repeatable_lookup_group(node):
                 return None
             aliases = {k: aliases[k] for k in node.keys if k in aliases}
         elif isinstance(node, Project):

@@ -3286,6 +3286,37 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertIs(expand_lateral_joins(checked), checked)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_lateral_aggregate_reuses_only_a_repeatable_grouped_domain(self):
+        raw = _correlated_scalar_snapshot("sum")
+        raw["schema"]["tables"][0]["columns"].append({"name": "v", "type": "Int64", "nullable": True})
+        raw["plan"]["nodes"][0]["columns"].append({"source": "v", "output": "outer.v"})
+        original = parse_snapshot(raw)
+        nodes = original.plan.node_map()
+        del nodes["main_project"]
+        trait = AggregateTrait("outer.v", "sum", "total", "Int64", True, False, False)
+        grouped = Aggregate("totals", "outer_scan", ("outer.k",), (trait,), "undefined", False)
+        domain = Aggregate("parameters", grouped.id, ("total",), (), "undefined", False)
+        apply = LateralApply("lookup", domain.id, "scalar_result", (("outer_bind", "total"),))
+        plan = Plan((*nodes.values(), grouped, domain, apply), apply.id, ("total", "sub.value"), ())
+        before = replace(original, plan=plan)
+        validated = ValidatedPlan(before)
+        after = expand_lateral_joins(validated)
+        self.assertFalse(any(isinstance(n, LateralApply) for n in after.snapshot.plan.nodes))
+        problem = build_logical_kernel_problem_for_tests(before, after.snapshot, 2, 10000)
+        self.assertIsNone(problem.proof_method)
+        self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+
+        # Evaluating the parameter domain twice could choose different
+        # values of SOME. A checked producer may fail before the lookup.
+        unstable = replace(grouped, aggregates=(replace(trait, function="some"),))
+        guard = Limit("guard", "outer_scan", Expr("literal", result_type="Uint64", nullable=False, value=2),
+                      None, "undefined", True)
+        for prefix in ((unstable,), (guard, replace(grouped, input=guard.id))):
+            changed = replace(plan, nodes=(*nodes.values(), *prefix, domain, apply))
+            checked = ValidatedPlan(replace(before, plan=changed))
+            self.assertIs(expand_lateral_joins(checked), checked)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_lateral_aggregate_preserves_duplicates_empty_groups_and_shadowed_fields(self):
         def check(before, after, status):
             problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)

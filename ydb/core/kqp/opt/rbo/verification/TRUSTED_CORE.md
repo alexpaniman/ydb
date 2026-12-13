@@ -2285,6 +2285,17 @@ invocation. Only a present outer row demands an enabled body and can
 observe its error. A capture-free input shared by invocations must have
 one unconditional outcome without relational choices.
 
+The [lateral aggregate proof](rbo_verifier/lateral_expansion.py) may read
+a distinct parameter domain twice, once to build grouped results and once
+to restore missing groups. The producer must return the same bag both
+times. [Lookup groups](rbo_verifier/subquery_rules.py) allow COUNT,
+extrema and fixed-width integer SUM. Integer addition wraps modulo the
+result width, so row order cannot affect the total. SOME, rounded averages
+and Decimal SUM lack this argument. [Domain elimination](rbo_verifier/dependent_domain.py)
+additionally requires every inner group to retain the parameter keys.
+The [differential checks](ut/test_dependent_domain.py) test integer SUM
+against the row semantics and distinguish it from MIN.
+
 A correlated IN or EXISTS can retain its complete logical body when a
 predicate cannot be lifted above a shared inner bag. The same per-row
 invocation model then evaluates the body, including grouping, HAVING,

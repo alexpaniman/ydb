@@ -135,6 +135,25 @@ def explicit(before, after, bound=2):
 
 class DependentDomainTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_domain_elimination_preserves_integer_sum_per_key(self):
+        def reduced(snapshot, function="sum"):
+            *prefix, probe = snapshot.plan.nodes
+            trait = AggregateTrait("y", function, "total", "Int64", True, False, False)
+            grouped = Aggregate("totals", probe.right, ("d",), (trait,), "undefined", False)
+            result = aliases("values", grouped.id, ("d", "d"), ("y", "total"))
+            nodes = (*prefix, grouped, result, replace(probe, right=result.id))
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes))
+
+        before, after = pair()
+        left, right = reduced(before), reduced(after)
+        self.assertTrue(certificate(left, right))
+        self.assertEqual(explicit(left, right), "VERIFIED_BOUNDED")
+        # A repeated value contributes twice to SUM but only once to MIN.
+        changed = reduced(after, "min")
+        self.assertFalse(certificate(left, changed))
+        self.assertEqual(explicit(left, changed), "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_nested_domain_can_only_expose_total_groups(self):
         left, right = (nested(s) for s in pair(scalar=True))
         self.assertFalse(certificate(left, right))
