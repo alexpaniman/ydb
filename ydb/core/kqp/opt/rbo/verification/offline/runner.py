@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 
+from .cached_native import command, replay_cache
 from .corpus import OfflineError, atomic_json, digest, fingerprint, load_corpus, read_json, relative_file, validate_case_artifacts, via_roles
 
 
@@ -287,6 +288,46 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
     return verdict
 
 
+def _case_command(root: Path, case: dict, directory: Path, solver: Path, limits: Limits, *,
+                  cache: Path | None, emit_smt: bool, search_scalar_witness: bool,
+                  contract_file: Path | None) -> list[str]:
+    """Build a standalone command that also works after the cache is gone."""
+    scope = case["scope"]
+    native = scope == "native-pair"
+    if cache is None:
+        # -B alone permits stale timestamp caches. Start with an empty prefix.
+        arguments = [sys.executable, "-B", "-X", f"pycache_prefix={directory / 'pycache'}", "-m"]
+        arguments.extend(("native_adapter", "verify") if native else ("rbo_verifier",))
+    else:
+        arguments = command(cache, native=native)
+        if native:
+            arguments.append("verify")
+
+    def path(role):
+        return str(relative_file(root, case["inputs"][role]["path"]))
+
+    if scope == "bundle":
+        arguments.extend(("--bundle", path("bundle")))
+    else:
+        arguments.extend((path("before"), path("after")))
+        if scope in {"prefix", "pair"}:
+            arguments.append(f"--diagnostic-transformation-{scope}")
+        if scope in {"pair", "native-pair"}:
+            arguments.extend(("--diagnostic-observation-snapshot", path("observation")))
+        if native and not emit_smt:
+            for role in via_roles(case["inputs"]):
+                arguments.extend(("--via", path(role)))
+    arguments.extend(("--solver", str(solver), "--rows", str(limits.rows),
+                      "--timeout-ms", str(limits.solver_ms), "--construction-timeout-ms", str(limits.construction_ms)))
+    if emit_smt:
+        arguments.extend(("--emit-smt", str(directory / "obligation.smt2")))
+    if search_scalar_witness and native:
+        arguments.append("--search-scalar-witness")
+    if contract_file is not None:
+        arguments.extend(("--assume-total-udfs", str(contract_file)))
+    return arguments
+
+
 def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, limits: Limits,
                selected: list[str] | None = None, emit_smt: bool = False, search_scalar_witness: bool = False,
                assume_total_udfs: Path | None = None, shard: str | None = None,
@@ -335,6 +376,7 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
                      "host": {"node": platform.node(), "platform": platform.platform()},
                      "capture_provenance_is_user_supplied": True}
     output.mkdir(parents=True)
+    contract_file = None
     if assume_total_udfs is not None:
         contract_file = output / "udfs.json"
         contract_file.write_bytes(assume_total_udfs.read_bytes())
@@ -346,66 +388,44 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
     environment = {**os.environ, "PYTHONPATH": str(verifier_root), "PYTHONDONTWRITEBYTECODE": "1",
                    "PYTHONHASHSEED": "0", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
                    "MKL_NUM_THREADS": "1"}
+
+    def recheck(case):
+        # Check this case's artifacts and the pinned sources, solver and
+        # manifest on both sides of each launch. Avoid a full corpus scan.
+        validate_case_artifacts(root, case)
+        if (digest(root / "corpus.json") != manifest_hash or source_identity(verifier_root) != source
+                or digest(solver) != solver_hash):
+            raise OfflineError("inputs, verifier sources or solver changed during the run")
+
     results = []
-    for case in cases:
-        directory = output / case["id"]
-        directory.mkdir()
-        if _sweep_cache is not None and case["scope"] == "native-pair":
-            from .cached_native import command
-            arguments = [*command(_sweep_cache), "verify"]
-        else:
-            # -B alone permits stale timestamp caches. Standalone runs use
-            # a fresh prefix, including when comparing another source tree.
-            arguments = [sys.executable, "-B", "-X", f"pycache_prefix={directory / 'pycache'}", "-m"]
-            arguments.extend(("native_adapter", "verify") if case["scope"] == "native-pair" else ("rbo_verifier",))
-        inputs = case["inputs"]
-        if case["scope"] == "bundle":
-            arguments.extend(("--bundle", str(relative_file(root, inputs["bundle"]["path"]))))
-        else:
-            arguments.extend(str(relative_file(root, inputs[side]["path"])) for side in ("before", "after"))
-            if case["scope"] in {"prefix", "pair"}:
-                arguments.append(f"--diagnostic-transformation-{case['scope']}")
-            if case["scope"] in {"pair", "native-pair"}:
-                arguments.extend(("--diagnostic-observation-snapshot", str(relative_file(root, inputs["observation"]["path"]))))
-            if case["scope"] == "native-pair" and not emit_smt:
-                for role in via_roles(inputs):
-                    arguments.extend(("--via", str(relative_file(root, inputs[role]["path"]))))
-        arguments.extend(("--solver", str(solver), "--rows", str(limits.rows),
-                          "--timeout-ms", str(limits.solver_ms), "--construction-timeout-ms", str(limits.construction_ms)))
-        if emit_smt:
-            arguments.extend(("--emit-smt", str(directory / "obligation.smt2")))
-        if search_scalar_witness and case["scope"] == "native-pair":
-            arguments.append("--search-scalar-witness")
-        if assume_total_udfs is not None:
-            arguments.extend(("--assume-total-udfs", str(contract_file)))
-        atomic_json(directory / "command.json", arguments)
-        process = None
-        try:
-            # Only this case is read by the child. Validate the manifest and
-            # these artifacts before/after, rather than rehashing every other
-            # case twice per query (quadratic work on a large corpus).
-            validate_case_artifacts(root, case)
-            if digest(root / "corpus.json") != manifest_hash or source_identity(verifier_root) != source or digest(solver) != solver_hash:
-                raise OfflineError("inputs, verifier sources or solver changed during the run")
-            process = guarded_process(arguments, directory, limits, environment)
-            validate_case_artifacts(root, case)
-            if digest(root / "corpus.json") != manifest_hash or source_identity(verifier_root) != source or digest(solver) != solver_hash:
-                raise OfflineError("inputs, verifier sources or solver changed during the run")
-            verdict = _decode_verdict(directory, process, case, limits, search_scalar_witness=search_scalar_witness)
-            if (not process["stop_reason"]
-                    and verdict.get("assumed_total_udfs") != identity.get("assumed_total_udfs")):
-                raise OfflineError("verdict UDF assumptions differ from the run configuration")
-        except (OSError, UnicodeError, OfflineError) as error:
-            verdict = {"status": "INFRA_ERROR", "reason": str(error)}
-        receipt = {"case_id": case["id"], "case_sha256": case["sha256"], "scope": case["scope"],
-                   "provenance": case["provenance"], "inputs": inputs,
-                   "verifier_sha256": source["sha256"], "solver_sha256": solver_hash,
-                   "limits": asdict(limits), "task_bound": 2, "process": process, "verdict": verdict}
-        atomic_json(directory / "receipt.json", receipt)
-        results.append({"case_id": case["id"], "status": verdict["status"],
-                        "receipt": f"{case['id']}/receipt.json", "receipt_sha256": digest(directory / "receipt.json")})
-        # A final summary is a completion marker. Partial runs retain receipts
-        # but cannot be compared as if every selected case completed.
+    with replay_cache(verifier_root, len(cases), _sweep_cache) as cache:
+        for case in cases:
+            directory = output / case["id"]
+            directory.mkdir()
+            arguments = _case_command(root, case, directory, solver, limits, cache=cache, emit_smt=emit_smt,
+                                      search_scalar_witness=search_scalar_witness, contract_file=contract_file)
+            atomic_json(directory / "command.json", arguments)
+            process = None
+            try:
+                recheck(case)
+                process = guarded_process(arguments, directory, limits, environment)
+                recheck(case)
+                verdict = _decode_verdict(directory, process, case, limits, search_scalar_witness=search_scalar_witness)
+                if (not process["stop_reason"]
+                        and verdict.get("assumed_total_udfs") != identity.get("assumed_total_udfs")):
+                    raise OfflineError("verdict UDF assumptions differ from the run configuration")
+            except (OSError, UnicodeError, OfflineError) as error:
+                verdict = {"status": "INFRA_ERROR", "reason": str(error)}
+            receipt = {"case_id": case["id"], "case_sha256": case["sha256"], "scope": case["scope"],
+                       "provenance": case["provenance"], "inputs": case["inputs"],
+                       "verifier_sha256": source["sha256"], "solver_sha256": solver_hash,
+                       "limits": asdict(limits), "task_bound": 2, "process": process, "verdict": verdict}
+            atomic_json(directory / "receipt.json", receipt)
+            results.append({"case_id": case["id"], "status": verdict["status"],
+                            "receipt": f"{case['id']}/receipt.json", "receipt_sha256": digest(directory / "receipt.json")})
+
+    # A final summary is a completion marker. Partial runs retain receipts
+    # but cannot be compared as if every selected case completed.
     summary = {"format": "ydb-rbo-offline-summary", "version": 1,
                "configuration_sha256": digest(output / "configuration.json"),
                "counts": dict(sorted(Counter(result["status"] for result in results).items())), "results": results}

@@ -142,10 +142,8 @@ python3 -m offline sweep "$corpora"/{subqueries,joins,aggregation,functions} \
 
 Each worker runs the serial guard below. The default is one worker.
 Sweeps of at least eight cases prepare a private Python bytecode cache
-once. Each case starts a separate interpreter that verifies source hashes
-on import and cannot write to the cache. Solver processes, inputs and
-verdicts remain independent. The coordinator removes the cache on exit.
-Recorded commands still work after cleanup by reading source directly.
+once across all workers. The [same import checks](#iterate-without-native-builds)
+apply to serial batches.
 
 `sweep.json` records every suite and the combined counts. Per-suite
 `report.json` files link to the individual receipts. By default the sweep
@@ -402,9 +400,27 @@ verdicts and timings and separately identifies host/effective-limit differences;
 single measurements do not establish a stable speedup. Native runtime replay
 and fresh-main attribution remain separate validation steps.
 
-Every verifier child uses `-B` and a fresh per-case `-X pycache_prefix` directory.
-This prevents both cache writes and reuse of stale timestamp-based `.pyc` files
-after same-size edits; receipt hashes therefore track the Python source run.
+Each case starts a fresh interpreter with `-B` and an isolated bytecode
+directory. A serial `run` of eight or more selected cases from this
+checkout prepares one [checked-hash cache](cached_native.py). A sweep
+shares that cache across its shards. Every import checks the source
+hash, so even an edit that preserves file size and modification time
+invalidates the compiled module. Children cannot update the cache.
+Smaller runs and other source trees use empty per-case directories.
+
+The cache holds compiled Python modules only. Each case retains its own
+resource limits, solver invocation when needed, input checks and verdict.
+The runner rechecks the input hashes, manifest, solver and verifier sources
+before and after each process. It removes the cache when the batch ends.
+Commands saved in `command.json` still work from source after cleanup.
+
+For a small repeatable timing check, use a fresh output directory for
+each run on the [set operations corpus](#check-set-operations).
+
+```bash
+time python3 -m offline run "$corpora/sets" --rule 'Fold constant expressions' \
+  --rows 2 --solver "$solver" --output "$work/sets-fold"
+```
 
 ## Fast tests
 

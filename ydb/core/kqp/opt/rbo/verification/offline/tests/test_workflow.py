@@ -36,6 +36,40 @@ class OfflineWorkflowTest(unittest.TestCase):
     def add(self, **kwargs):
         return import_case(self.corpus, "q1", PROVENANCE, before=self.before, after=self.after, **kwargs)
 
+    def test_serial_batch_shares_only_checked_bytecode(self):
+        for i in range(8):
+            import_case(self.corpus, f"q{i}", PROVENANCE, before=self.before, after=self.after)
+        verifier = Path(__file__).resolve().parents[2]
+        prefixes = set()
+
+        def guarded(args, directory, limits, environment):
+            self.assertEqual(args[1:4], ["-B", "--check-hash-based-pycs", "always"])
+            self.assertEqual(args[args.index("-m") + 1], "rbo_verifier")
+            cache = Path(args[args.index("-X") + 1].removeprefix("pycache_prefix="))
+            self.assertTrue(cache.is_dir())
+            prefixes.add(cache)
+            return {"stop_reason": "wall_timeout", "exit_code": 0}
+
+        with patch("offline.runner.guarded_process", side_effect=guarded) as launch:
+            summary = run_corpus(self.corpus, self.root / "batch", Path(sys.executable),
+                                 verifier_root=verifier, limits=Limits())
+        self.assertEqual(launch.call_count, 8)
+        self.assertEqual(summary["counts"], {"UNKNOWN": 8})
+        prefix, = prefixes
+        self.assertFalse(prefix.exists())
+
+    def test_cache_ownership_and_source_tree_are_explicit(self):
+        from offline.cached_native import replay_cache
+
+        verifier = Path(__file__).resolve().parents[2]
+        with replay_cache(verifier, 7, None) as small:
+            self.assertIsNone(small)
+        with replay_cache(verifier, 1, self.root) as borrowed:
+            self.assertEqual(borrowed, self.root)
+        self.assertTrue(self.root.is_dir())
+        with replay_cache(self.root, 8, self.root) as foreign:
+            self.assertIsNone(foreign)
+
     def test_preserves_unsupported_bytes_and_relocates(self):
         case = self.add()
         self.assertEqual(case["inputs"]["before"]["sha256"], digest(self.before))
@@ -186,7 +220,8 @@ class OfflineWorkflowTest(unittest.TestCase):
         environment = {**os.environ, "PYTHONPATH": str(source)}
         environment.pop("PYTHONPYCACHEPREFIX", None)
         stale = subprocess.run([sys.executable, "-B", "-m", "rbo_verifier"],
-                               env=environment, capture_output=True, text=True, timeout=2)
+                               cwd=self.root, env=environment, capture_output=True, text=True, timeout=2)
+        self.assertEqual(stale.returncode, 0, stale.stderr)
         self.assertEqual(json.loads(stale.stdout)["status"], "VERIFIED_BOUNDED")
         self.assertEqual(self.run_fake("fresh-source")["counts"], {"UNKNOWN": 1})
         self.assertFalse((self.root / "fresh-source/q1/pycache").exists())
