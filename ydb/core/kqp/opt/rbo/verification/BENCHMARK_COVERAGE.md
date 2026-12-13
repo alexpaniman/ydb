@@ -26,10 +26,16 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `5764cca1198` reproduced all 886 frozen two-row
-JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 89.46 seconds alongside other suites. Of the 886
-comparisons, 878 proved, three gave counterexamples and five were unknown.
+The [batch command](offline/README.md#quick-batch-check) at `a19a392782b`
+reproduced all 886 frozen two-row JSON verdicts. The standalone binary
+ran outside the source tree with `PYTHONPATH` unset. Five batches took
+34.45–36.09 seconds, with a median of 35.03 seconds. One run launching
+the same binary separately for each pair took 62.20 seconds. Both
+used the same 18 CPUs, 18 workers, Z3 4.16.0, 60-second solver and
+construction limits and `--search-scalar-witness`. Host load varied.
+The batch includes corpus validation. The separate launches used the
+recorded commands directly. Of the 886 comparisons, 878 proved,
+three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,153 proofs, 15 counterexample
 results and 134 unknowns. All 134 have at least one
 [replayable proof under explicit input limits](#replaying-the-open-comparisons).
@@ -43,17 +49,25 @@ Of the 36 physical comparisons that formerly hit the construction limit,
 six now have witnesses and 30 have proofs under checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
 and 2,304 generated checks at two rows gives 13,302 verdicts.
-Apart from the six physical comparisons, 13,296 matched `9025219a8cd`
-field for field. The offline verifier source SHA-256 for this replay was
-`b18b9e8b2b526246f845008d095f9ae132976b95ff33f5ae23ce66160c9f63ab`.
+All 13,302 matched `5764cca1198` field for field. The standalone batch
+checked 10,758 cases, including all 778 whole logical comparisons.
+The source command checked the other 2,544 results in sweeps at one
+million and 10¹⁸ rows, including the physical endpoints. On the
+subqueries corpus the example rule `Push filter into join` selected
+41 cases. All 41 proved and matched their full-corpus results.
+The offline verifier source SHA-256 for this replay was
+`1132e327d78404fcb213d320ec4b0111014e0fd30e06d7d9545a1179e9bf4316`.
 The [function checks](#checking-witnesses-across-function-interpretations)
 also tested deliberately broken plans and cases where the calls can mask
 a difference. A [separate Decimal AVG check](#explicit-decimal-averages)
 measures solver performance on the original plans.
 
-All 1,915 tests across 74 modules passed with Z3 enabled and no skips.
+All 1,919 tests across 75 modules passed with Z3 enabled and no skips.
 The [test runner](README.md#develop-from-exports) used 16 groups with
-distinct CPUs. At `8a944a266c7` a split Decimal AVG test had returned
+distinct CPUs for 1,918 tests. After adding the
+[two DISTINCT averages regression](ut/test_logical_congruence.py)
+in `3e42099e9c5`, all 150 tests in its module passed again.
+At `8a944a266c7` a split Decimal AVG test had returned
 `UNKNOWN` once during overlapping runs. The [split AVG comparison](#split-decimal-avg-and-small-counterexamples)
 below measures the change on the original test plans at seven bounds.
 
