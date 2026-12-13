@@ -747,6 +747,18 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             except VerificationError:
                 example = None  # An unrepresentable model cannot serve as evidence.
             if example is not None:
+                if "guard_example" in example:
+                    # Preserve the unconditional exclusion even when an optional
+                    # structural recheck runs out of construction time.
+                    try:
+                        with _construction_deadline(remaining):
+                            proof = guard_probe.restricted_proof(
+                                *inputs, observation_options["observation_snapshot"], bound,
+                                solver_ms, options.solver, boundaries)
+                        if proof is not None:
+                            example["restricted_proofs"] = {"scalar_lookups": proof}
+                    except (ValueError, SolverError, _ConstructionTimeout, MemoryError):
+                        pass
                 if chain_failure is not None:
                     example["chain_stopped"] = chain_failure
                 return 2, _scoped(example, comparison_scope, observation_metadata)

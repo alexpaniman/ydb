@@ -7,10 +7,12 @@ import json
 import math
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, endpoint_probe, moment_examples
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, endpoint_probe, moment_examples, restricted_proof
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_inputs import moment_requirements
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Aggregate, BINARY64_SEMANTIC_MODE, Expr, UniqueKey
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds, resolve_table_bounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    Aggregate, BINARY64_SEMANTIC_MODE, Column, Expr, Table, UniqueKey,
+)
 from .test_checked_concat import _logical_snapshot, _native_concat, _staged_top_snapshot
 from .test_verify import aggregate_stage_snapshot
 
@@ -34,6 +36,28 @@ def average(staged, *, grouped=False, duplicate=False, kind="Int16"):
 
 
 class EndpointProbeTest(unittest.TestCase):
+    def test_replay_arguments_round_trip_all_limits_and_ambiguous_names(self):
+        path = "/Root/a b"
+        name = f"cluster:1:a;path:9:{path};path_id:3:1:2;sys_view:0:;version:1:1;"
+        table = Table(name, (Column("x", "Int64", False), Column("y", "Int64", False),
+                             Column("t", "Utf8", True), Column("v", "Decimal(8,2)", True)), ())
+        bound = resolve_table_bounds(10, [f"{path}=7"], (table,), [f"{path}.x=-1..2"], [f"{path}:x=y"],
+                                     [f"{path}.t=9"], [f"{path}:x,t=2"], [f"{path}.v=25"])
+        other = replace(table, name=name.replace("cluster:1:a", "cluster:1:b"))
+        for catalog, expected in (((table,), path), ((table, other), name)):
+            args = restricted_proof.with_replay_bounds({}, bound, catalog)["replay_bounds"]
+            self.assertIn(f"--table-rows={expected}=7", args)
+            opts = cli.parser(native=True).parse_args(["before", "after", *args])
+            actual = resolve_table_bounds(opts.rows, opts.table_rows, catalog, opts.integer_range, opts.determines,
+                                          opts.max_text_bytes, opts.max_key_rows, opts.max_decimal_abs_sum)
+            self.assertEqual(actual, bound)
+
+        # A quoted column named "x,y" must never turn into the two-column key (x, y).
+        table = replace(table, columns=(*table.columns, Column("x,y", "Int64", True)))
+        ambiguous = TableRowBounds(2, {}, key_row_bounds=(KeyRowBound(name, ("x,y",), 1),))
+        proof = {"status": "VERIFIED_BOUNDED"}
+        self.assertEqual(restricted_proof.with_replay_bounds(proof, ambiguous, (table,)), proof)
+
     def test_initial_example_is_a_group_in_both_orders_and_never_a_plan_witness(self):
         for fn in ("avg", "stddev_samp"):
             with self.subTest(fn=fn):
@@ -117,6 +141,7 @@ class EndpointProbeTest(unittest.TestCase):
         proof = report["restricted_proofs"]["key_rows"]
         self.assertEqual(proof["row_bound"], BOUND)
         self.assertEqual(proof["key_row_bounds"], [{"table": "A", "columns": ["k"], "max": cap}])
+        self.assertEqual(proof["replay_bounds"], [f"--rows={BOUND}", f"--max-key-rows=A:k={cap}"])
         example = report["compact_rounding_example"]
         self.assertEqual(example["rows"], cap + 1)
         self.assertEqual(example["counts"], [[-32768, cap - 1], [-32767, 2]])

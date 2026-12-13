@@ -7,6 +7,8 @@ from .analysis import ValidatedPlan
 from .bounds import RowBound, bound_json
 from .ir import Project, Snapshot
 from .logical_proofs import guarded_inputs
+from .restricted_proof import prove_restricted_pair
+from .scalar_lookup import propose_guard_limits
 from .terminal_order import logical_terminal
 
 
@@ -104,6 +106,15 @@ def _prove_at_bound(before, after, problem, sample, bound):
     if not guarded_inputs(lhs, rhs, bound, (before, after), problem.soundness_exclusions):
         return None
     return GuardProbe(problem, problem.observation_kind, bound, bound_json(sample))
+
+
+def restricted_proof(before, after, observation, bound, timeout_ms, solver, boundaries):
+    """Use all original guards, including those absent from the sample witness."""
+    candidate = propose_guard_limits(before, after, bound)
+    if candidate is None:
+        return None
+    return prove_restricted_pair(
+        before, after, observation, candidate, timeout_ms, solver, boundaries=boundaries)
 
 
 def check(probe, solver, bound, timeout_ms):

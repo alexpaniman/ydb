@@ -2,10 +2,10 @@
 
 from dataclasses import dataclass, replace
 
-from .bounds import FunctionalDependency
-from .group_cardinality import _integer_constant
+from .bounds import FunctionalDependency, KeyRowBound, TableRowBounds, table_rows
+from .group_cardinality import _integer_constant, trace_group_input
 from .ir import Aggregate, Filter, Project, ScalarSubplan, Scan, _conjuncts
-from .types import INTEGER_TYPES
+from .types import INTEGER_TYPES, STRING_TYPES
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,23 @@ class Lookup:
     table: str
     filters: tuple[tuple[str, tuple[int | None, ...]], ...]
     group_columns: tuple[str, ...] | None
+
+
+def _lookup_dependencies(table, lookup):
+    fixed = tuple(c for c, values in lookup.filters if len(values) == 1 and values[0] is not None)
+    if not fixed:
+        return ()
+    targets = lookup.group_columns
+    if targets is None:
+        columns = table.column_map()
+        targets = next((key.columns for key in table.unique_keys if all(
+            columns[c].type in INTEGER_TYPES and not (key.nulls_distinct and columns[c].nullable)
+            for c in key.columns)), ())
+    return tuple(FunctionalDependency(table.name, fixed, c) for c in targets if c not in fixed)
+
+
+def _with_dependencies(limits, dependencies):
+    return replace(limits, dependencies=tuple(sorted(dependencies, key=lambda d: (d.table, d.columns, d.dependent))))
 
 
 def propose_dependencies(before, limits):
@@ -29,18 +46,53 @@ def propose_dependencies(before, limits):
             lookup = source_lookup(before, sub.root)
         except ValueError:
             continue
-        fixed = tuple(c for c, values in lookup.filters if len(values) == 1 and values[0] is not None)
-        if not fixed:
-            continue
-        targets = lookup.group_columns
-        if targets is None:
-            table = before.table_map()[lookup.table]
+        dependencies.update(_lookup_dependencies(before.table_map()[lookup.table], lookup))
+    return _with_dependencies(limits, dependencies)
+
+
+def propose_guard_limits(before, after, bound):
+    """Suggest one domain for all checked lookups. The complete pair must still prove."""
+    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    caps = dict(limits.caps)
+    per_key = {(k.table, k.columns): k.maximum for k in limits.key_row_bounds}
+    dependencies = set(limits.dependencies)
+    for snapshot in (before, after):
+        nodes = snapshot.plan.node_map()
+        tables = snapshot.table_map()
+        for node in snapshot.plan.nodes:
+            if not isinstance(node, Project) or not any(c.require_at_most_one for c in node.columns):
+                continue
+            group = nodes[node.input]
+            if not isinstance(group, Aggregate) or group.phase != "undefined":
+                continue
+            scan, fields = trace_group_input(nodes, group.input, group.keys)
+            if not isinstance(scan, Scan):
+                continue
+            table = tables[scan.table]
+            if table.derived_from or table_rows(limits, table) <= 1:
+                continue
+            names = tuple(sorted({c.source for c in scan.columns if c.output in fields}))
+            if not group.keys:
+                # A global lookup can still fix a calendar key, for example.
+                # A dependency permits duplicate rows of the same DISTINCT value.
+                try:
+                    lookup = source_lookup(snapshot, group.input)
+                except ValueError:
+                    continue
+                if proposed := _lookup_dependencies(table, lookup):
+                    dependencies.update(proposed)
+                    continue
+                names = tuple(c for c, values in lookup.filters if len(values) == 1)
+                if not names:
+                    caps[table.name] = 1
+                    continue
             columns = table.column_map()
-            targets = next((key.columns for key in table.unique_keys if all(
-                columns[c].type in INTEGER_TYPES and not (key.nulls_distinct and columns[c].nullable)
-                for c in key.columns)), ())
-        dependencies.update(FunctionalDependency(lookup.table, fixed, c) for c in targets if c not in fixed)
-    return replace(limits, dependencies=tuple(sorted(dependencies, key=lambda d: (d.table, d.columns, d.dependent))))
+            if names and all(columns[c].type in INTEGER_TYPES | STRING_TYPES for c in names):
+                key = table.name, names
+                per_key[key] = min(1, per_key.get(key, 1))
+    keys = tuple(sorted(KeyRowBound(t, cols, n) for (t, cols), n in per_key.items()))
+    candidate = replace(_with_dependencies(limits, dependencies), caps=caps, key_row_bounds=keys)
+    return candidate if candidate != limits else None
 
 
 def _group_sources(expr, inputs):

@@ -7,10 +7,11 @@ Every reported result must prove the original pair at its stated limits.
 from dataclasses import replace
 from math import isqrt
 
-from . import decimal, smt, verify
+from . import decimal, verify
 from .analysis import ValidatedPlan
 from .bounds import TableRowBounds, table_rows
 from .ir import Aggregate, Filter, Join, Project, Scan
+from .restricted_proof import prove_restricted_pair
 from .scalar_lookup import propose_dependencies
 
 
@@ -59,15 +60,7 @@ def explain(before, after, observation, bound, timeout_ms, solver):
         return None
 
     def prove(candidate):
-        problem = verify.build_transformation_pair_problem(
-            before, after, candidate, timeout_ms, observation_snapshot=observation, structural_only=True)
-        if (problem is None or problem.proof_method is None or problem.soundness_exclusions
-                or problem.semantic_mismatch is None or problem.semantic_mismatch.predicate != smt.FALSE):
-            return None
-        result = verify.solve(problem, solver, candidate, timeout_ms)
-        if result.status == "VERIFIED_BOUNDED":
-            return {**result.to_json(), "proof_method": problem.proof_method, "observation_kind": problem.observation_kind}
-        return None
+        return prove_restricted_pair(before, after, observation, candidate, timeout_ms, solver)
 
     return restricted_sums(before, bound, prove)
 
