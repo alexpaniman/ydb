@@ -1,11 +1,13 @@
 """When an unstaged CBO join implements the observed logical result."""
 
 from rbo_verifier import decimal, keys as key_facts
+from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.group_cardinality import single_position_partition
 from rbo_verifier.ir import (
     Aggregate, EmptySource, Filter, Join, Project, RequiredGroupBound, Scan, Sort, UnionAll,
     _total_probe_expression, expression_columns,
 )
+from rbo_verifier.terminal_order import logical_terminal
 from rbo_verifier.types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, supports_stable_pickle
 
 from .archive import array, keys, require, string, uint
@@ -91,9 +93,20 @@ def observation_requirements(snapshot, schemas) -> tuple[RequiredGroupBound, ...
             admitted = isinstance(node, (EmptySource, UnionAll))
         require(admitted, f"unstaged join observation depends on unreviewed evaluation at {node.id}")
 
-    if order_bound is not None:
+    if order_bound is not None and (required or not _fresh_terminal_order(snapshot)):
         required.append(order_bound)
     return tuple(dict.fromkeys(required))
+
+
+def _fresh_terminal_order(snapshot):
+    """The final sort can choose every peer permutation of a fixed input bag.
+
+    AssignStage gives this Sort its own task with a gathering UnionAll.
+    Its choices are independent of join visitation. A literal TopSort takes
+    a prefix of each such order. Keep the sort in the interpreted plan.
+    Only direct result aliases may observe it, and every key must be visible.
+    """
+    return snapshot.semantic_mode is None and logical_terminal(ValidatedPlan(snapshot)) is not None
 
 
 def _packed_column(expr):
