@@ -2118,6 +2118,48 @@ expression sites. A failed contextual check yields an unsupported result.
 Only an independently interpretable boundary can supply a row-level witness
 or a nonempty-output diagnostic. [Offline join checks](native_adapter/cbo.py)
 
+### One-row SMT for DISTINCT and LIMIT
+
+[The reduction](rbo_verifier/row_lifting.py) checks both plans on one
+arbitrary occurrence of the same base table. All input constraints must
+hold on every singleton subset of a legal table. This includes per-key
+caps, functional dependencies and absolute sum bounds. Every scalar in
+the body is a total function of a single input row and shared parameters.
+This includes [reviewed pure calls](contracts/EXTERNAL_ASSUMPTIONS.md).
+The prover evaluates both original plans with one symbolic slot. An absent
+slot covers the empty input.
+
+Each body independently emits zero or one visible tuple per occurrence.
+Take the bag union of those outputs. Both plans must apply the same
+optional steps to that bag, in this order.
+
+1. A key-only grouping or DISTINCT may retain one occurrence of each
+   **visible tuple**. Trace the output through aliases and optional lifts.
+   The surviving fields must cover the entire grouping key, including
+   fields with NULL values. An extra hidden key can split two identical
+   visible tuples into different groups.
+2. A positive literal LIMIT with no offset can choose an unordered
+   subbag of the specified size or the full bag if smaller. Equal bags
+   give the same possible subbags. A filter above this step could remove
+   the chosen row. A pushed limit, ordered input, window or checked
+   cardinality can also invalidate the reduction.
+
+On one occurrence both steps preserve the body output. Thus an
+inequivalent singleton is a genuine distinguishing input under the model.
+Conversely, agreement on all legal singletons gives equal input bags
+for the two steps and hence equal result languages. [Tests](ut/test_row_lifting.py)
+compare this argument with the full evaluator and exercise pairs that
+first disagree on two or three rows.
+
+For a single projected pure call on an unfiltered stored column, the
+[diagnostic](rbo_verifier/row_lifting.py) traces aliases back to the
+physical column. When only the function identity changes, equivalence
+requires equal nullable results on that column and the same literal
+arguments for every legal row. The SMT model can choose functions that
+disagree. The reported condition names the exact comparison left to
+check. The verdict remains `UNKNOWN` until the concrete functions are
+accounted for.
+
 ### Private scan predicate inputs and logical pushdown
 
 A scan may bind catalog columns privately for its reviewed row-local predicate
