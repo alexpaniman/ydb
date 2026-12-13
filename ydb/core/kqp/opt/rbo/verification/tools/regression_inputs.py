@@ -167,6 +167,27 @@ def decimal_sum_examples():
     return tables, joins, shared
 
 
+def integral_average_examples(kind):
+    """Three-row AVG inputs near the limit of exact binary64 addition."""
+    suffix = "ul" if kind == "Uint64" else "l"
+    limit = 1 << 53
+    predicates = [
+        f"v BETWEEN 1{suffix} AND {limit // 2}{suffix}",
+        f"v BETWEEN 1{suffix} AND 2{suffix} OR (id = 1 AND v = {limit - 2}{suffix})",
+        f"v BETWEEN 1{suffix} AND 2{suffix} OR (id = 1 AND v = {limit}{suffix})",
+    ]
+    if kind == "Int64":
+        predicates.extend((
+            f"v BETWEEN -2l AND -1l OR (id = 1 AND v = {limit}l)",
+            f"v BETWEEN -2l AND -1l OR (id = 1 AND v = -{limit - 2}l)",
+            f"v BETWEEN -2l AND -1l OR (id = 1 AND v = -{limit}l)",
+        ))
+    for predicate in predicates:
+        for key, group in (("", ""), ("k, ", " GROUP BY k")):
+            yield (f"PRAGMA YqlSelect='force';\nSELECT {key}AVG(v) AS mean "
+                   f"FROM `/Root/t{kind}` WHERE {predicate}{group};")
+
+
 def decimal_boundary_examples(precision):
     """Direct and shared SUMs, with and without a computed argument or group key."""
     for argument in ("v", "v + v", "ABS(v)"):
@@ -259,6 +280,14 @@ def prepare(directory, suite="subqueries"):
         table, examples = decimal_range_examples(path.read_text(), column_store=suite == "decimal-ranges-column")
         add("DecimalRange", path, examples)
         return finish([table])
+
+    if suite == "integer-averages":
+        schema = []
+        for kind in ("Int64", "Uint64"):
+            schema.append(f"CREATE TABLE `/Root/t{kind}` (id Int64 NOT NULL, k Int64, v {kind}, "
+                          "PRIMARY KEY(id)) WITH (Store = COLUMN);")
+            add(f"GeneratedAvg{kind}", None, integral_average_examples(kind))
+        return finish(schema)
 
     if suite == "decimal-boundaries":
         schema = []
@@ -411,7 +440,7 @@ if __name__ == "__main__":
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
-                                            "decimal-boundaries"),
+                                            "decimal-boundaries", "integer-averages"),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)
