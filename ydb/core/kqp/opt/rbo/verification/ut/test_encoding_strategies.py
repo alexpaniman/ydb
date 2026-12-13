@@ -84,6 +84,22 @@ class EncodingStrategiesTest(unittest.TestCase):
         )
         self.assertEqual(result.stdout.strip(), "unsat", result.stderr)
 
+    @unittest.skipUnless(SOLVER, "set RBO_Z3 to compare signed Decimal rounding")
+    def test_constant_division_matches_signed_algorithm_for_every_numerator(self):
+        # Include every Decimal scale adjustment and small AVG denominator.
+        for divisor in (*range(1, 9), *(10**scale for scale in range(1, 36))):
+            with self.subTest(divisor=divisor):
+                script = smt.Script()
+                numerator = script.fresh_constant("numerator", smt.INT)
+                symbolic = script.fresh_constant("divisor", smt.INT)
+                literal = smt.int_value(divisor)
+                script.assert_term(smt.eq(symbolic, literal))
+                script.assert_term(smt.not_(smt.eq(
+                    decimal._round_ratio(numerator, literal),
+                    decimal._round_ratio(numerator, symbolic),
+                )))
+                self.assertUnsat(script)
+
     @unittest.skipUnless(SOLVER, "set RBO_Z3 to compare Decimal AVG encodings")
     def test_decimal_average_count_cases_match_general_division(self):
         for bound in (0, 1, 2, 4, 8):
@@ -99,6 +115,48 @@ class EncodingStrategiesTest(unittest.TestCase):
                     # infinities and NaN all participate in the same proof.
                     script.assert_term(smt.not_(smt.eq(optimized, reference)))
                     self.assertUnsat(script)
+
+    @unittest.skipUnless(SOLVER, "set RBO_Z3 to compare Decimal AVG group encodings")
+    def test_decimal_average_membership_matches_guarded_sum_and_count(self):
+        sum_type = "Decimal(35,2)"
+        for weights in ((1, 1), (1, 1, 1), (1, 1, 1, 1), (2, 1), (1, 2, 1)):
+            script = smt.Script()
+            slots = tuple(
+                (script.fresh_constant("member", smt.BOOL), script.fresh_constant("value", smt.INT))
+                for _ in weights
+            )
+            counts = tuple(
+                smt.ite(guard, smt.int_value(weight), smt.ZERO)
+                for (guard, _), weight in zip(slots, weights)
+            )
+            bound = sum(weights) * (10**7 - 1)
+            result = aggregate.finish_decimal_average(
+                slots, counts, sum_type=sum_type, count_type="Uint64", output_type="Decimal(7,2)",
+                output_nullable=True, finite_abs_bound=bound, count_bound=sum(weights),
+                carry_state=True, operation="test AVG",
+            )
+            total = decimal.sum_with_headroom(slots, sum_type, bound)
+            count = smt.add(*counts)
+            self.assertEqual(result.average_metadata.sum, total)
+            self.assertEqual(result.average_metadata.count, count)
+            reference = decimal.narrow_same_scale(
+                aggregate._divide_decimal_average(total, count, sum_type, "Uint64", sum(weights)),
+                sum_type, "Decimal(7,2)",
+            )
+            # Ensure we exercise both implementations. Weighted partials and
+            # larger groups must retain the ordinary count-based expression.
+            if weights in ((1, 1), (1, 1, 1)):
+                self.assertNotEqual(result.value, reference)
+            else:
+                self.assertEqual(result.value, reference)
+            # Compare even the payload of the empty selection. Both encoders
+            # must preserve the same 0/0 value beneath the NULL flag.
+            script.assert_term(smt.or_(
+                smt.not_(smt.eq(result.is_null, smt.eq(count, smt.ZERO))),
+                smt.not_(smt.eq(result.value, reference)),
+            ))
+            with self.subTest(weights=weights):
+                self.assertUnsat(script)
 
     @unittest.skipUnless(SOLVER, "set RBO_Z3 to compare bag encodings")
     def test_cardinality_and_one_side_match_all_candidate_multiplicities(self):
