@@ -14,7 +14,7 @@ from typing import Mapping
 
 from . import decimal
 from .distinct_unwrap import demanded_keys
-from .physical_scalar import broadcast_guard
+from .physical_scalar import broadcast_guard, drained_join_guards
 from .ir import (
     Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, OuterBind, PlanNode, Project,
     PointLookup, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_PARTITION_KINDS, WINDOW_ORDERED_KINDS, WINDOW_ROWS_KINDS,
@@ -132,10 +132,12 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
         for child in plan_node_inputs(parent):
             parents[child].add(parent.id)
     frozen_parents = {node_id: frozenset(items) for node_id, items in parents.items()}
-    demanded = broadcast_guard(snapshot, nodes)
-    if demanded is None and (keys := demanded_keys(snapshot, nodes)) is not None:
-        demanded = keys.project
-    effects = {node.id: _project_effects(node, demanded=node.id == demanded)
+    demanded = drained_join_guards(snapshot, nodes)
+    if (guard := broadcast_guard(snapshot, nodes)) is not None:
+        demanded = frozenset((guard,))
+    if not demanded and (keys := demanded_keys(snapshot, nodes)) is not None:
+        demanded = frozenset((keys.project,))
+    effects = {node.id: _project_effects(node, demanded=node.id in demanded)
                for node in snapshot.plan.nodes if isinstance(node, Project)}
     _reject_correlated_limit_fanout(snapshot, nodes, frozen_parents, effects)
     producers, consumers = _decimal_sum_state_lineages(snapshot, nodes, frozen_parents)

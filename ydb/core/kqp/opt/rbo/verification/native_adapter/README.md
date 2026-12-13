@@ -453,6 +453,15 @@ with up to two rows per table, retaining every input restriction.
 Only a concrete counterexample carries over to the requested bound.
 See the [build-side demand check](../TRUSTED_CORE.md#scalar-timing-and-complete-results).
 
+For a positive LIMIT on a merge of local TopSorts, the checker can also
+prove that a block join must consume both input streams. When one stream
+carries a live scalar check, it first tries two rows per lookup source
+with other tables empty. A counterexample reports these smaller caps in
+`witness_table_row_bounds` and keeps the requested domain in `row_bound`
+and any `table_row_bounds`. An inconclusive search or a proof for that
+smaller domain leaves the full comparison to run. The [TPC-DS endpoint
+checks](../BENCHMARK_COVERAGE.md#physical-endpoint-results) give examples.
+
 Use `--explicit-rows` on a small bound to [audit the result](../README.md#cross-check-a-structural-proof-with-z3).
 It evaluates all result slots with the captured routes and original sorts.
 Each requested bound gets a separate SMT obligation. Structural proofs,

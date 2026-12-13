@@ -408,10 +408,24 @@ two-result generated query returned the values 42 and 0 under the legacy
 optimizer and a scalar cardinality error in new RBO.
 
 With one qualifying date, all four queries succeeded in both modes. Q14 used
-spilling in both modes. The other three used ordinary execution. The benchmark
-endpoint verifier returns `UNKNOWN` at two rows because its totality check finds
-a reachable cardinality guard. The differing results above come from paired
-engine executions. [Reproduce the cases and inspect both plans](runtime_ut/README.md#scalar-subquery-demand)
+spilling in both modes. The other three used ordinary execution.
+[Reproduce the paired engine runs](runtime_ut/README.md#scalar-subquery-demand).
+
+The [offline endpoint check](BENCHMARK_COVERAGE.md#physical-endpoint-results)
+also finds witnesses on the original Q6, Q14 and Q54 captures. In each
+case the Initial logical query succeeds and the routed Final query fails.
+The [join demand argument](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+uses native implementation metadata. It leaves the evaluation timing of
+the intermediate logical scalar projections open.
+
+For a small replay, leave every other table empty. Use two `date_dim`
+rows with keys 1 and 2, IDs D1 and D2, and week sequence 25. Set the
+month sequences to 100 and 101. For Q6 set both dates to February 2000.
+For Q14 set both to December 16, 1998. For Q54 use March 1999. With
+the month sequences both set to 100, Q6 and Q54 succeed on both sides
+because DISTINCT leaves one value. Q14 still fails on Final because its
+scalar lookup counts rows. Removing the second date makes every
+comparison succeed on both sides.
 
 The [offline stage replay](BENCHMARK_COVERAGE.md#offline-stage-release)
 compares two adjacent **new RBO** plans at `Push filters before inlining`.

@@ -596,6 +596,21 @@ def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver
     return report
 
 
+def _lookup_witness(problem, solver, sample, bound, timeout_ms):
+    """Lift only a concrete difference on all original result slots."""
+    try:
+        result = solve(problem, solver, sample, timeout_ms)
+    except VerificationError:
+        return None
+    if result.status != "COUNTEREXAMPLE" or result.witness is None:
+        return None
+    verdict = result.to_json()
+    verdict.pop("table_row_bounds", None)
+    verdict.update(bound_json(bound), witness_row_bound=sample.default)
+    verdict["witness_table_row_bounds"] = {name: sample.caps.get(name, sample.default) for name in result.witness}
+    return verdict
+
+
 def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None,
            native_context_prover=None, check_link=None, native_function_example=None):
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
@@ -675,6 +690,29 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                     observation_options["explicit_rows"] = True
             elif builder in (build_problem, build_bundle_problem) and observer is None and options.emit_smt is None:
                 observation_options["use_physical_congruence"] = True
+            lookup_probe = None
+            if (observation_options.get("use_physical_congruence") and solver_ms >= 1000
+                    and (native_loader is not None or native_capture_loader is not None)):
+                from .physical_scalar import lookup_source_bound
+                sample = lookup_source_bound(pairs, bound)
+                if sample is not None:
+                    try:
+                        # Evaluate even the other slots explicitly. Their errors
+                        # could mask a mismatch at the checked join.
+                        lookup_probe = builder(*inputs, sample, solver_ms // 3)
+                    except VerificationError:
+                        pass  # Try the original problem and its full diagnostics.
+        construction_ms = options.construction_timeout_ms
+        if construction_ms is not None:
+            construction_ms = max(1, construction_ms - int(1000 * (time.monotonic() - started)))
+        if lookup_probe is not None:
+            probe_start = time.monotonic()
+            hit = _lookup_witness(lookup_probe, options.solver, sample, bound, solver_ms // 3)
+            if hit is not None:
+                return 1, _scoped(hit, comparison_scope, observation_metadata)
+            solver_ms = max(1, solver_ms - int(1000 * (time.monotonic() - probe_start)))
+            del lookup_probe
+        with _construction_deadline(construction_ms):
             explain_pair = (options.diagnostic_transformation_pair and not options.explicit_rows
                             and not any(isinstance(p, NativeWindowProgram) for p in inputs)
                             and "observation_snapshot" in observation_options and observer is None

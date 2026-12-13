@@ -564,7 +564,7 @@ class StageGraph:
     stages: tuple[Stage, ...]
     edges: tuple[StageEdge, ...]
     # Native implementation selection is absent from semantic v1 JSON.
-    # Only the native adapter can supply evidence for build-side demand.
+    # Only the native adapter can supply evidence for block join demand.
     native_block_joins: frozenset[str] = frozenset()
 
     def stage_map(self) -> dict[str, Stage]:
