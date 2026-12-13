@@ -6,6 +6,7 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_value_builder.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
+#include <yql/essentials/minikql/mkql_type_ops.h>
 #include <yql/essentials/types/binary_json/write.h>
 #include <yql/essentials/udfs/common/json2/sql_value.h>
 
@@ -13,6 +14,7 @@
 #include <util/string/builder.h>
 
 #include <algorithm>
+#include <bit>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -69,14 +71,21 @@ size_t Distinct(const std::vector<TString>& values) {
     return std::set<TString>(values.begin(), values.end()).size();
 }
 
+double ParseDouble(const TString& text) {
+    const auto value = NMiniKQL::ValueFromString(NUdf::EDataSlot::Double, NUdf::TStringRef(text.data(), text.size()));
+    Y_ENSURE(value, "Expected a numeric JSON result");
+    return value.Get<double>();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
     const bool example = argc == 4 && TStringBuf(argv[1]) == "--example-rows"
         && (TStringBuf(argv[2]) == "1" || TStringBuf(argv[2]) == "2");
-    if (argc > 2 && !example) {
-        Cerr << "Usage: kqp_rbo_json_replay [[--example-rows 1|2] single-member-path]" << Endl;
+    const bool cast = argc == 3 && TStringBuf(argv[1]) == "--cast-example";
+    if (argc > 2 && !example && !cast) {
+        Cerr << "Usage: kqp_rbo_json_replay [[--example-rows 1|2 | --cast-example] single-member-path]" << Endl;
         return 2;
     }
     const TStringBuf source = argc > 1 ? TStringBuf(argv[argc - 1]) : DefaultPath;
@@ -101,7 +110,10 @@ int main(int argc, char** argv) {
     NMiniKQL::THolderFactory factory(alloc.Ref(), memory, nullptr);
     NArrow::NAccessor::TTrivialArray::TPlainBuilder<arrow::BinaryType> input;
     std::vector<TString> numbers;
-    if (example) {
+    if (cast) {
+        // The extra unit is lost by the scalar formatter before SafeCast.
+        numbers.push_back("10000000001");
+    } else if (example) {
         // Build exactly the batch in the conditional witness. A larger
         // reference batch could exercise a different accessor path.
         numbers.push_back("10000000000");
@@ -126,8 +138,16 @@ int main(int argc, char** argv) {
     bool matches = true;
     for (ui32 i = 0; i < numbers.size(); ++i) {
         Cout << numbers[i] << '\t' << scalar[i] << '\t' << binary[i] << '\t' << native[i] << Endl;
-        if (example && (scalar[i] != "1e+10" || binary[i] != numbers[i] || native[i] != numbers[i])) {
+        if ((example || cast) && (scalar[i] != "1e+10" || binary[i] != numbers[i] || native[i] != numbers[i])) {
             matches = false;
+        }
+        if (cast) {
+            const double a = ParseDouble(scalar[i]);
+            const double b = ParseDouble(binary[i]);
+            const double c = ParseDouble(native[i]);
+            Cout << "Double bits\t" << std::bit_cast<ui64>(a) << '\t' << std::bit_cast<ui64>(b)
+                 << '\t' << std::bit_cast<ui64>(c) << Endl;
+            matches &= a == 10000000000.0 && b == 10000000001.0 && c == b;
         }
     }
     Cout << "distinct values\t" << Distinct(scalar) << '\t' << Distinct(binary) << '\t' << Distinct(native) << Endl;

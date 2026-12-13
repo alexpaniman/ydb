@@ -136,6 +136,32 @@ the complete rows, both output bags and arguments to replay the functions.
 Only the projection needs native code. The ordinary verifier stays offline
 and independent of the production libraries.
 
+### The difference can survive a cast to Double
+
+The [OlapProjection queries](../../../ut/rbo/reads/kqp_rbo_yql_reads_ut.cpp)
+include both a projected Double and an ORDER BY on that value.
+For example, the fourth query has the following expression.
+
+```sql
+CAST(JSON_VALUE(jsonDoc1, '$."a"') AS Double)
+```
+
+Set `jsonDoc1` to `{"a":10000000001}`. The [native replay](json_replay/main.cpp)
+uses the same [MiniKQL parser](../../../../../../yql/essentials/minikql/comp_nodes/mkql_fromstring.cpp)
+on all three strings. Run `"$replay" --cast-example '$."a"'` with the helper above.
+
+| Conversion | Utf8 result | Parsed Double | Unsigned binary64 bits |
+|---|---|---:|---:|
+| Json2 | `1e+10` | 10000000000 | 4756540486875873280 |
+| BinaryJson subcolumn | `10000000001` | 10000000001 | 4756540486876397568 |
+| Double subcolumn | `10000000001` | 10000000001 | 4756540486876397568 |
+
+This is the same formatting issue as the DISTINCT example. It can change
+a returned number even on a single row. The [full-plan replay](BENCHMARK_COVERAGE.md#checking-json-storage-projections)
+checks each measured path against the original plans and leaves unrelated
+extractions unconstrained. A change still requires a read using the tested
+subcolumn path. The default verdict remains `UNKNOWN`.
+
 ## Outer join output nullability
 
 New RBO changes the type of `b` from `Optional<Int64>` to `Int64` in

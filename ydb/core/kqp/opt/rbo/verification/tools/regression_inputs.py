@@ -199,6 +199,22 @@ def prepare(directory, suite="subqueries"):
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
+    if suite == "json-reads":
+        path = RBO / "reads/kqp_rbo_yql_reads_ut.cpp"
+        source = path.read_text()
+        body = section(source, "void TestOlapProjectionPushdown(", "const std::vector<TString> results")
+        live = section(source, "Y_UNIT_TEST(OlapProjectionPreservesLiveSourceColumn)", "Y_UNIT_TEST(")
+        schema = [next(s for s in literals(part) if s.startswith("CREATE TABLE")) for part in (body, live)]
+        for name, part in (("Reads", body), ("Live", live)):
+            add(name, path, (s for s in literals(part) if "SELECT" in s and "JSON_VALUE(" in s))
+        add("GeneratedJson", None, (
+            'PRAGMA Kikimr.OptEnableOlapPushdownProjections = "true";\nSELECT ' + fields + ' FROM `/Root/foo`;'
+            for fields in ('a, JSON_VALUE(jsonDoc, "$.k") AS x',
+                           'JSON_VALUE(jsonDoc, "$.k") AS x, JSON_VALUE(jsonDoc1, "$.m") AS y',
+                           'JSON_VALUE(jsonDoc, "$.k") AS x, JSON_VALUE(jsonDoc, "$.m") AS y')
+        ))
+        return finish(schema)
+
     if suite == "exclusive-ranges":
         schema = []
         for name, ddl, examples in exclusive_range_examples():
@@ -354,6 +370,6 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
-                                            "decimal-ranges-column", "exclusive-ranges"), default="subqueries")
+                                            "decimal-ranges-column", "exclusive-ranges", "json-reads"), default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)
