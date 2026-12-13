@@ -113,6 +113,13 @@ one stage can disappear in a later rewrite. To check the whole logical
 result, pass the Initial archive as both the first input and the observation,
 and the last logical plan as the second input.
 
+For `UNKNOWN`, look for `restricted_proofs`. Each entry gives a checked
+set of input limits under which the full comparison succeeds. Pick one
+entry and use its [`replay_bounds` arguments](native_adapter/README.md#replaying-a-restricted-proof)
+in place of **all** the original row and data limits. Keep the same plans,
+observation and solver. Check that the limits hold for the inputs you
+care about before relying on the proof.
+
 If an output changed from optional to required, inspect
 `after_optional_lift` when present. This second check wraps the required
 values in `Just` and compares rows, errors and ordering against the original
@@ -128,10 +135,7 @@ check can leave this gap even when every successful result agrees.
 Look in `guard_example.witness` for a small input and
 `guard_example.failed_guards` for the side and node of each failing check.
 Those counts can exceed one even when the query never reads the value.
-If `restricted_proofs.scalar_lookups` is present, the verifier has also
-proved the full comparison under an explicit input restriction. Review
-the restriction before using that result. Its [`replay_bounds` arguments](native_adapter/README.md#replaying-a-restricted-proof)
-replace the original row and data limits.
+The `scalar_lookups` entry can give a sufficient restriction on the lookup table.
 Use [`find-scalar-input`](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
 on the same pair. It looks for a small input where the point of evaluation
 changes whether the two plans agree on success or error.

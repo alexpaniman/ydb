@@ -626,6 +626,11 @@ why the explicit row model could not finish the comparison.
   verifier tries a common cap and checks the original endpoints again.
   With an unrestricted Int64 argument this can be two rows per key.
   A `uniform_rows` proof limits every table, including unrelated inputs.
+  For joins, look for `integer_ranges` as well. A range can require a
+  cap on the driving table in the same entry. For a query with several
+  results, the verifier checks the same bounds on every result slot.
+  For example, both TPC-DS Q39 results prove with at most four inventory
+  rows per item and warehouse. This allows two rows in each of two months.
 * A `conditional_proof` establishes equivalence if the listed Initial
   groups, lookups or strings meet the stated condition. The `results`
   array covers every slot. A `compact_rounding_example` gives two ways to
@@ -681,7 +686,11 @@ including ties. Exchanging the caps lets ten customers fill all 100
 positions. In that case the proof needs more information about the
 possible length error. If the row model exceeds its construction budget,
 `verify` can report `UNKNOWN` with a `conditional_proof` identifying the
-required byte limit.
+required byte limit. When the verifier can trace the arguments to stored
+Utf8 fields, it also tries to prove the original comparison with explicit
+byte caps. In Q84 the `restricted_proofs.max_text_bytes` replay limits
+only `customer.c_first_name` to 2,147,483,646 bytes. One more byte leaves
+the comparison open.
 
 Use `verify-concat-inputs` to check a logical pair directly under this
 condition. The report lists the affected projections in
@@ -1516,10 +1525,12 @@ plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.j
 python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000
 ```
 
-The top-level verdict stays `UNKNOWN` at 10¹⁸ rows. Read the nested
-`smaller_bound_proof` for a proof through 274,877,906,945 rows per table.
-The `group_bound_proof` covers the requested table size if each RegionID
-occurs at most that many times. To repeat the second check, add
+The top-level verdict stays `UNKNOWN` at 10¹⁸ rows. Under `restricted_proofs`,
+`uniform_rows` proves agreement through 274,877,906,945 rows per table.
+The `key_rows` entry covers the requested table size if each RegionID
+occurs at most that many times. Both include [replay arguments](#replaying-a-restricted-proof).
+The older `smaller_bound_proof` and `group_bound_proof` fields report the
+same checks. To repeat the second check, add
 `--max-key-rows /Root/hits:RegionID=274877906945` to the command.
 
 The example describes one input group. Repeat each value of `argument`

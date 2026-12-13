@@ -26,12 +26,13 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `abe56b6d15a` reproduced all 886 frozen two-row
+The standalone binary at `0af98618518` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 79.45 seconds alongside other suites. Of the 886
+It took 70.92 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
-results and 141 unknowns.
+results and 141 unknowns. All 141 now have at least one
+[replayable proof under explicit input limits](#replaying-the-open-comparisons).
 The same three counterexamples appear at three bounds.
 The [release check](#offline-stage-release) replayed the two-row
 witnesses against both root outcomes. Z3 required an error before
@@ -40,9 +41,10 @@ All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
 and 2,304 generated checks at two rows gives 13,302 verdicts. Against
-`6798b77d8c0` every existing field matched, including all verdicts and witnesses.
-The only JSON change was a new `restricted_proofs` field on
-[70 AVG reports](#replaying-integral-avg-restrictions).
+`abe56b6d15a` every verdict and witness matched. Only `restricted_proofs`
+changed. Twenty-four reports gained the field. Eight Q39 reports now
+allow four inventory rows per key instead of two. Two physical Q84
+reports now need a limit on just one column.
 The [reverse comparisons](#checking-both-rewrite-directions)
 exercise the same proof rules with the plans exchanged. Both bounds for Decorrelation 68
 events 7 and 14 retain
@@ -89,11 +91,13 @@ the verifier added
 [proofs under scalar lookup restrictions](#diagnosing-scalar-cardinality-gaps)
 to 134 reports and replay arguments to 27 more. All 161 still report
 `UNKNOWN` on the original inputs. The standalone command verified all
-260 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
-against the same plan hashes. On 29 physical comparisons the standalone
+287 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
+against the same plan hashes. On 47 physical replays the standalone
 replay omitted the per-result summaries. Rechecking those summaries
-directly with the endpoint verifier matched all 31 result slots.
-These conditional proofs leave the original verdicts unchanged.
+directly with the endpoint verifier matched all 51 result slots.
+These conditional proofs leave the original verdicts unchanged. The
+only gap in replay coverage in the four regression suites is JsonValueDistinct 01
+event 8 at both bounds. Its capture leaves the storage accessor unspecified.
 
 The [Decimal sums across joins](#decimal-sums-across-joins) suite
 adds 207 adjacent checks outside these totals. The standalone binary
@@ -102,7 +106,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`f180ee71b5837bae93630118485d6a5e3e29d5f84c37787a460c65c45582125b`.
+`885d360b956d41a405909349f8508a3d4def742ec0391482cc6a7209d6fab918`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -1530,6 +1534,45 @@ and packaged checkers accepted a synthetic three-row export for Q3, Q4,
 Q10 and Q33. With UserID values 1, 5 and 2⁵³, both reported the unstable
 AVG on Q4. These examples test the arithmetic premise. They leave the
 physical equivalence question open.
+
+### Replaying the open comparisons
+
+The standalone verifier at `0af98618518` checked 173 sets of replacement
+bounds on the 141 open comparisons in the 4,302-comparison run. Each
+set is an independent sufficient condition. A replay proves equality
+under its own bounds and leaves the original verdict open.
+
+| Comparison | Open at requested bounds | Checked sets of replay arguments |
+|---|---:|---:|
+| Frozen stages at two rows | 5 | 5 |
+| Selected stages at three and ten rows | 32 | 32 |
+| Stages and physical endpoints at 10⁶ and 10¹⁸ rows | 83 | 108 |
+| Whole logical results at two and 10¹⁸ rows | 21 | 28 |
+
+The [ordinary command](native_adapter/README.md#replaying-a-restricted-proof)
+now suggests base table limits for all 18 remaining physical AVG and
+sample deviation checks. It also reports both ClickBench Q10 alternatives
+in the common format and supplies a byte limit for logical Q84.
+
+In all ten open TPC-DS Q39 checks, four inventory rows per item and
+warehouse suffice. Two rows would exclude every qualifying pair of
+months. For example, take four different dates in 2001, two in January
+and two in February. Give one item and warehouse quantities −1 and 2
+in each month. The captured signed integer column admits both values.
+Each mean is 0.5 and the ratio of sample deviation to mean is about
+4.24, above both thresholds. This example illustrates the admitted domain.
+It makes no claim about the generated TPC-DS data.
+
+We widened one limit at a time in 52 standalone checks. These included
+five rows per key for Q39, the next larger group or table for Q10,
+one more byte for Q84 and wider integer intervals or row caps on the
+physical aggregates. All 52 returned `UNKNOWN`. This measures where
+the current proofs stop. It gives no counterexample beyond a limit.
+
+We timed the 34 changed reports against `abe56b6d15a`. Each command ran
+twice on each standalone binary in alternating order. Summing the mean
+CPU time per report including solver time gave 66.49 seconds before and
+68.96 seconds after. Median CPU time went from 1.60 to 1.71 seconds.
 
 ### Sufficient conditions for the open logical comparisons
 
