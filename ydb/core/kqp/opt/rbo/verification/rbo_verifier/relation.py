@@ -196,6 +196,9 @@ class BoundedChoice:
         if self.candidate is not None and self.candidate.sort != smt.INT:
             raise ValueError("bounded choice candidate must be an SMT integer")
 
+    def range_constraints(self) -> tuple[smt.Term, smt.Term]:
+        return smt.not_(smt.lt(self.term, smt.ZERO)), smt.lt(self.term, smt.int_value(self.bound))
+
 
 @dataclass(frozen=True, slots=True)
 class Outcome:
@@ -5539,10 +5542,7 @@ def _bounded_choice_family(
                     f"but the SMT script registered {registered_bound}"
                 )
             carried[choice.term] = choice
-            ranges.extend((
-                smt.not_(smt.lt(choice.term, smt.ZERO)),
-                smt.lt(choice.term, smt.int_value(choice.bound)),
-            ))
+            ranges.extend(choice.range_constraints())
 
         observable_terms = [outcome.enabled, outcome.error]
         relation = outcome.relation

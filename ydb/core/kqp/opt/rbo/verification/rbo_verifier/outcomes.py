@@ -115,8 +115,23 @@ class FamilyMismatch:
         return replace(self, witness_errors=flags)
 
 
+def _unrestricted_permutation(outcome: Outcome) -> bool:
+    """Prove nonemptiness only for the complete guard of a free permutation."""
+    guard, choices = outcome.enabled, outcome.choices
+    n = len(choices)
+    if (n < 3 or guard.operation != "and" or len(guard.arguments) != 2 * n + 1
+            or guard.arguments[0].operation != "distinct" or any(c.bound != n for c in choices)):
+        return False
+    ranks = tuple(c.term for c in choices)
+    # Assigning rank i to slot i witnesses this exact predicate. Even one
+    # additional guard (e.g. producer order) needs the general check.
+    return guard == smt.and_(smt.distinct(*ranks), *(p for c in choices for p in c.range_constraints()))
+
+
 def possible(outcome: Outcome, condition: smt.Term = smt.TRUE) -> smt.Term:
     """Existence of a legal execution satisfying a test on the complete observation."""
+    if condition == smt.TRUE and _unrestricted_permutation(outcome):
+        return smt.TRUE
     body = smt.and_(outcome.enabled, condition)
     if 1 <= len(outcome.choices) <= MAX_BINARY_RESPONSE_CHOICES and all(c.bound == 2 for c in outcome.choices):
         # The audit conjoins 0 <= c < 2 for each choice. Enumerate the
