@@ -3,14 +3,40 @@
 from .corpus import OfflineError
 
 
-def bind_witness(problem, tables):
-    """Constrain the fresh database to every present row, NULL and concrete field."""
+def bind_witness(problem, tables, parameters=None):
+    """Constrain every row and scalar parameter before sealing string order."""
     from rbo_verifier import smt
-    from rbo_verifier.types import family
+    from rbo_verifier.types import family, is_decimal_type
 
     if tables.keys() != problem.witness.keys():
         raise OfflineError("witness and captured catalog differ")
+    if parameters is None:
+        parameters = {}
+    if problem.list_parameters or not isinstance(parameters, dict) or parameters.keys() != problem.parameters.keys():
+        raise OfflineError("witness must supply exactly the captured scalar parameters")
     script = problem.script
+
+    def bind(cell, value, label):
+        if value is None:
+            if cell.is_null == smt.FALSE:
+                raise OfflineError(f"NULL witness for required {label}")
+            script.assert_global(cell.is_null)
+            return
+        script.assert_global(smt.not_(cell.is_null))
+        kind = family(cell.type)
+        if kind == "string" and type(value) is str:
+            # A fresh model may need more ranks between the old inputs.
+            term = script.string_atom(value)
+        elif kind == "bool" and type(value) is bool:
+            term = smt.bool_value(value)
+        elif (kind in {"int", "date"} or is_decimal_type(cell.type)) and type(value) is int:
+            term = smt.int_value(value)
+        else:
+            raise OfflineError(f"unexpected witness type for {label}")
+        script.assert_global(smt.eq(cell.value, term))
+
+    for name, parameter in problem.parameters.items():
+        bind(parameter, parameters[name], name)
     for name, slots in problem.witness.items():
         rows = tables[name]
         if len(rows) > len(slots):
@@ -24,18 +50,4 @@ def bind_witness(problem, tables):
                 raise OfflineError(f"witness schema mismatch in {name}")
             script.assert_global(slot.present)
             for column, cell in slot.cells.items():
-                value = row[column]
-                if value is None:
-                    script.assert_global(cell.is_null)
-                    continue
-                script.assert_global(smt.not_(cell.is_null))
-                kind = family(cell.type)
-                if kind == "string" and type(value) is str:
-                    term = script.string_atom(value)
-                elif kind == "bool" and type(value) is bool:
-                    term = smt.TRUE if value else smt.FALSE
-                elif kind in {"int", "date", "atom"} and type(value) is int:
-                    term = smt.int_value(value)
-                else:
-                    raise OfflineError(f"unexpected witness type for {name}.{column}")
-                script.assert_global(smt.eq(cell.value, term))
+                bind(cell, row[column], f"{name}.{column}")

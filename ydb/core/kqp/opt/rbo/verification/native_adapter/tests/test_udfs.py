@@ -220,8 +220,9 @@ class UdfTest(unittest.TestCase):
         def parsed(fmt, if_present):
             text = f.call("Parameter", [u.atom("$text"), u.desc("String")], u.annotation("String"))
             return u.parsed_date(u.literal("String", fmt), text, if_present=if_present)
-        self.assert_filter(f, lambda _: parsed("%Y-%m-%d", True), lambda _: parsed("%Y-%m-%d", False),
-                           mutation_status="UNKNOWN")
+        # Dropping x > 10 changes the output regardless of the parse result
+        # on the supplied parameter. Both calls have the same format.
+        self.assert_filter(f, lambda _: parsed("%Y-%m-%d", True), lambda _: parsed("%Y-%m-%d", False))
         patterns = [n for n in f.expressions if n["content_hex"] == fixtures.hx("%Y-%m-%d")]
         self.assertEqual(len(patterns), 2)
         patterns[0]["content_hex"] = fixtures.hx("%Y-%d-%m")

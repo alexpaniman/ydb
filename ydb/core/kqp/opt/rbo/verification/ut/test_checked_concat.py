@@ -1237,7 +1237,15 @@ class CheckedConcatProofTest(unittest.TestCase):
         pairs = ((before.snapshot, after.snapshot), (passthrough_stage_snapshot(), sibling))
         for bound, status in ((1, "UNKNOWN"), (0, "VERIFIED_BOUNDED")):
             problem = build_bundle_problem(pairs, bound, 4000, use_physical_congruence=True)
-            self.assertEqual(solve(problem, SOLVER, bound, 4000).status, status)
+            result = solve(problem, SOLVER, bound, 4000)
+            self.assertEqual(result.status, status)
+            if bound:
+                self.assertTrue(problem.omitted_text_error)
+                self.assertIn("mask", result.reason)
+                self.assertIsNone(result.witness)
+                # Even a successful independent replay of the sibling would
+                # not establish that the dropped slot succeeds.
+                self.assertEqual(solve(replace(problem, abstract_udf=True), SOLVER, bound, 4000).status, "UNKNOWN")
 
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
         for delimiter, storage, safe in (("", "column", True), (",", "column", True),

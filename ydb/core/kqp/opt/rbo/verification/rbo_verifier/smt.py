@@ -1581,6 +1581,34 @@ class Script:
             raise SmtError("string order universe is not sealed")
         return dict(enumerate(self._string_universe.representatives))
 
+    def preserve_input_order(self, inputs: Iterable[tuple[Term, int]]) -> Term:
+        """Preserve comparisons among supplied strings and actual literals.
+
+        A rank is relative to all observed terms, including function results.
+        In a second model those results may move across the inputs, so only
+        literal ranks can be fixed. Comparisons of adjacent distinct values
+        suffice by transitivity. Equal inputs must stay equal.
+        """
+        universe = self._string_universe
+        if universe is None:
+            raise SmtError("string order universe is not sealed")
+        by_rank = {universe.rank(value): term for value, term in self._string_literals.items()}
+        fixed = set(by_rank)
+        constraints = []
+        for term, rank in inputs:
+            _require(term, INT)
+            if type(rank) is not int or not 0 <= rank < len(universe):
+                raise SmtError("invalid input string rank")
+            if rank in by_rank:
+                constraints.append(eq(term, by_rank[rank]))
+            else:
+                by_rank[rank] = term
+        ranks = sorted(by_rank)
+        for low, high in zip(ranks, ranks[1:]):
+            if low not in fixed or high not in fixed:
+                constraints.append(lt(by_rank[low], by_rank[high]))
+        return and_(*constraints)
+
     @property
     def declarations(self) -> tuple[DeclarationRecord, ...]:
         """Read-only declaration records in their original dependency order."""

@@ -60,7 +60,7 @@ from .stages import (
     Router,
     StageError,
 )
-from .types import family
+from .types import family, is_decimal_type
 from .list_parameters import ListParameter, ListWitnessError, prepare_witnesses, decode_lists
 
 
@@ -145,6 +145,15 @@ class Problem:
     compared_terminal_inputs: bool = False
     equivalence_condition: Mapping[str, Any] | None = None
     witness_errors: tuple[smt.Term, smt.Term] | None = None
+    # A certified buffered result can still fail on both sides. Leaving it
+    # out preserves UNSAT, but a witness must account for its shared error.
+    omitted_text_error: bool = False
+
+    @property
+    def requires_replay(self) -> bool:
+        """A satisfying mismatch alone cannot establish a counterexample."""
+        return (self.omitted_text_error or self.abstract_text or self.abstract_udf
+                or self.abstract_integral_average or self.semantic_mode is not None)
 
     @property
     def uses_structural_reduction(self) -> bool:
@@ -240,6 +249,7 @@ class Result:
     witness_error_side: str | None = None
     in_domain_proof_method: str | None = None
     input_semantic_mode: str | None = None
+    witness_method: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -249,6 +259,8 @@ class Result:
         }
         if self.witness is not None:
             result["witness"] = self.witness
+            if self.witness_method is not None:
+                result["witness_method"] = self.witness_method
             if self.witness_error_side is not None:
                 result["witness_error_side"] = self.witness_error_side
         if self.in_domain_proof_method is not None:
@@ -1141,6 +1153,7 @@ def _finish_problem(
     abstract_integral_average: bool = False,
     abstract_udf: bool = False,
     abstract_text: bool = False,
+    omitted_text_error: bool = False,
     parameters: Mapping[str, Value] | None = None,
     list_parameters: Mapping[str, ListParameter] | None = None,
 ) -> Problem:
@@ -1182,6 +1195,7 @@ def _finish_problem(
         abstract_integral_average=abstract_integral_average,
         abstract_udf=abstract_udf,
         abstract_text=abstract_text,
+        omitted_text_error=omitted_text_error,
         parameters={} if parameters is None else dict(parameters),
         list_parameters={} if list_parameters is None else dict(list_parameters),
     )
@@ -1198,19 +1212,55 @@ def _check_boundary_roles(before: Snapshot, after: Snapshot) -> None:
         )
 
 
+def _input_constraints(problem: Problem, values: Mapping[str, bool | int | str]) -> smt.Term:
+    """Keep the decoded input possible under every interpretation of the calls."""
+    pins = []
+    strings = []
+
+    def flag(term):
+        enabled = term_value(term, values)
+        pins.append(term if enabled else smt.not_(term))
+        return enabled
+
+    def pin(cell):
+        if flag(cell.is_null):
+            return
+        if cell.type == "Bool":
+            flag(cell.value)
+        elif family(cell.type) == "string":
+            strings.append((cell.value, term_value(cell.value, values)))
+        else:
+            pins.append(smt.eq(cell.value, smt.int_value(term_value(cell.value, values))))
+
+    for rows in problem.witness.values():
+        for row in rows:
+            if flag(row.present):
+                for cell in row.cells.values():
+                    pin(cell)
+    for parameter in problem.parameters.values():
+        pin(parameter)
+    if strings:
+        pins.append(problem.script.preserve_input_order(strings))
+    return smt.and_(*pins)
+
+
 def _function_independent_witness(problem, solver, requested, budget):
     """Prove that a concrete input distinguishes the plans for every UF.
 
-    An abstract model only suggests the database. Leave all function graphs
-    free on the second check. Also leave string ranks free, since fixing a
-    relative rank could exclude valid orderings of the actual function results.
+    An abstract model only suggests the input. Leave all function graphs
+    free on the second check. Preserve string comparisons without pinning
+    the ranks of nonliteral inputs relative to function results.
     """
-    if (problem.semantic_mismatch is None or problem.abstract_text or problem.abstract_integral_average
-            or problem.semantic_mode is not None or problem.parameters or problem.list_parameters
+    if (problem.semantic_mismatch is None or problem.omitted_text_error or problem.abstract_integral_average
+            or problem.semantic_mode is not None or problem.list_parameters
             or isinstance(problem.witness, _ProvenInputs) or callable(requested)):
         return None
-    if any(family(cell.type) not in {"int", "bool", "date", "string"}
-           for rows in problem.witness.values() for row in rows for cell in row.cells.values()):
+
+    def concrete(cell):
+        return family(cell.type) in {"int", "bool", "date", "string"} or is_decimal_type(cell.type)
+
+    if (not all(concrete(p) for p in problem.parameters.values())
+            or not all(concrete(c) for rows in problem.witness.values() for row in rows for c in row.cells.values())):
         return None
     inputs = problem.witness_values()
     if not set(requested).issubset(inputs):
@@ -1218,28 +1268,11 @@ def _function_independent_witness(problem, solver, requested, budget):
     candidate = _query_obligation(problem, solver, inputs, budget, problem.semantic_mismatch)
     if candidate.status != "sat" or _text_witness_error(problem, candidate.values):
         return None
-    pins = []
-
-    def flag(term):
-        enabled = term_value(term, candidate.values)
-        pins.append(term if enabled else smt.not_(term))
-        return enabled
-
-    for rows in problem.witness.values():
-        for row in rows:
-            if not flag(row.present):
-                continue
-            for cell in row.cells.values():
-                if flag(cell.is_null) or family(cell.type) == "string":
-                    continue
-                if cell.type == "Bool":
-                    flag(cell.value)
-                else:
-                    pins.append(smt.eq(cell.value, smt.int_value(term_value(cell.value, candidate.values))))
     # This path is entered only after proving all model exclusions unreachable.
     # SAT above proves the partial assignment itself is feasible.
-    agreement = MismatchBranch("agreement_on_candidate",
-                               smt.and_(*pins, smt.not_(problem.semantic_mismatch.predicate)))
+    agreement = MismatchBranch("agreement_on_candidate", smt.and_(
+        _input_constraints(problem, candidate.values), smt.not_(problem.semantic_mismatch.predicate),
+    ))
     check = _query_obligation(replace(problem, semantic_mismatch=agreement), solver, (), budget, agreement)
     if check.status == "unsat":
         return replace(candidate, phase="function_independent")
@@ -1273,6 +1306,32 @@ def _schedule_residual(
     return None
 
 
+def _abstract_mismatch_reason(problem: Problem) -> str:
+    """A SAT model does not identify which abstraction is responsible."""
+    if problem.omitted_text_error:
+        return "a common text-size error in an omitted buffered result could mask this mismatch"
+    sources = []
+    if problem.abstract_udf:
+        sources.append("uninterpreted function or opaque input")
+    if problem.abstract_text:
+        sources.append("byte-string function")
+    if problem.semantic_mode is not None:
+        sources.append("binary64 primitive or visitation/flush order")
+    if problem.abstract_integral_average:
+        sources.append("integral AVG rounding")
+    if len(sources) > 1:
+        return f"possible mismatch under multiple abstractions ({', '.join(sources)}). Exact replay is required"
+    if problem.abstract_udf:
+        return "uninterpreted function or opaque input admits a mismatch requiring exact replay"
+    if problem.abstract_text:
+        return "byte-string function abstraction admits a mismatch; exact replay is required"
+    if problem.semantic_mode is not None:
+        return ("binary64 primitive abstraction or visitation/flush order admits a mismatch; "
+                "the all-schedules sufficient proof is inconclusive")
+    assert problem.abstract_integral_average
+    return "the abstract integral AVG carrier admits a possible mismatch; exact binary64 replay is required"
+
+
 def query_solver(
     problem: Problem,
     solver: str | Path,
@@ -1298,7 +1357,7 @@ def query_solver(
     # Integral AVG and binary64 primitives can over-approximate rounded results.
     # An abstract mismatch needs replay before it can become a counterexample.
     exact_requested = requested
-    if problem.abstract_udf or problem.abstract_text or problem.abstract_integral_average or problem.semantic_mode is not None:
+    if problem.requires_replay:
         exact_requested = ()
     elif problem.script.bounded_text_inputs:
         exact_requested = values_with_text_inputs
@@ -1311,33 +1370,17 @@ def query_solver(
                                  witness_errors=problem.witness_errors)
 
     def classify_exact(query: SolverQuery) -> SolverQuery:
-        if query.status == "sat" and problem.abstract_udf:
+        if query.status != "sat":
+            return query
+        if problem.abstract_udf or problem.abstract_text:
             witness = _function_independent_witness(problem, solver, requested, budget)
             if witness is not None:
                 return witness
-            return SolverQuery("unknown", {}, "uninterpreted function or opaque input admits a mismatch requiring exact replay", "abstract")
-        if query.status == "sat" and problem.abstract_text:
-            return SolverQuery("unknown", {}, "byte-string function abstraction admits a mismatch; exact replay is required", "abstract")
-        if query.status == "sat" and problem.semantic_mode == BINARY64_SEMANTIC_MODE:
-            return SolverQuery(
-                "unknown", {},
-                "binary64 primitive abstraction or visitation/flush order admits a mismatch; "
-                "the all-schedules sufficient proof is inconclusive",
-                "abstract",
-            )
-        if query.status != "sat":
-            return query
-        if not problem.abstract_integral_average:
-            if problem.script.bounded_text_inputs and (reason := _text_witness_error(problem, query.values)):
-                return SolverQuery("unknown", {}, reason, "abstract")
-            return query
-        return SolverQuery(
-            "unknown",
-            {},
-            "the abstract integral AVG carrier admits a possible mismatch; "
-            "exact binary64 replay is required",
-            "abstract",
-        )
+        if problem.requires_replay:
+            return SolverQuery("unknown", {}, _abstract_mismatch_reason(problem), "abstract")
+        if problem.script.bounded_text_inputs and (reason := _text_witness_error(problem, query.values)):
+            return SolverQuery("unknown", {}, reason, "abstract")
+        return query
 
     if problem.soundness_exclusion is not None and problem.soundness_exclusion.predicate != smt.FALSE:
         exactness = _query_obligation(
@@ -1354,8 +1397,7 @@ def query_solver(
             # A failing guard on one database rules out a universal proof.
             # Another database can still witness a mismatch if every guard
             # is total there for every legal execution on both sides.
-            if (problem.semantic_mismatch is not None and not problem.abstract_integral_average
-                    and not problem.abstract_text and not problem.abstract_udf and problem.semantic_mode is None):
+            if problem.semantic_mismatch is not None and not problem.requires_replay:
                 in_domain = smt.and_(problem.semantic_mismatch.predicate, smt.not_(problem.soundness_exclusion.predicate))
                 if in_domain != smt.FALSE:
                     branch = MismatchBranch("in_domain_mismatch", in_domain)
@@ -1640,7 +1682,7 @@ def solve(
     # Even a constant query with no input columns may have status flags
     # to read on SAT. Abstract function replay needs the input terms alone.
     defer_witness = (problem.list_parameters or isinstance(problem.witness, _ProvenInputs)
-                     or (problem.witness_errors is not None and not problem.abstract_udf))
+                     or (problem.witness_errors is not None and not (problem.abstract_udf or problem.abstract_text)))
     requested = problem.witness_values if defer_witness else problem.witness_values()
     query = query_solver(problem, solver, requested, timeout_ms)
     if query.status == "unsat":
@@ -1648,7 +1690,7 @@ def solve(
             return Result("VERIFIED_BOUNDED", row_bound, input_semantic_mode=problem.semantic_mode)
         return Result("VERIFIED_BOUNDED", row_bound, semantic_mode=problem.semantic_mode)
     if query.status == "unknown":
-        if (query.phase == "model" and problem.semantic_mode is None
+        if (query.phase == "model" and not problem.requires_replay
                 and not problem.list_parameters and not problem.script.bounded_text_inputs):
             return Result("COUNTEREXAMPLE", row_bound, reason=query.reason)
         return Result("UNKNOWN", row_bound, reason=query.reason, semantic_mode=problem.semantic_mode,
@@ -1660,7 +1702,9 @@ def solve(
         inputs = decode_model_inputs(problem, query.values)
     except ListWitnessError as error:
         return Result("UNKNOWN", row_bound, reason=str(error), semantic_mode=problem.semantic_mode)
-    return Result("COUNTEREXAMPLE", row_bound, witness_error_side=query.witness_error_side, **inputs)
+    method = "function_independent" if query.phase == "function_independent" else None
+    return Result("COUNTEREXAMPLE", row_bound, witness_error_side=query.witness_error_side,
+                  witness_method=method, **inputs)
 
 
 def _text_witness_error(problem, values):

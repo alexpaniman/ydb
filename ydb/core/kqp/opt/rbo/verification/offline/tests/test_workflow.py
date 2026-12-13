@@ -474,6 +474,12 @@ time.sleep(5)
             decode(1, **fields)
         with self.assertRaisesRegex(OfflineError, "error side"):
             decode(1, status="COUNTEREXAMPLE", witness={"T": [{}]}, witness_error_side="both")
+        witness = {"witness": {"T": [{}]}, "witness_method": "function_independent"}
+        self.assertEqual(decode(1, status="COUNTEREXAMPLE", **witness)["witness_method"], "function_independent")
+        for code, change in ((1, {"witness": None}), (1, {"witness_method": "guess"}),
+                             (1, {"witness_error_side": "before"}), (2, {"status": "UNKNOWN"})):
+            with self.assertRaisesRegex(OfflineError, "function-independent witness"):
+                decode(code, **({"status": "COUNTEREXAMPLE"} | witness | change))
 
     def test_native_congruence_can_prove_both_observations(self):
         hashes = {role: digest(self.before) for role in ("before", "after", "observation")}

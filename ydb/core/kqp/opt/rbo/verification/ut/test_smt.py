@@ -555,6 +555,35 @@ class SmtTest(unittest.TestCase):
         self.assertIn("(assert (= v_1 0))", formula)
         self.assertEqual(script.string_literals, {0: "u{e9}", 1: "é"})
 
+    @unittest.skipUnless(SOLVER, "set RBO_Z3 to check input order replay")
+    def test_input_order_keeps_literals_and_ties_but_allows_function_results_to_move(self):
+        script = smt.Script()
+        lo, hi = script.string_atom("a"), script.string_atom("b")
+        first, second, equal, literal, result = (
+            script.fresh_constant(name, smt.INT) for name in ("first", "second", "equal", "literal", "result")
+        )
+        for term in (first, second, equal, literal, result):
+            script.register_string_term(term)
+        script.seal_string_order()
+        ranks = {text: rank for rank, text in script.string_literals.items()}
+        start = ranks["a"]
+        pins = script.preserve_input_order((
+            (second, start + 2), (equal, start + 1), (first, start + 1), (literal, start),
+        ))
+        expected = smt.and_(smt.eq(literal, lo), smt.eq(first, equal),
+                            smt.lt(lo, first), smt.lt(first, second), smt.lt(second, hi))
+        # A new function result can sort between the inputs, even though
+        # their ranks in the candidate had no spare integer between them.
+        between = smt.and_(smt.lt(first, result), smt.lt(result, second))
+        script.assert_obligation(pins)
+        for condition, status in ((smt.not_(expected), "unsat"), (between, "sat")):
+            query = script.render_branch(smt.and_(pins, condition))
+            run = subprocess.run([SOLVER, "-in"], input=query, text=True, capture_output=True, check=True, timeout=10)
+            self.assertEqual(run.stdout.strip(), status)
+        for bad in (False, -1, len(ranks)):
+            with self.assertRaisesRegex(smt.SmtError, "input string rank"):
+                script.preserve_input_order(((first, bad),))
+
     def test_known_string_atom_equality_is_exact_and_partial(self):
         script = smt.Script()
         first = script.string_atom("first")
