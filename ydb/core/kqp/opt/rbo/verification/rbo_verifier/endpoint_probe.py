@@ -19,12 +19,12 @@ from .types import INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bound
 from .verify import Result
 
 
-def _mean_candidates(snapshot, term, limits):
-    """Propose caps on the table or a stored grouping key of a single AVG.
+def _moment_limit(snapshot, term, limits):
+    """Propose a group size and trace grouping keys to a stored table.
 
-    With n contributors, each proper partial sum has at most n-1 terms.
-    Trace aliases to tighten the magnitude estimate for a stored integer
-    or a byte length. Only the full endpoint proof can accept a proposal.
+    A two-member deviation has the same rounded squared difference for
+    either order. For AVG, each proper subtotal has at most n-1 terms.
+    The endpoint proof rechecks every proposal on the original plans.
     """
     low, end = integer_bounds(term["type"])
     magnitude = max(-low, end - 1)
@@ -57,13 +57,28 @@ def _mean_candidates(snapshot, term, limits):
         elif field in limits.integer_ranges:
             lo, hi = limits.integer_ranges[field]
             magnitude = min(magnitude, max(abs(lo), abs(hi)))
-    if magnitude == 0:
+    if term["function"] == "stddev_samp":
+        size = 2
+    elif magnitude:
+        size = max(2, 1 + (1 << 53) // magnitude)
+    else:
+        size = limits.default
+    names = tuple(sorted({fields[k] for k in keys & fields.keys()}))
+    return table, names, size
+
+
+def _moment_candidates(snapshot, terms, limits):
+    """Choose one cap covering all AVG and deviation lanes of the same group."""
+    if len({term["node"] for term in terms}) != 1:
         return
-    size = 1 + (1 << 53) // magnitude
-    if not 2 < size < limits.default:
+    proposals = [_moment_limit(snapshot, term, limits) for term in terms]
+    if any(proposal is None for proposal in proposals):
+        return
+    table, names, _ = proposals[0]
+    size = min(n for _, _, n in proposals)
+    if size >= limits.caps.get(table.name, limits.default):
         return
     yield "uniform_rows", replace(limits, default=size)
-    names = tuple(sorted({fields[k] for k in keys & fields.keys()}))
     declared = table.column_map()
     if names and all(declared[k].type in INTEGER_TYPES | STRING_TYPES for k in names):
         bounds = {(k.table, k.columns): k.maximum for k in limits.key_row_bounds}
@@ -146,10 +161,11 @@ def explain(pairs, bound):
                 "cannot rule out order-dependent rounding of integral AVG",
                 slots, "initial_average_inputs", "verify-avg-inputs", input_condition=AVG_INPUT_CONDITION)
         if report:
-            if not deviation and len(initial) == len(moments) == 1:
-                for label, candidate in _mean_candidates(initial[0], moments[0], limits):
+            if len(initial) == 1:
+                for label, candidate in _moment_candidates(initial[0], moments, limits):
                     if proof := prove(candidate):
                         report.setdefault("restricted_proofs", {})[label] = proof
+            if not deviation and len(initial) == len(moments) == 1:
                 # Only a full, unfiltered scan supports an actual input recipe.
                 # It illustrates the Initial arithmetic, not the Final routing.
                 if example := compact_scan_example(initial[0], bound):
