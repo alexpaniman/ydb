@@ -51,6 +51,14 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `831dfd9f0b0` all 13,302 prior verdicts matched field for field.
+The [DISTINCT scalar checks](#distinct-scalar-lookups) add 46 queries
+outside that baseline. All 1,973 verifier tests and 61 inspector tests
+passed with Z3 4.16.0 and no skips. The standalone two-row rewrite batch
+took 31.27 seconds with 18 workers while other checks ran. The offline
+source SHA-256 was
+`561cd3f3a64363326b3a24093d40d66ace68e106d9187ebba767d3b20a86a642`.
+
 At `24d8e8813e2` all 13,302 prior verdicts matched field for field.
 All 1,970 verifier tests and 61 inspector tests passed with Z3 4.16.0
 and no skips. The standalone two-row rewrite batch took 36.46 seconds
@@ -586,6 +594,46 @@ capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.s
 "${capture[@]}" --rbo-stop-after-stage 'Inline duplicated definitions' --rbo-transformation-prefix-output "$work/stages"
 PYTHONPATH="$v" python3 -m native_adapter.tests.check_global_results "$work/inline" "$work/stages" --filtered --solver "$RBO_Z3"
 ```
+
+### DISTINCT scalar lookups
+
+The [generator](tools/regression_inputs.py) varies the selected field,
+the filter on the probe or lookup, ordering, limits and a second DISTINCT
+on the result. Each of 46 queries compares Initial to two captured stages.
+The standalone binary gave the same verdicts at two and 10¹⁸ rows per table.
+
+| Verdict at 10¹⁸ rows | Previous binary | Current binary |
+|---|---:|---:|
+| Proved | 6 | 56 |
+| Unknown | 44 | 36 |
+| Exceeded the explicit row construction limit | 42 | 0 |
+
+For example, consider `SELECT DISTINCT x` as a scalar lookup over the
+same table as the probe. If the probe skips NULLs, a failing lookup
+forces at least one read. Two distinct values cannot both be NULL.
+If the probe instead requires `x != 7`, the values NULL and 7 together
+can fail the lookup without a read. Adding `OR x IS NULL` restores the
+proof. With a lookup of distinct primary keys, two rows with different
+keys can both have x equal to 7, so this last argument no longer works.
+
+The [replay](native_adapter/tests/check_global_results.py) checks both
+directions at 10¹⁸ and runs explicit SMT at two and three rows. All
+552 checks agreed with a separate enumeration of the SQL predicate
+cases. For each of the 36 unknowns it also decoded an input reaching
+the guard and verified that the scalar can go unread. At four rows,
+the 68 captures without ordering gave 44 explicit proofs and 24
+reachable guards in the forward direction.
+
+Removing the lookup DISTINCT in 40 captures gave 160 counterexamples
+across both directions and both proof modes at two rows. In every
+case the input had two equal qualifying values and a probe that read
+the scalar. The plan counting both rows failed. The plan counting
+distinct values succeeded.
+
+Use the [filtered scalar commands](#filtered-global-scalars) in a fresh
+directory, changing `--suite filtered-scalars` to `--suite distinct-scalars`
+and `--filtered` to `--distinct`. For an individual capture, case 38
+skips NULLs, case 42 uses `x != 7` and case 46 adds `OR x IS NULL`.
 
 ### Remaining logical inputs
 

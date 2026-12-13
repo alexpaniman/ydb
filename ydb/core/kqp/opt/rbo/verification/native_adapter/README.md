@@ -486,6 +486,11 @@ result equality at the requested bound subject to one remaining check.
 It proved that [two input rows suffice](../TRUSTED_CORE.md#two-rows-for-an-unread-global-scalar)
 to expose a scalar cardinality error that could go unread. The verdict
 depends on the solver ruling out that possibility.
+This also covers [DISTINCT scalar lookups](../BENCHMARK_COVERAGE.md#distinct-scalar-lookups).
+For example, two distinct values of a nullable column guarantee at least
+one non-NULL value. A probe of the same table that skips only NULLs
+must then read a returned scalar. If the probe also skips 7, a lookup
+containing only NULL and 7 can fail without a read.
 For opaque calls, `equivalence_condition` can name the function results
 that still need comparison if the solver returns `UNKNOWN`.
 
