@@ -668,7 +668,7 @@ cannot identify which intermediate rewrite caused the difference.
 
 ### Additional physical endpoints
 
-The Initial-to-Final audit at `7cd4cbfd417` used the standalone verifier,
+The Initial-to-Final audit at `3b50a6245b3` used the standalone verifier,
 Z3 4.16.0 and two modeled tasks. These comparisons are separate from
 the frozen rule and benchmark counts. Each row bound ran independently.
 
@@ -676,8 +676,8 @@ the frozen rule and benchmark counts. Each row bound ran independently.
 |---|---:|---:|---:|---:|---:|
 | Generated scalar lookups | 2 | 288 | 96 | 0 | 0 |
 | Generated scalar lookups | 10¹⁸ | 288 | 96 | 0 | 0 |
-| Four additional suites | 2 | 207 | 3 | 3 | 0 |
-| Four additional suites | 10¹⁸ | 188 | 3 | 11 | 11 |
+| Four additional suites | 2 | 207 | 4 | 2 | 0 |
+| Four additional suites | 10¹⁸ | 197 | 4 | 10 | 2 |
 
 All 384 scalar queries come from the `scalar` family of
 [generate_rules.py](tools/generate_rules.py). The exporter SHA-256 was
@@ -716,34 +716,40 @@ bin/kqp_rbo_verify --native-endpoint --capture "$work/final/00-scalar-13.sql/att
 
 The [four suites](#offline-rule-coverage) contributed 211 single-root
 Initial/Final archive pairs and two complete multi-result Final captures.
-Each check had a 90-second solver budget. Decorrelation 67, 68 and 69
-also showed the broadcast error with an empty probe. In 68 the two
+Each check had a 90-second solver budget. Decorrelation 66 through 69
+showed the broadcast error with an empty probe at both bounds.
+For [66](FINDINGS.md#uncorrelated-scalar-on-an-empty-probe), the block
+join has no keys. The control `--table-rows /Root/t2=1` proved both
+bounds. For 67 through 69, two rows share a key. In 68 the two
 matching rows have distinct values of `t2.c`, so both survive grouping.
-At two rows, `--max-key-rows /Root/t2:b=1` proved all three.
+At two rows, `--max-key-rows /Root/t2:b=1` proved 67 through 69.
 At 10¹⁸ this restriction proved 67 and 69. The grouped version still
 exceeded the construction limit.
 
-All four queries that reached the two-row solver deadline at `5c3bf518d85`
-now prove by physical plan congruence at both bounds. Aggregation 57 and
-58 retain nullable results across NULL-padded branches. Decorrelation 62
-uses an ordered slice per parameter tuple. SubqueryInProjection 06 shares
-the outer keys between two independent IN expressions. In total the
-two-row replay proved 198 queries by congruence and nine by SMT.
-The three remaining unknowns are Aggregation 63 (possible NULL unwrap),
-Decorrelation 66 (scalar check on a keyless join) and JsonValueDistinct 01
-(storage accessor needed for exact replay).
+All 207 proofs in the two-row replay used physical plan congruence.
+Aggregation 63 can unwrap a NULL. JsonValueDistinct 01 needs exact
+replay with a storage accessor. Both remain unknown at two rows.
 
-At 10¹⁸ six more queries gained proofs, bringing the improvement to ten.
-Aggregation 11 and 61 use separate DISTINCT reductions. Decorrelation
-07, 08, 11 and 58 carry parameters through grouped counts, HAVING,
-UNION ALL or a full sort. The remaining cases are as follows.
+Nine queries that required explicit SMT at two rows on `7cd4cbfd417`
+now prove structurally at both bounds. The table lists the additional
+checks that let the verifier compare those plans.
+
+| Queries | Key proof obligation |
+|---|---|
+| Decorrelation 12, 21, 61 | A private grouping or positive ROW_NUMBER prefix preserves every semi/anti join match. |
+| Decorrelation 13, 25 | Retain a nested IN at its filter or prove a comparison rejects an empty scalar group. |
+| Decorrelation 22 | Every disjunct fixes the same parameter tuple before grouping and HAVING. |
+| Decorrelation 50 | Compare independent sibling membership tests before building a shared domain. |
+| Decorrelation 65 | Bound the scalar inside IN to at most one row per tuple. |
+| SubqueryInProjection 10 | Per-shard limits preserve the count of a gathered prefix. |
+
+The 12 remaining cases at 10¹⁸ are as follows.
 
 | Verdict | Cases | Reason |
 |---|---|---|
 | Unknown | Aggregation 05, 06, 10, 29, 30, 62, 69, 70, 71 | Integral reductions may round differently across tasks. |
 | Unknown | Aggregation 07 | [Shared visit order for SOME](TRUSTED_CORE.md). A two-row table cap suffices. |
-| Unknown | Decorrelation 66 | A scalar lookup could return multiple rows. |
-| Unsupported | Aggregation 63, Decorrelation 12, 13, 21, 22, 25, 50, 61, 65, JsonValueDistinct 01, SubqueryInProjection 10 | The remaining explicit models exceed the row construction limit. |
+| Unsupported | Aggregation 63, JsonValueDistinct 01 | Both explicit models exceed the row construction limit. |
 
 ## V2.1 verifier results
 
