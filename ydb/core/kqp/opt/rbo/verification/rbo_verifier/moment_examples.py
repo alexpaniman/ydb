@@ -15,6 +15,28 @@ from .types import INTEGER_TYPES, STRING_TYPES, integer_bounds
 # same even significand. Adding 1 + 5 first preserves all six units.
 DISTINCT_VALUES = (1, 5, 1 << 53)
 
+# Two different visit orders on the same bag. The second example can
+# arise from a two-by-two join with just two distinct input values.
+DEVIATION_ORDERS = (
+    ((1, 2, 4), (2, 4, 1)),
+    ((7, 7, 9, 9), (9, 9, 7, 7)),
+)
+
+
+def deviation_reductions(source_type, orders):
+    """Confirm both the multiset and two distinct native sequential results."""
+    first, second = orders
+    if sorted(first) != sorted(second):
+        return None
+    profile = deviation_profile(source_type, [(x, 1) for x in first])
+    if profile["admitted"]:
+        return None
+    results = [sequential_sample_deviation(order) for order in orders]
+    if results[0] == results[1]:
+        return None
+    return [{"values": list(order), "result": result, "result_hex": result.hex()}
+            for order, result in zip(orders, results, strict=True)]
+
 
 def average_block_size(source_type):
     low, high = integer_bounds(source_type)
@@ -133,11 +155,7 @@ def _three_values(function, source_type):
         by_order = {r["order"]: r["mean"] for r in profile["reductions"]["examples"]}
         results = by_order["ascending_magnitude"], by_order["descending_magnitude"]
     elif function == "stddev_samp":
-        orders = (0, 1, 3), (1, 3, 0)
-        profile = deviation_profile(source_type, [(x, 1) for x in orders[0]])
-        if profile["admitted"]:
-            return None
-        results = [sequential_sample_deviation(order) for order in orders]
+        return deviation_reductions(source_type, ((0, 1, 3), (1, 3, 0)))
     else:
         return None
     if results[0] == results[1]:
