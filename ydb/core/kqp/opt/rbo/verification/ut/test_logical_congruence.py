@@ -12,7 +12,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import com
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import expand_lateral_joins
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
     _distinct_lateral_probes, _grouped_lateral_lookups, _inline_sibling_probes, membership_values,
-    correlated_bag_observation, ordered_membership_lookups, subquery_observation,
+    bound_boolean_filters, correlated_bag_observation, subquery_observation,
     domain_exists_probes, grouped_boolean_observation, grouped_scalar_lookups, restricted_membership,
     scalar_domain_lookups, singleton_scalar_lookups,
 )
@@ -706,6 +706,58 @@ class LogicalCongruenceTest(unittest.TestCase):
             self.assertIsNone(correlated_bag_observation(checked, ValidatedPlan(bad), 10**18))
             raw_solve(left, bad, "COUNTEREXAMPLE")
 
+    def check_bound_filter(self, initial, after, bad, *, valid_rows=2, witness_rows=1):
+        # Cross-check the symbolic proof with explicit enumeration on small tables.
+        for target, rows, proof, status in ((after, valid_rows, "bag", "VERIFIED_BOUNDED"),
+                                            (bad, witness_rows, None, "COUNTEREXAMPLE")):
+            result = subquery_observation(initial, target, ValidatedPlan(target).schemas, 10**18)
+            self.assertEqual(result, proof)
+            problem = build_logical_kernel_problem_for_tests(initial.snapshot, target, rows, 10000)
+            self.assertEqual(solve(problem, SOLVER, rows, 10000).status, status)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_bound_membership_checks_each_union_arm(self):
+        source = parse_snapshot(_bound_boolean_snapshot("in"))
+        outer, project, inner, bind, where = source.plan.nodes
+        sub, = source.plan.subplans
+        selected = Filter(project.id, project.input, Expr("column", column=sub.binding))
+        # An invocation can find a match exclusively in the second arm.
+        other = Filter("other", bind.id, Expr("not", (where.predicate,)))
+        union = UnionAll("both", tuple(UnionInput(n.id, ("inner.v",)) for n in (where, other)), ("member",), False)
+        sub = replace(sub, root=union.id, output=replace(sub.output, column="member"))
+        plan = replace(source.plan, nodes=(outer, selected, inner, bind, where, other, union),
+                       subplans=(sub,), output=("outer.k",))
+        before = replace(source, plan=plan)
+        initial = ValidatedPlan(before)
+        form, = bound_boolean_filters(initial)
+        after = form.snapshot
+        changed = tuple(replace(n, predicate=n.predicate.args[0])
+                        if isinstance(n, Filter) and n.predicate.kind == "not" else n for n in after.plan.nodes)
+        bad = replace(after, plan=replace(after.plan, nodes=changed))
+        self.check_bound_filter(initial, after, bad, valid_rows=1)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_bound_exists_preserves_having_per_parameter_tuple(self):
+        source = parse_snapshot(_bound_boolean_snapshot("exists"))
+        outer, project, inner, bind, where = source.plan.nodes
+        sub, = source.plan.subplans
+        selected = Filter(project.id, project.input, Expr("column", column=sub.binding))
+        count = AggregateTrait("inner.v", "count", "n", "Uint64", False, False, False)
+        group = Aggregate("counts", where.id, ("inner.v",), (count,), "undefined", False)
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        having = Filter("having", group.id, Expr("gt", (Expr("column", column="n"), one)))
+        nodes = (outer, selected, inner, bind, where, group, having)
+        plan = replace(source.plan, nodes=nodes, subplans=(replace(sub, root=having.id),), output=("outer.k",))
+        before = replace(source, plan=plan)
+        initial = ValidatedPlan(before)
+        form, = bound_boolean_filters(initial)
+        after = form.snapshot
+        # A group with one present member must fail COUNT(v) > 1.
+        changed = tuple(replace(n, predicate=replace(n.predicate, kind="gte"))
+                        if isinstance(n, Filter) and n.predicate == having.predicate else n for n in after.plan.nodes)
+        bad = replace(after, plan=replace(after.plan, nodes=changed))
+        self.check_bound_filter(initial, after, bad)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_ordered_membership_requires_repeatable_values_at_the_cut(self):
         source = parse_snapshot(_bound_boolean_snapshot("in", limited=True))
@@ -722,13 +774,13 @@ class LogicalCongruenceTest(unittest.TestCase):
         # Ordering by the member itself permits ties. Ordering by the
         # correlation key alone can choose different members on each call.
         tied = ordered("inner.k", 2)
-        self.assertFalse(list(ordered_membership_lookups(ValidatedPlan(tied))))
+        self.assertFalse(list(bound_boolean_filters(ValidatedPlan(tied))))
         table = replace(tied.tables[1], unique_keys=(UniqueKey(("k",), False),))
         unique = replace(tied, tables=(tied.tables[0], table))
-        self.assertTrue(list(ordered_membership_lookups(ValidatedPlan(unique))))
+        self.assertTrue(list(bound_boolean_filters(ValidatedPlan(unique))))
         before = ordered("inner.v")
         initial = ValidatedPlan(before)
-        form, = ordered_membership_lookups(initial)
+        form, = bound_boolean_filters(initial)
         after = form.snapshot
         join, = (n for n in after.plan.nodes if isinstance(n, Join) and n.kind == "left_semi")
         parameter, member = join.keys
@@ -736,14 +788,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertFalse(member.equal_nulls)
         wrong = replace(join, keys=(parameter, replace(member, equal_nulls=True)))
         bad = replace(after, plan=replace(after.plan, nodes=tuple(wrong if n == join else n for n in after.plan.nodes)))
-        for target, proof, status in ((after, "bag", "VERIFIED_BOUNDED"), (bad, None, "COUNTEREXAMPLE")):
-            result = subquery_observation(initial, target, ValidatedPlan(target).schemas, 10**18)
-            self.assertEqual(result, proof)
-            # One NULL on each side suffices for the false positive. Check
-            # the valid rewrite with two rows to exercise the ordered cut.
-            rows = 2 if proof else 1
-            problem = build_logical_kernel_problem_for_tests(before, target, rows, 10000)
-            self.assertEqual(solve(problem, SOLVER, rows, 10000).status, status)
+        self.check_bound_filter(initial, after, bad)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_boolean_probe_domain_requires_complete_keys_and_compatible_choices(self):
