@@ -127,7 +127,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                   "assumption": "Both plans allow the same joint visits, flushes and merges on matched input tuples. "
                                 "All traits share each visit and use deterministic state transitions. "
                                 "All consumers share a site's result.",
-                  "claim": "Equality of possible results. Independent runs can round differently."}
+                  "claim": "Equality of possible results. Independent runs can round or overflow differently."}
     elif concat:
         report = {"scope": scope + "concat_inputs", "input_condition": "concat_row_bytes_v1"}
     else:

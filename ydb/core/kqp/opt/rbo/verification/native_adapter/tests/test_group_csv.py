@@ -404,6 +404,76 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                 self.check("verify-avg-inputs", *args, status="UNKNOWN")
                 self.check("verify-reduction-schedules", *args, status="UNKNOWN")
 
+    def decimal_plans(self, precision=34):
+        sales, items = self.before.tables
+        amount = Column("v", f"Decimal({precision},2)", True)
+        sales = replace(sales, columns=(sales.columns[0], amount, replace(amount, name="w")))
+        scan = replace(self.scans[0], columns=(*self.scans[0].columns, ScanColumn("w", "w")))
+        total = AggregateTrait("v", "sum", "total", "Decimal(35,2)", True, False, False)
+        group = replace(self.group, aggregates=(total,))
+
+        def plan(*nodes):
+            return Snapshot((sales, items), Plan((scan, *nodes), nodes[-1].id, ("k", "total"), ()))
+
+        return plan, group
+
+    def test_decimal_join_needs_a_schedule_premise_and_the_same_argument(self):
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        plan, group = self.decimal_plans()
+        cross = replace(self.join, kind="cross", keys=())
+        match = Filter("f", "j", Expr("eq", (col("k"), col("ik"))))
+        left = plan(self.scans[1], cross, match, replace(group, input="f"), self.sort)
+        right = plan(self.scans[1], self.join, group, self.sort)
+        self.plans.update(before=left, after=right, anchor=left)
+        self.assertIsNone(build_transformation_pair_problem(
+            left, right, 12, observation_snapshot=left, structural_only=True))
+        report = self.check("verify-reduction-schedules", *self.args, "--rows", "12")
+        self.assertNotIn("input_semantic_mode", report)
+        self.assertEqual(report["matched_reductions"], [{"before": "g", "after": "g", "uses": 1}])
+        self.assertEqual(report["observation_kind"], "sequence")
+        other = replace(group, aggregates=(replace(group.aggregates[0], input="w"),))
+        self.plans["after"] = plan(self.scans[1], self.join, other, self.sort)
+        self.check("verify-reduction-schedules", *self.args, "--rows", "12", status="UNKNOWN")
+
+    def test_decimal_scan_matches_ordered_visits_without_a_premise(self):
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        plan, group = self.decimal_plans()
+        has_key = Expr("exists", (col("k"),))
+        has_value = Expr("exists", (col("v"),))
+        both = Filter("both", "s", Expr("and", (has_key, has_value)))
+        left = plan(both, replace(group, input="both"))
+        projected = Project("p", "s", (Projection("k", col("k")), Projection("v", col("v"))), True)
+
+        def proof(project):
+            right = plan(project, Filter("f", "p", has_key), Filter("g2", "f", has_value),
+                         replace(group, input="g2"))
+            return build_transformation_pair_problem(
+                left, right, 12, observation_snapshot=left, structural_only=True)
+
+        self.assertEqual(proof(projected).proof_method, "logical_scan_reduction")
+        self.assertIsNone(proof(replace(projected, ordered=False)))
+        self.assertIsNone(proof(replace(projected, columns=(projected.columns[0], Projection("v", col("w"))))))
+
+    def test_decimal_schedules_require_stable_inner_sums(self):
+        for precision, status in ((7, "VERIFIED_BOUNDED_CONDITIONAL"), (34, "UNKNOWN")):
+            plan, group = self.decimal_plans(precision)
+            inner = replace(group, input="s")
+            outer = replace(group, id="outer", input="u",
+                            aggregates=(replace(group.aggregates[0], input="subtotal"),))
+
+            def nested(shared):
+                second = () if shared else (replace(inner, id="copy"),)
+                inputs = tuple(UnionInput(name, ("k", "total")) for name in ("g", "g" if shared else "copy"))
+                return plan(inner, *second, UnionAll("u", inputs, ("k", "subtotal"), False), outer)
+
+            shared, split = nested(True), nested(False)
+            self.plans.update(before=shared, after=split, anchor=shared)
+            report = self.check("verify-reduction-schedules", *self.args, "--rows", str(10**18), status=status)
+            if status != "UNKNOWN":
+                self.assertEqual(report["matched_reductions"], [{"before": "outer", "after": "outer", "uses": 1}])
+
     def test_schedule_equality_stays_conditional_and_allows_duplicate_traits(self):
         mean, dev = self.group.aggregates
         duplicate = replace(self.group, aggregates=(dev, mean, replace(mean, output="other")))
