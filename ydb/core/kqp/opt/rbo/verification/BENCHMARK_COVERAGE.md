@@ -51,6 +51,14 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `57590640ad1` all 13,302 prior verdicts matched field for field.
+All 1,993 verifier tests and 61 inspector tests passed with Z3 4.16.0
+and no skips. The standalone two-row rewrite batch took 36.25 seconds
+with 18 workers. The [repeated-value checks](#three-row-deviations-after-a-lookup)
+add 36 generated queries outside that baseline. The offline source
+SHA-256 was
+`f1800faef446f6ca2bcc26ffcad84924832e4d217fc24706caa4d8ec5a1755c5`.
+
 At `84934c333c1` all 13,302 prior verdicts matched. All 1,989 verifier
 tests and 61 inspector tests passed with Z3 4.16.0 and no skips. The
 standalone two-row rewrite batch took 36.36 seconds with 18 workers
@@ -2773,6 +2781,57 @@ a row update. Of these 528 choices, 96 gave the lower sample deviation
 on all three fields and 432 gave the higher value on all three.
 These counts describe the enumerated trees. They give no probabilities
 or evidence that a specific executable plan admits each tree.
+
+### Three-row deviations after a lookup
+
+The [generator](tools/regression_inputs.py) varies two primary key
+ranges independently. The first selects up to three or four facts,
+each looking up at most one dimension row. The second selects up to
+two or three dimension rows with quantities from 1 to 100. The
+[proof](TRUSTED_CORE.md#three-contributors-with-a-repeated-value)
+covers every group with at most three members drawn from at most two
+different quantities. All restrictions in this suite come from the
+SQL and the captured keys.
+
+| Rows per table | Proofs at `84934c333c1` | Proofs at `57590640ad1` | Unknown with rounding example |
+|---|---:|---:|---:|
+| 2 | 36 | 36 | 0 |
+| 3 | 0 | 24 | 12 |
+| 10¹⁸ | 0 | 12 | 24 |
+
+The [independent check](native_adapter/tests/check_repeated_triples.py)
+tests all 10,000 choices of repeated and other quantity, including equal
+values. It then checks both directions on the captures. For all 72
+inconclusive comparisons it recomputes the join on the reported rows
+and replays two visits with different sample deviations. Three distinct
+quantities can give 1, 2 and 4. Four facts can give two copies each
+of 7 and 9. These examples challenge stability of the arithmetic.
+They leave the comparison of the plans' possible results open.
+
+On the [Q17 quantity restriction](native_adapter/README.md#checking-small-quantities-in-q17),
+the filter pushdown and the whole logical result both prove at two rows
+per table with a three-row group cap. Raising the group cap to four
+leaves both open. Without a group cap the verifier found the 7 and 9
+example in both comparisons at two and 10¹⁸ rows per table. An independent
+join of the decoded rows confirmed the four store quantities in each
+case. At two rows the previous standalone checks timed out in the solver
+and took 13.92 and 14.00 seconds overall. The new diagnostics took 3.47
+and 2.56 seconds on the same CPU with a 12-second solver budget. These
+are single measurements. The unrestricted Q17 verdicts stay unknown.
+
+To reproduce the generated cases, run from the repository root with
+`RBO_Z3` set to the solver path.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin"
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite repeated-triples
+"$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \
+  --query-dir "$work/queries" --query-mode generic --native-structure \
+  --rbo-stop-after-stage 'Push filters before inlining' --rbo-transformation-prefix-output "$work/push"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_repeated_triples "$work/push" --solver "$RBO_Z3"
+```
 
 ### Decimal sums under matching schedules
 

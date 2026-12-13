@@ -229,6 +229,21 @@ def joined_moment_examples():
                        f") AS g{gate}{suffix};")
 
 
+def repeated_triple_examples():
+    """Limit joined rows and distinct quantities independently via primary keys."""
+    for source in ("f", "d"):
+        facts, dims = "`/Root/facts` AS f", "`/Root/dims` AS d"
+        left, right = (facts, dims) if source == "f" else (dims, facts)
+        for rows, values in ((3, 2), (3, 3), (4, 2)):
+            for output in ("STDDEV_SAMP(d.k) AS dev", "AVG(d.k) AS mean, STDDEV_SAMP(d.k) AS dev"):
+                for suffix in ("", " ORDER BY k", " ORDER BY k LIMIT 1"):
+                    yield ("PRAGMA YqlSelect='force';\n"
+                           f"SELECT f.x AS k, {output}\n"
+                           f"FROM {left} INNER JOIN {right} ON f.d = d.id\n"
+                           f"WHERE f.id BETWEEN 1l AND {rows}l AND d.id BETWEEN 1l AND {values}l\n"
+                           f" AND d.k BETWEEN 1l AND 100l GROUP BY f.x{suffix};")
+
+
 def decimal_boundary_examples(precision):
     """Direct and shared SUMs, with and without a computed argument or group key."""
     for argument in ("v", "v + v", "ABS(v)"):
@@ -434,8 +449,10 @@ def prepare(directory, suite="subqueries"):
         add("DecimalRange", path, examples)
         return finish([table])
 
-    if suite in ("mixed-moments", "joined-moments"):
-        if suite == "joined-moments":
+    if suite in ("mixed-moments", "joined-moments", "repeated-triples"):
+        if suite == "repeated-triples":
+            add("GeneratedTriple", None, repeated_triple_examples())
+        elif suite == "joined-moments":
             add("GeneratedMany", None, joined_moment_examples())
         else:
             add("GeneratedMixed", None, mixed_moment_examples())
@@ -605,7 +622,8 @@ if __name__ == "__main__":
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
-                                            "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments"),
+                                            "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
+                                            "repeated-triples"),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)
