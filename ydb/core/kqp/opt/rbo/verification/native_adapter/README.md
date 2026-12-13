@@ -1492,11 +1492,15 @@ showing that the plans can return different results.
 After structural proofs decline a logical pair in binary64 mode, the
 verifier can check whether stable AVG and sample deviation would suffice.
 If so, it searches the before plan for a small group feeding an Int64 or
-Uint64 AVG. It uses at most five rows per table for grouping keys and
+Uint64 AVG. If a column's integer range excludes the sample values, it can
+try a different aggregate. It uses at most five rows per table for grouping keys and
 three otherwise. It preserves tighter caps and other restrictions. The requested
 bound stays at the top level and `sample_bounds` records the smaller
 search. A miss falls back to general verification with the remaining
-time budget. With `--via`, a successful proof through the intermediate
+time budget. If explicit rows would exceed the construction budget, the
+verifier can still report a checked restriction with `construction_limit`.
+This diagnostic contains no claim that an actual group rounds differently.
+With `--via`, a successful proof through the intermediate
 plans takes priority. Formula emission and output diagnostics still
 use the full verification path.
 

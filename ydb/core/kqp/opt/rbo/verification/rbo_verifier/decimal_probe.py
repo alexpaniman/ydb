@@ -7,11 +7,11 @@ Every reported result must prove the original pair at its stated limits.
 from dataclasses import replace
 from math import isqrt
 
-from . import decimal, verify
+from . import decimal
 from .analysis import ValidatedPlan
 from .bounds import TableRowBounds, table_rows
 from .ir import Aggregate, Filter, Join, Project, Scan
-from .restricted_proof import prove_restricted_pair
+from .restricted_proof import prove_restricted_pair, restricted_report
 from .scalar_lookup import propose_dependencies
 
 
@@ -75,17 +75,6 @@ def explain(before, after, observation, bound, timeout_ms, solver):
     return restricted_sums(before, bound, prove) or restricted_sums(after, bound, prove)
 
 
-def _restricted_report(bound, reason, proofs):
-    """Keep the original domain and verdict distinct from the checked subdomains."""
-    proof = next(iter(proofs.values()))
-    mode = proof.get("input_semantic_mode", proof.get("semantic_mode"))
-    return {
-        **verify.Result("UNKNOWN", bound, reason=reason, semantic_mode=mode).to_json(),
-        **({"observation_kind": proof["observation_kind"]} if "observation_kind" in proof else {}),
-        "restricted_proofs": proofs,
-    }
-
-
 def _row_limit_only(bound, limits, prove):
     """Try a product and an extra UNION ALL arm when SUM has no stored amount."""
     # For unit coefficients a product of n rows per side and a further
@@ -98,7 +87,7 @@ def _row_limit_only(bound, limits, prove):
         proof = prove(replace(limits, default=size))
         if proof:
             reason = "comparison involving Decimal SUM proved only at a smaller row bound"
-            return _restricted_report(bound, reason, {"uniform_rows": proof})
+            return restricted_report(bound, reason, {"uniform_rows": proof})
     return None
 
 
@@ -182,4 +171,4 @@ def restricted_sums(before, bound, prove):
     reason = "cannot prove order independence of Decimal SUM at the requested input bounds"
     if domain.dependencies != limits.dependencies:
         reason += " or bound scalar lookup cardinality without an additional functional dependency"
-    return _restricted_report(bound, reason, proofs)
+    return restricted_report(bound, reason, proofs)

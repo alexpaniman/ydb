@@ -561,6 +561,32 @@ def _optional_output_comparison(options, pair, observation, bound, started):
     return details
 
 
+def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver, boundaries):
+    """Use the same fallback whether or not a small example was attempted."""
+    from . import average_limits, decimal_probe
+    from .bundle import concat_limit_diagnostic
+    from .ir import BINARY64_SEMANTIC_MODE
+    from .restricted_proof import restricted_report
+
+    if not isinstance(error.__cause__, (RowConstructionLimit, DecimalAccumulatorLimit)):
+        return None
+    report = concat_limit_diagnostic(*inputs, observation, bound)
+    if report is None:
+        try:
+            report = decimal_probe.explain(*inputs, observation, bound, timeout_ms, solver)
+            if report is None and all(s.stage_graph is None and s.semantic_mode == BINARY64_SEMANTIC_MODE
+                                      for s in inputs):
+                proofs = average_limits.restricted_proof(*inputs, observation, bound, timeout_ms, solver, boundaries)
+                if proofs:
+                    reason = "comparison with rounded aggregates proved only under additional input restrictions"
+                    report = restricted_report(bound, reason, proofs)
+        except ValueError:
+            return None  # Keep the original construction failure.
+    if report is not None:
+        report["construction_limit"] = str(error)
+    return report
+
+
 def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None,
            native_context_prover=None, check_link=None):
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
@@ -719,17 +745,9 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                         problem = _replay_scalar_products(options, native_loader, digests, inputs,
                                                           observation_options["observation_snapshot"], bound, solver_ms)
                     if problem is None:
-                        from .bundle import concat_limit_diagnostic
-                        report = concat_limit_diagnostic(*inputs, observation_options["observation_snapshot"], bound)
-                        if report is None:
-                            from . import decimal_probe
-                            try:
-                                report = decimal_probe.explain(*inputs, observation_options["observation_snapshot"],
-                                                               bound, solver_ms, options.solver)
-                            except ValueError:
-                                pass  # Keep the original construction failure.
+                        report = _pair_limit_diagnostic(error, inputs, observation_options["observation_snapshot"],
+                                                        bound, solver_ms, options.solver, boundaries)
                         if report is not None:
-                            report["construction_limit"] = str(error)
                             return 2, _scoped(report, comparison_scope, observation_metadata)
                         raise
             if try_example and options.rows == 2 and probe is None:
@@ -792,7 +810,15 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             solver_ms = max(1, solver_ms - int(1000 * (time.monotonic() - probe_start)))
             if problem is None:
                 with _construction_deadline(remaining):
-                    problem = builder(*inputs, bound, solver_ms, **observation_options)
+                    try:
+                        problem = builder(*inputs, bound, solver_ms, **observation_options)
+                    except VerificationError as error:
+                        if pair_diagnostics:
+                            report = _pair_limit_diagnostic(error, inputs, observation_options["observation_snapshot"],
+                                                            bound, solver_ms, options.solver, boundaries)
+                            if report is not None:
+                                return 2, _scoped(report, comparison_scope, observation_metadata)
+                        raise
         if endpoint_sample is not None:
             # Never lift an UNSAT, exclusion or failed model extraction.
             # The witness must distinguish the complete original endpoints.
