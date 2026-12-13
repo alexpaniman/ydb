@@ -3479,7 +3479,9 @@ class LogicalCongruenceTest(unittest.TestCase):
         wrong = replace(after, plan=replace(after.plan, nodes=(changed, scan, swapped, alias, total)))
         self.assertIsNone(decimal_probe.explain(before, wrong, before, bound, 5000, "unused"))
 
-    def test_decimal_probe_only_suggests_dependencies_for_fixed_lookup_keys(self):
+    def test_only_suggest_dependencies_for_fixed_lookup_keys(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar_lookup import propose_dependencies
+
         table = Table("t", tuple(Column(k, "Int64", True) for k in ("year", "seq")), ())
         field = Expr("column", column="year")
         literal = Expr("literal", result_type="Int64", value=2020, nullable=False)
@@ -3490,10 +3492,16 @@ class LogicalCongruenceTest(unittest.TestCase):
         for op in ("eq", "gt"):
             source = replace(scan, predicate=Expr(op, (field, literal)))
             plan = Plan((source, distinct), distinct.id, ("seq",), (sub,))
-            restricted = decimal_probe._lookup_dependencies(Snapshot((table,), plan), limits)
+            restricted = propose_dependencies(Snapshot((table,), plan), limits)
             self.assertEqual([(d.table, d.columns, d.dependent) for d in restricted.dependencies],
                              [("t", ("year",), "seq")] if op == "eq" else [])
             self.assertFalse(limits.dependencies)
+            for distinct_nulls in (False, True):
+                keyed = replace(table, unique_keys=(UniqueKey(("seq",), distinct_nulls),))
+                raw = Plan((source,), source.id, ("seq",), (replace(sub, root=source.id),))
+                domain = propose_dependencies(Snapshot((keyed,), raw), limits)
+                expected = restricted.dependencies if not distinct_nulls else ()
+                self.assertEqual(domain.dependencies, expected)
 
     def test_decimal_subtotal_fanout_uses_only_joined_unique_keys(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds

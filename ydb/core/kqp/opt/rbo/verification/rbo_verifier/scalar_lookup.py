@@ -1,9 +1,10 @@
 """Trace the base columns of closed scalar lookups and their integer filters."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from .bounds import FunctionalDependency
 from .group_cardinality import _integer_constant
-from .ir import Aggregate, Filter, Project, Scan, _conjuncts
+from .ir import Aggregate, Filter, Project, ScalarSubplan, Scan, _conjuncts
 from .types import INTEGER_TYPES
 
 
@@ -12,6 +13,34 @@ class Lookup:
     table: str
     filters: tuple[tuple[str, tuple[int | None, ...]], ...]
     group_columns: tuple[str, ...] | None
+
+
+def propose_dependencies(before, limits):
+    """Propose explicit restrictions for a lookup with fixed integer keys.
+
+    Fixed fields might determine the DISTINCT key or a stored unique key.
+    The caller must recheck the complete plans under the proposed domain.
+    """
+    dependencies = set(limits.dependencies)
+    for sub in before.plan.subplans:
+        if not isinstance(sub, ScalarSubplan):
+            continue
+        try:
+            lookup = source_lookup(before, sub.root)
+        except ValueError:
+            continue
+        fixed = tuple(c for c, values in lookup.filters if len(values) == 1 and values[0] is not None)
+        if not fixed:
+            continue
+        targets = lookup.group_columns
+        if targets is None:
+            table = before.table_map()[lookup.table]
+            columns = table.column_map()
+            targets = next((key.columns for key in table.unique_keys if all(
+                columns[c].type in INTEGER_TYPES and not (key.nulls_distinct and columns[c].nullable)
+                for c in key.columns)), ())
+        dependencies.update(FunctionalDependency(lookup.table, fixed, c) for c in targets if c not in fixed)
+    return replace(limits, dependencies=tuple(sorted(dependencies, key=lambda d: (d.table, d.columns, d.dependent))))
 
 
 def _group_sources(expr, inputs):
