@@ -105,10 +105,13 @@ def _json_object(pairs):
 def _read_bytes(path):
     path = Path(path)
     require(path.is_file() and not path.is_symlink(), "archive must be a regular file")
-    require(path.stat().st_size <= MAX_BYTES, "archive byte budget exceeded")
+    size = path.stat().st_size
+    require(size <= MAX_BYTES, "archive byte budget exceeded")
     with path.open("rb") as source:
-        data = source.read(MAX_BYTES + 1)
-    require(len(data) <= MAX_BYTES, "archive byte budget exceeded")
+        # A buffered read can reserve the full requested amount. Read one
+        # extra byte to detect growth without reserving 64 MiB per file.
+        data = source.read(size + 1)
+    require(len(data) == size, "archive length changed during read")
     return data
 
 

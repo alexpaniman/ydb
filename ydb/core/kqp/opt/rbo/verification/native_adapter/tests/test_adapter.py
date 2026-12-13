@@ -1659,6 +1659,23 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaises(VerificationError):
             build_problem(parsed, parsed, 2)
 
+    def test_reader_bounds_allocation_and_rejects_length_changes(self):
+        from native_adapter.archive import load_json_artifact
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "input.json"
+            path.write_bytes(b"{}")
+            for content in (b"{}", b"{} ", b"{} extra bytes", b"{"):
+                opened = mock.mock_open(read_data=content)
+                with self.subTest(content=content), mock.patch.object(Path, "open", opened):
+                    if content == b"{}":
+                        self.assertEqual(load_json_artifact(path), ({}, hashlib.sha256(content).hexdigest()))
+                    else:
+                        with self.assertRaisesRegex(AdapterError, "length changed"):
+                            load_json_artifact(path)
+                    opened.return_value.read.assert_called_once_with(3)
+            with mock.patch("native_adapter.archive.MAX_BYTES", 1), self.assertRaisesRegex(AdapterError, "byte budget"):
+                load_json_artifact(path)
+
     def test_duplicate_json_keys_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "input.json"
