@@ -143,6 +143,15 @@ class RowCardinality:
         """Record keys that hold for every use of a grouped bag, before any lifted filters."""
         keys = frozenset(projected)
         self.unique_keys[group] = {tuple(projected.values()): False}
+        # A group with keys (k, v, ...) retains k -> v when every
+        # determinant is a key too. Keep this as a dependency, since a
+        # NULL in k still exempts the row and other keys can vary.
+        for field, result in projected.items():
+            for determinant in self.determining_fields.get(field, ()):
+                if keys.issuperset(determinant):
+                    columns = tuple(projected[k] for k in determinant)
+                    if columns not in self.determining_fields[result]:
+                        self.determining_fields[result].append(columns)
         # Grouping by (customer_id, address_id) can repeat a customer
         # across input joins, but each customer row fixes its address.
         # Preserve a narrower source key only if that same occurrence

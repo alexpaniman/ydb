@@ -110,11 +110,12 @@ def _prove_at_bound(before, after, problem, sample, bound):
 
 def restricted_proof(before, after, observation, bound, timeout_ms, solver, boundaries):
     """Use all original guards, including those absent from the sample witness."""
-    candidate = propose_guard_limits(before, after, bound)
-    if candidate is None:
-        return None
-    return prove_restricted_pair(
-        before, after, observation, candidate, timeout_ms, solver, boundaries=boundaries)
+    for candidate in propose_guard_limits(before, after, bound):
+        proof = prove_restricted_pair(
+            before, after, observation, candidate, timeout_ms, solver, boundaries=boundaries)
+        if proof is not None:
+            return proof
+    return None
 
 
 def check(probe, solver, bound, timeout_ms):

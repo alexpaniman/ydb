@@ -19,7 +19,7 @@ from .lateral_expansion import (
 )
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names,
-    grouped_aggregate, is_scalar_group, projection_chain, subquery_form,
+    grouped_aggregate, is_key_only_group, is_scalar_group, projection_chain, subquery_form,
 )
 
 
@@ -190,7 +190,7 @@ def _lookup_bindings(nodes, where, parameters):
     return None
 
 
-def _filtered_parameter_rows(where, projects, inner_schema, source, captures, keys, fresh):
+def _filtered_parameter_rows(where, body, inner_schema, source, captures, keys, fresh):
     selected = replace(where, input=source, predicate=_bind_inner(where.predicate, captures))
     # Restore the filter's original names once. Keep the grouping fields
     # distinct as subsequent maps can rename or redefine any bound field.
@@ -199,8 +199,13 @@ def _filtered_parameter_rows(where, projects, inner_schema, source, captures, ke
     keep = tuple(map(copy_column, keys, captures.values()))
     steps = [selected, Project(fresh("bindings"), selected.id, fields + bound + keep, False)]
     carry = tuple(copy_column(k, k) for k in keys)
-    for project in projects:
-        steps.append(replace(project, input=steps[-1].id, columns=project.columns + carry))
+    for step in body:
+        if isinstance(step, Aggregate):
+            # Deduplicate within each invocation. Keeping the parameter tuple
+            # prevents equal values from different lookups from coalescing.
+            steps.append(replace(step, input=steps[-1].id, keys=keys + step.keys))
+        else:
+            steps.append(replace(step, input=steps[-1].id, columns=step.columns + carry))
     return steps
 
 
@@ -1487,11 +1492,13 @@ def _singleton_forms(validated, sub, row_bound, *, enclosing=None):
         if sliced is not None:
             yield sliced
         current = nodes[selection.source]
-    while isinstance(current, (Project, Sort)) and bag_consumer(current):
+    while isinstance(current, (Project, Sort, Aggregate)) and bag_consumer(current):
         if selection is not None and isinstance(current, Sort):
             return
+        if isinstance(current, Aggregate) and (selection is not None or not is_key_only_group(current)):
+            return
         # A full sort has no observable effect on a zero- or one-row lookup.
-        if isinstance(current, Project):
+        if not isinstance(current, Sort):
             body.append(current)
         current = nodes[current.input]
     if not isinstance(current, Filter) or not bag_consumer(current):

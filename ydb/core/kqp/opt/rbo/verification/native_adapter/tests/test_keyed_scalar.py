@@ -380,6 +380,87 @@ class BroadcastScalarTest(unittest.TestCase):
         self.assertIsNone(broadcast_guard(other, other.plan.node_map()))
 
 
+class GroupedScalarTests(unittest.TestCase):
+    @staticmethod
+    def grouped_pair(nullable=True):
+        # SELECT v WHERE k = p GROUP BY v, versus a single lookup that
+        # first groups by (k, v) and checks the number of groups per k.
+        def grouped(snapshot, keys):
+            distinct = Aggregate("dedup", "body", keys, (), "undefined", False)
+            nodes = []
+            for node in snapshot.plan.nodes:
+                if isinstance(node, Project) and node.input == "body":
+                    nodes.append(distinct)
+                    node = replace(node, input=distinct.id)
+                nodes.append(node)
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes)))
+
+        before, after = pair(domain=False, nullable=nullable)
+        return grouped(before, ("v",)), grouped(after, ("k", "v"))
+
+    def test_group_before_count_must_keep_values_per_invocation(self):
+        from rbo_verifier.bounds import resolve_table_bounds
+        from rbo_verifier.physical_congruence import bounded_scalar_guards, proves_endpoint
+
+        before, _ = self.grouped_pair(nullable=False)
+        _, after = physical_lookup()
+        local = Aggregate("local", "body", ("k", "v"), (), "intermediate", False)
+        merged = Aggregate("merged", local.id, local.keys, (), "final", False)
+        probe, lookup, body, marked, *rest = after.plan.nodes
+        nodes = (probe, lookup, body, local, merged, replace(marked, input=merged.id), *rest)
+        left, right, groups, root = after.stage_graph.stages
+        first = replace(right, nodes=("lookup", "body", "local"), outputs=(StageOutput(0, "local"),))
+        second = Stage("dedup", ("merged", "marked", "partial"), ("local",), right.outputs, None)
+        shuffle, *edges = after.stage_graph.edges
+        by_value = replace(shuffle, id="values", consumer="dedup", keys=local.keys)
+        by_key = replace(shuffle, producer="dedup")
+        graph = replace(after.stage_graph, stages=(left, first, second, groups, root), edges=(by_value, by_key, *edges))
+        staged = replace(after, plan=replace(after.plan, nodes=nodes), stage_graph=graph)
+        checked = staged.plan.node_map()["checked"]
+        for condition, expected in (({"key_row_bounds": ["T:k=1"]}, True), ({"dependencies": ["T:k=v"]}, True),
+                                    ({"dependencies": ["T:v=k"]}, False), ({"key_row_bounds": ["T:k=2"]}, False)):
+            with self.subTest(condition=condition):
+                bound = resolve_table_bounds(10**18, [], before.tables, **condition)
+                self.assertEqual(bounded_scalar_guards(staged, [(checked, checked.columns[-1])], bound), expected)
+                self.assertEqual(proves_endpoint(ValidatedPlan(before), ValidatedPlan(staged), bound), expected)
+
+    def test_suggest_value_dependency_before_raw_row_cap(self):
+        before, after = self.grouped_pair()
+        bound = 10**18
+        proof = guard_probe.restricted_proof(before, after, before, bound, 5000, "unused", ())
+        self.assertEqual(proof["replay_bounds"], [f"--rows={bound}", "--determines=T:k=v"])
+        self.assertNotIn("key_row_bounds", proof)
+
+        # A separate obligation on the raw input cannot rely on grouping.
+        limit = RequiredGroupBound("lookup", ("k",), 1, "raw", guard_project="checked")
+        choice = NativeContextBoundary(after, "join", (limit,))
+        proof = guard_probe.restricted_proof(before, after, before, bound, 5000, "unused", (choice,))
+        self.assertEqual(proof["replay_bounds"], [f"--rows={bound}", "--max-key-rows=T:k=1"])
+        wrong = change(after, "attach", keys=(JoinKey("z", "k"),))
+        self.assertIsNone(guard_probe.restricted_proof(before, wrong, before, bound, 5000, "unused", ()))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_repeated_values_can_break_a_scalar_when_grouping_is_removed(self):
+        from rbo_verifier.bounds import resolve_table_bounds
+
+        before, after = self.grouped_pair()
+        raw_before, raw_after = pair(domain=False, nullable=True)
+        bound = resolve_table_bounds(10**18, [], before.tables, dependencies=["T:k=v"])
+        tiny = replace(bound, default=2)
+        for lhs, rhs, grouped in ((before, after, True), (raw_before, after, False), (before, raw_after, False)):
+            with self.subTest(raw_left=lhs is raw_before, raw_right=rhs is raw_after):
+                proof = verify.build_transformation_pair_problem(
+                    lhs, rhs, bound, observation_snapshot=before, structural_only=True)
+                self.assertEqual(proof is not None, grouped)
+                problem = verify.build_transformation_pair_problem(
+                    lhs, rhs, tiny, observation_snapshot=before, explicit_rows=True)
+                result = verify.solve(problem, SOLVER, tiny, 5000)
+                self.assertEqual(result.status, "VERIFIED_BOUNDED" if grouped else "COUNTEREXAMPLE")
+                if not grouped:
+                    first, second = result.witness["T"]
+                    self.assertEqual(first, second)
+
+
 class AssignedScalarTests(unittest.TestCase):
     def setUp(self):
         self.anchor, self.after = pair(domain=False)

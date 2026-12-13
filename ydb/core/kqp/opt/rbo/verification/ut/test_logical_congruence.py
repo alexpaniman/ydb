@@ -1463,6 +1463,29 @@ class LogicalCongruenceTest(unittest.TestCase):
             with self.subTest(predicate=predicate.kind, keys=keys):
                 self.assertEqual(input_cardinality_bound(snap, group.id, 100, ValidatedPlan(snap).schemas), expected)
 
+    def test_dependency_across_grouping_requires_present_determinants(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+
+        for nullable, filter_null, extra, expected in (
+                (False, False, False, 1), (True, False, False, 100),
+                (True, True, False, 1), (True, True, True, 100)):
+            with self.subTest(nullable=nullable, filter_null=filter_null, extra=extra):
+                table = Table("t", tuple(Column(k, "Int64", nullable) for k in ("a", "b", "v", "z")), ())
+                scan = Scan("read", "t", tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None)
+                keys = ("a", "b", "v", "z") if extra else ("a", "b", "v")
+                group = Aggregate("groups", scan.id, keys, (), "undefined", False)
+                nodes = [scan, group]
+                if filter_null:
+                    a, b = (Expr("column", column=c) for c in keys[:2])
+                    nodes.append(Filter("present", group.id, Expr("eq", (a, b))))
+                copy = Project("aliases", nodes[-1].id, tuple(
+                    Projection(k + "1", Expr("column", column=k)) for k in keys), False)
+                snap = Snapshot((table,), Plan((*nodes, copy), copy.id, ("v1",), ()))
+                bound = resolve_table_bounds(100, [], (table,), dependencies=["t:a,b=v"])
+                maximum = input_cardinality_bound(snap, copy.id, bound, ValidatedPlan(snap).schemas,
+                                                  group_columns=("a1", "b1"))
+                self.assertEqual(maximum, expected)
+
     def test_dependency_bounds_distinct_images_and_separately_bounds_rows(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
 
