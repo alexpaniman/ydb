@@ -803,6 +803,46 @@ class Lowerer:
         self.schemas[node_id] = schema
         return node_id
 
+    def json_read(self, node_id, semantic, schema, projection):
+        """Split the stored document and computed string at the read boundary."""
+        name, value = projection
+        if semantic.get("predicate_columns"):
+            # The exporter reserves hidden columns for every OLAP program.
+            # This single projection keeps every row. Retain the bindings
+            # so scan validation still checks their catalog identities.
+            semantic = {**semantic, "predicate": {"kind": "literal", "type": "Bool", "value": True}}
+        scan = self.internal_node(semantic, schema)
+        if self.execution is not None:
+            self.stage_expansions[node_id] = [scan]
+        project = {"id": node_id, "op": "project", "input": scan, "ordered": True,
+                   "columns": [{"output": name, "expression": value.expression}]}
+        return project, {name: value.signature}
+
+    def routed_olap(self, node, semantic, schema, direction):
+        """An OLAP program can filter input rows or project a storage value."""
+        roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
+        projection = None
+        if len(semantic["columns"]) == 1 and roles["olap_filter"] is not None:
+            # The physical Read annotation is the output. The input
+            # signature must come from the captured storage catalog.
+            field, = semantic["columns"]
+            table = self.tables.get(semantic["table"])
+            require(table is not None, "read table absent from catalog")
+            source = {field["output"]: (c["type"], c["nullable"]) for c in table["columns"]
+                      if c["name"] == field["source"]}
+            if source.get(field["output"]) == ("JsonDocument", True):
+                projection = olap_json_projection(self, roles["olap_filter"], source)
+        if projection is not None:
+            require(not direction and not node["fields"]["has_range_info"] and "native_range" not in semantic
+                    and semantic.get("predicate") is None and semantic["pushed_limit"] is None
+                    and all(roles[k] is None for k in ("limit", "ranges", "literal_range")),
+                    "storage JSON projection needs an unrestricted read")
+            return self.json_read(node["id"], semantic, source, projection)
+        predicate = olap_filter(self, node, schema)
+        residual = semantic.get("predicate")
+        semantic["predicate"] = predicate if residual is None else {"kind": "and", "args": [residual, predicate]}
+        return semantic, schema
+
     def operator(self, node_id):
         if node_id in self.schemas:
             return self.schemas[node_id]
@@ -866,9 +906,7 @@ class Lowerer:
                 semantic = dict(semantic)
                 require(semantic.pop("native_olap_filter") is True and semantic["storage"] == "column",
                         "invalid native OLAP filter reference")
-                predicate = olap_filter(self, node, schema)
-                residual = semantic.get("predicate")
-                semantic["predicate"] = predicate if residual is None else {"kind": "and", "args": [residual, predicate]}
+                semantic, schema = self.routed_olap(node, semantic, schema, direction)
             if "native_range" in semantic:
                 require(semantic["native_range"] is True and semantic["table"] in self.tables,
                         "invalid native range reference")
@@ -927,11 +965,7 @@ class Lowerer:
                 root = roles["olap_filter"]
                 projection = olap_json_projection(self, root, schema) if root is not None and not ranged else None
                 if projection is not None:
-                    name, value = projection
-                    scan = self.internal_node(semantic, schema)
-                    semantic = {"id": node_id, "op": "project", "input": scan, "ordered": True,
-                                "columns": [{"output": name, "expression": value.expression}]}
-                    schema = {name: value.signature}
+                    semantic, schema = self.json_read(node_id, semantic, schema, projection)
                 elif root is not None:
                     predicates.append(olap_filter(self, node, schema))
                 if predicates:
