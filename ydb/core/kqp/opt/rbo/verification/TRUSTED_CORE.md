@@ -2891,6 +2891,19 @@ a full unfiltered scan, legal values for every field and enough distinct
 keys. The example establishes a possible loss of arithmetic stability
 on Initial. It cannot establish a difference between the two plans.
 
+The [input limit search](rbo_verifier/average_limits.py) can follow
+grouping fields through a join on either side of a rewrite. In a buffered
+query, a limit inferred from one slot is just a candidate for the entire
+query. The verifier checks the original endpoints of every slot under
+one common domain. A failure in any slot rules out that candidate.
+
+For concatenation, [the proposal](rbo_verifier/bundle.py) splits the
+remaining bytes after literals across argument occurrences, counting a
+repeated field each time. It keeps existing tighter bounds. This estimate
+does not establish that each intermediate string fits. The fresh logical
+or physical comparison must check the expressions, including NULL defaults
+and demand for rows that a later operator can discard.
+
 [Regression tests](ut/test_endpoint_probe.py) change one slot in each
 position, replay the per-key limit and test the next larger group.
 
@@ -2973,6 +2986,11 @@ key requires evidence that both groups share that key. For Q39 the join
 fixes the same item and warehouse, the dates select distinct months and each
 coefficient filter excludes singleton groups. Four inventory rows per item
 and warehouse therefore leave at most two contributors on each side.
+The search tries caps of four, three and two when an aggregate with
+sample deviation feeds both inputs of an inner or cross join. This order
+can admit a nonempty result where a two-row cap would exclude all matches.
+Sharing the aggregate alone gives no reserve. The proof still needs the
+distinct groups, the shared key and the appropriate singleton checks.
 
 ### Finite key domains and Decimal totals across joins
 
