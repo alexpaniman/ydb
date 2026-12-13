@@ -856,6 +856,54 @@ class EndpointCongruenceTest(unittest.TestCase):
                                 stage_graph=StageGraph("root", stages, (edge,)))
                 self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
 
+    def test_broadcast_lookup_requires_global_uniqueness_after_gather(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import keys
+
+        def pair(route, nulls_distinct):
+            _, staged = reduced_probe("left")
+            left, right, part, final, join = staged.plan.nodes
+            join = replace(join, keys=(JoinKey("L.k", "R.k", True),))
+            table = Table("R", (Column("k", "Int64", True),), (UniqueKey(("k",), nulls_distinct),))
+            logical = replace(final, input=right.id, phase="undefined")
+            base = replace(staged, tables=(staged.tables[0], table))
+            before = replace(base, plan=replace(base.plan, nodes=(left, right, logical, join)), stage_graph=None)
+            group, probe, lookup = base.stage_graph.edges
+            edges = (replace(group, kind=route, parallel=None,
+                             keys=("R.k",) if route == "hash_shuffle" else (),
+                             hash_function="HashV2" if route == "hash_shuffle" else None),
+                     replace(probe, kind="map", parallel=None),
+                     replace(lookup, kind="broadcast", parallel=None))
+            after = replace(base, plan=replace(base.plan, nodes=(left, right, part, final, join)),
+                            stage_graph=replace(base.stage_graph, edges=edges))
+            return before, after
+
+        def check(inputs):
+            widths = []
+
+            def observe(scope, node, family):
+                if node == "join":
+                    widths.extend(len(o.relation.rows) for o in family.outcomes)
+
+            problem = verify.build_problem(*inputs, 2, 5000, after_node_observer=observe, explicit_rows=True)
+            return widths, verify.solve(problem, SOLVER, 2, 5000)
+
+        for route, nulls_distinct in (("hash_shuffle", True), ("map", False), ("map", True)):
+            inputs = pair(route, nulls_distinct)
+            widths, compact = check(inputs)
+            with patch.object(keys, "unique_lookup_side", return_value=None):
+                ordinary, baseline = check(inputs)
+            self.assertEqual(compact.status, baseline.status)
+            self.assertGreater(min(ordinary), 2)
+            if route == "map" and nulls_distinct:
+                # The two tasks may retain separate NULL groups. Broadcasting
+                # both must still produce two matches for a NULL probe.
+                self.assertEqual(widths, ordinary)
+                self.assertEqual(compact.status, "COUNTEREXAMPLE")
+                self.assertEqual([row["k"] for row in compact.witness["R"]], [None, None])
+            else:
+                self.assertEqual(widths, [2, 2])
+                self.assertEqual(compact.status, "VERIFIED_BOUNDED")
+
     def test_hash_join_needs_a_common_hash(self):
         self.compare(joined("full", ("hash_shuffle", "hash_shuffle")), "VERIFIED_BOUNDED", proved=True)
         self.compare(joined("inner", ("hash_shuffle", "hash_shuffle"), ("HashV1", "HashV2")),

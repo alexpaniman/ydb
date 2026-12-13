@@ -10,13 +10,49 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Iterable
 
-from .ir import Aggregate, Project, SortOrder
+from .ir import Aggregate, Join, Project, Scan, SortOrder, Table
+from .types import DOUBLE, is_decimal_type
 
 if TYPE_CHECKING:
     from .relation import Relation
 
 
 Key = frozenset[str]
+
+
+def scan_unique_key(scan: Scan, table: Table) -> Key | None:
+    """A complete stored key whose uniqueness also covers present NULLs."""
+    aliases = {c.source: c.output for c in scan.columns}
+    columns = table.column_map()
+    for key in table.unique_keys:
+        if all(name in aliases and (not key.nulls_distinct or not columns[name].nullable)
+               and columns[name].type != DOUBLE and not is_decimal_type(columns[name].type)
+               for name in key.columns):
+            return frozenset(aliases[name] for name in key.columns)
+    return None
+
+
+def unique_lookup_side(node: Join, left: Relation, right: Relation) -> str | None:
+    """A probe fixes every component of one input's null-safe unique key.
+
+    Ordinary equality can only remove NULL matches. A residual may only
+    remove matches too. Require identical types with exact key equality.
+    """
+    if node.kind not in {"inner", "left", "right"}:
+        return None
+    lhs = left.null_safe_unique_key
+    rhs = right.null_safe_unique_key
+    if not (lhs or rhs):
+        return None
+    ltypes = {c.name: c.type for c in left.columns}
+    rtypes = {c.name: c.type for c in right.columns}
+    exact = [k for k in node.keys if ltypes[k.left] == rtypes[k.right]
+             and ltypes[k.left] != DOUBLE and not is_decimal_type(ltypes[k.left])]
+    if node.kind in {"inner", "left"} and rhs and rhs <= {k.right for k in exact}:
+        return "right"
+    if node.kind in {"inner", "right"} and lhs and lhs <= {k.left for k in exact}:
+        return "left"
+    return None
 
 
 def retained_key(
@@ -83,6 +119,21 @@ def aggregate_partition_key(
         for trait in node.aggregates
     }
     return frozenset(aliases[source] for source in key)
+
+
+def join_partition_key(kind: str, left: Key | None, right: Key | None) -> Key | None:
+    """Keep only a side that contributes a real row to every result.
+
+    Extra matches may repeat a key on the same task. A NULL extension,
+    however, could introduce the same all-NULL tuple on several tasks.
+    """
+    if kind in {"inner", "cross"}:
+        return left or right
+    if kind in {"left", "left_semi", "left_anti"}:
+        return left
+    if kind in {"right", "right_semi", "right_anti"}:
+        return right
+    return None
 
 
 def join_key(kind: str, left: Key | None, right: Key | None) -> Key | None:

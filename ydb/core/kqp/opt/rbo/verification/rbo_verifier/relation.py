@@ -729,14 +729,7 @@ class Evaluator:
                 )
             unique = None
             if self.database.logical_key_compaction:
-                table = self.snapshot.table_map()[node.table]
-                aliases = {c.source: c.output for c in node.columns}
-                for key in table.unique_keys:
-                    if all(name in aliases and (not key.nulls_distinct or not source_columns[name].nullable)
-                           and source_columns[name].type != DOUBLE and not is_decimal_type(source_columns[name].type)
-                           for name in key.columns):
-                        unique = frozenset(aliases[name] for name in key.columns)
-                        break
+                unique = key_facts.scan_unique_key(node, self.snapshot.table_map()[node.table])
             family = single(Relation(columns, tuple(rows), null_safe_unique_key=unique))
             if node.pushed_limit is not None and not self.defer_pushed_limits:
                 raise RelationError(
@@ -2654,18 +2647,14 @@ class Evaluator:
                 node, right, left_schema=compact_left_schema,
             )
         )
-        if self.database.logical_key_compaction and encoding == "auto" and node.kind in {"inner", "left", "right"}:
-            # At most one match survives equalities covering a complete,
-            # null-safe unique key. A residual may only remove matches.
-            ltypes = {c.name: c.type for c in left.columns}
-            rtypes = {c.name: c.type for c in right.columns}
-            exact = [k for k in node.keys if ltypes[k.left] == rtypes[k.right]
-                     and ltypes[k.left] != DOUBLE and not is_decimal_type(ltypes[k.left])]
-            right_unique = right.null_safe_unique_key
-            left_unique = left.null_safe_unique_key
-            if node.kind in {"inner", "left"} and right_unique and right_unique <= {k.right for k in exact}:
+        # A grouped relation is unique within one task. Across a stage
+        # boundary use only the key carried by the actual routed input.
+        staged = self.snapshot.stage_graph is not None and self.snapshot.semantic_mode is None
+        if encoding == "auto" and (self.database.logical_key_compaction or staged):
+            side = key_facts.unique_lookup_side(node, left, right)
+            if side == "right":
                 admission = _DirectUniqueRhs(node, right)
-            elif node.kind in {"inner", "right"} and left_unique and left_unique <= {k.left for k in exact}:
+            elif side == "left":
                 reversed_node = replace(
                     node, left=node.right, right=node.left,
                     kind="inner" if node.kind == "inner" else "left",
@@ -2699,8 +2688,10 @@ class Evaluator:
             for emission in emissions
         )
         key = key_facts.join_key(node.kind, left.null_safe_unique_key, right.null_safe_unique_key)
-        return Relation(columns, rows, null_safe_unique_key=key_facts.retained_key(
-            key, tuple(column.name for column in columns)))
+        partition = key_facts.join_partition_key(node.kind, left.task_partition_key, right.task_partition_key)
+        names = tuple(column.name for column in columns)
+        return Relation(columns, rows, null_safe_unique_key=key_facts.retained_key(key, names),
+                        task_partition_key=key_facts.retained_key(partition, names))
 
     def _join_emission(
         self,
@@ -2920,8 +2911,10 @@ class Evaluator:
                     left_row.partition_facts,
                 )
             )
-        return Relation(columns, tuple(rows), null_safe_unique_key=(
-            left.null_safe_unique_key if self.database.logical_key_compaction else None))
+        partition = key_facts.join_partition_key(node.kind, left.task_partition_key, right.task_partition_key)
+        return Relation(columns, tuple(rows),
+                        null_safe_unique_key=left.null_safe_unique_key if self.database.logical_key_compaction else None,
+                        task_partition_key=key_facts.retained_key(partition, tuple(c.name for c in columns)))
 
     def _columns(self, node_id: str) -> tuple[Column, ...]:
         return tuple(self.schemas[node_id].values())
