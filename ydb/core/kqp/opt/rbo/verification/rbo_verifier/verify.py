@@ -1323,11 +1323,13 @@ def _function_independent_witness(problem, solver, requested, budget):
     function graph possible on the second check. Preserve comparisons
     without pinning nonliteral input ranks relative to function results.
     """
+    binary64 = problem.can_check_disjointness
+    if not (problem.abstract_udf or problem.abstract_text or binary64):
+        return None
     if (problem.semantic_mismatch is None or problem.omitted_text_error or problem.abstract_integral_average
             or problem.list_parameters
             or isinstance(problem.witness, _ProvenInputs) or callable(requested)):
         return None
-    binary64 = problem.can_check_disjointness
     if not binary64 and (problem.semantic_mode is not None or problem.disjointness_blocker is not None):
         return None
 
@@ -1499,11 +1501,10 @@ def query_solver(
     def classify_exact(query: SolverQuery) -> SolverQuery:
         if query.status != "sat":
             return query
-        if problem.abstract_udf or problem.abstract_text or problem.can_check_disjointness:
+        if problem.requires_replay:
             witness = _function_independent_witness(problem, solver, requested, budget)
             if witness is not None:
                 return witness
-        if problem.requires_replay:
             return SolverQuery("unknown", {}, _abstract_mismatch_reason(problem), "abstract")
         if problem.script.bounded_text_inputs and (reason := _text_witness_error(problem, query.values)):
             return SolverQuery("unknown", {}, reason, "abstract")
@@ -1519,17 +1520,18 @@ def query_solver(
         )
         if exactness.status == "sat":
             in_domain_method = None
-            if problem.can_check_disjointness or (problem.abstract_text and any(
-                    b.name == "text_result_size" for b in problem.soundness_exclusions)):
-                witness = _function_independent_witness(problem, solver, requested, budget)
-                if witness is not None:
-                    return witness
             if problem.proof_method == "logical_guarded_congruence":
                 in_domain_method = problem.proof_method
             # A failing guard on one database rules out a universal proof.
             # Another database can still witness a mismatch if every guard
             # is total there for every legal execution on both sides.
-            if problem.semantic_mismatch is not None and not problem.requires_replay:
+            if problem.requires_replay:
+                # Replay rules out every exclusion on the proposed input,
+                # including exclusions that depend on the unknown function.
+                witness = _function_independent_witness(problem, solver, requested, budget)
+                if witness is not None:
+                    return witness
+            elif problem.semantic_mismatch is not None:
                 in_domain = smt.and_(problem.semantic_mismatch.predicate, smt.not_(problem.soundness_exclusion.predicate))
                 if in_domain != smt.FALSE:
                     branch = MismatchBranch("in_domain_mismatch", in_domain)

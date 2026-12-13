@@ -4882,6 +4882,21 @@ class BundleContractTest(unittest.TestCase):
         self.assertEqual(result.to_json()["witness_method"], "function_independent")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_replay_rejects_exclusion_possible_under_another_function(self):
+        script = smt.Script()
+        excluded = script.fresh_function("opaque", (smt.INT,), smt.BOOL)(smt.ZERO)
+        guard = relation_model.MismatchBranch("guard", excluded)
+        branch = relation_model.MismatchBranch("different", smt.TRUE)
+        mismatch = relation_model.FamilyMismatch(smt.TRUE, (branch,))
+        problem = verifier._finish_problem(script, {}, mismatch, [guard], abstract_udf=True)
+        # A candidate can choose f(0) = false. Confirmation has to allow
+        # f(0) = true even though the mismatch itself is unconditional.
+        result = solve(problem, SOLVER, 2, 5000)
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertIn("model-domain exclusion", result.reason)
+        self.assertIsNone(result.witness)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_text_replay_covers_scalar_parameters_and_decimal_inputs(self):
         script = smt.Script()
         present = script.fresh_constant("present", smt.BOOL)
