@@ -26,15 +26,20 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `05c83d81f14` reproduced all 886 frozen two-row
+The standalone binary at `5f154ae09a4` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-The run took 79.1 seconds on its own and 139.2 seconds alongside the other suites.
-The full 4,302-comparison replay matched `9f94f7d7c4d` on every verdict
+It took 71.2 seconds, compared with 79.1 seconds at `05c83d81f14`. Both
+measurements ran separately from the other sweeps. The earlier binary
+took 139.2 seconds alongside the other suites. Load affects these timings.
+The full 4,302-comparison replay matched `05c83d81f14` on every verdict
 field. It gave 4,152 proofs, nine counterexample results and 141 unknowns.
 The same three counterexamples appear at three bounds.
+The [release check](#offline-stage-release) replayed the two-row
+witnesses against both root outcomes. Z3 required an error before
+filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
-All 3,343 comparisons in the four suites below matched `9f94f7d7c4d` at
+All 3,343 comparisons in the four suites below matched `05c83d81f14` at
 both bounds. The same five [capture gaps](#offline-rule-coverage) remain.
 The 2,304 generated results also matched at two rows.
 The new [Decimal sums across joins](#decimal-sums-across-joins) suite
@@ -42,7 +47,25 @@ adds 207 adjacent checks outside these totals.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`545b43751e45f12f8e9f5607cd063ef4768d42a1528c166299c6e621241eba17`.
+`88eddd7fa19e1c0a646eaa1023177b696ae740cf7c134f10b0b4547e7f90f4c6`.
+
+The [archive reader](native_adapter/archive.py) at `5f154ae09a4`
+validates opaque hex without materializing unused bytes and reuses
+the expected field sets for type annotations. It still checks every
+occurrence and rejects repeated JSON keys. A paired test ran the
+standalone binaries from `05c83d81f14` and `5f154ae09a4` six times
+per case, alternating which ran first. All 72 verdicts matched the
+reference. These are changes in median CPU time for the complete
+command under concurrent load. They apply to the sampled plans.
+
+| Two-row comparison | Change in median CPU time |
+|---|---:|
+| TPC-DS Q66 early pruning | −21.7% |
+| ClickBench Q30 early pruning | −18.4% |
+| TPC-DS Q17 early pruning | −13.6% |
+| TPC-H Q22 early pruning | −6.4% |
+| TPC-DS Q6 push filters before inlining | −5.3% |
+| TPC-H Q6 early pruning | +1.8% |
 
 On `1c095d8800a` against `a70f308cafd`, only JsonValueDistinct 01 event 8 changed in
 the four suites below. It now identifies the missing equality between
