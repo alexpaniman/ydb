@@ -291,7 +291,10 @@ predicate for every pair of independent choices. Even two identical
 sorts can choose different payloads from tied rows. The
 [binary64 schedule test](ut/test_schedule_proofs.py) checks that this
 case remains inconclusive, and that an invalid candidate falls back to
-the original comparison.
+the original comparison. When execution choices are present the solver
+can first look for any pair of enabled schedules that disagree. Such a
+pair leaves the binary64 proof inconclusive. Agreement still requires a
+separate check that each plan can execute for every input.
 
 The evaluator checks choice ranges and disjointness between sides before
 comparison. For up to six binary choices, the verifier can check the joint

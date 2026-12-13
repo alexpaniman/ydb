@@ -6544,7 +6544,8 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
             self.assertEqual(problem.semantic_mode, floating.SEMANTIC_MODE)
             self.assertIn("flush", formula)
             self.assertTrue(any(branch.name.startswith("schedule_pair_") for branch in problem.mismatch_branches))
-            self.assertIsNone(problem.preferred_branches)
+            self.assertEqual([b.name for b in problem.preferred_branches],
+                             ["any_schedule_pair_differs", "left_language_empty", "right_language_empty"])
             self.assertIsNone(problem.soundness_exclusion)
             empty = build_problem(before, after, 0)
             self.assertEqual(empty.semantic_mismatch.predicate, smt.FALSE)

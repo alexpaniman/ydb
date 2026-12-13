@@ -108,6 +108,30 @@ class ScheduleProofTest(unittest.TestCase):
         result = verify.query_solver(excluded, SOLVER, timeout_ms=5000)
         self.assertEqual((result.status, result.phase), ("unknown", "soundness"))
 
+    def test_binary64_first_probe_keeps_every_pair_and_both_nonempty_checks(self):
+        for lhs, rhs, expected in (
+            ((0,), (0,), "unsat"),
+            ((0,), (0, 2), "unknown"),
+            ((0,), (), "unknown"),
+            ((), (0,), "unknown"),
+            ((), (), "unknown"),
+        ):
+            with self.subTest(lhs=lhs, rhs=rhs):
+                script = smt.Script()
+                left, right = (_choices(script, allowed, bound=3) for allowed in (lhs, rhs))
+                # The second execution alone can disagree with the first.
+                a, = left.outcomes
+                left = replace(left, outcomes=(replace(a, enabled=smt.FALSE), a))
+                mode = floating.SEMANTIC_MODE
+                mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
+                item = verify._finish_problem(script, {}, mismatch, [], semantic_mode=mode)
+                pairs, *empty = item.preferred_branches
+                self.assertEqual(tuple(empty), item.mismatch_branches[:2])
+                self.assertEqual(pairs.predicate, smt.or_(*(b.predicate for b in item.mismatch_branches[2:])))
+                for problem in (item, replace(item, preferred_branches=None)):
+                    result = verify.query_solver(problem, SOLVER, timeout_ms=5000)
+                    self.assertEqual(result.status, expected)
+
     def test_binary64_candidates_only_prove_both_languages_nonempty(self):
         for change in ("same", "tied", "disabled", "bad_guess"):
             with self.subTest(change=change):
