@@ -328,10 +328,10 @@ class ContractTest(unittest.TestCase):
             row, = report["witness"]["T"]
             self.assertEqual(row["x"], "café")
             self.assertTrue(row["x"].encode().endswith("é".encode()))
-            # The two distinct calls can disagree. In fact x = café passes
-            # both predicates when the second checks NOT EndsWith(x, 'a').
+            # Only café can pass either gate. Both suffix tests on that
+            # literal have exact byte semantics, including negation.
             report = self.verify(before, capture("a", True), "--rows", "1", *flags)
-            self.assertEqual(report["status"], "UNKNOWN", report)
+            self.assertEqual(report["status"], "VERIFIED_BOUNDED", report)
             self.assertNotIn("witness", report)
             self.assertNotIn("witness_method", report)
 

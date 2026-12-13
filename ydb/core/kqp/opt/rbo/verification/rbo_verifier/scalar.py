@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Mapping, TypeAlias
 
-from . import decimal, floating, smt, stable_pickle
+from . import decimal, floating, smt, stable_pickle, text_facts
 from .arithmetic_proof import ArithmeticProof
 from .ir import NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS, Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
@@ -709,21 +709,7 @@ class Encoder:
                 max_bytes = 2 * args[0].max_text_bytes
                 missing = args[0].is_null
             elif name == "Concat":
-                if any(arg.is_null == smt.TRUE for arg in args):
-                    return self.null(expression.result_type)
-                missing = smt.or_(*(a.is_null for a in args))
-                max_bytes = sum(a.max_text_bytes if a.max_text_bytes is not None else 2**32-1 for a in args)
-                if max_bytes >= 2**32:
-                    # MiniKQL CheckedSum raises on overflow. A successful-only
-                    # interpretation needs a separate obligation. The shared
-                    # length function includes every real byte-string length.
-                    # Checking even speculatively evaluated rows is conservative.
-                    if self.text_size_exclusions is None:
-                        raise smt.SmtError("Concat may exceed the MiniKQL ui32 result length")
-                    sizes = [self._byte_length(arg) for arg in args]
-                    overflow = smt.lt(smt.int_value(2**32-1), smt.add(*sizes))
-                    self.text_size_exclusions[smt.and_(smt.not_(missing), overflow)] = None
-                    max_bytes = 2**32-1
+                return self._concat(expression.result_type, *args)
             elif name == "Substring":
                 max_bytes = args[0].max_text_bytes
                 length = expression.args[2]
@@ -762,11 +748,27 @@ class Encoder:
 
         raise AssertionError(f"unknown expression kind {expression.kind!r}")
 
+    def _concat(self, result_type: str, left: Value, right: Value) -> Value:
+        missing = smt.or_(left.is_null, right.is_null)
+        if missing == smt.TRUE:
+            return self.null(result_type)
+        limit = 2**32 - 1
+        maximum = sum(limit if v.max_text_bytes is None else v.max_text_bytes for v in (left, right))
+        overflow = smt.FALSE
+        if maximum > limit:
+            # MiniKQL CheckedSum raises on overflow. Check the original
+            # exclusion even for speculatively evaluated rows.
+            if self.text_size_exclusions is None:
+                raise smt.SmtError("Concat may exceed the MiniKQL ui32 result length")
+            total = smt.add(self._byte_length(left), self._byte_length(right))
+            overflow = smt.lt(smt.int_value(limit), total)
+            self.text_size_exclusions[smt.and_(smt.not_(missing), overflow)] = None
+        result = text_facts.concat(self.script, self.text_functions, left.value, right.value,
+                                   smt.or_(missing, overflow))
+        return Value(result_type, missing, result, max_text_bytes=min(maximum, limit))
+
     def _byte_length(self, value: Value) -> smt.Term:
-        length = self.text_functions.get("byte_length")
-        if length is None:
-            length = self.script.fresh_function("byte_length", [smt.INT], smt.INT)
-            self.text_functions["byte_length"] = length
+        length = text_facts.length_function(self.script, self.text_functions)
         size = length(value.value)
         bound = smt.int_value(2**32 - 1 if value.max_text_bytes is None else value.max_text_bytes)
         return smt.ite(smt.lt(size, smt.ZERO), smt.ZERO, smt.ite(smt.lt(bound, size), bound, size))

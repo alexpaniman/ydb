@@ -66,6 +66,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/subquery_rules.py
     rbo_verifier/terminal_order.py
     rbo_verifier/text_bounds.py
+    rbo_verifier/text_facts.py
     rbo_verifier/types.py
     rbo_verifier/value_transport.py
     rbo_verifier/verify.py

@@ -1128,7 +1128,7 @@ def _build_problem(
         script, database.witness, mismatch, soundness_exclusions, scalar.semantic_mode,
         abstract_integral_average=scalar.uses_abstract_integral_average,
         abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
-        abstract_text=bool(scalar.text_functions),
+        text_functions=scalar.text_functions,
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
     )
     if solver_row_bound is not None:
@@ -1192,10 +1192,15 @@ def _finish_problem(
     abstract_integral_average: bool = False,
     abstract_udf: bool = False,
     abstract_text: bool = False,
+    text_functions: Mapping[str, smt.Function] | None = None,
     omitted_text_error: bool = False,
     parameters: Mapping[str, Value] | None = None,
     list_parameters: Mapping[str, ListParameter] | None = None,
 ) -> Problem:
+    if text_functions:
+        from .text_facts import constrain_literals
+        constrain_literals(script, text_functions)
+        abstract_text = True
     semantic_mismatch = MismatchBranch(
         "semantic_mismatch",
         mismatch.counterexample,
@@ -1284,12 +1289,39 @@ def _input_constraints(problem: Problem, values: Mapping[str, bool | int | str])
     return smt.and_(*pins)
 
 
+def _literal_text_candidate(problem: Problem) -> smt.Term | None:
+    """Try a concrete short string before arbitrary order representatives.
+
+    An absent input slot has no pinned payload during replay. Make the
+    string-bearing rows present so speculative size checks see concrete
+    strings too. This is a search hint, never a premise for a verdict.
+    """
+    if not problem.abstract_text:
+        return None
+    literal = min(problem.script.literal_atoms(), key=lambda pair: len(pair[0]), default=None)
+    if literal is None:
+        return None
+    pins = []
+
+    def suggest(cell):
+        return smt.or_(cell.is_null, smt.eq(cell.value, literal[1]))
+
+    for rows in problem.witness.values():
+        for row in rows:
+            fields = [suggest(c) for c in row.cells.values() if family(c.type) == "string"]
+            if fields:
+                pins.append(row.present)
+                pins.extend(fields)
+    pins.extend(suggest(c) for c in problem.parameters.values() if family(c.type) == "string")
+    return smt.and_(*pins) if pins else None
+
+
 def _function_independent_witness(problem, solver, requested, budget):
     """Prove that a concrete input distinguishes the plans for every UF.
 
-    An abstract model only suggests the input. Leave all function graphs
-    free on the second check. Preserve string comparisons without pinning
-    the ranks of nonliteral inputs relative to function results.
+    An abstract model only suggests the input. Leave every admissible
+    function graph possible on the second check. Preserve comparisons
+    without pinning nonliteral input ranks relative to function results.
     """
     if (problem.semantic_mismatch is None or problem.omitted_text_error or problem.abstract_integral_average
             or problem.list_parameters
@@ -1317,28 +1349,40 @@ def _function_independent_witness(problem, solver, requested, budget):
     search = MismatchBranch("candidate_input", smt.and_(mismatch.predicate, smt.not_(guard)))
     if search.predicate == smt.FALSE:
         return None
-    for attempt in range(2):
-        candidate = _query_obligation(replace(problem, semantic_mismatch=search), solver, inputs, budget, search)
+
+    def find_input(probe):
+        return _query_obligation(replace(problem, semantic_mismatch=probe), solver, inputs, budget, probe)
+
+    def candidates():
+        hint = _literal_text_candidate(problem)
+        if hint is not None:
+            candidate = find_input(MismatchBranch("literal_input", smt.and_(search.predicate, hint)))
+            if candidate.status == "sat":
+                yield candidate
+        candidate = find_input(search)
         if candidate.status != "sat":
-            return None
-        if not _text_witness_error(problem, candidate.values):
-            # Only the database and parameters survive the first query.
-            # A different UF graph, schedule or route might agree, disable
-            # a plan or trip a guard. Rule out all three possibilities.
-            agreement = MismatchBranch("agreement_on_candidate", smt.and_(
-                _input_constraints(problem, candidate.values), smt.or_(guard, blocker),
-            ))
-            check = _query_obligation(replace(problem, semantic_mismatch=agreement), solver, (), budget, agreement)
-            if check.status == "unsat":
-                return replace(candidate, phase="disjoint_outcomes" if binary64 else "function_independent")
-            if check.status != "sat":
-                return None
-        if attempt or budget.remaining_ms() == 0:
-            break
+            return
+        yield candidate
         change = problem.script.alternate_literal_comparison(mismatch.predicate, candidate.values)
-        if change == smt.FALSE:
+        if change != smt.FALSE:
+            candidate = find_input(MismatchBranch("alternate_input", smt.and_(search.predicate, change)))
+            if candidate.status == "sat":
+                yield candidate
+
+    for candidate in candidates():
+        if _text_witness_error(problem, candidate.values):
+            continue
+        # Only the database and parameters survive the first query.
+        # A different UF graph, schedule or route might agree, disable
+        # a plan or trip a guard. Rule out all three possibilities.
+        agreement = MismatchBranch("agreement_on_candidate", smt.and_(
+            _input_constraints(problem, candidate.values), smt.or_(guard, blocker),
+        ))
+        check = _query_obligation(replace(problem, semantic_mismatch=agreement), solver, (), budget, agreement)
+        if check.status == "unsat":
+            return replace(candidate, phase="disjoint_outcomes" if binary64 else "function_independent")
+        if check.status != "sat":
             break
-        search = MismatchBranch("alternate_input", smt.and_(search.predicate, change))
     return None
 
 
@@ -1475,7 +1519,8 @@ def query_solver(
         )
         if exactness.status == "sat":
             in_domain_method = None
-            if problem.can_check_disjointness:
+            if problem.can_check_disjointness or (problem.abstract_text and any(
+                    b.name == "text_result_size" for b in problem.soundness_exclusions)):
                 witness = _function_independent_witness(problem, solver, requested, budget)
                 if witness is not None:
                     return witness
