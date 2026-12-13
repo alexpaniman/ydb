@@ -18,6 +18,43 @@ def literals(source):
     return [s.strip() for s in re.findall(r'R"\((.*?)\)"', source, re.S)]
 
 
+def _literal_concat(expression, definitions):
+    """Resolve C++ strings and named literals joined by +. Reject other code."""
+    term = r'"[^"\\]*"|\w+'
+    if not re.fullmatch(rf'(?:{term})(?:\s*\+\s*(?:{term}))*', expression):
+        raise ValueError(f"unsupported query construction: {expression}")
+    parts = []
+    for token in re.findall(term, expression):
+        if token.startswith('"'):
+            parts.append(token[1:-1])
+        elif token in definitions:
+            parts.append(definitions[token])
+        else:
+            raise ValueError(f"unknown SQL fragment: {token}")
+    return "".join(parts)
+
+
+def set_operation_examples(source):
+    """Expand only the literal concatenations in the successful check() calls."""
+    body = section(source, "Y_UNIT_TEST(ByNameAlignmentAndNullEqualSets)", "Y_UNIT_TEST(ReplaceAliasKeeps")
+    table = literals(body)[0]
+    if not table.startswith("CREATE TABLE `/Root/SetValues`") or not table.endswith(");"):
+        raise ValueError("unexpected set operation fixture DDL")
+    definitions = dict(re.findall(r'const TString (\w+) = "([^"\\]*)";', body))
+    queries = []
+    for arg in re.findall(r'check\((.*?),\s*"\[', body, re.S):
+        if arg.startswith('R"(') and arg.endswith(')"'):
+            sql, = literals(arg)
+        else:
+            sql = _literal_concat(arg, definitions)
+        if not sql.startswith("SELECT ") or not sql.endswith(";"):
+            raise ValueError("unexpected set operation query")
+        queries.append("PRAGMA YqlSelect = 'force';\n" + sql)
+    if not queries or len(queries) != body.count("check("):
+        raise ValueError("not all successful set operation checks were extracted")
+    return table[:-1] + " WITH (Store = Column);", queries
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -37,6 +74,12 @@ def prepare(directory, suite="subqueries"):
             raise ValueError(f"no SQL fixtures for {suite}")
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if suite == "sets":
+        path = RBO / "kqp_rbo_set_operations_ut.cpp"
+        table, examples = set_operation_examples(path.read_text())
+        add("SetOperations", path, examples)
+        return finish([table])
 
     if suite == "grouped-distinct":
         path = RBO / "kqp_rbo_grouped_distinct_ut.cpp"
@@ -146,6 +189,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "windows", "joins", "functions",
-                                            "grouped-distinct"), default="subqueries")
+                                            "grouped-distinct", "sets"), default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

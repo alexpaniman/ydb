@@ -26,11 +26,12 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The rerun at `a44f45fc896` reproduced every verdict from the four suites
+The rerun at `57e823aaa8b` reproduced every verdict from the four suites
 below, the 2,304 generated comparisons at both bounds and all 4,302 frozen
-v1 checks. It also reproduced all 2,082 [window verdicts](#window-rewrites).
-The windows and [grouped DISTINCT](#grouped-distinct) suites are tracked
-separately so the existing denominators stay fixed.
+v1 checks. It also reproduced all 2,082 [window](#window-rewrites) and
+538 [grouped DISTINCT](#grouped-distinct) verdicts. These suites and
+[set operations](#set-operations) have separate totals so the existing
+denominators stay fixed.
 
 The [standalone program](README.md#check-a-captured-rule-change) built at
 `65e11987419` reproduced the JSON verdicts for all 886 frozen two-row
@@ -238,6 +239,33 @@ verdicts matched field by field, including the examples and witnesses.
 This covers 4,302 release records, 3,343 adjacent comparisons at two
 bounds and 2,304 generated pairs at two bounds. The extra assumption
 checks and mutation runs also matched.
+
+### Set operations
+
+The [set operations workflow](offline/README.md#check-set-operations)
+covered all 19 successful queries in `ByNameAlignmentAndNullEqualSets`.
+All reached new RBO on column storage. Exporter `64756bfd1d63` captured
+265 adjacent comparisons with no gaps. Five queries had errors in the
+older semantic exporter. The native archives for both sides were complete.
+Verifier `57e823aaa8b` used Z3 4.16.0 and a 45-second solver budget
+for each adjacent comparison. Its source SHA-256 was
+`2c16d406d12e026ed80d6024342342ff7f9f90ff46d9a7a8fe2667cc8ddd9b47`.
+
+| Rows per table | Logical proofs | Changed logical proofs | Later proofs | Initial to Final |
+|---|---:|---:|---:|---:|
+| 2 | 137 / 137 | 26 / 26 | 128 / 128 | 19 / 19 |
+| 10¹⁸ | 137 / 137 | 26 / 26 | 128 / 128 | 19 / 19 |
+
+Inputs 03, 04, 08, 09, 15 and 16 use packed keys during join planning.
+Input 08 checks whether duplicate Decimal NaNs intersect. The
+[packing contract](TRUSTED_CORE.md#stablepickle-equality) preserves
+their shared code. Only one row can reach the output of the final count.
+
+The packaged verifier and the source command agreed on all 38 endpoint
+verdicts. At two rows the explicit SMT model confirmed all 19 endpoints
+and all 26 intermediate checks that gained a logical bag proof. Six
+had previously stopped at CBO and 20 had relied on identical archives.
+The mutation run detected 13 changes and found two equivalent mutations.
 
 ### Grouped DISTINCT
 

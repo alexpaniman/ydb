@@ -70,6 +70,29 @@ reliable before-plan. It appears in `import.json` as a capture gap. Import
 exits 1 for gaps and retains valid comparisons. Exit 2 indicates a failed import.
 Queries that never produce a plan do not count as proofs.
 
+### Check set operations
+
+Use `sets` as the suite in the preparation loop. It extracts the 19
+successful checks in
+[`ByNameAlignmentAndNullEqualSets`](../../../../ut/rbo/kqp_rbo_set_operations_ut.cpp).
+The queries keep the fixture's `YqlSelect` pragma. The table uses column
+storage and its rows are symbolic. The comparisons exercise aliases,
+missing columns, numeric casts, NULLs and packed Decimal NaNs.
+
+```bash
+python3 -m offline sweep "$corpora/sets" --solver "$solver" \
+  --rows 2 --output "$work/sets-two" --workers 8
+```
+
+For a direct SMT check of the CBO decision on NaN keys, use the
+standalone verifier built in the [quick start](../README.md#check-a-captured-rule-change).
+
+```bash
+pair="$corpora/sets/cases/sets.SetOperations-08.sql.r0.e011"
+"$v/bin/kqp_rbo_verify" --native "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --solver "$solver" --rows 2 --explicit-rows
+```
+
 ### Check grouped DISTINCT
 
 Use `grouped-distinct` as the suite in the preparation loop. It extracts
