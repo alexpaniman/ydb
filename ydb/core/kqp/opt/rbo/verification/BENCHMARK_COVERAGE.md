@@ -26,9 +26,9 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `f70ae7a0a50` reproduced all 886 frozen two-row
+The standalone binary at `4b60eea1bb3` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 111.25 seconds alongside other suites. Of the 886
+It took 191.24 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns. All 141 now have at least one
@@ -40,28 +40,40 @@ filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
-and 2,304 generated checks at two rows gives 13,302 verdicts. Every verdict
-field matched `8a944a266c7`. The [function checks](#checking-witnesses-across-function-interpretations)
+and 2,304 generated checks at two rows gives 13,302 verdicts. All statuses,
+proof methods and witnesses matched `f70ae7a0a50`. Only [Decorrelation 66
+event 2](#checking-direct-scalar-comparisons) changed its reason and guard
+label at both bounds. All other fields matched.
+The [function checks](#checking-witnesses-across-function-interpretations)
 also tested deliberately broken plans and cases where the calls can mask
 a difference. A [separate Decimal AVG check](#explicit-decimal-averages)
 measures solver performance on the original plans.
 
-All 1,902 tests across 74 modules passed with Z3 enabled and no skips.
+All 1,908 tests across 74 modules passed with Z3 enabled and no skips.
 The [test runner](README.md#develop-from-exports) used 16 groups with
 distinct CPUs. At `8a944a266c7` a split Decimal AVG test had returned
 `UNKNOWN` once during overlapping runs. The [split AVG comparison](#split-decimal-avg-and-small-counterexamples)
 below measures the change on the original test plans at seven bounds.
 
-For a timing comparison we assigned each frozen case to one of 36 CPUs,
+For timing comparisons we assigned each frozen case to one of 36 CPUs,
 ran both standalone binaries on that CPU and alternated which went first.
-All 886 JSON verdicts matched on both binaries. Total CPU time changed
-by less than 0.1%. The speedup for split Decimal AVG applies to the
-explicit row test. All 878 proofs in this frozen run use structural rules.
+All 886 JSON verdicts matched on both binaries. The speedup for split
+Decimal AVG applies to the explicit row test. All 878 proofs in this
+frozen run use structural rules.
 
 | Revision | Median CPU seconds | 95th percentile | Total CPU seconds |
 |---|---:|---:|---:|
 | `8a944a266c7` | 1.125 | 3.462 | 1,292.61 |
 | `f70ae7a0a50` | 1.109 | 3.533 | 1,291.52 |
+
+In a separate paired run of the same 886 captures, the new scalar rule
+changed total CPU time by +0.56%. The medians agreed to three decimal
+places. Compare the revisions within each run because machine load varied.
+
+| Revision | Median CPU seconds | 95th percentile | Total CPU seconds |
+|---|---:|---:|---:|
+| `f70ae7a0a50` | 1.238 | 3.751 | 1,421.08 |
+| `4b60eea1bb3` | 1.238 | 3.842 | 1,429.04 |
 
 Of the 257 `UNKNOWN` results across all suites, 255 have replayable
 restricted proofs and two JsonValueDistinct 01 results have a
@@ -125,7 +137,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`4aa54b4906be91643c8fb5f2b1e5062da76e247aabfe0df2d3851b668a13cd18`.
+`6e2216691a7c67d08d2ee1b0942256a0d89760a7df1bde61702b06961a86a573`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -230,6 +242,41 @@ and consumer timing. Reversing the inequality gave a counterexample
 in all six checks. Event 2 still changes where the scalar is checked.
 The [structural proofs](TRUSTED_CORE.md#review-a-logical-proof) reason
 about whole operators without constructing 10¹⁸ rows.
+
+### Checking direct scalar comparisons
+
+Decorrelation 66 event 2 compares a required value from `t1` with
+a scalar from `t2`. Both sides must report an error for two lookup
+rows when a probe reaches the comparison. With no probes a checked
+producer might still fail. The [global scalar rule](rbo_verifier/global_scalar.py)
+retains this case as `unprobed_group`.
+
+We inserted duplicate elimination just before COUNT/MIN in a copy of
+the second plan. The 56 checks used two and three rows, both argument
+orders, ordinary and explicit evaluation and the original ORDER BY.
+All 16 counterexamples to the altered plan had a nonempty `t1` and at
+least two `t2` rows with the same `c`. With at most one lookup row, all
+16 comparisons proved. The eight checks of the original rewrite and
+16 checks of the altered plan with no probes remained inconclusive.
+This deliberate change is separate from the optimizer findings.
+
+Run the [independent finite check](native_adapter/tests/check_global_scalar.py)
+from the verification directory with `RBO_Z3` set to the solver executable.
+
+```bash
+python3 -m native_adapter.tests.check_global_scalar
+```
+
+Each input table has ten possible bags of up to two integers from
+−1 through 1. The check enumerates all 100 combinations for each of
+1,440 plan pairs, including changed predicates and duplicate elimination.
+Python computes both error timings and successful rows, including a full
+sort or its first row. Both ordinary and explicit SMT checks agreed with
+312 proofs, 840 counterexamples and 288 inconclusive results. Each
+counterexample also had to reproduce a mismatch under both timings on
+the reported database.
+
+### Remaining logical inputs
 
 | Open logical inputs at 10¹⁸ rows | Event ordinals | What remains to check |
 |---|---|---|
