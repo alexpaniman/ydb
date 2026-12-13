@@ -315,6 +315,39 @@ def joined_scalar_examples():
             yield f"{prefix}id AS k, ({union}) AS v FROM {rhs} WHERE {gate};"
 
 
+def text_size_cases():
+    """Vary the byte check independently of the two-byte separator in the output."""
+    for coalesce in (False, True):
+        x, y = (f"COALESCE({v}, '')" if coalesce else v for v in ("a.x", "a.y"))
+        left, right = f"LENGTH({x})", f"LENGTH({y})"
+        pair = f"{left} + {right}"
+        wide = f"CAST({left} AS Uint64) + CAST({right} AS Uint64)"
+        for cond in (
+            f"{pair} <= 4294967293u",
+            f"{pair} <= 4294967294u",
+            f"{left} + {left} <= 4294967293u",
+            f"{left} + {left} <= 4294967292u",
+            f"{left} + LENGTH(a.z) <= 4294967293u",
+            f"{pair} + 2u <= 4294967295u",
+            f"{wide} + 2ul <= 4294967295ul",
+            f"{wide} + 3ul < 4294967297ul",
+            f"4294967294ul > {right} + {left}",
+            f"{pair} < 4294967294u OR {left} <= 10u",
+            f"{pair} < 4294967294u OR a.id = 7l",
+            f"{pair} <= 4294967293u AND a.id != 7l",
+            f"{pair} + 1u <= 4294967294u",
+            f"{left} + 2u + {right} <= 4294967295u",
+            f"{left} + 1u + {right} <= 4294967294u",
+            f"{left} + 1u + {right} <= 4294967295u",
+            f"{left} + {right} + {right} <= 4294967293u",
+            f"{left} + CAST({right} AS Uint64) + {right} <= 4294967293ul",
+        ):
+            yield ("PRAGMA YqlSelect = 'force';\n"
+                   "SELECT a.id AS k, COALESCE(a.x, '') || ', ' || COALESCE(a.y, '') AS v\n"
+                   "FROM `/Root/names` AS a CROSS JOIN `/Root/keys` AS b\n"
+                   f"WHERE a.id = b.id AND ({cond}) ORDER BY k LIMIT 5;")
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -334,6 +367,13 @@ def prepare(directory, suite="subqueries"):
             raise ValueError(f"no SQL fixtures for {suite}")
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if suite == "text-sizes":
+        add("GeneratedBytes", None, text_size_cases())
+        return finish(["CREATE TABLE `/Root/names` (id Int64 NOT NULL, x Utf8, y Utf8, z Utf8, PRIMARY KEY (id)) "
+                       "PARTITION BY HASH(id) WITH (STORE=COLUMN);",
+                       "CREATE TABLE `/Root/keys` (id Int64 NOT NULL, PRIMARY KEY (id)) "
+                       "PARTITION BY HASH(id) WITH (STORE=COLUMN);"])
 
     if suite in ("global-scalars", "filtered-scalars", "distinct-scalars", "joined-scalars"):
         if suite == "global-scalars":
@@ -542,7 +582,7 @@ if __name__ == "__main__":
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
-                                            "decimal-boundaries", "integer-averages"),
+                                            "decimal-boundaries", "integer-averages", "text-sizes"),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

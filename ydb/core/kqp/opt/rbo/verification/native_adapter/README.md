@@ -653,6 +653,14 @@ row bound. Raising the cutoff by one leaves an open case. The two longest
 column-store names and the two-byte separator exceed the native unsigned
 32-bit string limit by one byte.
 
+For a plan that already filters on the combined length,
+`LENGTH(x) + LENGTH(y) <= 4294967293u` leaves room for the two-byte
+separator. The two stored lengths fit together in `Uint32`. Adding
+`2u` *inside* the comparison against `4294967295u` can wrap to zero.
+Widening to `Uint64` before that addition preserves the sum. The
+[generated checks](../BENCHMARK_COVERAGE.md#combined-byte-limits)
+cover these cases. Original Q84 has no such length filter.
+
 ### Checking a large physical plan
 
 Start with the complete Final capture. The checker pairs results by
