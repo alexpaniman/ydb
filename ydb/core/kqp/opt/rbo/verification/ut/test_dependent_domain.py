@@ -147,10 +147,11 @@ class DependentDomainTest(unittest.TestCase):
 
     def test_domain_proof_without_an_explicit_order(self):
         before, after = pair()
-        problem = build_transformation_pair_problem(
-            before, after, LARGE, observation_snapshot=before, structural_only=True,
-        )
-        self.assertEqual((problem.proof_method, problem.observation_kind), ("logical_domain_congruence", "bag"))
+        for left, right in ((before, after), (after, before)):
+            problem = build_transformation_pair_problem(
+                left, right, LARGE, observation_snapshot=before, structural_only=True,
+            )
+            self.assertEqual((problem.proof_method, problem.observation_kind), ("logical_domain_congruence", "bag"))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_duplicates_nulls_and_composite_keys(self):
@@ -168,6 +169,9 @@ class DependentDomainTest(unittest.TestCase):
             with self.subTest(change=change):
                 before, after = pair(**change)
                 self.assertFalse(certificate(before, after))
+                self.assertIsNone(build_transformation_pair_problem(
+                    after, before, LARGE, observation_snapshot=before, structural_only=True,
+                ))
                 self.assertEqual(explicit(before, after), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")

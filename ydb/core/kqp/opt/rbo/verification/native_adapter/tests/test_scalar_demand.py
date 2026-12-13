@@ -96,17 +96,15 @@ class ScalarTimingTests(unittest.TestCase):
 
     def test_move_comparison_into_product_of_probe_and_global_scalar(self):
         before, after = self.joined_pair()
-        problem = verify.build_transformation_pair_problem(before, after, 10**18, observation_snapshot=before)
-        self.assertEqual(problem.proof_method, "logical_checked_filter_congruence")
-        self.assertFalse(problem.soundness_exclusions)
-        self.assertEqual(verify.solve(problem, "unused", 10**18).status, "VERIFIED_BOUNDED")
-        for timing in ("producer", "consumer"):
-            result = self.check(before, after, timing, 10**18)
-            self.assertEqual(result["proof_method"], "logical_checked_filter_congruence")
-            self.assertEqual(result["status"], "VERIFIED_BOUNDED_CONDITIONAL")
-            # The reverse direction still uses the separate timing proof.
-            reverse = self.check(after, before, timing, 10**18)
-            self.assertEqual(reverse["proof_method"], "scalar_demand_congruence")
+        for left, right in ((before, after), (after, before)):
+            problem = verify.build_transformation_pair_problem(left, right, 10**18, observation_snapshot=before)
+            self.assertEqual(problem.proof_method, "logical_checked_filter_congruence")
+            self.assertFalse(problem.soundness_exclusions)
+            self.assertEqual(verify.solve(problem, "unused", 10**18).status, "VERIFIED_BOUNDED")
+            for timing in ("producer", "consumer"):
+                result = self.check(left, right, timing, 10**18)
+                self.assertEqual(result["proof_method"], "logical_checked_filter_congruence")
+                self.assertEqual(result["status"], "VERIFIED_BOUNDED_CONDITIONAL")
 
     def test_checked_comparison_needs_private_uses_and_the_same_predicate(self):
         before, after = self.joined_pair()
@@ -140,6 +138,10 @@ class ScalarTimingTests(unittest.TestCase):
         *prefix, join = after.plan.nodes
         wrong = replace(join, predicate=replace(join.predicate, kind="gt"))
         changed = replace(after, plan=replace(after.plan, nodes=(*prefix, wrong)))
+        for left, right in ((before, changed), (changed, before)):
+            problem = verify.build_transformation_pair_problem(left, right, 2, 5000, observation_snapshot=before)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(verify.solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
         for timing in ("consumer", "producer"):
             for candidate, different in ((after, False), (changed, True)):
                 plans = {"before": ValidatedPlan(before), "after": ValidatedPlan(candidate)}
@@ -315,9 +317,13 @@ class ScalarTimingTests(unittest.TestCase):
         from rbo_verifier import guard_probe
 
         _, checked = pair()
-        before, after = membership(checked, "first"), membership(checked, "conjunct")
+        # A leading IN and its semijoin now match in either direction.
+        # Putting the semijoin last still leaves a real demand question.
+        before, after = membership(checked, "first"), membership(checked, "last")
         problem = verify.build_transformation_pair_problem(before, after, 2, observation_snapshot=before)
-        report = guard_probe.check(guard_probe.at_bound(problem, 2), SOLVER, 2, 5000)
+        probe = guard_probe.at_bound(problem, 2)
+        self.assertIsNotNone(probe)
+        report = guard_probe.check(probe, SOLVER, 2, 5000)
         self.assertEqual(report["status"], "UNKNOWN")
         self.assertCountEqual(report["guard_example"]["failed_guards"], [
             {"side": side, "node": "checked", "condition": "producer_count"} for side in ("before", "after")
@@ -340,6 +346,22 @@ class ScalarTimingTests(unittest.TestCase):
         for changed in (sorted_prefix(after, False), sorted_prefix(after, limit=2)):
             with self.assertRaisesRegex(ValueError, "matching terminal"):
                 self.check(left, changed, "consumer")
+
+        # Matching the filter on the right must still respect the anchor
+        # and both terminal slices supplied by the caller.
+        filtered, joined = self.joined_pair()
+        anchor = sorted_prefix(filtered)
+
+        def reverse(left, right=anchor):
+            return verify.build_transformation_pair_problem(
+                left, right, 2, observation_snapshot=anchor, structural_only=True,
+            )
+
+        proof = reverse(sorted_prefix(joined))
+        self.assertEqual((proof.proof_method, proof.observation_kind), ("logical_checked_filter_congruence", "sequence"))
+        self.assertIsNone(reverse(sorted_prefix(joined, False)))
+        self.assertIsNone(reverse(sorted_prefix(joined, limit=2)))
+        self.assertIsNone(reverse(joined, filtered))
 
 
 class ScalarDemandTests(unittest.TestCase):
@@ -504,7 +526,13 @@ class ScalarDemandTests(unittest.TestCase):
     def test_leading_membership_matches_semijoin_but_swapping_tests_changes_demand(self):
         _, checked = pair()
         first = membership(checked, "first")
-        control = search(membership(checked, "conjunct"), first)
+        conjunct = membership(checked, "conjunct")
+        for left, right in ((first, conjunct), (conjunct, first)):
+            problem = verify.build_transformation_pair_problem(
+                left, right, 2, observation_snapshot=conjunct, structural_only=True,
+            )
+            self.assertEqual(problem.proof_method, "logical_checked_filter_congruence")
+        control = search(conjunct, first)
         self.assertEqual(control["status"], "NO_CANDIDATE")
         self.assertEqual(control["attempts"][-1]["search"], "full")
         result = search(first, membership(checked, "last"))
