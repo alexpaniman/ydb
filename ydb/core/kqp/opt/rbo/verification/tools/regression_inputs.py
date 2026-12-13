@@ -38,6 +38,34 @@ def prepare(directory, suite="subqueries"):
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
+    if suite == "grouped-distinct":
+        path = RBO / "kqp_rbo_grouped_distinct_ut.cpp"
+        source = path.read_text()
+        table, *examples = literals(source)
+        if not table.startswith("CREATE TABLE `/Root/GroupedDistinct`") or not table.endswith(");"):
+            raise ValueError("unexpected grouped DISTINCT fixture DDL")
+        # Two tests prepend SELECT with and without DISTINCT to a raw
+        # expression. A third assembles three ORDER BY variants.
+        queries_sql = []
+        for example in examples:
+            if example.startswith("CAST("):
+                queries_sql.extend("SELECT " + modifier + example for modifier in ("", "DISTINCT "))
+            elif example.startswith(("SELECT ", "PRAGMA ")):
+                queries_sql.append(example)
+            else:
+                raise ValueError("unexpected grouped DISTINCT query")
+        ordered = section(source, "Y_UNIT_TEST(GroupedDistinctSortBindsSelectedAliasesAndExpressions)",
+                          "fixture.CheckInt64Sequence(sql,")
+        choices = re.findall(r'"([^"]+)"', section(ordered, "order : {", "}"))
+        prefix = "".join(re.findall(r'"([^"]+)"', section(ordered, "TStringBuilder()", "<< order")))
+        if not choices or not prefix.startswith("SELECT DISTINCT ") or '<< order << " DESC;"' not in ordered:
+            raise ValueError("unexpected grouped DISTINCT sort fixture")
+        queries_sql.extend(prefix + item + " DESC;" for item in choices)
+        # Empty and populated executions share a single symbolic input.
+        add("GroupedDistinct", path, ("PRAGMA YqlSelect = 'force';\n" + re.sub(r"\n +", "\n", sql)
+                                      for sql in queries_sql))
+        return finish([table[:-1] + " WITH (Store = Column);"])
+
     if suite == "windows":
         path = RBO / "aggregation/kqp_rbo_yql_aggregation_ut.cpp"
         body = section(path.read_text(), "void RunWindowFunctionsTest(", "const THashSet<TString> WindowQueriesNotLoweredYet")
@@ -117,6 +145,7 @@ def prepare(directory, suite="subqueries"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--suite", choices=("subqueries", "aggregation", "windows", "joins", "functions"), default="subqueries")
+    parser.add_argument("--suite", choices=("subqueries", "aggregation", "windows", "joins", "functions",
+                                            "grouped-distinct"), default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)
