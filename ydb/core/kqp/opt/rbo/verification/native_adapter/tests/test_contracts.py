@@ -217,6 +217,21 @@ class ContractTest(unittest.TestCase):
         initial["catalog"] = raw["catalog"]
         problem = build_problem(parse_snapshot(lower(initial)), final, 2, 5000)
         self.assertEqual(solve(problem, fixtures.SOLVER, 2, 5000).status, "UNKNOWN")
+        # A true storage predicate with hidden scan fields still admits
+        # each document. Keep both function identities in the explanation.
+        a, b = self.root / "initial.json", self.root / "final.json"
+        a.write_text(json.dumps(initial))
+        b.write_text(json.dumps(raw))
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            main(["verify-endpoint", str(a), str(b), "--rows", str(10**18), "--solver", fixtures.SOLVER])
+        report = json.loads(out.getvalue() or err.getvalue())
+        self.assertEqual(report["status"], "UNKNOWN", report)
+        self.assertEqual(report["solver_row_bound"], 1)
+        condition = report["equivalence_condition"]
+        self.assertEqual(condition["column"], "k")
+        self.assertTrue(condition["before"].endswith("JsonValue.NullOnEmptyOrError"))
+        self.assertTrue(condition["after"].endswith("KqpOlapJsonValue"))
+        self.assertEqual(condition["literal_arguments"], [{"type": "Utf8", "value": "$.item"}])
         scan["pushed_limit"] = {"kind": "literal", "type": "Uint64", "value": 1}
         with self.assertRaisesRegex(AdapterError, "unrestricted read"):
             lower(raw)

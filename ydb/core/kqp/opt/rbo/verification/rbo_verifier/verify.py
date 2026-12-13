@@ -143,6 +143,7 @@ class Problem:
     list_parameters: Mapping[str, ListParameter] = field(default_factory=dict)
     sufficient_proofs: tuple[ScheduleProof, ...] = ()
     compared_terminal_inputs: bool = False
+    equivalence_condition: Mapping[str, Any] | None = None
 
     @property
     def uses_structural_reduction(self) -> bool:
@@ -994,10 +995,19 @@ def _build_problem(
         if structural_only:
             return None
         database_bound = row_bound
-        if (logical is not None and terminals is None and observed_order is not True
-                and (row_bound if isinstance(row_bound, int) else row_bound.default) > 1):
-            shape = bag_shape(before)
-            if shape is not None and shape == bag_shape(after):
+        folded = None
+        if (row_bound if isinstance(row_bound, int) else row_bound.default) > 1:
+            lift = False
+            if logical is not None and terminals is None and observed_order is not True:
+                shape = bag_shape(before)
+                lift = shape is not None and shape == bag_shape(after)
+            elif allow_physical_congruence and no_observers and certificate is None and observed_order is not True:
+                # With no explicit observation, the Initial determines
+                # ordering. An admitted scan/map/filter bag has no order.
+                from .physical_congruence import single_row_endpoint
+                folded = single_row_endpoint(before_validated, after_validated, row_bound)
+                lift = folded is not None
+            if lift:
                 # The input restrictions hold on every singleton subset.
                 # The same optional DISTINCT and TAKE preserve equality and
                 # cannot mask a difference on a singleton.
@@ -1076,6 +1086,9 @@ def _build_problem(
         sequence = observed_order or (terminals is not None and original_observed_order is not False)
         return replace(problem, observation_kind="sequence" if sequence else "bag",
                        proof_method=proof_method, compared_terminal_inputs=terminals is not None)
+    if folded is not None:
+        from .row_lifting import function_condition
+        return replace(problem, proof_method=proof_method, equivalence_condition=function_condition(before, folded))
     return problem
 
 

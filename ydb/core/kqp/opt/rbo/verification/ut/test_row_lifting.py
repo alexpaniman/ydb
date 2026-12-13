@@ -5,10 +5,10 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Limit, Plan, Project, Projection,
-    Scan, ScanColumn, Snapshot, Table,
+    Scan, ScanColumn, Snapshot, Stage, StageEdge, StageGraph, StageOutput, Table,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_lifting import bag_shape
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, solve
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_problem, build_transformation_pair_problem, solve
 from .test_join import SOLVER
 
 
@@ -47,6 +47,31 @@ def plan(steps, *, kind="gt", value=10, pushed=False):
     return Snapshot((table,), Plan(tuple(nodes), "out", ("result",), ()), unordered_result=True)
 
 
+def staged_distinct(*, threshold=11, mapped=False, local=2, global_limit=2):
+    """Filter at the scan, merge local DISTINCT sets, then gather a prefix."""
+    source = plan(("distinct", global_limit), kind="gte", value=threshold, pushed=True)
+    scan, group, take, out = source.plan.nodes
+    scan = replace(scan, storage="column")
+    trait, = group.aggregates
+    partial = replace(group, id="partial", phase="intermediate",
+                      aggregates=(replace(trait, output="key"),))
+    final = replace(group, input=partial.id, keys=("key",), phase="final",
+                    aggregates=(replace(trait, input="key"),))
+    prefix = replace(take, id="local", count=count(local), phase="final")
+    take = replace(take, input=prefix.id, phase="final")
+    stages = (
+        Stage("src", (scan.id, partial.id), (), (StageOutput(0, partial.id),), "column"),
+        Stage("keys", (final.id, prefix.id), (partial.id,), (StageOutput(0, prefix.id),), None),
+        Stage("out", (take.id, out.id), (prefix.id,), (StageOutput(0, out.id),), None),
+    )
+    partition = StageEdge("group", "src", "keys", 0, 0, 0, "hash_shuffle", ("key",), "HashV2")
+    if mapped:
+        partition = replace(partition, kind="map", keys=(), hash_function=None)
+    gather = StageEdge("cap", "keys", "out", 0, 0, 0, "union_all", parallel=False)
+    return replace(source, plan=replace(source.plan, nodes=(scan, partial, final, prefix, take, out)),
+                   stage_graph=StageGraph("out", stages, (partition, gather)))
+
+
 @unittest.skipUnless(SOLVER, "requires Z3")
 class RowLiftingTest(unittest.TestCase):
     def compare(self, a, b, bound, *, explicit=False):
@@ -74,6 +99,32 @@ class RowLiftingTest(unittest.TestCase):
                         problem, direct = self.compare(left, right, cap, explicit=True)
                         self.assertIsNone(problem.proof_method)
                         self.assertEqual(direct.status, expected)
+
+    def test_physical_singleton_compares_the_original_stage_routes(self):
+        before = plan(("filter", "distinct", 2))
+        for threshold, expected in ((11, "VERIFIED_BOUNDED"), (10, "COUNTEREXAMPLE")):
+            after = staged_distinct(threshold=threshold)
+            lifted = build_problem(before, after, 10**18, 5000, use_physical_congruence=True)
+            self.assertEqual(lifted.proof_method, "single_row_bag_smt")
+            self.assertEqual(len(lifted.witness["items"]), 1)
+            result = solve(lifted, SOLVER, 10**18, 5000)
+            self.assertEqual(result.status, expected)
+            if threshold == 10:
+                self.assertEqual([r["x"] for r in result.witness["items"]], [10])
+            full = build_problem(before, after, 2, 5000)
+            self.assertIsNone(full.proof_method)
+            self.assertEqual(solve(full, SOLVER, 2, 5000).status, expected)
+
+    def test_singleton_misses_bad_partitioning_and_small_limit(self):
+        before = plan(("filter", "distinct", 2))
+        for kw in (dict(mapped=True), dict(local=1), dict(global_limit=1)):
+            after = staged_distinct(**kw)
+            with self.subTest(**kw):
+                one = build_problem(before, after, 1, 5000)
+                self.assertEqual(solve(one, SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
+                two = build_problem(before, after, 2, 5000, use_physical_congruence=True)
+                self.assertIsNone(two.proof_method)
+                self.assertEqual(solve(two, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
 
     def test_caps_and_ranges_survive_the_reduction(self):
         a = plan(("filter", "distinct", 2))
