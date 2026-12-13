@@ -78,6 +78,40 @@ factored status predicates with directly enumerated successful tuples
 and errors under symbolic guards. The [SMT tests](ut/test_smt.py)
 check that the formula through `check-sat` stays byte-identical.
 
+### Checking a witness with abstract functions
+
+After ruling out model exclusions, a satisfying abstract mismatch gives a
+candidate input. The [verifier](rbo_verifier/verify.py) can confirm it
+without implementing the called function. It asks whether **any**
+interpretation allows the two plans to agree on that input. Only UNSAT
+establishes a `function_independent` counterexample.
+
+* Keep row presence, NULL flags, scalar parameters and non-NULL numeric
+  and Boolean inputs. Decimal values retain their scaled codes, including
+  the three non-finite codes. Absent rows and NULL payloads need no value.
+* Check the decoded strings against their input byte limits. Keep equality
+  and order among the input strings and all actual literals. An input may
+  move to a different rank when a function result moves across it. Fixing
+  its rank could leave no room for a valid result. The
+  [order constraints](rbo_verifier/smt.py) equate ties and compare adjacent
+  distinct values. Transitivity supplies every other comparison.
+* Use the negation of the original full mismatch for the agreement check.
+  Leave the functions free. Every actual execution on the decoded input
+  admits such a ranking by the [string order argument](rbo_verifier/string_order.py).
+  Other inputs can share this ranking, which can make confirmation harder.
+* If the first candidate cannot be confirmed, the verifier can ask for one
+  more that changes a direct input comparison with a literal. This search
+  skips quantifiers, limits its graph walk to 16,384 nodes and shares the
+  original solver deadline. The search constraint appears only in the
+  candidate query. Failure to find a witness never proves equivalence.
+
+The check excludes opaque input values, Double, lists, approximate
+arithmetic and requests for additional model probes. A certified buffered
+slot can fail on both sides and mask a sibling difference. When the
+[bundle comparison](rbo_verifier/bundle.py) skips a slot with a possible
+text-size error, a mismatch stays inconclusive even if it is independent
+of every function in the remaining slots.
+
 ### Cross-check a proof
 
 Use the [explicit row command](README.md#cross-check-a-structural-proof-with-z3)

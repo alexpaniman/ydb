@@ -26,9 +26,9 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `7fa1e036680` reproduced all 886 frozen two-row
+The standalone binary at `8a944a266c7` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 94.34 seconds alongside other suites. Of the 886
+It took 76.09 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns. All 141 now have at least one
@@ -41,9 +41,19 @@ All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
 and 2,304 generated checks at two rows gives 13,302 verdicts. Every verdict
-field matched `d3c0879ab37`. All 1,891 tests across 74 modules passed with
-Z3 enabled. A [separate Decimal AVG check](#explicit-decimal-averages)
+field matched `7fa1e036680`. The [function checks](#checking-witnesses-across-function-interpretations)
+also tested deliberately broken plans and cases where the calls can mask
+a difference. A [separate Decimal AVG check](#explicit-decimal-averages)
 measures solver performance on the original plans.
+
+All 1,897 tests across 74 modules passed with Z3 enabled and no skips.
+The [test runner](README.md#develop-from-exports) used 16 groups with
+distinct CPUs. During overlapping runs a split Decimal AVG test returned
+`UNKNOWN` once. It passed five isolated runs in 0.63–0.70 seconds at its
+original two-second deadline. Launching all groups with the same affinity
+mask put them all on CPU 0 and caused further failures. The passing run
+used the original deadlines throughout.
+
 Of the 257 `UNKNOWN` results across all suites, 255 have replayable
 restricted proofs and two JsonValueDistinct 01 results have a
 [conditional counterexample](#checking-json-storage-projections).
@@ -106,7 +116,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`1b8333da8547eacbf647d6ef90a9d0a22613320d510260c9cffb789f35ff42a6`.
+`b913934c9c9c0d19a79b12f5262ad68be534cfd892a2e1b669d2c950878ed5cb`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -485,6 +495,47 @@ These counts measure translation of the captured plans. They leave open
 the behavior of unfamiliar overloads, failure modes and new plan shapes.
 See the [pure UDF contract](native_adapter/README.md#check-a-new-pure-udf)
 before making assumptions about a new call.
+
+### Checking witnesses across function interpretations
+
+The [agreement check](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
+tries to rule out every interpretation under which the candidate input
+would give equal results. We tested this on the first captured event of
+each of the 44 generated digest queries. The changes below are synthetic.
+They test the verifier and make no claim about an optimizer rule.
+
+| Edit to the lowered plan | Comparisons | Result at two rows |
+|---|---:|---|
+| Remove a filter | 44 | 44 counterexamples |
+| Include the endpoint of a strict comparison | 22 | 22 counterexamples |
+| Negate a shared suffix test | 44 | 44 counterexamples |
+| Negate a suffix test with a different suffix | 44 | 44 unknowns |
+| Keep both tests the same | 44 | 44 proofs |
+
+For the last three groups, conjoin the original filter with
+`$text = "café" AND EndsWith($text, "é")`. On the other side keep the
+equality and replace the suffix test with its negation, with
+`NOT EndsWith($text, "a")`, or with itself. The different suffixes can
+return different answers. All 198 verdicts matched between the normal
+and explicit evaluators. All 110 witnesses replayed in fresh models with
+the input rows and scalar parameters bound.
+
+Separately, bypassing the Filter node in copies of the 44 native archives
+gave 44 counterexamples in each standalone mode. Directly checking the
+original bucket predicate on the witness rows confirmed all 88 differences.
+On the DISTINCT cases the original output was empty, so digest collisions
+could not conceal the added row.
+
+An exhaustive small check used all 256 truth tables on three bits. One
+bit was a Boolean parameter or the equality of a string parameter with
+a literal. The other two were arbitrary function answers on distinct
+arguments. For each of the 512 cases we enumerated all answers on both
+input classes. A valid witness must force the mismatch on one input class
+for all four answer pairs. The verifier returned 62 such witnesses and
+proved the two identically false mismatch predicates. The other 448 stayed
+inconclusive. With a single candidate the verifier missed nine string
+witnesses. The [smaller regression test](ut/test_verify.py) checks all
+16 truth tables with one arbitrary answer.
 
 ### Key ranges
 
@@ -886,9 +937,11 @@ Q14 used different witness rows. Binding each witness to the original
 plans reproduced the error before pushdown and success afterward.
 The new run retained every earlier proof. The 58 open comparisons include
 31 unresolved solver checks, 19 scalar cardinality exclusions, five
-abstract byte-string results and three construction timeouts. These
-are additional checks of the general SMT encoding. The default verdicts
-remained unchanged.
+abstract byte-string results and three construction timeouts. In the five
+TPC-DS Q85 cases, a follow-up check also identified binary64 scheduling
+and primitive abstraction. The model cannot attribute the mismatch to
+one of these sources. These additional checks exercise the general SMT
+encoding. The default verdicts remained unchanged.
 
 We repeated each of the ten changed comparisons twice, swapping the
 order of the binaries. The new binary proved all ten on both repeats.

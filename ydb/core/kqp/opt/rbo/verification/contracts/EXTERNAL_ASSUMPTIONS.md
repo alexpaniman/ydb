@@ -286,12 +286,13 @@ decoded literals lower exactly; the remaining applications use a shared typed
 function. Optional AutoMap stays in the captured lambda. SAT on an evaluated
 uninterpreted UDF supplies a candidate. For ordinary scalar inputs the
 verifier can confirm it by ruling out agreement under every interpretation
-of the functions. The second SMT query fixes row presence, null flags and
-present non-string values. It leaves string ranks and all functions free.
-The first model establishes feasibility and supplies the concrete strings.
-If agreement is possible or the check is inconclusive, the result stays
-UNKNOWN. The check excludes opaque storage inputs, parameters, abstract
-text operations and approximate numeric modes. See
+of the functions. This also applies to the shared byte-string functions.
+The [agreement check](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
+keeps scalar parameters, row presence, NULL flags, present non-string
+values and the relative order of input strings and literals. Function
+results are free. The first model supplies the concrete input strings.
+Opaque storage inputs, lists, passive Double inputs, approximate numeric
+modes and omitted buffered errors still preclude this confirmation. See
 `yql/essentials/udfs/common/digest/digest_udf.cpp`,
 `yql/essentials/udfs/common/string/string_udf.cpp` and `util/string/hex.cpp`.
 

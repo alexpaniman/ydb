@@ -424,6 +424,11 @@ mutation kind. Some edits preserve results under the captured constraints.
 
 The normal verifier and explicit bounded row model share the scalar encoder.
 The runner pins the first available witness to a fresh row model for replay.
+It binds scalar parameters from the same verdict, including NULLs and
+literal strings. Missing, extra or mistyped parameters invalidate replay.
+List parameters still require a separate replay model. A
+[`function_independent` witness](../native_adapter/README.md#read-a-function-independent-witness)
+must rule out agreement again with the same input and fresh function graphs.
 If the solver finds a difference but times out returning the rows, the runner
 can use the explicit check's witness. The report records `replay_source`.
 A missing witness on both checks or a failed replay leaves the difference
