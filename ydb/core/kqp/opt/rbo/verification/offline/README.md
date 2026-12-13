@@ -188,6 +188,18 @@ python3 -m native_adapter verify "$p/before.json" "$p/after.json" \
   --rows 1000000000000000000 --max-key-rows /Root/t1:b=2
 ```
 
+For the same pair a value bound permits much larger groups. The following
+check allows up to 8,589,934,593 rows per key. Every proper partial sum
+of `e` then has magnitude at most 2⁵³, so integer AVG can only round the
+common total in its last addition. Both restrictions appear in the verdict.
+
+```bash
+python3 -m native_adapter verify "$p/before.json" "$p/after.json" \
+  --observation "$p/observation.json" --solver "$solver" \
+  --rows 1000000000000000000 --integer-range /Root/t1.e=-1048576..1048576 \
+  --max-key-rows /Root/t1:b=8589934593
+```
+
 ### Recheck all captured events
 
 ```bash

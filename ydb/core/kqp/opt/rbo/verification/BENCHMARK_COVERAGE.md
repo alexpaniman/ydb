@@ -412,9 +412,8 @@ binary and source command agreed on all 46 endpoint verdicts.
 The [window workflow](offline/README.md#check-window-expansion) selects the
 81 SQL examples from `RunWindowFunctionsTest`. All 81 reached new RBO.
 The same native exporter as the [rule corpus](#offline-rule-coverage)
-captured all 1,041 adjacent events. The offline source digest at
-`3484f426da0` was
-`3ce6c3f9653306f1120a752d3aba3dc3da4411ea36b97786f74a29d0cb5356d7`.
+captured all 1,041 adjacent events. The offline source digest was
+`db81a7a2d21204fca26cb72e7a40aa9f05ec1465717613cd162a11d988f20f37`.
 These runs used Z3 4.16.0 and 45 seconds per solver check, with no added
 input assumptions.
 
@@ -422,7 +421,7 @@ input assumptions.
 |---|---:|---:|---:|---:|
 | Before window replay, 2 | 9 / 81 | 194 / 655 | 90 / 263 | 107 / 386 |
 | Current, 2 | 81 / 81 | 655 / 655 | 263 / 263 | 386 / 386 |
-| Current, 10¹⁸ | 71 / 81 | 645 / 655 | 253 / 263 | 374 / 386 |
+| Current, 10¹⁸ | 72 / 81 | 646 / 655 | 254 / 263 | 385 / 386 |
 
 At two rows, 442 logical proofs at `2f382db0368` replayed a common window pipeline and
 23 proved [whole-partition expansion](TRUSTED_CORE.md#whole-partition-expansion).
@@ -434,9 +433,10 @@ in 29 and 79 that exceeded the explicit row budget. An independent
 mutation pass changed storage, frame, join kind, NULL matching or DISTINCT.
 The verifier declined all 129 mutations.
 
-On this host the standalone binary checked all 1,041 comparisons in
-35 seconds at two rows and 35 seconds at 10¹⁸, with 18 workers. To measure
-the single-command cost, a separate serial run selected every 45th
+The standalone binary reproduced all 1,041 source verdicts at each bound
+with 18 workers. It took 45 seconds at two rows and 40 seconds at 10¹⁸
+while other checks ran on this host. To measure the single-command
+cost, an earlier serial run selected every 45th
 two-row receipt in sorted path order (24 pairs) and alternated which
 command ran first. Median wall time including startup and Z3 was
 0.515 seconds with `kqp_rbo_verify --native` and 0.671 seconds with
@@ -448,28 +448,37 @@ preserves the input order seen by one reduction when the other copy feeds
 only bag consumers. This resolves eight replication rewrites even though
 the preceding expansions still have arithmetic limits.
 
-The ten remaining logical gaps are whole-partition expansions. Integer
+The [grouped join check](rbo_verifier/grouped_join.py) proved 11 more
+later changes. These plans retained the entire reduction before the
+join. A further 164 mutations changed storage, DISTINCT, sort direction,
+NULL matching, join kind, routing or rank. The verifier declined 161 and
+reported incompatible schemas for three. In 75, both implementations of
+Interval SUM use Decimal(35,0) for the running total. They can return
+NULL on the same final cast even when that total exceeds the Interval
+domain. This brings the unconditional total to 1,031 of 1,041 at 10¹⁸.
+
+The nine remaining logical gaps are whole-partition expansions. Integer
 AVG can round differently in 03, 53, 58, 59, 72, 73 and 74. Decimal
-headroom limits 19 and 80. The constant Interval sum in 75 can overflow.
-Rechecking these pairs proved the expansions in 19 and 80 through 10¹³
-rows and the expansion in 75 through 4,291,747,199 rows.
-One additional row exceeded the respective arithmetic checks.
-The 12 later gaps concern the same AVG and Decimal restrictions.
-All 22 gaps at 10¹⁸ remain inconclusive without added assumptions.
+headroom limits 19 and 80. The remaining later gap is the pruning of
+unused scalar inputs to AVG in 74. Each comparison proved separately
+with the [conditions below](offline/README.md#check-window-expansion)
+at a requested table bound of 10¹⁸. Increasing each key limit, upper
+endpoint of `a` or Decimal cap by one prevented that proof. The bounds
+are sufficient conditions. Other inputs may also admit a proof.
 
-The following [conditional checks](offline/README.md#check-window-expansion)
-proved all 22 separately. Increasing each listed limit by one caused the
-verifier to decline the proof. These are sufficient conditions. A larger
-input needs a separate check.
-
-| Window inputs | Extra condition | Comparisons proved |
+| Window inputs | Extra condition on `/Root/t1` | Comparisons proved |
 |---|---|---:|
-| 03, 58, 59, 72, 73 | `--max-key-rows /Root/t1:b=2` | 11 |
-| 53 | `--max-key-rows /Root/t1:b,d=2` | 2 |
-| 19 | `--max-key-rows /Root/t1:b=10000000000000` | 3 |
-| 80 | `--max-key-rows /Root/t1:b,d=10000000000000` | 3 |
-| 74 | `--rows 2` for the whole table | 2 |
-| 75 | `--rows 4291747199` for the whole table | 1 |
+| 03, 58, 59 | `--integer-range /Root/t1.e=-1048576..1048576 --max-key-rows /Root/t1:b=8589934592` | 3 |
+| 53 | `--integer-range /Root/t1.e=-1048576..1048576 --max-key-rows /Root/t1:b,d=8589934592` | 1 |
+| 72 | `--integer-range /Root/t1.e=-1048576..1048576 --max-key-rows /Root/t1:b=8589934593` | 1 |
+| 73, 74 | `--integer-range /Root/t1.a=0..134217727` | 3 |
+| 19, 80 | `--max-decimal-abs-sum /Root/t1.f=99999999999999999999999999999999999` | 2 |
+
+The range on unique key `a` also limits the table to 134,217,728 rows.
+The Decimal cap applies to the sum of absolute scaled integer codes
+and requires finite values. Alternatively, limiting the relevant
+partitions to two rows for AVG or 10¹³ rows for Decimal still works.
+Both checks in 74 have one global partition.
 
 ### Later roots without an adjacent capture
 

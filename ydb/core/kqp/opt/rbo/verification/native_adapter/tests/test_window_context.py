@@ -520,7 +520,7 @@ class PartitionExpansionTest(unittest.TestCase):
                     with self.assertRaises(VerificationError):
                         build_transformation_pair_problem(left, right, 2, observation_snapshot=left.observation)
 
-    def test_integer_avg_requires_at_most_two_rows_even_when_hidden(self):
+    def test_unrestricted_integer_avg_can_round_even_when_hidden(self):
         raw, expanded = partition_pair(function="avg")
         for plan in (raw, expanded):
             plan["operators"][0]["fields"]["columns"][1]["id"] = "5"
@@ -532,17 +532,58 @@ class PartitionExpansionTest(unittest.TestCase):
             build_transformation_pair_problem(before, after, 3, **args)
 
     def test_decimal_and_interval_headroom_are_checked_before_discharge(self):
-        from rbo_verifier.window_proof import _check_reduction
+        from rbo_verifier.window_proof import _Partition, _check_reduction
 
-        for name, argument, signature, bound in (
-                ("sum", ("stored",), ("Decimal(22,9)", True), 10**13),
-                ("avg", ("stored",), ("Decimal(22,9)", True), 10**13),
-                ("sum", ("literal", "Interval", 1_000_000), ("Interval", False), 2),
+        table = program(decimal_pair("Decimal(22,3)")[0]).tables[0]
+        dtype = ("Decimal(22,3)", True)
+        for name, argument, signature, maximum in (
+                ("sum", ("stored", "x", dtype), dtype, 10**13),
+                ("avg", ("stored", "x", dtype), dtype, 10**13),
+                ("sum", ("literal", "Interval", 1_000_000), ("Interval", False), 10**29 - 1),
+                ("sum", ("literal", "Interval", -1_000_000), ("Interval", False), 10**29 - 1),
                 ("count", ("void",), ("Void", False), 2**64 - 1)):
-            with self.subTest(name=name, signature=signature):
-                _check_reduction(name, argument, signature, bound)
+            with self.subTest(name=name, argument=argument):
+                _check_reduction(name, argument, signature, _Partition(table, maximum, frozenset(), ()))
                 with self.assertRaises(ValueError):
-                    _check_reduction(name, argument, signature, 2**64)
+                    _check_reduction(name, argument, signature, _Partition(table, maximum + 1, frozenset(), ()))
+
+    def test_stored_limits_apply_to_the_exact_reduction_argument(self):
+        from rbo_verifier.bounds import resolve_table_bounds
+
+        for spec, success in (("x=0..4503599627370496", True), ("x=-4503599627370497..0", False),
+                              ("y=0..1", False)):
+            a, b = map(program, partition_pair(function="avg"))
+            domain = resolve_table_bounds(10**18, [], a.tables, [f"T.{spec}"], key_row_bounds=["T:y=3"])
+            with self.subTest(spec=spec):
+                if success:
+                    proof = build_transformation_pair_problem(a, b, domain, observation_snapshot=a.observation)
+                    self.assertEqual(proof.proof_method, "native_partition_expansion")
+                else:
+                    with self.assertRaisesRegex(VerificationError, "may round differently"):
+                        build_transformation_pair_problem(a, b, domain, observation_snapshot=a.observation)
+
+        a, b = map(program, decimal_pair("Decimal(22,3)"))
+        for cap in (10**35 - 1, 10**35):
+            domain = resolve_table_bounds(10**18, [], a.tables, decimal_abs_sums=[f"T.x={cap}"])
+            if cap < 10**35:
+                proof = build_transformation_pair_problem(a, b, domain, observation_snapshot=a.observation)
+                self.assertEqual(proof.proof_method, "native_partition_expansion")
+            else:
+                with self.assertRaisesRegex(VerificationError, "Decimal reduction may overflow"):
+                    build_transformation_pair_problem(a, b, domain, observation_snapshot=a.observation)
+
+    def test_avg_of_sums_counts_all_contributing_rows(self):
+        from rbo_verifier.bounds import resolve_table_bounds
+        from rbo_verifier.window_proof import _Partition, _check_reduction
+
+        table = program(partition_pair(function="avg")[0]).tables[0]
+        dtype = ("Int64", True)
+        sums = ((("stored", "x", dtype), dtype),)
+        domain = resolve_table_bounds(10**18, [], (table,), ["T.x=-1024..1024"],
+                                      key_row_bounds=[f"T:y={2**43}"])
+        _check_reduction("avg", ("sum", 0), dtype, _Partition(table, domain, frozenset({"y"}), sums))
+        with self.assertRaisesRegex(ValueError, "may round differently"):
+            _check_reduction("avg", ("sum", 0), dtype, _Partition(table, domain, frozenset(), sums))
 
 
 class WindowContextTest(unittest.TestCase):

@@ -1634,9 +1634,25 @@ always bypasses this proof.
   keys provide no bound. Explicit `--max-key-rows` includes the NULL
   group. A global reduction fixes no fields. COUNT must fit
   Uint64. Integer MIN, MAX and modular SUM are independent of visitation.
-  Integer AVG uses Double and needs at most two inputs here. Decimal
-  partial sums must fit the widened accumulator under any order.
-  For an Interval literal, bound the magnitude of every partial sum.
+  Integer AVG uses Double. Two inputs need only one addition. For larger
+  partitions the [integer bound](rbo_verifier/aggregate_stability.py)
+  checks the largest positive and negative sums over all proper subtrees,
+  taking account of the maximum multiplicity of each stored value.
+  Exact conversion and exact proper sums leave only the common final
+  addition to round. For AVG over grouped Int64 SUMs, the groups are
+  disjoint. The checker bounds the absolute contribution of all their
+  stored rows together by 2⁵³. This excludes both Int64 wrap and rounding.
+* Decimal partial sums must fit the widened accumulator under any order.
+  An explicit `--max-decimal-abs-sum` on a directly copied argument also
+  bounds every subset of its contributing rows, including after grouping.
+  The condition requires all present non-NULL inputs to be finite.
+* For an Interval literal, both
+  [window.yqls](../../../../../../yql/essentials/mount/lib/yql/window.yqls)
+  and [aggregate.yqls](../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
+  use `sum_traits_factory_opt`. They convert each value to microseconds in
+  Decimal(35,0) before addition. The checker bounds every partial sum in
+  this type. Only the common finalizer casts the total through Int64 to
+  Interval. A total outside either final domain gives NULL on both sides.
 
 The Decimal cross-check in [test_window_context.py](native_adapter/tests/test_window_context.py)
 also runs the two original plans through the explicit row interpreter.
