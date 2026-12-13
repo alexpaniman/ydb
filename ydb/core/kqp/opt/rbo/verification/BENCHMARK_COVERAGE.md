@@ -26,34 +26,32 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `9025219a8cd` reproduced all 886 frozen two-row
+The standalone binary at `5764cca1198` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 76.48 seconds alongside other suites. Of the 886
+It took 89.46 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
-The full 4,302-comparison replay gave 4,153 proofs, nine counterexample
-results and 140 unknowns. All 140 have at least one
+The full 4,302-comparison replay gave 4,153 proofs, 15 counterexample
+results and 134 unknowns. All 134 have at least one
 [replayable proof under explicit input limits](#replaying-the-open-comparisons).
-The same three counterexamples appear at three bounds.
+The three stage counterexamples appear at three bounds. The six other
+results cover the [physical endpoints](#physical-endpoint-results) of
+the same three queries at two bounds.
 The [release check](#offline-stage-release) replayed the two-row
 witnesses against both root outcomes. Z3 required an error before
 filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
-All 36 [previously unsupported
-physical comparisons](#physical-endpoint-results) now report checked conditions.
+Of the 36 physical comparisons that formerly hit the construction limit,
+six now have witnesses and 30 have proofs under checked conditions.
 Including the 3,348 comparisons in the four suites below at both bounds
 and 2,304 generated checks at two rows gives 13,302 verdicts.
-All statuses matched `48dd40e661f`. The [single-scan proof](#checking-rounded-aggregates-over-one-scan)
-changed 47 proof methods in `a66da53d34c`. Forty comparisons now use
-projection or sort proofs, and seven use logical bag congruence in place
-of archive identity. The remaining fields agreed. All 13,302 verdicts at
-`9025219a8cd` matched `a66da53d34c` field for field. The offline verifier
-source SHA-256 for this replay was
-`f0179bc413b6445d2bf4ab1a79d9898421818faeaf313c2aa3493c3d635cfa36`.
+Apart from the six physical comparisons, 13,296 matched `9025219a8cd`
+field for field. The offline verifier source SHA-256 for this replay was
+`b18b9e8b2b526246f845008d095f9ae132976b95ff33f5ae23ce66160c9f63ab`.
 The [function checks](#checking-witnesses-across-function-interpretations)
 also tested deliberately broken plans and cases where the calls can mask
 a difference. A [separate Decimal AVG check](#explicit-decimal-averages)
 measures solver performance on the original plans.
 
-All 1,913 tests across 74 modules passed with Z3 enabled and no skips.
+All 1,915 tests across 74 modules passed with Z3 enabled and no skips.
 The [test runner](README.md#develop-from-exports) used 16 groups with
 distinct CPUs. At `8a944a266c7` a split Decimal AVG test had returned
 `UNKNOWN` once during overlapping runs. The [split AVG comparison](#split-decimal-avg-and-small-counterexamples)
@@ -79,7 +77,7 @@ places. Compare the revisions within each run because machine load varied.
 | `f70ae7a0a50` | 1.238 | 3.751 | 1,421.08 |
 | `4b60eea1bb3` | 1.238 | 3.842 | 1,429.04 |
 
-Of the 256 `UNKNOWN` results across all suites, 254 have replayable
+Of the 250 `UNKNOWN` results across all suites, 248 have replayable
 restricted proofs and two JsonValueDistinct 01 results have a
 [conditional counterexample](#checking-json-storage-projections).
 The [reverse comparisons](#checking-both-rewrite-directions)
@@ -128,10 +126,10 @@ the verifier added
 [proofs under scalar lookup restrictions](#diagnosing-scalar-cardinality-gaps)
 to 134 reports and replay arguments to 27 more. All 161 still report
 `UNKNOWN` on the original inputs. The standalone command verified all
-285 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
-against the same plan hashes. On 47 physical replays the standalone
+277 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
+against the same plan hashes. On 39 physical replays the standalone
 replay omitted the per-result summaries. Rechecking those summaries
-directly with the endpoint verifier matched all 51 result slots.
+directly with the endpoint verifier matched all 41 result slots.
 These conditional proofs leave the original verdicts unchanged.
 
 The [Decimal sums across joins](#decimal-sums-across-joins) suite
@@ -1754,16 +1752,35 @@ with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
 ### Physical endpoint results
 
 The [ordinary endpoint command](native_adapter/README.md#checking-a-large-physical-plan)
-at `cb3ba8e9e7c` checked 386 Initial-to-Final captures at two bounds.
+checked 386 Initial-to-Final captures at two bounds. Three TPC-DS
+queries have success-versus-error witnesses at both bounds.
 The [diagnostic](TRUSTED_CORE.md#checked-restrictions-on-a-large-physical-endpoint)
-now returns `UNKNOWN` with a checked restriction for each of the 36
-comparisons that used to stop at the construction limit. All other
-4,266 frozen verdicts matched `1c095d8800a` exactly.
+supplies checked restrictions for the remaining open comparisons.
 
-| Rows per base table | Proved as requested | UNKNOWN with a verified condition | Unsupported |
-|---|---:|---:|---:|
-| 1,000,000 | 372 | 14 | 0 |
-| 10¹⁸ | 364 | 22 | 0 |
+| Rows per base table | Proved as requested | Counterexamples | UNKNOWN with a verified condition | Unsupported |
+|---|---:|---:|---:|---:|
+| 1,000,000 | 372 | 3 | 11 | 0 |
+| 10¹⁸ | 364 | 3 | 19 | 0 |
+
+Q6, Q14 result 2 and Q54 return an error on Final and succeed on Initial.
+The [physical check](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+traces demand from the positive LIMIT through Merge, local TopSorts and
+block joins. The checker found two calendar rows and empty sales tables
+at two, one million and 10¹⁸ rows per table. Explicit SMT replay fixed
+every input cell for each of these nine witnesses, including both Q14
+result slots. It ruled out an Initial error and a successful Final
+execution. Removing the native block join evidence brought back the
+timing exclusion in all nine controls. The [findings](FINDINGS.md#tpc-ds-q6-q14-and-q54-can-raise-a-scalar-error-with-empty-sales-tables)
+include simpler inputs and the earlier engine results.
+
+Run the [fixed-input replay](native_adapter/tests/check_scalar_endpoints.py)
+from this directory on the extracted whole-plan archive. The command
+reconstructs the three 10¹⁸ witnesses and checks both result statuses
+for every slot, then repeats the controls without join evidence.
+
+```bash
+python3 -m native_adapter.tests.check_scalar_endpoints "$plans" --solver "$solver"
+```
 
 | Capture | Condition at 10¹⁸ rows |
 |---|---|
@@ -1772,16 +1789,17 @@ comparisons that used to stop at the construction limit. All other
 | ClickBench Q28 | At most 4,194,305 rows per CounterID, or stable means. The AVG argument is a stored string's byte length. |
 | ClickBench Q4 and TPC-DS Q7, Q13, Q22, Q26, Q27, Q35, Q85 | Stable integral AVG for each reported group. |
 | TPC-DS Q17 and Q39 | Stable AVG and sample deviation for the reported input groups. |
-| TPC-DS Q6 and Q14 | The fixed calendar fields determine the month sequence or date key. |
-| TPC-DS Q25, Q54, Q77 | A bound on fan-out or absolute Decimal totals. Q54 also requires the calendar dependency. |
+| TPC-DS Q25 and Q77 | A bound on fan-out or absolute Decimal totals. |
 | TPC-DS Q84 | The concatenated names fit the byte limit. |
 
 At one million rows ClickBench Q3, Q10, Q28 and Q31–33 prove without
-extra conditions, as do TPC-DS Q25 and Q77. Q54 needs only the calendar
-dependency. Q14 and Q39 use the two-result spilling captures. These
-restrictions leave the separate stage counterexamples intact.
+extra conditions, as do TPC-DS Q25 and Q77. Q14 and Q39 use the two-result
+spilling captures. All eight earlier restricted proofs for Q6, Q14 and Q54
+also replayed. Their calendar dependencies rule out the failing counts.
+Q54 at 10¹⁸ also uses bounds on Decimal inputs or table sizes.
 
-The standalone binary matched all 22 affected queries at both bounds.
+In the earlier run at `cb3ba8e9e7c`, the standalone binary matched
+all 22 affected queries at both bounds.
 Separate commands reproduced all 27 restricted proofs and 28 conditional
 proofs, including every result slot. Those counts overlap because some
 queries have several sufficient conditions. Suppressing rows at a Final
@@ -1798,8 +1816,8 @@ physical equivalence question open.
 
 ### Replaying the open comparisons
 
-The standalone verifier at `9025219a8cd` checked 171 sets of replacement
-bounds on the 140 open comparisons in the 4,302-comparison run. Each
+The standalone verifier checked 163 sets of replacement
+bounds on the 134 open comparisons in the 4,302-comparison run. Each
 set is an independent sufficient condition. A replay proves equality
 under its own bounds and leaves the original verdict open.
 
@@ -1807,7 +1825,7 @@ under its own bounds and leaves the original verdict open.
 |---|---:|---:|
 | Frozen stages at two rows | 5 | 5 |
 | Selected stages at three and ten rows | 32 | 32 |
-| Stages and physical endpoints at 10⁶ and 10¹⁸ rows | 82 | 106 |
+| Stages and physical endpoints at 10⁶ and 10¹⁸ rows | 76 | 98 |
 | Whole logical results at two and 10¹⁸ rows | 21 | 28 |
 
 The [ordinary command](native_adapter/README.md#replaying-a-restricted-proof)
