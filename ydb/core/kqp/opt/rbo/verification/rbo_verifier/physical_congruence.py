@@ -89,7 +89,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
         if current not in visited:
             visited.add(current)
             shared = nodes[current]
-            if isinstance(shared, (Limit, Sort)) or (isinstance(shared, Project) and _project_effects(shared).row_windows):
+            if isinstance(shared, (Limit, Sort)) or (isinstance(shared, Project) and shared.logical_window):
                 return None
             pending.extend(plan_node_inputs(nodes[current]))
 
@@ -303,6 +303,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
                 if not union.ordered and merged_sort(top, graph.root_stage):
                     redundant.update(union_prefixes(top, union))
     result = []
+    numbered = []
     skipped = _plan_descendants(nodes, group_cut[0]) if group_cut else set()
     for node in snapshot.plan.nodes:
         if node.id in skipped:
@@ -346,8 +347,12 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
                 return None
         elif isinstance(node, Project):
             effects = _project_effects(node)
-            if bool(effects.row_windows) != node.logical_window:
+            numbers = [rank for rank in effects.ranks if rank.kind == "window_row_number"]
+            if bool(effects.row_windows or numbers) != node.logical_window:
                 return None
+            if numbers:
+                # All functions in this Window share one validated partition.
+                numbered.append((node.input, numbers[0].partition_by))
             # ANSI rank and whole-partition aggregates see the full partition
             # after a gather or when every peer of its partition key is local.
             if count > 1 and any(not colocated_input(node, 0, set(w.partition_by or ()))
@@ -390,7 +395,14 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
         elif not isinstance(node, Filter):
             return None
         result.append(node)
-    return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(result)), stage_graph=None)
+    folded = replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(result)), stage_graph=None)
+    for source, partition in numbered:
+        if schemas is None or row_bound is None:
+            return None
+        maximum = input_cardinality_bound(folded, source, row_bound, schemas, group_columns=partition)
+        if maximum is None or maximum >= 1 << 64:
+            return None
+    return folded
 
 
 def _subtree(snapshot, nodes, root, output):

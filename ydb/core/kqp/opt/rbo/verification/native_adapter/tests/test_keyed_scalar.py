@@ -18,7 +18,7 @@ from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, OuterBind, Plan, Project, Projection,
     NativeContextBoundary, RequiredGroupBound, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder,
-    Stage, StageEdge, StageGraph, StageOutput, SubplanOutput, Table,
+    Limit, SnapshotError, Stage, StageEdge, StageGraph, StageOutput, SubplanOutput, Table, UniqueKey, WINDOW_RANK_FRAME,
 )
 from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
 from rbo_verifier.relation import Database
@@ -150,8 +150,126 @@ def physical_lookup(*, output=False, block=True, broadcast=True):
     return initial, replace(final, plan=plan, stage_graph=graph)
 
 
+def numbered_lookup(*, ascending=True, offset=False, reverse=False, route="k"):
+    """Compare a correlated sorted slice to its shuffled ROW_NUMBER implementation."""
+    initial, final = physical_lookup(output=True)
+    left, right = initial.tables
+    right = replace(right, columns=(*right.columns, Column("id", "Int64", False)),
+                    unique_keys=(UniqueKey(("id",), False),))
+    tables = left, right
+    probe, lookup, bind, body, result, use = initial.plan.nodes
+    lookup = replace(lookup, columns=(*lookup.columns, ScanColumn("id", "id")))
+    order = (SortOrder("id", ascending, ascending),)
+    sort = Sort("sort", body.id, order, None, "undefined")
+    result = replace(result, input=sort.id, ordered=True)
+    limit = Limit("take", result.id, ONE, ONE if offset else None, "undefined")
+    sub, = initial.plan.subplans
+    before = replace(initial.plan, nodes=(probe, lookup, bind, body, sort, result, limit, use),
+                     subplans=(replace(sub, root=limit.id),))
+
+    _, _, local, marked, *rest = final.plan.nodes
+    if reverse:
+        order = (SortOrder("id", not ascending, not ascending),)
+    number = Expr("window_row_number", result_type="Uint64", nullable=False, partition_by=("k",), order_by=order,
+                  window_name="w", execution_order=0, window_frame=WINDOW_RANK_FRAME)
+    copies = tuple(Projection(c.output, col(c.output)) for c in lookup.columns)
+    window = Project("window", local.id, (*copies, Projection("rn", number)), False, logical_window=True)
+    if offset:
+        relative = Expr("sub", (col("rn"), ONE), result_type="Uint64", nullable=False)
+        test = Expr("and", (Expr("gt", (col("rn"), ONE)), Expr("lte", (relative, ONE))))
+    else:
+        test = Expr("lte", (col("rn"), ONE))
+    selected = Filter("selected", window.id, test)
+    after = replace(final.plan, nodes=(probe, lookup, local, window, selected, replace(marked, input=selected.id), *rest))
+    lhs, rhs, groups, root = final.stage_graph.stages
+    partial, *edges = final.stage_graph.edges
+    source = replace(rhs, nodes=("lookup", "body"), outputs=(StageOutput(0, "body"),))
+    numbered = Stage("numbered", ("window", "selected", "marked", "partial"), ("body",), rhs.outputs, None)
+    shuffle = replace(partial, consumer=numbered.id, keys=(route,))
+    forward = StageEdge("forward", numbered.id, groups.id, 0, 0, 0, "map")
+    graph = replace(final.stage_graph, stages=(lhs, source, numbered, groups, root), edges=(shuffle, forward, *edges))
+    return replace(initial, tables=tables, plan=before), replace(final, tables=tables, plan=after, stage_graph=graph)
+
+
 @unittest.skipUnless(SOLVER, "requires Z3")
 class BroadcastScalarTest(unittest.TestCase):
+    def test_partitioned_slice_matches_explicit_rows(self):
+        from rbo_verifier.physical_congruence import proves_endpoint
+
+        for ascending, offset in product((False, True), repeat=2):
+            a, b = numbered_lookup(ascending=ascending, offset=offset)
+            self.assertTrue(proves_endpoint(ValidatedPlan(a), ValidatedPlan(b), 10**18))
+            self.assertFalse(proves_endpoint(ValidatedPlan(a), ValidatedPlan(b), 1 << 64))
+            explicit = verify.build_problem(a, b, 2, 5000)
+            self.assertIsNone(explicit.proof_method)
+            self.assertEqual(verify.solve(explicit, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+
+    def test_wrong_order_or_split_partition_keeps_the_physical_tasks(self):
+        from rbo_verifier.physical_congruence import proves_endpoint
+
+        for mutation in ({"reverse": True}, {"route": "id"}):
+            a, b = numbered_lookup(**mutation)
+            self.assertFalse(proves_endpoint(ValidatedPlan(a), ValidatedPlan(b), 10**18))
+            explicit = verify.build_problem(a, b, 2, 5000, use_physical_congruence=True)
+            self.assertEqual(verify.solve(explicit, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
+
+    def test_window_does_not_export_its_sort_order(self):
+        _, b = numbered_lookup()
+        with self.assertRaisesRegex(SnapshotError, "fresh result sort or bag observation"):
+            ValidatedPlan(replace(b, unordered_result=False))
+        window = b.plan.node_map()["window"]
+        *copies, number = window.columns
+        tied = replace(number.expression, order_by=())
+        ValidatedPlan(change(b, window.id, columns=(*copies, replace(number, expression=tied))))
+        with self.assertRaisesRegex(SnapshotError, "partition or order keys"):
+            no_keys = replace(number, expression=replace(tied, partition_by=()))
+            ValidatedPlan(change(b, window.id, columns=(*copies, no_keys)))
+
+    def test_merge_drains_the_complete_sort_but_a_top_needs_separate_proof(self):
+        from rbo_verifier.physical_scalar import broadcast_guard
+
+        a, b = physical_lookup()
+        *base, out = b.plan.nodes
+        order = (SortOrder("p", True, True),)
+        sort = Sort("sorted", out.input, order, None, "intermediate")
+        *sources, join = b.stage_graph.stages
+        join = replace(join, nodes=(*join.nodes[:-1], sort.id), outputs=(StageOutput(0, sort.id),))
+        root = Stage("result", (out.id,), (sort.id,), (StageOutput(0, out.id),), None)
+        merge = StageEdge("merge", join.id, root.id, 0, 0, 0, "merge", order=order)
+        graph = replace(b.stage_graph, stages=(*sources, join, root), edges=(*b.stage_graph.edges, merge), root_stage=root.id)
+        final = replace(b, stage_graph=graph, unordered_result=False,
+                        plan=replace(b.plan, nodes=(*base, sort, replace(out, input=sort.id, ordered=True))))
+        before = replace(a, unordered_result=False, plan=replace(a.plan, root=sort.id,
+                         nodes=(*a.plan.nodes, replace(sort, phase="undefined"))))
+        verdict = verify.solve(verify.build_problem(before, final, 2, 5000), SOLVER, 2, 5000)
+        self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+        top = change(final, sort.id, limit=ONE)
+        self.assertIsNone(broadcast_guard(top, top.plan.node_map()))
+
+    def test_endpoint_lifts_only_an_actual_witness(self):
+        def compare(a, b, *args):
+            out = io.StringIO()
+            with (mock.patch("native_adapter.cli.load_for_verification", side_effect=[(a, "a"), (b, "b")]),
+                  redirect_stdout(out), redirect_stderr(out)):
+                main(["verify-endpoint", "before", "after", "--rows", str(10**18), "--solver", SOLVER, *args])
+            return json.loads(out.getvalue())
+
+        hit = compare(*physical_lookup(), "--table-rows", "P=0")
+        self.assertEqual((hit["status"], hit["witness_error_side"]), ("COUNTEREXAMPLE", "after"))
+        self.assertEqual(hit["row_bound"], 10**18)
+        self.assertEqual(hit["witness_row_bound"], 2)
+        self.assertEqual(hit["table_row_bounds"], {"P": 0})
+        self.assertEqual(hit["witness"]["P"], [])
+        # A reversed sort with an offset of two agrees for every two-row table.
+        a, b = numbered_lookup(reverse=True, offset=True)
+        two = replace(ONE, value=2)
+        a = change(a, "take", offset=two)
+        relative = Expr("sub", (col("rn"), two), result_type="Uint64", nullable=False)
+        b = change(b, "selected", predicate=Expr("and", (Expr("gt", (col("rn"), two)), Expr("lte", (relative, ONE)))))
+        self.assertEqual(compare(a, b)["status"], "UNSUPPORTED")
+        different = verify.build_problem(a, b, 3, 5000)
+        self.assertEqual(verify.solve(different, SOLVER, 3, 5000).status, "COUNTEREXAMPLE")
+
     def test_build_must_finish_even_on_an_empty_probe(self):
         from rbo_verifier.bounds import TableRowBounds
         from rbo_verifier.bundle import build_bundle_problem, build_scalar_guard_search

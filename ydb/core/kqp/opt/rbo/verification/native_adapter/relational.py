@@ -321,7 +321,6 @@ def window(node, source, *, staged=False):
         function = item["function"]
         if item["kind"] == "Native" and function in {"rank", "rownumber"}:
             require(not args, f"{function} requires a zero-argument ranking function")
-            require(function != "rownumber" or not staged, "staged ROW_NUMBER requires a task-local order contract")
             # YDB rank compares all ordering keys for peer equality regardless of its frame.
             expression = ({"kind": "window_rank" if function == "rank" else "window_row_number", "window_name": f"native_rank_{node['id']}",
                            "execution_order": index, "partition_by": partition, "order_by": order,
@@ -349,8 +348,8 @@ def window(node, source, *, staged=False):
         columns.append({"output": string(item["output"]), "expression": expression})
     operation = "logical_window" if order or has_number or any(item["kind"] == "Aggregate" for item in functions) else "project"
     if staged:
-        # Rank and whole-partition aggregates emit no order. A running window
-        # consumes an ordered partition and retains its internal peer choices.
+        # ROW_NUMBER and a running frame both depend on internal peer order.
+        # Keep the Window boundary so the verifier checks its consumers.
         running = any(c["expression"]["kind"].startswith("window_rows_") for c in columns)
-        operation = "logical_window" if running else "project"
+        operation = "logical_window" if running or has_number else "project"
     return {"op": operation, "input": node["children"][0], "columns": columns, "ordered": False}

@@ -1411,8 +1411,9 @@ can establish **required** evaluation of a particular checked value.
 The [native adapter](native_adapter/lower.py) retains the captured
 `use_block_hash_join` selection in memory. Semantic v1 JSON lacks this
 evidence. The proof checks a keyed left join, with a Map input on the
-left and a Broadcast on the right, at a buffered result. Only direct
-copies and an optional column comparison may follow the join. A limit,
+left and a Broadcast on the right, at a buffered result. Direct copies,
+an optional column comparison and a complete sort followed by Merge
+may follow the join. Merge consumes all the sorted streams. A limit,
 a dead checked column or a different route prevents this inference.
 
 1. [Stage assignment](../rules/assign_stages.cpp) gives this keyed
@@ -1430,6 +1431,14 @@ a dead checked column or a different route prevents this inference.
    above one contributes a query error. Every other guard retains its own
    totality obligation. The buffered comparison includes errors from all
    result slots. The diagnostic search can still inspect the guard itself.
+
+If a full endpoint exceeds the explicit row budget and has this build
+shape, the [CLI](rbo_verifier/cli.py) can retry the **complete** comparison
+with at most two rows per table. All narrower table caps and input
+constraints remain in force. Only a decoded counterexample can establish
+the larger verdict. A successful two-row proof leaves the original
+construction limit in place. The regression test reverses a sort with
+OFFSET 2, which first changes a scalar result at three rows.
 
 For logical pairs, [the ordinary verifier](rbo_verifier/verify.py)
 recognizes a checked COUNT/MIN lookup on the right of a left join when
@@ -1710,8 +1719,24 @@ partition fields, order keys, choice site and Uint64 headroom. For Rank
 and ROW_NUMBER the verifier can bound a single partition by fixing its
 keys, including the NULL group. An empty partition key list still requires
 the entire input to fit. ROW_NUMBER requires a partition or sort key.
-A physical-stage ROW_NUMBER needs a separate routing
-and visitation proof.
+
+For a staged ROW_NUMBER the [physical builder](../physical_conversion/kqp_rbo_physical_window_builder.cpp)
+sorts by partition keys and then order keys, ignoring repeated keys.
+The [explicit evaluator](rbo_verifier/relation.py) numbers the rows
+received by each task. A partition without ORDER BY admits every
+permutation of its peers. With neither kind of key the input visitation
+order would matter and the staged check declines. The
+[consumer check](rbo_verifier/window_admission.py) requires a bag or a
+fresh sort before any order observation. It can cross integer reductions
+such as the COUNT and MIN used to check a scalar lookup.
+
+The [physical proof](rbo_verifier/physical_congruence.py) can replace
+those local Windows with one logical Window when every partition is
+confined to one task and every partition count fits Uint64. Each partition
+then has the same occurrences and the same possible peer orders. A shared
+numbering before a fan-out needs a separate argument. The explicit test
+changes a shuffle from the partition key to a unique row identifier.
+Splitting a partition can give two rows position one.
 
 The [group cardinality check](rbo_verifier/group_cardinality.py) can use
 a filtered ROW_NUMBER to discharge a scalar COUNT guard. The group must

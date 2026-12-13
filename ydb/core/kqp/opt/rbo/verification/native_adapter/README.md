@@ -425,6 +425,12 @@ transformation pair. For a rule pair, supply the original observation along
 with both snapshots. The endpoint command reads both archives once and
 attaches their hashes to the results. A large bound can reuse a concrete
 mismatch at a smaller cap, recorded in `witness_row_bound`.
+For a scalar check on the broadcast build of a native block join,
+a single large `--rows` request can also produce this field. If the
+requested model is too large, the verifier can retry all result slots
+with up to two rows per table, retaining every input restriction.
+Only a concrete counterexample carries over to the requested bound.
+See the [build-side demand check](../TRUSTED_CORE.md#scalar-timing-and-complete-results).
 
 ```bash
 python3 -m native_adapter verify before.json after.json --observation initial.json \
