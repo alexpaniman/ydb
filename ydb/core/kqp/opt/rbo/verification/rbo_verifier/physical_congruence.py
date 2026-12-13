@@ -1361,8 +1361,11 @@ def _grouped_union_replacement(before, after, row_bound, initial_group_limit=Non
         return None
     if {c.output for c in checked.columns} != {*final.keys, *ends} or checked.logical_window:
         return None
+    # Padding makes every lane nullable. Only required results can safely
+    # discard NULL after the gather. A live lane can itself be all NULL.
+    required = {name for name, trait in originals.items() if not trait.output_nullable}
     if any(c.expression != Expr("column", column=c.output) or c.require_at_most_one is not None
-           or c.require_total != (c.output in ends) or c.error_on_null != c.require_total for c in checked.columns):
+           or c.require_total != (c.output in required) or c.error_on_null != c.require_total for c in checked.columns):
         return None
     graph = right.stage_graph
     stages = {n: s for s in graph.stages for n in s.nodes}
@@ -1409,10 +1412,11 @@ def _grouped_union_replacement(before, after, row_bound, initial_group_limit=Non
             if value.kind == "null":
                 continue
             start = starts.get(value.column)
-            if (start is None or end.output in proved or start.output_nullable or end.unwrap or not end.output_nullable
+            if (start is None or end.output in proved or start.output_nullable != originals[end.output].output_nullable
+                    or end.unwrap or not end.output_nullable
                     or start.function not in {"avg", "count", "min", "max", "sum"}):
                 return None
-            active.append(replace(end, input=start.output, output_nullable=False))
+            active.append(replace(end, input=start.output, output_nullable=start.output_nullable))
             proved.add(end.output)
         if not active or {t.input for t in active} != starts.keys():
             return None
