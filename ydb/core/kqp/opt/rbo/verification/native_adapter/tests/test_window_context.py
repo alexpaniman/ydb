@@ -306,6 +306,34 @@ class PartitionExpansionTest(unittest.TestCase):
             self.assertIn("candidate rows", check(10**18)["reason"])
             self.assertEqual(check(2)["status"], "COUNTEREXAMPLE")
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_typed_partition_expansion_preserves_the_per_key_cap(self):
+        before, after = decimal_pair("Decimal(22,3)")
+        # Both plans have an explicit interpretation. The ordered native
+        # proof can also bound the accumulator from the source key.
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right, initial = (Path(tmp) / s for s in ("before", "after", "original"))
+            left.write_text(json.dumps(before))
+            initial.write_text(json.dumps(before, indent=2))
+
+            def check(rows, *flags):
+                right.write_text(json.dumps(after))
+                stream = io.StringIO()
+                with redirect_stdout(stream), redirect_stderr(stream):
+                    main(["verify", str(left), str(right), "--observation", str(initial), "--solver", SOLVER,
+                          "--rows", str(rows), *flags])
+                return json.loads(stream.getvalue())
+
+            cap = ["--max-key-rows", "T:y=10000000000000"]
+            self.assertEqual(check(10**18, *cap)["proof_method"], "native_partition_expansion")
+            self.assertIn("accumulator", check(10**18, "--max-key-rows", "T:y=10000000000001")["reason"])
+            self.assertIn("candidate rows", check(10**18, *cap, "--explicit-rows")["reason"])
+            self.assertEqual(check(2, "--explicit-rows")["proof_method"], "smt")
+            initial.write_bytes(left.read_bytes())
+            self.assertEqual(check(10**18, *cap)["proof_method"], "native_partition_expansion")
+            after["operators"][-2]["fields"]["keys"][0]["equal_nulls"] = False
+            self.assertEqual(check(2)["status"], "COUNTEREXAMPLE")
+
     def test_second_decoding_cannot_use_different_bytes(self):
         from rbo_verifier.cli import _pinned_window
         from rbo_verifier.ir import SnapshotError

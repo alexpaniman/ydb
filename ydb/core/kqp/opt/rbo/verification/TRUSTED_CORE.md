@@ -1561,6 +1561,15 @@ unbounded preceding to unbounded following. Both frames include every
 member of the partition.
 Keep a remaining rank operation and its ordering in the comparison.
 
+When both sides also have row semantics, the CLI can try this proof before
+constructing rows. It requires the two saved archive hashes, the terminal
+sort observation, and no outstanding native obligations or UDF assumptions.
+If the observation has the same bytes as either endpoint, the validated
+ordered program for that endpoint supplies the interface. A failed
+proof still permits the independent row check. If the row budget is
+exceeded, the CLI reports the window proof failure. `--explicit-rows`
+always bypasses this proof.
+
 * The row branch and the aggregate input must have the same repeatable
   history, down to the table and storage. Aliases can differ. The join
   must have no residual predicate. Match every grouped integer input
