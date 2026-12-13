@@ -1,6 +1,6 @@
-"""Replay the global-scalars regression inputs and challenge each nullable lookup.
+"""Replay global-scalars or filtered-scalars and challenge the scalar demand proof.
 
-Pass one or more prefix capture directories, each containing GeneratedGlobal-*.sql.
+Pass one or more prefix capture directories containing the generated SQL cases.
 The expected demand follows from the SQL, independently of the lowered plan shape.
 """
 
@@ -14,7 +14,7 @@ from native_adapter.cli import load_for_verification
 from native_adapter.scalar_timing import verify_timing
 from rbo_verifier import verify
 from rbo_verifier.ir import Aggregate
-from tools.regression_inputs import global_scalar_examples
+from tools.regression_inputs import filtered_scalar_examples, global_scalar_examples
 
 
 def deduplicate(snapshot):
@@ -42,6 +42,27 @@ def check_witness(result, side, sql):
     else:
         probe = lookup
     return "WHERE x " not in sql or any(row["x"] is not None for row in probe)
+
+
+def check_filtered(case):
+    directory, sql, solver = case
+    raw, checked = (load_for_verification(directory / f"native-structure-{i}.json", explicit_rows=True)[0]
+                    for i in (0, 1))
+    # A probe may skip at most one key. For nullable comparisons, a
+    # lookup filter on x can guarantee a present operand on the same row.
+    if " AS v " in sql:
+        required = "WHERE id != 7l" in sql and "AND" not in sql
+    else:
+        required = "WHERE x IS NOT NULL" in sql or "WHERE x > 0l" in sql
+    expected = "VERIFIED_BOUNDED" if required else "UNKNOWN"
+    for left, right in ((raw, checked), (checked, raw)):
+        for bound, explicit in ((2, True), (3, True), (10**18, False)):
+            p = verify.build_transformation_pair_problem(
+                left, right, bound, 10000, observation_snapshot=raw, explicit_rows=explicit)
+            result = verify.solve(p, solver, bound, 10000)
+            if result.status != expected or p.solver_row_bound != (None if explicit else 2):
+                raise AssertionError((directory, left is raw, bound, p.solver_row_bound, result.to_json()))
+    return expected
 
 
 def check(case):
@@ -96,7 +117,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", nargs="+", type=Path)
     parser.add_argument("--solver", required=True)
+    parser.add_argument("--filtered", action="store_true", help="replay the filtered-scalars suite")
     args = parser.parse_args()
+    if args.filtered:
+        cases = ((path / f"GeneratedFiltered-{i:02}.sql", sql, args.solver)
+                 for path in args.captures for i, sql in enumerate(filtered_scalar_examples(), 1))
+        with ProcessPoolExecutor(12) as pool:
+            print(Counter(pool.map(check_filtered, cases)))
+        raise SystemExit(0)
     cases = ((path / f"GeneratedGlobal-{i:02}.sql", sql, args.solver)
              for path in args.captures for i, sql in enumerate(global_scalar_examples(), 1))
     with ProcessPoolExecutor(12) as pool:
