@@ -696,6 +696,35 @@ order-sensitive reduction. A logical RANK counts strictly preceding
 occurrences and is independent of the order among peers. A ROW_NUMBER
 in the same window can distinguish them.
 
+For a [split aggregate](#logical-aggregates-split-across-union-all),
+inspect the input port on each path to the unordered union.
+[The port check](rbo_verifier/split_aggregate.py) follows direct
+projections, optional lifts and NULL padding. The union feeds a single
+final group. Partial keys must map to the final keys in order, and
+every output must have exactly one contributing arm. The intermediate
+aggregate and its projection are private to that arm.
+
+Consider a count arm and an AVG arm reading the same scan. To reproduce
+an execution of the expanded plan with one scan, keep the AVG arm's
+scan order, visits, partial states and merge order. The count arm
+still gets the same bag. Its partial counts may change, but adding them
+in Uint64 gives the same total. Each of its rows supplies NULL to the
+AVG input, so it leaves the AVG state unchanged, regardless of where
+those rows appear. The same argument applies to fixed-width integer
+sums and exact extrema. The verifier checks each contributing trait
+with no assumed bound on group size. The order in which the final
+groups appear may still change, so the proof continues through their
+consumers. A fresh sort accepts every legal tie order. Taking the first
+group without sorting can expose that change.
+
+In the other direction, both copies can replay the shared scan.
+This proves equality of possible results. A rewrite that introduces
+partial aggregation changes the AVG schedule itself and needs the
+separate [split proof](#logical-aggregates-split-across-union-all).
+The [regression tests](ut/test_logical_congruence.py) cover both
+directions, a changed filter, incorrect padding, changing the keys,
+two rounded branches and sorted and unsorted prefixes.
+
 A scalar count check outside the copied
 nodes returns its direct input whenever it succeeds. To bound successful
 reductions, the verifier can use that value on every input, including
