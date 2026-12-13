@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 import copy
+from dataclasses import replace
 import io
 import json
 from pathlib import Path
@@ -584,6 +585,38 @@ class PartitionExpansionTest(unittest.TestCase):
         _check_reduction("avg", ("sum", 0), dtype, _Partition(table, domain, frozenset({"y"}), sums))
         with self.assertRaisesRegex(ValueError, "may round differently"):
             _check_reduction("avg", ("sum", 0), dtype, _Partition(table, domain, frozenset(), sums))
+
+    def test_two_grouped_sums_need_only_one_average_addition(self):
+        from rbo_verifier.bounds import resolve_table_bounds
+        from rbo_verifier.window_proof import _Partition, _check_reduction
+
+        original = program(partition_pair(function="avg")[0]).tables[0]
+        # A required k with no uniqueness guarantee. Group by (k, y),
+        # partition by k and allow a separate group for y IS NULL.
+        table = replace(original, unique_keys=(), primary_key=None)
+        dtype = ("Int64", True)
+        sums = ((("stored", "x", dtype), dtype),)
+        for high, groups in ((7, 2), (8, 3)):
+            domain = resolve_table_bounds(10**18, [], (table,), [f"T.y=7..{high}"])
+            part = _Partition(table, domain, frozenset({"k"}), sums, frozenset({"k", "y"}))
+            self.assertEqual(part.rows(), 10**18)
+            self.assertEqual(part.members(part.rows()), groups)
+            if groups == 2:
+                _check_reduction("avg", ("sum", 0), dtype, part)
+            else:
+                # Even tiny inputs can have a large sum. Do not apply a
+                # bound on group count to the SUM's contributing rows.
+                restricted = replace(domain, integer_ranges={**domain.integer_ranges, ("T", "x"): (0, 1)})
+                with self.assertRaisesRegex(ValueError, "may round differently"):
+                    _check_reduction("avg", ("sum", 0), dtype, replace(part, domain=restricted))
+            with self.assertRaisesRegex(ValueError, "may round differently"):
+                _check_reduction("avg", ("sum", 0), dtype, replace(part, fixed=frozenset()))
+        # k -> y includes a possibly NULL y. The reverse dependency
+        # exempts rows with NULL y, even within a fixed partition.
+        for determinant, dependent, count in (("k", "y", 1), ("y", "k", 10**18)):
+            domain = resolve_table_bounds(10**18, [], (table,), dependencies=[f"T:{determinant}={dependent}"])
+            part = _Partition(table, domain, frozenset({determinant}), sums, frozenset({"k", "y"}))
+            self.assertEqual(part.members(part.rows()), count)
 
 
 class WindowContextTest(unittest.TestCase):

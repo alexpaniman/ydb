@@ -4,7 +4,9 @@ from dataclasses import dataclass
 
 from . import decimal
 from .aggregate_stability import bounded_average_sums
-from .bounds import RowBound, column_decimal_abs_sum, column_integer_range, rows_with_fixed_columns, table_rows
+from .bounds import (
+    RowBound, column_decimal_abs_sum, column_integer_range, distinct_group_bound, rows_with_fixed_columns, table_rows,
+)
 from .ir import NativePartitionStep, NativeWindowProgram, Table
 from .types import INTEGER_TYPES, integer_bounds
 
@@ -21,9 +23,17 @@ class _Partition:
     domain: RowBound
     fixed: frozenset[str]
     sums: tuple
+    group_keys: frozenset[str] | None = None
 
     def rows(self, *additional):
         return rows_with_fixed_columns(self.domain, self.table, self.fixed.union(additional))
+
+    def members(self, rows):
+        # A preceding GROUP BY emits one row per distinct key. The SUMs
+        # inside those rows can still have arbitrarily many contributors.
+        if self.group_keys is None:
+            return rows
+        return distinct_group_bound(self.domain, self.table, self.fixed, self.group_keys, rows)
 
     def order_independent_average(self, argument, rows):
         grouped = argument[0] == "sum"
@@ -57,7 +67,7 @@ def _check_reduction(name, argument, signature, partition):
         # MIN and MAX depend only on present values. Integer SUM is
         # addition modulo the output width. With two inputs, AVG has
         # at most one addition even when each conversion rounds.
-        if name == "avg" and bound > 2 and not partition.order_independent_average(argument, bound):
+        if name == "avg" and partition.members(bound) > 2 and not partition.order_independent_average(argument, bound):
             raise ValueError("whole-partition integer AVG may round differently above two inputs")
         if name in {"min", "max", "sum", "avg"}:
             return
@@ -111,8 +121,12 @@ def proof_method(before, after, observation, row_bound):
         # through a previous nonempty grouping or a one-match join.
         fixed = frozenset(term[1] for term in left.partition if term[0] == "stored")
         initial = before.steps[1]
-        sums = initial[2] if isinstance(initial, tuple) and initial[0] == "aggregate" else ()
-        partition = _Partition(table, row_bound, fixed, sums)
+        sums, group_keys = (), None
+        if isinstance(initial, tuple) and initial[0] == "aggregate":
+            _, keys, sums = initial
+            if all(key[0] == "stored" for key in keys):
+                group_keys = frozenset(key[1] for key in keys)
+        partition = _Partition(table, row_bound, fixed, sums, group_keys)
         for name, argument, signature in left.calls:
             _check_reduction(name, argument, signature, partition)
     return "native_partition_expansion" if expanded else "native_scalar_product_pruning"

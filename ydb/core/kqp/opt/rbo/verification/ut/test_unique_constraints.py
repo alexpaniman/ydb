@@ -3,7 +3,7 @@ import copy
 import subprocess
 import unittest
 from dataclasses import replace
-from itertools import combinations, product
+from itertools import combinations, combinations_with_replacement, product
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import _union_catalog
@@ -216,6 +216,63 @@ class UniqueConstraintTest(unittest.TestCase):
                 restricted = resolve_table_bounds(40, [], snap.tables, key_row_bounds=[f"T:u,v={cap}"])
                 self.assertEqual(rows_with_fixed_columns(restricted, source, {"u", "v"}),
                                  min(40 if nulls_distinct else 1, cap))
+
+    def test_capacity_follows_only_present_dependencies_from_fixed_fields(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
+            distinct_group_bound, resolve_table_bounds, rows_with_fixed_columns, table_rows,
+        )
+
+        raw = document()
+        table = raw["schema"]["tables"][0]
+        table["unique_keys"] = table["unique_keys"][:1]
+        table["columns"][1].update(type="Int32", nullable=False)
+        table["columns"][2]["nullable"] = False
+        table["columns"].append({"name": "z", "type": "Int32", "nullable": False})
+        for nullable in (None, "u", "v", "z"):
+            for col in table["columns"]:
+                col["nullable"] = col["name"] == nullable
+            source, = parse_snapshot(raw).tables
+            # u plus a fixed v determines z, which in turn determines pk.
+            # The cycle pk -> u cannot supply its own starting point.
+            bounds = resolve_table_bounds(40, [], (source,), ["T.v=4..4"], ["T:u,v=z", "T:z=pk", "T:pk=u"])
+            with self.subTest(nullable=nullable):
+                self.assertEqual(table_rows(bounds, source), 40)
+                self.assertEqual(rows_with_fixed_columns(bounds, source, {"u"}), 40 if nullable else 1)
+                self.assertEqual(distinct_group_bound(bounds, source, {"u"}, {"z"}, 40),
+                                 40 if nullable in ("u", "v") else 1)
+                # Even a nullable dependent has one fixed value per present determinant.
+                limited = replace(bounds, integer_ranges={("T", "u"): (0, 0), ("T", "v"): (4, 4)})
+                self.assertEqual(table_rows(limited, source), 40 if nullable else 1)
+
+    def test_capacity_covers_every_small_nullable_bag(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
+            distinct_group_bound, resolve_table_bounds, rows_with_fixed_columns,
+        )
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Table
+
+        # Every partition is itself a legal bag. Enumerate these directly
+        # so a smaller slot allocation cannot hide a missing input.
+        for nullable in product((False, True), repeat=3):
+            columns = tuple(Column(c, "Int32", n) for c, n in zip("xyz", nullable))
+            domain = tuple(product(*[(0, 1, None) if n else (0, 1) for n in nullable]))
+            for distinct_nulls in (False, True):
+                source = Table("T", columns, (UniqueKey(("z",), distinct_nulls),))
+                limits = resolve_table_bounds(3, [], (source,), ["T.z=0..1"], ["T:x=y", "T:y=z"])
+                rows = rows_with_fixed_columns(limits, source, {"x"})
+                groups = distinct_group_bound(limits, source, {"x"}, {"z"}, 3)
+
+                def compatible(a, b):
+                    if a[0] != b[0]:
+                        return False  # Different partitions.
+                    if a[2] == b[2] and (a[2] is not None or not distinct_nulls):
+                        return False  # UNIQUE z.
+                    return all(a[i] is None or a[i] != b[i] or a[i + 1] == b[i + 1] for i in (0, 1))
+
+                for size in (1, 2, 3):
+                    for bag in combinations_with_replacement(domain, size):
+                        if all(compatible(a, b) for a, b in combinations(bag, 2)):
+                            self.assertLessEqual(size, rows, (source, bag))
+                            self.assertLessEqual(len({r[2] for r in bag}), groups, (source, bag))
 
     def test_base_row_caps_apply_to_index_rows_and_witness_slots(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import column_integer_range, resolve_table_bounds
