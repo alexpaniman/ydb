@@ -628,6 +628,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         if kind is not None:
             if expr.kind == "decimal_abs":
                 absolute_decimals.add(key)
+                # Taking the absolute value preserves each finite magnitude
+                # and the sum of those magnitudes over the same occurrences.
+                if args[0] in finite_bounds:
+                    finite_bounds[key] = finite_bounds[args[0]]
+                    sum_bound_terms[key] = args
+                if args[0] in finite_decimals:
+                    finite_decimals.add(key)
             elif expr.kind == "literal":
                 finite_bounds[key] = abs(expr.value.scaled) if expr.value.kind == decimal.FINITE else 0
                 if expr.value.kind == decimal.FINITE:

@@ -66,14 +66,11 @@ def _exists(name, args):
 
 
 def _absolute(name, args):
-    if len(args) == 1 and args[0].type in INTEGER_TYPES:
-        arg = args[0]
-        return Scalar({"kind": "integer_abs", "arg": arg.expression, "type": arg.type,
-                       "nullable": arg.nullable}, *arg.signature)
-    require(len(args) == 1 and args[0].signature == ("Decimal(35,2)", True),
-            "Abs requires an integer or Optional<Decimal(35,2)>")
+    require(len(args) == 1 and (args[0].type in INTEGER_TYPES or is_decimal_type(args[0].type)),
+            "Abs requires an integer or Decimal")
     arg = args[0]
-    return Scalar({"kind": "decimal_abs", "arg": arg.expression, "type": arg.type, "nullable": True}, *arg.signature)
+    kind = "integer_abs" if arg.type in INTEGER_TYPES else "decimal_abs"
+    return Scalar({"kind": kind, "arg": arg.expression, "type": arg.type, "nullable": arg.nullable}, *arg.signature)
 
 
 def _starts_with(name, args):

@@ -3399,6 +3399,14 @@ a grouping key, a Decimal absolute value or a necessary comparison
 against a finite Decimal literal can establish the sign. This fact
 alone never establishes a finite subtotal or bounds an AVG count.
 
+For `Abs`, the result must keep the precision, scale and nullability of
+its input. The [MiniKQL builtin](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_abs.cpp)
+negates a negative signed coefficient. This maps negative infinity to
+positive infinity and leaves the positive NaN code unchanged. Finite
+absolute magnitudes and their total therefore carry through unchanged.
+The [tests](ut/test_window_avg.py) exercise narrow, maximum-precision
+and all-fractional types and reject a changed annotation.
+
 After a logical pair exceeds the row budget, `decimal_probe.py` may
 propose smaller input domains. The estimates use the source precision,
 the accumulator precision and a two-table product. Actual joins may
