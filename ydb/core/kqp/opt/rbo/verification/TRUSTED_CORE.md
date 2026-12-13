@@ -2014,6 +2014,30 @@ values. Computing both deviations on the first field always gives equal
 values. The [regression test](native_adapter/tests/test_group_csv.py)
 checks this calculation and rejects the change.
 
+### Outputs independent of rounding
+
+[The projection checker](rbo_verifier/reduction_projection.py) can prove
+part of the same result without assuming a correspondence of reduction
+schedules. It considers one logical group operator per plan. It can
+remove integral AVG and sample deviation with no DISTINCT or unwrap.
+The bound on all input rows per group must fit in Uint64, including
+groups discarded later. With that bound, changing the order of the
+removed reductions can change their values but cannot change whether
+the group exists or cause a count overflow. Retained reductions must
+be repeatable in any order.
+
+Follow every removed output through scalar projections. Only total
+consumers may disappear. A filter that reads a removed value, an eager
+unwrap, or a lost sort key blocks the proof. Revalidate each reduced
+plan and prove bag equality on the **joint tuple** of surviving
+positions, retaining duplicate rows. A common visible order and slice
+then give the same possible projected sequences, including peer choices.
+The original columns and positions are in `schedule_independent_projection`.
+The ordinary verifier requires all positions to survive before issuing
+a full proof. The [tests](native_adapter/tests/test_group_csv.py) cover
+one-sided pruning, scalar errors, changed counts, aliases, HAVING,
+ordering and the Uint64 boundary.
+
 ### Identical logical window operations
 
 The native adapter tries the row interpreter first. If it cannot lower a

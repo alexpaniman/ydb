@@ -425,6 +425,87 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.plans["after"] = replace(self.after, plan=replace(self.after.plan, nodes=(*nodes[:-2], bad, nodes[-1])))
         self.check("verify-reduction-schedules", *self.args, status="UNKNOWN")
 
+    def test_schedule_independent_columns_require_bounded_denominators(self):
+        # All rows can have the same key on both sides of the join.
+        for rows in (2, (1 << 32) - 1):
+            report = self.check("verify-reduction-schedules", *self.args, "--rows", str(rows))
+            self.assertEqual(report["schedule_independent_projection"], {
+                "positions": [0], "columns": ["k"], "observation_kind": "sequence",
+                "proof_method": "logical_reduction_projection"})
+        report = self.check("verify-reduction-schedules", *self.args, "--rows", str(1 << 32))
+        self.assertNotIn("schedule_independent_projection", report)
+
+    def test_schedule_independent_projection_keeps_joint_counts_and_follows_aliases(self):
+        count = AggregateTrait("v", "count", "n", "Uint64", False, False, False, None)
+        p = Project("p", "g", (Projection("alias", col("mean")), Projection("k", col("k")),
+                               Projection("n", col("n"))), False)
+        nan = Expr("is_nan_double", (col("alias"),), result_type="Bool", nullable=True)
+        q = Project("q", "p", (Projection("nan", nan),
+                               Projection("k", col("k")), Projection("n", col("n"))), False)
+
+        def result(s, trait):
+            *prefix, g, sort = s.plan.nodes
+            group = replace(g, aggregates=(*g.aggregates, trait))
+            nodes = (*prefix, group, p, q, replace(sort, input="q"))
+            return replace(s, plan=replace(s.plan, nodes=nodes, output=("n", "nan", "k")))
+
+        left, right = result(self.before, count), result(self.after, count)
+        self.plans.update(before=left, after=right, anchor=left)
+        report = self.check("verify-reduction-schedules", *self.args, "--rows", "7")
+        projection = report["schedule_independent_projection"]
+        self.assertEqual((projection["positions"], projection["columns"]), ([0, 2], ["n", "k"]))
+        # k cannot be NULL after this join. v can, so COUNT(k) would differ.
+        self.plans["after"] = result(self.after, replace(count, input="k"))
+        changed = self.check("verify-reduction-schedules", *self.args, "--rows", "7", status="UNKNOWN")
+        self.assertNotIn("schedule_independent_projection", changed)
+
+    def test_schedule_independent_projection_cannot_discard_having_or_order(self):
+        from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
+        having = Filter("h", "g", Expr("is_nan_double", (col("dev"),), result_type="Bool", nullable=True))
+        by_mean = replace(self.sort, order=(SortOrder("mean", True, True, BINARY64_ORDER_COMPARISON),))
+        for tail in ((having, replace(self.sort, input="h")), (by_mean,)):
+            with self.subTest(tail=tail):
+                a, b = [replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes[:-1], *tail)))
+                        for s in (self.before, self.after)]
+                self.plans.update(before=a, after=b, anchor=a)
+                report = self.check("verify-reduction-schedules", *self.args, "--rows", "7")
+                self.assertNotIn("schedule_independent_projection", report)
+
+    def test_only_a_complete_projection_can_settle_the_original_pair(self):
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        def compare(a, b):
+            return build_transformation_pair_problem(a, b, 7, observation_snapshot=a, structural_only=True)
+
+        self.assertIsNone(compare(self.before, self.after))
+        a, b = [replace(s, plan=replace(s.plan, output=("k",))) for s in (self.before, self.after)]
+        for left, right in ((a, b), (b, a)):
+            proof = compare(left, right)
+            self.assertEqual(proof.proof_method, "logical_reduction_projection")
+            self.assertFalse(proof.soundness_exclusions)
+        changed = replace(self.join, keys=(JoinKey("v", "ik"),))
+        different = replace(b, plan=replace(b.plan, nodes=(*self.scans, changed, self.group, self.sort)))
+        self.assertIsNone(compare(a, different))
+
+    def test_pruning_a_hidden_reduction_must_preserve_eager_errors(self):
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        def compare(a, b):
+            return build_transformation_pair_problem(a, b, 7, observation_snapshot=a, structural_only=True)
+
+        a = replace(self.before, plan=replace(self.before.plan, output=("k",)))
+        nodes = (*self.scans, self.join, replace(self.group, aggregates=()), self.sort)
+        b = replace(self.after, plan=replace(self.after.plan, output=("k",), nodes=nodes))
+        # A nullable mean can fail the unwrap even when only k is returned.
+        p = Project("p", "g", (Projection("k", col("k")),
+                               Projection("forced", col("mean"), error_on_null=True, require_total=True)), False)
+        nodes = (*a.plan.nodes[:-1], p, replace(self.sort, input="p"))
+        guarded = replace(a, plan=replace(a.plan, nodes=nodes))
+        for left, right in ((a, b), (b, a)):
+            self.assertEqual(compare(left, right).proof_method, "logical_reduction_projection")
+        for left, right in ((guarded, b), (b, guarded)):
+            self.assertIsNone(compare(left, right))
+
     def test_schedule_equality_requires_joint_tuples_not_equal_marginals(self):
         from math import sqrt
 
@@ -507,7 +588,8 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                 self.plans["after"] = replace(self.after, plan=replace(
                     plan, nodes=tuple(changed if n.id == changed.id else n for n in plan.nodes)))
                 self.check("verify-moment-inputs", *self.args, status="UNKNOWN")
-                self.check("verify-reduction-schedules", *self.args, status="UNKNOWN")
+                report = self.check("verify-reduction-schedules", *self.args, status="UNKNOWN")
+                self.assertNotIn("schedule_independent_projection", report)
                 self.check("verify-group-bound", *self.args, "--max-group-rows", "2", status="UNKNOWN")
 
     def test_ordered_anchor_requires_sequence_and_compatible_schema(self):

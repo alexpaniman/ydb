@@ -166,6 +166,13 @@ class LogicalComparison:
         if result is not None:
             return self._input_proof("logical_bag_congruence", result)
 
+        if before.semantic_mode == BINARY64_SEMANTIC_MODE:
+            from .reduction_projection import independent_projection
+            order = self.terminals[0].order if self.terminals else ()
+            # A proof of selected fields alone must never settle the pair.
+            if independent_projection(self.inputs, bound, order, require_all=True):
+                return self._input_proof("logical_reduction_projection", "bag")
+
         if proof := self._prove_directed_bags(reverse=False):
             return proof
 
