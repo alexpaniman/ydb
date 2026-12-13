@@ -26,28 +26,37 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `5f154ae09a4` reproduced all 886 frozen two-row
+The standalone binary at `b9b3d316d72` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 71.2 seconds, compared with 79.1 seconds at `05c83d81f14`. Both
-measurements ran separately from the other sweeps. The earlier binary
-took 139.2 seconds alongside the other suites. Load affects these timings.
-The full 4,302-comparison replay matched `05c83d81f14` on every verdict
-field. It gave 4,152 proofs, nine counterexample results and 141 unknowns.
+It took 71.6 seconds, compared with 71.2 seconds at `5f154ae09a4`.
+Both measurements ran separately from the other sweeps. Of the 886
+comparisons, 878 proved, three gave counterexamples and five were unknown.
+The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
+results and 141 unknowns.
 The same three counterexamples appear at three bounds.
 The [release check](#offline-stage-release) replayed the two-row
 witnesses against both root outcomes. Z3 required an error before
 filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
-All 3,343 comparisons in the four suites below matched `05c83d81f14` at
-both bounds. The same five [capture gaps](#offline-rule-coverage) remain.
-The 2,304 generated results also matched at two rows.
-The new [Decimal sums across joins](#decimal-sums-across-joins) suite
-adds 207 adjacent checks outside these totals.
+Including the 3,343 comparisons in the four suites below at both bounds
+and 2,304 generated checks at two rows, all 13,292 results preserved
+every previous verdict field from `5f154ae09a4`. The same five
+[capture gaps](#offline-rule-coverage) remain. The verifier added
+[proofs under scalar lookup restrictions](#diagnosing-scalar-cardinality-gaps)
+to 134 reports and replay arguments to 27 more. All 161 still report
+`UNKNOWN` on the original inputs. The standalone command verified all
+190 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
+against the same plan hashes.
+
+The [Decimal sums across joins](#decimal-sums-across-joins) suite
+adds 207 adjacent checks outside these totals. The standalone binary
+reproduced 207 proofs at two rows and 203 at 10¹⁸ rows. It also proved
+all 207 with explicit rows at two and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`88eddd7fa19e1c0a646eaa1023177b696ae740cf7c134f10b0b4547e7f90f4c6`.
+`a39c00a43916e010ba49e4a332cd782aac937a65523c18ae0147f5d735cffbcf`.
 
 The [archive reader](native_adapter/archive.py) at `5f154ae09a4`
 validates opaque hex without materializing unused bytes and reuses
@@ -692,6 +701,22 @@ bag equality. The four AVG comparisons have the separate arithmetic
 limitation described above.
 
 ### Diagnosing scalar cardinality gaps
+
+The verifier now proposes an input restriction and checks the full pair
+again. We audited 110 comparisons at both two and 10¹⁸ rows. These include
+the 100 cases below, three later adjacent events, four frozen TPC-DS stages
+and three whole logical plans. They overlap the totals above. All 220
+unrestricted checks stayed `UNKNOWN`. Of these, 218 returned a
+`restricted_proofs.scalar_lookups` proof. At 10¹⁸ rows Q54 scalar inlining
+and the whole Q54 plan each needed a calendar dependency together with one
+of three [Decimal restrictions](#sufficient-conditions-for-the-open-logical-comparisons).
+All 224 alternatives verified when replayed with the standalone command.
+
+For each of the 218 lookup proofs we changed a one-row limit to two,
+or replaced a dependency with a limit of two rows per determinant tuple.
+All 218 controls returned `UNKNOWN`. With the proposed restrictions,
+`--explicit-rows` independently proved the 96 generated and seven
+adjacent pairs at two rows.
 
 The four open adjacent scalar comparisons and 96 generated scalar cases all
 proved at both bounds when the scalar lookup could return at most one row.

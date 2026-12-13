@@ -1598,6 +1598,18 @@ algebra at the requested bound, including capacity checks. A small SAT
 example establishes a reachable exclusion. An unsuccessful search at
 two rows cannot prove safety above two rows.
 
+The [lookup analysis](rbo_verifier/scalar_lookup.py) proposes sufficient
+restrictions from checked groups on both sides. A witness can identify
+a failing group but cannot establish what happens on other inputs.
+The [restricted proof](rbo_verifier/restricted_proof.py) therefore starts
+from the original pair and observation. It rechecks every native boundary
+at the proposed limits, including assigned joins. It accepts a structural
+proof only with a discharged mismatch, no remaining exclusions and a
+successful verifier result. The ordinary verdict and example survive
+even if this extra check fails. The proposed key, table cap or dependency
+is a premise of the nested proof only. The reported replay arguments must
+resolve to exactly that proof's input domain.
+
 [The timing checker](native_adapter/scalar_timing.py) compares two logical
 plans under one fixed assumption about checked COUNT/MIN projections.
 The [demand analysis](native_adapter/scalar_demand.py) traces aliases and
