@@ -1395,6 +1395,52 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(proven_observation(snap, snap, before_evaluation=True, row_bound=bound,
                                                     preserve_scan_order=False, schemas=(schemas, schemas)), expected)
 
+    def test_deviation_search_leaves_room_for_the_other_group(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_limits
+
+        fact = Table("items", (Column("k", "Int32", False), Column("day", "Int32", False),
+                               Column("v", "Int64", True)), ())
+        days = Table("days", (Column("id", "Int32", False), Column("month", "Int32", False)),
+                     (UniqueKey(("id",), False),))
+        tables = (fact, days)
+        scans = [Scan(t.name, t.name, tuple(ScanColumn(c.name, c.name) for c in t.columns), None, None) for t in tables]
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        zero = Expr("literal", result_type="Double", nullable=False, value=0)
+        lookup = Join("lookup", "items", "days", "inner", (JoinKey("day", "id"),), truth)
+        deviation = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int64", True))
+        group = Aggregate("groups", lookup.id, ("k", "month"), (deviation,), "undefined", False)
+
+        def col(name):
+            return Expr("column", column=name)
+
+        # Two months with a positive deviation require four rows. With no
+        # singleton check the partner needs one row. Without the key equality
+        # its rows need not count toward the same cap.
+        for positive, same_key, expected in ((True, True, 4), (False, True, 3), (True, False, 2)):
+            nodes = [*scans, lookup, group]
+            for side, month in (("l", 1), ("r", 2)):
+                names = tuple(Projection(side + k, col(k)) for k in ("k", "month", "s"))
+                literal = Expr("literal", result_type="Int32", nullable=False, value=month)
+                predicate = Expr("eq", (col(side + "month"), literal))
+                if positive:
+                    predicate = Expr("and", (predicate, Expr("gt", (col(side + "s"), zero))))
+                nodes.extend((Project(side, group.id, names, False), Filter(side + "f", side, predicate)))
+            keys = (JoinKey("lk", "rk"),) if same_key else ()
+            join = Join("pairs", "lf", "rf", "inner" if keys else "cross", keys, truth)
+            plan = Plan((*nodes, join), join.id, ("ls", "rs"), ())
+            snap = Snapshot(tables, plan, semantic_mode=BINARY64_SEMANTIC_MODE)
+            schemas = ValidatedPlan(snap).schemas
+
+            def prove(candidate):
+                if proven_observation(snap, snap, before_evaluation=True, row_bound=candidate,
+                                      preserve_scan_order=False, schemas=(schemas, schemas)) == "bag":
+                    return candidate
+
+            with self.subTest(positive=positive, same_key=same_key):
+                proof = average_limits.first_proof((snap,), TableRowBounds(10**12, {}), prove)
+                cap, = proof["key_rows"].key_row_bounds
+                self.assertEqual((cap.table, cap.columns, cap.maximum), ("items", ("k",), expected))
+
     def test_self_join_group_predicates_must_precede_selection(self):
         table = Table("items", (Column("k", "Int32", True),), ())
         scan = Scan("read", table.name, (ScanColumn("k", "k"),), None, None)
