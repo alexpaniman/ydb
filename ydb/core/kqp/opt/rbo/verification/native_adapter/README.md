@@ -1493,6 +1493,22 @@ result on either side also occurs on the other. Two runs can return
 different values. A physical plan can restrict the schedules through its
 partitioning or input order, so this check only accepts logical plans.
 
+For Decimal SUM, a large positive partial sum can overflow before
+negative values cancel it. Run the same check on TPC-DS Q25 to compare
+the possible results without assuming a smaller table or smaller amounts.
+
+```bash
+sales="$corpus/cases/tpcds-q25-r0-s0-push-filters-before-inlining"
+python3 -m native_adapter verify-reduction-schedules "$sales/before.json" "$sales/after.json" \
+  --observation "$sales/observation.json" --rows 1000000000000000000
+```
+
+The report lists each pair of matched aggregates in `matched_reductions`.
+Q25 needs the scheduling premise because its sums consume a join. For a
+single unchanged scan, ordinary `verify` can match visits directly through
+filters and ordered projections. A `logical_scan_reduction` proof covers
+every possible result, including overflow.
+
 For Q17 the report also contains `schedule_independent_projection`.
 It proves that the item ID, description, state and three counts agree
 together, including which groups reach the output. The zero-based
