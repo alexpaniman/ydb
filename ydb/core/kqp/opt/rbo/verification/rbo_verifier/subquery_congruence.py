@@ -14,7 +14,7 @@ from .logical_congruence import input_cardinality_bound, proven_observation
 from .shared_subtrees import order_independent_groups
 from .group_cardinality import singleton_numbered_group
 from .lateral_expansion import (
-    expand_lateral_joins, expand_ordered_lookup, lateral_body, ordered_scalar_lookup, parameter_invocations,
+    expand_lateral_joins, expand_parameter_lookup, lateral_body, ordered_scalar_lookup, parameter_invocations,
     repeatable_ordered_slice, restore_lateral_groups,
 )
 from .subquery_rules import (
@@ -40,7 +40,7 @@ def subquery_observation(before, after, after_schemas, row_bound):
                                     schemas=(schemas, after_schemas), preserve_scan_order=False)
         if result is not None:
             return result
-    for form in chain(singleton_scalar_lookups(before, row_bound), ordered_membership_lookups(before)):
+    for form in chain(singleton_scalar_lookups(before, row_bound), bound_boolean_filters(before)):
         result = proven_observation(form.snapshot, after, before_evaluation=True, row_bound=row_bound,
                                     schemas=(form.schemas, after_schemas), preserve_scan_order=False)
         if result is not None:
@@ -1357,16 +1357,21 @@ def domain_exists_probes(validated, sub=None, *, inner_keys=False):
     yield _inlined_probe(validated, sub, candidate, fresh, drop_binding=isinstance(consumer, Filter) and attach.kind == "left")
 
 
-def ordered_membership_lookups(validated):
-    """A positive IN filter only needs an equal member in the selected slice."""
+def bound_boolean_filters(validated):
+    """Share a repeatable IN or EXISTS body used as a positive filter conjunct."""
     snapshot = validated.snapshot
     plan = snapshot.plan
     if snapshot.stage_graph or snapshot.semantic_mode or len(plan.subplans) != 1:
         return
     sub, = plan.subplans
-    if (not isinstance(sub, InSubplan) or not sub.bound_body or not sub.dependencies or len(sub.consumers) != 1
-            or sub.lookup.type != sub.output.type or sub.predicate is not None or sub.element is not None):
+    if (not isinstance(sub, (InSubplan, ExistsSubplan)) or not sub.bound_body or not sub.dependencies
+            or len(sub.consumers) != 1 or sub.predicate is not None):
         return
+    member = ()
+    if isinstance(sub, InSubplan):
+        if sub.lookup.type != sub.output.type or sub.lookup.type not in INTEGER_TYPES | STRING_TYPES or sub.element is not None:
+            return
+        member = (JoinKey(sub.lookup.column, sub.output.column),)
     nodes = plan.node_map()
     consumer = nodes[sub.consumers[0]]
     if (not isinstance(consumer, Filter) or not bag_consumer(consumer)
@@ -1378,8 +1383,15 @@ def ordered_membership_lookups(validated):
     if binding not in terms:
         return
     terms.remove(binding)
-    if any(sub.binding in expression_columns(t) for t in terms) or repeatable_ordered_slice(validated, sub, nodes) is None:
+    if any(sub.binding in expression_columns(t) for t in terms):
         return
+    # Lateral expansion checks closed inputs, complete grouping keys and
+    # total body expressions. A slice additionally needs stable choices:
+    # duplicate outer parameters can otherwise choose different members.
+    for ident in _plan_descendants(nodes, sub.root):
+        if isinstance(nodes[ident], Limit):
+            if ident != sub.root or not member or repeatable_ordered_slice(validated, sub, nodes) is None:
+                return
     fresh = fresh_names(validated)
     invocation = parameter_invocations(validated, sub, consumer, nodes, fresh)
     if invocation is None:
@@ -1387,10 +1399,9 @@ def ordered_membership_lookups(validated):
     # Parameter equality identifies the invocation even for NULL. The
     # separate membership comparison must be TRUE, so NULL never matches.
     params, domain, apply, match = invocation
-    member = JoinKey(sub.lookup.column, sub.output.column)
-    attach = Join(fresh("attach"), consumer.input, apply.id, "left_semi", (*match, member), _TRUE)
+    attach = Join(fresh("attach"), consumer.input, apply.id, "left_semi", match + member, _TRUE)
     steps = (params, domain, apply, attach, replace(consumer, input=attach.id, predicate=_and(terms)))
-    expanded = expand_ordered_lookup(snapshot, nodes, steps)
+    expanded = expand_parameter_lookup(snapshot, nodes, steps)
     if expanded is not None:
         yield expanded
 

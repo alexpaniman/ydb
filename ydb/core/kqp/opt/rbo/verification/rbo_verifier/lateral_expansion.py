@@ -332,10 +332,10 @@ def ordered_scalar_lookup(validated, sub, consumer, selection):
     grouped = Aggregate(fresh("scalar"), apply.id, domain.keys, (value,), "undefined", False)
     attach = Join(fresh("attach"), consumer.input, grouped.id, "left", match, _TRUE)
     steps = (params, domain, apply, grouped, attach, replace(consumer, input=attach.id))
-    return expand_ordered_lookup(snapshot, nodes, steps)
+    return expand_parameter_lookup(snapshot, nodes, steps)
 
 
-def expand_ordered_lookup(snapshot, nodes, steps):
+def expand_parameter_lookup(snapshot, nodes, steps):
     """Require the full domain and lateral body to validate and expand together."""
     nodes.update((n.id, n) for n in steps)
     try:
