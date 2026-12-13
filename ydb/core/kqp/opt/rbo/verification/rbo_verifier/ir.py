@@ -1481,8 +1481,6 @@ def _parse_node(value: Any, path: str) -> PlanNode:
                     ),
                 )
             )
-        if not columns:
-            _fail(f"{path}.columns", "must not be empty")
         return Project(
             id=node_id,
             input=_string(obj["input"], f"{path}.input"),
@@ -4482,6 +4480,10 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
 
         elif isinstance(node, Project):
             input_schema = schema_for(node.input)
+            # A packed join can return one empty struct per match. Its
+            # ordered identity projection must keep every row occurrence.
+            if not node.columns and (input_schema or not node.ordered or node.logical_window):
+                _fail(f"node {node.id!r}", "empty projection requires an ordered identity on empty structs")
             expression_schema = dict(input_schema)
             for binding, column in virtual_columns.get(node.id, {}).items():
                 if binding in input_schema:

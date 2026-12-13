@@ -47,7 +47,12 @@ its matching candidate under that original root's observation.
 
 The interpreter covers reads, filters, maps, joins, limits, roots, unit sources,
 sorts, aggregates, grouping sets, unions, replication ports and packed CBO
-trees. A dependent join binds each outer row in its right subtree. Deterministic
+trees. A packed join can emit one empty struct per match when later
+operators only need the row count. The adapter preserves those occurrences
+through an ordered identity projection. The validator accepts a projection
+with no columns only when it preserves an empty input schema and order.
+
+A dependent join binds each outer row in its right subtree. Deterministic
 closed inputs can be shared across invocations, including a keyless aggregate
 that produces a row for an empty match. Scalar, IN and EXISTS subplans retain
 their consumer scope. Nullable IN bindings preserve SQL TRUE, FALSE and UNKNOWN,

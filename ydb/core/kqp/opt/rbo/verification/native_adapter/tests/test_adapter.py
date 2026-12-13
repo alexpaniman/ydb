@@ -15,7 +15,7 @@ from native_adapter import AdapterError, NativeArchive, load_archive
 from native_adapter.cli import main
 from native_adapter.constant_context import proves_constant_context
 from native_adapter.lower import DEFAULT_SCALAR_HANDLERS, Lowerer, lower
-from rbo_verifier.ir import ValueType, parse_snapshot
+from rbo_verifier.ir import SnapshotError, ValueType, parse_snapshot
 from rbo_verifier.verify import VerificationError, build_problem, build_transformation_pair_problem, solve
 
 
@@ -2205,6 +2205,44 @@ class SolverTest(unittest.TestCase):
             self.assertEqual(verdict["observation_kind"], "bag")
             self.assertEqual(verdict["native_structure_sha256"]["observation"], hashlib.sha256(initial.read_bytes()).hexdigest())
 
+    def test_packed_cross_join_preserves_empty_struct_multiplicity(self):
+        def capture(*, cross, packed=False):
+            f = Fixture()
+            f.scope = {}
+            f.raw["operators"].pop(1)  # Drop the predicate on the discarded fields.
+            root, read = f.raw["operators"]
+            root["children"] = [read["id"]]
+            read["fields"]["columns"] = []
+            read["type"] = row_type({})
+            if cross:
+                f.raw["operators"].append({**copy.deepcopy(read), "id": "right"})
+                join = f.wrap("Join", {}, {"join_kind": "Cross", "keys": [], "predicates": [],
+                                          "preserve_input_order": False}, extra_inputs=["right"])
+                if packed:
+                    tree = f.wrap("CBOTree", {}, {"tree_root": join["id"], "tree_nodes": [join["id"]]})
+                    tree["children"] = join["children"]
+            value = f.lambda_(lambda _: f.literal(1), data_type())
+            f.wrap("Map", {"2": ("Int32", False)}, {"need_to_push": False,
+                   "definitions": [{"output": "2", "expression": value}]})
+            root["fields"]["columns"] = [{"id": "2", "label_hex": hx("constant")}]
+            return lower(f.raw)
+
+        one = parse_snapshot(capture(cross=False))
+        pairs = parse_snapshot(capture(cross=True))
+        snapshot = capture(cross=True, packed=True)
+        packed = parse_snapshot(snapshot)
+        for explicit in (False, True):
+            for initial, status in ((pairs, "VERIFIED_BOUNDED"), (one, "COUNTEREXAMPLE")):
+                # With two T rows the cross product emits four copies of 1.
+                problem = build_transformation_pair_problem(
+                    initial, packed, 2, 2000, observation_snapshot=initial, explicit_rows=explicit)
+                self.assertEqual(solve(problem, SOLVER, 2, 2000).status, status)
+        wrapper = next(n for n in snapshot["plan"]["nodes"] if n["op"] == "project" and not n["columns"])
+        for op, ordered in (("project", False), ("logical_window", True)):
+            wrapper.update(op=op, ordered=ordered)
+            with self.assertRaisesRegex(SnapshotError, "empty projection"):
+                parse_snapshot(snapshot)
+
     def test_packed_tree_and_passive_port(self):
         f = Fixture()
         initial = copy.deepcopy(f.raw)
@@ -2219,6 +2257,11 @@ class SolverTest(unittest.TestCase):
         # Before ComputeTypes, the packed root still defines the wrapper's row.
         packed["type"] = None
         self.assertEqual(self.verdict(initial, f.raw), "VERIFIED_BOUNDED")
+        snapshot = lower(f.raw)
+        wrapper = next(node for node in snapshot["plan"]["nodes"] if node["id"] == packed["id"])
+        wrapper["columns"] = []
+        with self.assertRaisesRegex(SnapshotError, "empty projection"):
+            parse_snapshot(snapshot)
         packed["children"] = ["o1"]
         with self.assertRaisesRegex(AdapterError, "CBOTree boundary"):
             lower(f.raw)
