@@ -486,6 +486,21 @@ class GlobalScalarTests(unittest.TestCase):
             self.assertEqual(self.solve(original, changed, TableRowBounds(2, {"P": 0})).status, "UNKNOWN")
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_explicit_sort_must_consume_the_comparison(self):
+        _, s = pair()
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        order = (SortOrder("p", True, True),)
+        sort = Sort("sorted", s.plan.root, order, None, "undefined")
+        take = Limit("take", sort.id, one, None, "undefined")
+        for suffix in ((sort,), (replace(sort, limit=one),), (sort, take)):
+            before = replace(s, unordered_result=False,
+                             plan=replace(s.plan, nodes=(*s.plan.nodes, *suffix), root=suffix[-1].id))
+            for explicit in (False, True):
+                result = self.solve(before, self.dedup(before), explicit=explicit)
+                self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
+                self.assertTrue(result.witness["P"])
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_suppressed_probe_keeps_the_count_exclusion(self):
         _, s = pair()
         *prefix, test = s.plan.nodes
@@ -495,8 +510,10 @@ class GlobalScalarTests(unittest.TestCase):
         nullable = replace(p, columns=(replace(p.columns[0], nullable=True),))
         zero = Expr("literal", result_type="Uint64", nullable=False, value=0)
         stop = Sort("sorted", test.id, (SortOrder("p", True, True),), zero, "undefined")
+        take = Limit("take", test.id, replace(zero, value=1), None, "undefined")
         for before in (replace(s, plan=replace(s.plan, nodes=(*prefix, lazy))),
                        replace(s, tables=(t, nullable, a)),
+                       replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, take), root=take.id)),
                        replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, stop), root=stop.id))):
             for explicit in (False, True):
                 result = self.solve(before, self.dedup(before), explicit=explicit)

@@ -947,19 +947,23 @@ reductions. This second check alone cannot establish equivalence.
 The proof applies to logical pairs with a bag observation, including
 bags below matching terminal sorts with positive blocking limits.
 
-For `logical_guarded_congruence`, the row evaluator first records the actual
-inputs to checked logical projections on both sides. A successful input row
-with a missing count or a count above one would trigger a model exclusion.
-On databases outside all exclusions, a checked projection can therefore
-return the value directly. Only observations in the main logical evaluation
-can justify the substitution. A nested call can be disabled by an outer row.
+For `logical_guarded_congruence`, the row evaluator records the actual
+inputs to checked logical projections on both sides. A successful input
+row with a missing count or a count above one initially triggers an
+exclusion. The [demand analysis](rbo_verifier/logical_scalar.py) can move
+a mandatory failure to the query error channel. Such a guard no longer
+justifies erasing the check on all admitted inputs. The verifier must
+then prove the error domains equal as well as the successful results.
+Only observations in the main logical evaluation can justify a substitution.
+A nested call can be disabled by an outer row.
 
 A global MIN with a COUNT of a required column counts even rows with a NULL
 payload. For a closed, deterministic lookup that cannot fail, this group
 always produces one row. The verifier rules out Uint64 count wraparound and
 matches the full typed lookup bag before replacing a separate scalar call
-by MIN. On the admitted inputs the lookup is empty or has a single row,
-so both return NULL on empty input and the same value otherwise. The
+by MIN. On admitted successful executions that read the scalar, the
+lookup is empty or has a single row. Both return NULL on empty input
+and the same value otherwise. The
 verifier revalidates the transformed plans and proves their bag equality.
 Any peeled terminal ordering and limit must match. This argument discharges
 only the semantic mismatch outside the exclusions. Every original exclusion
@@ -1717,6 +1721,34 @@ pairs of base rows with equal keys. It checks both predicates with Z3
 on three symbolic rows per table. This permits an unused failing group
 beside a successful lookup. The test varies NULL matching, probe filters,
 the presence of a key domain and the use of the checked value.
+
+For `logical_global_scalar_congruence`, inspect the
+[direct comparison](rbo_verifier/global_scalar.py) and the original
+terminal operators. A global COUNT/MIN emits one row even for an empty
+lookup. A direct comparison against a required column must read the
+checked value once a probe row reaches it. The comparison can be a
+filter over a cross product, the sole inner join predicate or its only
+equality key. The verifier follows copies of the checked field. It
+rejects nullable probes, extra predicates and streaming or zero limits.
+A complete sort and a positive TopSort both read their entire input.
+
+1. Compare the deterministic probe bags and lookup bags, and prove that
+   COUNT includes every row and fits in Uint64. A raw scalar fails when
+   there is a probe and the lookup has more than one row.
+2. For each checked scalar, prove a failing lookup implies a probe. A
+   constant row supplies one, as does a scan that admits the contributing
+   lookup rows. Otherwise the row evaluator keeps an exclusion for a
+   failing count with no probe. Only the guarded proof can use this
+   exclusion, and the solver must still check it.
+3. Compare successful bags with the checks removed. With a probe, MIN
+   gives the scalar value on every success. Without one, the comparison
+   produces no rows. Matching error domains alone cannot establish
+   equality if the predicate changes.
+
+The [tests](native_adapter/tests/test_scalar_demand.py) remove duplicate
+lookup rows before counting. Two equal rows then give success instead
+of an error when a probe is present. With no probes, a producer could
+still check the count eagerly, so the verifier keeps `UNKNOWN`.
 
 For `logical_keyed_scalar_congruence`, review the two obligations in
 [keyed_scalar.py](rbo_verifier/keyed_scalar.py) separately.
