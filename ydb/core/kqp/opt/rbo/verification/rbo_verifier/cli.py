@@ -156,7 +156,7 @@ def parser(*, native=False, native_endpoints=False, contracts=False, rewrites=Fa
 
 def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_capture_loader=None,
          native_observation_loader=None, native_context_prover=None, native_contract_loader=None,
-         native_explicit_loader=None, native_rewrite_loader=None) -> int:
+         native_explicit_loader=None, native_rewrite_loader=None, native_function_example=None) -> int:
     native_endpoints = native_capture_loader is not None
     options = parser(native=native_loader is not None, native_endpoints=native_endpoints,
                      contracts=native_contract_loader is not None, rewrites=native_rewrite_loader is not None).parse_args(arguments)
@@ -257,7 +257,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
 
         def direct(settings, check_link=None):
             return _check(settings, pair_once, capture_once, bundled, comparison_scope, observation_once,
-                          context_once if native_context_prover is not None else None, check_link)
+                          context_once if native_context_prover is not None else None, check_link, native_function_example)
 
         def check(settings):
             code, result = direct(settings, direct if settings.via else None)
@@ -316,7 +316,7 @@ def main(arguments: Sequence[str] | None = None, *, native_loader=None, native_c
         code, verdict = codes[options.rows], results[options.rows]
     else:
         code, verdict = _check(options, native_loader, native_capture_loader, bundled, comparison_scope,
-                               native_observation_loader, native_context_prover)
+                               native_observation_loader, native_context_prover, native_function_example=native_function_example)
         if native_loader is not None and verdict["status"] in {"UNSUPPORTED", "SOLVER_ERROR"}:
             # As in a sweep, retain the requested bound even if loading or
             # solving failed before a bounded result could be constructed.
@@ -597,7 +597,7 @@ def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver
 
 
 def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None,
-           native_context_prover=None, check_link=None):
+           native_context_prover=None, check_link=None, native_function_example=None):
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
     observation_options = {} if observer is None else {"boundary_observer": observer}
     bound = options.rows
@@ -859,12 +859,17 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             )
             return 0, verdict
         result = solve(problem, options.solver, bound, solver_ms)
-        if (result.status == "UNKNOWN" and problem.proof_method == "single_row_bag_smt"
-                and problem.abstract_udf and not problem.soundness_exclusions):
+        if (result.status == "UNKNOWN" and problem.abstract_udf and not problem.soundness_exclusions
+                and (problem.proof_method == "single_row_bag_smt"
+                     or (options.rows == 1 and pair_diagnostics and problem.proof_method is None))):
             from .row_lifting import function_condition
             condition = problem.equivalence_condition or function_condition(*inputs)
             if condition is not None:
                 observation_metadata["equivalence_condition"] = condition
+                if native_function_example is not None:
+                    example = native_function_example(inputs[0], condition, bound)
+                    if example is not None:
+                        observation_metadata["conditional_counterexample"] = example
         if result.status == "UNKNOWN" and problem.proof_method == "logical_guarded_congruence":
             observation_metadata.pop("proof_method", None)
         if result.status == "UNKNOWN" and chain_failure is not None:

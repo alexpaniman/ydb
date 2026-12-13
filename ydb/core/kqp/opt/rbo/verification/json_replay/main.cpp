@@ -12,6 +12,7 @@
 #include <util/stream/output.h>
 #include <util/string/builder.h>
 
+#include <algorithm>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -72,11 +73,13 @@ size_t Distinct(const std::vector<TString>& values) {
 
 int main(int argc, char** argv) {
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-    if (argc > 2) {
-        Cerr << "Usage: kqp_rbo_json_replay [single-member-path]" << Endl;
+    const bool example = argc == 4 && TStringBuf(argv[1]) == "--example-rows"
+        && (TStringBuf(argv[2]) == "1" || TStringBuf(argv[2]) == "2");
+    if (argc > 2 && !example) {
+        Cerr << "Usage: kqp_rbo_json_replay [[--example-rows 1|2] single-member-path]" << Endl;
         return 2;
     }
-    const TStringBuf source = argc == 2 ? TStringBuf(argv[1]) : DefaultPath;
+    const TStringBuf source = argc > 1 ? TStringBuf(argv[argc - 1]) : DefaultPath;
     auto parsed = NS::ParseJsonPath(source);
     if (parsed.IsFail()) {
         Cerr << "Invalid JSON path" << Endl;
@@ -88,7 +91,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     const TString& member = path.Items.PathItems.front();
-    if (member.empty() || member.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != TString::npos) {
+    // QuoteJsonItem escapes quotes and backslashes, but not JSON controls.
+    if (member.empty() || std::ranges::any_of(member, [](unsigned char ch) { return ch < 0x20; })) {
         Cerr << "Unsupported JSON member name" << Endl;
         return 2;
     }
@@ -96,7 +100,17 @@ int main(int argc, char** argv) {
     NMiniKQL::TMemoryUsageInfo memory("JSON_VALUE replay");
     NMiniKQL::THolderFactory factory(alloc.Ref(), memory, nullptr);
     NArrow::NAccessor::TTrivialArray::TPlainBuilder<arrow::BinaryType> input;
-    const std::vector<TString> numbers = {"1", "2.5", "10000000000", "10000000001", "9007199254740991"};
+    std::vector<TString> numbers;
+    if (example) {
+        // Build exactly the batch in the conditional witness. A larger
+        // reference batch could exercise a different accessor path.
+        numbers.push_back("10000000000");
+        if (TStringBuf(argv[2]) == "2") {
+            numbers.push_back("10000000001");
+        }
+    } else {
+        numbers = {"1", "2.5", "10000000000", "10000000001", "9007199254740991"};
+    }
     std::vector<TString> scalar;
     for (ui32 i = 0; i < numbers.size(); ++i) {
         const TString document = TStringBuilder() << "{" << key << ":" << numbers[i] << "}";
@@ -109,8 +123,17 @@ int main(int argc, char** argv) {
     const auto binary = Project(rows, NS::EValueType::BinaryJson, path);
     const auto native = Project(rows, NS::EValueType::Double, path);
     Cout << "number\tscalar\tbinary subcolumn\tnative subcolumn" << Endl;
+    bool matches = true;
     for (ui32 i = 0; i < numbers.size(); ++i) {
         Cout << numbers[i] << '\t' << scalar[i] << '\t' << binary[i] << '\t' << native[i] << Endl;
+        if (example && (scalar[i] != "1e+10" || binary[i] != numbers[i] || native[i] != numbers[i])) {
+            matches = false;
+        }
     }
     Cout << "distinct values\t" << Distinct(scalar) << '\t' << Distinct(binary) << '\t' << Distinct(native) << Endl;
+    if (!matches) {
+        Cerr << "Native results differ from the verifier's conditional example" << Endl;
+        return 1;
+    }
+    return 0;
 }

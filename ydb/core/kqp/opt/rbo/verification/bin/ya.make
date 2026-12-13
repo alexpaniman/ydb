@@ -23,6 +23,7 @@ PY_SRCS(
     native_adapter/endpoints.py
     native_adapter/group_csv.py
     native_adapter/inventory.py
+    native_adapter/json_example.py
     native_adapter/lower.py
     native_adapter/moment_csv.py
     native_adapter/reannotation.py

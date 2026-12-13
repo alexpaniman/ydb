@@ -114,6 +114,23 @@ class ContractTest(unittest.TestCase):
         with self.assertRaises(AdapterError):
             load_assumptions(self.path)
 
+    def test_json_path_single_token_and_quoted_member_boundaries(self):
+        from native_adapter.contracts import json_member_name
+
+        for path, key in (('$."_"', '_'), ('$._a', '_a'), ('$.__', '__'), ('$.a$b', 'a$b'),
+                          ("$.'a.b'", 'a.b'), ('$."a b"', 'a b'), ('$."東京"', '東京'),
+                          ('$."a\'b"', "a'b"), ("$.'a\"b'", 'a"b')):
+            with self.subTest(path=path):
+                self.assertEqual(json_member_name(path), key)
+                lower(project_json(path, stored_column=True))
+                lower(stored_json(path))
+        for path in ('$._', '$.$', '$.1', '$.a.b', '$.x[0]', '$."x"."y"', '$.""', r'$."a\nb"', '$."a\nb"'):
+            with self.subTest(path=path):
+                self.assertIsNone(json_member_name(path))
+                for raw in (project_json(path, stored_column=True), stored_json(path)):
+                    with self.assertRaisesRegex(AdapterError, "static single-member path"):
+                        lower(raw)
+
     @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
     def test_contracts_do_not_leak_between_checks_or_invent_witnesses(self):
         original = fixtures.Fixture().raw
@@ -232,6 +249,9 @@ class ContractTest(unittest.TestCase):
         self.assertTrue(condition["before"].endswith("JsonValue.NullOnEmptyOrError"))
         self.assertTrue(condition["after"].endswith("KqpOlapJsonValue"))
         self.assertEqual(condition["literal_arguments"], [{"type": "Utf8", "value": "$.item"}])
+        example = report["conditional_counterexample"]
+        self.assertEqual(example["witness"]["T"][0], {"k": '{"item":10000000000}', "extra": 0})
+        self.assertEqual(example["output_bags"]["after"], ["10000000000", "10000000001"])
         scan["pushed_limit"] = {"kind": "literal", "type": "Uint64", "value": 1}
         with self.assertRaisesRegex(AdapterError, "unrestricted read"):
             lower(raw)
@@ -255,6 +275,85 @@ class ContractTest(unittest.TestCase):
                 self.assertEqual(condition["literal_arguments"], [{"type": "Utf8", "value": path}])
                 self.assertEqual(condition["before"].endswith("JsonValue.NullOnEmptyOrError"), first is scalar)
                 self.assertEqual(condition["after"].endswith("KqpOlapJsonValue"), first is scalar)
+                example = v["conditional_counterexample"]
+                self.assertEqual(example["status"], "COUNTEREXAMPLE_CONDITIONAL")
+                self.assertEqual(example["condition"]["accessor"], "ColumnShard.SubColumns.VisitValues")
+                self.assertEqual(example["replay"], ["kqp_rbo_json_replay", "--example-rows", "2", path])
+                member = "item" if path == "$.item" else "a.b"
+                self.assertEqual([json.loads(r["k"]) for r in example["witness"]["T"]],
+                                 [{member: 10**10}, {member: 10**10 + 1}])
+                # This pair has no DISTINCT. Both copies must reach the client.
+                self.assertEqual(example["output_bags"]["before" if first is scalar else "after"], ["1e+10"] * 2)
+                self.assertEqual(example["output_bags"]["after" if first is scalar else "before"],
+                                 ["10000000000", "10000000001"])
             changed_path = self.verify(scalar, stored_json("$.other"), "--rows", "2")
             self.assertEqual(changed_path["status"], "UNKNOWN")
             self.assertNotIn("equivalence_condition", changed_path)
+            self.assertNotIn("conditional_counterexample", changed_path)
+
+    @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
+    def test_subcolumn_witness_obeys_every_row_restriction(self):
+        pair = project_json("$.id", stored_column=True), stored_json("$.id")
+        for raw in pair:
+            table, = raw["catalog"]["tables"]
+            table["columns"].extend(dict(name=c, type="Int32", nullable=False) for c in ("a", "b"))
+            table["unique_keys"] = [dict(columns=["a"], nulls_distinct=False)]
+
+        for flags, keys in (
+            (["--rows=1"], [0]),
+            (["--rows=2", "--table-rows=T=1"], [0]),
+            (["--rows=2", "--integer-range=T.a=-4..-3"], [-4, -3]),
+            (["--rows=2", "--integer-range=T.a=7..7"], [7]),
+            (["--rows=2", "--integer-range=T.b=0..0", "--max-key-rows=T:b=1"], [0]),
+            (["--rows=2", "--integer-range=T.b=0..0", "--determines=T:b=a"], [0]),
+        ):
+            with self.subTest(flags=flags):
+                result = self.verify(*pair, *flags)
+                self.assertEqual(result["status"], "UNKNOWN", result)
+                self.assertNotIn("witness", result)
+                example = result["conditional_counterexample"]
+                self.assertEqual([r["a"] for r in example["witness"]["T"]], keys)
+                self.assertEqual(example["replay"][2], str(len(keys)))
+        for flags in (["--rows=0"], ["--rows=3", "--max-key-rows=T:a=0"]):
+            result = self.verify(*pair, *flags)
+            self.assertEqual(result["status"], "VERIFIED_BOUNDED", result)
+            self.assertNotIn("conditional_counterexample", result)
+
+        # A nullable key still rejects two equal non-NULL assignments.
+        for raw in pair:
+            table, = raw["catalog"]["tables"]
+            table["columns"][1]["nullable"] = True
+            table["unique_keys"][0]["nulls_distinct"] = True
+        result = self.verify(*pair, "--rows=2", "--integer-range=T.a=7..7")
+        self.assertEqual([r["a"] for r in result["conditional_counterexample"]["witness"]["T"]], [7])
+
+    def test_subcolumn_trace_requires_unfiltered_matching_distinct_and_take(self):
+        from dataclasses import replace
+        from native_adapter.json_example import subcolumn_example
+        from rbo_verifier.ir import Aggregate, AggregateTrait, Expr, Filter, Limit, parse_snapshot
+        from rbo_verifier.row_lifting import function_condition
+
+        def distinct(raw, take, filtered=False):
+            snap = parse_snapshot(lower(raw))
+            plan = snap.plan
+            name, = plan.output
+            trait = AggregateTrait(name, "distinct", "value", "Utf8", True, False, False)
+            group = Aggregate("d", plan.root, (name,), (trait,), "undefined", True)
+            inputs = plan.nodes
+            if filtered:
+                inputs += (Filter("f", plan.root, Expr("literal", result_type="Bool", nullable=False, value=False)),)
+                group = replace(group, input="f")
+            count = Expr("literal", result_type="Uint64", nullable=False, value=take)
+            limit = Limit("take", "d", count, None, "undefined")
+            return replace(snap, plan=replace(plan, nodes=(*inputs, group, limit), root="take", output=("value",)))
+
+        scalar, stored = project_json("$.item", stored_column=True), stored_json("$.item")
+        for count in (1, 2):
+            a, b = distinct(scalar, count), distinct(stored, count)
+            condition = function_condition(a, b)
+            example = subcolumn_example(a, condition, 10**18)
+            self.assertEqual(len(example["witness"]["T"]), count)
+            self.assertEqual(example["output_bags"]["before"], ["1e+10"])
+            self.assertEqual(len(example["output_bags"]["after"]), count)
+            self.assertIsNone(function_condition(a, distinct(stored, count, filtered=True)))
+            self.assertIsNone(function_condition(a, distinct(stored, count + 1)))

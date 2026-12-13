@@ -87,18 +87,21 @@ def main(arguments=None):
         from .constant_context import check_files
         from .contracts import load_assumptions
         from .inventory import resolve_rewrite
+        from .json_example import subcolumn_example
         return verify([*arguments[1:], "--diagnostic-transformation-pair"],
                       native_loader=partial(load_for_verification, allow_native_context=True),
                       native_explicit_loader=partial(load_for_verification, allow_native_context=True, explicit_rows=True),
                       native_observation_loader=partial(load_for_verification, observation=True),
-                      native_rewrite_loader=resolve_rewrite,
+                      native_rewrite_loader=resolve_rewrite, native_function_example=subcolumn_example,
                       native_context_prover=check_files, native_contract_loader=load_assumptions)
     if arguments[:1] == ["verify-endpoint"]:
         from functools import partial
         from rbo_verifier.cli import main as verify
         from .endpoints import load_capture
+        from .json_example import subcolumn_example
         endpoint = partial(load_for_verification, endpoint=True)
-        return verify(arguments[1:], native_loader=endpoint, native_capture_loader=partial(load_capture, load_endpoint=endpoint))
+        return verify(arguments[1:], native_loader=endpoint, native_capture_loader=partial(load_capture, load_endpoint=endpoint),
+                      native_function_example=subcolumn_example)
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("inventory", help="compare typed expression shapes and operator sites across capture pairs")
