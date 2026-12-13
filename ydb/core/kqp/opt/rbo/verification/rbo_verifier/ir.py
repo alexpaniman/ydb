@@ -599,6 +599,9 @@ class RequiredGroupBound:
     keys: tuple[str, ...]
     maximum: int
     reason: str
+    # Only a COUNT guard can be studied under alternative evaluation
+    # timings. A sort tie or an arithmetic capacity check cannot.
+    guard_project: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -612,6 +615,11 @@ class NativeContextBoundary:
     snapshot: Snapshot
     reason: str
     group_bounds: tuple[RequiredGroupBound, ...] = ()
+
+    @property
+    def only_scalar_guards(self) -> bool:
+        return bool(self.group_bounds) and all(
+            limit.guard_project is not None and limit.maximum == 1 for limit in self.group_bounds)
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,18 +1,24 @@
 """Cross-check scalar invocation counts, values and producer coverage separately."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+import io
 from itertools import combinations, product
+import json
 import os
 import subprocess
 import unittest
+from unittest import mock
 
+from native_adapter.cli import main
 from native_adapter.scalar_demand import _search, find_demand_input
 from native_adapter.scalar_timing import verify_timing
 from rbo_verifier import guard_probe, smt, verify
 from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, OuterBind, Plan, Project, Projection,
-    ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table,
+    NativeContextBoundary, RequiredGroupBound, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder,
+    SubplanOutput, Table,
 )
 from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
 from rbo_verifier.relation import Database
@@ -109,6 +115,68 @@ def expected_failures(tables, *, domain, null_safe, gated, required_comparison):
     return error, smt.and_(produced, smt.not_(error))
 
 
+def copy_before_filter(snapshot):
+    *inputs, test = snapshot.plan.nodes
+    copied = Project("copy", test.input, tuple(Projection(k, col(k)) for k in ("z", "s", "p")), False)
+    return replace(snapshot, plan=replace(snapshot.plan, nodes=(*inputs, copied, replace(test, input=copied.id))))
+
+
+class AssignedScalarTests(unittest.TestCase):
+    def setUp(self):
+        self.anchor, self.after = pair(domain=False)
+        self.before = copy_before_filter(self.after)
+        self.guard = RequiredGroupBound("marked", ("k",), 1, "scalar count", guard_project="checked")
+
+    def compare(self, *args, extra=(), after=None):
+        choice = NativeContextBoundary(after or self.after, "count", (self.guard, *extra))
+        loads = [(self.before, "a"), (choice, "b"), (self.anchor, "c")]
+        command = "verify-scalar-timing" if "--timing" in args else "verify"
+        out = io.StringIO()
+        with (mock.patch("native_adapter.cli.load_for_verification", side_effect=loads),
+              mock.patch("native_adapter.constant_context.check_files", return_value=None),
+              redirect_stdout(out), redirect_stderr(out)):
+            main([command, "before", "after", "--observation", "anchor", "--solver", SOLVER or "unused", *args])
+        return json.loads(out.getvalue())
+
+    def test_check_timing_crosses_only_plain_copies(self):
+        for timing in ("producer", "consumer"):
+            result = self.compare("--rows", str(10**18), "--timing", timing)
+            self.assertEqual(result["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+            self.assertEqual(result["proof_method"], "keyed_scalar_demand_congruence")
+            self.assertEqual(result["timing"], timing)
+            self.assertEqual(result["native_structure_sha256"]["after"], "b")
+            tie = RequiredGroupBound("attach", ("p",), 1, "visible sort tie")
+            blocked = self.compare("--timing", timing, extra=(tie,))
+            self.assertEqual(blocked["status"], "UNKNOWN")
+            self.assertIn("visible sort tie", blocked["reason"])
+        # A same-typed substitution can change which field is consumed.
+        original = self.before.plan.node_map()["copy"].columns
+        edited = change(self.before, "copy", columns=(Projection("z", col("p")), *original[1:]))
+        self.assertFalse(proves(edited, self.after, timing="consumer"))
+        with self.assertRaisesRegex(ValueError, "cannot trace"):
+            verify_timing(edited, self.after, self.anchor, 2, None, 5000, 5000, "consumer")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_assigned_join_reports_unused_group_without_deciding_its_timing(self):
+        for cap in (2, 10**18):
+            report = self.compare("--rows", str(cap))
+            self.assertEqual(report["status"], "UNKNOWN")
+            self.assertEqual(report["in_domain_proof_method"], "logical_guarded_congruence")
+            self.assertNotIn("proof_method", report)
+            sample = report["guard_example"]
+            self.assertEqual(sample["witness"]["P"], [])
+            self.assertEqual(len(sample["witness"]["T"]), 2)
+            self.assertEqual(sample["failed_guards"], [
+                {"side": side, "node": "checked", "condition": "unprobed_group"} for side in ("before", "after")])
+        self.assertEqual(self.compare("--rows", "1")["status"], "VERIFIED_BOUNDED")
+        self.assertEqual(self.compare("--rows", "2", "--explicit-rows")["status"], "UNSUPPORTED")
+        self.assertEqual(self.compare("--rows", str(2**64))["status"], "UNSUPPORTED")
+        self.assertEqual(self.compare("--rows", "2", extra=(replace(self.guard, guard_project="other"),))["status"],
+                         "UNSUPPORTED")
+        changed = change(self.after, "attach", keys=(JoinKey("z", "k"),))
+        self.assertEqual(self.compare("--rows", "2", after=changed)["status"], "UNSUPPORTED")
+
+
 class KeyedScalarTests(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_error_and_exclusion_match_duplicate_base_rows(self):
@@ -121,10 +189,19 @@ class KeyedScalarTests(unittest.TestCase):
                                   nullable=nullable, null_safe=null_safe):
                     self._check_guard(domain, optional, gated, output, nullable, null_safe)
 
-    def _check_guard(self, domain, optional, gated, output, nullable, null_safe):
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_intermediate_copies_preserve_the_duplicate_row_error_condition(self):
+        for optional, gated in product((False, True), repeat=2):
+            for nullable, null_safe in ((False, False), (True, False), (True, True)):
+                with self.subTest(optional=optional, gated=gated, nullable=nullable, null_safe=null_safe):
+                    self._check_guard(False, optional, gated, False, nullable, null_safe, copied=True)
+
+    def _check_guard(self, domain, optional, gated, output, nullable, null_safe, *, copied=False):
         gate = Expr("lt", (col("z"), Expr("literal", result_type="Int64", nullable=False, value=3)))
         _, plan = pair(domain=domain, nullable=nullable, null_safe=null_safe,
                        gate=gate if gated else None, output=output)
+        if copied:
+            plan = copy_before_filter(plan)
         if optional:
             probe, lookup = plan.tables
             p, z = probe.columns

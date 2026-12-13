@@ -13,7 +13,7 @@ from rbo_verifier.bundle import _prepare_bundle, _union_catalog, build_scalar_gu
 from rbo_verifier.cli import (
     _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions, load_native_pair,
 )
-from rbo_verifier.ir import Expr, Filter, ScalarSubplan, _conjuncts, expression_columns
+from rbo_verifier.ir import Expr, Filter, NativeContextBoundary, ScalarSubplan, Snapshot, _conjuncts, expression_columns
 from rbo_verifier.physical_congruence import bounded_scalar_guards, scalar_guards_match_demanded_errors
 from rbo_verifier.stages import TASKS
 from rbo_verifier.verify import SolverError, VerificationError, decode_model_inputs, query_diagnostic_obligations
@@ -139,6 +139,18 @@ def find_inputs(pairs, tables, bound, solver, timeout_ms, construction_ms):
     return {**report, "status": "NO_CANDIDATE" if absent else "UNKNOWN"}
 
 
+def _timing_input(plan):
+    """The timing assumption covers only the audited COUNT check on an assigned join."""
+    if isinstance(plan, NativeContextBoundary):
+        if not plan.only_scalar_guards:
+            blocker = next((limit.reason for limit in plan.group_bounds if limit.guard_project is None), plan.reason)
+            raise ValueError(blocker)
+        return plan.snapshot
+    if not isinstance(plan, Snapshot):
+        raise ValueError("scalar timing requires a logical snapshot")
+    return plan
+
+
 def main(arguments, load_endpoint, load_logical, *, compare=False):
     parser = argparse.ArgumentParser(description=(
         "Compare logical results assuming one explicit timing for checked scalars." if compare else __doc__))
@@ -179,6 +191,10 @@ def main(arguments, load_endpoint, load_logical, *, compare=False):
             if logical:
                 before, after, anchor, digests = load_native_pair(*pair, load_logical)
                 metadata["native_structure_sha256"] = digests
+                if compare:
+                    if not isinstance(anchor, Snapshot):
+                        raise ValueError("scalar timing needs an independent logical observation")
+                    before, after = _timing_input(before), _timing_input(after)
                 tables = before.tables
             else:
                 pairs, metadata = load_capture(options.capture, load_endpoint)

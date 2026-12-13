@@ -18,7 +18,7 @@ from .ir import (
 )
 from .lateral_expansion import expand_lateral_joins, scalar_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import _plain_projection, comparison_probe, unordered_inputs
+from .logical_scalar import _plain_projection, comparison_input, comparison_probe, unordered_inputs
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
 from .subquery_rules import bag_consumer, copy_column, fresh_names, subquery_form
 from .types import INTEGER_TYPES
@@ -51,7 +51,7 @@ def grouped_probe(validated, checked, column):
         consumer = current.id
         current = nodes[current.input]
     test = current if isinstance(current, Filter) else None
-    join = nodes[test.input] if test else current
+    join = comparison_input(nodes, test) if test else current
     if (not isinstance(join, Join) or join.kind != "left" or join.right != checked.id
             or not join.keys or join.predicate != _TRUE):
         return None

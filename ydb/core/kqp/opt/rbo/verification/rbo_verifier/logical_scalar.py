@@ -68,6 +68,15 @@ def unordered_inputs(validated: ValidatedPlan) -> ValidatedPlan:
     return ValidatedPlan(replace(snapshot, plan=plan))
 
 
+def comparison_input(nodes, test: Filter):
+    """Follow a comparison through maps that only keep or reorder named fields."""
+    node = nodes[test.input]
+    while _plain_projection(node) and all(
+            c.expression.kind == "column" and c.expression.column == c.output for c in node.columns):
+        node = nodes[node.input]
+    return node
+
+
 def comparison_probe(predicate, value, left):
     """Return the probe column in a direct comparison with a checked field."""
     if (predicate.kind not in {"eq", "lt", "lte", "gt", "gte"} or len(predicate.args) != 2
@@ -119,7 +128,7 @@ def demanded_error(
         current = nodes[current.input]
     if not isinstance(current, Filter):
         return result
-    join = nodes[current.input]
+    join = comparison_input(nodes, current)
     if not isinstance(join, Join) or join.kind != "left" or join.right != checked.id:
         return result
     # A nullable probe or a compound predicate can bypass the comparison.

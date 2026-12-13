@@ -557,6 +557,8 @@ def build_transformation_pair_problem(
             if problem is not None:
                 return problem
             if required_native_context is not None:
+                if structural_only:
+                    return None
                 raise VerificationError(f"native contexts differ: {required_native_context}")
             native_context_prover = None
         try:
@@ -954,7 +956,7 @@ def _build_problem(
         # The typed interfaces above establish compatibility with the anchor.
         observation = "bag_and_sequence" if observed_order is None else ("sequence" if observed_order else "bag")
         problem = _native_context_problem(before, after, row_bound, timeout_ms, native_context_prover, observation)
-        if problem is None:
+        if problem is None and not structural_only:
             raise VerificationError(f"native contexts differ: {required_native_context}")
         return problem
     proof_method = None

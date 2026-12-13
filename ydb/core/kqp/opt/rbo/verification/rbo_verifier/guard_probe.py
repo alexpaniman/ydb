@@ -25,12 +25,9 @@ class GuardProbe:
     sample_bounds: dict
 
 
-def _guard_only(problem):
-    """Only the timing of a top-level count check can still block this proof."""
-    return (problem.proof_method == "logical_guarded_congruence"
-            and problem.semantic_mode is None
+def _scalar_sites_only(problem):
+    return (problem.semantic_mode is None
             and not (problem.abstract_udf or problem.abstract_text or problem.abstract_integral_average)
-            and problem.semantic_mismatch is not None and problem.semantic_mismatch.predicate == smt.FALSE
             and problem.soundness_exclusion is not None
             and any(b.predicate != smt.FALSE for b in problem.soundness_exclusions)
             and all(b.scalar_guard_side in {"before", "after"}
@@ -38,11 +35,46 @@ def _guard_only(problem):
                     for b in problem.soundness_exclusions))
 
 
+def _guard_only(problem):
+    """Only the timing of a top-level count check can still block this proof."""
+    return (problem.proof_method == "logical_guarded_congruence" and _scalar_sites_only(problem)
+            and problem.semantic_mismatch is not None and problem.semantic_mismatch.predicate == smt.FALSE)
+
+
 def at_bound(problem, bound):
     """Reuse the already built small problem without changing its proof obligation."""
     if not _guard_only(problem):
         return None
     return GuardProbe(problem, problem.observation_kind, bound, bound_json(bound))
+
+
+def prepare_assigned_join(before, after, observation, bound, timeout_ms, boundaries):
+    """Diagnose a change of join implementation with the same checked lookup.
+
+    A projection proof of the logical skeleton alone can miss a change of
+    evaluation timing. Evaluate the original guard sites and keep the
+    exclusion for every unused failing group, even on identical skeletons.
+    """
+    size = bound if isinstance(bound, int) else bound.default
+    if (size < 2 or not applicable(before, after) or not boundaries
+            or not all(b.only_scalar_guards for b in boundaries)):
+        return None
+    sample = 2 if isinstance(bound, int) else replace(bound, default=2)
+    problem = verify.build_transformation_pair_problem(
+        before, after, sample, timeout_ms, observation_snapshot=observation, explicit_rows=True)
+    if not _scalar_sites_only(problem):
+        return None
+    sites = problem.soundness_exclusions
+    if len(sites) != 2 or {s.scalar_guard_side for s in sites} != {"before", "after"}:
+        return None
+    if any(s.matched_guard_node is None for s in sites):
+        return None
+    matched = {s.scalar_guard_side: s.matched_guard_node for s in sites}
+    for boundary in boundaries:
+        side = "before" if boundary.snapshot is before else "after" if boundary.snapshot is after else None
+        if side is None or any(limit.guard_project != matched[side] for limit in boundary.group_bounds):
+            return None
+    return _prove_at_bound(before, after, problem, sample, bound)
 
 
 def prepare(before, after, observation, bound, timeout_ms):
@@ -56,7 +88,10 @@ def prepare(before, after, observation, bound, timeout_ms):
                                                        observation_snapshot=observation)
     if not _guard_only(problem):
         return None
+    return _prove_at_bound(before, after, problem, sample, bound)
 
+
+def _prove_at_bound(before, after, problem, sample, bound):
     # The small problem establishes the observation and the guard sites.
     # Its cardinality and arithmetic proofs do not extend to larger inputs.
     # Recheck the entire conditional argument, including COUNT headroom.
@@ -115,7 +150,9 @@ def check(probe, solver, bound, timeout_ms):
     reason = "a model-domain exclusion is reachable within the bound"
     if len(reasons) == 1 and None not in reasons:
         reason += " (" + reasons.pop() + ")"
-    result = verify.Result("UNKNOWN", bound, in_domain_proof_method=problem.proof_method, reason=reason)
+    # The proof comes from guarded_inputs at the requested bound, even
+    # when the sample used the explicit evaluator to locate the guards.
+    result = verify.Result("UNKNOWN", bound, in_domain_proof_method="logical_guarded_congruence", reason=reason)
     return {
         **result.to_json(), "observation_kind": probe.observation,
         "guard_example": {"sample_bounds": probe.sample_bounds, "failed_guards": failed_guards, **inputs},
