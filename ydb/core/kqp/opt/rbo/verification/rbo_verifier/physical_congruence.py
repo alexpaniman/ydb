@@ -450,14 +450,14 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
 
 
 def single_row_endpoint(before, after, row_bound):
-    """Return a checked logical counterpart for a row-local physical bag.
+    """Return the reduction and a checked logical counterpart for a row-local endpoint.
 
     Check placement, duplicate removal and pushed limits at the requested
     bound. A singleton alone cannot distinguish a bad shuffle or local cap.
     The caller still evaluates the original staged endpoint with SMT.
     """
-    from .row_lifting import bag_shape
-    shape = bag_shape(before.snapshot)
+    from .row_lifting import single_row_shape
+    shape = single_row_shape(before.snapshot)
     if shape is None:
         return None
     folded = _logical_endpoint(after.snapshot, after.schemas, row_bound=row_bound)
@@ -467,7 +467,7 @@ def single_row_endpoint(before, after, row_bound):
         ValidatedPlan(folded)
     except SnapshotError:
         return None
-    return folded if bag_shape(folded) == shape else None
+    return (shape.method, folded) if single_row_shape(folded) == shape else None
 
 
 def _subtree(snapshot, nodes, root, output):

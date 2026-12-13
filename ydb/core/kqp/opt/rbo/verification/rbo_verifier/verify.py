@@ -35,7 +35,7 @@ from .ir import (
     query_parameters,
 )
 from .outcomes import ScheduleProof
-from .row_lifting import bag_shape
+from .row_lifting import bag_shape, single_row_shape
 from .relation import (
     Database,
     Evaluator,
@@ -1010,22 +1010,21 @@ def _build_problem(
         database_bound = row_bound
         folded = None
         if (row_bound if isinstance(row_bound, int) else row_bound.default) > 1:
-            lift = False
-            if logical is not None and terminals is None and observed_order is not True:
-                shape = bag_shape(before)
-                lift = shape is not None and shape == bag_shape(after)
+            if logical is not None:
+                # Check the original roots. Terminal stripping alone can
+                # hide a changed comparator, offset or top count.
+                shape = single_row_shape(originals[0], allow_bag=terminals is None and observed_order is not True)
+                if shape is not None and shape == single_row_shape(originals[1]):
+                    proof_method = shape.method
             elif allow_physical_congruence and no_observers and certificate is None and observed_order is not True:
-                # With no explicit observation, the Initial determines
-                # ordering. An admitted scan/map/filter bag has no order.
                 from .physical_congruence import single_row_endpoint
-                folded = single_row_endpoint(before_validated, after_validated, row_bound)
-                lift = folded is not None
-            if lift:
-                # The input restrictions hold on every singleton subset.
-                # The same optional DISTINCT and TAKE preserve equality and
-                # cannot mask a difference on a singleton.
+                reduction = single_row_endpoint(before_validated, after_validated, row_bound)
+                if reduction is not None:
+                    proof_method, folded = reduction
+            if proof_method is not None:
+                # The input restrictions hold on every singleton subset,
+                # and the common suffix is the identity on a singleton.
                 database_bound = 1 if isinstance(row_bound, int) else replace(row_bound, default=1)
-                proof_method = "single_row_bag_smt"
         database = Database(before, database_bound, script, logical_key_compaction=(
             separate_stage_choices and before.stage_graph is None and after.stage_graph is None))
         router = Router(script)

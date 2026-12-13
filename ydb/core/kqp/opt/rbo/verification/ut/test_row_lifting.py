@@ -5,9 +5,9 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Limit, Plan, Project, Projection,
-    Scan, ScanColumn, Snapshot, Stage, StageEdge, StageGraph, StageOutput, Table,
+    Scan, ScanColumn, Snapshot, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, Table,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_lifting import bag_shape
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_lifting import bag_shape, ordered_shape
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_problem, build_transformation_pair_problem, solve
 from .test_join import SOLVER
 
@@ -45,6 +45,29 @@ def plan(steps, *, kind="gt", value=10, pushed=False):
         nodes.append(node)
     nodes.append(Project("out", nodes[-1].id, (Projection("result", col(output)),), False))
     return Snapshot((table,), Plan(tuple(nodes), "out", ("result",), ()), unordered_result=True)
+
+
+def ordered(*, pushed=False, threshold=11, key="x", ascending=True, nulls_first=True, cap=2, staged=False):
+    source = plan(() if pushed else ("filter",), kind="gte" if pushed else "gt",
+                  value=threshold if pushed else 10, pushed=pushed)
+    *body, out = source.plan.nodes
+    order = (SortOrder(key, ascending, nulls_first),)
+    top = Sort("sorted", body[-1].id, order, count(cap) if pushed else None, "undefined")
+    take = Limit("take", top.id, count(cap), None, "undefined")
+    graph = None
+    if staged:
+        body[0] = replace(body[0], storage="column")
+        top = replace(top, phase="intermediate")
+        take = replace(take, phase="final")
+        stages = (
+            Stage("src", (body[0].id, top.id), (), (StageOutput(0, top.id),), "column"),
+            Stage("out", (take.id, out.id), (top.id,), (StageOutput(0, out.id),), None),
+        )
+        merge = StageEdge("m", "src", "out", 0, 0, 0, "merge", order=order)
+        graph = StageGraph("out", stages, (merge,))
+    nodes = (*body, top) if pushed and not staged else (*body, top, take)
+    nodes += (replace(out, input=nodes[-1].id, ordered=True),)
+    return replace(source, plan=replace(source.plan, nodes=nodes), unordered_result=False, stage_graph=graph)
 
 
 def staged_distinct(*, threshold=11, mapped=False, local=2, global_limit=2):
@@ -99,6 +122,56 @@ class RowLiftingTest(unittest.TestCase):
                         problem, direct = self.compare(left, right, cap, explicit=True)
                         self.assertIsNone(problem.proof_method)
                         self.assertEqual(direct.status, expected)
+
+    def test_visible_order_prefix_and_merge_match_explicit_rows(self):
+        for staged in (False, True):
+            for threshold, expected in ((11, "VERIFIED_BOUNDED"), (10, "COUNTEREXAMPLE")):
+                before, after = ordered(), ordered(pushed=True, threshold=threshold, staged=staged)
+                for n in (2, 10**18):
+                    with self.subTest(staged=staged, threshold=threshold, rows=n):
+                        if staged:
+                            problem = build_problem(before, after, n, 5000, use_physical_congruence=True, explicit_rows=n == 2)
+                            result = solve(problem, SOLVER, n, 5000)
+                        else:
+                            problem, result = self.compare(before, after, n, explicit=n == 2)
+                        self.assertEqual(problem.proof_method, None if n == 2 else "single_row_ordered_smt")
+                        self.assertEqual(len(problem.witness["items"]), 2 if n == 2 else 1)
+                        self.assertEqual(result.status, expected)
+
+    def test_order_changes_need_two_rows(self):
+        a = ordered()
+        for change in (dict(ascending=False), dict(cap=1), dict(key="y")):
+            b = ordered(**change)
+            with self.subTest(change=change):
+                self.assertEqual(self.compare(a, b, 1, explicit=True)[1].status, "VERIFIED_BOUNDED")
+                problem, result = self.compare(a, b, 2)
+                self.assertNotEqual(problem.proof_method, "single_row_ordered_smt")
+                self.assertEqual(result.status, "COUNTEREXAMPLE")
+
+    def test_merge_cannot_restore_an_undersized_local_prefix(self):
+        a = ordered()
+        b = ordered(pushed=True, staged=True)
+        scan, top, take, out = b.plan.nodes
+        b = replace(b, plan=replace(b.plan, nodes=(scan, replace(top, limit=count(1)), take, out)))
+        for n, status in ((1, "VERIFIED_BOUNDED"), (2, "COUNTEREXAMPLE")):
+            problem = build_problem(a, b, n, 5000, use_physical_congruence=True)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, n, 5000).status, status)
+
+    def test_ordered_shape_requires_visible_keys_and_total_row_maps(self):
+        a = ordered()
+        self.assertNotEqual(ordered_shape(a), ordered_shape(ordered(nulls_first=False)))
+        self.assertIsNone(ordered_shape(ordered(key="y")))
+        scan, predicate, sort, take, out = a.plan.nodes
+        checked = replace(out, columns=(replace(out.columns[0], error_on_null=True),))
+        for nodes in (
+            (scan, predicate, sort, replace(take, offset=count(1)), out),
+            (scan, predicate, sort, replace(take, count=count(0)), out),
+            (scan, predicate, sort, take, checked),
+            (scan, replace(sort, input=scan.id), take, replace(predicate, input=take.id), replace(out, input=predicate.id)),
+            (scan, predicate, replace(take, input=predicate.id), replace(sort, input=take.id), replace(out, input=sort.id)),
+        ):
+            self.assertIsNone(ordered_shape(replace(a, plan=replace(a.plan, nodes=nodes))))
 
     def test_physical_singleton_compares_the_original_stage_routes(self):
         before = plan(("filter", "distinct", 2))

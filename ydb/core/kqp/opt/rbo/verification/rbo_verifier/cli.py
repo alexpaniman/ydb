@@ -23,6 +23,7 @@ from .bounds import bound_json, resolve_table_bounds
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
 from .errors import DecimalAccumulatorLimit, RowConstructionLimit
+from .row_lifting import SINGLE_ROW_METHODS
 from .stages import TASKS
 from .verify import (
     ObservationSchemaMismatch,
@@ -566,7 +567,7 @@ def _optional_output_comparison(options, pair, observation, bound, started):
         details["observation_kind"] = problem.observation_kind
     if result.status == "VERIFIED_BOUNDED":
         details["proof_method"] = problem.proof_method or "smt"
-    if problem.proof_method == "single_row_bag_smt":
+    if problem.proof_method in SINGLE_ROW_METHODS:
         details["solver_row_bound"] = 1
     return details
 
@@ -891,7 +892,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             observation_metadata["observation_kind"] = problem.observation_kind
         if problem.proof_method is not None:
             observation_metadata["proof_method"] = problem.proof_method
-        if problem.proof_method == "single_row_bag_smt":
+        if problem.proof_method in SINGLE_ROW_METHODS:
             observation_metadata["solver_row_bound"] = 1
         if options.emit_smt is not None:
             options.emit_smt.write_text(formula, encoding="utf-8")

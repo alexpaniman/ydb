@@ -150,8 +150,13 @@ and the same positive unordered LIMIT. These operations preserve equality
 of the input bags and leave a single output row intact. See the
 [proof and exclusions](../TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit).
 
-Receipts record `proof_method: single_row_bag_smt`, the requested bound
-and `solver_row_bound: 1`. The SMT check preserves NULLs and the declared
+An ordered pair may instead use matching visible ORDER BY keys with
+the same positive top count or no limit. This includes a local top
+and merge when the physical checks establish the global prefix.
+The receipt records `single_row_bag_smt` or `single_row_ordered_smt`,
+the requested bound and `solver_row_bound: 1`. Use `--explicit-rows`
+at small bounds to compare without this reduction.
+The SMT check preserves NULLs and the declared
 input restrictions. An abstract function can still give `UNKNOWN`.
 When an `equivalence_condition` is present, compare the two named functions
 on the reported column and literal arguments. They must return the same

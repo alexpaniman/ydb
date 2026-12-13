@@ -2875,10 +2875,28 @@ for the two steps and hence equal result languages. [Tests](ut/test_row_lifting.
 compare this argument with the full evaluator and exercise pairs that
 first disagree on two or three rows.
 
+For an ordered result, `single_row_ordered_smt` admits a different
+suffix. There must be exactly one sort with a nonempty key. Its full
+comparator must agree by visible output position, direction, NULL
+placement and comparison mode. Only direct copies identify these
+positions. Both sides select the same positive prefix or both keep
+the entire sequence. A TopSort and successive positive literal limits
+select the minimum of their counts. Reject offsets, filters above the
+sort, caps below it, checked maps, grouping and windows.
+
+Total projections after this sort compute one visible tuple per row.
+As the key remains visible, mapping the sorted sequence gives precisely
+the possible sorted sequences of the mapped bag. Every permutation of
+visible peers can be lifted by assigning each occurrence to its input
+row. Singleton equality therefore implies identical peer groups and
+identical possible prefixes, even if a tie straddles the cut. For Double
+the singleton comparison preserves the bits. The conclusion compares
+sets of outcomes and permits the two executions to pick different peers.
+
 For a physical endpoint the [stage proof](rbo_verifier/physical_congruence.py)
 first checks placement and any pushed limits at the **original** bound.
-It must reconstruct the same row-local bag shape, visible grouping
-keys and global limit. The solver then evaluates the original Initial
+It must reconstruct the same bag or ordered suffix, including the
+global limit. The solver then evaluates the original Initial
 and staged Final on a singleton. An undersized local cap and an
 incorrectly partitioned DISTINCT can each agree on all singleton
 inputs. The tests show the first differences with two rows and check
