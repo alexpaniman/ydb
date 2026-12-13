@@ -1610,6 +1610,25 @@ even if this extra check fails. The proposed key, table cap or dependency
 is a premise of the nested proof only. The reported replay arguments must
 resolve to exactly that proof's input domain.
 
+For a correlated scalar that groups its values before counting them,
+[singleton_scalar_lookups](rbo_verifier/subquery_congruence.py) carries
+the invocation key through projections and adds it to every lifted
+GROUP BY. Equal values from different invocations stay separate. Each
+lifted group has a nonempty key and no reduction, so an empty invocation
+still returns no rows. A global aggregate needs a separate argument.
+
+Suppose the lookup matches `x = k` and groups by `v`. The lifted group
+has keys `(x, v)`. If `x` determines `v`, every present `x` gives at most
+one group, even when many stored rows share its value. This justifies
+using MIN for the scalar and discharges the COUNT guard on that input.
+The [cardinality checker](rbo_verifier/row_cardinality.py) carries a
+dependency across grouping only when the keys retain every determinant
+and its dependent. The dependency applies only when all determinant
+fields are present. A further group key can still split the group.
+The [tests](native_adapter/tests/test_keyed_scalar.py) remove grouping
+on each side independently. Equal duplicate rows then cause a scalar
+error on the side without grouping.
+
 [The timing checker](native_adapter/scalar_timing.py) compares two logical
 plans under one fixed assumption about checked COUNT/MIN projections.
 The [demand analysis](native_adapter/scalar_demand.py) traces aliases and

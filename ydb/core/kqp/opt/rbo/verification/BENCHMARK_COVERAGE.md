@@ -26,10 +26,10 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `96191f54d00` reproduced all 886 frozen two-row
+The standalone binary at `7ee59341a29` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 93.5 seconds while other suites ran. At `a0d1973ed08` it took
-84.7 seconds on a repeat run and 119.7 during the wider replay. Of the 886
+It took 92.8 seconds while other suites ran. The previous run at
+`96191f54d00` took 93.5 seconds under similar load. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns.
@@ -40,13 +40,15 @@ filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,343 comparisons in the four suites below at both bounds
-and 2,304 generated checks at two rows, all 13,292 results matched
-`a0d1973ed08` on every verdict field. The same five
+and 2,304 generated checks at two rows, all 13,292 statuses matched
+`96191f54d00`. Only four verdicts changed. Both bounds for Decorrelation
+68 events 7 and 14 now report a [weaker sufficient restriction](#diagnosing-scalar-cardinality-gaps).
+The same five
 [capture gaps](#offline-rule-coverage) remain. Compared with
 `5f154ae09a4`, the verifier added
 [proofs under scalar lookup restrictions](#diagnosing-scalar-cardinality-gaps)
 to 134 reports and replay arguments to 27 more. All 161 still report
-`UNKNOWN` on the original inputs. The earlier standalone check verified all
+`UNKNOWN` on the original inputs. The standalone command verified all
 190 [sets of replay arguments](native_adapter/README.md#replaying-a-restricted-proof)
 against the same plan hashes.
 
@@ -57,9 +59,9 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`cd64c47591dd779c1a8cea2c5dfb00c0adedadb0a32eb997d4df498f76ecea64`.
+`eb0a42911973a6e90956619eed4cc343e0b4c8b3c76f0cb24ce2059b38217c0f`.
 
-The separate [window suite](#window-rewrites) retained 1,041 proofs at
+The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
 the number of direct SMT proofs from 422 to 1,023. The remaining 18
 comparisons have tied outputs in Window 05.
@@ -847,6 +849,14 @@ why evaluation timing matters. They leave the unconditional verdict open.
 | Decorrelation 67, 68 and 69, lookup on `b` | `--max-key-rows /Root/t2:b=1` | 3 / 3 | 3 / 3 |
 | Generated scalars, lookup on `k` | `--max-key-rows /Root/rhs:k=1` | 96 / 96 | 96 / 96 |
 
+Decorrelation 68 also proves under the weaker dependency
+`--determines /Root/t2:b=c`. The lookup groups by `c` before applying
+the count check. It can therefore accept repeated values for the same
+key. See [the grouping argument](TRUSTED_CORE.md#scalar-timing-and-complete-results).
+For required `c`, fixing `--integer-range /Root/t2.c=7..7` also works.
+The same dependency and range leave 67 and 69 open because those
+lookups count every matching row.
+
 As a control, restricting `t2.c` instead of `t2.b` left all three
 unknown at both bounds. Restricting `rhs.v` instead of `rhs.k` left
 72 unknown at both bounds. The other 24 filtered on `r.v IS NULL`.
@@ -970,8 +980,18 @@ join has no keys. The control `--table-rows /Root/t2=1` proved both
 bounds. For 67 through 69, two rows share a key. In 68 the two
 matching rows have distinct values of `t2.c`, so both survive grouping.
 At two rows, `--max-key-rows /Root/t2:b=1` proved 67 through 69.
-At 10¹⁸ this restriction proved 67 and 69. The grouped version still
-exceeded the construction limit.
+The same restriction now proves all three at 10¹⁸. The grouped lookup
+in 68 previously exceeded the construction limit at that bound.
+
+For 67 through 69, the standalone and source commands agreed on
+126 comparisons of the logical rule and the Initial-to-Final pair.
+Each ran at two rows, at 10¹⁸ and with two explicit rows. The seven
+domains were unrestricted, one or two rows per `b`, either direction
+of a dependency between `b` and `c`, and the ranges 7 through 7 or
+7 through 8 for `c`. Each mode gave five physical proofs and 16
+counterexamples. In every witness the lookup contained two rows
+with a key absent from the probe. For 68 the two `c` values differed.
+The logical rules had five proofs and 16 unknowns per mode.
 
 All 208 proofs in the two-row replay used physical plan congruence.
 Aggregation 63 now proves at both bounds. Both plans must evaluate
