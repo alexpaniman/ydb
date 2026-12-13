@@ -259,11 +259,11 @@ class Evaluator:
             raise StageError(f"source stage {stage.id!r} does not contain exactly one scan")
         scan = scans[0]
         raw_scan = evaluator.node(scan.id)
-        # Each source occurrence is sent to one task. When equal keys
-        # identify that occurrence, independent tasks cannot emit the
-        # same group for any grouping that retains the complete key.
+        # A stored key identifies one occurrence. Splitting the scan
+        # preserves uniqueness locally and sends that key to only one
+        # task. Later joins may preserve just the latter property.
         table = self.snapshot.table_map()[scan.table]
-        partition = key_facts.scan_unique_key(scan, table) if table.derived_from is None else None
+        stored_key = key_facts.scan_unique_key(scan, table) if table.derived_from is None else None
 
         def source_partition(relation: Relation, task_index: int) -> Relation:
             rows = []
@@ -288,8 +288,8 @@ class Evaluator:
                 sequence=relation.sequence,
                 order=relation.order,
                 ordinals=relation.ordinals,
-                null_safe_unique_key=relation.null_safe_unique_key,
-                task_partition_key=partition,
+                null_safe_unique_key=stored_key or relation.null_safe_unique_key,
+                task_partition_key=stored_key,
             )
 
         scan_partitions = tuple(

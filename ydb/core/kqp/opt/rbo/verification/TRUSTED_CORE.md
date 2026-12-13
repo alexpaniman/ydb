@@ -301,6 +301,34 @@ encounters a nested binder or exceeds its size budget on either substitution,
 the original predicate keeps its full quantifier. [The solver test](ut/test_smt.py)
 checks that both forms agree even when choices constrain each other.
 
+### Unique lookups across tasks
+
+[The source scan](rbo_verifier/stages.py) splits each stored occurrence
+between tasks without copying it. A complete stored key gives two facts.
+It identifies at most one row within a task and equal keys cannot occur
+on different tasks. A nullable key with NULLS DISTINCT cannot supply
+these facts for NULL groups. [The key checks](rbo_verifier/keys.py) also
+exclude Double and Decimal storage keys.
+
+Grouping gives local uniqueness. A hash shuffle gives separation across
+tasks. A gather can retain a common local key only if the key includes a
+common partition key, or if there is just one task. Broadcast copies the
+gathered result to each consumer and drops separation. A join can repeat
+an input row on its own task, and a NULL extension can introduce the same
+NULL tuple on several tasks. Only a side that contributes a real row to
+every result can pass on its partition key.
+
+For inner and one-sided outer joins, [the row evaluator](rbo_verifier/relation.py)
+can use one slot per probe if the equalities cover the lookup input's
+complete null-safe key after routing. The covering comparisons must have
+identical types and exclude Double and Decimal. Additional predicates can
+only remove matches. The evaluator still checks each candidate and keeps
+the unmatched probe for an outer join. The [broadcast test](ut/test_physical_congruence.py)
+compares both encodings and requires two matching NULL groups to survive
+when the tasks can produce them separately. The [window test](native_adapter/tests/test_keyed_scalar.py)
+keeps peer orders when a unique key includes a column outside the window
+partition and order.
+
 ### Review a new shortcut
 
 | Shortcut | Evidence required | Negative test to keep |

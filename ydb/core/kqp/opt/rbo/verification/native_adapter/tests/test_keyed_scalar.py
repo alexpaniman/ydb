@@ -224,6 +224,24 @@ class BroadcastScalarTest(unittest.TestCase):
             self.assertIsNone(explicit.proof_method)
             self.assertEqual(verify.solve(explicit, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
 
+    def test_shuffled_row_number_eliminates_only_impossible_ties(self):
+        for key, ties in ((("id",), False), (("k", "id"), False), (("id", "v"), True)):
+            before, after = numbered_lookup()
+            probe, lookup = before.tables
+            tables = (probe, replace(lookup, unique_keys=(UniqueKey(key, False),)))
+            observed = []
+
+            def observe(scope, node, family):
+                if node == "window":
+                    observed.extend(bool(o.choices) for o in family.outcomes)
+
+            # ROW_NUMBER partitions by k, orders by id and never sees v as
+            # a tiebreaker. Distinct v can therefore leave two legal orders.
+            with self.subTest(key=key):
+                verify.build_problem(replace(before, tables=tables), replace(after, tables=tables),
+                                     2, 5000, explicit_rows=True, after_node_observer=observe)
+                self.assertEqual(observed, [ties, ties])
+
     def test_wrong_order_or_split_partition_keeps_the_physical_tasks(self):
         from rbo_verifier.physical_congruence import proves_endpoint
 
