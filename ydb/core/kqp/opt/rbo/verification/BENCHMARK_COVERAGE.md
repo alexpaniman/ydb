@@ -26,24 +26,23 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `9f94f7d7c4d` reproduced all 886 frozen two-row
-JSON verdicts in 87.0 seconds with 18 workers alongside the other suites.
-The previous run at `1c8367b95e0` took 91.1 seconds under concurrent
-load. The executable ran outside the
-source tree with `PYTHONPATH` unset. The full 4,302-comparison replay
-gave 4,152 proofs, nine counterexample results and 141 unknowns. The same
-three counterexamples appear at three bounds. Only the two large-bound
-ClickBench Q4 physical reports changed. Both gained an example of rounding
-in AVG(UserID) and a checked two-row proof. All earlier fields matched.
+The standalone binary at `05c83d81f14` reproduced all 886 frozen two-row
+JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
+The run took 79.1 seconds on its own and 139.2 seconds alongside the other suites.
+The full 4,302-comparison replay matched `9f94f7d7c4d` on every verdict
+field. It gave 4,152 proofs, nine counterexample results and 141 unknowns.
+The same three counterexamples appear at three bounds.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
-All 3,343 comparisons in the four suites below matched `1c8367b95e0` at
+All 3,343 comparisons in the four suites below matched `9f94f7d7c4d` at
 both bounds. The same five [capture gaps](#offline-rule-coverage) remain.
 The 2,304 generated results also matched at two rows.
+The new [Decimal sums across joins](#decimal-sums-across-joins) suite
+adds 207 adjacent checks outside these totals.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`01b27d7e942b4d92755c99f0d653e0d043c7ce2f55a4c8ab5c62e66667de3d9e`.
+`545b43751e45f12f8e9f5607cd063ef4768d42a1528c166299c6e621241eba17`.
 
 On `1c095d8800a` against `a70f308cafd`, only JsonValueDistinct 01 event 8 changed in
 the four suites below. It now identifies the missing equality between
@@ -363,6 +362,55 @@ results as predicted. The production two-output partitioner confirmed
 the differing routes independently. These results concern a two-task
 plan and do not establish how many tasks a cluster will actually schedule.
 
+### Decimal sums across joins
+
+The [Decimal SUM workflow](offline/README.md#check-decimal-sums-across-joins)
+used exporter `5448b2a426a`, verifier `05c83d81f14` and Z3 4.16.0.
+All 15 generated queries reached new RBO. No adjacent captures were
+missing. The Initial and Final archives matched the earlier captures
+byte for byte. These comparisons are separate from the frozen workload.
+
+| Rows per table | Logical proofs | Changed logical proofs | Later proofs before stage assignment | Initial to Final |
+|---|---:|---:|---:|---:|
+| 2 | 113 / 113 | 41 / 41 | 94 / 94 | 15 / 15 |
+| 10¹⁸ | 109 / 113 | 37 / 41 | 94 / 94 | 6 / 15 |
+
+The standalone binary matched all 414 adjacent verdicts from source.
+With structural proofs disabled, Z3 confirmed all 207 two-row results.
+Ten later checks pass through a packed join that exports no columns.
+Each match still contributes one row to a subsequent SUM. Removing one
+side of a synthetic self-join gave a two-row counterexample in both modes.
+Of five mutations of the captured plans, three changed the result and
+two proved equivalent.
+
+At 10¹⁸ rows the changed logical subset fell below the default 95% target.
+All four open comparisons returned `UNKNOWN`. The standalone command
+reproduced each of the six suggested conditional proofs.
+
+| Cases | Event | Sufficient restriction on the original comparison |
+|---|---|---|
+| GeneratedOuterSum 05 and 07 | 2, Rewrite right join | Three rows per table, or total absolute scaled value of `/Root/a.v` at most 99,999,999,999,999,999 at the original row cap |
+| GeneratedSharedSum 02 and 03 | 7, Expand Replicate | 316,227,766,016,837,932 rows per table |
+
+For the [shared versus copied SUM](TRUSTED_CORE.md#finite-key-domains-and-decimal-totals-across-joins),
+a cross product can contribute 10³⁵ copies of +1 before one −1.
+The old bound could lose that last row and certify order independence.
+The corrected check keeps the full product and sum. Different arithmetic
+outcomes alone do not establish which execution orders each plan permits.
+
+The endpoint and control runs made 91 checks. They covered all 15
+Initial-to-Final pairs at two, five and 10¹⁸ rows, plus 46 comparisons
+between Initial plans. At five rows nine endpoints proved. Six stored
+SUMs needed restrictions. Both normal and explicit execution detected
+all six deliberate changes to unmatched rows and proved all six
+corresponding valid swaps at two rows.
+
+The 23 inconclusive checks included 50 sufficient restrictions. Replaying
+all 23 uniform row limits, 18 absolute sums and nine per-table limits
+proved the original comparisons under the reported conditions. Raising
+the proposed limit by one left 30 inconclusive and 20 proved. These
+limits can be conservative.
+
 ### Set operations
 
 The [set operations workflow](offline/README.md#check-set-operations)
@@ -674,7 +722,7 @@ cannot identify which intermediate rewrite caused the difference.
 
 ### Additional physical endpoints
 
-The Initial-to-Final audit at `9f94f7d7c4d` used the standalone verifier,
+The Initial-to-Final audit at `5448b2a426a` used the standalone verifier,
 Z3 4.16.0 and two modeled tasks. These comparisons are separate from
 the frozen rule and benchmark counts. Each row bound ran independently.
 
@@ -687,9 +735,9 @@ the frozen rule and benchmark counts. Each row bound ran independently.
 
 The [explicit two-row audit](README.md#cross-check-a-structural-proof-with-z3)
 used the same archive digests and checked all 597 endpoints. With a
-10-second solver budget, it confirmed 486 proofs and reproduced all
-100 counterexamples. All six deadline failures proved with a 60-second
-budget. There were no conflicting verdicts.
+10-second solver budget, it confirmed 492 proofs and reproduced all
+100 counterexamples. No check needed a retry. There were no conflicting
+verdicts.
 
 | Input set | Matching proofs | Matching counterexamples | Inconclusive cross-checks |
 |---|---:|---:|---:|
