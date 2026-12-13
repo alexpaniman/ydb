@@ -38,6 +38,34 @@ One comparison can require more than one condition.
 | Whole logical result | 2 | 1 | 3 | 0 | 0 | 4 |
 | Whole logical result | 10¹⁸ | 11 | 2 | 3 | 1 | 17 |
 
+Every unknown in this table also has at least one verified result under
+an additional input restriction. The unrestricted verdict stays unknown.
+At two rows, the four [scalar checks](#diagnosing-scalar-cardinality-gaps)
+prove under calendar dependencies. For Q6 and Q54 it suffices that
+the month and year determine the month sequence. For both Q14 checks
+it suffices that the day, month and year determine the date key.
+The [timing experiment](#scalar-timing-comparisons) shows why the
+unrestricted question is harder. When the scalar returns multiple
+rows, checking it at the producer or at the consumer can give different
+answers for the same rewrite. Q17 proves with at most one
+`catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
+That limit excludes valid repeat purchases.
+
+At `e39e1641b7d` all 13,302 prior verdicts matched field for field.
+All 1,955 Python tests passed with Z3 4.16.0 and no skips. The explicit
+SMT check now proves all 24 [split Decimal sums](#decimal-precision-boundaries)
+at two rows. The offline source SHA-256 was
+`055afc3e7012d4c85aa3ca9b4baa436c016aa60815f9e90d337a0f6ab100715d`.
+
+The standalone two-row rewrite batch took 36.51 and 36.94 seconds
+with 18 workers. The previous binary took 31.61 and 31.13 seconds
+on the same CPUs, running first and last. With both binaries running
+concurrently on separate CPU sets and swapping sets for the second
+run, the new binary took 38.69 and 38.86 seconds versus 39.47 and
+36.73 seconds previously. A traced source replay produced identical
+verdicts without entering any of the changed split SUM or gather paths.
+These measurements leave the serial timing difference unexplained.
+
 At `d92a45f3c22` all 13,302 prior verdicts matched field for field.
 The [Decimal boundary checks](#decimal-precision-boundaries) exercise
 48 additional comparisons. All 1,952 Python tests passed with Z3 4.16.0
@@ -940,8 +968,20 @@ The [mutation check](native_adapter/tests/check_decimal_boundaries.py)
 changes `k > 0` to `k > 1` in the later plan. Both directions and
 both modes yielded 192 two-row counterexamples in total. Independent
 integer evaluation of the two SQL expressions confirmed all 192.
+
+We also captured Initial and routed Final for the same 24 queries.
+The ordinary two-row check proved all 24 before and after the change.
+Explicit SMT went from 12 to 24 proofs. Six global sums needed saturation
+at the task boundary. Six grouped sums also needed the proof that the
+two task copies of each input cannot both contribute. Tightening the
+filter in Initial produced 48 independently checked counterexamples
+across both modes. At three rows explicit SMT still rejects all twelve
+precision-35 plans, while the ordinary check proves the four that use
+`ABS`. At 10¹⁸ rows the ordinary check proves all eight `ABS` cases.
+The source and standalone commands agreed on all 120 endpoint verdicts.
+
 From the repository root, capture the plans once, then rerun the last
-command offline with `RBO_Z3` set to the solver path.
+two commands offline with `RBO_Z3` set to the solver path.
 
 ```bash
 v=ydb/core/kqp/opt/rbo/verification
@@ -952,7 +992,9 @@ capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.s
          --query-dir "$work/queries" --query-mode generic --native-structure)
 "${capture[@]}" --rbo-stop-after-stage 'Push filters before inlining' --rbo-transformation-prefix-output "$work/push"
 "${capture[@]}" --rbo-stop-after-stage 'Expand shared subtrees' --rbo-transformation-prefix-output "$work/share"
+"${capture[@]}" --rbo-final --rbo-transformation-prefix-output "$work/endpoints"
 PYTHONPATH="$v" python3 -m native_adapter.tests.check_decimal_boundaries "$work/push" "$work/share" --solver "$RBO_Z3"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_decimal_boundaries "$work/endpoints" --endpoints --solver "$RBO_Z3"
 ```
 
 ### Decimal sums across joins
