@@ -555,8 +555,11 @@ which a scalar cardinality check can fail. The search first tries at most
 two rows across all tables together. The nested `sample_bounds`
 and `witness` describe that input. Each entry in `failed_guards` gives
 the plan `side`, the `node` and the failed `condition`. A `producer_count`
-exceeds one. An `unprobed_group` exceeds one for a key without a matching
-probe or for a global scalar with an empty probe input. For example, in
+exceeds one. An `unprobed_group` exceeds one without a required read of
+the failing value. A probe can be absent, match another key or have a
+NULL comparison operand. A checked field returned directly to the
+caller must be read even for a NULL payload. A limit can hide that row.
+For example, in
 `WHERE t1.c > (SELECT t2.c FROM t2)`, two rows of `t2` cause an error
 when a required `t1.c` reaches the comparison. With an empty `t1`, the
 result depends on whether the producer checks the count eagerly.

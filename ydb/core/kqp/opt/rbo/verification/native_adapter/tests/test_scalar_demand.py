@@ -404,6 +404,24 @@ class ScalarTimingTests(unittest.TestCase):
 
 
 class GlobalScalarTests(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_follow_the_checked_field_through_copies_after_the_cross(self):
+        left, right = map(self.same_table, pair())
+        *prefix, test = right.plan.nodes
+        for source in ("s", "p"):
+            copy = Project("copy", test.input, (Projection("p", col("p")), Projection("alias", col(source))), False)
+            use = replace(test, input=copy.id, predicate=Expr("eq", (col("p"), col("alias"))))
+            after = replace(right, plan=replace(right.plan, nodes=(*prefix, copy, use)))
+            proof = verify.build_transformation_pair_problem(
+                left, after, 10**18, 5000, observation_snapshot=left, structural_only=True)
+            explicit = self.solve(left, after, explicit=True)
+            if source == "s":
+                self.assertEqual(proof.proof_method, "logical_global_scalar_congruence")
+                self.assertEqual(explicit.status, "VERIFIED_BOUNDED")
+            else:
+                self.assertIsNone(proof)
+                self.assertEqual(explicit.status, "UNKNOWN")
+
     @staticmethod
     def same_table(s, predicate=None):
         lookup, probe, *tail = s.plan.nodes

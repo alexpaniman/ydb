@@ -68,13 +68,43 @@ def unordered_inputs(validated: ValidatedPlan) -> ValidatedPlan:
     return ValidatedPlan(replace(snapshot, plan=plan))
 
 
-def comparison_input(nodes, test: Filter):
-    """Follow a comparison through maps that only keep or reorder named fields."""
-    node = nodes[test.input]
-    while _plain_projection(node) and all(
-            c.expression.kind == "column" and c.expression.column == c.output for c in node.columns):
+def result_source(nodes, plan, *, through_computed=False):
+    """Trace visible copies to the operator that supplies every result row.
+
+    The evaluator can look through a computed map for an earlier filter
+    that must run. It cannot infer that the map reads a particular field.
+    """
+    node = nodes[plan.root]
+    visible = set(plan.output)
+    consumer = None
+    while ((isinstance(node, Project) and not node.logical_window)
+           or (isinstance(node, Sort) and node.limit is None)):
+        if isinstance(node, Project):
+            if _plain_projection(node):
+                visible = {c.expression.column for c in node.columns
+                           if c.output in visible and c.expression.kind == "column"}
+            elif through_computed:
+                visible.clear()
+            else:
+                break
+            consumer = node.id
         node = nodes[node.input]
-    return node
+    return node, visible, consumer
+
+
+def comparison_input(nodes, test: Filter):
+    """Trace both operands simultaneously, including swaps and repeated aliases."""
+    node = nodes[test.input]
+    predicate = test.predicate
+    while _plain_projection(node):
+        if len(predicate.args) != 2 or any(arg.kind != "column" for arg in predicate.args):
+            break
+        aliases = {c.output: c.expression for c in node.columns}
+        if any(arg.column not in aliases for arg in predicate.args):
+            break
+        predicate = replace(predicate, args=tuple(aliases[arg.column] for arg in predicate.args))
+        node = nodes[node.input]
+    return node, predicate
 
 
 def comparison_probe(predicate, value, left):
@@ -88,13 +118,17 @@ def comparison_probe(predicate, value, left):
     return left.get(probe.column) if lookup.column == value else None
 
 
-def matched_failure(relation: Relation, count: str):
+def matched_failure(relation: Relation, count: str, *, nonnull_probe: str | None = None):
     """Only a present probe row with a matching, failing group demands an error."""
-    return smt.or_(*(smt.and_(row.present, smt.not_(row.values[count].is_null),
-                              smt.lt(smt.ONE, row.values[count].value)) for row in relation.rows))
+    return smt.or_(*(smt.and_(
+        row.present,
+        smt.not_(row.values[nonnull_probe].is_null) if nonnull_probe is not None else smt.TRUE,
+        smt.not_(row.values[count].is_null),
+        smt.lt(smt.ONE, row.values[count].value),
+    ) for row in relation.rows))
 
 
-def _can_avoid_failure(evaluator, checked, side):
+def _can_avoid_failure(evaluator, checked, side, complete_output):
     """Return a successful escape condition, or None without a demand proof."""
     from .global_scalar import direct_comparison
     from .physical_congruence import _counted_scalar
@@ -117,22 +151,27 @@ def _can_avoid_failure(evaluator, checked, side):
     if not any(c.output == count and c.expression.kind == "column" and c.expression.column == count
                for c in checked.columns):
         return None
-    current = nodes[evaluator.snapshot.plan.root]
-    while ((isinstance(current, Project) and not current.logical_window)
-           or (isinstance(current, Sort) and current.limit is None)):
-        current = nodes[current.input]
-    if not isinstance(current, Filter):
-        return None
-    join = comparison_input(nodes, current)
+    current, visible, _ = result_source(nodes, evaluator.snapshot.plan, through_computed=True)
+    test = current if isinstance(current, Filter) else None
+    join, predicate = comparison_input(nodes, test) if test else (current, None)
     if not isinstance(join, Join) or join.kind != "left" or join.right != checked.id:
         return None
-    # A nullable probe or a compound predicate can bypass the comparison.
-    probe = comparison_probe(current.predicate, value, evaluator.schemas[join.left])
-    if probe is None or probe.nullable:
+    nonnull_probe = None
+    if test is not None:
+        # A NULL operand can bypass the comparison. A nullable column
+        # can still be present on the particular row that reaches it.
+        probe = comparison_probe(predicate, value, evaluator.schemas[join.left])
+        if probe is None:
+            return None
+        if probe.nullable:
+            nonnull_probe = probe.name
+    elif not complete_output or value not in visible:
+        # A returned value must be read even if its payload is NULL.
+        # A terminal slice could keep only rows from other groups.
         return None
 
     def safe_probe(relation: Relation):
-        return smt.not_(matched_failure(relation, count))
+        return smt.not_(matched_failure(relation, count, nonnull_probe=nonnull_probe))
 
     # A sort in the scalar input can introduce several possible visit orders.
     # Count the error as inevitable only if none can successfully avoid it.
@@ -145,6 +184,8 @@ def demanded_error(
     result: RelationFamily,
     exclusions: list[MismatchBranch],
     side: str,
+    *,
+    complete_output: bool,
 ) -> RelationFamily:
     """Turn a matched checked lookup into a query error, irrespective of timing.
 
@@ -156,7 +197,7 @@ def demanded_error(
     if len(relevant) != 1 or evaluator.snapshot.plan.subplans:
         return result
     index, guard = relevant[0]
-    safe = _can_avoid_failure(evaluator, evaluator.nodes[guard.logical_guard_node], side)
+    safe = _can_avoid_failure(evaluator, evaluator.nodes[guard.logical_guard_node], side, complete_output)
     if safe is None:
         return result
     demanded = smt.and_(guard.predicate, smt.not_(safe))

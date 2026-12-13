@@ -30,10 +30,9 @@ class Comparison:
 def _checked_use(nodes, schemas, site, checked, column) -> tuple[str, str] | None:
     """Find the probe opposite the checked field, following only copies."""
     if isinstance(site, Filter):
-        join = comparison_input(nodes, site)
+        join, predicate = comparison_input(nodes, site)
         if not isinstance(join, Join) or join.kind != "cross" or join.keys or join.predicate != _TRUE:
             return None
-        predicate = site.predicate
     elif isinstance(site, Join) and site.kind == "inner":
         join = site
         predicate = join.predicate

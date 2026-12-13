@@ -90,7 +90,7 @@ def proves(left, right, bound=10**18, timing=None):
     return keyed_scalar_equivalent(ValidatedPlan(left), ValidatedPlan(right), bound, (left, right), timing=timing)
 
 
-def expected_failures(tables, *, domain, null_safe, gated, required_comparison):
+def expected_failures(tables, *, domain, null_safe, gated, output):
     """Count matching pairs of base rows directly, without joins or aggregates."""
     def equal(a, b):
         present_equal = smt.and_(smt.not_(a.is_null), smt.not_(b.is_null), smt.eq(a.value, b.value))
@@ -101,23 +101,28 @@ def expected_failures(tables, *, domain, null_safe, gated, required_comparison):
         passes = smt.and_(smt.not_(z.is_null), smt.lt(z.value, smt.int_value(3))) if gated else smt.TRUE
         return smt.and_(row.present, equal(key, row.cells["p"]), passes)
 
-    duplicates, matched = [], []
+    produced, demanded = [], []
     for first, second in combinations(tables["T"], 2):
         key = first.cells["k"]
         duplicate = smt.and_(first.present, second.present, equal(key, second.cells["k"]))
-        duplicates.append(duplicate)
-        used = smt.or_(*(probes(key, row) for row in tables["P"]))
-        matched.append(smt.and_(duplicate, used))
+        matches = [probes(key, row) for row in tables["P"]]
+        produced.append(smt.and_(duplicate, smt.or_(*matches)) if domain else duplicate)
+        # A returned payload is needed even on a row with z = NULL.
+        for match, row in zip(matches, tables["P"]):
+            use = smt.TRUE if output else smt.not_(row.cells["z"].is_null)
+            demanded.append(smt.and_(duplicate, match, use))
 
-    # Limiting the producer to probe keys rules out unused groups.
-    produced = smt.or_(*(matched if domain else duplicates))
-    error = smt.or_(*matched) if required_comparison else smt.FALSE
-    return error, smt.and_(produced, smt.not_(error))
+    error = smt.or_(*demanded)
+    return error, smt.and_(smt.or_(*produced), smt.not_(error))
 
 
-def copy_before_filter(snapshot):
+def copy_before_filter(snapshot, *, swap=False):
     *inputs, test = snapshot.plan.nodes
-    copied = Project("copy", test.input, tuple(Projection(k, col(k)) for k in ("z", "s", "p")), False)
+    z, s = ("s", "z") if swap else ("z", "s")
+    copied = Project("copy", test.input, (Projection(z, col("z")), Projection(s, col("s")),
+                                          Projection("p", col("p"))), False)
+    if swap:
+        test = replace(test, predicate=replace(test.predicate, args=(col(z), col(s))))
     return replace(snapshot, plan=replace(snapshot.plan, nodes=(*inputs, copied, replace(test, input=copied.id))))
 
 
@@ -565,10 +570,19 @@ class AssignedScalarTests(unittest.TestCase):
             self.assertIn("visible sort tie", blocked["reason"])
         # A same-typed substitution can change which field is consumed.
         original = self.before.plan.node_map()["copy"].columns
-        edited = change(self.before, "copy", columns=(Projection("z", col("p")), *original[1:]))
+        edited = change(self.before, "copy", columns=(original[0], Projection("s", col("p")), original[2]))
         self.assertFalse(proves(edited, self.after, timing="consumer"))
         with self.assertRaisesRegex(ValueError, "cannot trace"):
             verify_timing(edited, self.after, self.anchor, 2, None, 5000, 5000, "consumer")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_substituting_the_probe_column_still_changes_the_comparison(self):
+        original = self.before.plan.node_map()["copy"].columns
+        edited = change(self.before, "copy", columns=(Projection("z", col("p")), *original[1:]))
+        self.assertFalse(proves(edited, self.after, timing="consumer"))
+        report = verify_timing(edited, self.after, self.anchor, 2, SOLVER, 5000, 5000, "consumer")
+        self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
+        self.assertEqual(report["outcomes"], {"before": "success", "after": "success"})
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_assigned_join_reports_unused_group_without_deciding_its_timing(self):
@@ -632,17 +646,17 @@ class KeyedScalarTests(unittest.TestCase):
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_intermediate_copies_preserve_the_duplicate_row_error_condition(self):
-        for optional, gated in product((False, True), repeat=2):
+        for optional, gated, swap in product((False, True), repeat=3):
             for nullable, null_safe in ((False, False), (True, False), (True, True)):
-                with self.subTest(optional=optional, gated=gated, nullable=nullable, null_safe=null_safe):
-                    self._check_guard(False, optional, gated, False, nullable, null_safe, copied=True)
+                with self.subTest(optional=optional, gated=gated, nullable=nullable, null_safe=null_safe, swap=swap):
+                    self._check_guard(False, optional, gated, False, nullable, null_safe, copied=True, swap=swap)
 
-    def _check_guard(self, domain, optional, gated, output, nullable, null_safe, *, copied=False):
+    def _check_guard(self, domain, optional, gated, output, nullable, null_safe, *, copied=False, swap=False):
         gate = Expr("lt", (col("z"), Expr("literal", result_type="Int64", nullable=False, value=3)))
         _, plan = pair(domain=domain, nullable=nullable, null_safe=null_safe,
                        gate=gate if gated else None, output=output)
         if copied:
-            plan = copy_before_filter(plan)
+            plan = copy_before_filter(plan, swap=swap)
         if optional:
             probe, lookup = plan.tables
             p, z = probe.columns
@@ -659,8 +673,7 @@ class KeyedScalarTests(unittest.TestCase):
         self.assertEqual(outcome.enabled, smt.TRUE)
         self.assertFalse(outcome.choices)
         error, excluded = expected_failures(
-            db.witness, domain=domain, null_safe=null_safe, gated=gated,
-            required_comparison=not (optional or output))
+            db.witness, domain=domain, null_safe=null_safe, gated=gated, output=output)
         script.assert_obligation(smt.or_(
             smt.not_(smt.eq(outcome.error, error)),
             smt.not_(smt.eq(exclusion.predicate, excluded)),
@@ -699,6 +712,51 @@ class KeyedScalarTests(unittest.TestCase):
         self.assertFalse(proves(left, change(right, "checked", columns=nodes["checked"].columns[::2])))
         self.assertFalse(proves(left, change(right, "attach", keys=(JoinKey("z", "arg"),))))
         self.assertFalse(proves(left, change(right, "body", predicate=TRUE)))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_explicit_rows_confirm_returned_values_and_aliased_comparisons(self):
+        for nullable, null_safe in ((False, False), (True, False), (True, True)):
+            for output in (True, False):
+                a, b = pair(nullable=nullable, null_safe=null_safe, output=output)
+                if not output:
+                    b = copy_before_filter(b, swap=True)
+                self.assertTrue(proves(a, b))
+                problem = verify.build_transformation_pair_problem(
+                    a, b, 2, 5000, observation_snapshot=a, explicit_rows=True)
+                self.assertEqual(verify.solve(problem, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_duplicate_elimination_changes_a_returned_error_but_a_slice_can_hide_it(self):
+        _, before = pair(output=True)
+        # Return the key as well, so sorting never has to read the scalar.
+        use = before.plan.nodes[-1]
+        before = change(before, "use", columns=(*use.columns, Projection("p", col("p"))))
+        before = replace(before, plan=replace(before.plan, output=("p", "answer")))
+        group = before.plan.node_map()["group"]
+        dedup = Aggregate("dedup", group.input, (*group.keys, "v", "one"), (), "undefined", False)
+        after = change(before, "group", input=dedup.id)
+        after = replace(after, plan=replace(after.plan, nodes=(*after.plan.nodes, dedup)))
+
+        def sort(s, cap):
+            node = Sort("sorted", s.plan.root, (SortOrder("p", True, True),), cap, "undefined")
+            return replace(s, unordered_result=False, plan=replace(s.plan, nodes=(*s.plan.nodes, node), root=node.id))
+
+        def check(a, b, explicit):
+            problem = verify.build_transformation_pair_problem(
+                a, b, 2, 5000, observation_snapshot=a, explicit_rows=explicit)
+            return verify.solve(problem, SOLVER, 2, 5000)
+
+        for explicit in (True, False):
+            for a, b in ((before, after), (sort(before, None), sort(after, None))):
+                result = check(a, b, explicit)
+                self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
+                first, second = result.witness["T"]
+                self.assertEqual(first, second)
+                self.assertIn(first["k"], {row["p"] for row in result.witness["P"]})
+            limited = check(sort(before, ONE), sort(after, ONE), explicit)
+            self.assertEqual(limited.status, "UNKNOWN")
+            dead = [replace(s, plan=replace(s.plan, output=("p",))) for s in (before, after)]
+            self.assertEqual(check(*dead, explicit).status, "UNKNOWN")
 
     def test_null_rejection_must_be_proved(self):
         left, right = pair(nullable=True, null_safe=True)
@@ -764,7 +822,7 @@ class KeyedScalarTests(unittest.TestCase):
         self.assertIsNone(guard_probe.prepare(before, after, before, 2**64, 5000))
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
-    def test_wider_probe_requires_full_producer_exclusion(self):
+    def test_wider_probe_keeps_the_producer_and_unconsumed_failure_exclusion(self):
         gate = Expr("exists", (col("z"),))
         before, after = pair(domain=False, gate=gate)
         tables = before.tables
@@ -774,16 +832,29 @@ class KeyedScalarTests(unittest.TestCase):
         probe = guard_probe.prepare(left, right, left, 10**18, 5000)
         self.assertIsNotNone(probe)
         branch, = probe.problem.soundness_exclusions
-        self.assertEqual(branch.logical_guard_node, "checked")
+        self.assertEqual(branch.matched_guard_node, "checked")
         self.assertEqual(guard_probe.check(probe, SOLVER, 10**18, 5000)["status"], "UNKNOWN")
 
-        # A required comparison transfers a matched failure to the error
-        # channel. Dropping its filter could now change that channel.
+        # A missing failing key can only affect the wider comparison
+        # when no kept failure is demanded. That case stays excluded.
         gate = Expr("lt", (col("z"), Expr("literal", result_type="Int64", nullable=False, value=3)))
         before, after = pair(domain=False, gate=gate)
-        self.assertIsNone(guard_probe.prepare(before, after, before, 10**18, 5000))
+        probe = guard_probe.prepare(before, after, before, 10**18, 5000)
+        self.assertIsNotNone(probe)
+        self.assertEqual(guard_probe.check(probe, SOLVER, 10**18, 5000)["status"], "UNKNOWN")
         changed = change(right, "attach", keys=(JoinKey("z", "k"),))
         self.assertIsNone(guard_probe.prepare(left, changed, left, 10**18, 5000))
+
+        # Independently compare every admitted row outcome with no bag
+        # proof. A difference is reachable only outside the admitted domain.
+        for a, b in ((before, after), (left, right)):
+            problem = verify.build_transformation_pair_problem(
+                a, b, 2, 5000, observation_snapshot=a, explicit_rows=True)
+            mismatch = problem.semantic_mismatch
+            allowed = smt.not_(problem.soundness_exclusion.predicate)
+            branches = (replace(mismatch, predicate=smt.and_(allowed, mismatch.predicate)), mismatch)
+            answers = verify.query_diagnostic_obligations(problem, branches, SOLVER, 5000, include_inputs=False)
+            self.assertEqual([a.status for a in answers], ["unsat", "sat"])
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_good_group_cannot_demand_an_unrelated_bad_group(self):

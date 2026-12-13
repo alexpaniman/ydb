@@ -1,0 +1,125 @@
+"""Deliberately discard duplicate rows before scalarization on generated captures.
+
+Run on the imported stage corpus from tools.generate_rules. The reference
+checks the generated SQL predicates directly on each decoded database.
+"""
+
+import argparse
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from itertools import product
+from pathlib import Path
+
+from native_adapter.cli import load_for_verification
+from offline.corpus import load_corpus, relative_file, validate_case_artifacts
+from rbo_verifier import verify
+from rbo_verifier.bounds import base_table_resolver
+from rbo_verifier.ir import Aggregate
+from tools.generate_rules import INNER, LINKS, OUTER, SCHEMA, examples
+
+
+@dataclass(frozen=True)
+class Case:
+    probe: str
+    key: str
+    outer: str
+    inner: str
+    returned: bool
+
+    def expected(self):
+        if self.key == "id":
+            return "VERIFIED_BOUNDED"  # The lookup key is unique.
+        if self.outer == "l.v IS NULL" and (self.probe == "v" or not self.returned):
+            # Either no equality match is possible, or the comparison
+            # could skip the scalar. Only an eager check would have to fail.
+            return "UNKNOWN"
+        return "COUNTEREXAMPLE"
+
+    def required(self, row):
+        passes = {
+            "l.v IS NOT NULL": row["v"] is not None,
+            "l.v IS NULL": row["v"] is None,
+            "l.id < 3": row["id"] < 3,
+            "COALESCE(l.v, 0) > -1": (row["v"] if row["v"] is not None else 0) > -1,
+        }
+        return passes[self.outer] and (self.returned or row["v"] is not None)
+
+    def eligible(self, row):
+        passes = {
+            "r.v IS NOT NULL": row["v"] is not None,
+            "r.v IS NULL": row["v"] is None,
+            "r.id > 0": row["id"] > 0,
+            "COALESCE(r.k, 1) < 3": (row["k"] if row["k"] is not None else 1) < 3,
+        }
+        return passes[self.inner]
+
+    def separates(self, left, right):
+        # Two distinct stored rows must supply the same matching key and
+        # payload. The changed lookup then has exactly one row for that key.
+        if len(right) != 2 or right[0]["id"] == right[1]["id"] or not all(map(self.eligible, right)):
+            return False
+        key = right[0][self.key]
+        return (key is not None and key == right[1][self.key] and right[0]["v"] == right[1]["v"]
+                and any(self.required(row) and row[self.probe] == key for row in left))
+
+
+def cases(root):
+    remaining = {}
+    for link, outer, inner in product(LINKS, OUTER, INNER):
+        probe, key = link.split(" = ")
+        for family, sql in examples(link, outer, inner):
+            if family == "scalar" and "ORDER BY" not in sql:
+                digest = sha256((sql + ";\n").encode()).hexdigest()
+                remaining[digest] = Case(probe[2:], key[2:], outer, inner, " AS x " in sql)
+    if len(remaining) != 128:
+        raise ValueError("review the changed SQL generator")
+    for entry in load_corpus(root)["cases"]:
+        files = entry["attachments"]
+        case = remaining.pop(files["query.sql"]["sha256"], None)
+        if case is None:
+            continue
+        validate_case_artifacts(root, entry)
+        if files["schema.sql"]["sha256"] != sha256(SCHEMA.encode()).hexdigest():
+            raise ValueError(f"{entry['id']} changed the generated table declarations")
+        yield relative_file(root, entry["inputs"]["after"]["path"]), case
+    if remaining:
+        raise ValueError(f"missing {len(remaining)} scalar queries")
+
+
+def check(inputs):
+    path, case, solver = inputs
+    original, _ = load_for_verification(path, allow_native_context=True)
+    plan = original.plan
+    group, = (n for n in plan.nodes if isinstance(n, Aggregate))
+    count, minimum = group.aggregates
+    if (count.function, minimum.function) != ("count", "min"):
+        raise ValueError(f"unexpected scalar implementation in {path}")
+    keys = (*group.keys, count.input, minimum.input)
+    dedup = Aggregate("dedup", group.input, keys, (), "undefined", False)
+    nodes = tuple(replace(n, input=dedup.id) if n == group else n for n in plan.nodes)
+    changed = replace(original, plan=replace(plan, nodes=(*nodes, dedup)))
+    table = base_table_resolver(original.tables)
+    for explicit in (False, True):
+        problem = verify.build_transformation_pair_problem(
+            original, changed, 2, 10000, observation_snapshot=original, explicit_rows=explicit)
+        result = verify.solve(problem, solver, 2, 10000)
+        if result.status != case.expected():
+            raise AssertionError((path, case, explicit, result.to_json()))
+        if result.status == "COUNTEREXAMPLE":
+            left, right = (result.witness[table("/Root/" + name, "witness").name] for name in ("lhs", "rhs"))
+            if result.witness_error_side != "before" or not case.separates(left, right):
+                raise AssertionError((path, case, explicit, result.to_json()))
+    return case.expected()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("corpus", type=Path)
+    parser.add_argument("--solver", required=True)
+    parser.add_argument("--workers", type=int, default=1)
+    args = parser.parse_args()
+    with ProcessPoolExecutor(args.workers) as pool:
+        results = Counter(pool.map(check, ((path, case, args.solver) for path, case in cases(args.corpus))))
+    print(f"{results.total()} pairs checked both ways, {dict(results)}")

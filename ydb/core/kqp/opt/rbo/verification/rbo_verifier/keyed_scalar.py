@@ -18,7 +18,7 @@ from .ir import (
 )
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import _plain_projection, comparison_input, comparison_probe, unordered_inputs
+from .logical_scalar import _plain_projection, comparison_input, comparison_probe, result_source, unordered_inputs
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
 from .subquery_rules import bag_consumer, copy_column, fresh_names, subquery_form
 from .types import INTEGER_TYPES
@@ -43,21 +43,15 @@ def grouped_probe(validated, checked, column):
     if (plan.subplans or checked.logical_window or copy_column(count, count) not in checked.columns
             or sum(checked.id in plan_node_inputs(n) for n in plan.nodes) != 1):
         return None
-    current = nodes[plan.root]
-    visible = set(plan.output)
-    consumer = None
-    while _plain_projection(current):
-        visible = {c.expression.column for c in current.columns if c.output in visible and c.expression.kind == "column"}
-        consumer = current.id
-        current = nodes[current.input]
+    current, visible, consumer = result_source(nodes, plan)
     test = current if isinstance(current, Filter) else None
-    join = comparison_input(nodes, test) if test else current
+    join, predicate = comparison_input(nodes, test) if test else (current, None)
     if (not isinstance(join, Join) or join.kind != "left" or join.right != checked.id
             or not join.keys or join.predicate != _TRUE):
         return None
     if test is None:
         return GroupedProbe(join, consumer or join.id, count, True) if column.output in visible else None
-    probe = comparison_probe(test.predicate, column.output, validated.schemas[join.left])
+    probe = comparison_probe(predicate, column.output, validated.schemas[join.left])
     if probe is None:
         return None
     return GroupedProbe(join, test.id, count, not probe.nullable)
@@ -312,11 +306,13 @@ def guarded_keyed_scalar(left, right, bound, originals, exclusions):
         if _same_bag(a.counts, b.counts, bound):
             return True
 
-        # A filter may move ahead of the checked join and remove probes.
-        # A raw guard covers even these missing probes. Compare the earlier
-        # counts against that enlarged bag, keeping the real result intact.
+        # Only widen the probes, keeping the producer unchanged. On the
+        # admitted domain either no producer count fails, or a retained
+        # probe already forces an error. In the latter case the failing
+        # match is still present in the superset. Thus widening preserves
+        # the existence of a failure for both raw and matched guards.
         for side, checked, other in (("after", b, a), ("before", a, b)):
-            if side in sites and sites[side].logical_guard_node is not None:
+            if side in sites:
                 wider = checked.counts_before_filter()
                 if wider is not None and _same_bag(wider, other.counts, bound):
                     return True
