@@ -1705,7 +1705,8 @@ The native adapter tries the row interpreter first. If it cannot lower a
 window, [window_context.py](native_adapter/window_context.py) can still read
 a complete logical pipeline from one full scan to a terminal sort. Its
 `NativeWindowProgram` is a comparison record. It cannot be loaded from
-snapshot JSON or used by the row evaluator. Explicit row checks decline it.
+snapshot JSON or used by the row evaluator. Explicit row checks lower the
+original archives directly and report the unsupported operation if that fails.
 Both paths run the same [catalog validator](rbo_verifier/ir.py) before
 relying on a unique key, storage identity or derived index.
 
@@ -1758,6 +1759,30 @@ ordered program for that endpoint supplies the interface. A failed
 proof still permits the independent row check. If the row budget is
 exceeded, the CLI reports the window proof failure. `--explicit-rows`
 always bypasses this proof.
+
+The [explicit evaluator](rbo_verifier/window.py) selects the frame of
+each present input occurrence using NULL-safe partition equality. On the
+expanded side it independently evaluates the grouped relation and the
+join. The two paths share the [typed aggregate kernels](rbo_verifier/aggregate.py).
+Integer SUM wraps at the result width. Interval SUM adds microseconds
+with checked Decimal(35,0) headroom and casts once at the end. A total
+outside the Interval domain gives NULL even if all inputs are required.
+For integer AVG, [verify.py](rbo_verifier/verify.py) checks each output's
+rounding certificate at its producer, before any join or filter can
+discard it. An inexact group of more than two contributors can leave
+the proof open. The [tests](native_adapter/tests/test_window_context.py)
+exercise both producers and remove NULL-safe matching on the join.
+
+For moving COUNT the admitted frames include the current row. ROWS
+counts consecutive positions within a partition, sharing one peer order
+across the Window. A NULL argument consumes a position but contributes
+zero. RANGE uses one integer order key and computes the directed distance
+in mathematical integers. NULL keys are peers. A mixed pair can cross
+only an unbounded end on the corresponding side. The
+[ground tests](ut/test_window_rows.py) cover both directions, missing
+rows, partition boundaries, NULLs and integer extrema.
+
+The structural proof checks the following conditions.
 
 * The row branch and the aggregate input must have the same repeatable
   history, down to the table and storage. Aliases can differ. The join

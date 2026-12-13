@@ -26,9 +26,10 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `24fb3db67e0` reproduced all 886 frozen two-row
+The standalone binary at `a0d1973ed08` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 76.3 seconds alongside other checks. Previous runs in isolation
+It took 84.7 seconds on a repeat run and 119.7 during the wider replay.
+Previous runs in isolation
 took 71.6 seconds at `b9b3d316d72` and 71.2 at `5f154ae09a4`. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
@@ -41,7 +42,7 @@ All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,343 comparisons in the four suites below at both bounds
 and 2,304 generated checks at two rows, all 13,292 results matched
-`b9b3d316d72` on every verdict field. The same five
+`24fb3db67e0` on every verdict field. The same five
 [capture gaps](#offline-rule-coverage) remain. Compared with
 `5f154ae09a4`, the verifier added
 [proofs under scalar lookup restrictions](#diagnosing-scalar-cardinality-gaps)
@@ -57,7 +58,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`1e9c1692ee23e735a4fdb0f3bba298df88294bd918bf9cd8d223bc939eccb074`.
+`d701ccd8600f7205641172541a2a5d587ea7e3e4306bb060592c256f650c1e6f`.
 
 The [archive reader](native_adapter/archive.py) at `5f154ae09a4`
 validates opaque hex without materializing unused bytes and reuses
@@ -588,9 +589,37 @@ open. A NULL `b` exempts that row from the dependency. All 24 mutations
 of storage, frame, join kind, NULL matching or DISTINCT were rejected
 under the new condition. See the [replay command](offline/README.md#check-window-expansion).
 
-These four comparisons use the [structural window proof](TRUSTED_CORE.md#whole-partition-expansion).
-Their native programs have no explicit row evaluator. In a separate
-arithmetic check, Z3 ruled out different means for two arbitrary Int64
+The standalone verifier at `a0d1973ed08` retained all 1,041 proofs at
+two rows and 1,031 at 10¹⁸. Compared with `24fb3db67e0`, only the proof
+method changed in 27 of the 2,082 verdicts, all in Window 75. After
+expansion the adapter can now lower the grouped Interval sum directly.
+
+With `--explicit-rows` at two rows the same binary proved **all 23
+whole-partition expansions**. The previous binary proved two. Across
+all window events, explicit SMT proofs rose from 331 to 422, retaining
+every previous proof. These include 261 logical and 161 later comparisons.
+The row interpreter declined 601 comparisons, mostly involving moving
+frames. All 18 events of Window 05 remained unknown with an 11-second
+solver budget. At 45 seconds, events 1 and 3 reached a possible binary64
+schedule mismatch. The ordinary method proves both.
+
+For 03, 53, 58 and 59, explicit checks at three rows proved all four
+under the singleton range on `c`. With unrestricted input all four
+reported a reachable AVG rounding exclusion. This cross-check uses
+the actual grouping and join and bypasses the
+[structural window proof](TRUSTED_CORE.md#whole-partition-expansion).
+It shares the typed reduction kernels and checks only the requested bound.
+
+Replaying the 129 mutations with explicit rows gave 33 unsupported
+plans and 27 inconclusive binary64 comparisons, including every change
+to NULL matching. The 69 proofs cover 46 storage changes on logical
+reads, 17 left joins where each row still has a match, and six DISTINCT
+changes on MAX or a unique input. One storage case needed a retry after
+a solver timeout. The [integer tests](native_adapter/tests/test_window_context.py)
+give concrete counterexamples for lost NULL partitions and changed
+COUNT frame offsets.
+
+In a separate arithmetic check, Z3 ruled out different means for two arbitrary Int64
 totals when the binary64 addition was expressed as one rounding of
 the exact sum of the converted operands. The direct symbolic `fp.add`
 check timed out at 20 seconds. On 3,025 concrete ordered pairs including
