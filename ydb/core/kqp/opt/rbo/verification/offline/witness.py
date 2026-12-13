@@ -6,6 +6,7 @@ from .corpus import OfflineError
 def bind_witness(problem, tables, parameters=None):
     """Constrain every row and scalar parameter before sealing string order."""
     from rbo_verifier import smt
+    from rbo_verifier.ir import BINARY64_SEMANTIC_MODE, SnapshotError, binary64_literal_bits
     from rbo_verifier.types import family, is_decimal_type
 
     if tables.keys() != problem.witness.keys():
@@ -29,6 +30,11 @@ def bind_witness(problem, tables, parameters=None):
             term = script.string_atom(value)
         elif kind == "bool" and type(value) is bool:
             term = smt.bool_value(value)
+        elif cell.type == "Double" and problem.semantic_mode == BINARY64_SEMANTIC_MODE:
+            try:
+                term = smt.int_value(binary64_literal_bits(value, label))
+            except SnapshotError as error:
+                raise OfflineError(str(error)) from error
         elif (kind in {"int", "date"} or is_decimal_type(cell.type)) and type(value) is int:
             term = smt.int_value(value)
         else:

@@ -871,6 +871,15 @@ The witness gives no particular return value for a UDF. The direction of a
 success-versus-error difference can depend on the implementation, so this
 method leaves out `witness_error_side`.
 
+For `"witness_method": "disjoint_outcomes"` the verifier also checked
+every possible pair of execution orders on the supplied input. Both
+plans admit executions and have no common result, even a shared error.
+For example, a rewritten join can drop the NULL partition of a window
+regardless of how the engine rounds its AVG. A Double input uses the
+same 16 lowercase hexadecimal digits as a plan literal. For example,
+`{"bits":"8000000000000000"}` preserves negative zero. The verifier
+leaves the arithmetic functions free and reports no error direction.
+
 Suppose two filters both require `x = "café"`.
 If one requires `EndsWith(x, "é")` and the other requires its negation,
 one row with that value distinguishes them regardless of the answer.

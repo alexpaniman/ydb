@@ -130,8 +130,10 @@ does not authorize neighboring shapes.
   Over-approximate opaque functions can make symbolic candidates spurious.
 - Explicit `binary64_uf_universal_v1` admits reviewed scalar operations and
   sample standard deviation through shared primitive functions and literal
-  Welford transitions. All enabled schedule pairs must agree; SAT is UNKNOWN,
-  never a concrete runtime counterexample. Unreviewed callable envelopes still reject.
+  Welford transitions. The universal proof checks all enabled schedule pairs.
+  SAT supplies at most a candidate. A [separate check](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
+  can show that a concrete input forces disjoint, nonempty outcomes.
+  Unreviewed callable envelopes still reject.
 - Checked projections and scalar subplans model demanded local errors and eager
   inherited errors. No general assumption of eager projection or lazy subplan
   evaluation replaces the admitted topology checks.

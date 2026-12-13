@@ -5,7 +5,9 @@ import copy
 from dataclasses import replace
 import io
 import json
+import math
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 
@@ -429,9 +431,10 @@ class ExplicitWindowTest(unittest.TestCase):
                 self.assertEqual(self.compare(before, after, 3, **limits)[1].status, "VERIFIED_BOUNDED")
         after["operators"][-2]["fields"]["keys"][0]["equal_nulls"] = False
         _, result = self.compare(before, after)
-        self.assertEqual(result.status, "UNKNOWN")
-        self.assertIn("binary64", result.reason)
-        self.assertIsNone(result.witness)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual(result.witness_method, "disjoint_outcomes")
+        # The rewritten inner join drops the NULL partition for every AVG result.
+        self.assertTrue(any(row["y"] is None for row in result.witness["T"]))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_ordered_count_observes_frame_offsets(self):
@@ -486,8 +489,21 @@ class ExplicitWindowTest(unittest.TestCase):
         other = copy.deepcopy(raw)
         other["operators"][-2]["fields"]["frame"]["begin"] = "UnboundedPreceding"
         _, verdict = self.compare(raw, other)
-        self.assertEqual(verdict.status, "UNKNOWN")
-        self.assertIn("binary64", verdict.reason)
+        self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+        self.assertEqual(verdict.witness_method, "disjoint_outcomes")
+
+        def order(row):
+            if row["y"] is None:
+                return (0,)
+            value, = struct.unpack(">d", bytes.fromhex(row["y"]["bits"]))
+            return (2,) if math.isnan(value) else (1, value)
+
+        # A prefix can differ from the peer group only when the two rows
+        # are ordered strictly and the earlier row changes the later SUM.
+        first, last = sorted(verdict.witness["T"], key=order)
+        self.assertLess(order(first), order(last))
+        self.assertIsNotNone(first["x"])
+        self.assertTrue(first["x"] != 0 or last["x"] is None)
 
     def test_join_assignment_needs_unique_positions_only_for_rows(self):
         raw = count_pipeline()

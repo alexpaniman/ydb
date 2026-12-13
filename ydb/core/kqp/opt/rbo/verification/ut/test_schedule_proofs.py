@@ -132,6 +132,94 @@ class ScheduleProofTest(unittest.TestCase):
                     result = verify.query_solver(problem, SOLVER, timeout_ms=5000)
                     self.assertEqual(result.status, expected)
 
+    def test_binary64_witness_needs_disjoint_nonempty_languages(self):
+        for lhs, rhs in product(((), (0,), (1,), (0, 1)), repeat=2):
+            with self.subTest(left=lhs, right=rhs):
+                script = smt.Script()
+                left, right = (_choices(script, allowed) for allowed in (lhs, rhs))
+                mode = floating.SEMANTIC_MODE
+                mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
+                item = verify._finish_problem(script, {}, mismatch, [], semantic_mode=mode)
+                result = verify.solve(item, SOLVER, 2, 5000)
+                if lhs and rhs and set(lhs).isdisjoint(rhs):
+                    self.assertEqual(result.status, "COUNTEREXAMPLE")
+                    self.assertEqual(result.witness_method, "disjoint_outcomes")
+                    self.assertEqual(result.input_semantic_mode, mode)
+                elif len(lhs) == 1 and lhs == rhs:
+                    self.assertEqual(result.status, "VERIFIED_BOUNDED")
+                else:
+                    self.assertEqual(result.status, "UNKNOWN")
+                    self.assertIsNone(result.witness)
+
+    def test_binary64_replay_leaves_function_values_free_even_in_guards(self):
+        for use in ("payload", "enabled", "guard", "irrelevant"):
+            with self.subTest(use=use):
+                script = smt.Script()
+                mode = floating.SEMANTIC_MODE
+                encoder = Encoder(script, semantic_mode=mode)
+                bits = encoder.binary64.from_integer(smt.ONE, "Int64").bits
+                flag = smt.eq(bits, smt.ZERO)
+                left = _family(smt.ite(flag, smt.ONE, smt.ZERO) if use == "payload" else smt.ZERO,
+                               enabled=flag if use == "enabled" else smt.TRUE)
+                right = _family(smt.ONE)
+                guards = [relation.MismatchBranch("excluded", flag)] if use == "guard" else []
+                mismatch = relation.family_mismatch(left, right, encoder)
+                item = verify._finish_problem(script, {}, mismatch, guards, semantic_mode=mode)
+                result = verify.solve(item, SOLVER, 2, 5000)
+                self.assertEqual(result.status, "COUNTEREXAMPLE" if use == "irrelevant" else "UNKNOWN")
+
+    def test_disjoint_replay_requires_both_obligation_and_mode(self):
+        script = smt.Script()
+        mode = floating.SEMANTIC_MODE
+        mismatch = relation.family_mismatch(_family(smt.ZERO), _family(smt.ONE), Encoder(script, semantic_mode=mode))
+        item = verify._finish_problem(script, {}, mismatch, [], semantic_mode=mode)
+        for partial in (replace(item, semantic_mode=None), replace(item, disjointness_blocker=None)):
+            self.assertEqual(verify.solve(partial, SOLVER, 1, 5000).status, "UNKNOWN")
+
+    def test_binary64_bundle_replay_matches_explicit_product(self):
+        # Twelve independent flags cover all 4096 choices of slot languages.
+        # Enumerate whole observations here, independently of slot factorization.
+        script = smt.Script()
+        mode = floating.SEMANTIC_MODE
+
+        def slot():
+            return relation.RelationFamily(tuple(
+                _family(value, error=error, enabled=script.fresh_constant("enabled", smt.BOOL)).outcomes[0]
+                for value, error in ((smt.ZERO, smt.FALSE), (smt.ONE, smt.FALSE), (smt.ZERO, smt.TRUE))))
+
+        def observations(a, b):
+            for i, j in product(range(3), repeat=2):
+                key = None if 2 in (i, j) else (i, j)
+                yield key, smt.and_(a.outcomes[i].enabled, b.outcomes[j].enabled)
+
+        a, b, c, d = (slot() for _ in range(4))
+        left, right = tuple(observations(a, b)), tuple(observations(c, d))
+        overlap = smt.or_(*(smt.and_(x, y) for i, x in left for j, y in right if i == j))
+        empty = [smt.not_(smt.or_(*(flag for _, flag in side))) for side in (left, right)]
+        expected = smt.or_(*empty, overlap)
+        mismatch = relation.bundle_mismatch(((a, c), (b, d)), Encoder(script, semantic_mode=mode))
+        problem = verify._finish_problem(script, {}, mismatch, [], semantic_mode=mode)
+        differs = relation.MismatchBranch("differs", smt.not_(smt.eq(expected, problem.disjointness_blocker)))
+        answer, = verify.query_diagnostic_obligations(problem, [differs], SOLVER, 5000)
+        self.assertEqual(answer.status, "unsat")
+
+    def test_binary64_bundle_must_account_for_shared_errors_and_all_slots(self):
+        for change, expected in (("shared_error", "UNKNOWN"), ("error_vs_success", "COUNTEREXAMPLE"),
+                                 ("disjoint_tuple", "COUNTEREXAMPLE"), ("overlap", "UNKNOWN"),
+                                 ("disabled", "UNKNOWN")):
+            with self.subTest(change=change):
+                script = smt.Script()
+                mode = floating.SEMANTIC_MODE
+                encoder = Encoder(script, semantic_mode=mode)
+                left = _choices(script, (0, 1), error_on_one=change == "shared_error")
+                right = _choices(script, (0, 1), error_on_one=change == "shared_error")
+                a = _family(smt.ZERO, error=smt.bool_value(change == "error_vs_success"))
+                b = _family(smt.ZERO if change in ("overlap", "error_vs_success") else smt.ONE,
+                            enabled=smt.bool_value(change != "disabled"))
+                mismatch = relation.bundle_mismatch(((a, b), (left, right)), encoder)
+                item = verify._finish_problem(script, {}, mismatch, [], semantic_mode=mode)
+                self.assertEqual(verify.solve(item, SOLVER, 2, 5000).status, expected)
+
     def test_binary64_candidates_only_prove_both_languages_nonempty(self):
         for change in ("same", "tied", "disabled", "bad_guess"):
             with self.subTest(change=change):

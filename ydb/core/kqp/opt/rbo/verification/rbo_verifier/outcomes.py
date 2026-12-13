@@ -104,6 +104,9 @@ class FamilyMismatch:
     sufficient_proofs: tuple[ScheduleProof, ...] = ()
     # Optional model projections. Neither participates in the proof.
     witness_errors: tuple[smt.Term, smt.Term] | None = None
+    # For an all-schedules comparison, a fixed input distinguishes the
+    # plans only if both languages exist and no observation is shared.
+    disjointness_blocker: smt.Term | None = None
 
     def with_status(self, left: ExecutionStatus, right: ExecutionStatus) -> FamilyMismatch:
         flags = left.always_fails_against(right), right.always_fails_against(left)
@@ -220,8 +223,15 @@ def language_mismatch(
         if any(o.choices for o in (*left, *right)):
             disagreement = smt.or_(*(b.predicate for b in differences))
             preferred = (MismatchBranch("any_schedule_pair_differs", disagreement), *empty)
+        # A SAT difference can be just two visits to the same bag.
+        # For witness replay leave both choice vectors free and look
+        # for *any* agreeing pair, including two errors. Empty languages
+        # must block replay too, even if all pairs disagree vacuously.
+        overlap = smt.or_(*(smt.and_(a.enabled, b.enabled, equality[i][j])
+                            for i, a in enumerate(left) for j, b in enumerate(right)))
+        blocker = smt.or_(empty[0].predicate, empty[1].predicate, overlap)
         return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), branches,
-                              preferred_branches=preferred, sufficient_proofs=proofs)
+                              preferred_branches=preferred, sufficient_proofs=proofs, disjointness_blocker=blocker)
 
     enabled = smt.and_(
         smt.or_(*(o.enabled for o in left)),

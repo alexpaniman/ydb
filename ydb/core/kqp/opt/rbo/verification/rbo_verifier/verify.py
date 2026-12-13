@@ -150,12 +150,19 @@ class Problem:
     omitted_text_error: bool = False
     # Present when a reduction uses fewer rows than the requested domain.
     solver_row_bound: int | None = None
+    # Separate replay obligation for a fixed concrete input in binary64 mode.
+    disjointness_blocker: smt.Term | None = None
 
     @property
     def requires_replay(self) -> bool:
         """A satisfying mismatch alone cannot establish a counterexample."""
         return (self.omitted_text_error or self.abstract_text or self.abstract_udf
-                or self.abstract_integral_average or self.semantic_mode is not None)
+                or self.abstract_integral_average or self.semantic_mode is not None
+                or self.disjointness_blocker is not None)
+
+    @property
+    def can_check_disjointness(self) -> bool:
+        return self.semantic_mode == BINARY64_SEMANTIC_MODE and self.disjointness_blocker is not None
 
     @property
     def uses_structural_reduction(self) -> bool:
@@ -1223,6 +1230,7 @@ def _finish_problem(
         preferred_branches=mismatch.preferred_branches,
         sufficient_proofs=mismatch.sufficient_proofs,
         witness_errors=mismatch.witness_errors,
+        disjointness_blocker=mismatch.disjointness_blocker,
         semantic_mode=semantic_mode,
         abstract_integral_average=abstract_integral_average,
         abstract_udf=abstract_udf,
@@ -1284,12 +1292,16 @@ def _function_independent_witness(problem, solver, requested, budget):
     the ranks of nonliteral inputs relative to function results.
     """
     if (problem.semantic_mismatch is None or problem.omitted_text_error or problem.abstract_integral_average
-            or problem.semantic_mode is not None or problem.list_parameters
+            or problem.list_parameters
             or isinstance(problem.witness, _ProvenInputs) or callable(requested)):
+        return None
+    binary64 = problem.can_check_disjointness
+    if not binary64 and (problem.semantic_mode is not None or problem.disjointness_blocker is not None):
         return None
 
     def concrete(cell):
-        return family(cell.type) in {"int", "bool", "date", "string"} or is_decimal_type(cell.type)
+        return (family(cell.type) in {"int", "bool", "date", "string"} or is_decimal_type(cell.type)
+                or (binary64 and cell.type == "Double"))
 
     if (not all(concrete(p) for p in problem.parameters.values())
             or not all(concrete(c) for rows in problem.witness.values() for row in rows for c in row.cells.values())):
@@ -1298,20 +1310,27 @@ def _function_independent_witness(problem, solver, requested, budget):
     if not set(requested).issubset(inputs):
         return None
     mismatch = problem.semantic_mismatch
-    search = mismatch
+    # In binary64 mode the negation of the universal difference is too
+    # weak for replay. It can miss an agreeing pair among other outcomes.
+    blocker = problem.disjointness_blocker if binary64 else smt.not_(mismatch.predicate)
+    guard = problem.soundness_exclusion.predicate if problem.soundness_exclusion is not None else smt.FALSE
+    search = MismatchBranch("candidate_input", smt.and_(mismatch.predicate, smt.not_(guard)))
+    if search.predicate == smt.FALSE:
+        return None
     for attempt in range(2):
         candidate = _query_obligation(replace(problem, semantic_mismatch=search), solver, inputs, budget, search)
         if candidate.status != "sat":
             return None
         if not _text_witness_error(problem, candidate.values):
-            # Always check agreement against the full original predicate.
-            # Neither the search hint nor a particular UF graph is a premise.
+            # Only the database and parameters survive the first query.
+            # A different UF graph, schedule or route might agree, disable
+            # a plan or trip a guard. Rule out all three possibilities.
             agreement = MismatchBranch("agreement_on_candidate", smt.and_(
-                _input_constraints(problem, candidate.values), smt.not_(mismatch.predicate),
+                _input_constraints(problem, candidate.values), smt.or_(guard, blocker),
             ))
             check = _query_obligation(replace(problem, semantic_mismatch=agreement), solver, (), budget, agreement)
             if check.status == "unsat":
-                return replace(candidate, phase="function_independent")
+                return replace(candidate, phase="disjoint_outcomes" if binary64 else "function_independent")
             if check.status != "sat":
                 return None
         if attempt or budget.remaining_ms() == 0:
@@ -1319,7 +1338,7 @@ def _function_independent_witness(problem, solver, requested, budget):
         change = problem.script.alternate_literal_comparison(mismatch.predicate, candidate.values)
         if change == smt.FALSE:
             break
-        search = MismatchBranch("alternate_input", smt.and_(mismatch.predicate, change))
+        search = MismatchBranch("alternate_input", smt.and_(search.predicate, change))
     return None
 
 
@@ -1370,6 +1389,8 @@ def _schedule_residual(
 
 def _abstract_mismatch_reason(problem: Problem) -> str:
     """A SAT model does not identify which abstraction is responsible."""
+    if problem.disjointness_blocker is not None and not problem.can_check_disjointness:
+        return "outcome replay requires an explicit binary64 model"
     if problem.omitted_text_error:
         return "a common text-size error in an omitted buffered result could mask this mismatch"
     sources = []
@@ -1434,7 +1455,7 @@ def query_solver(
     def classify_exact(query: SolverQuery) -> SolverQuery:
         if query.status != "sat":
             return query
-        if problem.abstract_udf or problem.abstract_text:
+        if problem.abstract_udf or problem.abstract_text or problem.can_check_disjointness:
             witness = _function_independent_witness(problem, solver, requested, budget)
             if witness is not None:
                 return witness
@@ -1454,6 +1475,10 @@ def query_solver(
         )
         if exactness.status == "sat":
             in_domain_method = None
+            if problem.can_check_disjointness:
+                witness = _function_independent_witness(problem, solver, requested, budget)
+                if witness is not None:
+                    return witness
             if problem.proof_method == "logical_guarded_congruence":
                 in_domain_method = problem.proof_method
             # A failing guard on one database rules out a universal proof.
@@ -1776,9 +1801,12 @@ def solve(
         raise SolverError(f"unexpected solver status {query.status!r}")
 
     try:
-        inputs = decode_model_inputs(problem, query.values)
+        inputs = decode_model_inputs(problem, query.values, binary64_bits=query.phase == "disjoint_outcomes")
     except ListWitnessError as error:
         return Result("UNKNOWN", row_bound, reason=str(error), semantic_mode=problem.semantic_mode)
+    if query.phase == "disjoint_outcomes":
+        return Result("COUNTEREXAMPLE", row_bound, witness_method=query.phase,
+                      input_semantic_mode=problem.semantic_mode, **inputs)
     method = "function_independent" if query.phase == "function_independent" else None
     return Result("COUNTEREXAMPLE", row_bound, witness_error_side=query.witness_error_side,
                   witness_method=method, **inputs)
@@ -1794,7 +1822,8 @@ def _text_witness_error(problem, values):
     return None
 
 
-def decode_model_inputs(problem: Problem, values: Mapping[str, bool | int | str]) -> dict[str, Any]:
+def decode_model_inputs(problem: Problem, values: Mapping[str, bool | int | str], *,
+                        binary64_bits: bool = False) -> dict[str, Any]:
     if problem.script.bounded_text_inputs and (reason := _text_witness_error(problem, values)):
         raise VerificationError(reason)
     strings = problem.script.string_literals
@@ -1806,7 +1835,7 @@ def decode_model_inputs(problem: Problem, values: Mapping[str, bool | int | str]
     }
     declarations.update({name: {"type": value.type, "nullable": False}
                          for name, value in problem.list_parameters.items()})
-    result = {"witness": decode_witness(problem.witness, values, strings)}
+    result = {"witness": decode_witness(problem.witness, values, strings, binary64_bits=binary64_bits)}
     if parameter_values:
         result["parameters"] = parameter_values
     if problem.list_parameters:
@@ -1948,6 +1977,8 @@ def decode_witness(
     witness: Mapping[str, tuple[WitnessRow, ...]],
     values: Mapping[str, bool | int | str],
     string_literals: Mapping[int, str],
+    *,
+    binary64_bits: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     result: dict[str, list[dict[str, Any]]] = {}
     for table, rows in witness.items():
@@ -1961,11 +1992,14 @@ def decode_witness(
                     decoded[name] = None
                 else:
                     raw_value = term_value(cell.value, values)
-                    decoded[name] = (
-                        decode_string_atom(raw_value, string_literals)
-                        if family(cell.type) == "string"
-                        else raw_value
-                    )
+                    if family(cell.type) == "string":
+                        decoded[name] = decode_string_atom(raw_value, string_literals)
+                    elif binary64_bits and cell.type == "Double":
+                        if type(raw_value) is not int or not 0 <= raw_value < 1 << 64:
+                            raise SolverError("expected an unsigned 64-bit Double payload")
+                        decoded[name] = {"bits": f"{raw_value:016x}"}
+                    else:
+                        decoded[name] = raw_value
             present_rows.append(decoded)
         result[table] = present_rows
     return result
