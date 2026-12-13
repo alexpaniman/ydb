@@ -3453,6 +3453,67 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertFalse(list(grouped_scalar_lookups(ValidatedPlan(limited), 2)))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_strict_filter_can_drop_the_empty_scalar_summary(self):
+        for function, strict, safe in (("sum", True, True), ("sum", False, False), ("count", True, False)):
+            initial = parse_snapshot(_correlated_scalar_snapshot(function))
+            sub, = initial.plan.subplans
+            value = Expr("column", column=sub.binding)
+            zero = Expr("literal", result_type=sub.output.type, nullable=False, value=0)
+            test = Expr("eq", (value, zero)) if strict else Expr("not", (Expr("exists", (value,)),))
+            root = Filter(initial.plan.root, "outer_scan", test)
+            nodes = tuple(root if n.id == root.id else n for n in initial.plan.nodes)
+            before = replace(initial, plan=replace(initial.plan, nodes=nodes, output=("outer.k",)))
+            left = ValidatedPlan(before)
+            forms = list(grouped_scalar_lookups(left, 2))
+            # Change both the outer attachment and the summary lookup.
+            original = forms[0]
+            inner = tuple(replace(n, kind="inner") if isinstance(n, Join) and n.kind == "left" else n
+                          for n in original.plan.nodes)
+            if function == "count":
+                # The matched count is already required after the inner join.
+                def direct_count(node):
+                    if not isinstance(node, Project):
+                        return node
+                    return replace(node, columns=tuple(
+                        replace(c, expression=c.expression.args[0]) if c.expression.kind == "if_present" else c
+                        for c in node.columns))
+                inner = tuple(map(direct_count, inner))
+            target = replace(original, plan=replace(original.plan, nodes=inner))
+            self.assertEqual(target in forms, safe)
+            self.assertEqual(subquery_observation(left, target, ValidatedPlan(target).schemas, 10**18),
+                             "bag" if safe else None)
+            explicit = build_logical_kernel_problem_for_tests(before, target, 2, 5000)
+            self.assertEqual(solve(explicit, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED" if safe else "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_grouped_scalar_keeps_nested_membership_on_its_inner_row(self):
+        original = parse_snapshot(_correlated_scalar_snapshot("sum"))
+        sub, = original.plan.subplans
+        member = Scan("items", "Items", (ScanColumn("k", "item"),), None, None)
+        tables = (*original.tables, replace(original.tables[0], name=member.table))
+        where = original.plan.node_map()["correlation_filter"]
+        lookup = SubplanOutput("inner.v", "Int64", True)
+        output = SubplanOutput("item", "Int64", True)
+        test = Expr("lte", (Expr("column", column="item"), Expr("column", column="inner.k")))
+        nested = InSubplan("member", member.id, lookup, output, (where.id,), True,
+                           ("inner.k", "inner.v"), test)
+        root = Filter(original.plan.root, "outer_scan", Expr("exists", (Expr("column", column=sub.binding),)))
+        both = replace(where, predicate=Expr("and", (where.predicate, Expr("column", column=nested.binding))))
+        changes = {root.id: root, where.id: both}
+        nodes = (member, *(changes.get(n.id, n) for n in original.plan.nodes))
+        plan = replace(original.plan, nodes=nodes, subplans=(nested, sub), output=("outer.k",))
+        initial = ValidatedPlan(replace(original, tables=tables, plan=plan))
+        form = next(grouped_scalar_lookups(initial, 10**18))
+        selected = form.plan.node_map()[where.id]
+        probe = Join("probe", selected.input, member.id, "left_semi", (JoinKey(lookup.column, output.column),), test)
+        remainder = replace(selected, input=probe.id, predicate=selected.predicate.args[0])
+        nodes = (probe, *(remainder if n.id == selected.id else n for n in form.plan.nodes))
+        after = replace(form, plan=replace(form.plan, nodes=nodes, subplans=()))
+        changed = replace(probe, predicate=replace(test, kind="gt"))
+        bad = replace(after, plan=replace(after.plan, nodes=(changed, *nodes[1:])))
+        self.check_bound_filter(initial, after, bad, valid_rows=1)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_scalar_lookup_matches_each_correlated_invocation(self):
         def verdict(before, after):
             problem = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
