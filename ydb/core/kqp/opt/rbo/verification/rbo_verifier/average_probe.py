@@ -125,14 +125,15 @@ class CompactAverageProbe:
     example: dict
 
 
-def _compact_probe(before, after, observation, bound, timeout_ms):
+def compact_scan_example(before, bound, *, matching=None):
+    """Describe two reductions of one legal input group of an unfiltered AVG."""
     # No extra promises about column ranges, multiplicities or dependencies
     # may invalidate the generated rows.
     limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
     if limits != TableRowBounds(limits.default, limits.caps):
         return None
     source = _scan_average(before)
-    if source is None or source != _scan_average(after):
+    if source is None or matching is not None and source != _scan_average(matching):
         return None
     table, keys, argument, source_type = source
     block = _block_size(source_type)
@@ -148,20 +149,30 @@ def _compact_probe(before, after, observation, bound, timeout_ms):
     reductions = group_profile(source_type, runs, compare_reductions=True)["reductions"]
     if not reductions["different_means"]:
         return None
-    example = {**recipe, "keys": list(keys), "argument": argument, "source_type": source_type,
-               "counts": runs, "reductions": reductions["examples"]}
+    return {**recipe, "keys": list(keys), "argument": argument, "source_type": source_type,
+            "counts": runs, "reductions": reductions["examples"]}
+
+
+def _compact_probe(before, after, observation, bound, timeout_ms):
+    example = compact_scan_example(before, bound, matching=after)
+    if example is None:
+        return None
+    table = before.table_map()[example["table"]]
+    keys = tuple(example["keys"])
+    maximum = example["rows"] - 1
+    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
 
     def certificate(cap):
         return verify.build_transformation_pair_problem(before, after, cap, timeout_ms,
                                                         observation_snapshot=observation, structural_only=True)
 
-    smaller = certificate(block + 1)
+    smaller = certificate(maximum)
     if smaller is None or smaller.proof_method != "logical_split_aggregate_congruence":
         return None
-    proofs = [("smaller_bound_proof", block + 1, smaller)]
+    proofs = [("smaller_bound_proof", maximum, smaller)]
     columns = table.column_map()
     if keys and all(columns[k].type in INTEGER_TYPES | STRING_TYPES for k in keys):
-        restricted = replace(limits, key_row_bounds=(KeyRowBound(table.name, keys, block + 1),))
+        restricted = replace(limits, key_row_bounds=(KeyRowBound(table.name, keys, maximum),))
         grouped = certificate(restricted)
         if grouped is not None and grouped.proof_method == smaller.proof_method:
             proofs.append(("group_bound_proof", restricted, grouped))

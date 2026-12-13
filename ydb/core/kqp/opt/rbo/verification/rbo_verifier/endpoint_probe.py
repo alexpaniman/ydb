@@ -9,24 +9,69 @@ from dataclasses import replace
 
 from . import bundle, decimal_probe
 from .aggregate_inputs import moment_requirements
-from .bounds import TableRowBounds
+from .average_probe import compact_scan_example
+from .bounds import KeyRowBound, TableRowBounds
 from .integral_average import AVG_INPUT_CONDITION
 from .integral_variance import DEVIATION_INPUT_CONDITION
-from .ir import Project, ScalarSubplan
+from .ir import Filter, Project, ScalarSubplan, Scan
 from .scalar_lookup import propose_dependencies
-from .types import integer_bounds
+from .types import INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds
 from .verify import Result
 
 
-def _mean_limit(inputs):
-    """Suggest a scan size for exact proper partial sums, subject to rechecking joins."""
-    largest = 0
-    for term in inputs:
-        if term["function"] != "avg":
-            return None
-        low, end = integer_bounds(term["type"])
-        largest = max(largest, -low, end - 1)
-    return 1 + (1 << 53) // largest if largest else None
+def _mean_candidates(snapshot, term, limits):
+    """Propose caps on the table or a stored grouping key of a single AVG.
+
+    With n contributors, each proper partial sum has at most n-1 terms.
+    Trace aliases to tighten the magnitude estimate for a stored integer
+    or a byte length. Only the full endpoint proof can accept a proposal.
+    """
+    low, end = integer_bounds(term["type"])
+    magnitude = max(-low, end - 1)
+    keys, value = set(term["keys"]), term["argument"]
+    measured = False
+    nodes = snapshot.plan.node_map()
+    node = nodes[term["input"]]
+    while isinstance(node, (Project, Filter)):
+        if isinstance(node, Project):
+            aliases = {c.output: c.expression for c in node.columns}
+            keys = {aliases[k].column for k in keys & aliases.keys() if aliases[k].kind == "column"}
+            if value in aliases:
+                expr = aliases[value]
+                if expr.kind == "text_call" and expr.fingerprint == "Size":
+                    measured = True
+                    expr = expr.args[0]
+                value = expr.column if expr.kind == "column" else None
+            else:
+                value = None
+        node = nodes[node.input]
+    if not isinstance(node, Scan) or snapshot.table_map()[node.table].derived_from:
+        return
+    table = snapshot.table_map()[node.table]
+    fields = {c.output: c.source for c in node.columns}
+    if value in fields:
+        field = table.name, fields[value]
+        if measured:
+            magnitude = min(magnitude, STORED_TEXT_BYTES.get(node.storage, magnitude),
+                            limits.text_byte_limits.get(field, magnitude))
+        elif field in limits.integer_ranges:
+            lo, hi = limits.integer_ranges[field]
+            magnitude = min(magnitude, max(abs(lo), abs(hi)))
+    if magnitude == 0:
+        return
+    size = 1 + (1 << 53) // magnitude
+    if not 2 < size < limits.default:
+        return
+    yield "uniform_rows", replace(limits, default=size)
+    names = tuple(sorted({fields[k] for k in keys & fields.keys()}))
+    declared = table.column_map()
+    if names and all(declared[k].type in INTEGER_TYPES | STRING_TYPES for k in names):
+        bounds = {(k.table, k.columns): k.maximum for k in limits.key_row_bounds}
+        key = table.name, names
+        if size < bounds.get(key, limits.default):
+            bounds[key] = size
+            caps = tuple(sorted(KeyRowBound(t, cols, n) for (t, cols), n in bounds.items()))
+            yield "key_rows", replace(limits, key_row_bounds=caps)
 
 
 def _text_limits(slots, limits):
@@ -91,11 +136,14 @@ def explain(pairs, bound):
                 "cannot rule out order-dependent rounding of integral AVG",
                 slots, "initial_average_inputs", "verify-avg-inputs", input_condition=AVG_INPUT_CONDITION)
         if report:
-            size = _mean_limit(moments)
-            if size and 2 < size < limits.default:
-                smaller = prove(replace(limits, default=size))
-                if smaller:
-                    report["restricted_proofs"] = {"uniform_rows": smaller}
+            if not deviation and len(initial) == len(moments) == 1:
+                for label, candidate in _mean_candidates(initial[0], moments[0], limits):
+                    if proof := prove(candidate):
+                        report.setdefault("restricted_proofs", {})[label] = proof
+                # Only a full, unfiltered scan supports an actual input recipe.
+                # It illustrates the Initial arithmetic, not the Final routing.
+                if example := compact_scan_example(initial[0], bound):
+                    report["compact_rounding_example"] = example
             return report
 
     if any(isinstance(sub, ScalarSubplan) for snapshot in initial for sub in snapshot.plan.subplans):

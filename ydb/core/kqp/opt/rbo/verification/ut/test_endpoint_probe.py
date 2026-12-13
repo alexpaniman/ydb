@@ -7,7 +7,7 @@ import json
 import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, endpoint_probe
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Aggregate, BINARY64_SEMANTIC_MODE
 from .test_checked_concat import _logical_snapshot, _native_concat, _staged_top_snapshot
 from .test_verify import aggregate_stage_snapshot
@@ -15,8 +15,8 @@ from .test_verify import aggregate_stage_snapshot
 BOUND = 10**18
 
 
-def average(staged, *, duplicate=False, kind="Int16"):
-    plan = aggregate_stage_snapshot("avg", False, staged, nullable_input=True, duplicate_input=duplicate)
+def average(staged, *, grouped=False, duplicate=False, kind="Int16"):
+    plan = aggregate_stage_snapshot("avg", grouped, staged, nullable_input=True, duplicate_input=duplicate)
     table, = plan.tables
     key, value = table.columns
     table = replace(table, columns=(key, replace(value, type=kind)))
@@ -39,6 +39,7 @@ class EndpointProbeTest(unittest.TestCase):
         self.assertEqual((report["status"], report["row_bound"]), ("UNKNOWN", BOUND))
         self.assertNotIn("proof_method", report)
         self.assertNotIn("witness", report)
+        self.assertNotIn("compact_rounding_example", report)
         proof = report["restricted_proofs"]["uniform_rows"]
         cap = (1 << 38) + 1
         self.assertEqual(proof["row_bound"], cap)
@@ -53,6 +54,36 @@ class EndpointProbeTest(unittest.TestCase):
         self.assertEqual(condition["integer_ranges"], report["integer_ranges"])
         self.assertEqual(condition["command"], "verify-avg-inputs")
         self.assertEqual(condition["results"][0]["initial_average_inputs"][0]["type"], "Int16")
+
+    def test_group_key_limit_keeps_the_requested_table_bound(self):
+        pair = average(False, grouped=True), average(True, grouped=True)
+        cap = (1 << 38) + 1
+        report = endpoint_probe.explain((pair,), BOUND)
+        proof = report["restricted_proofs"]["key_rows"]
+        self.assertEqual(proof["row_bound"], BOUND)
+        self.assertEqual(proof["key_row_bounds"], [{"table": "A", "columns": ["k"], "max": cap}])
+        example = report["compact_rounding_example"]
+        self.assertEqual(example["rows"], cap + 1)
+        self.assertEqual(example["counts"], [[-32768, cap - 1], [-32767, 2]])
+        self.assertEqual(example["keys"], ["k"])
+        self.assertNotIn("witness", report)
+        for size, expected in ((cap, True), (cap + 1, False)):
+            bound = TableRowBounds(BOUND, {}, key_row_bounds=(KeyRowBound("A", ("k",), size),))
+            slot, = bundle.verify_endpoint_congruence((pair,), bound)
+            self.assertEqual(slot["proved"], expected)
+
+    def test_mean_proposals_preserve_limits_on_values_and_keys(self):
+        pair = average(False, grouped=True, kind="Int64"), average(True, grouped=True, kind="Int64")
+        key = KeyRowBound("A", ("k", "x"), 10**17)
+        bound = TableRowBounds(BOUND, {}, {("A", "x"): (-128, 127)}, key_row_bounds=(key,))
+        report = endpoint_probe.explain((pair,), bound)
+        self.assertNotIn("compact_rounding_example", report)
+        proof = report["restricted_proofs"]["key_rows"]
+        self.assertEqual(proof["integer_ranges"], report["integer_ranges"])
+        self.assertEqual(proof["key_row_bounds"], [
+            {"table": "A", "columns": ["k"], "max": (1 << 46) + 1},
+            {"table": "A", "columns": ["k", "x"], "max": 10**17},
+        ])
 
     def test_one_unproved_slot_rejects_all_suggestions(self):
         left, right = average(False), average(True)
