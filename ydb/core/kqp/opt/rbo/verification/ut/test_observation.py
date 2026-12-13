@@ -80,6 +80,10 @@ class ObservationTest(unittest.TestCase):
                 mismatch = family_mismatch(left, right, scalar, observed_order=ordered)
                 case = (ordered, universal, a, b)
                 self.assertEqual(mismatch.counterexample, expected, case)
+                flags = mismatch.witness_errors or (smt.FALSE, smt.FALSE)
+                for flag, failing, succeeding in zip(flags, (a, b), (b, a), strict=True):
+                    forced = failing == {"error"} and bool(succeeding) and "error" not in succeeding
+                    self.assertEqual(flag, smt.bool_value(forced and not universal), case)
                 for branches in (mismatch.branches, mismatch.preferred_branches):
                     if branches is not None:
                         self.assertEqual(smt.or_(*(branch.predicate for branch in branches)), expected, case)

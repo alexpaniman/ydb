@@ -8,7 +8,7 @@ least one execution for every legal input, even if both would return no rows.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from . import smt
@@ -63,6 +63,35 @@ class ScheduleProof:
 
 
 @dataclass(frozen=True, slots=True)
+class ExecutionStatus:
+    """Which kinds of execution exist on a fixed input, after binding local choices."""
+
+    success: smt.Term
+    failure: smt.Term
+
+    @classmethod
+    def of(cls, outcomes: tuple[Outcome, ...]) -> ExecutionStatus:
+        return cls(
+            smt.or_(*(possible(o, smt.not_(o.error)) for o in outcomes)),
+            smt.or_(*(possible(o, o.error) for o in outcomes)),
+        )
+
+    @classmethod
+    def buffered(cls, slots: tuple[ExecutionStatus, ...]) -> tuple[smt.Term, ExecutionStatus]:
+        # Independent slots must all execute. One failed slot then hides
+        # every buffered result, including any earlier successful slots.
+        enabled = smt.and_(*(smt.or_(slot.success, slot.failure) for slot in slots))
+        return enabled, cls(
+            smt.and_(*(slot.success for slot in slots)),
+            smt.and_(enabled, smt.or_(*(slot.failure for slot in slots))),
+        )
+
+    def always_fails_against(self, other: ExecutionStatus) -> smt.Term:
+        """One error-only language opposite a nonempty success-only language."""
+        return smt.and_(self.failure, smt.not_(self.success), other.success, smt.not_(other.failure))
+
+
+@dataclass(frozen=True, slots=True)
 class FamilyMismatch:
     """Canonical mismatch formula, exact branches and optional stronger tests."""
 
@@ -73,6 +102,14 @@ class FamilyMismatch:
     # canonical-first scheduling remains in force.
     preferred_branches: tuple[MismatchBranch, ...] | None = None
     sufficient_proofs: tuple[ScheduleProof, ...] = ()
+    # Optional model projections. Neither participates in the proof.
+    witness_errors: tuple[smt.Term, smt.Term] | None = None
+
+    def with_status(self, left: ExecutionStatus, right: ExecutionStatus) -> FamilyMismatch:
+        flags = left.always_fails_against(right), right.always_fails_against(left)
+        if flags == (smt.FALSE, smt.FALSE):
+            return self
+        return replace(self, witness_errors=flags)
 
 
 def possible(outcome: Outcome, condition: smt.Term = smt.TRUE) -> smt.Term:
@@ -201,8 +238,11 @@ def language_mismatch(
         MismatchBranch(f"{name}_outcome_{i}_unmatched", smt.and_(enabled, predicate))
         for name, side in unmatched for i, predicate in enumerate(side)
     )
+    mismatch = FamilyMismatch(counterexample, branches)
+    if any(o.error != smt.FALSE for o in (*left, *right)):
+        mismatch = mismatch.with_status(ExecutionStatus.of(left), ExecutionStatus.of(right))
     if len(left) != 1 or len(right) != 1 or not (left[0].choices or right[0].choices):
-        return FamilyMismatch(counterexample, branches)
+        return mismatch
 
     # If both plans can execute and all pairs agree, both languages contain
     # the same single observation. Only with a deterministic side is this
@@ -225,7 +265,7 @@ def language_mismatch(
         right_failure = _candidate_failure(b)
         if same != smt.TRUE or left_failure is not None or right_failure is not None:
             proofs.append(ScheduleProof((differs, left_failure or empty[0], right_failure or empty[1])))
-        return FamilyMismatch(counterexample, branches, sufficient_proofs=tuple(proofs))
+        return replace(mismatch, sufficient_proofs=tuple(proofs))
 
     # Keep the exact portfolio for fallback. In the stronger test only
     # the nondeterministic side needs a candidate execution.
@@ -233,4 +273,4 @@ def language_mismatch(
     failure = _candidate_failure(varying)
     sufficient = (ScheduleProof((failure, fixed_empty, differs)),) if failure is not None else ()
     preferred = (differs, *empty) if same != smt.TRUE else None
-    return FamilyMismatch(counterexample, branches, preferred_branches=preferred, sufficient_proofs=sufficient)
+    return replace(mismatch, preferred_branches=preferred, sufficient_proofs=sufficient)
