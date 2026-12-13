@@ -1,6 +1,6 @@
 """Logical operators whose implementations reuse semantic projections."""
 
-from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, WINDOW_PARTITION_KINDS
+from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, WINDOW_PARTITION_KINDS, WindowFrame
 from rbo_verifier.types import INTEGER_TYPES, is_decimal_type, partition_reduction_type, sum_result_type
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
@@ -311,17 +311,21 @@ def window_specification(node, source):
     return frame, order, partition, functions
 
 
-def _count_extent(frame):
-    require(frame["begin"] in {"UnboundedPreceding", "Preceding", "CurrentRow"}
-            and frame["end"] in {"CurrentRow", "Following", "UnboundedFollowing"},
-            "frame count requires a frame containing the current row")
+def _moving_frame(frame):
+    require(frame["begin"] != "UnboundedFollowing" and frame["end"] != "UnboundedPreceding",
+            "invalid unbounded window endpoint")
 
     def distance(side):
         if frame[side].startswith("Unbounded"):
             return None
-        return 0 if frame[side] == "CurrentRow" else frame[side + "_value"]
+        if frame[side] == "CurrentRow":
+            return 0
+        value = frame[side + "_value"]
+        return -value if frame[side] == "Preceding" else value
 
-    return {"preceding": distance("begin"), "following": distance("end")}
+    extent = WindowFrame(frame["type"].lower(), distance("begin"), distance("end"))
+    require(extent.valid(), "invalid moving frame or offset")
+    return extent
 
 
 def window(node, source, *, staged=False, explicit_rows=False):
@@ -329,26 +333,32 @@ def window(node, source, *, staged=False, explicit_rows=False):
     has_number = any(f["kind"] == "Native" and f["function"] == "rownumber" for f in functions)
     full = frame["begin"] == "UnboundedPreceding" and frame["end"] == "UnboundedFollowing"
     explicit_frame = explicit_rows and not staged and frame["type"] in {"Rows", "Range"}
+    moving = _moving_frame(frame) if explicit_frame and order and not full else None
+    rankings = {"rank": "window_rank", "rownumber": "window_row_number"}
+    if explicit_rows and not staged:
+        rankings["denserank"] = "window_dense_rank"
     rank_index = 0
     columns = [column(name, name) for name in source]
     for index, item in enumerate(functions):
         keys(item, {"output", "kind", "function", "arguments"})
         args = array(item["arguments"])
         function = item["function"]
-        if item["kind"] == "Native" and function in {"rank", "rownumber"}:
+        if item["kind"] == "Native" and function in rankings:
             require(not args, f"{function} requires a zero-argument ranking function")
             # YDB rank compares all ordering keys for peer equality regardless of its frame.
-            expression = ({"kind": "window_rank" if function == "rank" else "window_row_number", "window_name": f"native_rank_{node['id']}",
-                           "execution_order": rank_index, "partition_by": partition, "order_by": order,
+            expression = ({"kind": rankings[function], "window_name": f"native_rank_{node['id']}",
+                           "execution_order": index if moving else rank_index, "partition_by": partition, "order_by": order,
                            "frame": "rows_unbounded_preceding_current_row", "type": "Uint64", "nullable": False}
                           if order or has_number else {"kind": "literal", "type": "Uint64", "value": 1})
             rank_index += 1
-        elif explicit_frame and not full and order and item["kind"] == "Aggregate" and function == "count":
-            require(len(args) == 1, "frame count requires one argument")
-            expression = {"kind": "window_" + frame["type"].lower() + "_count", "input": string(args[0]),
+        elif moving and item["kind"] == "Aggregate":
+            require(len(args) == 1 and string(args[0]) in source, "expected one moving window argument")
+            result = moving.result_type(function, *source[args[0]])
+            require(result is not None, "unsupported moving window aggregate or argument type")
+            expression = {"kind": "window_frame_" + function, "input": args[0],
                           "window_name": node["id"], "execution_order": index, "partition_by": partition,
-                          "order_by": order, "frame": _count_extent(frame),
-                          "type": "Uint64", "nullable": False}
+                          "order_by": order, "type": result[0], "nullable": result[1],
+                          "frame": {"unit": moving.unit, "start": moving.start, "end": moving.end}}
         else:
             require(item["kind"] == "Aggregate" and len(args) == 1 and frame["begin"] == "UnboundedPreceding",
                     "unsupported aggregate window")

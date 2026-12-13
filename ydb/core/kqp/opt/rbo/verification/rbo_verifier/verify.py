@@ -606,7 +606,8 @@ def _integral_average_observer(
             # A complete frame produces its own certificate for each row.
             # Observe it before the Project's consumers can discard that row.
             outputs = tuple(c.output for c in node.columns
-                            if c.expression.kind == "window_avg" and c.expression.result_type == "Double")
+                            if c.expression.kind in {"window_avg", "window_frame_avg"}
+                            and c.expression.result_type == "Double")
         else:
             continue
         if outputs:

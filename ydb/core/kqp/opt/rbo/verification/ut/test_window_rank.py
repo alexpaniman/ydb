@@ -15,6 +15,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr,
     SortOrder,
     SnapshotError,
+    WindowFrame,
     parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
@@ -270,6 +271,8 @@ def _ground(term, values=None):
         return sum(arguments)
     if term.operation == "-":
         return arguments[0] - arguments[1]
+    if term.operation == "mod":
+        return arguments[0] % arguments[1]
     if term.operation == "*":
         result = 1
         for argument in arguments:
@@ -327,6 +330,32 @@ def _concrete_rank_values(keys):
 
 
 class WindowRankTest(unittest.TestCase):
+    def test_running_sum_and_row_number_share_a_tie_order(self):
+        project = parse_snapshot(_snapshot(2)).plan.nodes[1]
+        number = replace(project.columns[-1].expression, kind="window_row_number",
+                         partition_by=(), order_by=(SortOrder("key", True, True),))
+        total = replace(number, kind="window_frame_sum", window_input="x", result_type="Int64",
+                        window_frame=WindowFrame("rows", None, 0))
+        source = relation_model.Relation(
+            tuple(relation_model.Column(c, "Int64", False) for c in ("key", "x")),
+            tuple(relation_model.Row(smt.bool_value(x != 11), {
+                "key": Value("Int64", smt.FALSE, smt.ZERO),
+                "x": Value("Int64", smt.FALSE, smt.int_value(x)),
+            }) for x in (3, 11, 7)),
+        )
+        evaluator = object.__new__(Evaluator)
+        evaluator.scalar = Encoder(smt.Script())
+        evaluator.choice_scope = "shared"
+        for calls in ((number, total), (total, number)):
+            _, values, enabled, choices = evaluator._window_rank_values(project, source, calls, 0)
+            self.assertEqual(len(choices), 2)
+            observed = set()
+            for order in ((0, 1), (1, 0)):
+                assignment = {c.term.atom: v for c, v in zip(choices, order)}
+                self.assertTrue(_ground(enabled, assignment))
+                observed.add(tuple(_ground(row[f].value, assignment) for row in values[::2] for f in (number, total)))
+            self.assertEqual(observed, {(1, 3, 2, 10), (2, 10, 1, 7)})
+
     def test_row_number_matches_partition_permutations(self):
         raw = _snapshot(2)
         node = raw["plan"]["nodes"][1]

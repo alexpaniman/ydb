@@ -109,6 +109,8 @@ def partition_reduction_type(function: str, dtype: str, nullable: bool, *, expli
         return None
     if explicit_frame and function == "sum" and dtype == "Interval":
         return "Interval", True
+    if explicit_frame and function in {"min", "max"} and is_decimal_type(dtype):
+        return dtype, nullable
     if explicit_frame and dtype in INTEGER_TYPES:
         if function in {"min", "max"}:
             return dtype, nullable

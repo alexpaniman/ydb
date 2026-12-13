@@ -71,7 +71,7 @@ def observation_requirements(snapshot, schemas) -> tuple[RequiredGroupBound, ...
     required = []
     for node in nodes.values():
         if isinstance(node, Project) and node.logical_window:
-            admitted = _ranking_bag(node, schemas[node.input], unique[node.input])
+            admitted = _window_bag(node, schemas[node.input], unique[node.input])
         elif isinstance(node, Project):
             limit = _scalar_guard_requirement(node, nodes, unique)
             if limit is not None:
@@ -280,18 +280,26 @@ def _reduction_limit(trait, dtype):
     return min((10**target.precision - 1) // (10**source.precision - 1), (1 << 64) - 1)
 
 
-def _ranking_bag(node, inputs, unique):
+def _window_bag(node, inputs, unique):
     # A validated logical Window carries all input fields. RANK gives each
     # peer the same rank. ROW_NUMBER can permute a tie only if every possible
     # assignment yields the same bag of (input row, number) pairs.
     functions = [p.expression for p in node.columns if p.expression.kind != "column"]
     if len(functions) != 1:
         return False
-    rank = functions[0]
-    if rank.kind not in {"window_rank", "window_row_number"} or any(k.comparison is not None for k in rank.order_by):
+    call = functions[0]
+    if call.kind not in {"window_rank", "window_dense_rank", "window_row_number", "window_frame_count"}:
         return False
-    peers = set(rank.partition_by).union(k.column for k in rank.order_by)
-    return rank.kind == "window_rank" or inputs.keys() <= peers or unique is not None and unique <= peers
+    if any(k.comparison is not None for k in call.order_by):
+        return False
+    if call.kind in {"window_rank", "window_dense_rank"}:
+        return True
+    peers = set(call.partition_by).union(k.column for k in call.order_by)
+    if call.kind == "window_frame_count":
+        # RANGE includes complete peer groups. For ROWS, require a
+        # NULL-safe key so join visitation cannot change any position.
+        return call.window_frame.unit == "range" or unique is not None and unique <= peers
+    return inputs.keys() <= peers or unique is not None and unique <= peers
 
 
 def _unique_keys(snapshot, schemas):

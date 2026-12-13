@@ -55,6 +55,8 @@ from .ir import (
     Subplan,
     UnionAll,
     UniqueKey,
+    WINDOW_FRAME_KINDS,
+    WindowFrame,
     expression_columns,
     has_bound_body,
 )
@@ -1134,62 +1136,91 @@ class Evaluator:
         smt.Term,
         tuple[BoundedChoice, ...],
     ]:
-        """ROW_NUMBER and ROWS counts share one ordering of the peers of a Window."""
-        _require_relation_row_pairs(
-            len(source.rows) ** 2 * sum(
-                max(1, len(r.order_by or ())) + len(r.partition_by or ())
-                + (1 + len(r.partition_by or ()) if r.kind == "window_rows_count" else 0)
-                for r in ranks
-            ),
-            "window rank",
-        )
+        """All calls on a moving frame use the same positions and membership matrix."""
+        def work(expr):
+            key_cost = max(1, len(expr.order_by or ())) + len(expr.partition_by or ())
+            if expr.kind == "window_dense_rank":
+                return 2 * key_cost
+            if expr.kind in WINDOW_FRAME_KINDS:
+                return key_cost + 1 + len(expr.partition_by or ())
+            return key_cost
+
+        _require_relation_row_pairs(len(source.rows) ** 2 * sum(map(work, ranks)), "window rank")
         present = tuple(row.present for row in source.rows)
         relational_values: list[dict[Expr, Value]] = [{} for _ in source.rows]
         enabled, choices = smt.TRUE, ()
-        numbers = None
-        for rank in ranks:
-            order = rank.order_by
-            assert order is not None and rank.partition_by is not None
-            _require_order_columns(source.columns, order, "window rank")
-            partitions = tuple(tuple(row.values[k] for k in rank.partition_by) for row in source.rows)
-            # A null-safe unique key across partition and ordering columns rules
-            # out peers. ROW_NUMBER then counts exactly the same predecessors as RANK.
-            no_peers = len(source.rows) <= 1 or key_facts.covers_unique_key(
-                source, set(rank.partition_by).union(k.column for k in order))
-            if rank.kind == "window_range_count":
-                key, = order
-                values = window_kernel.frame_counts(
-                    rank.window_frame, present, tuple(r.values[rank.window_input] for r in source.rows),
-                    partitions, tuple(r.values[key.column] for r in source.rows), self.scalar.not_distinct,
-                    ascending=key.ascending, nulls_first=key.nulls_first)
-            elif rank.kind in {"window_row_number", "window_rows_count"} and not no_peers:
-                if numbers is None:
-                    if not order and not rank.partition_by and source.sequence:
-                        # With no sort keys the native ChainMap sees its input sequence directly.
-                        positions = (source.ordinals if source.ordinals is not None else
-                                     tuple(smt.int_value(i) for i in range(len(source.rows))))
-                    else:
-                        if not order and not rank.partition_by:
-                            raise RelationError("ROW_NUMBER without keys needs the input visitation order")
-                        positions, choices = _fresh_ordinals(
-                            self.scalar.script, f"{self.choice_scope}:row_number:{node.id}:{outcome_index}", source.rows)
-                        # Any legal order in each partition extends to a global order on the
-                        # sort keys. Only positions relative to this row's partition are counted.
-                        enabled = _ordinal_constraints(source.rows, positions, order or None)
-                    numbers = window_kernel.rank_values(present, positions, partitions, smt.lt, self.scalar.not_distinct)
-                values = numbers
-            else:
+        numbers = members = None
+        peer_ranks = {}
+
+        def rank_values(call, partitions, *, dense=False):
+            # Transported ANSI Rank calls may have separate keys.
+            order = call.order_by
+            spec = (call.partition_by, order, dense)
+            if spec not in peer_ranks:
                 keys = tuple(tuple(row.values[item.column] for item in order) for row in source.rows)
-                values = window_kernel.rank_values(
-                    present, keys, partitions, lambda left, right: _key_less(left, right, order), self.scalar.not_distinct)
-            if rank.kind == "window_rows_count":
-                # Count actual positions, including rows with NULL arguments.
-                # COUNT's non-NULL check happens after selecting the frame.
-                values = window_kernel.frame_counts(
-                    rank.window_frame, present, tuple(r.values[rank.window_input] for r in source.rows),
-                    partitions, values, self.scalar.not_distinct)
+                active = (window_kernel.first_peers(present, keys, partitions, self.scalar.not_distinct)
+                          if dense else present)
+                peer_ranks[spec] = window_kernel.rank_values(
+                    active, keys, partitions, lambda a, b: _key_less(a, b, order), self.scalar.not_distinct)
+            return peer_ranks[spec]
+
+        def number_rows(call, partitions):
+            order = call.order_by
+            if len(source.rows) <= 1 or key_facts.covers_unique_key(
+                    source, set(call.partition_by).union(k.column for k in order)):
+                return rank_values(call, partitions), smt.TRUE, ()
+            if not order and not call.partition_by:
+                if not source.sequence:
+                    raise RelationError("ROW_NUMBER without keys needs the input visitation order")
+                positions = (source.ordinals if source.ordinals is not None else
+                             tuple(smt.int_value(i) for i in range(len(source.rows))))
+                allowed, variables = smt.TRUE, ()
+            else:
+                positions, variables = _fresh_ordinals(
+                    self.scalar.script, f"{self.choice_scope}:row_number:{node.id}:{outcome_index}", source.rows)
+                # Each per-partition tie permutation extends to a global order
+                # on the same keys. Ranking those positions removes gaps.
+                allowed = _ordinal_constraints(source.rows, positions, order or None)
+            consecutive = window_kernel.rank_values(
+                present, positions, partitions, smt.lt, self.scalar.not_distinct)
+            return consecutive, allowed, variables
+
+        for call in ranks:
+            order = call.order_by
+            assert order is not None and call.partition_by is not None
+            _require_order_columns(source.columns, order, "window rank")
+            partitions = tuple(tuple(row.values[k] for k in call.partition_by) for row in source.rows)
+            frame = call.window_frame if call.kind in WINDOW_FRAME_KINDS else None
+
+            # Admission requires one shared definition for moving reductions
+            # and ROW_NUMBER, so both see exactly the same peer permutation.
+            if numbers is None and (call.kind == "window_row_number" or frame is not None and frame.unit == "rows"):
+                numbers, enabled, choices = number_rows(call, partitions)
+
+            if call.kind == "window_row_number":
+                values = numbers
+            elif frame is None:
+                values = rank_values(call, partitions, dense=call.kind == "window_dense_rank")
+            else:
+                assert isinstance(frame, WindowFrame)
+                if members is None:
+                    if frame.uses_key_distance:
+                        key, = order
+                        members = window_kernel.frame_members(
+                            frame, present, partitions, tuple(r.values[key.column] for r in source.rows),
+                            self.scalar.not_distinct, ascending=key.ascending, nulls_first=key.nulls_first,
+                            binary64=self.scalar.binary64)
+                    else:
+                        positions = numbers if frame.unit == "rows" else rank_values(call, partitions)
+                        members = window_kernel.frame_members(
+                            frame, present, partitions, positions, self.scalar.not_distinct)
+                inputs = tuple(row.values[call.window_input] for row in source.rows)
+                values = tuple(window_kernel.reduce_frame(
+                    call.kind.removeprefix("window_frame_"), call.result_type, call.nullable,
+                    inputs, selection, self.scalar.integral_integer_average,
+                ) for selection in members)
             for row_values, value in zip(relational_values, values):
-                row_values[rank] = value
+                row_values[call] = value
         return (
             replace(
                 source,

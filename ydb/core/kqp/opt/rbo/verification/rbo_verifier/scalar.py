@@ -472,6 +472,15 @@ class Encoder:
                 return Value(BOOL, argument.is_null, floating.is_nan(self._binary64_value(argument)))
             return Value(DOUBLE, argument.is_null, value.bits)
 
+        if expression.kind == "integer_abs":
+            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
+            # SafeNeg preserves the minimum signed integer. Unsigned
+            # arguments never enter the negative branch.
+            minimum, _ = integer_bounds(argument.type)
+            value = argument.value
+            negate = smt.and_(smt.lt(smt.int_value(minimum), value), smt.lt(value, smt.ZERO))
+            return Value(argument.type, argument.is_null, smt.ite(negate, smt.sub(smt.ZERO, value), value))
+
         if expression.kind == "decimal_abs":
             assert expression.result_type is not None
             argument = self._evaluate(
