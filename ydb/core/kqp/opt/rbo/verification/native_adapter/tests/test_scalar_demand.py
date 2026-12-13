@@ -192,14 +192,18 @@ class ScalarTimingTests(unittest.TestCase):
         *prefix, test = after.plan.nodes
         changed = replace(test, predicate=replace(test.predicate, kind="lt"))
         after = replace(after, plan=replace(after.plan, nodes=(*prefix, changed)))
-        report = self.check(before, after, "consumer")
-        self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
-        self.assertIsNone(report["witness_error_side"])
-        self.assertEqual(report["outcomes"], {"before": "success", "after": "success"})
-        tables = report["witness"]
-        v, = tables["T"]
-        self.assertNotEqual([r for r in tables["P"] if r["p"] == v["v"]],
-                            [r for r in tables["P"] if r["p"] < v["v"]])
+        for cap in (2, 10**18):
+            with self.subTest(cap=cap):
+                report = self.check(before, after, "consumer", cap)
+                self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
+                self.assertEqual(report["row_bound"], cap)
+                self.assertEqual(report["sample_bounds"]["row_bound"], 2)
+                self.assertIsNone(report["witness_error_side"])
+                self.assertEqual(report["outcomes"], {"before": "success", "after": "success"})
+                tables = report["witness"]
+                v, = tables["T"]
+                self.assertNotEqual([r for r in tables["P"] if r["p"] == v["v"]],
+                                    [r for r in tables["P"] if r["p"] < v["v"]])
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_direct_smt_checks_both_branches(self):
@@ -210,12 +214,20 @@ class ScalarTimingTests(unittest.TestCase):
         self.assertEqual(report["proof_method"], "scalar_timing_smt")
 
     def test_sample_and_one_unsat_branch_cannot_prove_the_requested_bound(self):
+        attempts = []
+
         def partial(problem, branches, *args, **kwargs):
+            attempts.append([b.name for b in branches])
             for b in branches:
-                yield SolverQuery("unsat", {}) if b.name == "different_errors" else SolverQuery("unknown", {}, "timeout")
+                if len(attempts) < 3 or b.name == "different_errors":
+                    yield SolverQuery("unsat", {})
+                else:
+                    yield SolverQuery("unknown", {}, "timeout")
 
         with mock.patch("native_adapter.scalar_timing.verify.query_diagnostic_obligations", partial):
             report = self.check(*pair(), "producer", 3)
+        both = ["different_errors", "different_successful_bags"]
+        self.assertEqual(attempts, [["different_errors"], both, both])
         self.assertEqual(report["status"], "UNKNOWN")
         self.assertEqual(report["reason"], "timeout")
 

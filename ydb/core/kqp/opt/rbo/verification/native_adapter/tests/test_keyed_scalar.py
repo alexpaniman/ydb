@@ -176,6 +176,16 @@ class AssignedScalarTests(unittest.TestCase):
         changed = change(self.after, "attach", keys=(JoinKey("z", "k"),))
         self.assertEqual(self.compare("--rows", "2", after=changed)["status"], "UNSUPPORTED")
 
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_changed_attachment_can_change_results_without_changing_producer_errors(self):
+        changed = change(self.after, "attach", keys=(JoinKey("z", "k"),))
+        report = self.compare("--rows", str(10**18), "--timing", "producer", after=changed)
+        self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
+        self.assertEqual(report["outcomes"], {"before": "success", "after": "success"})
+        self.assertEqual(report["sample_bounds"]["row_bound"], 2)
+        self.assertTrue(report["witness"]["P"])
+        self.assertTrue(report["witness"]["T"])
+
 
 class KeyedScalarTests(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")

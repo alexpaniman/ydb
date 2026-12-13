@@ -213,22 +213,24 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "keyed_scalar_demand_congruence"}
         if _structural(plans, sites, timing, bound):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "scalar_demand_congruence"}
-    searches = [bound]
+    # A small counterexample is valid at every larger cap. Compare successful
+    # results too, unless a terminal limit could hide their difference.
+    searches = [(bound, False)]
     if any(table_rows(bound, t) > 2 for t in before.tables if not t.derived_from):
-        searches.insert(0, replace(bound, default=2))
+        searches.insert(0, (replace(bound, default=2), limited))
     if timing == "producer" and not all(sites.values()):
         # A newly eager guard often differs on the lookup alone. Elide
         # unrelated probe tables before allocating their join products.
         tables = _lookup_tables(plans)
-        small = searches[0]
+        small, _ = searches[0]
         empty = {t.name: 0 for t in before.tables if not t.derived_from and t.name not in tables
                  and table_rows(small, t)}
         if empty:
-            searches.insert(0, replace(small, caps={**small.caps, **empty}))
-    for sample in searches:
+            searches.insert(0, (replace(small, caps={**small.caps, **empty}), True))
+    for sample, errors_only in searches:
         try:
             with _construction_deadline(construction_ms):
-                problem, branches, flags = _problem(plans, sites, sample, timing, timeout_ms, errors_only=sample != bound)
+                problem, branches, flags = _problem(plans, sites, sample, timing, timeout_ms, errors_only=errors_only)
         except (ValueError, _ConstructionTimeout):
             if sample == bound:
                 raise
@@ -257,7 +259,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
             return {**report, "status": "COUNTEREXAMPLE_CONDITIONAL", "sample_bounds": bound_json(sample),
                     "witness_error_side": errors[0] if errors else None, "outcomes": example["outcomes"][timing],
                     "guards": example["guards"], **inputs}
-        if sample == bound:
+        if sample == bound and not errors_only:
             if unknown:
                 return {**report, "status": "UNKNOWN", "reason": unknown}
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "scalar_timing_smt"}
