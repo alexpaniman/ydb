@@ -1129,6 +1129,22 @@ and the captured flow and Read annotations must agree on the Utf8
 result. The storage and scalar extraction functions retain different
 identities. An abstract mismatch needs [native replay](FINDINGS.md#json_value-can-change-distinct-results-on-columnshard-subcolumns).
 
+A grouping set `()` without any measures emits one zero-column row even
+on empty input. Each occurrence contributes its own row to UNION ALL.
+The [adapter](native_adapter/relational.py) keeps the input on each scalar
+aggregate. Only an unstaged logical aggregate may have both lists empty.
+The [structural proof](rbo_verifier/logical_congruence.py) can replace it
+by the unit bag when the producer passes the closed, total input check.
+Otherwise the producer's errors still matter. The [row tests](ut/test_key_only_aggregate.py)
+exercise an input that fails on the second row.
+
+For COUNT over a [deduplicated input](rbo_verifier/aggregate_inputs.py),
+the inner keys normally equal the outer keys plus the argument. If the
+inner group has extra keys, the retained tuple must itself cover a
+NULL-safe scan key through direct aliases and filters. Then no duplicate
+of that tuple exists for the extra fields to split. Uniqueness of the
+wider tuple alone permits [wrong totals](FINDINGS.md#count-distinct-can-overcount-a-grand-total).
+
 Selecting a key twice under different names can repeat its column ID
 in the grouping tuple. In a key-only grouping, including each phase of
 a split aggregate, the [native adapter](native_adapter/lower.py) keeps

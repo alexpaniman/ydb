@@ -167,6 +167,18 @@ def decimal_sum_examples():
     return tables, joins, shared
 
 
+def grouping_examples():
+    for group in ("ROLLUP(a, b)", "CUBE(a, b)", "GROUPING SETS ((a, b), (a), (), ())"):
+        for columns in ("a, b", "a, b, GROUPING(a,b) AS g", "a, b, COUNT(*) AS n",
+                        "a, b, COUNT(DISTINCT id) AS n", "a, b, SUM(id) AS s, MAX(id) AS m"):
+            yield f"PRAGMA YqlSelect = 'force';\nSELECT {columns} FROM `/Root/GroupingKeys` GROUP BY {group};"
+    # Unlike id, b can repeat under different values of a. A grand total
+    # must deduplicate b again when a disappears from the grouping keys.
+    for group in ("ROLLUP(a)", "CUBE(a, b)", "GROUPING SETS ((a), (), ())"):
+        yield ("PRAGMA YqlSelect = 'force';\nSELECT a, COUNT(DISTINCT b) AS n "
+               f"FROM `/Root/GroupingKeys` GROUP BY {group};")
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -256,6 +268,21 @@ def prepare(directory, suite="subqueries"):
         add("Window", path, examples)
         return finish([table + " WITH (Store = Column);"])
 
+    if suite == "grouping":
+        grouping = RBO / "kqp_rbo_grouping_ut.cpp"
+        source = grouping.read_text()
+        schema, prefix, *_ = literals(source)
+        suffixes = re.findall(r'check\("(GROUP BY [^"]+)"', source)
+        scope = RBO / "kqp_rbo_aggregate_scope_ut.cpp"
+        tables, outer, end, nested, correlated, shared, sibling = literals(scope.read_text())
+        if (len(suffixes) != 3 or not schema.startswith("CREATE TABLE") or not tables.startswith("CREATE TABLE")
+                or not all(sql.startswith("PRAGMA") for sql in (prefix, outer, shared, sibling))):
+            raise ValueError("unexpected grouping or aggregate scope fixtures")
+        add("Grouping", grouping, (prefix + " " + suffix for suffix in suffixes))
+        add("Scope", scope, [f"{outer} {inner} {end}" for inner in (nested, correlated)] + [shared, sibling])
+        add("GeneratedGroups", None, grouping_examples())
+        return finish([schema, tables])
+
     if suite == "aggregation":
         path = RBO / "aggregation/kqp_rbo_yql_aggregation_ut.cpp"
         body = section(path.read_text(), "void TestAggregation(bool", "void RunWindowFunctionsTest")
@@ -325,7 +352,7 @@ def prepare(directory, suite="subqueries"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--suite", choices=("subqueries", "aggregation", "windows", "joins", "functions",
+    parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges"), default="subqueries")
     options = parser.parse_args()

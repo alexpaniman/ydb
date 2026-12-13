@@ -6,6 +6,44 @@ are different evidence. The [archived finding inventory](history/pre-audit-refac
 retains the original observations and fix commits; do not read its milestone
 statuses as fresh results.
 
+## COUNT DISTINCT can overcount a grand total
+
+The [grouping suite](offline/README.md#check-grouping-sets) found one
+wrong-result bug in three queries. The smallest example is
+`GeneratedGroups-16.sql`. Give the table two rows with different values
+of `a` and the same non-NULL `b`.
+
+```sql
+CREATE TABLE `/Root/GroupingKeys` (id Int64 NOT NULL, a String, b String, PRIMARY KEY (id));
+UPSERT INTO `/Root/GroupingKeys` (id,a,b) VALUES (1l,'x','same'), (2l,'y','same');
+```
+
+```sql
+PRAGMA YqlSelect = 'force';
+SELECT a, COUNT(DISTINCT b) AS n FROM `/Root/GroupingKeys` GROUP BY ROLLUP(a);
+```
+
+| Output group | Legacy | New RBO |
+|---|---:|---:|
+| x | 1 | 1 |
+| y | 1 | 1 |
+| NULL (grand total) | 1 | 2 |
+
+At event 2, [ExpandSingleDistinct](../rules/expand_distinct_aggregation.cpp)
+deduplicates `(a,b)` below the aggregate template and changes the outer
+trait to ordinary COUNT. Event 3 [expands the grouping sets](../rules/expand_grouping_sets.cpp).
+The grand total drops `a` from the outer group. Its input still contains
+both `(x,same)` and `(y,same)`, so it counts the same value twice.
+The same expansion is safe if the retained tuple already identifies
+each input row, as in the suite's `COUNT(DISTINCT id)` controls.
+
+Z3 found two-row counterexamples at event 2 and from Initial to the
+physical endpoint for ROLLUP, CUBE and repeated empty grouping sets.
+The [single-node replay](runtime_ut/README.md#count-distinct-and-grouping-sets)
+used printable strings and confirmed all three differences. The one-row
+controls agreed. For CUBE, both the grand total and the group on `b`
+overcount. With two copies of `()`, both grand totals overcount.
+
 ## Equal Decimal values can reach different tasks before a semi join
 
 The captured two-task HashV2 plan loses a match. The real DQ output

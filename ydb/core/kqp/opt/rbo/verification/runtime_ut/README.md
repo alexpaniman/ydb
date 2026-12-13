@@ -5,6 +5,26 @@ bounded semantic verifier. Run one diagnostic by test name; running the whole
 manual target still fails deliberately on the unresolved Decimal witness
 described below.
 
+## COUNT DISTINCT and grouping sets
+
+Run the [three grouping witnesses](../FINDINGS.md#count-distinct-can-overcount-a-grand-total)
+from the repository root. Each run saves the SQL, both physical plans,
+and full responses for one and two input rows. The new optimizer has
+fallback disabled.
+
+```bash
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes ydb/tests/tools/kqprun
+work=$(mktemp -d)
+for case in distinct_rollup distinct_cube distinct_grouping_sets; do
+  python3 ydb/core/kqp/opt/rbo/verification/runtime_ut/replay_scalar_demand.py "$case" --work "$work"
+done
+```
+
+Read each result as a bag. In the two-row input both rows have the same
+non-NULL `b`, so **every count should be 1**. With new RBO the rows whose
+first field is NULL have count 2. There is one such row for ROLLUP and
+two for each other query. The one-row controls agree in both modes.
+
 ## Outer join output schema
 
 Run this diagnostic from the repository root to inspect a client-visible

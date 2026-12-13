@@ -21,6 +21,18 @@ SOLVER = os.environ.get("RBO_Z3")
 PROVENANCE = {"export_kind": "synthetic", "description": "illustrative rule events"}
 
 
+class GroupingInputTest(unittest.TestCase):
+    def test_generated_totals_contrast_unique_and_repeated_values(self):
+        from tools.regression_inputs import grouping_examples
+
+        examples = list(grouping_examples())
+        self.assertEqual(len(set(examples)), 18)
+        self.assertEqual(sum("COUNT(DISTINCT id)" in q for q in examples), 3)
+        self.assertEqual(sum("COUNT(DISTINCT b)" in q for q in examples), 3)
+        self.assertIn("GROUP BY GROUPING SETS ((a, b), (a), (), ())", examples[10])
+        self.assertIn("COUNT(DISTINCT b) AS n FROM `/Root/GroupingKeys` GROUP BY ROLLUP(a)", examples[15])
+
+
 class DecimalSumInputTest(unittest.TestCase):
     def test_outer_side_controls_and_shared_reductions(self):
         from tools.regression_inputs import prepare

@@ -26,6 +26,34 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
+The grouping changes at `77bef682894` reproduced all 13,302 verdicts
+below field for field and passed 1,923 solver-enabled tests with no
+skips. The frozen two-row batch took 37.77 seconds while other batches
+ran concurrently. The offline source SHA-256 for this rerun was
+`a89d011cb69073e970fd9ff718a1e3a2c04e0cf8372214abe1d40a782d3d09b0`.
+
+The additional [grouping suite](offline/README.md#check-grouping-sets)
+is separate from those baselines. The exporter at `b90a391da19` captured
+24 of 25 inputs. `Grouping-03.sql` failed during preparation before Initial.
+Z3 4.16.0 and the standalone verifier gave the following results.
+
+| Comparison | Bound per table | Proved | Counterexample | Unsupported |
+|---|---:|---:|---:|---:|
+| Adjacent events, single bound | 2 | 364 | 3 | 0 |
+| Adjacent events, single bound | 10¹⁸ | 362 | 0 | 5 |
+| Initial to last logical plan, bound sweep | 2 and 10¹⁸ each | 21 | 3 | 0 |
+| Initial to physical endpoint, bound sweep | 2 and 10¹⁸ each | 15 | 3 | 6 |
+
+The three [COUNT DISTINCT witnesses](FINDINGS.md#count-distinct-can-overcount-a-grand-total)
+also refute the large bound. Rechecking event 2 of `GeneratedGroups-16`
+through `18` with `--row-bounds 2 1000000000000000000` carries each
+two-row witness forward. The single-bound batch hits the explicit row
+limit instead. That leaves two large-bound event gaps, both in `Scope-02`.
+Event 7 pushes a dependent join through an aggregate and event 9 removes
+the dependent join domain. The full logical comparison proves directly.
+The physical exporter rejected the row-storage source stages in
+`Grouping-01`, `Grouping-02`, `GeneratedGroups-03`, `08`, `13` and `Scope-02`.
+
 The [batch command](offline/README.md#quick-batch-check) at `a19a392782b`
 reproduced all 886 frozen two-row JSON verdicts. The standalone binary
 ran outside the source tree with `PYTHONPATH` unset. Five batches took

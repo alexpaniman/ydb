@@ -46,6 +46,11 @@ COLUMN_LIMITS = {
     "ordered_column_limit_boundary": (" ORDER BY id", 2**32),
 }
 VARIANCE_CASES = ("constant_variance", "constant_variance_frontier")
+GROUPING_CASES = {
+    "distinct_rollup": "ROLLUP(a)",
+    "distinct_cube": "CUBE(a, b)",
+    "distinct_grouping_sets": "GROUPING SETS ((a), (), ())",
+}
 KEYED_SCALAR_CASES = ("unused_scalar_projection", "unused_scalar_filter", "rejected_scalar_filter")
 
 
@@ -81,6 +86,13 @@ def clickbench_q4_inputs(count):
 
 
 def inputs(case, count):
+    if case in GROUPING_CASES:
+        schema = "CREATE TABLE `/Root/GroupingKeys` (id Int64 NOT NULL, a String, b String, PRIMARY KEY (id));"
+        query = ("PRAGMA YqlSelect = 'force';\nSELECT a, COUNT(DISTINCT b) AS n "
+                 f"FROM `/Root/GroupingKeys` GROUP BY {GROUPING_CASES[case]};")
+        rows = ("(1l,'x','same')", "(2l,'y','same')")[:count]
+        seed = "UPSERT INTO `/Root/GroupingKeys` (id,a,b) VALUES " + ",".join(rows) + ";"
+        return schema, query, seed
     if case in KEYED_SCALAR_CASES:
         # Generated 00-scalar-12 and 00-scalar-13. Both queries leave the
         # duplicate group unconsumed. One inner row is the success control.
@@ -218,6 +230,7 @@ def replay(work, case, count, new_rbo):
     out = work / f"{case}-{mode}-{count}"
     out.mkdir(parents=True)
     schema, query, seed = inputs(case, count)
+    full_json = case == "outer_join_schema" or case in GROUPING_CASES
     for name, source in (("schema.yql", schema), ("seed.yql", seed), ("query.yql", query),
                          ("config.conf", config(new_rbo, case == "q14", enable_shuffle_elimination=case in VARIANCE_CASES))):
         (out / name).write_text(source)
@@ -230,7 +243,7 @@ def replay(work, case, count, new_rbo):
             "--node-count", "1", "--stats-mode", "none", "--stats-mode", "profile", "--plan-format", "json",
             "--script-plan-file", "/dev/null", "--script-plan-file", "plan.json",
             "--script-ast-file", "/dev/null", "--script-ast-file", "program.yql",
-            "--result-file", "rows.txt", "--result-format", "full-json" if case == "outer_join_schema" else "full-proto",
+            "--result-file", "rows.txt", "--result-format", "full-json" if full_json else "full-proto",
         ], cwd=out, stdout=log, stderr=subprocess.STDOUT)
     log = (out / "run.log").read_text()
     if proc.returncode:
@@ -249,7 +262,7 @@ def replay(work, case, count, new_rbo):
             raise RuntimeError(f"unclassified execution failure in {out / 'run.log'}")
         return {"error": "scalar_cardinality", "status": status[1]}
     rows = (out / "rows.txt").read_text()
-    if case == "outer_join_schema":
+    if full_json:
         response = json.loads(rows)
         return {"columns": response["columns"], "rows": response.get("rows", [])}
     sets = re.split(r"^Result set \d+:\n", rows, flags=re.MULTILINE)
@@ -273,7 +286,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=(*DATES, *GENERATED, *SIGNED_ZERO, *COLUMN_LIMITS, "top_payload", "q58_filtered",
                                          "membership_limit_zero", "filtered_correlated_lookup", "outer_join_schema",
-                                         "clickbench_q4", *VARIANCE_CASES, *KEYED_SCALAR_CASES))
+                                         "clickbench_q4", *VARIANCE_CASES, *KEYED_SCALAR_CASES, *GROUPING_CASES))
     parser.add_argument("--work", type=Path, required=True, help="directory for fresh run subdirectories")
     args = parser.parse_args()
     counts = (3, 4) if args.case in VARIANCE_CASES else (1, 2)
