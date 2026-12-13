@@ -18,6 +18,29 @@ SOLVER = os.environ.get("RBO_Z3")
 PROVENANCE = {"export_kind": "synthetic", "description": "illustrative rule events"}
 
 
+class SetOperationInputTest(unittest.TestCase):
+    def test_literal_and_concatenated_queries_keep_sql_operators(self):
+        from tools.regression_inputs import set_operation_examples
+
+        source = '''
+            Y_UNIT_TEST(ByNameAlignmentAndNullEqualSets) {
+                ExecuteSchemeQuery(R"(CREATE TABLE `/Root/SetValues` (v Int32);)");
+                const TString left = "SELECT 1 AS x";
+                check(left + " INTERSECT SELECT 0 + 1 AS x;", "[1]", {});
+                check(R"(SELECT 1 EXCEPT SELECT 2;)", "[1]", {});
+            }
+            Y_UNIT_TEST(ReplaceAliasKeepsOutput) {}
+        '''
+        table, queries = set_operation_examples(source)
+        self.assertTrue(table.endswith("WITH (Store = Column);"))
+        prefix = "PRAGMA YqlSelect = 'force';\n"
+        self.assertEqual(queries, [prefix + "SELECT 1 AS x INTERSECT SELECT 0 + 1 AS x;",
+                                   prefix + "SELECT 1 EXCEPT SELECT 2;"])
+        for expression in ("missing", "transform(left)"):
+            with self.subTest(expression=expression), self.assertRaises(ValueError):
+                set_operation_examples(source.replace("check(left", "check(" + expression))
+
+
 class RuleTest(unittest.TestCase):
     def test_sweep_cache_rechecks_source_even_when_size_and_time_match(self):
         from offline.cached_native import command, sweep_cache
