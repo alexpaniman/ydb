@@ -970,6 +970,21 @@ class EndpointCongruenceTest(unittest.TestCase):
         wrong_key = physical(prefix, prefix, "L.x")
         self.assertIsNone(physical_congruence._logical_endpoint(wrong_key, ValidatedPlan(wrong_key).schemas))
 
+        def mapped(snapshot, identity):
+            expr = Expr("opaque", (columns[1].expression,), fingerprint=identity, result_type="Int64", nullable=False)
+            mapped = replace(project, columns=(columns[0], Projection("result", expr)))
+            nodes = tuple(mapped if n.id == project.id else n for n in snapshot.plan.nodes)
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes))
+
+        identity = "native-pure-udf-v1:example"
+        a = mapped(left, identity)
+        b = physical(prefix, prefix)
+        self.compare((a, mapped(b, identity)), "VERIFIED_BOUNDED", proved=True)
+        self.assertFalse(physical_congruence.proves_endpoint(
+            ValidatedPlan(a), ValidatedPlan(mapped(b, identity + "_other")), 10**18))
+        unreviewed = mapped(b, "unreviewed")
+        self.assertIsNone(physical_congruence._logical_endpoint(unreviewed, ValidatedPlan(unreviewed).schemas))
+
     def test_merge_respects_tied_keys_and_local_limit(self):
         base = _snapshot()
         table = replace(base.tables[0], columns=(*base.tables[0].columns, Column("x", "Int64", False)))
