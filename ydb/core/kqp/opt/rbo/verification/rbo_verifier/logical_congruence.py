@@ -9,7 +9,7 @@ equality, including the complete scalar operation and its argument bindings.
 """
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cache
 from math import prod
 
@@ -335,6 +335,26 @@ def _correlated_scalar_body(snapshot, nodes, subplan, sites, intern, bound, sche
 class MomentSummary:
     maximum: int
     unstable: frozenset[str]
+
+
+def _scheduled_trait(t, decimal_sums):
+    if decimal_sums:
+        return (t.function == "sum" and t.state is None and not t.distinct
+                and not t.unwrap and decimal.is_type(t.output_type))
+    return integral_average_input(t) or integral_deviation_input(t)
+
+
+@dataclass
+class _ScheduledReductions:
+    """Only these sites may use matched visits instead of order independence."""
+    sites: set[str]
+    decimal_sums: bool
+    matches: dict[int, tuple[str, tuple]] = field(default_factory=dict)
+
+    def record(self, group, node_id, lanes):
+        if group in self.matches:
+            raise _OutsideAlgebra
+        self.matches[group] = node_id, lanes
 
 
 def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False, row_bound=decimal.INF,
@@ -1469,8 +1489,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 source = replace(source, max_rows=counts.product_bound(source))
             keys = frozenset(source.columns[key] for key in node.keys)
             rejected = None
-            scheduled = joint_reductions is not None and any(
-                integral_average_input(t) or integral_deviation_input(t) for t in node.aggregates)
+            scheduled = joint_reductions is not None and node.id in joint_reductions.sites
             if before_evaluation:
                 assumed_maximum = None
                 if group_limits is not None or moment_inputs is not None:
@@ -1518,7 +1537,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     if (t.function == "sum" and t.state is None and not t.unwrap and decimal.is_type(t.output_type)
                             and one_sided_sum(value, source.predicates, keys)):
                         continue
-                    if scheduled and (integral_average_input(t) or integral_deviation_input(t)):
+                    if scheduled and _scheduled_trait(t, joint_reductions.decimal_sums):
                         continue
                     if moment_inputs is not None and (shape, value, moment_kind(t, include_deviation)) in moment_inputs:
                         continue
@@ -1647,9 +1666,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 lanes = tuple((replace(t, input="", output=""), field(t.input, arguments)) for t in node.aggregates)
                 key_fields = tuple(field(k, source.columns) for k in node.keys)
                 group = intern(("scheduled group", domain, key_fields, frozenset(lanes)))
-                if group in joint_reductions:
-                    raise _OutsideAlgebra
-                joint_reductions[group] = node.id, lanes
+                joint_reductions.record(group, node.id, lanes)
             else:
                 # A comparison on grouping keys accepts or discards the entire
                 # group, including its NULL members. A keyless aggregate always
@@ -1815,7 +1832,7 @@ def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_colum
         return None
 
 
-def _reduction_scan(plan):
+def _reduction_scan(plan, decimal_sums):
     """Find one complete scan feeding an aggregate through total row-local operations."""
     if plan.subplans:
         return None
@@ -1826,8 +1843,10 @@ def _reduction_scan(plan):
             return None
         node = nodes[node.input]
     if (not isinstance(node, Aggregate) or node.phase != "undefined" or node.distinct_all
-            or not any(integral_average_input(t) or integral_deviation_input(t) for t in node.aggregates)):
+            or not any(_scheduled_trait(t, decimal_sums) for t in node.aggregates)
+            or (decimal_sums and any(t.distinct or t.unwrap for t in node.aggregates))):
         return None
+    site = node.id
     node = nodes[node.input]
     while isinstance(node, (Project, Filter)):
         if isinstance(node, Filter):
@@ -1839,34 +1858,70 @@ def _reduction_scan(plan):
             return None
         node = nodes[node.input]
     if isinstance(node, Scan) and node.pushed_limit is None:
-        return replace(node, id="")
+        return replace(node, id=""), site
     return None
 
 
-def _matching_scan_reductions(before, after, schemas, row_bound, intern):
+def _matching_scan_reductions(before, after, schemas, row_bound, intern, *, decimal_sums=False):
     """Transport a single scan's choices in both directions, including duplicate rows.
 
     The scan itself must match. For each scan occurrence the signatures must
     select the same row and produce the same ordered key and argument tuple.
     Keep the order and multiplicity of the accumulator states as well.
     """
-    scan = _reduction_scan(before.plan)
-    if scan is None or scan != _reduction_scan(after.plan):
+    first = _reduction_scan(before.plan, decimal_sums)
+    if first is None:
+        return False
+    second = _reduction_scan(after.plan, decimal_sums)
+    if second is None or first[0] != second[0]:
         return False
 
-    def signature(snapshot, schema):
-        sites = {}
+    def signature(snapshot, schema, site):
+        sites = _ScheduledReductions({site}, decimal_sums)
         result = _signature(snapshot, intern, before_evaluation=True, row_bound=row_bound,
                             schemas=schema, joint_reductions=sites)
-        if len(sites) != 1:
+        if len(sites.matches) != 1:
             raise _OutsideAlgebra
-        (group, (_, lanes)), = sites.items()
+        (group, (_, lanes)), = sites.matches.items()
         return result, group, lanes
 
     try:
-        return signature(before, schemas[0]) == signature(after, schemas[1])
+        return signature(before, schemas[0], first[1]) == signature(after, schemas[1], second[1])
     except _OutsideAlgebra:
         return False
+
+
+def matching_decimal_scan_reductions(left, right, row_bound):
+    """Match complete outcome languages. A caller cannot assume a unique SUM value."""
+    if left.snapshot.semantic_mode is not None or right.snapshot.semantic_mode is not None:
+        return False
+    identifiers = {}
+    return _matching_scan_reductions(
+        left.snapshot, right.snapshot, (left.schemas, right.schemas), row_bound,
+        lambda k: identifiers.setdefault(k, len(identifiers)), decimal_sums=True)
+
+
+def _schedule_sites(plan, decimal_sums):
+    """Keep stable inner groups subject to the ordinary arithmetic checks."""
+    nodes = plan.node_map()
+    if plan.subplans or any(isinstance(n, Project) and n.logical_window for n in nodes.values()):
+        return set()
+    groups = [n for n in nodes.values() if isinstance(n, Aggregate)]
+    candidates = [n for n in groups if any(_scheduled_trait(t, decimal_sums) for t in n.aggregates)]
+    # Never transport one scheduled choice through another. Shared inner
+    # groups may be copied only if each copy is independently stable.
+    inner = set()
+    pending = [n.input for n in candidates]
+    while pending:
+        node_id = pending.pop()
+        if node_id not in inner:
+            inner.add(node_id)
+            pending.extend(plan_node_inputs(nodes[node_id]))
+    sites = {n.id for n in candidates if n.id not in inner and n.phase == "undefined"
+             and not n.distinct_all and not any(t.distinct or t.unwrap for t in n.aggregates)}
+    if not decimal_sums and len(sites) != len(groups):
+        return set()
+    return sites
 
 
 def joint_reduction_observation(left, right, row_bound):
@@ -1879,26 +1934,13 @@ def joint_reduction_observation(left, right, row_bound):
     """
     from .ir import BINARY64_SEMANTIC_MODE
 
-    sites = []
-    for side in (left, right):
-        snapshot = side.snapshot
-        if snapshot.semantic_mode != BINARY64_SEMANTIC_MODE or snapshot.plan.subplans:
-            return None
-        nodes = snapshot.plan.node_map()
-        if any(isinstance(n, Project) and n.logical_window for n in nodes.values()):
-            return None
-        groups = [n for n in nodes.values() if isinstance(n, Aggregate)]
-        if (not groups or any(n.phase != "undefined" or n.distinct_all
-                              or any(t.distinct or t.unwrap for t in n.aggregates)
-                              or not any(integral_average_input(t) or integral_deviation_input(t) for t in n.aggregates)
-                              for n in groups)):
-            return None
-        # A scheduled value must never feed another reduction. In particular
-        # a nested site cannot acquire an assumed deterministic input.
-        ids = {n.id for n in groups}
-        if any(ids.intersection(_plan_descendants(nodes, n.input)) for n in groups):
-            return None
-        sites.append(ids)
+    mode = left.snapshot.semantic_mode
+    if mode != right.snapshot.semantic_mode or mode not in (None, BINARY64_SEMANTIC_MODE):
+        return None
+    decimal_sums = mode is None
+    sites = [_schedule_sites(side.snapshot.plan, decimal_sums) for side in (left, right)]
+    if not all(sites):
+        return None
 
     labels = scan_labels_for_aliases(left.snapshot, right.snapshot)
     for pair in ((labels, (None, None)) if labels[0] else ((None, None),)):
@@ -1907,16 +1949,17 @@ def joint_reduction_observation(left, right, row_bound):
         def intern(key):
             return identifiers.setdefault(key, len(identifiers))
 
-        a, b = {}, {}
+        schedules = [_ScheduledReductions(ids, decimal_sums) for ids in sites]
         try:
             first, second = (
                 _signature(side.snapshot, intern, before_evaluation=True, row_bound=row_bound,
                            schemas=side.schemas, scan_labels=names,
                            joint_reductions=matched)
-                for side, names, matched in zip((left, right), pair, (a, b))
+                for side, names, matched in zip((left, right), pair, schedules)
             )
         except _OutsideAlgebra:
             continue
+        a, b = (s.matches for s in schedules)
         if first != second or a.keys() != b.keys():
             continue
         # A shared group feeding a self-join has one result for all uses.

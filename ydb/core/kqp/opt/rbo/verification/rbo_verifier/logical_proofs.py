@@ -155,7 +155,7 @@ class LogicalComparison:
         if not self.can_lift_bag_proof:
             return None
 
-        from .logical_congruence import proven_observation
+        from .logical_congruence import matching_decimal_scan_reductions, proven_observation
         left, right = self.inputs
         before, after = left.snapshot, right.snapshot
         bound = self.row_bound
@@ -165,6 +165,9 @@ class LogicalComparison:
         )
         if result is not None:
             return self._input_proof("logical_bag_congruence", result)
+
+        if matching_decimal_scan_reductions(left, right, bound):
+            return self._input_proof("logical_scan_reduction", "bag")
 
         if before.semantic_mode == BINARY64_SEMANTIC_MODE:
             from .reduction_projection import independent_projection
