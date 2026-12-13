@@ -1729,6 +1729,37 @@ the original diagnostic or construction limit stands. The
 [regression test](native_adapter/tests/test_keyed_scalar.py) reverses a sort with
 OFFSET 2, which first changes a scalar result at three rows.
 
+There is a second way to prove demand on a native block join. The
+[physical scalar check](rbo_verifier/physical_scalar.py) starts at a
+positive final LIMIT over Merge. The local TopSorts must have the same
+positive count and order. The proof follows the data needed for a
+successful result.
+
+1. The first request to [Merge](../../../../../library/yql/dq/runtime/dq_input_producer.cpp)
+   needs a head row or end of stream from every producer. Both the row
+   and block implementations initialize every input before choosing the
+   minimum. A [TopSort](../../../../../../yql/essentials/minikql/comp_nodes/mkql_block_top.cpp)
+   with a positive count consumes its input before returning a head or
+   reporting end of stream. LIMIT zero would invalidate this argument.
+2. Follow complete consumption backwards through projections, comparison
+   filters and aggregates. At a join require the native implementation bit
+   and direct routed input ports. A fully consumed [block join](../../../../../library/yql/dq/comp_nodes/dq_join_common.h)
+   finishes both streams. Even when all build buckets are empty, the
+   transition out of `BuildingInMemoryTable` enters `Probing`. On that
+   path the join calls `Probe.FetchRow()` until the stream ends. This
+   holds whichever side builds the hash table.
+3. A checked column sent from a single-output stage directly into a join
+   key or comparison is live. Reading the stream requires evaluating its
+   count check for every present row. Several checks may qualify. If one
+   fails, the whole buffered result fails, even if execution then cancels
+   another read. Other limits, windows and missing implementation evidence
+   stop the backward traversal.
+
+The CLI can try two rows in the lookup sources with other tables empty.
+The [explicit evaluator](rbo_verifier/bundle.py) checks every result slot
+on this shared input, respecting the original constraints. Only a decoded
+counterexample ends the search. Otherwise the ordinary comparison runs.
+
 For logical pairs, [the ordinary verifier](rbo_verifier/verify.py)
 recognizes a checked COUNT/MIN lookup on the right of a left join when
 a filter compares its value to a required left column. Between that

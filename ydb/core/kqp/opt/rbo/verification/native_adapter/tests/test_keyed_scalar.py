@@ -170,6 +170,30 @@ def global_scalar_lookup(*, block=True):
     return replace(initial, plan=before), replace(final, plan=replace(final.plan, nodes=nodes), stage_graph=graph)
 
 
+def sorted_scalar_lookup(*, checked_left=False, block=True, count=ONE):
+    """A positive take above a merge of local TopSorts on a block join."""
+    initial, final = global_scalar_lookup(block=block)
+    *inputs, join, out = final.plan.nodes
+    *sources, stage = final.stage_graph.stages
+    gather, left, right = final.stage_graph.edges
+    if checked_left:
+        join = replace(join, left=join.right, right=join.left)
+        stage = replace(stage, inputs=(join.left, join.right))
+        left, right = replace(left, producer=right.producer), replace(right, producer=left.producer)
+    order = (SortOrder("p", True, True),)
+    top = Sort("sorted", join.id, order, count, "intermediate")
+    take = Limit("take", top.id, count, None, "final")
+    stage = replace(stage, nodes=(join.id, top.id), outputs=(StageOutput(0, top.id),))
+    root = Stage("result", (take.id, out.id), (top.id,), (StageOutput(0, out.id),), None)
+    merge = StageEdge("merge", stage.id, root.id, 0, 0, 0, "merge", order=order)
+    graph = replace(final.stage_graph, stages=(*sources, stage, root), edges=(gather, left, right, merge), root_stage=root.id)
+    after = replace(final.plan, nodes=(*inputs, join, top, take, replace(out, input=take.id, ordered=True)))
+    original = replace(top, input=initial.plan.root, phase="undefined")
+    before = replace(initial.plan, nodes=(*initial.plan.nodes, original), root=original.id)
+    return (replace(initial, plan=before, unordered_result=False),
+            replace(final, plan=after, unordered_result=False, stage_graph=graph))
+
+
 def numbered_lookup(*, ascending=True, offset=False, reverse=False, route="k"):
     """Compare a correlated sorted slice to its shuffled ROW_NUMBER implementation."""
     initial, final = physical_lookup(output=True)
@@ -213,6 +237,55 @@ def numbered_lookup(*, ascending=True, offset=False, reverse=False, route="k"):
 
 @unittest.skipUnless(SOLVER, "requires Z3")
 class BroadcastScalarTest(unittest.TestCase):
+    def test_merge_needs_both_join_inputs_even_when_the_other_is_empty(self):
+        from rbo_verifier.bounds import TableRowBounds
+        from rbo_verifier.physical_scalar import drained_join_guards, lookup_source_bound
+
+        for checked_left in (True, False):
+            a, b = sorted_scalar_lookup(checked_left=checked_left)
+            self.assertEqual(drained_join_guards(b, b.plan.node_map()), {"checked"})
+            sample = lookup_source_bound(((a, b),), 10**18)
+            self.assertEqual(sample, TableRowBounds(2, {"P": 0}))
+            hit = verify.solve(verify.build_problem(a, b, sample, 5000), SOLVER, sample, 5000)
+            self.assertEqual((hit.status, hit.witness_error_side), ("COUNTEREXAMPLE", "after"))
+            self.assertFalse(hit.witness["P"])
+            self.assertEqual(len(hit.witness["T"]), 2)
+
+        # A guard that may be lazy must remain an exclusion.
+        _, missing = sorted_scalar_lookup(block=False)
+        _, zero = sorted_scalar_lookup(count=replace(ONE, value=0))
+        dead = change(b, "attach", predicate=Expr("gt", (col("p"), col("z"))))
+        for other in (missing, zero, dead, change(b, "take", offset=ONE),
+                      change(b, "sorted", limit=replace(ONE, value=2))):
+            self.assertFalse(drained_join_guards(other, other.plan.node_map()))
+            self.assertIsNone(lookup_source_bound(((a, other),), 10**18))
+        uncertain = verify.solve(verify.build_problem(a, missing, sample, 5000), SOLVER, sample, 5000)
+        self.assertEqual(uncertain.status, "UNKNOWN")
+
+    def test_lookup_sample_reports_its_own_caps_and_cannot_prove_the_requested_bound(self):
+        a, b = sorted_scalar_lookup()
+
+        def compare(*args):
+            stream = io.StringIO()
+            with (mock.patch("native_adapter.cli.load_for_verification", side_effect=[(a, "a"), (b, "b")]),
+                  redirect_stdout(stream), redirect_stderr(stream)):
+                main(["verify-endpoint", "before", "after", "--rows", "3", "--solver", SOLVER, *args])
+            return json.loads(stream.getvalue())
+
+        hit = compare()
+        self.assertEqual((hit["status"], hit["witness_error_side"]), ("COUNTEREXAMPLE", "after"))
+        self.assertEqual((hit["row_bound"], hit["witness_row_bound"]), (3, 2))
+        self.assertNotIn("table_row_bounds", hit)
+        self.assertEqual(hit["witness_table_row_bounds"], {"P": 0, "T": 2})
+        restricted = compare("--table-rows", "T=1")
+        self.assertEqual(restricted["status"], "VERIFIED_BOUNDED")
+        self.assertEqual(restricted["table_row_bounds"], {"T": 1})
+        self.assertNotIn("witness_row_bound", restricted)
+        with mock.patch("rbo_verifier.cli._lookup_witness", return_value=None):
+            full = compare()
+        self.assertEqual(full["status"], "COUNTEREXAMPLE")
+        self.assertNotIn("witness_row_bound", full)
+
     def test_partitioned_slice_matches_explicit_rows(self):
         from rbo_verifier.physical_congruence import proves_endpoint
 
