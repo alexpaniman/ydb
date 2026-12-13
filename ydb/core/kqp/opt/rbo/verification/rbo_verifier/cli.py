@@ -768,16 +768,21 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             except VerificationError:
                 example = None  # An unrepresentable model cannot serve as evidence.
             if example is not None:
-                if "guard_example" in example:
+                if "guard_example" in example or "rounding_example" in example:
                     # Preserve the unconditional exclusion even when an optional
                     # structural recheck runs out of construction time.
                     try:
                         with _construction_deadline(remaining):
-                            proof = guard_probe.restricted_proof(
-                                *inputs, observation_options["observation_snapshot"], bound,
-                                solver_ms, options.solver, boundaries)
-                        if proof is not None:
-                            example["restricted_proofs"] = {"scalar_lookups": proof}
+                            args = (*inputs, observation_options["observation_snapshot"], bound,
+                                    solver_ms, options.solver, boundaries)
+                            if "guard_example" in example:
+                                proof = guard_probe.restricted_proof(*args)
+                                proofs = {"scalar_lookups": proof} if proof is not None else None
+                            else:
+                                from . import average_limits
+                                proofs = average_limits.restricted_proof(*args)
+                        if proofs:
+                            example["restricted_proofs"] = proofs
                     except (ValueError, SolverError, _ConstructionTimeout, MemoryError):
                         pass
                 if chain_failure is not None:

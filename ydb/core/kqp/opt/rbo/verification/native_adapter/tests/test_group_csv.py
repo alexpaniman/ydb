@@ -227,6 +227,65 @@ class LogicalAggregateInputsTest(unittest.TestCase):
             self.assertNotEqual(*means)
             self.assertEqual([r["mean_hex"] for r in example["reductions"]], means)
 
+            proof = report["restricted_proofs"]["key_rows"]
+            limits = [f"--rows={bound}", "--max-key-rows=items:k=1"]
+            if bound > 2:
+                limits.append("--max-key-rows=sales:k=2")
+            self.assertEqual(proof["replay_bounds"], limits)
+            replay = self.check("verify", *self.args, *limits, "--solver", os.environ["RBO_Z3"],
+                                status="VERIFIED_BOUNDED")
+            self.assertEqual(replay["proof_method"], proof["proof_method"])
+            self.assertEqual(replay["native_structure_sha256"], report["native_structure_sha256"])
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
+    def test_rounding_limits_cannot_replace_the_original_verdict(self):
+        from rbo_verifier.cli import _ConstructionTimeout
+
+        args = (*self.args, "--rows", str(10**18), "--max-key-rows=items:k=1",
+                "--max-key-rows=sales:k=3", "--solver", os.environ["RBO_Z3"])
+        report = self.check("verify", *args, status="UNKNOWN")
+        self.assertEqual(report["key_row_bounds"][-1]["max"], 3)
+        replay = report["restricted_proofs"]["key_rows"]["replay_bounds"]
+        self.assertEqual(replay, [f"--rows={10**18}", "--max-key-rows=items:k=1", "--max-key-rows=sales:k=2"])
+        with patch("rbo_verifier.average_limits.prove_restricted_pair", side_effect=_ConstructionTimeout):
+            fallback = self.check("verify", *args, status="UNKNOWN")
+        self.assertIn("rounding_example", fallback)
+        self.assertNotIn("restricted_proofs", fallback)
+
+    def test_average_limits_recheck_the_whole_pair_under_the_callers_bounds(self):
+        from rbo_verifier.average_limits import restricted_proof
+        from rbo_verifier.bounds import KeyRowBound
+
+        def average_only(plan):
+            nodes = tuple(replace(n, aggregates=n.aggregates[:1]) if isinstance(n, Aggregate) else n
+                          for n in plan.plan.nodes)
+            return replace(plan, plan=replace(plan.plan, nodes=nodes, output=("k", "mean")))
+
+        before, after = map(average_only, (self.before, self.after))
+        limits = TableRowBounds(10**18, {}, key_row_bounds=(KeyRowBound("items", ("k",), 1),))
+
+        def prove(candidate, domain):
+            return restricted_proof(before, candidate, after, domain, 5000, "unused", ())
+
+        result = prove(after, limits)["integer_ranges"]
+        self.assertEqual(result["replay_bounds"], [
+            f"--rows={10**18}", f"--table-rows=sales={(1 << 38) + 1}",
+            "--integer-range=sales.v=-32768..32768", "--max-key-rows=items:k=1",
+        ])
+        # A supplied smaller table cap permits a wider interval. Keep the
+        # caller's lower endpoint and all unrelated input restrictions.
+        bounded = replace(limits, caps={"sales": 10**6}, integer_ranges={("sales", "v"): (0, 10**12)})
+        maximum = (1 << 53) // (10**6 - 1)
+        self.assertEqual(prove(after, bounded)["integer_ranges"]["replay_bounds"], [
+            f"--rows={10**18}", "--table-rows=sales=1000000",
+            f"--integer-range=sales.v=0..{maximum}", "--max-key-rows=items:k=1",
+        ])
+        self.assertEqual(bounded.integer_ranges["sales", "v"], (0, 10**12))
+        # A changed predicate has the same sources, ranges and join keys.
+        bad = replace(self.join, predicate=replace(self.join.predicate, value=False))
+        nodes = tuple(bad if n.id == bad.id else n for n in after.plan.nodes)
+        self.assertIsNone(prove(replace(after, plan=replace(after.plan, nodes=nodes)), limits))
+
     def test_rounding_search_scales_with_the_requested_solver_budget(self):
         from rbo_verifier.verify import Result
 

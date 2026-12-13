@@ -218,6 +218,23 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(example["counts"], [[1, 1], [5, 1], [1 << 53, 1]])
                 self.assertEqual(len({r["mean_hex"] for r in example["reductions"]}), 2)
 
+    def test_distinct_average_suggests_a_value_bound_without_limiting_duplicates(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_limits
+
+        before, after = split_distinct_pair(True, distinct="avg")
+        maximum = (1 << 27) - 1
+        expected = TableRowBounds(10**18, {}, integer_ranges={("t", "x"): (-maximum, maximum)})
+        # The split arm takes a regular AVG over a deduplicated input.
+        # Both forms must expose the same restriction on the base table.
+        for left, right in ((before, after), (after, before)):
+            limits = TableRowBounds(10**18, {})
+            kind, candidate = next(average_limits._candidates(left, limits))
+            self.assertEqual((kind, candidate), ("integer_ranges", expected))
+            proofs = average_limits.restricted_proof(left, right, before, limits, 5000, "unused", ())
+            self.assertEqual(proofs[kind]["replay_bounds"], [
+                f"--rows={limits.default}", f"--integer-range=t.x={-maximum}..{maximum}",
+            ])
+
     def test_split_distinct_average_needs_the_same_multiplicity_and_full_read(self):
         before, after = split_distinct_pair(True, distinct="avg")
         nodes = after.plan.node_map()
