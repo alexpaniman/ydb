@@ -766,6 +766,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             # A total, required pure call is reflexive on these exact types.
             # Nullable results can be UNKNOWN and NaN need not equal itself.
             left, right = expr.args
+            if (left.kind == right.kind == "column" and args[0] == args[1]
+                    and args[0] in counts.required_values
+                    and conditions.equality_types.get(args[0]) in _TRANSITIVE_TYPES):
+                return call(_TRUE, ())
             if (left.kind == "opaque" and left == right and args[0] == args[1] and left.nullable is False
                     and left.result_type in _TRANSITIVE_TYPES):
                 return call(_TRUE, ())

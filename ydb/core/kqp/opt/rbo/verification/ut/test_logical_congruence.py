@@ -836,7 +836,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assert_agrees_with_rows(selected(Expr("not", (coalesced,))), selected(Expr("lte", args)), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
-    def test_pure_call_self_comparison_needs_required_reflexive_results(self):
+    def test_self_comparison_needs_required_reflexive_results(self):
         table = Table("items", (Column("x", "Int32", False), Column("y", "Int32", False)), ())
         scan = Scan("s", table.name, (ScanColumn("x", "x"), ScanColumn("y", "y")), None, None)
         after = Snapshot((table,), Plan((scan,), "s", ("x",), ()))
@@ -852,6 +852,8 @@ class LogicalCongruenceTest(unittest.TestCase):
             raw = build_logical_kernel_problem_for_tests(before, after, 2, 3000)
             self.assertEqual(solve(raw, SOLVER, 2, 3000).status, "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
 
+        check(x, x, True)
+        check(x, y, False)
         for output in ("Uint64", "String"):
             fn = Expr("opaque", (x,), result_type=output, nullable=False, fingerprint="f")
             check(fn, fn, True)
@@ -859,6 +861,12 @@ class LogicalCongruenceTest(unittest.TestCase):
             check(fn, replace(fn, args=(y,)), False)
             optional = replace(fn, nullable=True)
             check(optional, optional, False)
+
+        for dtype, nullable in (("Int32", True), ("Decimal(10,2)", False)):
+            # SQL NULL is unknown under equality. Decimal NaN is unequal to itself.
+            changed = replace(table, columns=(Column("x", dtype, nullable), table.columns[1]))
+            after = replace(after, tables=(changed,))
+            check(x, x, False)
 
     def test_integer_ranges_pushed_to_an_equal_join_column(self):
         def endpoints(kind, cutoff):
