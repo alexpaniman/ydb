@@ -23,7 +23,7 @@ from .observation import (
     sequence_equal as sequence_equal,
 )
 from .outcomes import (
-    MAX_OUTCOME_COMPARISONS, FamilyMismatch, MismatchBranch, language_mismatch, possible,
+    MAX_OUTCOME_COMPARISONS, ExecutionStatus, FamilyMismatch, MismatchBranch, language_mismatch,
 )
 from . import keys as key_facts
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
@@ -5775,26 +5775,20 @@ def bundle_mismatch(
         return language_mismatch(left.outcomes, right.outcomes, forward,
                                   universal=scalar.binary64 is not None)
 
-    def reachable(family, failure):
-        return smt.or_(*(possible(o, o.error if failure else smt.not_(o.error)) for o in family.outcomes))
-
-    def statuses(side):
-        successful = [reachable(pair[side], False) for pair in normalized]
-        failed = [reachable(pair[side], True) for pair in normalized]
-        enabled = smt.and_(*(smt.or_(s, f) for s, f in zip(successful, failed)))
-        return enabled, smt.and_(*successful), smt.and_(enabled, smt.or_(*failed))
+    def status(side):
+        return ExecutionStatus.buffered(tuple(ExecutionStatus.of(pair[side].outcomes) for pair in normalized))
 
     # For one shared database, successes form a Cartesian product, and any
     # failed slot collapses the entire tuple to one error. Two nonempty
     # Cartesian products agree exactly when their component languages agree.
-    left_enabled, left_success, left_failure = statuses(0)
-    right_enabled, right_success, right_failure = statuses(1)
+    left_enabled, lhs = status(0)
+    right_enabled, rhs = status(1)
     universal = scalar.binary64 is not None
     if universal:
         # All enabled schedule pairs must agree, including error vs success.
-        different_status = smt.or_(smt.and_(left_failure, right_success), smt.and_(right_failure, left_success))
+        different_status = smt.or_(smt.and_(lhs.failure, rhs.success), smt.and_(rhs.failure, lhs.success))
     else:
-        different_status = smt.or_(smt.not_(smt.eq(left_failure, right_failure)), smt.not_(smt.eq(left_success, right_success)))
+        different_status = smt.or_(smt.not_(smt.eq(lhs.failure, rhs.failure)), smt.not_(smt.eq(lhs.success, rhs.success)))
     branches = [MismatchBranch("left_language_empty", smt.not_(left_enabled)),
                 MismatchBranch("right_language_empty", smt.not_(right_enabled)),
                 MismatchBranch("bundle_status", different_status)]
@@ -5802,14 +5796,15 @@ def bundle_mismatch(
     def successful(family):
         return tuple(replace(o, enabled=smt.and_(o.enabled, smt.not_(o.error)), error=smt.FALSE) for o in family.outcomes)
 
-    both_succeed = smt.and_(left_success, right_success)
+    both_succeed = smt.and_(lhs.success, rhs.success)
     if both_succeed != smt.FALSE:
         for i, (left, right, ordered) in enumerate(normalized):
             a, b = successful(left), successful(right)
             equal = tuple(tuple(relations_equal(lhs.relation, rhs.relation, scalar, ordered) for rhs in b) for lhs in a)
             slot = language_mismatch(a, b, equal, universal=universal)
             branches.append(MismatchBranch(f"successful_result_{i}", smt.and_(both_succeed, slot.counterexample)))
-    return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), tuple(branches))
+    mismatch = FamilyMismatch(smt.or_(*(b.predicate for b in branches)), tuple(branches))
+    return mismatch if universal else mismatch.with_status(lhs, rhs)
 
 
 def family_equal(

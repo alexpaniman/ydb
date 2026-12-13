@@ -4737,9 +4737,86 @@ class BundleContractTest(unittest.TestCase):
                 differences = [smt.and_(lhs[i], rhs[j]) for i in lhs for j in rhs if i != j]
             expected = smt.or_(smt.not_(smt.or_(*lhs.values())), smt.not_(smt.or_(*rhs.values())), *differences)
             mismatch = relation_model.bundle_mismatch(tuple(zip(left, right)), ScalarEncoder(script, semantic_mode=mode))
-            script.assert_obligation(smt.not_(smt.eq(smt.exists(tuple(choices), mismatch.counterexample), expected)))
+            disagreements = [smt.not_(smt.eq(smt.exists(tuple(choices), mismatch.counterexample), expected))]
+            if mode is None:
+                # Enumerate whole successful tuples independently of the
+                # factorized status calculation. None is the one query error.
+                for flag, failed, passed in zip(mismatch.witness_errors, (lhs, rhs), (rhs, lhs), strict=True):
+                    only_error = smt.and_(failed[None], *(smt.not_(v) for k, v in failed.items() if k is not None))
+                    only_success = smt.and_(smt.not_(passed[None]), smt.or_(*passed.values()))
+                    disagreements.append(smt.not_(smt.eq(flag, smt.and_(only_error, only_success))))
+            else:
+                self.assertIsNone(mismatch.witness_errors)
+            script.assert_obligation(smt.or_(*disagreements))
             result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True, check=True, timeout=10)
             self.assertEqual(result.stdout.strip(), "unsat", mode)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_witness_error_direction_requires_all_enabled_schedules(self):
+        for condition, expected in (("forced", "after"), ("mixed", None), ("disabled", None), ("quantified", None)):
+            script = smt.Script()
+            local = script.fresh_constant("choice", smt.INT)
+            chosen = smt.eq(local, smt.ONE)
+            enabled = {"mixed": smt.TRUE, "disabled": smt.FALSE}.get(condition, chosen)
+            choice = relation_model.BoundedChoice(local, 3 if condition == "quantified" else 2)
+            passed = self._family([0])
+            failed = replace(passed.outcomes[0], choices=(choice,), enabled=enabled, error=chosen)
+            right = relation_model.RelationFamily((failed, replace(passed.outcomes[0], enabled=smt.FALSE)))
+            mismatch = relation_model.bundle_mismatch(((passed, right),), ScalarEncoder(script))
+            problem = verifier._finish_problem(script, {}, mismatch, [])
+            result = solve(problem, SOLVER, 2, 5000)
+            self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", expected), condition)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_error_direction_uses_the_witness_model_and_all_buffered_slots(self):
+        for reverse in (False, True):
+            script = smt.Script()
+            x = script.fresh_constant("x", smt.BOOL)
+            empty = self._family([])
+
+            def failing(term):
+                return relation_model.RelationFamily((replace(empty.outcomes[0], error=term),))
+
+            left = (empty, failing(x))
+            right = (failing(smt.not_(x)), empty)
+            pairs = tuple(zip(left, right))
+            mismatch = relation_model.bundle_mismatch(pairs[::-1] if reverse else pairs, ScalarEncoder(script))
+            problem = verifier._finish_problem(script, {}, mismatch, [], parameters={"x": Value("Bool", smt.FALSE, x)})
+            with mock.patch.object(verifier, "_run_solver", wraps=verifier._run_solver) as run:
+                result = solve(problem, SOLVER, 2, 5000)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(result.status, "COUNTEREXAMPLE")
+            self.assertEqual(result.witness_error_side, "before" if result.parameters["x"] else "after")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_grouped_and_in_domain_witnesses_read_status_on_the_same_inputs(self):
+        for restricted in (False, True):
+            script = smt.Script()
+            x = script.fresh_constant("x", smt.BOOL)
+            left = self._family([])
+            failed = replace(left.outcomes[0], error=x)
+            disabled = replace(left.outcomes[0], enabled=smt.not_(x))
+            right = relation_model.RelationFamily((failed,) + (disabled,) * 16)
+            mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
+            self.assertTrue(mismatch.preferred_branches[0].name.startswith("outcome_group_"))
+            exclusions = [relation_model.MismatchBranch("excluded", smt.not_(x))] if restricted else []
+            problem = verifier._finish_problem(script, {}, mismatch, exclusions,
+                                               parameters={"x": Value("Bool", smt.FALSE, x)})
+            query = verifier.query_solver(problem, SOLVER, (x,), 5000)
+            self.assertEqual((query.status, query.witness_error_side, query.values), ("sat", "after", {x.atom: True}))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_function_independent_witness_can_have_function_dependent_direction(self):
+        script = smt.Script()
+        f = script.fresh_function("opaque", (smt.INT,), smt.BOOL)
+        answer = f(smt.ZERO)
+        base = self._family([1])
+        left, right = (relation_model.RelationFamily((replace(base.outcomes[0], error=flag),))
+                       for flag in (answer, smt.not_(answer)))
+        mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
+        problem = verifier._finish_problem(script, {}, mismatch, [], abstract_udf=True)
+        result = solve(problem, SOLVER, 2, 5000)
+        self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", None))
 
     def test_many_result_slots_with_independent_choices(self):
         family = relation_model.RelationFamily(tuple(self._family([i]).outcomes[0] for i in range(2)))

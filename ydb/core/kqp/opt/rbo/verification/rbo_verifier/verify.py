@@ -144,6 +144,7 @@ class Problem:
     sufficient_proofs: tuple[ScheduleProof, ...] = ()
     compared_terminal_inputs: bool = False
     equivalence_condition: Mapping[str, Any] | None = None
+    witness_errors: tuple[smt.Term, smt.Term] | None = None
 
     @property
     def uses_structural_reduction(self) -> bool:
@@ -177,7 +178,7 @@ class Problem:
 
     def formula(
         self,
-        values: Iterable[smt.Term] = (),
+        values: Iterable[smt.ModelValue] = (),
         timeout_ms: int | None = None,
     ) -> str:
         try:
@@ -192,7 +193,7 @@ class Problem:
     def branch_formula(
         self,
         branch: MismatchBranch,
-        values: Iterable[smt.Term] = (),
+        values: Iterable[smt.ModelValue] = (),
         timeout_ms: int | None = None,
     ) -> str:
         candidates = (
@@ -1176,6 +1177,7 @@ def _finish_problem(
         soundness_exclusions=tuple(soundness_exclusions),
         preferred_branches=mismatch.preferred_branches,
         sufficient_proofs=mismatch.sufficient_proofs,
+        witness_errors=mismatch.witness_errors,
         semantic_mode=semantic_mode,
         abstract_integral_average=abstract_integral_average,
         abstract_udf=abstract_udf,
@@ -1301,6 +1303,13 @@ def query_solver(
     elif problem.script.bounded_text_inputs:
         exact_requested = values_with_text_inputs
 
+    def check_mismatch(candidate: Problem, branch: MismatchBranch | None, limit: int | None = None) -> SolverQuery:
+        # Only exact witnesses can describe which side fails. A replay
+        # independent of an abstract function can prove a mismatch even
+        # when its direction still depends on that function.
+        return _query_obligation(candidate, solver, exact_requested, budget, branch, limit,
+                                 witness_errors=problem.witness_errors)
+
     def classify_exact(query: SolverQuery) -> SolverQuery:
         if query.status == "sat" and problem.abstract_udf:
             witness = _function_independent_witness(problem, solver, requested, budget)
@@ -1350,8 +1359,7 @@ def query_solver(
                 in_domain = smt.and_(problem.semantic_mismatch.predicate, smt.not_(problem.soundness_exclusion.predicate))
                 if in_domain != smt.FALSE:
                     branch = MismatchBranch("in_domain_mismatch", in_domain)
-                    witness = _query_obligation(replace(problem, semantic_mismatch=branch), solver,
-                                                exact_requested, budget, branch)
+                    witness = check_mismatch(replace(problem, semantic_mismatch=branch), branch)
                     if witness.status == "sat" or witness.phase == "model":
                         return classify_exact(witness)
                     if witness.status == "unsat":
@@ -1401,15 +1409,7 @@ def query_solver(
     if portfolio is None:
         branches = problem.mismatch_branches
         if branches is None:
-            return classify_exact(
-                _query_obligation(
-                    problem,
-                    solver,
-                    exact_requested,
-                    budget,
-                    None,
-                )
-            )
+            return classify_exact(check_mismatch(problem, None))
         if not branches:
             raise SolverError("exact mismatch decomposition has no branches")
         canonical_limit = (
@@ -1422,14 +1422,7 @@ def query_solver(
                 // _CANONICAL_PROBE_DENOMINATOR,
             )
         )
-        canonical = _query_obligation(
-            problem,
-            solver,
-            exact_requested,
-            budget,
-            problem.semantic_mismatch,
-            canonical_limit,
-        )
+        canonical = check_mismatch(problem, problem.semantic_mismatch, canonical_limit)
         if canonical.status in {"sat", "unsat"} or canonical.phase == "model":
             return classify_exact(canonical)
         portfolio = branches
@@ -1445,15 +1438,11 @@ def query_solver(
                     f"{index + 1}/{len(portfolio)} ({branch.name})"
                 )
             break
-        query = _query_obligation(
-            problem,
-            solver,
-            exact_requested,
-            budget,
-            branch,
-        )
+        query = check_mismatch(problem, branch)
         if query.status == "sat":
-            return classify_exact(replace(query, witness_error_side=branch.witness_error_side))
+            if branch.witness_error_side:
+                query = replace(query, witness_error_side=branch.witness_error_side)
+            return classify_exact(query)
         if query.phase == "model":
             return query
         if query.status == "unknown" and first_unknown is None:
@@ -1504,6 +1493,8 @@ def _query_obligation(
     budget: _SolverBudget,
     branch: MismatchBranch | None,
     check_limit_ms: int | None = None,
+    *,
+    witness_errors: tuple[smt.Term, smt.Term] | None = None,
 ) -> SolverQuery:
     timeout_ms = budget.remaining_ms()
     if timeout_ms == 0:
@@ -1563,8 +1554,14 @@ def _query_obligation(
             requested = tuple(requested(budget.remaining_ms()))
         except ListWitnessError as error:
             return SolverQuery("unknown", {}, str(error), "model")
-        if not requested:
-            return SolverQuery("sat", {})
+
+    # Read the status of the same model as the witness rows. An exact
+    # directional branch already supplies it without extra SMT terms.
+    flags = ()
+    if witness_errors and (branch is None or branch.witness_error_side is None):
+        flags = smt.model_flags(witness_errors)
+    if not requested and not flags:
+        return SolverQuery("sat", {})
 
     timeout_ms = budget.remaining_ms()
     if timeout_ms == 0:
@@ -1576,11 +1573,11 @@ def _query_obligation(
             "model",
         )
     formula = (
-        problem.formula(requested, timeout_ms=timeout_ms)
+        problem.formula(requested + flags, timeout_ms=timeout_ms)
         if branch is None
         else problem.branch_formula(
             branch,
-            requested,
+            requested + flags,
             timeout_ms=timeout_ms,
         )
     )
@@ -1624,7 +1621,14 @@ def _query_obligation(
             "solver deadline",
             "model",
         )
-    return SolverQuery("sat", values)
+    side = None
+    if flags:
+        before, after = (values.pop(flag.name, None) for flag in flags)
+        if before is True and after is False:
+            side = "before"
+        elif before is False and after is True:
+            side = "after"
+    return SolverQuery("sat", values, witness_error_side=side)
 
 
 def solve(
@@ -1633,7 +1637,10 @@ def solve(
     row_bound: RowBound,
     timeout_ms: int | None = None,
 ) -> Result:
-    defer_witness = problem.list_parameters or isinstance(problem.witness, _ProvenInputs)
+    # Even a constant query with no input columns may have status flags
+    # to read on SAT. Abstract function replay needs the input terms alone.
+    defer_witness = (problem.list_parameters or isinstance(problem.witness, _ProvenInputs)
+                     or (problem.witness_errors is not None and not problem.abstract_udf))
     requested = problem.witness_values if defer_witness else problem.witness_values()
     query = query_solver(problem, solver, requested, timeout_ms)
     if query.status == "unsat":

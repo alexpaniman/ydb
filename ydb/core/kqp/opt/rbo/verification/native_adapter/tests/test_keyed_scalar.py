@@ -354,7 +354,8 @@ class BroadcastScalarTest(unittest.TestCase):
             x, y = result.witness["T"]
             self.assertEqual(x["k"], y["k"])
             bundle = build_bundle_problem(((a, b),), bound, 5000, use_physical_congruence=True)
-            self.assertEqual(verify.solve(bundle, SOLVER, bound, 5000).status, "COUNTEREXAMPLE")
+            buffered = verify.solve(bundle, SOLVER, bound, 5000)
+            self.assertEqual((buffered.status, buffered.witness_error_side), ("COUNTEREXAMPLE", "after"))
             search = build_scalar_guard_search(((a, b),), bound, 5000)
             q, = verify.query_diagnostic_obligations(search, (search.semantic_mismatch,), SOLVER, 5000)
             self.assertEqual(q.status, "sat")

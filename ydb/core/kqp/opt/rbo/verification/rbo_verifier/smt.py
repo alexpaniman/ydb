@@ -35,6 +35,8 @@ _MIN_SCOPE_CACHE_DAG_NODES = 65_536
 _MAX_BINARY_SUBSTITUTION_NODES = 512
 # Limit the additional DAG built by an optional schedule proof.
 _MAX_CHOICE_SUBSTITUTION_NODES = 65_536
+# Keep optional witness descriptions smaller than the verification itself.
+_MAX_MODEL_FLAG_NODES = 16_384
 
 
 class SmtError(ValueError):
@@ -1098,6 +1100,42 @@ def _free_symbols(
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class ModelFlag:
+    """A read-only Boolean observation defined after check-sat in the model query."""
+
+    index: int
+    predicate: Term
+
+    def __post_init__(self):
+        if type(self.index) is not int or self.index < 0:
+            raise SmtError("invalid model flag index")
+        _require(self.predicate, BOOL)
+
+    @property
+    def name(self) -> str:
+        # Separate namespace from Script's constants, functions and let aliases.
+        return f"rbo_model_{self.index}"
+
+
+def model_flags(predicates: Sequence[Term]) -> tuple[ModelFlag, ...]:
+    """Decline all optional observations if any might need quantified evaluation."""
+    pending = list(predicates)
+    seen = set()
+    while pending:
+        term = pending.pop()
+        if id(term) in seen:
+            continue
+        if len(seen) >= _MAX_MODEL_FLAG_NODES or term.operation in {"exists", "forall"}:
+            return ()
+        seen.add(id(term))
+        pending.extend(term.arguments)
+    return tuple(ModelFlag(i, term) for i, term in enumerate(predicates))
+
+
+ModelValue: TypeAlias = Term | ModelFlag
+
+
 class Script:
     """Ordered declarations and assertions with deterministic symbol allocation."""
 
@@ -1554,7 +1592,7 @@ class Script:
 
     def render(
         self,
-        values: Iterable[Term] = (),
+        values: Iterable[ModelValue] = (),
         timeout_ms: int | None = None,
     ) -> str:
         self._check_render_timeout(timeout_ms)
@@ -1563,7 +1601,7 @@ class Script:
     def render_branch(
         self,
         branch: Term,
-        values: Iterable[Term] = (),
+        values: Iterable[ModelValue] = (),
         timeout_ms: int | None = None,
     ) -> str:
         """Render one exact branch in place of the marked proof obligation."""
@@ -1583,7 +1621,7 @@ class Script:
 
     def _render(
         self,
-        values: Iterable[Term],
+        values: Iterable[ModelValue],
         branch: Term | None,
         timeout_ms: int | None,
     ) -> str:
@@ -1597,10 +1635,21 @@ class Script:
         body = self._render_body(branch)
         suffix = ""
         if requested:
+            names = []
+            definitions = {}
             for term in requested:
-                if term.operation != "symbol":
+                if isinstance(term, ModelFlag):
+                    if term.name in definitions:
+                        raise SmtError("duplicate model flag index")
+                    definitions[term.name] = term.predicate
+                    names.append(term.name)
+                elif term.operation == "symbol":
+                    names.append(term.render())
+                else:
                     raise SmtError("only named constants may be requested")
-            suffix = f"(get-value ({' '.join(term.render() for term in requested)}))\n"
+            suffix = "".join(f"(define-fun {name} () Bool {predicate.render_shared()})\n"
+                             for name, predicate in definitions.items())
+            suffix += f"(get-value ({' '.join(names)}))\n"
         return "".join(("\n".join(lines), "\n", body, suffix))
 
     def _render_body(self, branch: Term | None) -> str:

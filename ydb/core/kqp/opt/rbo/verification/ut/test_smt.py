@@ -36,6 +36,26 @@ def _structurally_repeated_successor_comparison(name):
 
 
 class SmtTest(unittest.TestCase):
+    def test_model_flags_leave_the_checked_formula_byte_identical(self):
+        script = smt.Script()
+        x = script.fresh_constant("x", smt.INT)
+        predicate = smt.lt(x, smt.ZERO)
+        script.assert_obligation(predicate)
+        checked = script.render()
+        flags = smt.model_flags((predicate, smt.not_(predicate)))
+        self.assertEqual(len(flags), 2)
+        model = script.render((x, *flags))
+        self.assertTrue(model.startswith(checked + "(define-fun "))
+        self.assertTrue(model.endswith(f"(get-value ({x.atom} {flags[0].name} {flags[1].name}))\n"))
+        self.assertEqual(script.render(), checked)
+        self.assertEqual(script.render_branch(predicate, (x, *flags)), model)
+        with self.assertRaisesRegex(smt.SmtError, "duplicate model flag"):
+            script.render((flags[0], flags[0]))
+        with self.assertRaises(smt.SmtError):
+            smt.model_flags((x,))
+        self.assertEqual(smt.model_flags((smt.TRUE, smt.exists((x,), predicate))), ())
+        self.assertEqual(smt.model_flags((_deep_shared_term(predicate, depth=20_000),)), ())
+
     def test_cached_quantified_script_assembly_preserves_exact_bytes(self):
         script = smt.Script(timeout_ms=100)
         bound = script.fresh_constant("bound", smt.INT)
