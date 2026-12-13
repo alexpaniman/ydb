@@ -77,8 +77,10 @@ def main(arguments=None):
     if arguments and arguments[0] in {"find-scalar-input", "verify-scalar-timing"}:
         from functools import partial
         from .scalar_diagnostic import main as find
-        return find(arguments[1:], partial(load_for_verification, endpoint=True), load_for_verification,
-                    compare=arguments[0] == "verify-scalar-timing")
+        compare = arguments[0] == "verify-scalar-timing"
+        logical = partial(load_for_verification, allow_native_context=True) if compare else load_for_verification
+        return find(arguments[1:], partial(load_for_verification, endpoint=True),
+                    logical, compare=compare)
     if arguments[:1] == ["verify"]:
         from functools import partial
         from rbo_verifier.cli import main as verify

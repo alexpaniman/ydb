@@ -612,14 +612,25 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 observation_options["use_physical_congruence"] = True
             if options.explicit_rows:
                 observation_options["explicit_rows"] = True
-            # These explanations depend only on the admitted IR and the
-            # original observation. A context-only boundary cannot use them.
-            pair_diagnostics = (options.diagnostic_transformation_pair and not options.explicit_rows
-                                and not any(isinstance(p, NativeWindowProgram) for p in inputs)
-                                and "observation_snapshot" in observation_options
-                                and "required_native_context" not in observation_options and observer is None
-                                and options.emit_smt is None and options.solver is not None)
+            explain_pair = (options.diagnostic_transformation_pair and not options.explicit_rows
+                            and not any(isinstance(p, NativeWindowProgram) for p in inputs)
+                            and "observation_snapshot" in observation_options and observer is None
+                            and options.emit_smt is None and options.solver is not None)
+            pair_diagnostics = explain_pair and "required_native_context" not in observation_options
             problem = probe = window_error = None
+            if (explain_pair and not pair_diagnostics and options.rows >= 2 and solver_ms >= 1000
+                    and boundaries and all(b.only_scalar_guards for b in boundaries)):
+                # Preserve an exact native proof first. The fallback can
+                # only explain an exclusion, never certify the join.
+                from . import guard_probe
+                problem = builder(*inputs, bound, solver_ms, structural_only=True, **observation_options)
+                if problem is None:
+                    search = guard_probe
+                    try:
+                        probe = search.prepare_assigned_join(
+                            *inputs, observation_options["observation_snapshot"], bound, solver_ms, boundaries)
+                    except ValueError:
+                        pass  # Fall through to the original native requirement.
             if pair_diagnostics and native_loader is not None and not boundaries and _partition_expansion(inputs):
                 # Both plans may have row semantics as well as a native proof.
                 # Preserve the latter's per-partition bounds. A rejected proof

@@ -160,7 +160,7 @@ def _scalar_guard_requirement(node, nodes, unique):
         # A position is unique only if the partition counter cannot wrap.
         source, partition = selected
         return RequiredGroupBound(source, partition, (1 << 64) - 1, _COUNT_GUARD)
-    return RequiredGroupBound(group.input, group.keys, 1, _COUNT_GUARD)
+    return RequiredGroupBound(group.input, group.keys, 1, _COUNT_GUARD, guard_project=node.id)
 
 
 def _project_inputs(node, outputs):
