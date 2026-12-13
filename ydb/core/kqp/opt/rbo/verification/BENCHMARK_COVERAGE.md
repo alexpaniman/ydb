@@ -26,12 +26,14 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The rerun at `57e823aaa8b` reproduced every verdict from the four suites
+The rerun at `2f382db0368` reproduced every verdict from the four suites
 below, the 2,304 generated comparisons at both bounds and all 4,302 frozen
-v1 checks. It also reproduced all 2,082 [window](#window-rewrites) and
-538 [grouped DISTINCT](#grouped-distinct) verdicts. These suites and
-[set operations](#set-operations) have separate totals so the existing
-denominators stay fixed.
+v1 checks. It reproduced all 538 [grouped DISTINCT](#grouped-distinct)
+and 530 [set operations](#set-operations) verdicts. All 2,082
+[window](#window-rewrites) statuses and reasons matched. Some proof
+methods changed when COUNT acquired an explicit row interpretation.
+[Decimal joins](#decimal-joins) add a separate set of 41 queries.
+The earlier suite totals stay fixed.
 
 The [standalone program](README.md#check-a-captured-rule-change) built at
 `65e11987419` reproduced the JSON verdicts for all 886 frozen two-row
@@ -240,6 +242,42 @@ This covers 4,302 release records, 3,343 adjacent comparisons at two
 bounds and 2,304 generated pairs at two bounds. The extra assumption
 checks and mutation runs also matched.
 
+### Decimal joins
+
+The [Decimal join workflow](offline/README.md#check-decimal-joins)
+used exporter `64756bfd1d63`, verifier `2f382db0368` and Z3 4.16.0.
+The offline verifier source SHA-256 was
+`ba91d19d2d852072954d6ae282a04f0fa30bad30dd933aed8b6349397199ccb2`.
+All 41 queries reached new RBO. There were no missing adjacent captures.
+The adjacent checks used a 45-second solver budget and no extra input caps.
+
+| Rows per table | Logical proofs | Changed logical proofs | Later proofs before stage assignment | Initial to Final |
+|---|---:|---:|---:|---|
+| 2 | 334 / 334 | 129 / 129 | 232 / 232 | 37 proofs, 4 counterexamples |
+| 10¹⁸ | 334 / 334 | 129 / 129 | 232 / 232 | 37 proofs, 4 smaller witnesses |
+
+The two-row proof count rose from 474 to 566. The new cases include
+null-equal Decimal keys and COUNT over complete partitions. A required
+Decimal parameter can be NaN. The domain lookup for correlated inequality
+must preserve this group even when ordinary equality would lose it.
+The explicit SMT check confirmed all 205 changed comparisons at two
+rows, comprising 129 logical and 76 later comparisons. The mutation
+run detected ten differences and found two equivalent mutations.
+
+The packaged and source commands agreed on all 123 endpoint results at
+1, 2 and 10¹⁸ rows per table. Explicit routed SMT at two rows confirmed
+all 41 results with physical congruence disabled. The endpoint sweep
+reuses the two-row witnesses at the largest cap. A single high-cap check
+cannot expand those four plans into rows.
+
+Cases 17–20 expose [one routing defect](FINDINGS.md#equal-decimal-values-can-reach-different-tasks-before-a-semi-join)
+across EXISTS, NOT EXISTS and both input directions. All four corresponding
+broadcast plans verified. With one fixed row per table and the routing
+decisions pinned, 40 explicit checks gave 12 mismatches and 28 equal
+results as predicted. The production two-output partitioner confirmed
+the differing routes independently. These results concern a two-task
+plan and do not establish how many tasks a cluster will actually schedule.
+
 ### Set operations
 
 The [set operations workflow](offline/README.md#check-set-operations)
@@ -311,9 +349,9 @@ input assumptions.
 | Current, 2 | 81 / 81 | 655 / 655 | 263 / 263 | 386 / 386 |
 | Current, 10¹⁸ | 71 / 81 | 645 / 655 | 253 / 263 | 374 / 386 |
 
-At two rows, 438 logical proofs replayed a common window pipeline and
+At two rows, 442 logical proofs at `2f382db0368` replayed a common window pipeline and
 23 proved [whole-partition expansion](TRUSTED_CORE.md#whole-partition-expansion).
-The remaining 194 used existing methods. All 1,041 comparisons proved.
+The remaining 190 used other methods. All 1,041 comparisons proved.
 The 20 additional proofs after logical optimization include 13 checks of
 join assignment, five count windows in 45 and two unused scalar product
 rewrites in 74. At 10¹⁸ rows the window proof also covered four products
