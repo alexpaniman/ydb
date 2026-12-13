@@ -167,6 +167,16 @@ def decimal_sum_examples():
     return tables, joins, shared
 
 
+def decimal_boundary_examples(precision):
+    """Direct and shared SUMs, with and without a computed argument or group key."""
+    for argument in ("v", "v + v", "ABS(v)"):
+        for key, group in (("", ""), ("k, ", " GROUP BY k")):
+            query = f"SELECT {key}SUM({argument}) AS total FROM `/Root/t{precision}` WHERE k > 0{group}"
+            prefix = "PRAGMA YqlSelect='force';\n"
+            yield prefix + query + ";"
+            yield prefix + f"$s = ({query});\nSELECT * FROM $s UNION ALL SELECT * FROM $s;"
+
+
 def grouping_examples():
     for group in ("ROLLUP(a, b)", "CUBE(a, b)", "GROUPING SETS ((a, b), (a), (), ())"):
         for columns in ("a, b", "a, b, GROUPING(a,b) AS g", "a, b, COUNT(*) AS n",
@@ -249,6 +259,14 @@ def prepare(directory, suite="subqueries"):
         table, examples = decimal_range_examples(path.read_text(), column_store=suite == "decimal-ranges-column")
         add("DecimalRange", path, examples)
         return finish([table])
+
+    if suite == "decimal-boundaries":
+        schema = []
+        for precision in (35, 34):
+            schema.append(f"CREATE TABLE `/Root/t{precision}` (id Int64 NOT NULL, k Int64, v Decimal({precision}, 2), "
+                          "PRIMARY KEY(id)) WITH (Store = COLUMN);")
+            add(f"GeneratedSum{precision}", None, decimal_boundary_examples(precision))
+        return finish(schema)
 
     if suite == "decimal-sums":
         schema, joins, shared = decimal_sum_examples()
@@ -392,7 +410,8 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
-                                            "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars"),
+                                            "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
+                                            "decimal-boundaries"),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

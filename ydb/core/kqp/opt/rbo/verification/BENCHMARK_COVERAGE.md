@@ -38,6 +38,15 @@ One comparison can require more than one condition.
 | Whole logical result | 2 | 1 | 3 | 0 | 0 | 4 |
 | Whole logical result | 10¹⁸ | 11 | 2 | 3 | 1 | 17 |
 
+At `d92a45f3c22` all 13,302 prior verdicts matched field for field.
+The [Decimal boundary checks](#decimal-precision-boundaries) exercise
+48 additional comparisons. All 1,952 Python tests passed with Z3 4.16.0
+and no skips. In consecutive runs of the two-row batch with 18 workers
+on the same CPUs, the previous binary took 33.77 seconds and the new
+one took 32.14 seconds. A single run per version cannot establish a
+speedup. The offline source SHA-256 was
+`4c898364aadfc4f17c2d6ca114d40d77280a5f4b2bfaf4b497cfc4faa62e2b5a`.
+
 At `fec1805f277` all 13,302 prior verdicts matched field for field.
 The [global scalar replay](#returning-a-scalar-or-comparing-it-with-a-nullable-operand)
 adds 88 comparisons and 44 deliberately changed plans. The two-row
@@ -897,6 +906,54 @@ decisions pinned, 40 explicit checks gave 12 mismatches and 28 equal
 results as predicted. The production two-output partitioner confirmed
 the differing routes independently. These results concern a two-task
 plan and do not establish how many tasks a cluster will actually schedule.
+
+### Decimal precision boundaries
+
+These [24 generated queries](tools/regression_inputs.py) use
+`Decimal(34,2)` and `Decimal(35,2)`. Each sums `v`, `v + v` or
+`ABS(v)`, globally or by key. Half return two copies of a shared
+result. We compared Initial with two prefixes per query. These 48
+comparisons are separate from the frozen workloads. The standalone
+binary and source matched field for field on all 288 checks.
+
+| Rows per table | Mode | Proofs before | Proofs now | Unknown now |
+|---|---|---:|---:|---:|
+| 2 | Explicit SMT | 16 | 48 | 0 |
+| 2 | Ordinary | 36 | 48 | 0 |
+| 3 | Ordinary | 36 | 44 | 4 |
+| 11 | Ordinary | 32 | 44 | 4 |
+| 12 | Ordinary | 32 | 40 | 8 |
+| 10¹⁸ | Ordinary | 32 | 40 | 8 |
+
+All 82 previously unsupported checks now reach a proof or a specific
+overflow condition. The open cases expand a shared signed SUM. Each
+copy might visit its rows in a different order. For example, with
+precision 35, adding scaled coefficients $10^{35}-1$, $1$, then $-1$
+yields positive infinity. Adding the negative term first keeps the
+result finite. This arithmetic example alone cannot establish that a
+specific plan admits either order. The checker replays the original
+pair and proves a smaller bound of 2 rows for precision 35 and 11 for
+precision 34. An absolute value allows the one-sign proof at either
+precision. See the [Decimal SUM argument](TRUSTED_CORE.md#finite-key-domains-and-decimal-totals-across-joins).
+
+The [mutation check](native_adapter/tests/check_decimal_boundaries.py)
+changes `k > 0` to `k > 1` in the later plan. Both directions and
+both modes yielded 192 two-row counterexamples in total. Independent
+integer evaluation of the two SQL expressions confirmed all 192.
+From the repository root, capture the plans once, then rerun the last
+command offline with `RBO_Z3` set to the solver path.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin"
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite decimal-boundaries
+capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql"
+         --query-dir "$work/queries" --query-mode generic --native-structure)
+"${capture[@]}" --rbo-stop-after-stage 'Push filters before inlining' --rbo-transformation-prefix-output "$work/push"
+"${capture[@]}" --rbo-stop-after-stage 'Expand shared subtrees' --rbo-transformation-prefix-output "$work/share"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_decimal_boundaries "$work/push" "$work/share" --solver "$RBO_Z3"
+```
 
 ### Decimal sums across joins
 
