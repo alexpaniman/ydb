@@ -13,9 +13,11 @@ spilling. Extra orders/flushes conservatively enlarge possible executions.
 
 The row obligation requires **every enabled left/right schedule pair to agree**
 (and both execution languages to be nonempty). Thus UNSAT proves the bounded
-claim provided the runtime primitives instantiate the shared functions. SAT is
-always `UNKNOWN`, never a runtime counterexample. Ambient allocation failure is
-outside this model, as elsewhere in the verifier. Mixed result bundles use this
+claim provided the runtime primitives instantiate the shared functions. SAT
+alone leaves the verdict open. A [separate replay](THEOREM.md#reading-a-binary64-verdict)
+can show that the plans have no common outcome on a fixed input for any
+allowed implementation. Ambient allocation failure is outside this model,
+as elsewhere in the verifier. Mixed result bundles use this
 same mode for every root and side; receipts record it. The integral-AVG
 arithmetic exclusion remains mandatory in the corresponding row checks.
 
@@ -293,8 +295,11 @@ The [agreement check](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functi
 keeps scalar parameters, row presence, NULL flags, present non-string
 values and the relative order of input strings and literals. Function
 results are free. The first model supplies the concrete input strings.
-Opaque storage inputs, lists, passive Double inputs, approximate numeric
-modes and omitted buffered errors still preclude this confirmation. See
+In explicit binary64 mode the input fixes the Double bit patterns.
+Confirmation additionally rules out an empty execution language or
+agreement between any two allowed schedules. Opaque storage inputs,
+lists, passive Double inputs, abstract integral AVG carriers and omitted
+buffered errors still preclude confirmation. See
 `yql/essentials/udfs/common/digest/digest_udf.cpp`,
 `yql/essentials/udfs/common/string/string_udf.cpp` and `util/string/hex.cpp`.
 

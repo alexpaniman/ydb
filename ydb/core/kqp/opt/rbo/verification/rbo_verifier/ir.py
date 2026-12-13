@@ -797,14 +797,19 @@ def _parse_variance_state(value: Any, path: str) -> VarianceStateType:
     return expected
 
 
+def binary64_literal_bits(value: Any, path: str) -> int:
+    """Read the exact payload format shared by plan literals and replay inputs."""
+    obj = _object(value, path)
+    _keys(obj, {"bits"}, path)
+    bits = _string(obj["bits"], f"{path}.bits")
+    if len(bits) != 16 or any(char not in "0123456789abcdef" for char in bits):
+        _fail(path, "Double literal requires exactly 16 lowercase hexadecimal bit digits")
+    return int(bits, 16)
+
+
 def _literal(value: Any, scalar_type: str, path: str) -> bool | int | str | decimal.Literal:
     if scalar_type == DOUBLE:
-        obj = _object(value, path)
-        _keys(obj, {"bits"}, path)
-        bits = _string(obj["bits"], f"{path}.bits")
-        if len(bits) != 16 or any(char not in "0123456789abcdef" for char in bits):
-            _fail(path, "Double literal requires exactly 16 lowercase hexadecimal bit digits")
-        return int(bits, 16)
+        return binary64_literal_bits(value, path)
     if decimal.is_type(scalar_type):
         return _decimal_literal(value, scalar_type, path)
     scalar_family = family(scalar_type)

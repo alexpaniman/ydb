@@ -5802,14 +5802,25 @@ def bundle_mismatch(
         return tuple(replace(o, enabled=smt.and_(o.enabled, smt.not_(o.error)), error=smt.FALSE) for o in family.outcomes)
 
     both_succeed = smt.and_(lhs.success, rhs.success)
+    shared_slots = []
     if both_succeed != smt.FALSE:
         for i, (left, right, ordered) in enumerate(normalized):
             a, b = successful(left), successful(right)
             equal = tuple(tuple(relations_equal(lhs.relation, rhs.relation, scalar, ordered) for rhs in b) for lhs in a)
             slot = language_mismatch(a, b, equal, universal=universal)
             branches.append(MismatchBranch(f"successful_result_{i}", smt.and_(both_succeed, slot.counterexample)))
+            if universal:
+                # With both successes possible, neither slot's successful
+                # language is empty. A missing replay check must allow overlap.
+                shared_slots.append(slot.disjointness_blocker if slot.disjointness_blocker is not None else smt.TRUE)
     mismatch = FamilyMismatch(smt.or_(*(b.predicate for b in branches)), tuple(branches))
-    return mismatch if universal else mismatch.with_status(lhs, rhs)
+    if not universal:
+        return mismatch.with_status(lhs, rhs)
+    # Independent slots can agree simultaneously on a successful tuple.
+    # A possible error on each side masks every difference between slots.
+    blocker = smt.or_(smt.not_(left_enabled), smt.not_(right_enabled),
+                      smt.and_(lhs.failure, rhs.failure), smt.and_(both_succeed, *shared_slots))
+    return replace(mismatch, disjointness_blocker=blocker)
 
 
 def family_equal(

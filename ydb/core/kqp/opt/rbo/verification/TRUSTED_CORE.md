@@ -80,11 +80,11 @@ check that the formula through `check-sat` stays byte-identical.
 
 ### Checking a witness with abstract functions
 
-After ruling out model exclusions, a satisfying abstract mismatch gives a
-candidate input. The [verifier](rbo_verifier/verify.py) can confirm it
-without implementing the called function. It asks whether **any**
-interpretation allows the two plans to agree on that input. Only UNSAT
-establishes a `function_independent` counterexample.
+A satisfying abstract mismatch gives a candidate input. The
+[verifier](rbo_verifier/verify.py) can confirm it without implementing
+the called function. It asks whether **any** interpretation allows the
+plans to agree or reach a model exclusion on that input. Confirmation
+requires UNSAT. An exclusion reachable elsewhere still blocks a proof.
 
 * Keep row presence, NULL flags, scalar parameters and non-NULL numeric
   and Boolean inputs. Decimal values retain their scaled codes, including
@@ -95,8 +95,8 @@ establishes a `function_independent` counterexample.
   its rank could leave no room for a valid result. The
   [order constraints](rbo_verifier/smt.py) equate ties and compare adjacent
   distinct values. Transitivity supplies every other comparison.
-* Use the negation of the original full mismatch for the agreement check.
-  Leave the functions free. Every actual execution on the decoded input
+* For `function_independent`, agreement is the negation of the original
+  full mismatch. Leave the functions free. Every actual execution on the decoded input
   admits such a ranking by the [string order argument](rbo_verifier/string_order.py).
   Other inputs can share this ranking, which can make confirmation harder.
 * If the first candidate cannot be confirmed, the verifier can ask for one
@@ -105,8 +105,25 @@ establishes a `function_independent` counterexample.
   original solver deadline. The search constraint appears only in the
   candidate query. Failure to find a witness never proves equivalence.
 
-The check excludes opaque input values, Double, lists, approximate
-arithmetic and requests for additional model probes. A certified buffered
+For `disjoint_outcomes`, consider two nonempty execution languages.
+The original binary64 obligation asks whether **some** pair differs.
+Its negation asks whether **all** pairs agree.
+That would miss a common result when both plans can produce 0 or 1.
+The [replay formula](rbo_verifier/outcomes.py) instead searches for
+an empty language on either side or **one** agreeing pair. It binds
+local choices for the emptiness tests and leaves both schedules free
+for the agreement test. Double inputs retain their 64 bits. Arithmetic
+functions, routing and visit orders can change from the candidate model.
+
+For [buffered results](rbo_verifier/relation.py), both sides must be
+able to execute all slots. A possible failure on each side gives a
+shared error even when different slots fail. For joint success, the
+independent slots can agree exactly when each slot has an agreeing
+pair of successful executions. The [schedule tests](ut/test_schedule_proofs.py)
+exercise overlaps, empty languages, masked differences and guards.
+
+Replay excludes opaque input values, passive Double, lists, abstract
+integral AVG carriers and requests for additional model probes. A certified buffered
 slot can fail on both sides and mask a sibling difference. When the
 [bundle comparison](rbo_verifier/bundle.py) skips a slot with a possible
 text-size error, a mismatch stays inconclusive even if it is independent

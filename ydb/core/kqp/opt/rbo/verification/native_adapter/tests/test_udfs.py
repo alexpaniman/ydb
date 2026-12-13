@@ -90,7 +90,7 @@ class Calls:
 
 @unittest.skipUnless(fixtures.SOLVER, "set RBO_Z3")
 class UdfTest(unittest.TestCase):
-    def assert_filter(self, f, expression, expected, *, mutation_status="COUNTEREXAMPLE"):
+    def assert_filter(self, f, expression, expected):
         before = fixtures.Fixture().raw
         def predicate(row):
             a, b = expression(row), expected(row)
@@ -99,7 +99,7 @@ class UdfTest(unittest.TestCase):
             return f.call("And", [original, exact], fixtures.data_type("Bool"))
         f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(predicate, fixtures.data_type("Bool"))
         self.assertEqual(fixtures.SolverTest.verdict(self, before, f.raw), "VERIFIED_BOUNDED")
-        self.assertEqual(fixtures.SolverTest.verdict(self, f.drop_filter(), f.raw), mutation_status)
+        self.assertEqual(fixtures.SolverTest.verdict(self, f.drop_filter(), f.raw), "COUNTEREXAMPLE")
 
     def test_day_interval_and_udf_signature(self):
         f = fixtures.Fixture()
@@ -297,4 +297,5 @@ class UdfTest(unittest.TestCase):
         u = Calls(f)
         def nan(_):
             return u.apply("Math.IsNaN", ("Double",), "Bool", [u.literal("Double", "-0.0")])
-        self.assert_filter(f, nan, lambda _: u.literal("Bool", "false"), mutation_status="UNKNOWN")
+        # A row with x <= 10 distinguishes the deleted filter independently of rounding.
+        self.assert_filter(f, nan, lambda _: u.literal("Bool", "false"))

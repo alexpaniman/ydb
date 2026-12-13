@@ -11,7 +11,7 @@ from offline.corpus import OfflineError, import_case, atomic_json, read_json
 from offline.mutations import check, control_difference, controls, mutations, run_mutations, _outcome
 from offline.witness import bind_witness
 from native_adapter.lower import lower
-from native_adapter.tests.test_adapter import Fixture
+from native_adapter.tests.test_adapter import Fixture, row_type
 from native_adapter.tests.test_udfs import Calls
 from rbo_verifier.ir import parse_snapshot
 from rbo_verifier.verify import Result, build_transformation_pair_problem, solve
@@ -21,6 +21,40 @@ SOLVER = os.environ.get("RBO_Z3")
 
 
 class MutationTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_disjoint_witness_replays_exact_double_bits(self):
+        f = Fixture()
+        calls = Calls(f)
+        f.scope["1"] = "Double", False
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Double"
+        f.raw["operators"][1]["type"] = f.raw["operators"][2]["type"] = row_type(f.scope)
+
+        def condition(row):
+            return calls.apply("Math.IsNaN", ("Double",), "Bool", [f.member(row, "1")])
+
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(condition, calls.annotation("Bool"))
+        original = parse_snapshot(lower(f.raw))
+        removed = next(m for m in mutations(original) if m.kind == "remove_filter")
+        report = check(original, removed, original, 1, SOLVER, 5000)
+        self.assertEqual(_outcome(report), "DETECTED", report)
+        self.assertEqual(report["verdict"]["witness_method"], "disjoint_outcomes")
+
+        def fresh(value):
+            p = build_transformation_pair_problem(
+                original, removed.after, 1, 5000, observation_snapshot=original, explicit_rows=True)
+            bind_witness(p, {"T": [{"k": 1, "x": value}]})
+            return p
+
+        for invalid in (0, 0.0, "0", {"bits": "0"}, {"bits": "A" * 16}, {"bits": "0" * 16, "extra": 0}):
+            with self.assertRaises(OfflineError):
+                fresh(invalid)
+        for bits in ("0000000000000000", "8000000000000000", "fff0000000000000"):
+            result = solve(fresh({"bits": bits}), SOLVER, 1, 5000)
+            self.assertEqual(result.status, "COUNTEREXAMPLE")
+            self.assertEqual(result.witness["T"][0]["x"], {"bits": bits})
+        # A NaN passes both filters, including one with a noncanonical payload.
+        self.assertEqual(solve(fresh({"bits": "fff8000000001234"}), SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_function_independent_witness_replays_with_exact_scalar_parameter(self):
         f = Fixture()

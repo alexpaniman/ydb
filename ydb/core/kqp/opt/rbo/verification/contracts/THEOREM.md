@@ -94,10 +94,16 @@ mode, both sides and every result slot use it; verdicts record the mode.
 
 In this mode, `UNSAT` proves bounded agreement under the
 [primitive and scheduling assumptions](EXTERNAL_ASSUMPTIONS.md).
-Semantic `SAT` is always `UNKNOWN`, without a concrete counterexample or witness;
-it can reflect abstraction or schedule dependence. The integral-AVG
-arithmetic exclusion below remains mandatory. Omitting the mode preserves
-the default comparison and its existing admission rules.
+Semantic `SAT` alone is inconclusive. Two schedules of the same plan can
+produce different results. A separate [witness check](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
+may establish a counterexample to outcome language equality. On the fixed
+input, for every allowed interpretation of the primitives, both languages
+must be nonempty and their intersection must be empty. Every model-domain
+exclusion must also be impossible on this input, including the integral-AVG
+arithmetic exclusion below. This verdict records `input_semantic_mode` and
+`witness_method: "disjoint_outcomes"`. Otherwise the abstract mismatch
+stays `UNKNOWN`. Omitting the mode preserves the default comparison and
+its existing admission rules.
 
 The separate logical command [verify-reduction-schedules](../native_adapter/README.md#comparing-possible-rounded-results)
 checks a conditional statement for captures using binary64 arithmetic.
