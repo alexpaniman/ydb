@@ -282,6 +282,20 @@ class RowCardinality:
             others = min(others, remaining[factor] * copies)
         return min(maximum, others + 1)
 
+    def distinct_nonnull_bound(self, source, keys, value):
+        """Bound distinct arguments before a join can duplicate their source rows."""
+        maximum = self.key_domains(source.predicates).get(value, source.max_rows)
+        owner = self.owners.get(value)
+        if owner is None:
+            return maximum
+        factor, _ = owner
+        if factor not in source.factors or value not in self.factor_fields.get(factor, ()):
+            return maximum
+        # A present field of one factor has at most one value per
+        # participating row of that factor. Subsequent matches can
+        # duplicate this value, but cannot create another one.
+        return min(maximum, self.joined_row_bound(source, keys, count_factor=factor, nonnull=(value,)))
+
     def joined_row_bound(self, source, keys=(), *, fixed_factor=None, count_factor=None, nonnull=()):
         """Bound contributors to one tuple of key values, including NULLs."""
         maximum, _ = self.joined_row_facts(source, keys, fixed_factor=fixed_factor,
@@ -374,7 +388,19 @@ class RowCardinality:
         maximum = source.max_rows
         constants = None if infer_constants else keys
         while remaining:
-            cap, factor = min((possibilities(f), f) for f in remaining)
+            # Try eliminating unique lookups with the per-factor limits from
+            # the group and its filters. Do this before fixing any particular
+            # row. Starting the greedy walk from a two-row dimension could
+            # otherwise count the same three fact rows once per dimension row.
+            if (self.before_evaluation and count_factor is None and len(remaining) == len(source.factors)
+                    and len(remaining) > 1 and source.predicates):
+                eligible = {f: possibilities(f) for f in remaining}
+                if any(n < self.factor_bounds.get(f, maximum) for f, n in eligible.items()):
+                    maximum = _product_row_bound(source, self.unique_keys, self.owners,
+                                                 self.conditions.equalities, eligible)
+                cap, factor = min((n, f) for f, n in eligible.items())
+            else:
+                cap, factor = min((possibilities(f), f) for f in remaining)
             if constants is None and cap > 1:
                 # Choosing one of several rows fixes its fields only for
                 # that particular tuple. Stop collecting group-wide facts.
@@ -392,4 +418,4 @@ class RowCardinality:
             bound *= cap
             remaining.remove(factor)
             fix(self.factor_fields.get(factor, ()))
-        return min(source.max_rows, bound), frozenset(fixed) if constants is None else constants
+        return min(maximum, bound), frozenset(fixed) if constants is None else constants

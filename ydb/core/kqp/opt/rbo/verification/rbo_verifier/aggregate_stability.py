@@ -76,6 +76,7 @@ class AggregateFacts:
     finite_input_bound: int | None = None
     constant_input: bool = False
     three_point_span: bool = False
+    at_most_two_values: bool = False
     finite_inputs: bool = False
 
 
@@ -114,7 +115,14 @@ def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts):
         # possibilities RN(2/3) and RN(1/2 + RN(1/6)) agree. Reflection
         # and power-of-two scaling cover the other nonconstant triples.
         # Only the two-row mean is consumed by the final update or merge.
-        stable_triple = max_rows <= 3 and facts.three_point_span and units <= 1 << 52
+        # Even distant grid points work if one value repeats. Write s
+        # for the rounded square of their difference. The two possible
+        # M2 values are RN(2s/3) and RN(s/2 + RN(s/6)). In units of
+        # ulp(2s/3), s is integral, so 2s/3 lies at least 1/6 from a
+        # rounding midpoint. Rounding s/6 perturbs it by at most 1/8.
+        # An exact power of two also scales exactly. The coordinate
+        # limit still matters for the two-row mean and the differences.
+        stable_triple = max_rows <= 3 and (facts.three_point_span or facts.at_most_two_values) and units <= 1 << 52
         return not trait.distinct and (max_rows <= 2 or stable_triple or zero_only
                                        or constant_input and exact_constant_variance(max_rows, units))
     if trait.function == "avg" and trait.state is not None and trait.state.kind == "integral_double_v1":

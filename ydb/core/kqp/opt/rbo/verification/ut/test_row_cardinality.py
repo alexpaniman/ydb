@@ -107,6 +107,32 @@ class RowCardinalityTest(unittest.TestCase):
                 self.assertGreater(input_cardinality_bound(snap, group.id, bound, schemas), 1)
                 self.assertGreater(input_cardinality_bound(snap, join.id, bound, schemas, group_columns=("a",)), 1)
 
+    def test_filtered_unique_lookup_preserves_the_fact_limit_in_either_order(self):
+        columns = (Column("k", "Int32", False), Column("v", "Int32", True))
+        pk = (UniqueKey(("k",), False),)
+        facts = Scan("f", "facts", (ScanColumn("k", "id"), ScanColumn("v", "fk")), None, None)
+        dims = Scan("d", "dims", (ScanColumn("k", "dk"), ScanColumn("v", "dv")), None, None)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+        def choices(key, count):
+            values = tuple(Expr("literal", result_type="Int32", nullable=False, value=i) for i in range(count))
+            return Expr("in", (Expr("column", column=key), *values))
+
+        predicate = Expr("and", (choices("id", 3), choices("dk", 2)))
+        for reverse, key in product((False, True), (True, False)):
+            tables = (Table("facts", columns, pk), Table("dims", columns, pk if key else ()))
+            left, right, condition = ("d", "f", JoinKey("dk", "fk")) if reverse else ("f", "d", JoinKey("fk", "dk"))
+            join = Join("j", left, right, "inner", (condition,), truth)
+            root = Filter("selected", "j", predicate)
+            plan = Snapshot(tables, Plan((facts, dims, join, root), root.id, ("id", "dv"), ()))
+            bound = input_cardinality_bound(plan, root.id, 10**18, ValidatedPlan(plan).schemas)
+            if key:
+                self.assertEqual(bound, 3)
+            else:
+                # All dimension rows may have key 0. No row limit follows
+                # from allowing just two key values in this filter.
+                self.assertGreaterEqual(bound, 3 * 10**18)
+
     def test_null_filter_fixes_a_key_without_proving_presence(self):
         columns = (Column("k", "Int32", False), Column("v", "Int32", True))
         scan = Scan("read", "t", (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
