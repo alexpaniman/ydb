@@ -106,17 +106,23 @@ stays `UNKNOWN`. Omitting the mode preserves the default comparison and
 its existing admission rules.
 
 The separate logical command [verify-reduction-schedules](../native_adapter/README.md#comparing-possible-rounded-results)
-checks a conditional statement for captures using binary64 arithmetic.
+checks a conditional statement for integral moments in binary64 mode
+and for Decimal SUM in the default mode.
 For each bounded input, assume that the same joint schedules are possible
 under the correspondence of group inputs established by the verifier.
 Then every result of the before plan is also possible after the rewrite
 and conversely. This quantifies over complete results with all aggregate
-values observed together. The command records the original mode as
-`input_semantic_mode` and reports at most `VERIFIED_BOUNDED_CONDITIONAL`.
+values observed together. The command records an explicit arithmetic mode
+as `input_semantic_mode` and reports at most `VERIFIED_BOUNDED_CONDITIONAL`.
 The [schedule premise](../TRUSTED_CORE.md#matching-logical-reduction-schedules)
 requires separate justification for a particular runtime. To check
 independent schedules on a captured binary64 pair, use
 [`verify --explicit-rows`](../README.md#cross-check-a-structural-proof-with-z3).
+
+For Decimal SUM over one unchanged logical scan, ordinary `verify` can
+establish the correspondence directly. The [scan proof](../TRUSTED_CORE.md#matching-one-scan)
+compares the complete input tuple at every visit. This yields equality of
+possible outcomes even where different visit orders can cause overflow.
 
 An optional [`schedule_independent_projection`](../TRUSTED_CORE.md#outputs-independent-of-rounding)
 in the schedule report establishes equality of possible results projected

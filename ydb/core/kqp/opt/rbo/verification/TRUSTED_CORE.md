@@ -2052,7 +2052,7 @@ witnesses that depend on abstract functions.
 ### Matching one scan
 
 The [single-scan check](rbo_verifier/logical_congruence.py) handles
-integral AVG and sample standard deviation over one unchanged logical
+Decimal SUM, integral AVG and sample standard deviation over one unchanged logical
 scan. Consider splitting a filter on `k > 0 AND v > 0` into two filters
 below `GROUP BY k`. Each occurrence of a scan row survives on both sides
 or neither. For surviving rows the ordered key tuple and the arguments of
@@ -2070,6 +2070,15 @@ the other plan with identical group membership and identical state at
 every step. The argument works in either direction. A join, window,
 subplan, unordered map below the aggregate or split reduction needs a
 separate proof. Physical comparisons disable this rule.
+
+For Decimal SUM, take eleven copies of the largest finite coefficient
+of Decimal(34,2) and one copy of its negative. Adding all positive
+values first overflows Decimal(35,2) to positive infinity. Cancelling
+one pair first leaves ten positive values whose sum is finite. Matching
+the visits preserves both outcomes. The `logical_scan_reduction` proof
+is available only on the complete logical comparison, including beneath
+a common terminal sort and slice. It cannot certify a unique value for
+use in a subquery or eliminate an independently computed copy.
 
 ### Matching logical reduction schedules
 
@@ -2090,8 +2099,10 @@ group. Equal bags give a bijection of tuple occurrences including duplicates
 and NULLs. Transport a schedule along this bijection. Each corresponding
 accumulator starts alike, skips the same NULLs and sees identical inputs
 on each update and merge. Induction gives identical final states, even if
-another schedule would round differently. Duplicated identical traits at
-one site always agree. Non-moment traits retain their usual checks.
+another schedule would round or overflow differently. Duplicated identical
+traits at one site always agree. Binary64 plans can match integral AVG and
+sample deviation this way. In the default mode only ordinary Decimal SUM
+can rely on the schedule. All other traits retain their usual checks.
 
 The complete input predicate can also establish that two integer arguments
 of the same type agree at every visit. For example, `WHERE v = w` requires
@@ -2103,7 +2114,14 @@ arguments in that group alone. It leaves keys and the input predicate intact.
 The checker pairs the sites one to one and compares all uses, including
 the order of the traits at repeated uses. This prevents a shared result
 from matching two independent evaluations. The direct check declines
-nested groups, windows and subplans. For a fully visible final group
+windows and subplans. In binary64 mode it also declines nested groups.
+For Decimal SUM it chooses only outermost sum sites. Every inner group
+must pass the ordinary stability check before its rows can feed a matched
+site. This allows a rewrite to copy a shared, stable subtotal in TPC-DS
+Q77. Copying an order-sensitive subtotal would introduce independent
+choices and fails the check.
+
+For a fully visible final group
 with AVG on grouping keys, [the input projection](rbo_verifier/bundle.py)
 can instead align the complete tuple by output positions and handle
 EXISTS predicates. The surrounding logical proof compares consumers,

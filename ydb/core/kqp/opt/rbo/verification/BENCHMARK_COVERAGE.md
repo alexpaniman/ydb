@@ -51,6 +51,14 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `54482d6ed8c` all 13,302 prior verdicts matched field for field.
+The [Decimal schedule checks](#decimal-sums-under-matching-schedules)
+give conditional results for Q25, Q77 and one Q54 stage at 10¹⁸.
+All 1,976 verifier tests and 61 inspector tests passed with Z3 4.16.0
+and no skips. The standalone two-row rewrite batch took 38.44 seconds
+with 18 workers while other checks ran. The offline source SHA-256 was
+`0d3cfa128f17e37570dec1fb75ef002a427d5ed7f480a8262bffee3ed2418af3`.
+
 At `831dfd9f0b0` all 13,302 prior verdicts matched field for field.
 The [DISTINCT scalar checks](#distinct-scalar-lookups) add 46 queries
 outside that baseline. All 1,973 verifier tests and 61 inspector tests
@@ -480,6 +488,13 @@ accumulator receives for 300 input tuples. On 9,120 ordered pairs the
 scan check matched all 528 pairs with identical selections and arguments
 and declined the other 8,592. This tests the input correspondence. It
 does not check the runtime implementation of the arithmetic.
+
+The same command checks 48 Decimal SUM plans on 243 input tuples,
+including NULLs, the largest finite coefficients, infinities and NaN.
+The scan proof matched the 80 ordered pairs with equal selections and
+arguments and declined the other 2,176. The [unit tests](native_adapter/tests/test_group_csv.py)
+also check that splitting a filter over a scan can preserve all outcomes
+even at a bound where the sum depends on the visit order.
 
 ### Checking direct scalar comparisons
 
@@ -2576,6 +2591,31 @@ a row update. Of these 528 choices, 96 gave the lower sample deviation
 on all three fields and 432 gave the higher value on all three.
 These counts describe the enumerated trees. They give no probabilities
 or evidence that a specific executable plan admits each tree.
+
+### Decimal sums under matching schedules
+
+At 10¹⁸ rows per table, the [schedule command](native_adapter/README.md#comparing-possible-rounded-results)
+established the following results under `joint_reduction_schedules_v1`.
+The unrestricted verdicts remain `UNKNOWN`.
+
+| TPC-DS query | Captured rewrites | Whole logical plan | Matched sites per comparison |
+|---|---|---|---:|
+| Q25 | Push filters before inlining | Conditional | 1 |
+| Q77 | Push filters before inlining, logical rewrites I, expand shared subtrees | Conditional | 3 |
+
+Both directions passed. For each matched site in each direction,
+substituting the first sum's argument for the second made the check
+decline the proof. All 28 changes were rejected. In Q77 the inner
+subtotals pass the ordinary arithmetic checks even after copying.
+Only the three outer groups need matched schedules.
+
+Q54 also has checked scalar subqueries. The logical rewrites I comparison
+proved with both the schedule condition and
+`--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq`.
+The schedule condition alone left it open. Scalar inlining and the
+whole Q54 plan remained open even with both conditions. The standalone
+binary and the Python command returned identical reports on all 12
+forward checks, including Q54 with and without the calendar dependency.
 
 ### Replaying integral AVG restrictions
 
