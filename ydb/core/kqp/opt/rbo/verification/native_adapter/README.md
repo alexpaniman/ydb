@@ -901,9 +901,11 @@ leaves the arithmetic functions free and reports no error direction.
 Suppose two filters both require `x = "café"`.
 If one requires `EndsWith(x, "é")` and the other requires its negation,
 one row with that value distinguishes them regardless of the answer.
-If the second predicate instead negates `EndsWith(x, "a")`, the calls
-can return different answers. The shared-function model alone then
-leaves the comparison open. See the [native example](tests/test_contracts.py)
+If the second predicate instead negates `EndsWith(x, "a")`, both filters
+accept exactly the same rows. The verifier can prove this by evaluating
+the two suffix tests on the literal bytes. For arbitrary inputs, the
+functions can still admit multiple interpretations.
+See the [native example](tests/test_contracts.py)
 and [replay checks](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions).
 
 ## Adding an API in Python

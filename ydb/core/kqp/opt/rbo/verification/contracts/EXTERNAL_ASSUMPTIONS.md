@@ -109,6 +109,10 @@ the SMT obligation itself:
   the recorded direct literal `SafeCast`, MiniKQL parsing proves the runtime
   value present, and replacing it with the emitted non-null Date literal is
   exact;
+- for known UTF-8 byte literals, `Size` counts bytes, `ValidateUtf8`
+  succeeds and `StartsWith`, `EndsWith` and `StringContains` compare raw
+  bytes including embedded zeroes, without Unicode normalization,
+  case folding or locale-dependent collation
 - each accepted literal-only String `Concat` evaluates by ordered byte
   concatenation, has no hidden failure within the audited type, metadata,
   source-size, and allocation bounds, and therefore equals the emitted

@@ -2,12 +2,17 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+import re
+import sqlite3
 import subprocess
 
 from native_adapter.cli import load_for_verification
-from rbo_verifier import verify
+from offline.witness import bind_witness
+from rbo_verifier import smt, verify
 from rbo_verifier.ir import Expr, Filter, Join, Project, Scan, decode_table_identity
 from tools.regression_inputs import text_size_cases
 
@@ -130,17 +135,64 @@ def change_separator(snapshot):
     return replace(snapshot, plan=changed)
 
 
-def check(directory, solver):
+def check_concrete_output(sql, witness):
+    """Execute the generated SQL on just the reported rows, independently of the encoder."""
+    tables = {decode_table_identity(t)["path"]: rows for t, rows in witness.items()}
+    # These queries use only nonnegative length sums and signed id tests.
+    # On small witnesses no addition can wrap, so integer suffixes can go.
+    query = re.sub(r"(?<=\d)(?:ul|u|l)\b", "", sql.split("\n", 1)[1])
+
+    def byte_length(value):
+        return None if value is None else len(value.encode("utf-8"))
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.create_function("LENGTH", 1, byte_length)
+        db.execute("CREATE TABLE `/Root/keys` (id INTEGER PRIMARY KEY)")
+        db.execute("CREATE TABLE `/Root/names` (id INTEGER PRIMARY KEY, x TEXT, y TEXT, z TEXT)")
+        db.executemany("INSERT INTO `/Root/keys` VALUES (:id)", tables["/Root/keys"])
+        for row in tables["/Root/names"]:
+            if any((byte_length(row[c]) or 0) > 1024 for c in "xyz"):
+                raise AssertionError("witness outside the small-string replay domain")
+            db.execute("INSERT INTO `/Root/names` VALUES (:id, :x, :y, :z)", row)
+        original = db.execute(query).fetchall()
+        changed = db.execute(query.replace("', '", "'; '")).fetchall()
+        if not original or original == changed:
+            raise AssertionError((original, changed, tables))
+
+
+def check_witness(left, right, before, bound, sql, solver):
+    problem = verify.build_transformation_pair_problem(left, right, bound, 5000, observation_snapshot=before)
+    result = verify.solve(problem, solver, bound, 5000)
+    if (result.status, result.witness_method) != ("COUNTEREXAMPLE", "function_independent"):
+        raise AssertionError((bound, result.status, result.reason))
+    check_concrete_output(sql, result.witness)
+    # Rebuild with every source row explicit. Check feasibility separately
+    # so inconsistent pins cannot pass either of the two UNSAT checks.
+    full = verify.build_transformation_pair_problem(
+        left, right, bound, 5000, explicit_rows=True, observation_snapshot=before)
+    bind_witness(full, result.witness)
+    checks = [verify.MismatchBranch("feasible", smt.TRUE),
+              verify.MismatchBranch("agreement", smt.not_(full.semantic_mismatch.predicate)),
+              full.soundness_exclusion]
+    answers = [q.status for q in verify.query_diagnostic_obligations(full, checks, solver, 5000)]
+    if answers != ["sat", "unsat", "unsat"]:
+        raise AssertionError((bound, answers, result.witness))
+
+
+def check(directory, solver, sql):
     before, after = (load_for_verification(directory / f"native-structure-{i}.json", explicit_rows=True)[0]
                      for i in (0, 1))
     overflow = can_overflow(before, after, solver)
-    for other, bound, expected in ((after, 2, True), (after, 10**18, not overflow),
-                                   (change_separator(after), 2, False)):
+    changed = change_separator(after)
+    for other, bound, expected in ((after, 2, True), (after, 10**18, not overflow), (changed, 2, False)):
         for left, right in ((before, other), (other, before)):
             proof = verify.build_transformation_pair_problem(
                 left, right, bound, 5000, structural_only=True, observation_snapshot=before)
             if (proof is not None) != expected:
                 raise AssertionError((directory, bound, left is before, expected, proof and proof.proof_method))
+    for left, right in ((before, changed), (changed, before)):
+        for bound in (1, 2):
+            check_witness(left, right, before, bound, sql, solver)
     return "possible overflow" if overflow else "always fits"
 
 
@@ -149,5 +201,8 @@ if __name__ == "__main__":
     parser.add_argument("captures", type=Path)
     parser.add_argument("--solver", required=True)
     args = parser.parse_args()
-    print(Counter(check(args.captures / f"GeneratedBytes-{i:02}.sql", args.solver)
-                  for i, _ in enumerate(text_size_cases(), 1)))
+    with ProcessPoolExecutor(max_workers=12) as pool:
+        checks = [pool.submit(check, args.captures / f"GeneratedBytes-{i:02}.sql", args.solver, sql)
+                  for i, sql in enumerate(text_size_cases(), 1)]
+        print(Counter(task.result() for task in checks))
+        print(f"Confirmed {4 * len(checks)} separator counterexamples in explicit SMT and concrete SQL")
