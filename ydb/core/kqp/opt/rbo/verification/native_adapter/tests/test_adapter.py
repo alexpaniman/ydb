@@ -1239,7 +1239,7 @@ class AdapterTest(unittest.TestCase):
     def test_capture_bound_sweep_reuses_only_universal_proofs(self):
         from rbo_verifier import cli
         loader = mock.Mock(return_value=(((object(), object()),), {"native_capture_sha256": "capture"}))
-        problem = mock.Mock(observation_kind=None, proof_method=None)
+        problem = mock.Mock(observation_kind=None, proof_method=None, solver_row_bound=None)
         def build(before, after, bound, timeout, **kwargs):
             if bound == 5:
                 raise VerificationError("model too large")
@@ -1269,7 +1269,7 @@ class AdapterTest(unittest.TestCase):
         args = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
                 "--solver", "z3", "--rows", "10", "--construction-timeout-ms", "60000"]
         loader = mock.Mock(side_effect=lambda path: (object(), str(path)))
-        problem = mock.Mock(observation_kind="bag", proof_method="single_row_bag_smt")
+        problem = mock.Mock(observation_kind="bag", proof_method="single_row_bag_smt", solver_row_bound=1)
         for stage in ("build", "solve"):
             with (self.subTest(stage=stage),
                   mock.patch.object(cli, "build_transformation_pair_problem", return_value=problem,
@@ -1295,7 +1295,7 @@ class AdapterTest(unittest.TestCase):
         loader = mock.Mock(side_effect=lambda path: (object(), str(path)))
         anchor = mock.Mock(return_value=(object(), "original"))
         prover = mock.Mock(return_value=None)
-        problem = mock.Mock(observation_kind="bag", proof_method=None)
+        problem = mock.Mock(observation_kind="bag", proof_method=None, solver_row_bound=None)
         def build(before, after, bound, timeout, **kwargs):
             self.assertIsNone(kwargs["native_context_prover"]())
             if bound == 100:

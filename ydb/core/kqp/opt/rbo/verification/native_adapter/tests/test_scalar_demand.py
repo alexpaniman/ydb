@@ -497,6 +497,61 @@ class GlobalScalarTests(unittest.TestCase):
         probe = Scan(probe.id, "T", (ScanColumn("v", "p"),), predicate, None)
         return replace(s, plan=replace(s.plan, nodes=(lookup, probe, *tail)))
 
+    @classmethod
+    def filtered(cls, s, *excluded, unique=True):
+        gates = [Expr("not", (Expr("eq", (col("p"), Expr("literal", result_type="Int64", nullable=False, value=i))),))
+                 for i in excluded]
+        s = cls.same_table(s, gates[0] if len(gates) == 1 else Expr("and", tuple(gates)))
+        table, *rest = s.tables
+        if unique:
+            table = replace(table, unique_keys=(UniqueKey(("v",), False),))
+        return replace(s, tables=(table, *rest))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_two_lookup_rows_force_a_probe_if_only_one_key_is_excluded(self):
+        for inputs in (pair(), self.returned_pair()):
+            a, b = (self.filtered(s, 7) for s in inputs)
+            for left, right in ((a, b), (b, a)):
+                self.assertIsNone(verify.build_transformation_pair_problem(
+                    left, right, 10**18, observation_snapshot=left, structural_only=True))
+                for bound in (10**18, TableRowBounds(10**18, {"P": 0})):
+                    p = verify.build_transformation_pair_problem(left, right, bound, observation_snapshot=left)
+                    self.assertEqual(p.proof_method, "logical_guarded_congruence")
+                    self.assertEqual(p.solver_row_bound, 2)
+                    self.assertEqual(len(p.witness["T"]), 2)
+                    self.assertEqual([e.matched_guard_node for e in p.soundness_exclusions], ["checked"])
+                    self.assertEqual(verify.solve(p, SOLVER, bound, 5000).status, "VERIFIED_BOUNDED")
+                explicit = verify.build_transformation_pair_problem(
+                    left, right, 3, observation_snapshot=left, explicit_rows=True)
+                self.assertIsNone(explicit.solver_row_bound)
+                self.assertEqual(len(explicit.witness["T"]), 3)
+                self.assertEqual(verify.solve(explicit, SOLVER, 3, 5000).status, "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_two_unread_rows_still_exclude_a_proof(self):
+        for omitted, unique in (((7,), False), ((7, 8), True)):
+            left, right = (self.filtered(s, *omitted, unique=unique) for s in pair())
+            self.assertEqual(self.solve(left, right, 3, explicit=True).status, "UNKNOWN")
+            self.assertEqual(self.solve(left, right, 10**18).status, "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_cutoff_cannot_discharge_a_changed_result_or_a_wrapping_count(self):
+        a, b = (self.filtered(s, 7) for s in pair())
+        *prefix, test = b.plan.nodes
+        wrong = replace(test, predicate=replace(test.predicate, kind="lt"))
+        changed = replace(b, plan=replace(b.plan, nodes=(*prefix, wrong)))
+        p = verify.build_transformation_pair_problem(a, changed, 3, observation_snapshot=a)
+        self.assertIsNone(p.solver_row_bound)
+        self.assertEqual(verify.solve(p, SOLVER, 3, 5000).status, "COUNTEREXAMPLE")
+        with self.assertRaisesRegex(verify.VerificationError, "construction audit bound"):
+            verify.build_transformation_pair_problem(a, b, 2**64, observation_snapshot=a)
+
+    def test_cutoff_requires_the_exact_evaluated_guards(self):
+        a, b = (self.filtered(s, 7) for s in pair())
+        with mock.patch("rbo_verifier.logical_scalar.demanded_error", side_effect=lambda _, family, *args, **kw: family):
+            with self.assertRaisesRegex(verify.VerificationError, "guard obligations"):
+                verify.build_transformation_pair_problem(a, b, 3, observation_snapshot=a)
+
     @staticmethod
     def singleton(s):
         lookup, probe, *tail = s.plan.nodes

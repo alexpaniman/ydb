@@ -1907,8 +1907,35 @@ the larger set still includes it. Only the existence of a failure
 matters here. Successful result bags use the original filtered input.
 The [large-bound diagnostic](rbo_verifier/guard_probe.py) repeats the
 algebra at the requested bound, including capacity checks. A small SAT
-example establishes a reachable exclusion. An unsuccessful search at
-two rows cannot prove safety above two rows.
+example establishes a reachable exclusion. The diagnostic alone cannot
+establish safety above two rows.
+
+#### Two rows for an unread global scalar
+
+The [global scalar rule](rbo_verifier/global_scalar.py) can establish a
+cutoff for one remaining question. Can a checked lookup produce at least
+two rows without any probe having to read the scalar?
+
+1. Prove successful results, matching probe multiplicities and matching
+   lookup values at the requested bound. Check the original observation,
+   any sort and slice, and that COUNT cannot reach 2⁶⁴.
+2. Require a closed, deterministic lookup and probe made only of scans
+   without limits, the constant empty tuple, total maps and filters.
+   Given an unread failure, retain the two source occurrences behind two
+   lookup rows. The values may coincide. Keep the parameters and delete
+   all other rows. Both occurrences survive. The probe can lose rows,
+   but cannot gain a row or change a NULL operand into a present one.
+   Keys, dependencies and the supported input upper bounds still hold.
+3. [Evaluate](rbo_verifier/verify.py) at most two rows per table, preserving
+   smaller caps. Require exactly one matched exclusion per expected site
+   and no other exclusion. Only UNSAT proves that every failing count is
+   read. A reachable unread failure still leaves the verdict unknown.
+
+For example, a probe may skip a single primary key. Two lookup rows
+from the same table force at least one read. Dropping uniqueness or
+skipping two keys breaks this argument. The
+[controls](native_adapter/tests/test_scalar_demand.py) also change a
+predicate to check that ordinary result differences remain observable.
 
 The [lookup analysis](rbo_verifier/scalar_lookup.py) proposes sufficient
 restrictions from checked groups on both sides. A witness can identify

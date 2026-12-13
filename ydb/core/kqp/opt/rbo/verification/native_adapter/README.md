@@ -481,6 +481,11 @@ request above the row construction limit returns `UNSUPPORTED`.
 The default checker reports `solver_row_bound: 1` when it can justify
 [one-row SMT](../TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit)
 for an entire bag, including a supported physical DISTINCT and LIMIT.
+For a global scalar, `solver_row_bound: 2` means the verifier established
+result equality at the requested bound subject to one remaining check.
+It proved that [two input rows suffice](../TRUSTED_CORE.md#two-rows-for-an-unread-global-scalar)
+to expose a scalar cardinality error that could go unread. The verdict
+depends on the solver ruling out that possibility.
 For opaque calls, `equivalence_condition` can name the function results
 that still need comparison if the solver returns `UNKNOWN`.
 

@@ -146,9 +146,6 @@ def ordered_shape(snapshot: Snapshot) -> OrderedShape | None:
     return OrderedShape(node.table, order, limit)
 
 
-SINGLE_ROW_METHODS = frozenset({BagShape.method, OrderedShape.method})
-
-
 def single_row_shape(snapshot: Snapshot, *, allow_bag=True) -> BagShape | OrderedShape | None:
     if allow_bag and (shape := bag_shape(snapshot)) is not None:
         return shape

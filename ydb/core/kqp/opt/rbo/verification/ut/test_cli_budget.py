@@ -105,7 +105,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
             pair = names[id(before)] + names[id(after)]
             method = "logical_bag_congruence" if pair == "ab" else None
             return SimpleNamespace(pair=pair, observation_kind="bag", proof_method=method, semantic_mode=None,
-                                   abstract_udf=False)
+                                   abstract_udf=False, solver_row_bound=None)
 
         for last_link, endpoint in (("VERIFIED_BOUNDED", None), ("COUNTEREXAMPLE", "VERIFIED_BOUNDED"),
                                     ("COUNTEREXAMPLE", "UNKNOWN"), ("UNKNOWN", "COUNTEREXAMPLE")):
@@ -299,7 +299,8 @@ class ConstructionDeadlineTest(unittest.TestCase):
 
         with (
             mock.patch.object(cli, "load_snapshot"),
-            mock.patch.object(cli, "build_problem", return_value=SimpleNamespace(observation_kind=None, proof_method=None)),
+            mock.patch.object(cli, "build_problem", return_value=SimpleNamespace(
+                observation_kind=None, proof_method=None, solver_row_bound=None)),
             mock.patch.object(cli, "solve", side_effect=solve),
             redirect_stdout(io.StringIO()) as output,
         ):
