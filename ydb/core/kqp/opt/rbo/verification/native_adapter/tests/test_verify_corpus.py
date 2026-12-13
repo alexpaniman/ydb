@@ -76,6 +76,30 @@ class CorpusTest(unittest.TestCase):
         self.assertNotIn("results", result)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_bound_sweeps_preserve_individual_proofs_and_witness_sizes(self):
+        entries = [self.add("a-same", self.original, self.original),
+                   self.add("b-changed", self.changed, self.original)]
+        for bounds, mode in (([2, 10**18, 2], []), ([2, 0], ["--explicit-rows"])):
+            flags = ["--solver", SOLVER, "--row-bounds", *bounds, *mode]
+            code, result = invoke("verify-corpus", self.corpus, "--workers", 2, *flags)
+            self.assertEqual(code, 1)
+            self.assertEqual(result["row_bounds"], list(dict.fromkeys(bounds)))
+            self.assertEqual(result["counts_by_bound"]["2"], {"VERIFIED_BOUNDED": 1, "COUNTEREXAMPLE": 1})
+            self.assertEqual(len(result["results"]), len(entries))
+            for entry, row in zip(entries, result["results"]):
+                self.assertEqual(row["case_id"], entry["id"])
+                paths = {k: self.corpus / v["path"] for k, v in entry["inputs"].items()}
+                _, expected = invoke("verify", paths["before"], paths["after"],
+                                     "--observation", paths["observation"], *flags)
+                self.assertEqual(row["verdict"], expected)
+            if mode:
+                self.assertEqual(result["counts_by_bound"]["0"], {"VERIFIED_BOUNDED": 2})
+            else:
+                self.assertEqual(result["counts_by_bound"][str(10**18)], result["counts_by_bound"]["2"])
+                self.assertEqual(result["results"][0]["verdict"]["results"][0]["implied_by_row_bound"], 10**18)
+                self.assertEqual(result["results"][1]["verdict"]["results"][1]["witness_row_bound"], 1)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_materialized_results_match_fresh_commands_in_manifest_order(self):
         entries = [
             self.add("a", self.original, self.original, rule="Copy"),
