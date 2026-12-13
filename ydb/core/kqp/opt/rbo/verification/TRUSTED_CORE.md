@@ -371,6 +371,14 @@ split or partially evaluated DISTINCT reductions. The typed validation
 tests and `test_grouped_integer_distinct_reductions_ignore_nulls_and_only_their_own_duplicates`
 cover this boundary.
 
+When a gather selects a partial integer SUM, each selected payload may
+already have wrapped. [The final SUM](rbo_verifier/aggregate.py) can use
+the raw addend from either arm of a conditional. The difference is a
+multiple of 2⁶⁴, which vanishes when the final total wraps. Conditions,
+membership, NULL flags and DISTINCT tests still use the original values.
+[The concrete checks](ut/test_verify.py) include a selector that tests a
+wrapped value for zero, signed and unsigned overflow and a narrower modulus.
+
 The native adapter retains a totality obligation for integer Unwrap on a
 direct optional member. The storage interpreter checks the column named
 by the captured unary predicate. In `kqp_olap_compiler.cpp`, CompileExists

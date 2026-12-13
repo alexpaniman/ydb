@@ -7924,6 +7924,42 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                 }
                 self.assertEqual(_evaluate_ground_term(lifted, constants), expected)
 
+    def test_selected_partial_sums_keep_guards_and_wrap_only_the_total(self):
+        x, y = (smt.symbol(name, smt.INT) for name in ("x", "y"))
+        route, live = (smt.symbol(name, smt.BOOL) for name in ("route", "live"))
+        modulus = 1 << 64
+        for kind, lower in (("Int64", -(1 << 63)), ("Uint64", 0)):
+            a, b = (aggregate.wrap_sum(term, kind) for term in (x, y))
+            # The selector itself can inspect a wrapped partial. Congruence
+            # suffices for the payload, but not for this equality test.
+            zero = smt.eq(a, smt.ZERO)
+            selected = smt.ite(route, a, smt.ite(zero, b, smt.ONE))
+            value = Value(kind, smt.not_(live), selected)
+            self.assertEqual(aggregate.unwrap_sum(value), smt.ite(route, x, smt.ite(zero, y, smt.ONE)))
+            result = aggregate.reduce(
+                ir.AggregateTrait("k", "sum", "s", kind, True, False, False), "final",
+                (value, Value(kind, smt.FALSE, b)), (live, zero), integral_average=self.fail,
+            )
+            samples = (lower - 1, lower, 0, lower + modulus - 1, lower + modulus, modulus)
+            for first, second, left, present in product(samples, samples, (False, True), (False, True)):
+                inputs = {"x": first, "y": second, "route": left, "live": present}
+                extra = first % modulus == 0
+                chosen = first if left else (second if extra else 1)
+                total = (chosen if present else 0) + (second if extra else 0)
+                self.assertEqual(_evaluate_ground_term(result.is_null, inputs), not (present or extra))
+                self.assertEqual(_evaluate_ground_term(result.value, inputs), lower + (total - lower) % modulus)
+
+    def test_selected_sum_handles_deep_sharing_and_preserves_other_moduli(self):
+        raw = smt.symbol("partial", smt.INT)
+        route = smt.symbol("route", smt.BOOL)
+        small = smt.mod(raw, 1 << 32)
+        actual = aggregate.wrap_sum(raw, "Uint64")
+        expected = raw
+        for _ in range(1500):
+            actual = smt.ite(route, actual, small)
+            expected = smt.ite(route, expected, small)
+        self.assertEqual(aggregate.unwrap_sum(Value("Uint64", smt.FALSE, actual)), expected)
+
     def test_symbolic_aggregate_matches_independent_tiny_reference(self):
         cases = (
             ("count", "Int64"),
