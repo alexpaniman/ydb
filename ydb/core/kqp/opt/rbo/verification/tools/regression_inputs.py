@@ -55,6 +55,23 @@ def set_operation_examples(source):
     return table[:-1] + " WITH (Store = Column);", queries
 
 
+def decimal_range_examples(source, *, column_store):
+    """Expand literal comparisons and one symbolic comparison per operator."""
+    table, = [ddl for ddl in literals(source) if ddl.startswith("CREATE TABLE ")]
+    tests = re.findall(r'fixture\.Check\("([!=<>]+)", "([^"]+)",', source)
+    if (not table.startswith("CREATE TABLE `/Root/DecimalRanges`") or not table.endswith(");")
+            or not tests or len(tests) != source.count("fixture.Check(")):
+        raise ValueError("unexpected Decimal range fixture")
+    prefix = "PRAGMA YqlSelect = 'force';\n"
+    select = "SELECT Id FROM `/Root/DecimalRanges` WHERE K "
+    queries = [prefix + select + f'{op} Decimal("{value}", 10, 0);' for op, value in tests]
+    operators = dict.fromkeys(op for op, _ in tests)
+    queries.extend(prefix + "DECLARE $p AS Decimal(10,0);\n" + select + op + " $p;" for op in operators)
+    if column_store:
+        table = table[:-1] + " WITH (Store = Column);"
+    return table, queries
+
+
 def decimal_join_examples(source):
     """Generate the two hash-join pragma variants of the Decimal regression SQL."""
     tables = [block for block in literals(source) if block.startswith("CREATE TABLE ")]
@@ -121,6 +138,12 @@ def prepare(directory, suite="subqueries"):
             raise ValueError(f"no SQL fixtures for {suite}")
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if suite in ("decimal-ranges-row", "decimal-ranges-column"):
+        path = RBO / "kqp_rbo_decimal_ranges_ut.cpp"
+        table, examples = decimal_range_examples(path.read_text(), column_store=suite == "decimal-ranges-column")
+        add("DecimalRange", path, examples)
+        return finish([table])
 
     if suite == "decimal-joins":
         path = RBO / "kqp_rbo_decimal_join_ut.cpp"
@@ -242,6 +265,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "windows", "joins", "functions",
-                                            "grouped-distinct", "sets", "decimal-joins"), default="subqueries")
+                                            "grouped-distinct", "sets", "decimal-joins", "decimal-ranges-row",
+                                            "decimal-ranges-column"), default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

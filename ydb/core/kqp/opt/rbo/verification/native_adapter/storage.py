@@ -3,7 +3,7 @@
 import re
 
 from rbo_verifier.ir import Sort, _parse_expr, _total_probe_expression, expression_columns, plan_node_inputs
-from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds
+from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type
 from .archive import keys, require, uint, unhex
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
 
@@ -123,13 +123,34 @@ def _range_guard(reader, root):
     return guard.expression
 
 
-def column_range(reader, node, scan, table):
-    """Interpret the ComputeNode passed to the ColumnShard source builder."""
+def _decimal_range(reader, wrapper, union, dtype, binding):
+    """A single RangeFor over one non-optional, identically typed key."""
+    term, = wrapper(union, "RangeUnion", 1, 1)
+    op, operand, descriptor = wrapper(term, "RangeFor", 3, 3)
+    op = reader.atom(op)
+    operators = {"===": "eq", "==": "eq", "!=": "eq", "<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
+    require(op in operators and reader.descriptor(descriptor, require_annotation=True) == (dtype, False),
+            "unexpected Decimal range operator or descriptor")
+    require(unhex(reader.archive.expressions[operand]["content_hex"]) in {"Decimal", "Parameter"},
+            "expected Decimal range literal or parameter")
+    value = reader.scalar(operand, None, {})
+    require(value.signature == (dtype, False) and value.expression["kind"] in {"literal", "parameter"},
+            "Decimal range requires a literal or parameter of exactly the key type")
+    # ExpandRangeFor normalizes === to ordinary equality for Decimal.
+    # Its ordered ranges exclude NaN on either side. For !=, the
+    # expander includes the NaN point even when the operand is NaN.
+    comparison = {"kind": operators[op], "left": {"kind": "column", "column": binding}, "right": value.expression}
+    return {"kind": "not", "arg": comparison} if op == "!=" else comparison
+
+
+def computed_range(reader, node, scan, table):
+    """Interpret GetRanges() only where the physical source uses it."""
     fields = node["fields"]
     keys(fields, {"storage_type", "sort_direction", "table_identity", "columns", "has_range_info",
                   "range_key_columns_hex", "range_used_prefix_len", "range_point_prefix_len", "range_expected_max_ranges",
                   "range_main_table_hex", "range_point_prefixes"}, {"require_sorted_read"})
-    require(fields["storage_type"] == 2 and fields["has_range_info"] is True, "expected a ranged column read")
+    storage = uint(fields["storage_type"])
+    require(storage in (1, 2) and fields["has_range_info"] is True, "expected a ranged storage read")
     key = table.get("primary_key")
     used = uint(fields["range_used_prefix_len"])
     require(isinstance(key, list) and key and (used == 1 or used == len(key) and 2 <= used <= 32)
@@ -137,19 +158,24 @@ def column_range(reader, node, scan, table):
     catalog = {c["name"]: c for c in table["columns"]}
     require(len(catalog) == len(table["columns"]), "ambiguous catalog column")
     types = INTEGER_TYPES if used == 1 else INTEGER_TYPES | {"Date", "Datetime", "Timestamp"}
-    require(all(k in catalog and catalog[k]["type"] in types and catalog[k]["nullable"] is False for k in key),
+    decimal_key = len(key) == 1 and key[0] in catalog and is_decimal_type(catalog[key[0]]["type"])
+    require(all(k in catalog and (decimal_key or catalog[k]["type"] in types) and catalog[k]["nullable"] is False for k in key),
             "range key must have a supported required type")
     scan_columns = scan["columns"] + scan.get("predicate_columns", [])
     nodes = reader.archive.expressions
     roles = reader.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
-    require(roles["ranges"] is not None, "missing column range computation")
+    require(roles["ranges"] is not None, "missing range computation")
+    if storage == 1:
+        require(decimal_key and not table.get("derived_from") and roles["literal_range"] is None
+                and roles["limit"] is None and roles["olap_filter"] is None and fields["sort_direction"] == 0,
+                "unsupported computed row range or literal override")
 
     def wrapper(root, name, minimum, maximum):
         term = nodes[root]
         reader.safe(term)
         require(term["kind"] == "Callable" and unhex(term["content_hex"]) == name
                 and term["type"] is None and minimum <= len(term["children"]) <= maximum,
-                f"expected unannotated {name} in column range")
+                f"expected unannotated {name} in computed range")
         return term["children"]
 
     product, = wrapper(roles["ranges"], "RangeFinalize", 1, 1)
@@ -161,6 +187,8 @@ def column_range(reader, node, scan, table):
     column = catalog[key[0]]
     bindings = [c["output"] for c in scan_columns if c["source"] == key[0]]
     require(len(bindings) == 1, "range key has no unique storage binding")
+    if decimal_key:
+        return _decimal_range(reader, wrapper, union, column["type"], bindings[0])
     operators = {"===": "eq", "==": "eq", "<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
 
     def comparison(root):
