@@ -26,14 +26,15 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The rerun at `2f382db0368` reproduced every verdict from the four suites
-below, the 2,304 generated comparisons at both bounds and all 4,302 frozen
-v1 checks. It reproduced all 538 [grouped DISTINCT](#grouped-distinct)
-and 530 [set operations](#set-operations) verdicts. All 2,082
-[window](#window-rewrites) statuses and reasons matched. Some proof
-methods changed when COUNT acquired an explicit row interpretation.
-[Decimal joins](#decimal-joins) add a separate set of 41 queries.
-The earlier suite totals stay fixed.
+The standalone binary at `fe7fba3946e` reproduced all 886 frozen two-row
+JSON verdicts in 61 seconds with 18 workers. The executable ran outside
+the source tree with `PYTHONPATH` unset. The source command reproduced
+all 4,302 frozen v1 verdicts. It also matched the four suites below and
+2,304 generated comparisons at both bounds. All 2,082 [window](#window-rewrites), 538
+[grouped DISTINCT](#grouped-distinct), 530 [set operations](#set-operations)
+and 1,132 [Decimal join](#decimal-joins) verdicts matched the previous run.
+The [key range suites](#key-ranges) add 72 queries. They are tracked
+separately so the earlier denominators stay fixed.
 
 The [standalone program](README.md#check-a-captured-rule-change) built at
 `65e11987419` reproduced the JSON verdicts for all 886 frozen two-row
@@ -241,6 +242,37 @@ verdicts matched field by field, including the examples and witnesses.
 This covers 4,302 release records, 3,343 adjacent comparisons at two
 bounds and 2,304 generated pairs at two bounds. The extra assumption
 checks and mutation runs also matched.
+
+### Key ranges
+
+The [range workflow](offline/README.md#check-key-ranges) used the exporter
+from `c97c4be1473` for Decimal and `fe7fba3946e` for integers. The checks
+used Z3 4.16.0 and verifier `fe7fba3946e`, offline source SHA-256
+`acf0b69b950c7653bd52324d92600c8a6d099ba2b932ec94d0d56d9e3e546c2d`.
+All 72 queries reached new RBO. No adjacent captures were missing.
+Each proof count below holds at both two and 10¹⁸ rows per table.
+
+| Suite | Queries | Logical proofs | Later proofs before stage assignment | Initial to Final |
+|---|---:|---:|---:|---:|
+| Decimal row storage | 20 | 140 / 140 | 100 / 100 | 20 / 20 |
+| Decimal column storage | 20 | 140 / 140 | 100 / 100 | 20 / 20 |
+| Integer row storage | 32 | 224 / 224 | 160 / 160 | 32 / 32 |
+
+Of these 864 pairs, 76 logical and 72 later pairs had different archive
+bytes. The range rewrite occurs at event 8, after logical optimization.
+All 864 adjacent checks also
+passed with explicit two-row SMT. The packaged and source commands agreed
+on all 216 endpoint verdicts at 1, 2 and 10¹⁸ rows. Each endpoint proof
+used physical plan congruence. Disabling it and expanding two rows
+confirmed all 72 results.
+
+Changing only the executed `RangeFor` operator produced 40 Decimal
+counterexamples with the recorded SQL predicate intact. Pairing each
+integer Initial plan with a different Final interval produced 32
+counterexamples. These controls check that the verifier observes storage
+membership, including empty intervals and prefix reads. The checks use
+captured plans and symbolic data. See the [range argument](TRUSTED_CORE.md#row-and-column-key-ranges)
+for the compiler behavior they assume.
 
 ### Decimal joins
 
