@@ -484,10 +484,18 @@ with `witness_row_bound`, preserving the larger check's table caps. Each
 direct check has its own construction and solver deadlines. The JSON array
 follows the requested order.
 
-For a decoded counterexample, `witness_error_side` identifies the plan
-that fails when the solver established a success-versus-error difference.
-For example, `before` means the original plan fails and the rewritten plan
-succeeds on the saved rows. Other mismatches can omit this field.
+For a decoded counterexample, `witness_error_side` names the plan that
+fails. For example, `after` means all legal executions of the rewritten
+plan fail and all executions of the original succeed in the witness
+model. Both plans must admit an execution. For buffered results the
+label applies to the whole query. A single failed slot hides all rows.
+
+A missing label leaves the cause open. Successful results may differ,
+or a plan may both succeed and fail depending on the schedule. The
+verifier can also omit the label when computing the direction would
+require quantified or large model expressions, or when the direction
+could depend on an abstract function. See the
+[direction check](../TRUSTED_CORE.md#which-plan-failed).
 
 An `UNKNOWN` result can include `in_domain_proof_method`. This means the
 plans agree on every input within the bound where all model exclusions

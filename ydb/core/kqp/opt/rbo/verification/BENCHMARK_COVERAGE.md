@@ -26,10 +26,9 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-The standalone binary at `7ee59341a29` reproduced all 886 frozen two-row
+The standalone binary at `63ea0bf277f` reproduced all 886 frozen two-row
 JSON verdicts with 18 workers outside the source tree and `PYTHONPATH` unset.
-It took 92.8 seconds while other suites ran. The previous run at
-`96191f54d00` took 93.5 seconds under similar load. Of the 886
+It took 147.8 seconds alongside other suites. Of the 886
 comparisons, 878 proved, three gave counterexamples and five were unknown.
 The full 4,302-comparison replay gave 4,152 proofs, nine counterexample
 results and 141 unknowns.
@@ -40,9 +39,17 @@ filter pushdown and success afterward for TPC-DS Q6, Q14 result 2 and Q54.
 All 36 [previously unsupported
 physical comparisons](#physical-endpoint-results) now report checked conditions.
 Including the 3,343 comparisons in the four suites below at both bounds
-and 2,304 generated checks at two rows, all 13,292 statuses matched
-`96191f54d00`. Only four verdicts changed. Both bounds for Decorrelation
-68 events 7 and 14 now report a [weaker sufficient restriction](#diagnosing-scalar-cardinality-gaps).
+and 2,304 generated checks at two rows, all 13,292 JSON verdicts matched
+`7ee59341a29`. Both bounds for Decorrelation 68 events 7 and 14 retain
+the [weaker sufficient restriction](#diagnosing-scalar-cardinality-gaps)
+added in that revision.
+
+In a separate timing check, 18 workers each ran both standalone binaries
+on the same capture before taking the next one. We alternated which
+binary ran first. All 886 pairs matched. Median CPU time per comparison
+including the solver was 1.202 s at `7ee59341a29` and 1.205 s at
+`63ea0bf277f`. Total CPU time increased by 0.7% in this run.
+
 The same five
 [capture gaps](#offline-rule-coverage) remain. Compared with
 `5f154ae09a4`, the verifier added
@@ -59,7 +66,7 @@ all 207 with two explicit rows and all six restricted alternatives.
 The [additional physical endpoints](#additional-physical-endpoints)
 include cases where a captured join determines when a scalar must run.
 The offline verifier source SHA-256 for this replay was
-`eb0a42911973a6e90956619eed4cc343e0b4c8b3c76f0cb24ce2059b38217c0f`.
+`d1864646a7dcd0ade2aee17c7e350649405fb28f115eb8a2e2e576ff99bd25b3`.
 
 The separate [window suite](#window-rewrites) at `96191f54d00` retained 1,041 proofs at
 two rows and 1,031 at 10¹⁸. Using `--explicit-rows` at two rows raised
@@ -886,7 +893,7 @@ cannot identify which intermediate rewrite caused the difference.
 
 ### Additional physical endpoints
 
-The Initial-to-Final audit at `5448b2a426a` used the standalone verifier,
+The Initial-to-Final audit at `63ea0bf277f` used the standalone verifier,
 Z3 4.16.0 and two modeled tasks. These comparisons are separate from
 the frozen rule and benchmark counts. Each row bound ran independently.
 
@@ -897,8 +904,19 @@ the frozen rule and benchmark counts. Each row bound ran independently.
 | Four additional suites | 2 | 208 | 4 | 1 | 0 |
 | Four additional suites | 10¹⁸ | 198 | 4 | 11 | 0 |
 
+Compared with `7ee59341a29`, eight of 1,194 reports changed. The
+[error direction](TRUSTED_CORE.md#which-plan-failed) now reads
+`witness_error_side: after` for Decorrelation 66–69 at both bounds.
+The saved rows stayed identical. All 100 counterexamples at each bound
+now identify the failing side. To check this separately, we pinned
+each saved database in a fresh explicit two-row model and asked Z3
+about success and error on each side, leaving routing and legal choices
+free. All 800 answers agreed. Success was possible only before the
+rewrite and error only afterward. These checks use the same evaluator
+as the original comparison.
+
 The [explicit two-row audit](README.md#cross-check-a-structural-proof-with-z3)
-used the same archive digests and checked all 597 endpoints. With a
+at `5448b2a426a` used the same archive digests and checked all 597 endpoints. With a
 10-second solver budget, it confirmed 492 proofs and reproduced all
 100 counterexamples. No check needed a retry. There were no conflicting
 verdicts.

@@ -47,6 +47,36 @@ Preferred branches together must find exactly the same differences.
 Sufficient checks may fail on equivalent plans, so a failed check
 cannot justify a counterexample.
 
+### Which plan failed?
+
+`witness_error_side` describes a difference already established by
+the exact comparison. An asymmetric error branch can supply the
+direction directly. Otherwise [execution status](rbo_verifier/outcomes.py)
+computes two facts per side on the same input and routing. Is there
+a legal success? Is there a legal error? Each fact binds all local
+choices under the original enablement and range checks. For a buffered
+query, every slot needs an execution. All slots must admit success for
+the tuple to succeed, and any slot can supply a query error.
+
+The label `before` requires an error and no success on the left, and
+a success and no error on the right. The reverse gives `after`.
+This excludes empty execution sets and mixed success and failure.
+An empty result bag counts as success.
+
+[Model flags](rbo_verifier/smt.py) appear after `check-sat` only in
+the [witness request](rbo_verifier/verify.py). Z3 returns them alongside
+the input values in one `get-value` response. They add no assertions.
+The verifier skips both flags if their shared graph exceeds 16,384
+nodes or retains a quantifier. A function-independent mismatch can
+still change direction with the function interpretation, so that replay
+supplies no direction.
+
+The [observation tests](ut/test_observation.py) enumerate concrete
+execution sets. The [bundle tests](ut/test_verify.py) compare the
+factored status predicates with directly enumerated successful tuples
+and errors under symbolic guards. The [SMT tests](ut/test_smt.py)
+check that the formula through `check-sat` stays byte-identical.
+
 ### Cross-check a proof
 
 Use the [explicit row command](README.md#cross-check-a-structural-proof-with-z3)
