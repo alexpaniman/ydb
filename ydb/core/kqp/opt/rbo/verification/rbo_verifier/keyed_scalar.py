@@ -16,7 +16,7 @@ from .ir import (
     Aggregate, AggregateTrait, Expr, Filter, Join, Limit, OuterBind, Project, Projection, ScalarSubplan, Scan, Sort,
     SnapshotError, _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
-from .lateral_expansion import expand_lateral_joins, scalar_invocations
+from .lateral_expansion import expand_lateral_joins, parameter_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import _plain_projection, comparison_input, comparison_probe, unordered_inputs
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
@@ -191,7 +191,7 @@ def _correlated(validated, sub, bound):
             or any(validated.schemas[consumer.input][k].type not in INTEGER_TYPES for k in sub.dependencies)):
         return None
     implied_gate = _implied_gate(validated, nodes, sub, consumer)
-    invocation = scalar_invocations(validated, sub, consumer, nodes, fresh)
+    invocation = parameter_invocations(validated, sub, consumer, nodes, fresh)
     if invocation is None:
         return None
     params, domain, apply, match = invocation

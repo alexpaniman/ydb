@@ -14,7 +14,8 @@ from .logical_congruence import input_cardinality_bound, proven_observation
 from .shared_subtrees import order_independent_groups
 from .group_cardinality import singleton_numbered_group
 from .lateral_expansion import (
-    expand_lateral_joins, lateral_body, ordered_scalar_lookup, ordered_scalar_slice, restore_lateral_groups,
+    expand_lateral_joins, expand_ordered_lookup, lateral_body, ordered_scalar_lookup, parameter_invocations,
+    repeatable_ordered_slice, restore_lateral_groups,
 )
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names,
@@ -39,7 +40,7 @@ def subquery_observation(before, after, after_schemas, row_bound):
                                     schemas=(schemas, after_schemas), preserve_scan_order=False)
         if result is not None:
             return result
-    for form in singleton_scalar_lookups(before, row_bound):
+    for form in chain(singleton_scalar_lookups(before, row_bound), ordered_membership_lookups(before)):
         result = proven_observation(form.snapshot, after, before_evaluation=True, row_bound=row_bound,
                                     schemas=(form.schemas, after_schemas), preserve_scan_order=False)
         if result is not None:
@@ -1356,6 +1357,44 @@ def domain_exists_probes(validated, sub=None, *, inner_keys=False):
     yield _inlined_probe(validated, sub, candidate, fresh, drop_binding=isinstance(consumer, Filter) and attach.kind == "left")
 
 
+def ordered_membership_lookups(validated):
+    """A positive IN filter only needs an equal member in the selected slice."""
+    snapshot = validated.snapshot
+    plan = snapshot.plan
+    if snapshot.stage_graph or snapshot.semantic_mode or len(plan.subplans) != 1:
+        return
+    sub, = plan.subplans
+    if (not isinstance(sub, InSubplan) or not sub.bound_body or not sub.dependencies or len(sub.consumers) != 1
+            or sub.lookup.type != sub.output.type or sub.predicate is not None or sub.element is not None):
+        return
+    nodes = plan.node_map()
+    consumer = nodes[sub.consumers[0]]
+    if (not isinstance(consumer, Filter) or not bag_consumer(consumer)
+            or not bag_observed_nodes(validated, nodes).get(consumer.id)
+            or any(validated.schemas[consumer.input][k].type not in INTEGER_TYPES | STRING_TYPES for k in sub.dependencies)):
+        return
+    terms = list(_conjuncts(consumer.predicate))
+    binding = Expr("column", column=sub.binding)
+    if binding not in terms:
+        return
+    terms.remove(binding)
+    if any(sub.binding in expression_columns(t) for t in terms) or repeatable_ordered_slice(validated, sub, nodes) is None:
+        return
+    fresh = fresh_names(validated)
+    invocation = parameter_invocations(validated, sub, consumer, nodes, fresh)
+    if invocation is None:
+        return
+    # Parameter equality identifies the invocation even for NULL. The
+    # separate membership comparison must be TRUE, so NULL never matches.
+    params, domain, apply, match = invocation
+    member = JoinKey(sub.lookup.column, sub.output.column)
+    attach = Join(fresh("attach"), consumer.input, apply.id, "left_semi", (*match, member), _TRUE)
+    steps = (params, domain, apply, attach, replace(consumer, input=attach.id, predicate=_and(terms)))
+    expanded = expand_ordered_lookup(snapshot, nodes, steps)
+    if expanded is not None:
+        yield expanded
+
+
 def singleton_scalar_lookups(validated, row_bound):
     """Scalarize a row-valued lookup only after bounding its true rows per tuple."""
     snapshot = validated.snapshot
@@ -1376,8 +1415,8 @@ def singleton_scalar_lookups(validated, row_bound):
     current = nodes[sub.root]
     selection = None
     if isinstance(current, Limit):
-        selection = ordered_scalar_slice(validated, sub, nodes)
-        if selection is None:
+        selection = repeatable_ordered_slice(validated, sub, nodes)
+        if selection is None or selection.limit.count.value != 1:
             return
         sliced = ordered_scalar_lookup(validated, sub, consumer, selection)
         if sliced is not None:
