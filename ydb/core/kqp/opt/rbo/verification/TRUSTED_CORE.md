@@ -697,6 +697,17 @@ order-sensitive reduction. A logical RANK counts strictly preceding
 occurrences and is independent of the order among peers. A ROW_NUMBER
 in the same window can distinguish them.
 
+Two DISTINCTs can still preserve a shared visit order. Consider
+Aggregation 10 and 62 at event 8. Give both AVG arguments the same
+three values, 1, 5 and 2⁵³, in one group. Suppose each DISTINCT emits
+groups on first visit and each AVG uses one sequential fold. With one
+shared scan the two means must agree. With two separate scans one
+can visit 1, 5, 2⁵³ and the other 1, 2⁵³, 5. Rounding each addition to
+binary64 gives means 3002399751580332.5 and 3002399751580332.0.
+The captures leave the available orders open. The
+[regression test](ut/test_logical_congruence.py) checks that the proof
+declines this split in both directions, with and without a grouping key.
+
 For a [split aggregate](#logical-aggregates-split-across-union-all),
 inspect the input port on each path to the unordered union.
 [The port check](rbo_verifier/split_aggregate.py) follows direct
