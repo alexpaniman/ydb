@@ -235,7 +235,12 @@ class EndpointProbeTest(unittest.TestCase):
         self.assertIsNone(endpoint_probe.explain(((left, other),), BOUND))
 
     def test_decimal_accumulator_limit_rechecks_the_pair_only_in_proof_mode(self):
-        pair = tuple(aggregate_stage_snapshot("sum", False, staged, input_type="Decimal(34,0)")
+        for function in ("sum", "avg"):
+            with self.subTest(function=function):
+                self._check_decimal_accumulator_limit(function)
+
+    def _check_decimal_accumulator_limit(self, function):
+        pair = tuple(aggregate_stage_snapshot(function, False, staged, input_type="Decimal(34,0)")
                      for staged in (False, True))
 
         def check(rows, *flags):

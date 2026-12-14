@@ -7,7 +7,8 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, decimal_prob
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection, Scan,
+    Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, Limit, NativeContextBoundary,
+    Plan, Project, Projection, Scan,
     ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType, BINARY64_SEMANTIC_MODE,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import input_cardinality_bound
@@ -210,27 +211,35 @@ class SharedSubtreeTests(unittest.TestCase):
         self.assertProof(before, after, False, 12)
         self.assertKernel(before, after, "VERIFIED_BOUNDED")
 
-    def test_computed_decimal_sum_rechecks_the_proposed_group_size(self):
+    def test_computed_decimal_reductions_recheck_independent_row_and_value_limits(self):
         dtype = "Decimal(34,2)"
         t = table("t", ("x", dtype, True))
 
-        def branch(prefix, op="add"):
+        def branch(prefix, trait, op="add"):
             source = scan(t, prefix + "read", "")
             twice = Expr(op, (column("x"), column("x")), result_type=dtype, nullable=True)
             project = Project(prefix + "twice", source.id, (Projection("v", twice),), False)
-            trait = AggregateTrait("v", "sum", "s", "Decimal(35,2)", True, False, False)
-            total = Aggregate(prefix + "sum", project.id, (), (trait,), "undefined", False)
+            total = Aggregate(prefix + "total", project.id, (), (trait,), "undefined", False)
             return source, project, total
 
-        shared = snapshot((t,), *branch(""), union("sum", "sum", "s", "s"))
-        for op in ("add", "sub"):
-            copied = snapshot((t,), *branch(""), *branch("copy.", op), union("sum", "copy.sum", "s", "s"))
-            report = decimal_probe.explain(shared, copied, shared, 12, 5000, "unused")
-            if op == "sub":
-                self.assertIsNone(report)
-            else:
-                self.assertEqual(report["status"], "UNKNOWN")
-                self.assertEqual(report["restricted_proofs"]["uniform_rows"]["row_bound"], 11)
+        state = AverageStateType("Decimal(35,2)", "Uint64", True)
+        for trait, bound in ((AggregateTrait("v", "sum", "s", state.sum_type, True, False, False), 12),
+                             (AggregateTrait("v", "avg", "s", dtype, True, False, False, state), 10**18)):
+            shared = snapshot((t,), *branch("", trait), union("total", "total", "s", "s"))
+
+            def explain(op, boundaries=()):
+                copied = snapshot((t,), *branch("", trait), *branch("copy.", trait, op),
+                                  union("total", "copy.total", "s", "s"))
+                return decimal_probe.explain(shared, copied, shared, bound, 5000, "unused", boundaries=boundaries)
+
+            report = explain("add")
+            self.assertEqual(report["status"], "UNKNOWN")
+            proofs = report["restricted_proofs"]
+            self.assertEqual(proofs["uniform_rows"]["replay_bounds"], ["--rows=11"])
+            self.assertEqual(proofs["decimal_abs_sums"]["replay_bounds"], [
+                f"--rows={bound}", f"--max-decimal-abs-sum=t.x={(10**35 - 1) // 2}"])
+            self.assertIsNone(explain("sub"))
+            self.assertIsNone(explain("add", (NativeContextBoundary(shared, "unresolved carrier"),)))
 
     def test_retained_scalar_check_before_sum_of_copied_join(self):
         source = table("t", ("k", "Uint64", False), ("x", "Decimal(34,2)", True))

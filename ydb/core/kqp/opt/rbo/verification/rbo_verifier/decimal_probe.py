@@ -1,4 +1,4 @@
-"""Find sufficient input bounds for comparisons with Decimal sums.
+"""Find sufficient input bounds for comparisons with Decimal SUM and AVG.
 
 The estimates here only propose inputs for the existing proof checker.
 Every reported result must prove the original pair at its stated limits.
@@ -15,6 +15,14 @@ from .restricted_proof import prove_restricted_pair, restricted_report
 from .scalar_lookup import propose_dependencies
 
 
+def _accumulator(trait):
+    if trait.function == "avg" and trait.state is not None and trait.state.kind == "decimal":
+        return decimal.parse_type(trait.state.sum_type)
+    if trait.function == "sum":
+        return decimal.parse_type(trait.output_type)
+    return None
+
+
 def _sum_inputs(snapshot):
     """Find stored amounts, and a group-size candidate even for computed amounts."""
     plan = snapshot.plan
@@ -27,17 +35,26 @@ def _sum_inputs(snapshot):
         if not isinstance(group, Aggregate):
             continue
         for trait in group.aggregates:
-            target = decimal.parse_type(trait.output_type)
-            if trait.function != "sum" or target is None:
+            target = _accumulator(trait)
+            if target is None:
                 continue
             argument = decimal.parse_type(schemas[group.input][trait.input].type)
             if argument is not None:
                 # All proper subtotals fit if a group has this many rows.
                 sizes.append((10**target.precision - 1) // (10**argument.precision - 1) + 1)
+            if trait.function == "avg":
+                sizes.append((1 << 64) - 1)
+            copies = 1
             name, node = trait.input, nodes[group.input]
             while not isinstance(node, Scan):
                 if isinstance(node, Project):
                     alias = next((c.expression for c in node.columns if c.output == name), None)
+                    # The magnitude budget for a + a is twice that of a.
+                    # The projection's own precision can still give a better
+                    # row limit, so retain the group-size candidate above.
+                    if alias is not None and alias.kind == "add" and alias.args[0] == alias.args[1]:
+                        copies *= 2
+                        alias = alias.args[0]
                     if alias is None or alias.kind != "column":
                         break
                     name = alias.column
@@ -55,11 +72,15 @@ def _sum_inputs(snapshot):
                 continue
             source = decimal.parse_type(table.column_map()[field].type)
             if source and source.scale == target.scale:
-                amounts[table.name, field] = (10**source.precision - 1, 10**target.precision - 1)
+                key = table.name, field
+                maximum = (10**target.precision - 1) // copies
+                if key in amounts:
+                    maximum = min(maximum, amounts[key][1])
+                amounts[key] = (10**source.precision - 1, maximum)
     return amounts, min(sizes, default=2)
 
 
-def explain(before, after, observation, bound, timeout_ms, solver):
+def explain(before, after, observation, bound, timeout_ms, solver, *, boundaries=()):
     """Retry a row-budget failure with a few bounded structural checks."""
     if before.stage_graph is not None or after.stage_graph is not None:
         return None
@@ -72,7 +93,8 @@ def explain(before, after, observation, bound, timeout_ms, solver):
     def prove(candidate):
         if candidate in rejected:
             return None
-        proof = prove_restricted_pair(before, after, observation, candidate, timeout_ms, solver)
+        proof = prove_restricted_pair(before, after, observation, candidate, timeout_ms, solver,
+                                      boundaries=boundaries)
         if proof is None:
             rejected.append(candidate)
         return proof
@@ -80,7 +102,7 @@ def explain(before, after, observation, bound, timeout_ms, solver):
     return restricted_sums(before, bound, prove) or restricted_sums(after, bound, prove)
 
 
-def _row_limit_only(bound, limits, group_size, prove):
+def _row_limit_only(bound, limits, group_size, prove, label):
     """Try a product with a UNION ALL arm and a direct group of computed values."""
     # For unit coefficients a product of n rows per side and a further
     # n rows can fit if n*n + n < 10**35. This is only a candidate.
@@ -91,36 +113,41 @@ def _row_limit_only(bound, limits, group_size, prove):
             continue
         proof = prove(replace(limits, default=size))
         if proof:
-            reason = "comparison involving Decimal SUM proved only at a smaller row bound"
+            reason = f"comparison involving {label} proved only at a smaller row bound"
             return restricted_report(bound, reason, {"uniform_rows": proof})
     return None
 
 
 def restricted_sums(before, bound, prove):
     """Use one plan to generate candidates. Prove the full comparison for each."""
-    if not any(t.function == "sum" and decimal.parse_type(t.output_type)
-               for n in before.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates):
+    functions = {t.function for n in before.plan.nodes if isinstance(n, Aggregate)
+                 for t in n.aggregates if _accumulator(t)}
+    if not functions:
         return None
+    label = "Decimal " + " and ".join(sorted(f.upper() for f in functions))
     limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
     amounts, group_size = _sum_inputs(before)
     names = sorted({table for table, _ in amounts})
     # Keep search linear in the number of source tables and independent
     # of the requested row count. Never suggest an empty input domain.
     if not names:
-        return _row_limit_only(bound, limits, group_size, prove)
+        return _row_limit_only(bound, limits, group_size, prove, label)
     if len(names) > 8 or limits.default < 2:
         return None
 
+    joined = any(isinstance(n, Join) for n in before.plan.nodes)
+
     def absolute_sums(domain, divisor, selected):
         caps = dict(domain.decimal_abs_sums)
+        repeats = domain.default if joined else 1
         for key, (_, maximum) in amounts.items():
             if key[0] in selected:
-                proposed = maximum // (domain.default * divisor)
+                proposed = maximum // (repeats * divisor)
                 if proposed:
                     caps[key] = min(proposed, caps.get(key, proposed))
         return replace(domain, decimal_abs_sums=caps)
 
-    # Start with one copy per row of another table. Leave extra room
+    # Allow one copy per row of a joined table. Leave extra room
     # for combined subtotals if that estimate does not suffice.
     def find_domain(domain):
         for divisor in (1, 4):
@@ -133,11 +160,10 @@ def restricted_sums(before, bound, prove):
     found = find_domain(domain)
     if not found:
         domain = propose_dependencies(before, limits)
-        if domain.dependencies == limits.dependencies or prove(domain):
-            return None
-        found = find_domain(domain)
+        if domain.dependencies != limits.dependencies and not prove(domain):
+            found = find_domain(domain)
         if not found:
-            return None
+            return _row_limit_only(bound, limits, group_size, prove, label)
     divisor, proof = found
 
     # Drop unnecessary tables from the absolute-sum premise. Always
@@ -157,7 +183,11 @@ def restricted_sums(before, bound, prove):
     # Recheck each candidate, since extra terms or groups can invalidate it.
     capacity = min(maximum // (divisor * magnitude) for (table, _), (magnitude, maximum) in amounts.items()
                    if table in selected)
-    for uniform in dict.fromkeys((capacity + 1, capacity, isqrt(capacity + 1), isqrt(capacity))):
+    # A nested SUM has a wide input type even when the contributing
+    # source amounts are small. Try the largest candidate first so an
+    # easy two-row proof cannot hide a much stronger bound.
+    candidates = {group_size, capacity + 1, capacity, isqrt(capacity + 1), isqrt(capacity)}
+    for uniform in sorted(candidates, reverse=True):
         if 0 < uniform < domain.default:
             smaller = prove(replace(domain, default=uniform))
             if smaller:
@@ -174,7 +204,7 @@ def restricted_sums(before, bound, prove):
                 proofs["table_rows"] = capped
                 break
 
-    reason = "cannot prove order independence of Decimal SUM at the requested input bounds"
+    reason = f"cannot prove order independence of {label} at the requested input bounds"
     if domain.dependencies != limits.dependencies:
         reason += " or bound scalar lookup cardinality without an additional functional dependency"
     return restricted_report(bound, reason, proofs)
