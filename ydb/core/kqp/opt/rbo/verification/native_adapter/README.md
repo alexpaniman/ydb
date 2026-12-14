@@ -1373,6 +1373,14 @@ infinity in one order of addition and stay finite in another. If a
 filter or an absolute value guarantees one sign per group, the verifier
 can prove order independence even when a subtotal overflows.
 
+Decimal AVG uses the same widened accumulator. If only the last addition
+can overflow, it produces the same sum in every order. The verifier
+then divides that sum by the count, provided the count cannot wrap.
+For example, unrestricted `Decimal(35,2)` values are safe through two
+rows and `Decimal(34,2)` values through eleven. With three full-precision
+inputs, cancellation before the last addition can avoid overflow in
+one order while another reaches infinity. See the [generated checks](../BENCHMARK_COVERAGE.md#decimal-averages-at-the-precision-limit).
+
 When a logical pair or physical endpoint exceeds the explicit row budget
 or the Decimal accumulator bound, the ordinary check with `--solver`
 can return `UNKNOWN` with `restricted_proofs`. Each entry is a separate
