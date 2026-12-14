@@ -1,12 +1,12 @@
 # YDB optimizer failures on `main`
 
-[`d1f2ce9dd656`](https://github.com/ydb-platform/ydb/commit/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51) · `EnableNewRBO=false / true` · fallback off · YQL `202603` · fresh database per case
+[`d1f2ce9dd656`](https://github.com/ydb-platform/ydb/commit/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51) - `EnableNewRBO=false / true` - fallback off - YQL `202603` - fresh database per case
 
-## TPC-DS · empty sales tables
+## TPC-DS with empty sales tables
 
-[Schema](https://github.com/ydb-platform/ydb/blob/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51/ydb/core/kqp/ut/rbo/data/schema/tpcds.sql) · `WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=16)`
+[Schema](https://github.com/ydb-platform/ydb/blob/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51/ydb/core/kqp/ut/rbo/data/schema/tpcds.sql) - `WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=16)`
 
-`PRAGMA TablePathPrefix = '/Root/test/ds';` · Q14 spilling on · 5/5 runs per query
+`PRAGMA TablePathPrefix = '/Root/test/ds';` - Q14 spilling on - 5/5 runs per query
 
 ```sql
 -- Q6
@@ -31,9 +31,9 @@ VALUES (1l, "d1"u, 1999l, 3l, 1l), (2l, "d2"u, 1999l, 3l, 2l);
 
 | SQL | Legacy | New RBO | Expected (legacy timing) |
 | --- | --- | --- | --- |
-| [Q6](https://github.com/ydb-platform/ydb/blob/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51/ydb/core/kqp/ut/rbo/data/yql-tpcds/q6.yql) | 0 rows | `PRECONDITION_FAILED` · scalar cardinality | 0 rows |
-| [Q14](https://github.com/ydb-platform/ydb/blob/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51/ydb/core/kqp/ut/rbo/data/yql-tpcds/q14.yql) | 1 row with six `NULL`s, then 0 rows | `PRECONDITION_FAILED` · scalar cardinality (statement 2) | 1 row with six `NULL`s, then 0 rows |
-| [Q54](https://github.com/ydb-platform/ydb/blob/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51/ydb/core/kqp/ut/rbo/data/yql-tpcds/q54.yql) | 0 rows | `PRECONDITION_FAILED` · scalar cardinality | 0 rows |
+| [Q6](https://github.com/ydb-platform/ydb/blob/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51/ydb/core/kqp/ut/rbo/data/yql-tpcds/q6.yql) | 0 rows | `PRECONDITION_FAILED` (multiple scalar rows) | 0 rows |
+| [Q14](https://github.com/ydb-platform/ydb/blob/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51/ydb/core/kqp/ut/rbo/data/yql-tpcds/q14.yql) | 1 row with six `NULL`s, then 0 rows | `PRECONDITION_FAILED` (multiple scalar rows in statement 2) | 1 row with six `NULL`s, then 0 rows |
+| [Q54](https://github.com/ydb-platform/ydb/blob/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51/ydb/core/kqp/ut/rbo/data/yql-tpcds/q54.yql) | 0 rows | `PRECONDITION_FAILED` (multiple scalar rows) | 0 rows |
 
 ## Scalar subquery with no outer rows
 
@@ -59,7 +59,7 @@ FROM outer_rows AS a;
 
 | Legacy | New RBO | Expected (legacy timing) |
 | --- | --- | --- |
-| 0 rows | `PRECONDITION_FAILED` · scalar cardinality | 0 rows |
+| 0 rows | `PRECONDITION_FAILED` (multiple scalar rows) | 0 rows |
 
 ## `ROLLUP` counts one distinct value twice
 
@@ -122,7 +122,7 @@ GROUP BY l.K;
 
 | Legacy | New RBO | Expected |
 | --- | --- | --- |
-| `(NULL, 32)` | `(NULL, 7) × 2`, `(NULL, 9) × 2` | `(NULL, 32)` |
+| `(NULL, 32)` | `(NULL, 7)`, `(NULL, 7)`, `(NULL, 9)`, `(NULL, 9)` | `(NULL, 32)` |
 
 ## Equal Decimal keys with different scales
 
@@ -172,7 +172,7 @@ WHERE NOT EXISTS (SELECT 1 FROM `/Root/DecimalDomainHigh` AS r WHERE r.K = l.K);
 | `EXISTS` | `(1, 1)` | 0 rows | `(1, 1)` |
 | `NOT EXISTS` | 0 rows | `(1, 1)` | 0 rows |
 
-## `ORDER BY … LIMIT 1` evaluates a discarded NULL
+## `ORDER BY ... LIMIT 1` evaluates a discarded NULL
 
 <details>
 <summary>Schema and SQL</summary>
@@ -217,7 +217,7 @@ WHERE r.id > 0 ORDER BY l.id;
 
 | Legacy | New RBO | Expected |
 | --- | --- | --- |
-| `(1, 2)` · `b Optional<Int64>` | `(1, 2)` · `b Int64` | `(1, 2)` · `b Optional<Int64>` |
+| `(1, 2)`, `b Optional<Int64>` | `(1, 2)`, `b Int64` | `(1, 2)`, `b Optional<Int64>` |
 
 ## `HAVING TRUE` fails during preparation
 
@@ -422,15 +422,15 @@ SELECT (SELECT DISTINCT a.fp FROM inputs AS a) AS scalar_value;
 
 | Query | Legacy | New RBO | Expected |
 | --- | --- | --- | --- |
-| `DISTINCT` | `(+0)`, `(−0)` | `(0)` | `(0)` |
-| Scalar `DISTINCT` | `PRECONDITION_FAILED` · scalar cardinality | `(0)` | `(0)` |
+| `DISTINCT` | `(+0)`, `(-0)` | `(0)` | `(0)` |
+| Scalar `DISTINCT` | `PRECONDITION_FAILED` (multiple scalar rows) | `(0)` | `(0)` |
 
 ## Nonzero sample deviation on four identical integers
 
 <details>
 <summary>Schema and SQL</summary>
 
-`libmath_udf.so` · `DefaultEnableShuffleElimination=true`
+`libmath_udf.so` - `DefaultEnableShuffleElimination=true`
 
 ```sql
 CREATE TABLE samples (
