@@ -260,27 +260,51 @@ class RowCardinality:
     def checked_demand(self, rows, columns):
         """Bound the prefix needed to observe each distinct checked input."""
         maximum = self.product_bound(rows)
-        factors = {self.text_scan_factors.get(rows.columns[name]) for name in columns}
-        if len(factors) != 1:
+        arguments = {rows.columns[name] for name in columns}
+        origins = {self.text_scan_factors.get(v) for v in arguments}
+        if (maximum <= 1 or not self.before_evaluation or not origins or not origins <= rows.factors
+                or not rows.factors <= self.factor_bounds.keys()):
             return maximum
-        factor, = factors
-        if factor not in rows.factors or any(f not in self.factor_bounds for f in rows.factors):
+
+        # Pick an arbitrary eligible tuple of source row occurrences.
+        # Every combination that agrees on its origins repeats the same
+        # arguments, even if other scans multiply that combination.
+        choices = prod(self.factor_bounds[f] for f in origins)
+        copies = prod(self.factor_bounds[f] for f in rows.factors - origins)
+        maximum = min(maximum, max(0, choices - 1) * copies + 1)
+        if maximum <= 1 or not rows.predicates:
             return maximum
-        # Fix any eligible source row carrying *all* arguments. Every copy
-        # in the join has the same value and failure. To miss this value a
-        # selector must fill its entire output with rows from other sources.
-        # Shrink this scan occurrence only, including in a self join.
+        if len(rows.factors) > 64:
+            # Keep the single-scan estimate beyond the join analysis budget.
+            if len(origins) == 1:
+                origin, = origins
+                maximum = min(maximum, self._other_rows(rows, origin, copies) + 1)
+            return maximum
+
+        _, fixed = self.joined_row_facts(rows, (), infer_constants=True)
+        if arguments <= fixed:
+            return 1
+
+        # A single occurrence can also determine arguments in other scans
+        # through equalities and unique lookups. Only use facts that hold
+        # before choosing any row of a fanout.
+        for factor in rows.factors:
+            copies, fixed = self.joined_row_facts(rows, (), fixed_factor=factor, infer_constants=True)
+            if arguments <= fixed:
+                maximum = min(maximum, self._other_rows(rows, factor, copies) + 1)
+                if maximum <= 1:
+                    break
+        return maximum
+
+    def _other_rows(self, rows, factor, copies):
+        """Bound joined rows excluding one eligible row of this occurrence."""
         eligible = self.eligible_factor_rows(factor, rows.predicates)
-        if len(rows.factors) > 1 and rows.predicates:
+        if len(rows.factors) > 1:
             eligible = min(eligible, self.joined_row_bound(rows, count_factor=factor))
         remaining = {**self.factor_bounds, factor: max(0, eligible - 1)}
-        others = min(rows.max_rows, prod(remaining[f] for f in rows.factors))
-        others = _product_row_bound(replace(rows, max_rows=others), self.unique_keys, self.owners,
-                                    self.conditions.equalities, remaining)
-        if others and len(rows.factors) > 1 and rows.predicates:
-            copies = self.joined_row_bound(rows, fixed_factor=factor)
-            others = min(others, remaining[factor] * copies)
-        return min(maximum, others + 1)
+        others = min(rows.max_rows, remaining[factor] * copies)
+        return _product_row_bound(replace(rows, max_rows=others), self.unique_keys, self.owners,
+                                  self.conditions.equalities, remaining)
 
     def distinct_nonnull_bound(self, source, keys, value):
         """Bound distinct arguments before a join can duplicate their source rows."""

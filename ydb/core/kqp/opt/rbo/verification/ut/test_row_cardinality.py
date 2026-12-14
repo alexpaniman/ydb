@@ -79,6 +79,35 @@ class RowCardinalityTest(unittest.TestCase):
                     self.assertIsNotNone(maximum)
                     self.assertGreaterEqual(maximum, observed)
 
+    def test_checked_prefix_covers_every_name_in_small_join_bags(self):
+        bags = small_bags()
+        columns = (Column("k", "Int32", True), Column("v", "String", True))
+        left, right = (Scan(table, table, (ScanColumn("k", key), ScanColumn("v", value)), None, None)
+                       for table, key, value in (("t", "a", "b"), ("u", "c", "d")))
+        fanout = Scan("f", "f", (ScanColumn("k", "e"),), None, None)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        root = Join("copies", "pairs", fanout.id, "cross", (), truth)
+        for equal_nulls, nulls_distinct in product((False, True), (False, True, None)):
+            unique = () if nulls_distinct is None else (UniqueKey(("k",), nulls_distinct),)
+            tables = (Table("t", columns, ()), Table("u", columns, unique), Table("f", columns, ()))
+            pairs = Join("pairs", left.id, right.id, "inner", (JoinKey("a", "c", equal_nulls),), truth)
+            plan = Plan((left, right, pairs, fanout, root), root.id, ("b", "d"), ())
+            snapshot = Snapshot(tables, plan)
+            bound = input_cardinality_bound(snapshot, root.id, 2, ValidatedPlan(snapshot).schemas,
+                                            checked_columns=plan.output)
+            worst = 0
+            for lhs, rhs in product(bags, repeat=2):
+                if unique and multiplicity(k for k, _ in rhs if k is not None or not nulls_distinct) > 1:
+                    continue
+                names = Counter((b, d) for (a, b), (c, d) in product(lhs, rhs)
+                                if a == c and (a is not None or equal_nulls))
+                if names:
+                    # The rarest name may appear last. Each joined pair
+                    # can have two copies from the independent third scan.
+                    worst = max(worst, 2 * (sum(names.values()) - min(names.values())) + 1)
+            with self.subTest(equal_nulls=equal_nulls, nulls_distinct=nulls_distinct):
+                self.assertEqual(bound, worst)
+
     def test_groups_per_partial_key_require_all_remaining_fields_fixed(self):
         columns = (Column("k", "Int32", True), Column("v", "Int32", True))
         left = Scan("left", "t", (ScanColumn("k", "a"), ScanColumn("v", "b")), None, None)
