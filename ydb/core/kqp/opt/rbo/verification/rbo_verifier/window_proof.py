@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from . import decimal
-from .aggregate_stability import bounded_average_sums
+from .aggregate_stability import bounded_average_sums, stable_decimal_sum
 from .bounds import (
     RowBound, column_decimal_abs_sum, column_integer_range, distinct_group_bound, rows_with_fixed_columns, table_rows,
 )
@@ -74,13 +74,13 @@ def _check_reduction(name, argument, signature, partition):
     fixed = decimal.parse_type(dtype)
     if fixed is not None and name in {"sum", "avg"}:
         # Same widened accumulator and AVG finalizer as in window.py.
-        # Check all finite partial sums under any reduction order.
-        maximum = (10**fixed.precision - 1) * bound
+        magnitude = 10**fixed.precision - 1
+        maximum = magnitude * bound
         if argument[0] == "stored" and partition.table.derived_from is None:
             cap = column_decimal_abs_sum(partition.domain, partition.table, argument[1])
             if cap is not None:
                 maximum = min(maximum, cap)
-        if maximum >= 10**decimal.MAX_PRECISION:
+        if not stable_decimal_sum(bound, maximum, magnitude):
             raise ValueError("whole-partition Decimal reduction may overflow the accumulator")
         return
     if dtype == "Interval" and name == "sum" and argument[:2] == ("literal", "Interval"):

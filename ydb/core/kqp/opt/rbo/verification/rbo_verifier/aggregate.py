@@ -464,7 +464,7 @@ def decimal_average_value(
 
     assert trait.state is not None and trait.state.kind == "decimal"
     partial = None
-    guarded_sums: list[tuple[smt.Term, smt.Term]] = []
+    contributions: list[tuple[smt.Term, Value]] = []
     count_terms: list[smt.Term] = []
     finite_abs_bound = 0
     count_bound = 0
@@ -482,19 +482,34 @@ def decimal_average_value(
                     "intermediate Decimal state"
                 )
             partial = state
-            guarded_sums.append((guard, state.sum))
+            contributions.append((guard, Value(
+                state.sum_type, smt.FALSE, state.sum, decimal_finite_abs_bound=state.finite_abs_bound,
+            )))
             finite_abs_bound += state.finite_abs_bound
             count_bound += state.count_bound
             count_terms.append(smt.ite(guard, state.count, smt.ZERO))
         else:
-            guarded_sums.append((guard, value.value))
+            contributions.append((guard, value))
             finite_abs_bound += decimal_finite_abs_bound(value)
             count_bound += 1
             count_terms.append(smt.ite(guard, smt.ONE, smt.ZERO))
-    if partial is not None and len(guarded_sums) == 1 and trait.state.count_type == "Uint64":
-        return _finish_single_decimal_partial(trait, guarded_sums[0][0], partial)
+    if partial is not None and len(contributions) == 1 and trait.state.count_type == "Uint64":
+        return _finish_single_decimal_partial(trait, contributions[0][0], partial)
+    if finite_abs_bound >= decimal.INF:
+        # SUM proves every proper subtotal fits and materializes the last
+        # addition, including saturation. A following phase receives the
+        # actual sum (possibly infinite) and count, never a recipe that
+        # recomputes an unsaturated total from these inputs.
+        total = decimal_sum(tuple(contributions), trait.state.sum_type, False, "Decimal avg sum")
+        bound = decimal_finite_abs_bound(total)
+        _check_decimal_average_bounds(bound, trait.state.sum_type, count_bound, "Decimal avg")
+        state = DecimalAverageState(trait.state.sum_type, total.value, smt.add(*count_terms), bound, count_bound)
+        return _decimal_average_result(
+            state, count_type=trait.state.count_type, output_type=trait.output_type,
+            output_nullable=trait.output_nullable, carry_state=phase == "intermediate", guard=smt.TRUE,
+        )
     return finish_decimal_average(
-        tuple(guarded_sums),
+        tuple((guard, value.value) for guard, value in contributions),
         tuple(count_terms),
         sum_type=trait.state.sum_type,
         count_type=trait.state.count_type,
