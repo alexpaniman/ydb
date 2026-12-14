@@ -51,6 +51,28 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+Counting by query, all captured stages prove for 156 of the 160
+benchmarks at two rows and 144 at 10¹⁸. The three queries with
+counterexamples also have open stages. Q17 is the only other query
+with an open stage at two rows. These counts describe the individual
+rewrites. The [physical endpoint check](#physical-endpoint-results)
+compares the Initial and routed Final results directly.
+
+At `0e4e0272ff1` the [batch verifier](offline/README.md#quick-batch-check)
+reproduced the previous reports for the 886 rewrites at all five bounds.
+Across the broader regression set all 13,302 verdicts matched field for
+field. With Z3 4.16.0 all 2,008 verifier tests and 61 inspector tests
+passed without skips. The offline source SHA-256 was
+`adb478b986fff298a0c34ae942473ad3acd846716e92679195c8a59117decdb1`.
+
+Two paired runs of the standalone two-row batch averaged 28.96 seconds,
+down from 37.32 seconds at `504ac281a07`. Running the new binary first
+gave 32.23 versus 38.37 seconds. Reversing the order gave 36.28 seconds
+for the old binary and 25.70 for the new one. All four runs used the
+same 18 CPUs, 18 workers, `--search-scalar-witness` and 60-second solver
+and construction limits. Other test suites used separate CPUs on the
+same host. These times include validation. Host load varied.
+
 At `80c4430c629` the verifier added [joint column proofs](#joint-column-proofs-on-open-queries)
 to 50 reports. The other fields in all 13,302 reports stayed identical.
 The standalone batch took 40.07 seconds for two rows and 41 seconds for
@@ -309,6 +331,18 @@ in `Grouping-01`, `Grouping-02`, `GeneratedGroups-03`, `08`, `13` and
 enabled at `6801c2f5470`, all six proved by physical congruence at both bounds and
 independently with `--explicit-rows --rows 2`. The other 18 endpoint
 verdicts matched the original run at each bound.
+
+The [batch command](offline/README.md#quick-batch-check) follows matching
+input and output digests within each observation group. In a source
+replay of the 886 two-row comparisons, changing only the traversal
+order reduced calls to `load_for_verification` from 1,687 to 1,288.
+The files decoded by those calls totaled 1,832,964,112 bytes in
+manifest order and 1,352,940,926 bytes in chain order. These figures
+exclude the separate integrity checks, which still read every file.
+Both traversals matched all prior case reports. The
+[scheduling tests](native_adapter/tests/test_verify_corpus.py)
+also check every ordered sequence of four edges on three plan
+identities, including branches, repeated edges and cycles.
 
 The [batch command](offline/README.md#quick-batch-check) at `a19a392782b`
 reproduced all 886 frozen two-row JSON verdicts. The standalone binary
@@ -2618,6 +2652,13 @@ supplies checked restrictions for the remaining open comparisons.
 |---|---:|---:|---:|---:|
 | 1,000,000 | 372 | 3 | 11 | 0 |
 | 10¹⁸ | 364 | 3 | 19 | 0 |
+
+The 386 captures include 113 IMDB and 113 JOB cases, all proved at both
+bounds. Restricting this table to the 160 frozen TPC-H, TPC-DS and
+ClickBench queries gives 146 proofs, three counterexamples and 11
+open results at one million rows per table. At 10¹⁸ the counts are
+138, three and 19 respectively. The TPC-DS counts include the seven
+queries captured with spilling enabled.
 
 Q6, Q14 result 2 and Q54 return an error on Final and succeed on Initial.
 The [physical check](TRUSTED_CORE.md#scalar-timing-and-complete-results)
