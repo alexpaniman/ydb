@@ -6,6 +6,27 @@ are different evidence. The [archived finding inventory](history/pre-audit-refac
 retains the original observations and fix commits; do not read its milestone
 statuses as fresh results.
 
+## Counting confirmed optimizer findings
+
+The ledger supports a lower bound of **14 distinct optimizer issues**
+with native reproductions over the life of this project. The count uses
+the following evidence.
+
+| Evidence | Count | Observable effect |
+|---|---:|---|
+| [Historically fixed optimizer defects](#fixed-production-optimizer-defects) | 11 | The numbered records below group queries with the same cause. |
+| [Decimal correlation](#decimal-and-like-runtime-follow-up-2026-10-23-in-progress) | 1 | Removing the scalar equality changed EXISTS and NOT EXISTS for NaN. |
+| [Grouping sets](#count-distinct-can-overcount-a-grand-total) | 1 | COUNT DISTINCT returned 2 instead of 1 in the grand total. |
+| [Outer join nullability](#outer-join-output-nullability) | 1 | Clients received a required column where the original query returned an optional column. |
+
+Separately, the frozen corpus has [three reproduced counterexamples](#tpc-ds-q6-q14-and-q54-can-raise-a-scalar-error-with-empty-sales-tables).
+Q6, Q14 and Q54 all expose scalar error timing. The historical records
+already include early scalar errors, so the lower bound does not count
+these three queries as independent new causes. It also excludes preparation
+failures, shared execution-engine issues, numerical variation, plan-only
+evidence and mutations. Determining how many defects are still present
+on a particular main revision requires replaying the regressions there.
+
 ## COUNT DISTINCT can overcount a grand total
 
 The [grouping suite](offline/README.md#check-grouping-sets) found one
