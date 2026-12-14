@@ -658,8 +658,28 @@ Decimal AVG transport may normalize its internal optional `(sum, count)` tuple
 only after certifying the entire single-consumer path, the exact widened sum and
 Uint64 count types, and the sole live AVG producer among UnionAll padding leaves.
 This normalization does not admit tuples as general scalar values.
-Decimal AVG checks sum headroom and the Uint64 count bound before choosing
-an encoding. For two or three slots, if each count term is exactly the same
+
+Decimal AVG checks the Uint64 count bound separately from the sum.
+For a group of at most $n$ inputs with finite scaled magnitude at most
+$M$, every proper subtree fits if $(n-1)M < 10^{35}$. The root can
+still saturate. Without special inputs the two exact subtotals give
+the same final sum in every tree. With a special input, the entire
+finite subset fits and the usual infinity and NaN rules apply. See
+[Decimal addition](../../../../../../yql/essentials/public/decimal/yql_decimal.h)
+and the [shared check](rbo_verifier/aggregate_stability.py) for groups
+and partitions. A single sign per group also suffices for the logical
+group proof. Neither argument permits count wrap.
+
+When only the last addition can overflow, [explicit AVG](rbo_verifier/aggregate.py)
+uses the SUM encoder to materialize the possibly saturated sum before
+division. An intermediate task exports that sum and its actual count.
+The finite bound on the resulting lane applies only when its value is
+finite. The next reduction checks its own inputs, including any infinities
+from partial sums. It cannot flatten a saturated state back into the
+original members.
+
+When all finite subtotals fit, including the root, a small group can
+use a faster encoding. For two or three slots, if each count term is exactly the same
 slot's membership guard selecting one or zero, the verifier branches on
 membership first. At each of the four or eight leaves, the selected values
 determine both the sum and the count. Two different lookups selecting the
@@ -2483,7 +2503,8 @@ The structural proof checks the following conditions.
   For more groups, the disjoint Int64 SUMs need a bound of 2⁵³ on the
   absolute contribution of all their **source rows** together. The
   number of groups cannot bound those contributions.
-* Decimal partial sums must fit the widened accumulator under any order.
+* Every proper Decimal subtotal must fit the widened accumulator under
+  any order. The common final addition may produce infinity.
   An explicit `--max-decimal-abs-sum` on a directly copied argument also
   bounds every subset of its contributing rows, including after grouping.
   The condition requires all present non-NULL inputs to be finite.

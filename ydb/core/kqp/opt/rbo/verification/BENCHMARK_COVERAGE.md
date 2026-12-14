@@ -51,6 +51,13 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `aa84dd9cdb7` all 13,302 prior verdicts matched field for field.
+All 1,997 verifier tests and 61 inspector tests passed with Z3 4.16.0
+and no skips. With 18 workers the two-row rewrite batch took 42.63
+seconds alongside the other checks. The [Decimal AVG checks](#decimal-averages-at-the-precision-limit)
+add 504 comparisons outside that baseline. The offline source SHA-256 was
+`5df2aeb3ff810d01a747a11f86d334c2cc14a5cfbabd77301e85f43e32c2686a`.
+
 At `b4cf1c88274` all 13,302 prior verdicts matched field for field.
 All 1,996 verifier tests and 61 inspector tests passed with Z3 4.16.0
 and no skips. The standalone two-row rewrite batch took 55.09 seconds
@@ -1394,6 +1401,68 @@ capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.s
 "${capture[@]}" --rbo-final --rbo-transformation-prefix-output "$work/endpoints"
 PYTHONPATH="$v" python3 -m native_adapter.tests.check_decimal_boundaries "$work/push" "$work/share" --solver "$RBO_Z3"
 PYTHONPATH="$v" python3 -m native_adapter.tests.check_decimal_boundaries "$work/endpoints" --endpoints --solver "$RBO_Z3"
+```
+
+### Decimal averages at the precision limit
+
+The [generator](tools/regression_inputs.py) produces 24 queries over
+`Decimal(34,2)` and `Decimal(35,2)`. Each averages `v`, `v + v` or
+`ABS(v)`, globally or by key. Half return the result twice through a
+shared aggregate. For each query we compared Initial with two logical
+prefixes. All 24 also produced physical endpoints with channel spilling.
+With spilling disabled only the twelve unshared queries produced a
+Final plan. [Stage assignment](../rules/assign_stages.cpp) requires
+channel spilling for a shared producer.
+
+Each pair ran with explicit rows at two rows per table and in ordinary
+mode at 2, 3, 11, 12 and 10¹⁸. The table counts standalone checks,
+including multiple bounds on the same pair.
+
+| Comparison | Checks | Proofs at `9892f741685` | Proofs at `aa84dd9cdb7` | Unknown now |
+|---|---:|---:|---:|---:|
+| Initial to filter pushdown | 144 | 132 | 144 | 0 |
+| Initial to shared subtree expansion | 144 | 132 | 144 | 0 |
+| Initial to Final with spilling | 144 | 36 | 96 | 48 |
+| Initial to Final without spilling | 72 | 18 | 48 | 24 |
+| Total | 504 | 318 | 432 | 72 |
+
+At two rows, every check proved. The [arithmetic check](TRUSTED_CORE.md)
+allows saturation on the last addition before division. With three
+full-precision inputs, the scaled values $10^{35}-1$, $1$, $-1$ can
+produce either a finite average or positive infinity. Adding the first
+two values saturates the sum. Adding the last two first avoids saturation.
+Order sensitivity alone does not establish a difference between the plans.
+
+Each unknown has two rechecked alternatives. The uniform row limit is
+two for precision 35 and eleven for precision 34. At the original row
+bound, require finite inputs and cap the sum of absolute scaled values at
+$10^{35}-1$ for `v` or half that amount rounded down for `v + v`.
+All 144 suggested commands proved on replay. The `ABS(v)` cases proved
+at every tested bound.
+
+The [mutation test](native_adapter/tests/check_decimal_boundaries.py)
+changes `k > 0` to `k > 1` on one side at two rows. Both logical
+directions and both verification modes yielded 192 counterexamples.
+The spilling endpoints yielded 48 more. Independent integer arithmetic
+and ties-to-even rational rounding confirmed every witness. The
+[task placement test](ut/test_verify.py) checked 1,440 assignments
+including NULL, absent rows, infinities, NaN and both saturation signs.
+
+From the repository root, capture the plans once. The last two
+commands run offline with `RBO_Z3` set to the solver path.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin" "$v/bin"
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite decimal-averages
+capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql"
+         --query-dir "$work/queries" --native-structure)
+"${capture[@]}" --query-mode generic --rbo-stop-after-stage 'Push filters before inlining' --rbo-transformation-prefix-output "$work/push"
+"${capture[@]}" --query-mode generic --rbo-stop-after-stage 'Expand shared subtrees' --rbo-transformation-prefix-output "$work/share"
+"${capture[@]}" --query-mode generic-spilling --rbo-final --rbo-transformation-prefix-output "$work/spill"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_decimal_boundaries "$work/push" "$work/share" --function AVG --solver "$RBO_Z3"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_decimal_boundaries "$work/spill" --function AVG --solver "$RBO_Z3" --endpoints --replay-avg-limits "$v/bin/kqp_rbo_verify"
 ```
 
 ### Decimal sums across joins
