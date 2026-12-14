@@ -677,7 +677,7 @@ class LogicalCongruenceTest(unittest.TestCase):
             schemas=(ValidatedPlan(original).schemas, ValidatedPlan(mapped).schemas),
         ), "bag")
 
-    def test_correlated_decimal_avg_needs_headroom_on_each_invocation(self):
+    def test_correlated_decimal_avg_requires_exact_proper_subtotals_on_each_invocation(self):
         raw = _correlated_scalar_snapshot("avg")
         raw["schema"]["tables"][1]["columns"][1]["type"] = "Decimal(34,2)"
         group = next(n for n in raw["plan"]["nodes"] if n["op"] == "aggregate")
@@ -685,7 +685,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         sub, = raw["plan"]["subplans"]
         sub["output"]["type"] = sub["type"] = "Decimal(34,2)"
         plan = ValidatedPlan(parse_snapshot(raw))
-        for bound, expected in ((10, "bag"), (11, None)):
+        for bound, expected in ((10, "bag"), (11, "bag"), (12, None)):
             proof = proven_observation(plan.snapshot, plan.snapshot, before_evaluation=True,
                                        row_bound=bound, schemas=(plan.schemas, plan.schemas))
             self.assertEqual(proof, expected)
@@ -4017,7 +4017,7 @@ class LogicalCongruenceTest(unittest.TestCase):
                                     capture_output=True, check=True, timeout=15)
             self.assertEqual(actual.stdout.strip(), expected)
 
-    def test_decimal_sum_one_sign_needs_a_group_wide_guarantee(self):
+    def test_decimal_sum_and_avg_one_sign_need_a_group_wide_guarantee(self):
         kind = "Decimal(35,2)"
         table = Table("t", (Column("v", kind, True), Column("w", kind, True)), ())
         scan = Scan("read", table.name, (ScanColumn("v", "v"), ScanColumn("w", "w")), None, None)
@@ -4033,13 +4033,26 @@ class LogicalCongruenceTest(unittest.TestCase):
             nodes.append(Aggregate("total", "p", keys, (trait,), "undefined", False))
             return Snapshot((table,), Plan(tuple(nodes), "total", ("s",), ()))
 
+        def average(snapshot):
+            *nodes, group = snapshot.plan.nodes
+            trait, = group.aggregates
+            nullable = ValidatedPlan(snapshot).schemas[group.input][trait.input].nullable
+            avg = replace(trait, function="avg", state=AverageStateType(kind, "Uint64", nullable))
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=(*nodes, replace(group, aggregates=(avg,)))))
+
         def check(before, after, expected):
-            schemas = tuple(ValidatedPlan(s).schemas for s in (before, after))
-            self.assertEqual(proven_observation(before, after, before_evaluation=True,
-                                                schemas=schemas, row_bound=10**18), expected)
+            for left, right in ((before, after), (average(before), average(after))):
+                schemas = tuple(ValidatedPlan(s).schemas for s in (left, right))
+                self.assertEqual(proven_observation(left, right, before_evaluation=True,
+                                                    schemas=schemas, row_bound=10**18), expected)
 
         pos = Expr("gte", (amount, literal(0)))
         neg = Expr("lte", (amount, literal(0)))
+        # A common saturated sum alone cannot discharge count wrap.
+        left, right = (average(plan(pos, pushed)) for pushed in (False, True))
+        schemas = tuple(ValidatedPlan(s).schemas for s in (left, right))
+        self.assertIsNone(proven_observation(left, right, before_evaluation=True,
+                                             schemas=schemas, row_bound=1 << 64))
         for test in (pos, neg, Expr("lt", (literal(5), amount)), Expr("gte", (literal(-1), amount)),
                      Expr("eq", (amount, literal(-1)))):
             check(plan(test, False), plan(test, True), "bag")

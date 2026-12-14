@@ -5297,91 +5297,61 @@ def _restricted_domain_has_model(script):
     return False
 
 
+class _GroundValues(dict):
+    """Evaluate the term DAG once per concrete assignment, including shared partial states."""
+
+    def __init__(self, constants, function_value=None):
+        super().__init__()
+        self.constants = constants
+        self.function_value = function_value
+
+    def __missing__(self, term):
+        value = self._evaluate(term)
+        self[term] = value
+        return value
+
+    def _evaluate(self, term):
+        op, args = term.operation, term.arguments
+        if op == "symbol":
+            return self.constants[term.atom]
+        if op in {"bool", "int"}:
+            return term.atom
+        if op == "not":
+            return not self[args[0]]
+        if op == "and":
+            return all(self[arg] for arg in args)
+        if op == "or":
+            return any(self[arg] for arg in args)
+        if op == "=":
+            return self[args[0]] == self[args[1]]
+        if op == "<":
+            return self[args[0]] < self[args[1]]
+        if op == "ite":
+            return self[args[1]] if self[args[0]] else self[args[2]]
+        if op == "+":
+            return sum(self[arg] for arg in args)
+        if op == "-":
+            return self[args[0]] - self[args[1]]
+        if op == "*":
+            return self[args[0]] * self[args[1]]
+        if op == "div":
+            dividend, divisor = self[args[0]], self[args[1]]
+            # Signed dividends are allowed with positive literal divisors.
+            # Python // floors like SMT div.
+            if divisor <= 0:
+                raise AssertionError("the concrete test evaluator requires a positive divisor")
+            if args[1].operation != "int" and dividend < 0:
+                raise AssertionError("symbolic division requires a nonnegative dividend")
+            return dividend // divisor
+        if op == "mod":
+            return self[args[0]] % self[args[1]]
+        if op.startswith("f_") and self.function_value is not None:
+            return self.function_value(op, tuple(self[arg] for arg in args))
+        raise AssertionError(f"non-ground SMT operation {op!r}")
+
+
 def _evaluate_ground_term(term, constants, function_value=None):
-    if term.operation == "symbol":
-        return constants[term.atom]
-    if term.operation in {"bool", "int"}:
-        return term.atom
-    if term.operation == "not":
-        return not _evaluate_ground_term(term.arguments[0], constants, function_value)
-    if term.operation == "and":
-        return all(
-            _evaluate_ground_term(argument, constants, function_value)
-            for argument in term.arguments
-        )
-    if term.operation == "or":
-        return any(
-            _evaluate_ground_term(argument, constants, function_value)
-            for argument in term.arguments
-        )
-    if term.operation == "=":
-        return _evaluate_ground_term(
-            term.arguments[0], constants, function_value
-        ) == _evaluate_ground_term(
-            term.arguments[1], constants, function_value
-        )
-    if term.operation == "<":
-        return _evaluate_ground_term(
-            term.arguments[0], constants, function_value
-        ) < _evaluate_ground_term(
-            term.arguments[1], constants, function_value
-        )
-    if term.operation == "ite":
-        branch = (
-            term.arguments[1]
-            if _evaluate_ground_term(term.arguments[0], constants, function_value)
-            else term.arguments[2]
-        )
-        return _evaluate_ground_term(branch, constants, function_value)
-    if term.operation == "+":
-        return sum(
-            _evaluate_ground_term(argument, constants, function_value)
-            for argument in term.arguments
-        )
-    if term.operation == "-":
-        left, right = term.arguments
-        return _evaluate_ground_term(
-            left, constants, function_value
-        ) - _evaluate_ground_term(
-            right, constants, function_value
-        )
-    if term.operation == "*":
-        left, right = term.arguments
-        return _evaluate_ground_term(
-            left, constants, function_value
-        ) * _evaluate_ground_term(
-            right, constants, function_value
-        )
-    if term.operation == "div":
-        dividend = _evaluate_ground_term(
-            term.arguments[0], constants, function_value
-        )
-        divisor = _evaluate_ground_term(
-            term.arguments[1], constants, function_value
-        )
-        # smt.div allows signed dividends with a positive literal. Only
-        # div_nonnegative_by_positive requires the dividend to be nonnegative
-        # when the denominator is symbolic. Python // floors like SMT div.
-        if divisor <= 0:
-            raise AssertionError("the concrete test evaluator requires a positive divisor")
-        if term.arguments[1].operation != "int" and dividend < 0:
-            raise AssertionError("symbolic division requires a nonnegative dividend")
-        return dividend // divisor
-    if term.operation == "mod":
-        return _evaluate_ground_term(
-            term.arguments[0], constants, function_value
-        ) % _evaluate_ground_term(
-            term.arguments[1], constants, function_value
-        )
-    if term.operation.startswith("f_") and function_value is not None:
-        return function_value(
-            term.operation,
-            tuple(
-                _evaluate_ground_term(argument, constants, function_value)
-                for argument in term.arguments
-            ),
-        )
-    raise AssertionError(f"non-ground SMT operation {term.operation!r}")
+    return _GroundValues(constants, function_value)[term]
 
 
 class DirectUniqueRhsJoinTest(unittest.TestCase):
@@ -8858,6 +8828,29 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                 ScalarEncoder(script),
             ).root()
 
+    def test_decimal_avg_saturates_before_division_across_task_placements(self):
+        inf = REFERENCE_DECIMAL_INF
+        values = (None, -inf, 1 - inf, -2, -1, 0, 1, 2, inf - 1, inf, REFERENCE_DECIMAL_NAN)
+        slots = (None,) + tuple((0, value) for value in values)
+        for grouped, split in product((False, True), repeat=2):
+            snapshot = aggregate_stage_snapshot(
+                "avg", grouped, split, nullable_input=True, input_type="Decimal(35,0)",
+            )
+            script = smt.Script()
+            database = Database(snapshot, 2, script)
+            router = Router(script)
+            args = snapshot, database, ScalarEncoder(script)
+            evaluator = StageEvaluator(*args, router) if split else RelationEvaluator(*args)
+            relation = evaluator.root().certain()
+            tasks = tuple(router.source_task("A", i).atom for i in range(2)) if split else ()
+            for rows in product(slots, repeat=2):
+                expected = self._decimal_reference_bag("avg", grouped, rows)
+                constants = self._constants(database, rows)
+                for placement in product((False, True), repeat=len(tasks)):
+                    constants.update(zip(tasks, placement))
+                    with self.subTest(grouped=grouped, rows=rows, placement=placement):
+                        self.assertEqual(self._symbolic_bag(relation, constants, self._hash_choice), expected)
+
     def test_decimal_avg_fails_closed_when_sum_overflow_can_depend_on_order(self):
         snapshot = aggregate_stage_snapshot(
             "avg",
@@ -8866,22 +8859,19 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
             input_type="Decimal(35,0)",
         )
 
-        one_row_script = smt.Script()
-        RelationEvaluator(
-            snapshot,
-            Database(snapshot, 1, one_row_script),
-            ScalarEncoder(one_row_script),
-        ).root()
+        for rows in (1, 2):
+            script = smt.Script()
+            RelationEvaluator(snapshot, Database(snapshot, rows, script), ScalarEncoder(script)).root()
 
-        two_row_script = smt.Script()
+        script = smt.Script()
         with self.assertRaisesRegex(
             RelationError,
             "Decimal avg sum may overflow",
         ):
             RelationEvaluator(
                 snapshot,
-                Database(snapshot, 2, two_row_script),
-                ScalarEncoder(two_row_script),
+                Database(snapshot, 3, script),
+                ScalarEncoder(script),
             ).root()
 
     def test_projected_decimal_add_and_sub_supply_sum_headroom(self):
@@ -9151,19 +9141,12 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
 
     @staticmethod
     def _symbolic_bag(relation, constants, function_value=None):
+        evaluate = _GroundValues(constants, function_value)
         result = Counter()
         for row in relation.rows:
-            if not _evaluate_ground_term(row.present, constants, function_value):
-                continue
-            values = []
-            for column in relation.columns:
-                value = row.values[column.name]
-                values.append(
-                    None
-                    if _evaluate_ground_term(value.is_null, constants, function_value)
-                    else _evaluate_ground_term(value.value, constants, function_value)
-                )
-            result[tuple(values)] += 1
+            if evaluate[row.present]:
+                values = (row.values[column.name] for column in relation.columns)
+                result[tuple(None if evaluate[v.is_null] else evaluate[v.value] for v in values)] += 1
         return result
 
     @staticmethod
@@ -9277,6 +9260,9 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
         numerator = sum(values)
         denominator = len(values)
         sign = -1 if numerator < 0 else 1
+        # All callers use bags whose proper finite subtotals fit.
+        if abs(numerator) >= REFERENCE_DECIMAL_INF:
+            return sign * REFERENCE_DECIMAL_INF
         quotient, remainder = divmod(abs(numerator), denominator)
         twice_remainder = 2 * remainder
         if (

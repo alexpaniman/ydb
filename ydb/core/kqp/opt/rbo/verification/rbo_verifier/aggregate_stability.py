@@ -61,6 +61,23 @@ def bounded_average_sums(low, high, rows, per_value):
     return max(largest_sum(low, high), largest_sum(-high, -low)) <= 1 << 53
 
 
+def stable_decimal_sum(max_rows, finite_sum_bound, finite_input_bound, *, finite_inputs=False):
+    """Order independence of a maximum-precision Decimal accumulator."""
+    if finite_sum_bound is None:
+        return False
+    if finite_sum_bound < decimal.INF:
+        return True
+    # Each proper subtree omits at least one leaf. If only the last
+    # addition can saturate, it saturates the same exact total in every
+    # tree. With a special input even the entire finite subset fits.
+    if finite_input_bound is not None and max(0, max_rows - 1) * finite_input_bound < decimal.INF:
+        return True
+    # At exactly the limit, a subtree reaching signed infinity used every
+    # nonzero finite input. All remaining additions are zeros or absent.
+    # An explicit opposite infinity would invalidate that reasoning.
+    return finite_inputs and finite_sum_bound == decimal.INF
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AggregateFacts:
     """Bounds and properties established for the arguments in each group.
@@ -78,6 +95,7 @@ class AggregateFacts:
     three_point_span: bool = False
     at_most_two_values: bool = False
     finite_inputs: bool = False
+    one_sided: bool = False
 
 
 def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts):
@@ -148,27 +166,17 @@ def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts):
         # rounds the same total once. Both plans divide by the same count.
         exact_children = (max_rows - 1) * units <= 1 << 53 and max_rows < 1 << 64
         return max_rows <= 2 or zero_only or exact_children
-    if finite_sum_bound is None:
-        return False
     if trait.function == "avg" and trait.state is not None and trait.state.kind == "decimal" and max_rows < 1 << 64:
+        # The count cannot wrap, so a common sum gives a common quotient
+        # even when the last addition produces a Decimal infinity.
         accumulator = trait.state.sum_type
     elif trait.function == "sum" and trait.state is None:
         accumulator = trait.output_type
     else:
         return False
-    # Finite sums cannot overflow in any visitation order. Decimal's special
-    # values follow the same associative summary used by the row evaluator.
     target = decimal.parse_type(accumulator)
-    if target is None:
+    if target is None or target.precision != decimal.MAX_PRECISION:
         return False
-    limit = 10**target.precision
-    # Each proper subtree omits at least one leaf. If only the last
-    # addition can saturate, it saturates the same exact total in every
-    # tree. With a special input even the entire finite subset fits.
-    if (trait.function == "sum" and facts.finite_input_bound is not None
-            and max(0, max_rows - 1) * facts.finite_input_bound < limit):
-        return True
-    # At exactly the limit, a subtree reaching signed infinity used every
-    # nonzero finite input. All remaining additions are zeros or absent.
-    # An explicit opposite infinity would invalidate that reasoning.
-    return finite_sum_bound < limit or (trait.function == "sum" and facts.finite_inputs and finite_sum_bound == limit)
+    return facts.one_sided or stable_decimal_sum(
+        max_rows, finite_sum_bound, facts.finite_input_bound, finite_inputs=facts.finite_inputs,
+    )

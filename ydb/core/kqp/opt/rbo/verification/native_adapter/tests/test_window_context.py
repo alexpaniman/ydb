@@ -601,9 +601,9 @@ class PartitionExpansionTest(unittest.TestCase):
                           "--rows", str(rows), *flags])
                 return json.loads(stream.getvalue())
 
-            cap = ["--max-key-rows", "T:y=10000000000000"]
+            cap = ["--max-key-rows", "T:y=10000000000001"]
             self.assertEqual(check(10**18, *cap)["proof_method"], "native_partition_expansion")
-            self.assertIn("accumulator", check(10**18, "--max-key-rows", "T:y=10000000000001")["reason"])
+            self.assertIn("accumulator", check(10**18, "--max-key-rows", "T:y=10000000000002")["reason"])
             self.assertIn("candidate rows", check(10**18, *cap, "--explicit-rows")["reason"])
             self.assertEqual(check(2, "--explicit-rows")["proof_method"], "smt")
             initial.write_bytes(left.read_bytes())
@@ -718,8 +718,8 @@ class PartitionExpansionTest(unittest.TestCase):
         table = program(decimal_pair("Decimal(22,3)")[0]).tables[0]
         dtype = ("Decimal(22,3)", True)
         for name, argument, signature, maximum in (
-                ("sum", ("stored", "x", dtype), dtype, 10**13),
-                ("avg", ("stored", "x", dtype), dtype, 10**13),
+                ("sum", ("stored", "x", dtype), dtype, 10**13 + 1),
+                ("avg", ("stored", "x", dtype), dtype, 10**13 + 1),
                 ("sum", ("literal", "Interval", 1_000_000), ("Interval", False), 10**29 - 1),
                 ("sum", ("literal", "Interval", -1_000_000), ("Interval", False), 10**29 - 1),
                 ("count", ("void",), ("Void", False), 2**64 - 1)):

@@ -20,6 +20,7 @@ from .row_cardinality import RowCardinality, outer_join_bound
 from .aggregate_inputs import fold_argument_deduplication, moment_kind
 from .aggregate_stability import (
     AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, power_of_two_divisor, stable_aggregate,
+    stable_decimal_sum,
 )
 from .bounds import column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
 from .group_cardinality import (
@@ -1208,7 +1209,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         # still needs evidence of presence on each contributing row.
                         members = counts.joined_row_bound(source, partition, nonnull=(argument,))
                         bound = min(bound, members * finite_bound(source, node.input, expr.window_input))
-                    if bound is None or bound >= decimal.INF:
+                    if not stable_decimal_sum(members, bound, finite_bound(source, node.input, expr.window_input)):
                         raise _OutsideAlgebra
                     if expr.kind == "window_avg" and members >= 1 << 64:
                         raise _OutsideAlgebra
@@ -1473,9 +1474,6 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 unstable = set() if summarize_moments and node.id == bound_root else None
                 for t in node.aggregates:
                     value = source.columns[t.input]
-                    if (t.function == "sum" and t.state is None and not t.unwrap and decimal.is_type(t.output_type)
-                            and one_sided_sum(value, source.predicates, keys)):
-                        continue
                     if scheduled and _scheduled_trait(t, joint_reductions.decimal_sums):
                         continue
                     if moment_inputs is not None and (shape, value, moment_kind(t, include_deviation)) in moment_inputs:
@@ -1502,6 +1500,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         finite_sum_bound=finite_sum_bound(source, node.input, t.input), units=units,
                         finite_input_bound=finite_bound(source, node.input, t.input),
                         constant_input=constant, three_point_span=three_point_span, finite_inputs=value in finite_decimals,
+                        one_sided=(t.function in {"sum", "avg"} and decimal.is_type(t.output_type)
+                                   and one_sided_sum(value, source.predicates, keys)),
                     )
                     if stable_aggregate(t, source.max_rows, facts):
                         continue
