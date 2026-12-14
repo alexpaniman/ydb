@@ -204,7 +204,7 @@ def _staged_top_snapshot():
     return physical
 
 
-def _native_concat(raw, delimiter=", ", *, fallback="", reverse=False, repeat_first=False, prefix="a"):
+def _native_concat(raw, delimiter=", ", *, fallback="", reverse=False, repeat_first=False, prefix="a", last=None):
     from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 
     def name(column):
@@ -214,7 +214,9 @@ def _native_concat(raw, delimiter=", ", *, fallback="", reverse=False, repeat_fi
     def concat(left, right):
         return {"kind": "text_call", "name": "Concat", "args": [left, right], "type": "String", "nullable": False}
 
-    left, right = (prefix + ".first", prefix + ".last") if reverse else (prefix + ".last", prefix + ".first")
+    left, right = last or prefix + ".last", prefix + ".first"
+    if reverse:
+        left, right = right, left
     payload = concat(concat(name(left), _literal("String", delimiter)), name(right))
     producer = next(n for n in raw["plan"]["nodes"] if n["id"] == "checked")
     producer["columns"][1]["expression"] = concat(payload, name(right)) if repeat_first else payload
@@ -235,7 +237,7 @@ def _staged_alias_snapshot():
     return raw
 
 
-def _six_scan_snapshot():
+def _six_scan_snapshot(*, split_name=False):
     tables = [_table("T0")]
     tables.extend(
         {
@@ -265,6 +267,9 @@ def _six_scan_snapshot():
         }
         for index in range(6)
     ]
+    if split_name:
+        tables[1]["columns"].append({"name": "last", "type": "String", "nullable": True})
+        scans[1]["columns"].append({"source": "last", "output": "t1.last"})
     joins = []
     left = "scan0"
     for index in range(1, 6):
@@ -299,7 +304,7 @@ def _six_scan_snapshot():
                 {"output": "id", "expression": _column("t0.id")},
                 {
                     "output": "name",
-                    "expression": _checked_concat("t0.last", "t0.first"),
+                    "expression": _checked_concat("t1.last" if split_name else "t0.last", "t0.first"),
                 },
             ],
         },
@@ -1020,12 +1025,31 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
             verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**6, {**caps, "T1": 100}))
         verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**6, {"T0": 1}))
         # Splitting the two name fields across scans breaks the shared origin.
-        raw["schema"]["tables"][1]["columns"].append({"name": "last", "type": "String", "nullable": True})
-        raw["plan"]["nodes"][1]["columns"].append({"source": "last", "output": "t1.last"})
-        project = next(n for n in raw["plan"]["nodes"] if n["id"] == "checked")
-        project["columns"][1]["expression"] = _checked_concat("t1.last", "t0.first")
+        raw = _six_scan_snapshot(split_name=True)
         with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
             verifier._check_checked_concat_eager_bound(parse_snapshot(raw), TableRowBounds(10**6, {"T0": 1}))
+
+    def test_fixed_name_repeated_by_arbitrary_joins_requires_one_slot(self):
+        raw = _six_scan_snapshot(split_name=True)
+        predicates = [{"kind": "eq", "left": _column(field), "right": _literal("String", value)}
+                      for field, value in (("t0.first", "Ann"), ("t1.last", "Lee"))]
+        selected = next(n for n in raw["plan"]["nodes"] if n["id"] == "filter")
+        selected["predicate"] = {"kind": "and", "args": predicates}
+        raw["plan"]["nodes"][-1]["count"] = _literal("Uint64", 1)
+        verifier._check_checked_concat_eager_bound(parse_snapshot(raw), 10**18)
+        selected["predicate"] = predicates[0]
+        with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
+            verifier._check_checked_concat_eager_bound(parse_snapshot(raw), 10**18)
+
+    def test_one_copy_of_each_pair_of_source_rows_is_enough(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+
+        snapshot = parse_snapshot(_six_scan_snapshot(split_name=True))
+        # Of four possible combinations, at most three can hide the fourth.
+        caps = {"T0": 2, "T1": 2, "T2": 33, "T3": 1, "T4": 1, "T5": 1}
+        verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**18, caps))
+        with self.assertRaisesRegex(VerificationError, "103 rows .*exceeding Limit"):
+            verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**18, {**caps, "T2": 34}))
 
     def test_limiting_sort_uses_the_same_bound(self):
         raw = _six_scan_snapshot()
@@ -1139,6 +1163,36 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
 
 @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3 for solver tests")
 class CheckedConcatProofTest(unittest.TestCase):
+    def test_lookup_determines_a_name_across_scans_before_fanout(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+
+        def endpoint(unique, top):
+            raw = _six_scan_snapshot(split_name=True)
+            if unique:
+                raw["schema"]["tables"][1]["unique_keys"] = [{"columns": ["id"], "nulls_distinct": True}]
+            nodes = raw["plan"]["nodes"]
+            nodes[6].update(kind="inner", keys=[{"left": "t0.id", "right": "t1.id", "equal_nulls": False}])
+            if top:
+                limit = nodes.pop()
+                nodes[-1]["limit"] = limit["count"]
+                raw["plan"]["root"] = "sort"
+            return _native_concat(raw, prefix="t0", last="t1.last").snapshot
+
+        for unique in (False, True):
+            before, after = endpoint(unique, False), endpoint(unique, True)
+            for copies in (99, 100):
+                # Only a unique lookup makes both name components constant
+                # across all copies of a customer. 100 can hide the other one.
+                bound = TableRowBounds(10**18, {"T0": 2, "T2": copies, "T3": 1, "T4": 1, "T5": 1})
+                for a, b in ((before, after), (after, before)):
+                    with self.subTest(unique=unique, copies=copies, root=a.plan.root):
+                        problem = verifier.build_transformation_pair_problem(
+                            a, b, bound, 5000, observation_snapshot=before, structural_only=True)
+                        if unique and copies == 99:
+                            self.assertEqual(problem.proof_method, "logical_checked_concat_congruence")
+                        else:
+                            self.assertIsNone(problem)
+
     def test_logical_concat_through_filter_reordering_and_top_requires_each_input_tuple(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_concat_inputs
