@@ -244,11 +244,11 @@ def repeated_triple_examples():
                            f" AND d.k BETWEEN 1l AND 100l GROUP BY f.x{suffix};")
 
 
-def decimal_boundary_examples(precision):
-    """Direct and shared SUMs, with and without a computed argument or group key."""
+def decimal_boundary_examples(precision, function="SUM"):
+    """Direct and shared Decimal reductions on raw and computed inputs."""
     for argument in ("v", "v + v", "ABS(v)"):
         for key, group in (("", ""), ("k, ", " GROUP BY k")):
-            query = f"SELECT {key}SUM({argument}) AS total FROM `/Root/t{precision}` WHERE k > 0{group}"
+            query = f"SELECT {key}{function}({argument}) AS total FROM `/Root/t{precision}` WHERE k > 0{group}"
             prefix = "PRAGMA YqlSelect='force';\n"
             yield prefix + query + ";"
             yield prefix + f"$s = ({query});\nSELECT * FROM $s UNION ALL SELECT * FROM $s;"
@@ -470,12 +470,13 @@ def prepare(directory, suite="subqueries"):
             add(f"GeneratedAvg{kind}", None, integral_average_examples(kind))
         return finish(schema)
 
-    if suite == "decimal-boundaries":
+    if suite in ("decimal-boundaries", "decimal-averages"):
+        function = "AVG" if suite == "decimal-averages" else "SUM"
         schema = []
         for precision in (35, 34):
             schema.append(f"CREATE TABLE `/Root/t{precision}` (id Int64 NOT NULL, k Int64, v Decimal({precision}, 2), "
                           "PRIMARY KEY(id)) WITH (Store = COLUMN);")
-            add(f"GeneratedSum{precision}", None, decimal_boundary_examples(precision))
+            add(f"Generated{function.title()}{precision}", None, decimal_boundary_examples(precision, function))
         return finish(schema)
 
     if suite == "decimal-sums":
@@ -623,7 +624,7 @@ if __name__ == "__main__":
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
-                                            "repeated-triples"),
+                                            "repeated-triples", "decimal-averages"),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)
