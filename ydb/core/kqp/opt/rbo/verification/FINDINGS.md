@@ -12,7 +12,9 @@ We have confirmed **at least 18 distinct new-RBO issues** through native
 reproductions over the life of the project. One further issue in the
 legacy optimizer brings the combined lower bound to **19**. These are
 historical findings. To count defects still present on a particular
-main revision, replay the regressions there.
+main revision, replay the regressions there. The [December 14 main
+replay](#native-main-replay-on-december-14-2026) reproduced nine of the
+19 historical failure patterns.
 
 | New-RBO evidence | Count | Observable effect |
 |---|---:|---|
@@ -36,6 +38,62 @@ already include early scalar errors, so the lower bound does not count
 these three queries as independent new causes. Beyond the original eleven,
 we exclude preparation-only failures. We also exclude shared engine
 issues, numerical variation, plan-only evidence and deliberate mutations.
+
+## Native main replay on December 14, 2026
+
+Upstream main was [`d1f2ce9dd656`](https://github.com/ydb-platform/ydb/commit/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51).
+The clean checkout matched the remote before the build and again at 01:56 UTC.
+The native `kqprun` query runner executed 185 SQL and input combinations in
+both modes, then repeated 37 pairs three times for **592 executions**. Each
+execution used a fresh single-node YDB with optimizer fallback disabled.
+The configurations in each pair differed only in `EnableNewRBO`.
+
+**Eight of 18 historical new-RBO findings and the one legacy finding**
+reproduced. These counts follow the historical ledger. Matching symptoms
+alone cannot identify a particular faulty commit.
+
+| Historical finding | Observation on this revision |
+|---|---|
+| 6, scalar error with no consumer | With two scalar rows and an empty outer result, legacy returned zero rows and new RBO raised a cardinality error in all four runs. |
+| 10, ordered LIMIT and UNWRAP | At 16 partitions without the YqlSelect pragma, legacy selected `present` and new RBO failed in all four runs. With forced YqlSelect, legacy also failed in three of four runs. |
+| R4 and R5, Decimal NaN | Both modes matched NaN in EXISTS and ordinary joins even though the scalar equality control returned false. |
+| R7 and R25, correlated aggregates | Both implementations returned NULL instead of 0 for an unmatched key in `COALESCE(SUM(...), 0)`. MIN and MAX behaved the same way. An existing all-NULL group returned 0. |
+| R10, full join | For 32 right-only rows grouped by the left key, new RBO produced four NULL groups of 7, 7, 9 and 9 with shuffle elimination. Disabling it restored one group of 32 in all four runs. |
+| Grouping sets | ROLLUP, CUBE and repeated GROUPING SETS counted one distinct value twice in the grand total under new RBO. |
+| Outer join schema | New RBO returned required `Int64` for `b` where legacy returned `Optional<Int64>`, even with zero rows. |
+
+Cases 1–5, 7–9, 11 and R11 did not reproduce their historical failures.
+Both modes rejected a consumed two-row scalar, sometimes with different
+status codes. For case 7, forced YqlSelect preserved the nested error in
+both modes. Without the pragma only legacy suppressed it. All five R11
+projections matched the expected bags on row and column tables.
+
+### Additional observations on this revision
+
+- Original TPC-DS Q6, Q14 and Q54 reproduced the success-versus-error
+  difference in all four runs per query. In Q14 the error points to the
+  second statement. The two qualifying calendar rows satisfy the declared
+  keys but violate calendar dependencies expected in generated data. The
+  one-row controls succeeded. Original Q58 raised the error in both modes.
+- The [mixed-scale Decimal example](#equal-decimal-values-can-reach-different-tasks-before-a-semi-join)
+  also failed in native execution. For column-table cases 17–20, new RBO lost
+  the EXISTS match and kept the NOT EXISTS row in both directions for 1
+  versus 1.0 and 3 versus 3.0. All four runs per case agreed. A nullable
+  row-table reduction with Grace join lost 1 versus 1.0. Explicitly casting
+  the low-scale key to `Decimal(12,1)` before comparison restored the match.
+- New RBO failed to prepare the constant and group-key HAVING examples and
+  the NULL-safe left join. LIMIT 0 with UNWRAP failed even on an empty
+  column table. The plain string projection succeeded on this runner.
+- Both modes returned one of two rows with LIMIT 4294967297. Legacy
+  DISTINCT retained both signs of zero where new RBO retained one.
+  Identical integers sometimes produced nonzero sample standard deviation.
+  These observations are separate from the historical count.
+
+The Artifact **YDB optimizer recheck · main d1f2ce9dd656** includes the
+SQL catalogue, results CSV and replay ZIP. The archive has the exact
+settings, typed results, error excerpts, emitted programs and available
+plans. Its SHA-256 is `596f1953f2f02d563b893e32430ad90a39932931408e9f237ede5744d4298f32`.
+The five examples in its README matched the reference after extraction.
 
 ## COUNT DISTINCT can overcount a grand total
 
@@ -76,6 +134,10 @@ controls agreed. For CUBE, both the grand total and the group on `b`
 overcount. With two copies of `()`, both grand totals overcount.
 
 ## Equal Decimal values can reach different tasks before a semi join
+
+The [December 14 replay](#native-main-replay-on-december-14-2026) reproduced
+the lost match in single-node YDB. The original evidence below isolates
+the routing decision in a captured plan.
 
 The captured two-task HashV2 plan loses a match. The real DQ output
 partitioner confirms the routing and the explicit SMT interpreter confirms
