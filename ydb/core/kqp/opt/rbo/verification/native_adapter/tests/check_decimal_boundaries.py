@@ -1,9 +1,10 @@
-"""Replay Decimal SUM captures and check changed filters against integer arithmetic."""
+"""Replay Decimal SUM or AVG captures and check changed filters with exact arithmetic."""
 
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 
 from native_adapter.cli import load_for_verification
@@ -29,7 +30,7 @@ def add(a, b, precision):
 
 
 def evaluate(sql, precision, rows, threshold):
-    """All groups have at most two rows, so there is at most one SUM addition."""
+    """All groups have at most two rows, so there is at most one addition."""
     groups = defaultdict(list)
     if "GROUP BY" not in sql:
         groups[None] = []
@@ -47,6 +48,8 @@ def evaluate(sql, precision, rows, threshold):
     bag = Counter()
     for key, values in groups.items():
         total = None if not values else values[0] if len(values) == 1 else add(*values, 35)
+        if "AVG(" in sql and total is not None and abs(total) < INF:
+            total = round(Fraction(total, len(values)))
         bag[key, total] += 2 if "UNION ALL" in sql else 1
     return bag
 
@@ -95,11 +98,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", nargs="+", type=Path)
     parser.add_argument("--solver", required=True)
+    parser.add_argument("--function", choices=("SUM", "AVG"), default="SUM")
     parser.add_argument("--endpoints", action="store_true", help="compare Initial with routed Final")
     args = parser.parse_args()
-    cases = ((path / f"GeneratedSum{p}-{i:02}.sql", sql, p, args.solver, args.endpoints)
+    cases = ((path / f"Generated{args.function.title()}{p}-{i:02}.sql", sql, p, args.solver, args.endpoints)
              for path in args.captures for p in (34, 35)
-             for i, sql in enumerate(decimal_boundary_examples(p), 1))
+             for i, sql in enumerate(decimal_boundary_examples(p, args.function), 1))
     with ProcessPoolExecutor(12) as pool:
         count = len(list(pool.map(check, cases)))
     witnesses = (2 if args.endpoints else 4) * count
