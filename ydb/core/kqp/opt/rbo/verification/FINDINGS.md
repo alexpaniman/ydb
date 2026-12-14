@@ -41,6 +41,10 @@ issues, numerical variation, plan-only evidence and deliberate mutations.
 
 ## Native main replay on December 14, 2026
 
+The [issue-ready SQL examples](runtime_ut/optimizer-issues.md) include a
+fifth run of Q6, Q14, Q54 and the standard deviation query on four identical
+integers. The audit counts below cover the original four runs of those cases.
+
 **TPC-DS Q6, Q14 and Q54 reproduced in all four two-date runs per mode.**
 Expected preserves legacy error timing for these inputs. The tables that
 would consume the ambiguous calendar lookup are empty.
