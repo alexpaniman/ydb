@@ -51,6 +51,13 @@ answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
 
+At `80c4430c629` the verifier added [joint column proofs](#joint-column-proofs-on-open-queries)
+to 50 reports. The other fields in all 13,302 reports stayed identical.
+The standalone batch took 40.07 seconds for two rows and 41 seconds for
+five bounds with 18 workers. With Z3 4.16.0 all 2,005 verifier tests
+and 61 inspector tests passed without skips. The offline source SHA-256 was
+`07133d03a05d9ea9a3b2c5adf55bd158a159cb31f1aa0d7bac19d07982950a01`.
+
 At `77ead8d37fe`, 13,299 of 13,302 prior reports matched field for field.
 The three changes all concern [Q84](#tpc-ds-q84-and-evaluation-of-discarded-names)
 at Logical Rewrites II. At two rows the proof method changed from
@@ -2874,6 +2881,55 @@ already used partial aggregation.
 Across 4,302 regression checks, only these three verdicts changed from
 `UNSUPPORTED` to `UNKNOWN`. The 886 two-row stage comparisons matched the
 current baseline, including the three error witnesses.
+
+### Joint column proofs on open queries
+
+The [ordinary logical command](native_adapter/README.md#comparing-possible-rounded-results)
+can return `schedule_independent_projection` alongside `UNKNOWN`.
+It proves the listed columns as a tuple with the original row multiplicities,
+ordering and limits. It uses the original row bound and needs no matching
+schedule premise. The full results remain open.
+
+At 10¹⁸ rows per table this covers 14 of the 27 open rewrites and eight
+of the 17 open whole logical results. Each row below gives the number
+of proved positions **per comparison**, including the whole result.
+
+| TPC-DS | Rewrites | Proved positions | Remaining outputs |
+|---|---:|---:|---|
+| Q7 | 1 | 4 / 5 | First average |
+| Q13 | 1 | 3 / 4 | Quantity average |
+| Q17 | 1 | 6 / 15 | Three averages, deviations and coefficients of variation |
+| Q25 | 1 | 4 / 7 | Three monetary totals |
+| Q26 | 1 | 4 / 5 | First average |
+| Q27 | 2 | 6 / 7 | First average |
+| Q35 | 4 | 15 / 18 | Three averages |
+| Q77 | 3 | 2 / 5 | Three monetary totals |
+
+At two rows Q17 has the same six proved positions. Across the five
+rewrite bounds and the two whole-result bounds, 50 reports had a
+projection. The [replay](native_adapter/tests/check_reduction_projections.py)
+selected those positions on the original plans and observation. All
+100 comparisons in both directions proved. Adding any one omitted
+position left all 288 attempts open. Inserting a false filter below
+the numeric groups on one side blocked all 100 projected proofs.
+These controls test the proof boundary. They do not establish that
+the mutated plans produce different results.
+
+From the verification directory, supply the two case directories and
+the JSON reports from the corresponding standalone corpus runs.
+
+```bash
+python3 -m native_adapter.tests.check_reduction_projections "$stages/cases" "$sweep" --workers 18
+python3 -m native_adapter.tests.check_reduction_projections "$logical/cases" \
+  "$whole_two" "$whole_large" --whole --workers 18
+```
+
+The [scan check](native_adapter/tests/check_scan_reductions.py) also
+compares Decimal AVG and SUM together. The Python reference calculated
+the complete aggregate argument tuple for every surviving input row.
+The mixed Decimal case tested 2,256 ordered pairs of 48 plans on 243
+rows including NULL, infinities and NaN. The verifier matched 80 pairs
+and declined 2,176, agreeing with the reference throughout.
 
 ### Possible results under matching reduction schedules
 

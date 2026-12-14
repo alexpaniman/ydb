@@ -1523,7 +1523,7 @@ result on either side also occurs on the other. Two runs can return
 different values. A physical plan can restrict the schedules through its
 partitioning or input order, so this check only accepts logical plans.
 
-For Decimal SUM, a large positive partial sum can overflow before
+For Decimal SUM and AVG, a large positive partial sum can overflow before
 negative values cancel it. Run the same check on TPC-DS Q25 to compare
 the possible results without assuming a smaller table or smaller amounts.
 
@@ -1537,9 +1537,25 @@ The report lists each pair of matched aggregates in `matched_reductions`.
 Q25 needs the scheduling premise because its sums consume a join. For a
 single unchanged scan, ordinary `verify` can match visits directly through
 filters and ordered projections. A `logical_scan_reduction` proof covers
-every possible result, including overflow.
+every possible result, including overflow. Decimal AVG also requires
+that each group's count fits Uint64.
 
-For Q17 the report also contains `schedule_independent_projection`.
+Both the ordinary `verify` command and the schedule check can report
+`schedule_independent_projection`. Its positions refer to the original
+output. They share the original input limits, even when the report
+includes a separate proof with stricter limits. For example, the Q25
+report at 10¹⁸ proves the two item columns and two store columns
+together. The three monetary totals remain open.
+
+For Q17, run the ordinary check on the same pair.
+
+```bash
+python3 -m native_adapter verify "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --rows 2 --solver "$z3"
+```
+
+The full comparison returns `UNKNOWN` with exit code 2.
+Read `schedule_independent_projection` for the unconditional part.
 It proves that the item ID, description, state and three counts agree
 together, including which groups reach the output. The zero-based
 positions are `[0, 1, 2, 3, 7, 11]`. This claim holds at both two and
