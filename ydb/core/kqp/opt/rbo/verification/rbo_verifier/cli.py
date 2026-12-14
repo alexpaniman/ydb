@@ -571,6 +571,20 @@ def _optional_output_comparison(options, pair, observation, bound, started):
     return details
 
 
+def _explain_projection(report, inputs, observation, bound):
+    """Keep the original UNKNOWN even if a subset of columns can be proved."""
+    from .bundle import logical_reduction_projection
+
+    if report.get("status") != "UNKNOWN":
+        return
+    try:
+        projection = logical_reduction_projection(*inputs, observation, bound)
+    except (ValueError, RecursionError, _ConstructionTimeout, MemoryError):
+        return
+    if projection:
+        report["schedule_independent_projection"] = projection
+
+
 def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver, boundaries):
     """Use the same fallback whether or not a small example was attempted."""
     from . import average_limits, decimal_probe
@@ -603,6 +617,8 @@ def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver
             return None  # Keep the original construction failure.
     if report is not None:
         report["construction_limit"] = str(error)
+        if not boundaries and "restricted_proofs" in report and "conditional_proof" not in report:
+            _explain_projection(report, inputs, observation, bound)
     return report
 
 
@@ -856,6 +872,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                             else:
                                 from . import average_limits
                                 proofs = average_limits.restricted_proof(*args)
+                                if pair_diagnostics and not boundaries:
+                                    _explain_projection(example, inputs, observation_options["observation_snapshot"], bound)
                         if proofs:
                             example["restricted_proofs"] = proofs
                     except (ValueError, SolverError, _ConstructionTimeout, MemoryError):

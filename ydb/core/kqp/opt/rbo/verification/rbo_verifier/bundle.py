@@ -363,22 +363,35 @@ def _logical_aggregate_pair(before, after, observation, row_bound, *, stable_avg
     return before, left, right, ordered, a.order if terminal else ()
 
 
+def _projection_report(left, right, ordered, order, row_bound):
+    from .reduction_projection import independent_projection
+
+    if ordered and not order:
+        return None
+    indices = independent_projection((left, right), row_bound, order, require_all=False)
+    if not indices:
+        return None
+    fields = left.snapshot.plan.output
+    return {"positions": indices, "columns": [fields[i] for i in indices],
+            "observation_kind": "sequence" if ordered else "bag", "proof_method": "logical_reduction_projection"}
+
+
+def logical_reduction_projection(before, after, observation, row_bound):
+    """Prove a joint projection at the requested bound, without a schedule premise."""
+    _, left, right, ordered, order = _logical_aggregate_pair(
+        before, after, observation, row_bound, stable_avg_union=False)
+    return _projection_report(left, right, ordered, order, row_bound)
+
+
 def verify_logical_reduction_schedules(before, after, observation, row_bound):
     """Compare possible logical results under a common domain of joint schedules."""
     from .logical_congruence import joint_reduction_observation
-    from .reduction_projection import independent_projection
 
     _, left, right, ordered, order = _logical_aggregate_pair(
         before, after, observation, row_bound, stable_avg_union=True)
     kind = "sequence" if ordered else "bag"
     mode = left.snapshot.semantic_mode
-    projection = None
-    if mode is not None and (order or not ordered):
-        indices = independent_projection((left, right), row_bound, order, require_all=False)
-        if indices:
-            fields = left.snapshot.plan.output
-            projection = {"positions": indices, "columns": [fields[i] for i in indices],
-                          "observation_kind": kind, "proof_method": "logical_reduction_projection"}
+    projection = _projection_report(left, right, ordered, order, row_bound)
     proof = joint_reduction_observation(left, right, row_bound)
     if proof is not None and (proof[0] == "sequence" or order or not ordered):
         return proof[1], kind, mode, projection

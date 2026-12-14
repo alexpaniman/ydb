@@ -7,12 +7,14 @@ of all surviving output positions, including multiplicity and errors.
 
 from dataclasses import dataclass, replace
 
+from .aggregate_stability import decimal_reduction
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .bounds import RowBound
 from .integral_average import integral_average_input
 from .integral_variance import integral_deviation_input
 from .ir import (
-    Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Expr, Filter, Plan, Project, SnapshotError, expression_columns,
+    Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Expr, Filter, LateralApply, Plan, Project, SnapshotError, UnionAll,
+    expression_columns, plan_node_inputs,
 )
 from .logical_congruence import moment_summary, proven_observation
 from .subquery_rules import repeatable_lookup_group
@@ -23,7 +25,7 @@ from .types import DOUBLE
 class _Projection:
     plan: Plan
     visible: frozenset[int]
-    has_moments: bool
+    has_reductions: bool
 
 
 def _pure_consumer(expr: Expr) -> bool:
@@ -72,83 +74,142 @@ def _private_minimum(trait: AggregateTrait) -> AggregateTrait:
                           trait.output_nullable, False, False)
 
 
+@dataclass(frozen=True, slots=True)
+class _Private:
+    # A presence marker may be copied or tested for NULL. A discarded
+    # value cannot be read at all, even by a NULL test.
+    markers: frozenset[str] = frozenset()
+    discarded: frozenset[str] = frozenset()
+
+    def visible(self, name):
+        return name not in self.markers and name not in self.discarded
+
+    def safe_use(self, expr):
+        return ((not self.discarded or self.discarded.isdisjoint(expression_columns(expr)))
+                and (not self.markers or self.markers.isdisjoint(_value_columns(expr))))
+
+
+def _hide_reductions(side, group, bound, needed):
+    """Keep the groups and their multiplicities. Only hide total reductions."""
+    if group.phase != "undefined" or group.distinct_all:
+        return None
+    floating = side.snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
+    moments = {t.output for t in group.aggregates if floating and (integral_average_input(t) or integral_deviation_input(t))}
+    decimals = {t.output for t in group.aggregates if decimal_reduction(t)}
+    if not (moments or decimals):
+        return group, _Private(), False
+
+    # This summary chooses candidates only. Reprove every surviving lane
+    # and the complete row selection on the reduced plans below.
+    summary = moment_summary(side, group, bound)
+    unstable = summary.unstable if summary else moments | decimals
+    maximum = summary.maximum if summary else 1 << 64
+    hidden = unstable | (moments - needed)
+    markers, discarded, kept = set(), set(), []
+    for t in group.aggregates:
+        if t.output not in hidden:
+            kept.append(t)
+        elif t.output in decimals:
+            # Infinity and NaN are values. Never expose a replacement's
+            # presence, and require a representable count for Decimal AVG.
+            if t.function == "avg" and maximum >= 1 << 64:
+                return None
+            discarded.add(t.output)
+        else:
+            # MIN sees a member iff the raw moment does. Singleton sample
+            # deviation is a present NaN. AVG's Uint64 count can wrap and
+            # block finalization can then emit NULL.
+            if integral_average_input(t) and maximum >= 1 << 64:
+                if not t.output_nullable:
+                    return None
+                discarded.add(t.output)
+            else:
+                markers.add(t.output)
+            kept.append(_private_minimum(t))
+    if not kept and not group.keys:
+        # Keep a global group's one row, including on an empty input.
+        first = group.aggregates[0]
+        kept.append(AggregateTrait(first.input, "count", first.output, "Uint64", False, False, False))
+    return replace(group, aggregates=tuple(kept)), _Private(frozenset(markers), frozenset(discarded)), bool(hidden)
+
+
+def _forward(node, private):
+    if isinstance(node, Filter):
+        return (node, private) if private.safe_use(node.predicate) else None
+    if node.logical_window:
+        return None
+    keep, aliases, dropped = [], set(), set()
+    for column in node.columns:
+        if column.error_on_null or column.require_total or column.require_at_most_one is not None:
+            return None
+        expr = column.expression
+        if expr.kind == "column" and expr.column in private.markers:
+            aliases.add(column.output)
+        elif not private.safe_use(expr):
+            if not _pure_consumer(expr):
+                return None
+            dropped.add(column.output)
+            continue
+        keep.append(column)
+    return replace(node, columns=tuple(keep)), _Private(frozenset(aliases), frozenset(dropped))
+
+
 def _erase(side: ValidatedPlan, bound: RowBound) -> _Projection | None:
     snapshot = side.snapshot
     plan = snapshot.plan
-    if snapshot.stage_graph or snapshot.semantic_mode != BINARY64_SEMANTIC_MODE or plan.subplans:
+    if snapshot.stage_graph:
         return None
     nodes = plan.node_map()
-    current = nodes[plan.root]
-    consumers = []
-    while isinstance(current, (Project, Filter)):
-        consumers.append(current)
-        current = nodes[current.input]
-    if not isinstance(current, Aggregate) or sum(isinstance(n, Aggregate) for n in plan.nodes) != 1:
-        return None
-    group = current
-    moments = {t.output for t in group.aggregates if integral_average_input(t) or integral_deviation_input(t)}
-    others = replace(group, aggregates=tuple(t for t in group.aggregates if t.output not in moments))
-    if not repeatable_lookup_group(others):
-        return None
-    if not moments:
-        # A pruning rule may already have removed the unused reductions.
-        return _Projection(plan, frozenset(range(len(plan.output))), False)
-    # Include every occurrence, even in groups discarded by a later consumer.
-    summary = moment_summary(side, group, bound)
-    if summary is None:
-        return None
-    hidden = summary.unstable | (moments - _value_demand(plan.output, consumers))
-    if not hidden:
-        return _Projection(plan, frozenset(range(len(plan.output))), True)
-    # MIN sees a present integer iff the original reduction has a member.
-    # A singleton deviation is a present NaN. Its Double count cannot
-    # wrap to zero. AVG uses Uint64, and block finalization can emit NULL
-    # on wrap. An unused nullable AVG is still total in that case, but
-    # even its presence must stay private.
-    dropped = set()
-    if summary.maximum >= 1 << 64:
-        for trait in group.aggregates:
-            if trait.output in hidden and integral_average_input(trait):
-                if not trait.output_nullable:
-                    return None
-                dropped.add(trait.output)
-    markers = hidden - dropped
+    protected = {k for s in plan.subplans for k in (s.root, *s.consumers)}
+    visited = set()
+    has_reductions = False
 
-    def safe_use(expr):
-        # A dropped computation has no surviving value or NULL flag.
-        # A private minimum exposes its NULL flag but never its number.
-        return ((not dropped or dropped.isdisjoint(expression_columns(expr)))
-                and (not markers or markers.isdisjoint(_value_columns(expr))))
-
-    nodes[group.id] = replace(group, aggregates=tuple(
-        _private_minimum(t) if t.output in hidden else t for t in group.aggregates))
-    for node in reversed(consumers):
-        if isinstance(node, Filter):
-            if not safe_use(node.predicate):
+    def visit(key, outputs):
+        nonlocal has_reductions
+        consumers = []
+        while True:
+            # Only change a private tree above the groups. Shared scans,
+            # subquery bindings and all group inputs stay intact.
+            if key in visited or key in protected:
                 return None
-            continue
-        if node.logical_window:
+            visited.add(key)
+            node = nodes[key]
+            if not isinstance(node, (Project, Filter)):
+                break
+            consumers.append(node)
+            key = node.input
+        if isinstance(node, Aggregate):
+            result = _hide_reductions(side, node, bound, _value_demand(outputs, consumers))
+            if result is None:
+                return None
+            nodes[key], private, found = result
+            has_reductions |= found
+        elif isinstance(node, UnionAll) and not node.ordered:
+            arms = [visit(arm.node, arm.columns) for arm in node.inputs]
+            if any(a is None for a in arms):
+                return None
+            # One unstable arm hides this position in the entire union.
+            # Match by port, including reordered columns and repeated names.
+            keep = [i for i in range(len(node.output))
+                    if all(a.visible(port.columns[i]) for a, port in zip(arms, node.inputs))]
+            output = tuple(node.output[i] for i in keep)
+            inputs = tuple(replace(port, columns=tuple(port.columns[i] for i in keep)) for port in node.inputs)
+            nodes[key] = replace(node, inputs=inputs, output=output)
+            private = _Private(discarded=frozenset(node.output) - set(output))
+        else:
             return None
-        keep = []
-        aliases = set()
-        for column in node.columns:
-            if column.error_on_null or column.require_total or column.require_at_most_one is not None:
+        for consumer in reversed(consumers):
+            result = _forward(consumer, private)
+            if result is None:
                 return None
-            expr = column.expression
-            if expr.kind == "column" and expr.column in markers:
-                # Direct aliases transport presence. NaN cleanup and
-                # other computations may change it.
-                aliases.add(column.output)
-                keep.append(column)
-            elif safe_use(expr):
-                keep.append(column)
-            elif not _pure_consumer(expr):
-                return None
-        markers = aliases
-        dropped = {c.output for c in node.columns} - {c.output for c in keep}
-        nodes[node.id] = replace(node, columns=tuple(keep))
-    visible = frozenset(i for i, name in enumerate(plan.output) if name not in markers and name not in dropped)
-    return _Projection(replace(plan, nodes=tuple(nodes.values())), visible, True)
+            nodes[consumer.id], private = result
+        return private
+
+    private = visit(plan.root, plan.output)
+    if private is None or any(visited.intersection(plan_node_inputs(n)) for n in plan.nodes if n.id not in visited):
+        return None
+    visible = frozenset(i for i, name in enumerate(plan.output) if private.visible(name))
+    return _Projection(replace(plan, nodes=tuple(nodes.values())), visible, has_reductions)
 
 
 def independent_projection(sides: tuple[ValidatedPlan, ValidatedPlan], bound: RowBound,
@@ -158,8 +219,11 @@ def independent_projection(sides: tuple[ValidatedPlan, ValidatedPlan], bound: Ro
     The caller validates the original output contract, removes a common
     terminal sort and slice, and supplies its visible sort positions.
     """
+    if not any(integral_average_input(t) or integral_deviation_input(t) or decimal_reduction(t)
+               for s in sides for n in s.snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates):
+        return None
     left, right = (_erase(s, bound) for s in sides)
-    if left is None or right is None or not (left.has_moments or right.has_moments):
+    if left is None or right is None or not (left.has_reductions or right.has_reductions):
         return None
     common = left.visible & right.visible
     if (not common or (require_all and len(common) != len(sides[0].snapshot.plan.output))
@@ -183,4 +247,13 @@ def independent_projection(sides: tuple[ValidatedPlan, ValidatedPlan], bound: Ro
     if proven_observation(a.snapshot, b.snapshot, before_evaluation=True, row_bound=bound,
                           schemas=(a.schemas, b.schemas), preserve_scan_order=False) == "bag":
         return indices
+    if (any(s.snapshot.plan.subplans or any(isinstance(n, LateralApply) for n in s.snapshot.plan.nodes)
+            for s in projected)
+            and all(repeatable_lookup_group(n) for s in projected for n in s.snapshot.plan.nodes
+                    if isinstance(n, Aggregate))):
+        # A correlated EXISTS can become a join with a set of marker
+        # keys. Recheck all consumers of the surviving, exact reductions.
+        from .subquery_congruence import correlated_bag_observation
+        if correlated_bag_observation(a, b, bound) == "bag" or correlated_bag_observation(b, a, bound) == "bag":
+            return indices
     return None
