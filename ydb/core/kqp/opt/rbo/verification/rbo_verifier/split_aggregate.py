@@ -242,6 +242,21 @@ def _collapse(validated):
     return candidate
 
 
+def split_unwraps_total(validated):
+    """Certify only the unwraps removed by the grouped split recognizer.
+
+    The caller keeps both original reduction trees. The unique non-padding
+    producer per group establishes presence regardless of rounding order.
+    """
+    try:
+        candidate = _collapse(validated)
+    except (_OutsideSplit, SnapshotError, AnalysisError):
+        return False
+    return candidate is not validated and not any(
+        p.error_on_null or p.require_total or p.require_at_most_one is not None
+        for node in candidate.snapshot.plan.nodes if isinstance(node, Project) for p in node.columns)
+
+
 def split_aggregate_observation(before, after, row_bound, *, exact_avg_inputs=False):
     """Prove the normalized bags, including aggregate bounds on both sides."""
     if any(v.snapshot.stage_graph is not None for v in (before, after)):
