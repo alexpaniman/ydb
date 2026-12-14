@@ -34,7 +34,7 @@ One comparison can require more than one condition.
 | Comparison | Rows per table | Integral AVG or deviation | Scalar error | Decimal SUM | Concat | Total unknown |
 |---|---:|---:|---:|---:|---:|---:|
 | Rewrite | 2 | 1 | 4 | 0 | 0 | 5 |
-| Rewrite | 10¹⁸ | 16 | 3 | 6 | 1 | 26 |
+| Rewrite | 10¹⁸ | 16 | 3 | 6 | 2 | 27 |
 | Whole logical result | 2 | 1 | 3 | 0 | 0 | 4 |
 | Whole logical result | 10¹⁸ | 11 | 2 | 3 | 1 | 17 |
 
@@ -50,6 +50,17 @@ rows, checking it at the producer or at the consumer can give different
 answers for the same rewrite. Q17 proves with at most one
 `catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
 That limit excludes valid repeat purchases.
+
+At `77ead8d37fe`, 13,299 of 13,302 prior reports matched field for field.
+The three changes all concern [Q84](#tpc-ds-q84-and-evaluation-of-discarded-names)
+at Logical Rewrites II. At two rows the proof method changed from
+`logical_sort_limit_congruence` to `logical_checked_concat_congruence`.
+At one million and 10¹⁸ rows the old layout proof skipped a check on
+discarded names. Both unrestricted checks now return `UNKNOWN`.
+With Z3 4.16.0 all 2,002 verifier tests and 61 inspector tests passed
+without skips. The standalone two-row batch took 42.31 seconds with 18
+workers alongside other suites. The offline source SHA-256 was
+`e15dba4fab64d66f3ecc4ce3ed1e910b6f3a17f728d44647e4d3c89535d71a47`.
 
 At `aa84dd9cdb7` all 13,302 prior verdicts matched field for field.
 All 1,997 verifier tests and 61 inspector tests passed with Z3 4.16.0
@@ -2512,21 +2523,22 @@ proof that accounts for integral AVG and sample deviation rounding.
 | 2 | 878 | 3 | 5 |
 | 3 | 870 | 3 | 13 |
 | 10 | 864 | 3 | 19 |
-| One million | 863 | 3 | 20 |
-| 10¹⁸ | 857 | 3 | 26 |
+| One million | 862 | 3 | 21 |
+| 10¹⁸ | 856 | 3 | 27 |
 
 | Suite | Captured stages | Proved at two rows | Proved at one million | Proved at 10¹⁸ |
 |---|---:|---:|---:|---:|
 | TPC-H | 120 | 120 | 120 | 120 |
 | ClickBench | 117 | 117 | 117 | 116 |
-| TPC-DS | 649 | 641 | 626 | 621 |
+| TPC-DS | 649 | 641 | 625 | 620 |
 
-For the intermediate bounds we reused the 857 proofs at 10¹⁸ and the
-three replayed two-row witnesses. The verifier checked the remaining
-26 pairs directly and cross-checked the 21 large-bound proofs added
-since `aa961a36af2` at each bound. These runs allowed 60 seconds each
-for construction and solving, 240 seconds wall time and scalar witness
-search. At three rows, nine cases reached integral AVG rounding exclusions
+The standalone [batch check](offline/README.md#quick-batch-check) at
+`77ead8d37fe` checked all five bounds in 37 seconds with 18 workers.
+It reused 3,452 larger-bound proofs across the 4,430 results.
+The statuses agreed with all separate two-row and large-bound runs and
+the 47 separately checked cases at each intermediate bound. Both the
+construction and solver budgets were 60 seconds per case. Scalar
+witness search was enabled. At three rows, nine cases reached integral AVG rounding exclusions
 and four reached scalar cardinality guards. At ten rows there were fifteen
 AVG exclusions and four scalar guards. Each inconclusive case at these
 two bounds has a replayed example of the arithmetic or scalar condition.
@@ -2705,7 +2717,7 @@ the three replayed counterexamples unchanged.
 |---|---|---:|---:|
 | 2 | Stage | 4 | 1 |
 | 2 | Whole logical result slot | 3 | 1 |
-| 10¹⁸ | Stage | 11 | 15 |
+| 10¹⁸ | Stage | 12 | 15 |
 | 10¹⁸ | Whole logical result slot | 7 | 10 |
 
 Use the following options with `verify` for the first group. Each listed
@@ -2720,13 +2732,13 @@ apply only to the corresponding query.
 | TPC-DS Q25 | 1 | `--integer-range /Root/test/ds/item.i_item_sk=1..502000` <br> `--integer-range /Root/test/ds/store_sales.ss_ticket_number=1..24000000000` <br> `--integer-range /Root/test/ds/catalog_sales.cs_order_number=1..16000000000` |
 | TPC-DS Q54 | 2 | `--determines /Root/test/ds/date_dim:d_year,d_moy=d_month_seq` <br> `--table-rows /Root/test/ds/store=10000001000` |
 | TPC-DS Q77 | 3 | `--integer-range /Root/test/ds/catalog_sales.cs_call_center_sk=1..60` <br> `--integer-range /Root/test/ds/catalog_returns.cr_call_center_sk=1..60` |
-| TPC-DS Q84 | 1 | `--max-text-bytes /Root/test/ds/customer.c_first_name=2147483646` |
+| TPC-DS Q84 | 2 | `--max-text-bytes /Root/test/ds/customer.c_first_name=2147483646` |
 
 Q6 scalar inlining and its whole logical result now prove through 10¹⁸
 with the calendar constraint. The independent two-row SMT model confirmed
 both comparisons with structural shortcuts disabled. If the month sequence
 may differ from day to day, both large-bound proofs decline. In Q84,
-increasing the byte cap by one leaves both comparisons open.
+increasing the byte cap by one leaves both rewrites and the whole logical result open.
 
 ```bash
 pair="$corpus/cases/tpcds-q6-r0-s0-inline-scalar-subplans"
@@ -2752,8 +2764,11 @@ python3 -m native_adapter verify-moment-inputs "$pair/before.json" "$pair/after.
 The [logical Concat proof](native_adapter/README.md#checking-concatenated-lengths-on-eligible-rows)
 compares the two original roots, including their selectors. At two rows
 per table this replaces a chain of five rewrite proofs with one direct
-proof for the whole logical result. Both the whole result and filter
-pushdown prove through ten rows per table.
+proof for the whole logical result. The whole result, filter pushdown
+and Logical Rewrites II all prove through ten rows per table.
+The last rewrite changes Sort plus Limit into TopSort. The earlier
+layout proof expanded TopSort even when the payload could fail.
+Both rewrites now report the same byte condition from eleven rows on.
 
 The same comparisons prove with at most ten customers, eleven store
 returns and 10¹⁸ rows in each of the other four tables. Even if the joins
@@ -2761,16 +2776,16 @@ produce 110 rows, the other nine customers can fill only 99 positions.
 The first 100 must include every eligible customer's name. With eleven
 customers and ten returns, all 100 positions can come from the other
 ten customers. These cases agree with the [native evaluation traces](FINDINGS.md#a-discarded-customer-name-can-raise-an-error-in-a-generated-q84-variant).
-Across 220 checks on the two pairs with varying customer and return caps,
-88 proved directly and 132 required the byte condition. Each result
-matched the independent test that the other customers can fill fewer
-than 100 positions.
+At `77ead8d37fe` we checked customer caps 1 through 11 against return
+caps 1, 5, 9, 10, 11, 12, 25, 50, 99 and 100. Across the three pairs,
+213 of 330 checks proved directly and 117 required the byte condition.
+Each matched the independent test `(customers − 1) × returns < 100`.
 
 At 10¹⁸ rows without table caps, the verifier reports `UNKNOWN` and the
 condition on the total byte length of each eligible name. A local
 100,000-row TPC-DS customer export with the captured column header
-had a maximum of 24 bytes including the separator. Both comparisons
-proved for this export with arbitrary data in the other five tables
+had a maximum of 24 bytes including the separator. The filter rewrite
+and whole result proved for this export with arbitrary data in the other five tables
 within the bound. The size-only check also sufficed. The export with
 header had 13,214,443 bytes and SHA-256
 `a3eb0402dee7a7a718dec98a16d63176e166189227df12adf5ba69c4c7d657c7`.
