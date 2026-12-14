@@ -14,7 +14,7 @@ from native_adapter.cli import main
 from native_adapter.group_csv import check_group_files
 from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import (
-    Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
+    Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
     Join, JoinKey, Plan, Project, Projection, ResultObservation, Scan, ScanColumn, Snapshot, Sort, SortOrder,
     StageGraph, Table, UnionAll, UnionInput, VarianceStateType,
 )
@@ -487,6 +487,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.assertNotIn("input_semantic_mode", report)
         self.assertEqual(report["matched_reductions"], [{"before": "g", "after": "g", "uses": 1}])
         self.assertEqual(report["observation_kind"], "sequence")
+        self.assertEqual(report["schedule_independent_projection"]["columns"], ["k"])
         other = replace(group, aggregates=(replace(group.aggregates[0], input="w"),))
         self.plans["after"] = plan(self.scans[1], self.join, other, self.sort)
         self.check("verify-reduction-schedules", *self.args, "--rows", "12", status="UNKNOWN")
@@ -510,6 +511,57 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.assertEqual(proof(projected).proof_method, "logical_scan_reduction")
         self.assertIsNone(proof(replace(projected, ordered=False)))
         self.assertIsNone(proof(replace(projected, columns=(projected.columns[0], Projection("v", col("w"))))))
+
+    def test_decimal_mean_preserves_order_on_one_scan_and_requires_a_representable_count(self):
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        plan, total = self.decimal_plans(35)
+        mean = replace(total.aggregates[0], function="avg", state=AverageStateType("Decimal(35,2)", "Uint64", True))
+        group = replace(total, aggregates=(mean,))
+        has_key = Expr("exists", (col("k"),))
+        has_value = Expr("exists", (col("v"),))
+        together = Filter("both", "s", Expr("and", (has_key, has_value)))
+        left = plan(together, replace(group, input="both"))
+
+        def split(trait):
+            return plan(Filter("f", "s", has_key), Filter("g2", "f", has_value),
+                        replace(group, input="g2", aggregates=(trait,)))
+
+        def proof(a, b, bound):
+            return build_transformation_pair_problem(a, b, bound, observation_snapshot=a, structural_only=True)
+
+        right = split(mean)
+        for a, b in ((left, right), (right, left)):
+            self.assertEqual(proof(a, b, (1 << 64) - 1).proof_method, "logical_scan_reduction")
+            self.assertIsNone(proof(a, b, 1 << 64))
+        self.assertIsNone(proof(left, split(replace(mean, input="w")), 12))
+        self.assertIsNone(proof(left, split(total.aggregates[0]), 12))
+
+    def test_decimal_projection_requires_every_key_and_blocks_count_wrap(self):
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        plan, group = self.decimal_plans(35)
+        mean = replace(group.aggregates[0], function="avg", state=AverageStateType("Decimal(35,2)", "Uint64", True))
+        group = replace(group, aggregates=(mean,))
+        cross = replace(self.join, kind="cross", keys=())
+        match = Filter("f", "j", Expr("eq", (col("k"), col("ik"))))
+        left = plan(self.scans[1], cross, match, replace(group, input="f"), self.sort)
+        right = plan(self.scans[1], self.join, group, self.sort)
+        self.plans.update(before=left, after=right, anchor=left)
+        report = self.check("verify-reduction-schedules", *self.args, "--rows", str((1 << 32) - 1))
+        self.assertEqual(report["schedule_independent_projection"]["positions"], [0])
+        report = self.check("verify-reduction-schedules", *self.args, "--rows", str(1 << 32), status="UNKNOWN")
+        self.assertNotIn("schedule_independent_projection", report)
+
+        def proof(a, b):
+            return build_transformation_pair_problem(a, b, 12, observation_snapshot=a, structural_only=True)
+
+        self.assertIsNone(proof(left, right))
+        left, right = (replace(s, plan=replace(s.plan, output=("k",))) for s in (left, right))
+        self.assertEqual(proof(left, right).proof_method, "logical_reduction_projection")
+        changed = replace(self.join, keys=(), kind="cross")
+        other = replace(right, plan=replace(right.plan, nodes=(*right.plan.nodes[:2], changed, group, self.sort)))
+        self.assertIsNone(proof(left, other))
 
     def test_decimal_schedules_require_stable_inner_sums(self):
         for precision, status in ((7, "VERIFIED_BOUNDED_CONDITIONAL"), (34, "UNKNOWN")):
@@ -693,6 +745,40 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         changed = self.check("verify-reduction-schedules", *self.args, "--rows", "7", status="UNKNOWN")
         self.assertNotIn("schedule_independent_projection", changed)
 
+    def test_union_projection_checks_each_port_and_preserves_filters(self):
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        def form(side, *, change_count=False, hidden_filter=False, output=("key", "n", "m")):
+            count = AggregateTrait("v", "count", "n", "Uint64", False, False, False)
+            mean, dev = self.group.aggregates
+            group = replace(side.plan.node_map()["g"], aggregates=(mean, count))
+            second = replace(group, id="other", aggregates=(replace(count, input="k") if change_count else count, dev))
+            project = Project("p", second.id, (
+                Projection("copies", col("n")), Projection("value", col("dev")), Projection("id", col("k"))), False)
+            ports = (UnionInput(group.id, ("k", "n", "mean")), UnionInput(project.id, ("id", "copies", "value")))
+            union = UnionAll("both", ports, ("key", "n", "m"), False)
+            nodes = [*side.plan.nodes[:-2], group, second, project, union]
+            if hidden_filter:
+                nodes.append(Filter("having", union.id, Expr("is_nan_double", (col("m"),), result_type="Bool", nullable=True)))
+            nodes.append(replace(self.sort, input=nodes[-1].id, order=(SortOrder("key", True, True),)))
+            return replace(side, plan=Plan(tuple(nodes), self.sort.id, output, ()))
+
+        a, b = form(self.before), form(self.after)
+        self.plans.update(before=a, after=b, anchor=a)
+        report = self.check("verify-reduction-schedules", *self.args, "--rows", "7")
+        self.assertEqual(report["schedule_independent_projection"]["columns"], ["key", "n"])
+
+        def proof(a, b):
+            return build_transformation_pair_problem(a, b, 7, observation_snapshot=a, structural_only=True)
+
+        self.assertIsNone(proof(a, b))
+        outputs = ("key", "n")
+        left, right = (form(side, output=outputs) for side in (self.before, self.after))
+        self.assertEqual(proof(left, right).proof_method, "logical_reduction_projection")
+        self.assertIsNone(proof(left, form(self.after, change_count=True, output=outputs)))
+        self.assertIsNone(proof(*(form(side, hidden_filter=True, output=outputs)
+                                  for side in (self.before, self.after))))
+
     def test_schedule_independent_projection_cannot_discard_having_or_order(self):
         from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
         having = Filter("h", "g", Expr("is_nan_double", (col("dev"),), result_type="Bool", nullable=True))
@@ -801,6 +887,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         args = [*self.args, "--rows", "10", "--solver", os.environ["RBO_Z3"]]
         report = self.check("verify", *args, status="UNKNOWN")
         self.assertNotIn("witness", report)
+        self.assertEqual(report["schedule_independent_projection"]["positions"], [0, 2])
         example = report["rounding_example"]
         rows = example["witness"]
         x = (1 << 54) // 5 + 3
