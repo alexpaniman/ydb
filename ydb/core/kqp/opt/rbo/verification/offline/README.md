@@ -86,11 +86,18 @@ concrete witness also refutes larger caps (`witness_row_bound`).
 `--explicit-rows` constructs the row obligations independently at every
 bound. Use small bounds for that mode.
 
-The command validates the corpus and groups cases by their original
-observation. Each worker keeps at most four decoded plans for its current
-group, rechecking the file digest on reuse. Every comparison constructs
-its own proof. Solver and construction timeouts apply per check. The
-default is one worker. Parallel workers use POSIX fork. For per-case
+The command validates every file, including those outside the selection.
+With multiple workers it checks hashes in parallel, then closes the
+validation threads before starting proof workers with POSIX fork.
+The default is one worker.
+
+Cases sharing the original observation run together. Within each group,
+the worker follows matching plan digests so the output of one rewrite
+can serve as the next input. Each worker keeps at most four decoded
+plans for its current group. It rechecks each file digest on reuse and
+keeps different decoding modes separate. Branches, cycles and repeated
+cases each retain their own comparisons. Every comparison constructs
+its own proof. Solver and construction timeouts apply per check. For per-case
 memory limits, process isolation and persistent receipts, use
 [`offline run`](#check-a-rule-across-queries).
 

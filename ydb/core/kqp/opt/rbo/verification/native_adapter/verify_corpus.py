@@ -1,7 +1,7 @@
 """Replay imported native rewrites with a small, process-local plan cache."""
 
 import argparse
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 import json
@@ -43,12 +43,34 @@ class PlanCache:
         return plan, digest
 
 
+def _chain_order(cases):
+    """Keep the previous output hot when the next rewrite reads the same bytes."""
+    starts = defaultdict(deque)
+    ends = set()
+    for case in cases:
+        inputs = case["inputs"]
+        starts[inputs["before"]["sha256"]].append(case)
+        ends.add(inputs["after"]["sha256"])
+
+    # Start with open chains, including fragments left by selection. A
+    # second pass picks up branches, duplicate edges, self-loops and cycles.
+    # Each pop schedules exactly one case, regardless of repeated digests.
+    roots = [key for key in starts if key not in ends]
+    for start in [*roots, *starts]:
+        while starts[start]:
+            key = start
+            while starts.get(key):
+                case = starts[key].popleft()
+                yield case
+                key = case["inputs"]["after"]["sha256"]
+
+
 def _check_group(job):
     """Cases with the same original observation usually share adjacent plans."""
     root, cases, flags = job
     cache = PlanCache()
     results = []
-    for case in cases:
+    for case in _chain_order(cases):
         inputs = case["inputs"]
         paths = {role: relative_file(root, item["path"]) for role, item in inputs.items()}
         expected = {paths[role]: item["sha256"] for role, item in inputs.items()}
@@ -63,7 +85,7 @@ def _check_group(job):
 
 
 def _selected(options):
-    cases = load_corpus(options.corpus)["cases"]
+    cases = load_corpus(options.corpus, workers=options.workers)["cases"]
     ids = set(options.case)
     if missing := ids.difference(c["id"] for c in cases):
         raise OfflineError(f"unknown case IDs: {sorted(missing)}")
@@ -108,6 +130,10 @@ def run(options):
     if workers == 1:
         results = [item for job in jobs for item in _check_group(job)]
     else:
+        # Wide plans cost more to decode. Start the largest groups first
+        # so they can overlap smaller jobs at the end of the queue.
+        jobs.sort(key=lambda job: sum(item["bytes"] for case in job[1]
+                                      for item in case["inputs"].values()), reverse=True)
         # Fork once per worker before any checks. POSIX construction timers
         # and solver requests stay private to the worker's main thread.
         with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork")) as pool:

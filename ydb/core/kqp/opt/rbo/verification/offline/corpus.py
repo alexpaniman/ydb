@@ -272,7 +272,7 @@ def insert_case(root, manifest, case_id, provenance, *, scope, before=None, afte
             shutil.rmtree(temporary)
 
 
-def load_corpus(root: Path) -> dict:
+def load_corpus(root: Path, *, workers: int = 1) -> dict:
     manifest = read_json(root / "corpus.json")
     if (set(manifest) != {"format", "version", "cases"} or manifest["format"] != FORMAT
             or type(manifest["version"]) is not int or manifest["version"] != VERSION
@@ -302,7 +302,19 @@ def load_corpus(root: Path) -> dict:
             raise OfflineError(f"missing inputs in {case_id}")
         if case["scope"] != "bundle" and set(case["inputs"]) != required:
             raise OfflineError(f"unexpected inputs in {case_id}")
-        validate_case_artifacts(root, case)
+    cases = manifest["cases"]
+    if workers > 1 and len(cases) > 1:
+        # File reads and SHA-256 release the GIL. Join every thread before
+        # the verifier forks, and report failures in manifest order. Even
+        # unselected cases and attachments must pass before any proof runs.
+        from concurrent.futures import ThreadPoolExecutor
+        from functools import partial
+        with ThreadPoolExecutor(min(workers, len(cases), os.cpu_count() or 1)) as pool:
+            for _ in pool.map(partial(validate_case_artifacts, root), cases):
+                pass
+    else:
+        for case in cases:
+            validate_case_artifacts(root, case)
     return manifest
 
 

@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+from itertools import product
 import json
 import os
 from contextlib import redirect_stderr, redirect_stdout
@@ -71,9 +72,53 @@ class CorpusTest(unittest.TestCase):
             self.assertEqual((code, result["status"]), (2, "INVALID_ARGUMENT"))
         path = self.corpus / damaged["inputs"]["after"]["path"]
         path.write_bytes(self.original.read_bytes())
-        code, result = invoke("verify-corpus", self.corpus, "--solver", "unused")
-        self.assertEqual((code, result["status"]), (2, "INVALID_ARGUMENT"))
-        self.assertNotIn("results", result)
+        for workers in (1, 2):
+            for selection in ([], ["--case", "valid"]):
+                code, result = invoke("verify-corpus", self.corpus, "--solver", "unused",
+                                      "--workers", workers, *selection)
+                self.assertEqual((code, result["status"]), (2, "INVALID_ARGUMENT"))
+                self.assertNotIn("results", result)
+
+    def test_chain_order_keeps_branches_cycles_and_repeated_cases(self):
+        edges = ["bc", "ab", "cd", "be", "ab", "ff", "xy", "yx", "hi", "gh"]
+        cases = [{"id": i, "inputs": {"before": {"sha256": a}, "after": {"sha256": b}}}
+                 for i, (a, b) in enumerate(edges)]
+        ordered = [case["id"] for case in verify_corpus._chain_order(cases)]
+        self.assertCountEqual(ordered, range(len(edges)))
+        self.assertEqual(ordered[:3], [1, 0, 2])
+        self.assertEqual(ordered.index(8), ordered.index(9) + 1)
+
+    def test_chain_order_keeps_every_edge_of_small_multigraphs(self):
+        # A digest can have many independent outgoing edges, even when
+        # it also appears as a successor inside a cycle.
+        edges = [{"inputs": {"before": {"sha256": a}, "after": {"sha256": b}}}
+                 for a, b in product("abc", repeat=2)]
+        for graph in product(edges, repeat=4):
+            cases = [dict(edge, id=i) for i, edge in enumerate(graph)]
+            self.assertEqual(sorted(c["id"] for c in verify_corpus._chain_order(cases)), [0, 1, 2, 3])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_scrambled_chain_decodes_each_plan_once_and_keeps_manifest_order(self):
+        # Whitespace makes the archives byte-distinct while retaining the
+        # same valid rewrite and one shared observation for every step.
+        plans = []
+        for i in range(8):
+            path = self.original.with_name(f"step-{i}.json")
+            path.write_bytes(self.original.read_bytes() + b" " * i)
+            plans.append(path)
+        provenance = {"export_kind": "synthetic", "description": "chain"}
+        names = []
+        for i in (0, 4, 2, 6, 1, 5, 3):
+            name = f"case-{len(names)}"
+            names.append(name)
+            import_case(self.corpus, name, provenance, scope="native-pair", before=plans[i],
+                        after=plans[i + 1], observation=plans[0])
+        with patch.object(verify_corpus, "load_for_verification", wraps=load_for_verification) as decode:
+            code, result = invoke("verify-corpus", self.corpus, "--solver", SOLVER, "--workers", 2)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["case_id"] for row in result["results"]], names)
+        self.assertEqual(sum(not c.kwargs["observation"] for c in decode.call_args_list), len(plans))
+        self.assertEqual(sum(c.kwargs["observation"] for c in decode.call_args_list), 1)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_bound_sweeps_preserve_individual_proofs_and_witness_sizes(self):
