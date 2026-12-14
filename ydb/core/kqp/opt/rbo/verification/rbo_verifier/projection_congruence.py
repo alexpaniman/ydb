@@ -7,7 +7,7 @@ from .analysis import AnalysisError, analyze_validated
 from .ir import (
     Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
     ScalarSubplan, Scan, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
-    _total_probe_expression, expression_columns, plan_node_inputs,
+    _total_probe_expression, expression_columns, plan_node_inputs, snapshot_expressions,
 )
 from .logical_congruence import _PURE, input_cardinality_bound, proven_observation
 from .types import STRING_TYPES
@@ -134,7 +134,26 @@ def private_union_prefixes(plan, nodes, *, terminal=None):
     return redundant
 
 
-def _signature(context, intern, *, abstract_body=None, abstract_input=None, expand_top_sort=False):
+def _selector_payloads_total(validated):
+    """Discharge conservative partial markers before changing a selector."""
+    snapshot = validated.snapshot
+    if snapshot.plan.subplans or any(isinstance(n, LateralApply) for n in snapshot.plan.nodes):
+        return False
+    for expr in snapshot_expressions(snapshot):
+        if (expr.kind in {"checked_concat", "opaque", "opaque_double"}
+                or expr.kind == "stable_pickle" and expr.source_type in STRING_TYPES
+                or expr.kind == "text_call" and expr.fingerprint not in {
+                    "Size", "Substring", "StringContains", "EndsWith", "StartsWith", "ParseDate", "ParseTimestamp"}):
+            return False
+    if any(p.error_on_null or p.require_total or p.require_at_most_one is not None
+           for n in snapshot.plan.nodes if isinstance(n, Project) for p in n.columns):
+        from .split_aggregate import split_unwraps_total
+        return split_unwraps_total(validated)
+    return True
+
+
+def _signature(context, intern, *, abstract_body=None, abstract_input=None, expand_top_sort=False,
+               selector_payloads_total=False):
     """Match operator occurrences by input port, resolving column names at each use.
 
     A shared producer has one site. Two equal-looking producers have two distinct
@@ -291,9 +310,6 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
             # this producer's site and any other uses of its input separate.
             layouts.append((Aggregate, node.aggregates))
             node = EmptySource(key)
-        if key in private_prefixes:
-            seen[key] = visit(node.input)
-            return seen[key]
         children = [visit(k) for k in plan_node_inputs(node)]
         ports = tuple(stream for stream, _ in children)
         subplans = context.subplans_by_consumer.get(key, ())
@@ -381,7 +397,14 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
             spec, columns = (node.phase, node.count, node.offset, node.ensure_at_most_one), inputs
         elif isinstance(node, Sort):
             keys = order(node.order, inputs)
-            if expand_top_sort and node.phase == "undefined" and node.limit is not None:
+            # A TopSort can evaluate payloads on rows discarded by a later
+            # LIMIT. Keep that boundary for a potentially failing payload.
+            # A separate proof can establish coverage of its arguments.
+            if (expand_top_sort and node.phase == "undefined" and node.limit is not None
+                    and (partial.isdisjoint(inputs.values()) or selector_payloads_total)):
+                if key in private_prefixes:
+                    seen[key] = children[0]
+                    return seen[key]
                 # The logical row kernel sorts the input, then takes an
                 # ordered prefix. Only the complete prefix can be shared.
                 records.append((Sort, ports, (node.phase, None, keys)))
@@ -509,8 +532,10 @@ def projected_observation(before, after, *, require_layout_change=True, expand_t
 
     try:
         context = analyze_validated(before)
-        first, left_layout = _signature(context, intern, expand_top_sort=expand_top_sort)
-        second, right_layout = _signature(analyze_validated(after), intern, expand_top_sort=expand_top_sort)
+        first, left_layout = _signature(context, intern, expand_top_sort=expand_top_sort,
+                                        selector_payloads_total=expand_top_sort and _selector_payloads_total(before))
+        second, right_layout = _signature(analyze_validated(after), intern, expand_top_sort=expand_top_sort,
+                                          selector_payloads_total=expand_top_sort and _selector_payloads_total(after))
         if first == second and (not require_layout_change or left_layout != right_layout):
             return "sequence" if context.logical_result_ordered() else "bag"
     except (_OutsideProjectionProof, AnalysisError, KeyError, RecursionError):

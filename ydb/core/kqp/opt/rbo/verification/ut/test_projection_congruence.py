@@ -199,6 +199,25 @@ class ProjectionCongruenceTest(unittest.TestCase):
 
         return snapshot, union, top, local, limited
 
+    def test_top_sort_cannot_skip_a_nullable_payload_check_in_a_private_arm(self):
+        snapshot, union, top, local, limited = self._union_prefix_plans(("v", "k"))
+        # A present key can occupy the only slot ahead of a failing NULL.
+        top = replace(top, order=(SortOrder("k", True, False),))
+        local = replace(local, order=(SortOrder("right.k", True, False),))
+        mapped = Project("payload", "right", (
+            Projection("right.k", col("right.k")),
+            Projection("right.v", col("right.k"), error_on_null=True, require_total=True),
+        ), False)
+        arm = replace(union.inputs[1], node=mapped.id)
+        full = replace(union, inputs=(union.inputs[0], arm))
+        before = snapshot(mapped, full, top)
+        after = snapshot(mapped, replace(local, input=mapped.id), limited, top)
+        for a, b in ((before, after), (after, before)):
+            self.assertIsNone(projected_observation(ValidatedPlan(a), ValidatedPlan(b),
+                                                    require_layout_change=False, expand_top_sort=True))
+            self.assertIsNone(build_transformation_pair_problem(
+                a, b, 2, observation_snapshot=before, structural_only=True))
+
     def test_completed_average_union_prefix_requires_stable_means_and_visible_ties(self):
         table = Table("sales", (Column("k", "Int64", True), Column("v", "Int64", True)), ())
         read = Scan("read", table.name, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
