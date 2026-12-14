@@ -592,7 +592,7 @@ def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver
             pass  # The conditional proof is independent of this optional restriction.
     else:
         try:
-            report = decimal_probe.explain(*inputs, observation, bound, timeout_ms, solver)
+            report = decimal_probe.explain(*inputs, observation, bound, timeout_ms, solver, boundaries=boundaries)
             if report is None and all(s.stage_graph is None and s.semantic_mode == BINARY64_SEMANTIC_MODE
                                       for s in inputs):
                 proofs = average_limits.restricted_proof(*inputs, observation, bound, timeout_ms, solver, boundaries)

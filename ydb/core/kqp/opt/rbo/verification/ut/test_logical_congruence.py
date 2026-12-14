@@ -4094,6 +4094,16 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertEqual(proofs["uniform_rows"]["row_bound"], 100000005000000)
         self.assertEqual(proofs["decimal_abs_sums"]["max_decimal_abs_sum"],
                          [{"table": "fact", "column": "amount", "max_scaled": 10**17 - 1}])
+        # A second SUM sees one Decimal(35,2) subtotal. Its precision
+        # suggests two rows, but the original safe bound still works.
+        def summarize(snapshot):
+            final = Aggregate("final", total.id, (), (replace(trait, input="s", output="grand"),), "undefined", False)
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=(*snapshot.plan.nodes, final),
+                                                   root=final.id, output=("grand",)))
+
+        left, right = summarize(before), summarize(after)
+        nested = decimal_probe.explain(left, right, left, bound, 5000, "unused")
+        self.assertEqual(nested["restricted_proofs"]["uniform_rows"]["row_bound"], 100000005000000)
         changed = replace(other, predicate=replace(truth, value=False))
         wrong = replace(after, plan=replace(after.plan, nodes=(changed, scan, swapped, alias, total)))
         self.assertIsNone(decimal_probe.explain(before, wrong, before, bound, 5000, "unused"))
