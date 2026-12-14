@@ -1134,12 +1134,34 @@ Merge into the result stage when every eligible argument tuple is demanded. The 
 compares both the typed arguments and their input bag, preserving the
 possible string-size error on each row. Primary-key joins can tighten the
 upper bound on the number of eligible rows. Each selector on the checked
-output must retain every distinct checked argument tuple. When one scan
-supplies all operands, fix any eligible row of that scan. A prefix longer
-than the maximum number of joined rows contributed by *other* rows of this
-scan contains at least one copy. The count excludes only this scan
-occurrence and uses the same primary-key join bounds. Each copy of these
-arguments has the same value and failure predicate.
+output must retain every distinct checked argument tuple. Each copy of
+the same arguments has the same value and failure predicate.
+
+The [prefix bound](rbo_verifier/row_cardinality.py) fixes an arbitrary
+eligible combination of rows from the scans supplying the arguments.
+With at most `N` combinations of those rows and `M` combinations of the
+other inputs, at most `(N − 1) × M` rows can omit this combination.
+The next position must include a copy if the join has that many rows.
+Scan occurrences remain distinct in self joins. A shorter input is
+retained in full.
+
+Equality filters can fix the entire tuple. Then one slot suffices.
+Alternatively, a single row can determine the complete tuple through
+unique lookups. For each such scan, exclude one eligible row and bound
+the joined rows supplied by the other rows of that occurrence. Count
+duplicates and respect the key's NULL policy. Stop collecting fixed
+values before choosing among multiple matching rows. The [small-bag
+tests](ut/test_row_cardinality.py) enumerate nullable keys, duplicate
+values and an independent input that doubles each match.
+
+The [layout proof](rbo_verifier/projection_congruence.py) preserves a
+TopSort on potentially failing payloads. Expanding it to Sort and Limit
+or removing a private union prefix could change demand on discarded rows.
+For grouped split aggregates, the [split recognizer](rbo_verifier/split_aggregate.py)
+can show that every checked unwrap receives a present value from exactly
+one contributing arm per group. Only the presence fact transfers. Both
+original reduction trees remain in the comparison.
+
 The [logical pair check](rbo_verifier/physical_congruence.py) uses the
 original roots for this proof. Removing a terminal selector first would
 erase the demand obligation. It compares both complete result signatures,
