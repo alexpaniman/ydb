@@ -41,6 +41,20 @@ issues, numerical variation, plan-only evidence and deliberate mutations.
 
 ## Native main replay on December 14, 2026
 
+**TPC-DS Q6, Q14 and Q54 reproduced in all four two-date runs per mode.**
+Expected preserves legacy error timing for these inputs. The tables that
+would consume the ambiguous calendar lookup are empty.
+
+| Query | Expected | Legacy | New RBO |
+|---|---|---|---|
+| Q6 | Zero rows | Zero rows | Scalar cardinality error |
+| Q14 | One row with six NULLs, then zero rows | One row with six NULLs, then zero rows | Scalar cardinality error in statement 2 |
+| Q54 | Zero rows | Zero rows | Scalar cardinality error |
+
+The two qualifying calendar rows satisfy the declared keys but violate
+calendar dependencies expected in generated data. The one-row controls
+succeeded. Original Q58 raised the expected error in both modes.
+
 Upstream main was [`d1f2ce9dd656`](https://github.com/ydb-platform/ydb/commit/d1f2ce9dd6563ae29fd64bae8f681a93e8d5fc51).
 The clean checkout matched the remote before the build and again at 01:56 UTC.
 The native `kqprun` query runner executed 185 SQL and input combinations in
@@ -70,11 +84,6 @@ projections matched the expected bags on row and column tables.
 
 ### Additional observations on this revision
 
-- Original TPC-DS Q6, Q14 and Q54 reproduced the success-versus-error
-  difference in all four runs per query. In Q14 the error points to the
-  second statement. The two qualifying calendar rows satisfy the declared
-  keys but violate calendar dependencies expected in generated data. The
-  one-row controls succeeded. Original Q58 raised the error in both modes.
 - The [mixed-scale Decimal example](#equal-decimal-values-can-reach-different-tasks-before-a-semi-join)
   also failed in native execution. For column-table cases 17–20, new RBO lost
   the EXISTS match and kept the NOT EXISTS row in both directions for 1
@@ -92,7 +101,9 @@ projections matched the expected bags on row and column tables.
 The Artifact **YDB optimizer recheck · main d1f2ce9dd656** includes the
 SQL catalogue, results CSV and replay ZIP. The archive has the exact
 settings, typed results, error excerpts, emitted programs and available
-plans. Its SHA-256 is `596f1953f2f02d563b893e32430ad90a39932931408e9f237ede5744d4298f32`.
+plans. The report and CSV give an expected outcome for each case and
+list observed differences before matching controls. The revised ZIP's
+SHA-256 is `75cbac5df55890be756f92a95eff414d339405990c9c3871aedbcbec9c6393c8`.
 The five examples in its README matched the reference after extraction.
 
 ## COUNT DISTINCT can overcount a grand total
