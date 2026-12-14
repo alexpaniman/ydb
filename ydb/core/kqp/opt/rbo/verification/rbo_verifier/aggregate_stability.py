@@ -98,6 +98,13 @@ class AggregateFacts:
     one_sided: bool = False
 
 
+def decimal_reduction(trait):
+    """A plain Decimal reduction whose saturated sum may depend on order."""
+    return (not trait.unwrap and not trait.distinct and decimal.is_type(trait.output_type)
+            and (trait.function == "sum" and trait.state is None
+                 or trait.function == "avg" and trait.state is not None and trait.state.kind == "decimal"))
+
+
 def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts):
     """Check that matching bags suffice even with independent reduction orders."""
     finite_sum_bound, units = facts.finite_sum_bound, facts.units

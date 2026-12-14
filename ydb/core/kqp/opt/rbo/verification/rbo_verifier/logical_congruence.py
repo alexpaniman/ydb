@@ -19,7 +19,7 @@ from .predicate_facts import PredicateFacts
 from .row_cardinality import RowCardinality, outer_join_bound
 from .aggregate_inputs import fold_argument_deduplication, moment_kind
 from .aggregate_stability import (
-    AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, power_of_two_divisor, stable_aggregate,
+    AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, decimal_reduction, power_of_two_divisor, stable_aggregate,
     stable_decimal_sum,
 )
 from .bounds import column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
@@ -339,10 +339,9 @@ class MomentSummary:
     unstable: frozenset[str]
 
 
-def _scheduled_trait(t, decimal_sums):
-    if decimal_sums:
-        return (t.function == "sum" and t.state is None and not t.distinct
-                and not t.unwrap and decimal.is_type(t.output_type))
+def _scheduled_trait(t, decimal_only):
+    if decimal_only:
+        return decimal_reduction(t)
     return integral_average_input(t) or integral_deviation_input(t)
 
 
@@ -350,7 +349,7 @@ def _scheduled_trait(t, decimal_sums):
 class _ScheduledReductions:
     """Only these sites may use matched visits instead of order independence."""
     sites: set[str]
-    decimal_sums: bool
+    decimal_only: bool
     matches: dict[int, tuple[str, tuple]] = field(default_factory=dict)
 
     def record(self, group, node_id, lanes):
@@ -1474,7 +1473,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 unstable = set() if summarize_moments and node.id == bound_root else None
                 for t in node.aggregates:
                     value = source.columns[t.input]
-                    if scheduled and _scheduled_trait(t, joint_reductions.decimal_sums):
+                    if scheduled and _scheduled_trait(t, joint_reductions.decimal_only):
+                        if t.function == "avg" and decimal_reduction(t) and source.max_rows >= 1 << 64:
+                            if not keys or counts.joined_row_bound(source, keys) >= 1 << 64:
+                                raise _OutsideAlgebra
                         continue
                     if moment_inputs is not None and (shape, value, moment_kind(t, include_deviation)) in moment_inputs:
                         continue
@@ -1528,7 +1530,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         facts = replace(facts, at_most_two_values=True)
                         if stable_aggregate(t, maximum, facts):
                             continue
-                    if unstable is not None and (integral_average_input(t) or integral_deviation_input(t)):
+                    if unstable is not None and (
+                            integral_average_input(t) or integral_deviation_input(t) or decimal_reduction(t)):
                         unstable.add(t.output)
                         continue
                     if (bound_root is not None or t.state is None or t.state.kind not in
@@ -1774,7 +1777,7 @@ def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_colum
         return None
 
 
-def _reduction_scan(plan, decimal_sums):
+def _reduction_scan(plan, decimal_only):
     """Find one complete scan feeding an aggregate through total row-local operations."""
     if plan.subplans:
         return None
@@ -1785,8 +1788,8 @@ def _reduction_scan(plan, decimal_sums):
             return None
         node = nodes[node.input]
     if (not isinstance(node, Aggregate) or node.phase != "undefined" or node.distinct_all
-            or not any(_scheduled_trait(t, decimal_sums) for t in node.aggregates)
-            or (decimal_sums and any(t.distinct or t.unwrap for t in node.aggregates))):
+            or not any(_scheduled_trait(t, decimal_only) for t in node.aggregates)
+            or (decimal_only and any(t.distinct or t.unwrap for t in node.aggregates))):
         return None
     site = node.id
     node = nodes[node.input]
@@ -1804,22 +1807,22 @@ def _reduction_scan(plan, decimal_sums):
     return None
 
 
-def _matching_scan_reductions(before, after, schemas, row_bound, intern, *, decimal_sums=False):
+def _matching_scan_reductions(before, after, schemas, row_bound, intern, *, decimal_only=False):
     """Transport a single scan's choices in both directions, including duplicate rows.
 
     The scan itself must match. For each scan occurrence the signatures must
     select the same row and produce the same ordered key and argument tuple.
     Keep the order and multiplicity of the accumulator states as well.
     """
-    first = _reduction_scan(before.plan, decimal_sums)
+    first = _reduction_scan(before.plan, decimal_only)
     if first is None:
         return False
-    second = _reduction_scan(after.plan, decimal_sums)
+    second = _reduction_scan(after.plan, decimal_only)
     if second is None or first[0] != second[0]:
         return False
 
     def signature(snapshot, schema, site):
-        sites = _ScheduledReductions({site}, decimal_sums)
+        sites = _ScheduledReductions({site}, decimal_only)
         result = _signature(snapshot, intern, before_evaluation=True, row_bound=row_bound,
                             schemas=schema, joint_reductions=sites)
         if len(sites.matches) != 1:
@@ -1834,22 +1837,22 @@ def _matching_scan_reductions(before, after, schemas, row_bound, intern, *, deci
 
 
 def matching_decimal_scan_reductions(left, right, row_bound):
-    """Match complete outcome languages. A caller cannot assume a unique SUM value."""
+    """Match complete outcome languages. A caller cannot assume a unique sum or mean."""
     if left.snapshot.semantic_mode is not None or right.snapshot.semantic_mode is not None:
         return False
     identifiers = {}
     return _matching_scan_reductions(
         left.snapshot, right.snapshot, (left.schemas, right.schemas), row_bound,
-        lambda k: identifiers.setdefault(k, len(identifiers)), decimal_sums=True)
+        lambda k: identifiers.setdefault(k, len(identifiers)), decimal_only=True)
 
 
-def _schedule_sites(plan, decimal_sums):
+def _schedule_sites(plan, decimal_only):
     """Keep stable inner groups subject to the ordinary arithmetic checks."""
     nodes = plan.node_map()
     if plan.subplans or any(isinstance(n, Project) and n.logical_window for n in nodes.values()):
         return set()
     groups = [n for n in nodes.values() if isinstance(n, Aggregate)]
-    candidates = [n for n in groups if any(_scheduled_trait(t, decimal_sums) for t in n.aggregates)]
+    candidates = [n for n in groups if any(_scheduled_trait(t, decimal_only) for t in n.aggregates)]
     # Never transport one scheduled choice through another. Shared inner
     # groups may be copied only if each copy is independently stable.
     inner = set()
@@ -1861,7 +1864,7 @@ def _schedule_sites(plan, decimal_sums):
             pending.extend(plan_node_inputs(nodes[node_id]))
     sites = {n.id for n in candidates if n.id not in inner and n.phase == "undefined"
              and not n.distinct_all and not any(t.distinct or t.unwrap for t in n.aggregates)}
-    if not decimal_sums and len(sites) != len(groups):
+    if not decimal_only and len(sites) != len(groups):
         return set()
     return sites
 
@@ -1879,8 +1882,8 @@ def joint_reduction_observation(left, right, row_bound):
     mode = left.snapshot.semantic_mode
     if mode != right.snapshot.semantic_mode or mode not in (None, BINARY64_SEMANTIC_MODE):
         return None
-    decimal_sums = mode is None
-    sites = [_schedule_sites(side.snapshot.plan, decimal_sums) for side in (left, right)]
+    decimal_only = mode is None
+    sites = [_schedule_sites(side.snapshot.plan, decimal_only) for side in (left, right)]
     if not all(sites):
         return None
 
@@ -1891,7 +1894,7 @@ def joint_reduction_observation(left, right, row_bound):
         def intern(key):
             return identifiers.setdefault(key, len(identifiers))
 
-        schedules = [_ScheduledReductions(ids, decimal_sums) for ids in sites]
+        schedules = [_ScheduledReductions(ids, decimal_only) for ids in sites]
         try:
             first, second = (
                 _signature(side.snapshot, intern, before_evaluation=True, row_bound=row_bound,
