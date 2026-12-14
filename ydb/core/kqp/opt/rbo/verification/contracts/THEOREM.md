@@ -119,13 +119,14 @@ requires separate justification for a particular runtime. To check
 independent schedules on a captured binary64 pair, use
 [`verify --explicit-rows`](../README.md#cross-check-a-structural-proof-with-z3).
 
-For Decimal SUM over one unchanged logical scan, ordinary `verify` can
+For Decimal SUM and AVG over one unchanged logical scan, ordinary `verify` can
 establish the correspondence directly. The [scan proof](../TRUSTED_CORE.md#matching-one-scan)
 compares the complete input tuple at every visit. This yields equality of
 possible outcomes even where different visit orders can cause overflow.
+For Decimal AVG each group must have fewer than 2⁶⁴ contributors.
 
 An optional [`schedule_independent_projection`](../TRUSTED_CORE.md#outputs-independent-of-rounding)
-in the schedule report establishes equality of possible results projected
+in a logical rewrite or schedule report establishes equality of possible results projected
 to the listed positions without the joint schedule premise. This preserves
 row multiplicities and the original bag or sequence observation. It says
 nothing about values in omitted positions. A full

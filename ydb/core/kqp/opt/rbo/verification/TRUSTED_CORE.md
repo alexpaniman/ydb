@@ -2219,7 +2219,7 @@ witnesses that depend on abstract functions.
 ### Matching one scan
 
 The [single-scan check](rbo_verifier/logical_congruence.py) handles
-Decimal SUM, integral AVG and sample standard deviation over one unchanged logical
+Decimal SUM and AVG, integral AVG and sample standard deviation over one unchanged logical
 scan. Consider splitting a filter on `k > 0 AND v > 0` into two filters
 below `GROUP BY k`. Each occurrence of a scan row survives on both sides
 or neither. For surviving rows the ordered key tuple and the arguments of
@@ -2246,6 +2246,9 @@ the visits preserves both outcomes. The `logical_scan_reduction` proof
 is available only on the complete logical comparison, including beneath
 a common terminal sort and slice. It cannot certify a unique value for
 use in a subquery or eliminate an independently computed copy.
+For Decimal AVG the visit correspondence preserves both the sum state
+and the count. The proof bounds each group's row count below 2⁶⁴ and
+matches the argument type, accumulator type, scale and finalization.
 
 ### Matching logical reduction schedules
 
@@ -2268,8 +2271,8 @@ accumulator starts alike, skips the same NULLs and sees identical inputs
 on each update and merge. Induction gives identical final states, even if
 another schedule would round or overflow differently. Duplicated identical
 traits at one site always agree. Binary64 plans can match integral AVG and
-sample deviation this way. In the default mode only ordinary Decimal SUM
-can rely on the schedule. All other traits retain their usual checks.
+sample deviation this way. In the default mode ordinary Decimal SUM
+and AVG can rely on the schedule. All other traits retain their usual checks.
 
 The complete input predicate can also establish that two integer arguments
 of the same type agree at every visit. For example, `WHERE v = w` requires
@@ -2282,7 +2285,7 @@ The checker pairs the sites one to one and compares all uses, including
 the order of the traits at repeated uses. This prevents a shared result
 from matching two independent evaluations. The direct check declines
 windows and subplans. In binary64 mode it also declines nested groups.
-For Decimal SUM it chooses only outermost sum sites. Every inner group
+For Decimal reductions it chooses only outermost sites. Every inner group
 must pass the ordinary stability check before its rows can feed a matched
 site. This allows a rewrite to copy a shared, stable subtotal in TPC-DS
 Q77. Copying an order-sensitive subtotal would introduce independent
@@ -2307,10 +2310,14 @@ checks this calculation and rejects the change.
 
 [The projection checker](rbo_verifier/reduction_projection.py) can prove
 part of the same result without assuming a correspondence of reduction
-schedules. It considers one single-phase logical group per plan.
+schedules. It follows the result through filters, maps and unordered
+UNION ALL down to the first single-phase group on each branch. The
+affected nodes must form a private tree. A second consumer, a subplan
+binding or a shared result inside that tree prevents erasure. Inputs
+below the groups can still contain shared producers and subqueries.
 The [group analysis](rbo_verifier/logical_congruence.py) uses the input
 predicates, integer ranges and per-key multiplicities to classify
-integral AVG and sample deviation separately for every argument.
+integral AVG, sample deviation and Decimal SUM and AVG separately for every argument.
 This analysis returns a row bound and the fields that might round
 differently. It cannot certify equality. A backward pass follows aliases
 to see which numeric values a consumer might need. A separate forward
@@ -2338,6 +2345,19 @@ declines to erase a required AVG at that bound. This distinction lets
 the proof retain unrelated fields, including actual COUNT values with
 their ordinary modular arithmetic.
 
+Decimal SUM can saturate without raising an error. For Decimal AVG
+the proof also requires that the count cannot wrap. The checker hides
+both the value and the presence flag of a discarded Decimal reduction.
+Removing the last trait of a keyless group leaves a private COUNT so
+the group still emits one row on empty input.
+
+At a UNION ALL, follow each field through the corresponding input
+port. If even one arm hides the value, remove that position from
+every arm and block consumers that inspect it. Keep each arm and
+its multiplicity, even when no columns survive. A correlated EXISTS
+can become a set of matching keys. The correlated comparison requires
+every remaining group to be insensitive to order.
+
 Only total consumers may disappear. A filter that needs a hidden
 number or unavailable NULL flag, an eager unwrap, or a lost sort key
 blocks the proof.
@@ -2350,7 +2370,7 @@ The original columns and positions are in `schedule_independent_projection`.
 The ordinary verifier requires all positions to survive before issuing
 a full proof. The [tests](native_adapter/tests/test_group_csv.py) cover
 one-sided pruning, scalar errors, changed counts, aliases, HAVING,
-ordering and the Uint64 boundary.
+ordering, union port alignment and the Uint64 boundary.
 
 ### Identical logical window operations
 

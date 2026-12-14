@@ -125,7 +125,12 @@ one stage can disappear in a later rewrite. To check the whole logical
 result, pass the Initial archive as both the first input and the observation,
 and the last logical plan as the second input.
 
-For `UNKNOWN`, look for `restricted_proofs`. Each entry gives a checked
+For `UNKNOWN` on an aggregate rewrite, look for
+[`schedule_independent_projection`](native_adapter/README.md#comparing-possible-rounded-results).
+It lists columns proved equal **together at the requested bound**, including
+row multiplicities and any visible ordering. The other columns remain open.
+
+Also look for `restricted_proofs`. Each entry gives a checked
 set of input limits under which the full comparison succeeds. Pick one
 entry and use its [`replay_bounds` arguments](native_adapter/README.md#replaying-a-restricted-proof)
 in place of **all** the original row and data limits. Keep the same plans,
