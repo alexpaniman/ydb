@@ -8,24 +8,34 @@ statuses as fresh results.
 
 ## Counting confirmed optimizer findings
 
-The ledger supports a lower bound of **14 distinct optimizer issues**
-with native reproductions over the life of this project. The count uses
-the following evidence.
+We have confirmed **at least 18 distinct new-RBO issues** through native
+reproductions over the life of the project. One further issue in the
+legacy optimizer brings the combined lower bound to **19**. These are
+historical findings. To count defects still present on a particular
+main revision, replay the regressions there.
 
-| Evidence | Count | Observable effect |
+| New-RBO evidence | Count | Observable effect |
 |---|---:|---|
-| [Historically fixed optimizer defects](#fixed-production-optimizer-defects) | 11 | The numbered records below group queries with the same cause. |
-| [Decimal correlation](#decimal-and-like-runtime-follow-up-2026-10-23-in-progress) | 1 | Removing the scalar equality changed EXISTS and NOT EXISTS for NaN. |
+| [Historically fixed optimizer defects](#fixed-production-optimizer-defects) | 11 | The numbered cases include lost rows, incorrect scalar errors and failures to lower valid subqueries. |
+| [Decimal correlation](#decimal-and-like-runtime-follow-up-2026-10-23-in-progress) (R4) | 1 | Removing the scalar equality changed EXISTS and NOT EXISTS for NaN. |
+| [Ordinary Decimal joins](#historical-main-rebase-and-compilation-corpus-2026-10-22) (R5) | 1 | A direct LEFT JOIN matched NaN to NaN and returned `(40,400)` instead of `(40,NULL)`. |
+| [Empty correlated aggregates](#production-findings) (R7) | 1 | Even with the historical COUNT repair, `COALESCE(SUM(...), 0)` returned NULL for an empty group. |
+| [Full join distribution](#production-findings) (R10) | 1 | Removing a required shuffle produced 20 separate NULL groups instead of one group of 32 rows. |
+| [Grouped SELECT projection](../../../ut/rbo/kqp_rbo_grouped_distinct_ut.cpp) (R11) | 1 | Expressions lost operands and hidden group keys prevented DISTINCT from removing duplicates. Commit `426247eb033` records four wrong-result failures, counted together here. |
 | [Grouping sets](#count-distinct-can-overcount-a-grand-total) | 1 | COUNT DISTINCT returned 2 instead of 1 in the grand total. |
 | [Outer join nullability](#outer-join-output-nullability) | 1 | Clients received a required column where the original query returned an optional column. |
+
+The [fix inventory](FIX_INVENTORY.csv) gives the repair groups in
+parentheses. The [legacy optimizer's empty-aggregate bug](#production-findings)
+(R25) still reproduced after fixing R7. Its separate `BuildGroup` path
+needed its own repair.
 
 Separately, the frozen corpus has [three reproduced counterexamples](#tpc-ds-q6-q14-and-q54-can-raise-a-scalar-error-with-empty-sales-tables).
 Q6, Q14 and Q54 all expose scalar error timing. The historical records
 already include early scalar errors, so the lower bound does not count
-these three queries as independent new causes. It also excludes preparation
-failures, shared execution-engine issues, numerical variation, plan-only
-evidence and mutations. Determining how many defects are still present
-on a particular main revision requires replaying the regressions there.
+these three queries as independent new causes. Beyond the original eleven,
+we exclude preparation-only failures. We also exclude shared engine
+issues, numerical variation, plan-only evidence and deliberate mutations.
 
 ## COUNT DISTINCT can overcount a grand total
 
