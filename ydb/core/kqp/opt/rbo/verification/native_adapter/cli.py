@@ -20,7 +20,7 @@ def load_for_verification(path, *, endpoint=False, observation=False, allow_nati
                           window_program=False, explicit_rows=False, expected_hashes=None):
     from rbo_verifier.ir import SnapshotError
     try:
-        archive, digest = load_archive(path, with_digest=True)
+        archive, digest = load_archive(path, with_digest=True, share_types=True)
         if expected_hashes is not None and path in expected_hashes:
             require(digest == expected_hashes[path], "native archive changed after resolving the rewrite")
         if window_program:
