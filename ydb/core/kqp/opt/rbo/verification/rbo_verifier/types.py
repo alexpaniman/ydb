@@ -258,3 +258,12 @@ def is_ordered_type(scalar_type: str) -> bool:
         or scalar_type in DATE_TIME_BOUNDS
         or is_decimal_type(scalar_type)
     )
+
+
+def is_exact_group_type(scalar_type: str) -> bool:
+    """Grouping preserves one exact value, including NULL and Decimal NaN.
+
+    These types also support MIN on a singleton. Ordinary join equality
+    has different semantics, see key_matches_itself.
+    """
+    return scalar_type == BOOL or is_ordered_type(scalar_type)

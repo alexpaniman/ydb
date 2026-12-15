@@ -2080,9 +2080,21 @@ mandatory filter conjuncts. A successful ordinary comparison requires
 both direct operands to be present. An `IS NOT NULL` test also establishes
 presence. A null-safe equality or a test of another column cannot supply
 this evidence. The same probe occurrence must supply every attachment
-key and the operand. A nullable key can use ordinary equality when the
-corresponding produced field is always present. In that case switching
-to NULL-safe equality preserves all matches and nonmatches.
+key and the operand. A nullable integer, text, Boolean or temporal key
+can use ordinary equality if the corresponding produced field is always
+present. A Decimal key additionally requires identity equality. Even
+a required field can contain NaN, which ordinary equality cannot match
+to its own copy. Keep the comparison in the original body unchanged.
+
+The [type check](rbo_verifier/types.py) admits keys with exact grouping
+and payloads whose singleton MIN preserves the stored value. A complete
+tuple of grouping keys fixes at most one domain row, including when a
+field is NULL or Decimal NaN. Thus joining that domain to an input of
+`n` rows contributes at most `n` candidates **per tuple**. This bound
+does not require SQL equality to be reflexive. With a subset of the
+keys, several domain rows may still contribute. The
+[controls](native_adapter/tests/test_keyed_scalar.py) distinguish a bound
+of 7 for a full key from 49 for a prefix of that key.
 
 For a sorted prefix, check both original roots before removing the
 common order and limit. A positive TopSort or a positive Take over a
@@ -2099,8 +2111,12 @@ occurred. When reporting an unconsumed error, the large-bound diagnostic
 rechecks the order and both interval endpoints on the original plans.
 
 For `logical_guarded_congruence`, retain the exclusions. A
-`logical_guard_node` excludes every failing group. A
-`matched_guard_node` records a mandatory probe error separately and
+`logical_guard_node` excludes every failing group. In this case only,
+the verifier can follow the count through the left join even when a
+conditional filter may skip the checked value. All counts are safe
+on the admitted inputs. The complete predicate still has to agree
+under the successful-value proof. A `matched_guard_node` records a
+mandatory probe error separately and
 excludes failures that no probe demands. On admitted inputs both rules
 therefore agree with testing the attached counts. The count comparison
 can include extra probes discarded by a filter when it leaves the

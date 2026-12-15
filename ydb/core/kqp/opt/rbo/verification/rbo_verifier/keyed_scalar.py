@@ -24,7 +24,7 @@ from .logical_scalar import (
 )
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
 from .subquery_rules import bag_consumer, copy_column, fresh_names, subquery_form
-from .types import INTEGER_TYPES
+from .types import is_exact_group_type, key_matches_itself
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
@@ -38,19 +38,34 @@ class GroupedProbe:
     nullable_operand: str | None = None
 
 
+def _attachment(validated, checked, column):
+    """Find the count at the probe before asking whether the value is read."""
+    plan = validated.snapshot.plan
+    count = column.require_at_most_one
+    if plan.subplans or checked.logical_window or copy_column(count, count) not in checked.columns:
+        return None
+    parents = [n for n in plan.nodes if checked.id in plan_node_inputs(n)]
+    if len(parents) != 1:
+        return None
+    join, = parents
+    if (not isinstance(join, Join) or join.kind != "left" or join.right != checked.id
+            or not join.keys or join.predicate != _TRUE):
+        return None
+    return join
+
+
 def grouped_probe(validated, checked, column):
     """Recognize one use, at a comparison or directly in the returned row."""
+    join = _attachment(validated, checked, column)
+    if join is None:
+        return None
     plan = validated.snapshot.plan
     nodes = plan.node_map()
     count = column.require_at_most_one
-    if (plan.subplans or checked.logical_window or copy_column(count, count) not in checked.columns
-            or sum(checked.id in plan_node_inputs(n) for n in plan.nodes) != 1):
-        return None
     current, visible, consumer = result_source(nodes, plan)
     test = current if isinstance(current, Filter) else None
-    join, predicate = comparison_input(nodes, test) if test else (current, None)
-    if (not isinstance(join, Join) or join.kind != "left" or join.right != checked.id
-            or not join.keys or join.predicate != _TRUE):
+    source, predicate = comparison_input(nodes, test) if test else (current, None)
+    if source.id != join.id:
         return None
     if test is None:
         return GroupedProbe(join, consumer or join.id, count) if column.output in visible else None
@@ -104,9 +119,11 @@ def _all_groups_probed(validated, site: GroupedProbe):
     for key in join.keys:
         field = schemas[join.left][key.left]
         origin = probe[key.left]
-        if field.type not in INTEGER_TYPES or origins.get(key.right) != origin:
+        if origins.get(key.right) != origin:
             return False
-        if field.nullable and not key.equal_nulls and origin not in present:
+        # Presence rules out NULL but says nothing about Decimal NaN.
+        if not key_matches_itself(field.type, field.nullable and origin not in present,
+                                  equal_nulls=key.equal_nulls):
             return False
     return site.nullable_operand is None or probe[site.nullable_operand] in present
 
@@ -194,7 +211,7 @@ def _implied_gate(validated, nodes, sub, consumer):
 def _correlated(validated, sub, bound):
     """Scalar subplans check exactly the invocations at the consumer input."""
     if (not isinstance(sub, ScalarSubplan) or len(sub.consumers) != 1 or not sub.dependencies
-            or sub.output.type not in INTEGER_TYPES):
+            or not is_exact_group_type(sub.output.type)):
         return None
     snapshot = validated.snapshot
     nodes, fresh = snapshot.plan.node_map(), fresh_names(validated)
@@ -203,7 +220,7 @@ def _correlated(validated, sub, bound):
     while current != consumer and _plain_projection(current):
         current = nodes[current.input]
     if (current != consumer or not isinstance(consumer, (Filter, Project)) or not bag_consumer(consumer)
-            or any(validated.schemas[consumer.input][k].type not in INTEGER_TYPES for k in sub.dependencies)):
+            or any(not is_exact_group_type(validated.schemas[consumer.input][k].type) for k in sub.dependencies)):
         return None
     implied_gate = _implied_gate(validated, nodes, sub, consumer)
     invocation = parameter_invocations(validated, sub, consumer, nodes, fresh)
@@ -231,24 +248,31 @@ def _correlated(validated, sub, bound):
     return _obligations(form, join, group, count, bound)
 
 
-def _lookup(validated, checked, column, bound, timing):
+def _lookup(validated, checked, column, bound, timing, raw_guard):
     nodes = validated.snapshot.plan.node_map()
     counted = _counted_scalar(nodes, checked, column, validated.schemas, allow_group_keys=True)
-    if not counted or not counted[0].keys or counted[1].output_type not in INTEGER_TYPES:
+    if not counted or not counted[0].keys:
         return None
-    site = grouped_probe(validated, checked, column)
-    if site is None:
-        return None
+    if timing == "consumer" and raw_guard == checked.id:
+        # Every producer count above one is excluded, even on a matched
+        # row. No read is needed to justify the remaining successful rows.
+        join = _attachment(validated, checked, column)
+        if join is None:
+            return None
+    else:
+        site = grouped_probe(validated, checked, column)
+        if site is None:
+            return None
+        join = site.join
     columns = tuple(replace(c, require_at_most_one=None) for c in checked.columns)
     nodes[checked.id] = replace(checked, columns=columns)
     cleared = subquery_form(validated.snapshot, nodes, nodes.keys(), ())
     form = expand_lateral_joins(ValidatedPlan(cleared))
-    join = site.join
     if timing is None:
         if not _all_groups_probed(form, site):
             return None
-        # A nullable probe may use ordinary equality only when no produced
-        # key is NULL there. Match the parameter invocation's NULL-safe key
+        # A nullable probe may use ordinary equality only when every
+        # produced key matches itself. Use the invocation's NULL-safe key
         # in that case, for both the successful bag and the attached counts.
         keys = tuple(replace(k, equal_nulls=True) if form.schemas[join.left][k.left].nullable else k
                      for k in join.keys)
@@ -257,7 +281,7 @@ def _lookup(validated, checked, column, bound, timing):
             plan = form.snapshot.plan
             updated = replace(plan, nodes=tuple(join if n.id == join.id else n for n in plan.nodes))
             form = ValidatedPlan(replace(form.snapshot, plan=updated))
-    return _obligations(form, join, counted[0], site.count, bound, producer=timing == "producer")
+    return _obligations(form, join, counted[0], column.require_at_most_one, bound, producer=timing == "producer")
 
 
 def _guards(plan):
@@ -265,14 +289,14 @@ def _guards(plan):
             for c in n.columns if c.require_at_most_one is not None]
 
 
-def _split(validated, bound, timing):
+def _split(validated, bound, timing, *, raw_guard=None):
     validated = unordered_inputs(validated)
     plan = validated.snapshot.plan
     guards = _guards(plan)
     if len(plan.subplans) == 1 and not guards:
         return _correlated(validated, plan.subplans[0], bound)
     if len(guards) == 1 and not plan.subplans:
-        return _lookup(validated, *guards[0], bound, timing)
+        return _lookup(validated, *guards[0], bound, timing, raw_guard)
     return None
 
 
@@ -333,7 +357,7 @@ def guarded_keyed_scalar(left, right, bound, originals, exclusions):
             if guards != ([site.logical_guard_node or site.matched_guard_node] if site else []):
                 return False
             # Compare attached counts, as justified by the exclusions above.
-            split = _split(validated, bound, "consumer")
+            split = _split(validated, bound, "consumer", raw_guard=site.logical_guard_node if site else None)
             if split is None:
                 return False
             obligations.append(split)
