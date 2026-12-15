@@ -176,6 +176,47 @@ Swapping the operands can therefore give `UNKNOWN` when output bits matter.
 The [regression examples](BENCHMARK_COVERAGE.md#scalar-extrema) include
 both swapping arguments and changing the operation itself.
 
+### UTC dates and intervals
+
+The [native adapter](native_adapter/udfs.py) validates each UDF name,
+argument type, cached return type, user signature and setting. It follows
+`DateTime2.Split` only from a Date, Datetime or Timestamp. These three UTC
+types represent epoch days, seconds and microseconds. An integer cast
+preserves the stored unit and checks the destination range. In contrast,
+`DateTime::ToSeconds` changes the unit. Dividing a negative Interval
+truncates toward zero.
+
+The [UTC arithmetic](rbo_verifier/temporal.py) uses integer SMT terms.
+On the supported dates, 1970-01-01 through 2105-12-31, March-based
+four-year cycles have a single exception. Starting on 2100-03-01 the
+calculation inserts the skipped leap day into the cycle count. January
+and February belong to the preceding March year. Regular week 1 starts
+on January 1 and the number advances each Monday. The ISO week number
+comes from the ordinal of the Thursday in the same week.
+
+For `StartOfYear`, `StartOfQuarter`, `StartOfMonth`, `StartOfWeek` and
+`StartOfDay`, the adapter checks that the same split resource reaches
+the boundary function and its result reaches `MakeTzTimestamp`.
+The result carries timezone id zero. Its microsecond payload suffices
+to compare two such values while its type stays distinct from Timestamp.
+Stored zoned columns and external zoned parameters are rejected. The
+first four days of January 1970 return NULL for `StartOfWeek` because
+the preceding Monday lies before the epoch.
+
+The constructors multiply by the unit size in the target's 64-bit
+layout before checking the domain. This depends on the
+[runtime arithmetic assumption](contracts/EXTERNAL_ASSUMPTIONS.md).
+In particular, the native runner returned −1,000 microseconds for
+`IntervalFromMilliseconds` applied to the largest Int64.
+
+The [formatter](rbo_verifier/text_facts.py) emits exact literal bytes for
+known instants. Symbolic dates use a shared injective function with a
+10-byte result. Datetime and Timestamp share one function on microseconds.
+At a whole second it has a 20-byte result ending in `Z`. The native
+format adds a dot and six digits for a nonzero fraction, giving 27 bytes.
+The symbolic model constrains length and injectivity. A difference that
+depends on the other bytes still needs witness validation.
+
 ### Binary64 scalar expressions
 
 The [scalar encoder](rbo_verifier/scalar.py) keeps NULL separate from the

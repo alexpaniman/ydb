@@ -9,7 +9,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from .ir import Expr
-from .types import ASCII_CASE, INTEGER_TYPES, MAX_FORMATTED_INTEGER_BYTES, STRING_TYPES, integer_bounds
+from .types import ASCII_CASE, INTEGER_TYPES, MAX_FORMATTED_INTEGER_BYTES, STRING_TYPES, UTC_FORMAT_BYTES, integer_bounds
 
 
 _MAX_BYTES = 2**32 - 1
@@ -120,6 +120,8 @@ class TextBounds:
                 return 0
             if expr.kind == "text_call" and expr.fingerprint == "FormatInteger":
                 return MAX_FORMATTED_INTEGER_BYTES
+            if expr.kind == "text_call" and expr.fingerprint in UTC_FORMAT_BYTES:
+                return UTC_FORMAT_BYTES[expr.fingerprint]
             if expr.kind == "utf8_bytes" or (expr.kind == "text_call" and expr.fingerprint in ASCII_CASE):
                 return self.bound(expr.args[0], columns, bindings, limits)
             if expr.kind == "text_call" and expr.fingerprint == "Substring":

@@ -5,9 +5,13 @@ from datetime import date, timedelta
 import re
 
 from rbo_verifier.ir import DOUBLE_TESTS, NATIVE_UDF_FINGERPRINT_PREFIX
-from rbo_verifier.types import ASCII_CASE, MAX_DATE, MICROS_PER_UNIT
+from rbo_verifier.types import (
+    ASCII_CASE, EPOCH_UNITS, FROM_UNITS, MAX_DATE, MICROS_PER_UNIT, TO_UNITS, TZ_TIMESTAMP, UTC_TYPES, temporal_result,
+)
 from .archive import require, unhex
-from .contracts import DOUBLE_FUNCTIONS, REVIEWED, total_call
+from .contracts import (
+    BUILD_TIME, CALENDAR_FIELDS, CLOCK_FIELDS, DOUBLE_FUNCTIONS, MAKE_UTC, READ_UNITS, REVIEWED, START_PERIOD, total_call,
+)
 from .scalars import Scalar, DEFAULT_SCALAR_HANDLERS
 
 
@@ -254,6 +258,56 @@ class UdfCalls:
         return Scalar({"kind": "round_double", "left": operand(source).expression, "right": shift,
                        "type": "Double", "nullable": False}, "Double", False)
 
+    def automap_user_type(self, udf, source):
+        # AutoMap retains the original optional user type after moving
+        # the required call into a Map. The full descriptor is checked below.
+        user_type = self.nodes[udf]["children"][2]
+        annotation = self.nodes[user_type]["type"] or {}
+        optional = annotation.get("text") == f"Type<Tuple<Tuple<{source}?>,Struct<>,Tuple<>>>"
+        return (source + ("?" if optional else ""),)
+
+    def calendar_field(self, node_id, name, operand):
+        # A TM may carry a non-UTC timezone. Only consume a directly
+        # checked Split of one of the three timezone-free instant types.
+        udf, split = self.children(node_id, "Callable", 2, "Apply")
+        _, src = self.children(split, "Callable", 2, "Apply")
+        arg = operand(src)
+        require(arg.type in UTC_TYPES and not arg.nullable, "expected required UTC input to Split")
+        self.application(split, "DateTime2.Split", (arg.type,), TM, user=(arg.type,), blocks=True)
+        if name in CALENDAR_FIELDS:
+            kind = CALENDAR_FIELDS[name]
+            settings = {"user": self.automap_user_type(udf, arg.type)}
+        else:
+            kind = MAKE_UTC[name]
+            settings = {"blocks": True}
+        result = temporal_result(kind, arg.type)
+        self.application(node_id, name, (TM,), result, **settings)
+        return Scalar({"kind": kind, "arg": arg.expression, "type": result, "nullable": False}, result, False)
+
+    def time_conversion(self, node_id, name, operand):
+        udf, src = self.children(node_id, "Callable", 2, "Apply")
+        arg = operand(src)
+        kind = CLOCK_FIELDS.get(name) or READ_UNITS.get(name) or BUILD_TIME[name]
+        result = temporal_result(kind, arg.type)
+        require(result is not None, f"invalid {name} source")
+        source = arg.type + ("?" if arg.nullable else "")
+        nullable = arg.nullable or kind in FROM_UNITS
+        if kind in FROM_UNITS:
+            require(not arg.nullable, "time constructor expects AutoMap of its input")
+            self.application(node_id, name, (source,), result + "?", blocks=True)
+            if (kind == "interval_from_days" and arg.expression["kind"] == "literal"
+                    and abs(arg.expression["value"]) < MAX_DATE):
+                interval = Scalar({"kind": "literal", "type": "Interval",
+                                   "value": arg.expression["value"] * MICROS_PER_UNIT["Date"]}, "Interval", False)
+                return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [interval])
+        elif kind in TO_UNITS and TO_UNITS[kind] not in EPOCH_UNITS:
+            require(not arg.nullable, "interval conversion expects AutoMap of its input")
+            self.application(node_id, name, (source,), result, user=self.automap_user_type(udf, source))
+        else:
+            self.application(node_id, name, (source,), result + ("?" if nullable else ""),
+                             user=(source,), blocks=True, automap=False)
+        return Scalar({"kind": kind, "arg": arg.expression, "type": result, "nullable": nullable}, result, nullable)
+
     def scalar(self, node_id, operand):
         fn = self.nodes[self.nodes[node_id]["children"][0]] if self.nodes[node_id]["children"] else None
         if fn and fn["kind"] == "Callable" and unhex(fn["content_hex"]) == "AssumeStrict":
@@ -293,25 +347,46 @@ class UdfCalls:
                 return Scalar({**arg.expression, "value": arg.expression["value"].upper()}, "Utf8", False)
             return Scalar({"kind": "text_call", "name": name, "args": [arg.expression],
                            "type": carrier, "nullable": False}, carrier, False)
-        if name == "DateTime2.IntervalFromDays":
-            src, = self.application(node_id, name, ("Int32",), "Interval?", blocks=True)
-            arg = operand(src)
-            require(arg.expression["kind"] == "literal" and abs(arg.expression["value"]) < MAX_DATE,
-                    "IntervalFromDays requires an in-range day literal")
-            interval = Scalar({"kind": "literal", "type": "Interval",
-                               "value": arg.expression["value"] * MICROS_PER_UNIT["Date"]}, "Interval", False)
-            return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [interval])
-        if name == "DateTime2.GetYear":
-            split, = self.application(node_id, name, (TM,), "Uint16", user=("Timestamp?",))
-            src, = self.application(split, "DateTime2.Split", ("Timestamp",), TM, user=("Timestamp",), blocks=True)
-            arg = operand(src)
-            return Scalar({"kind": "utc_year", "arg": arg.expression, "type": "Uint16", "nullable": False}, "Uint16", False)
+        if name in CALENDAR_FIELDS or name in MAKE_UTC:
+            return self.calendar_field(node_id, name, operand)
+        if name in CLOCK_FIELDS or name in READ_UNITS or name in BUILD_TIME:
+            return self.time_conversion(node_id, name, operand)
         require(name in DOUBLE_FUNCTIONS, f"unsupported scalar Udf {name!r}")
         kind = DOUBLE_FUNCTIONS[name]
         result = "Bool" if kind in DOUBLE_TESTS else "Double"
         src, = self.application(node_id, name, ("Double",), result)
         return Scalar({"kind": kind, "arg": operand(src).expression,
                        "type": result, "nullable": False}, result, False)
+
+    def period_start(self, source, handler, *, operand):
+        """Check the complete Split -> StartOf -> MakeTzTimestamp resource path."""
+        lam, bound, body = self.lowerer.lambda_body(handler)
+        _value_type(lam, TZ_TIMESTAMP)
+        _value_type(bound, TM)
+        final, = self.application(body, "DateTime2.MakeTzTimestamp", (TM,), TZ_TIMESTAMP, blocks=True)
+        require(final == bound["id"], "period output does not consume its own resource")
+        _value_type(self.nodes[source], TM + "?")
+
+        # Optional input is lowered to FlatMap(input, x -> StartOf(Split(x))).
+        optional = unhex(self.nodes[source]["content_hex"]) == "FlatMap"
+        if optional:
+            src, inner = self.children(source, "Callable", 2, "FlatMap")
+            handler, bound, source = self.lowerer.lambda_body(inner)
+            _value_type(handler, TM + "?")
+        name = self.name(source)
+        require(name in START_PERIOD, "unreviewed calendar period boundary")
+        _, split = self.children(source, "Callable", 2, "Apply")
+        _, value = self.children(split, "Callable", 2, "Apply")
+        if optional:
+            require(value == bound["id"], "period Split does not consume its own input")
+        else:
+            src = value
+        arg = operand(src)
+        require(arg.type in UTC_TYPES and arg.nullable == optional, "period boundary needs a UTC input")
+        self.application(split, "DateTime2.Split", (arg.type,), TM, user=(arg.type,), blocks=True)
+        self.application(source, name, (TM,), TM + "?", user=(arg.type + ("?" if optional else ""),))
+        return Scalar({"kind": START_PERIOD[name], "arg": arg.expression, "type": TZ_TIMESTAMP,
+                       "nullable": True}, TZ_TIMESTAMP, True)
 
     def calendar_operands(self, source, handler, missing=None):
         lam, bound, body = self.lowerer.lambda_body(handler)

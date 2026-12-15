@@ -5,10 +5,11 @@ Only terms created by Script.string_atom denote known bytes.
 """
 
 import re
+from datetime import datetime, timedelta
 from typing import Mapping
 
 from . import smt
-from .types import ASCII_CASE, MAX_FORMATTED_INTEGER_BYTES
+from .types import ASCII_CASE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICROS_PER_UNIT
 
 
 # Binary tables cost at most 256 applications per function. Leaving out a
@@ -65,6 +66,31 @@ def format_integer(script: smt.Script, functions: dict[str, smt.Function], value
     decoded, valid, minus = integer_parts(script, functions, text)
     facts = smt.and_(valid, smt.eq(decoded, value), smt.eq(minus, smt.lt(value, smt.ZERO)))
     script.assert_choice_invariant(smt.or_(missing, facts))
+    return text
+
+
+def format_utc(script: smt.Script, functions: dict[str, smt.Function], source: str, value: smt.Term,
+               missing: smt.Term) -> smt.Term:
+    """WriteTimestamp omits zero fractional seconds, matching WriteDatetime."""
+    micros = smt.mul(value, smt.int_value(MICROS_PER_UNIT[source]))
+    name = "FormatDate" if source == "Date" else "FormatTimestamp"
+    inverse = name + ":micros"
+    if name not in functions:
+        functions[name] = script.fresh_function(name, [smt.INT], smt.INT)
+        functions[inverse] = script.fresh_function(inverse, [smt.INT], smt.INT)
+    text = functions[name](micros)
+    script.register_string_term(text)
+    width = (smt.int_value(10) if source == "Date" else
+             smt.ite(smt.eq(smt.mod(micros, 1_000_000), smt.ZERO), smt.int_value(20), smt.int_value(27)))
+    length = length_function(script, functions)
+    facts = smt.and_(smt.eq(length(text), width), smt.eq(functions[inverse](text), micros))
+    script.assert_choice_invariant(smt.or_(missing, facts))
+    if micros.operation == "int" and 0 <= micros.atom < MAX_TIMESTAMP:
+        instant = datetime(1970, 1, 1) + timedelta(microseconds=micros.atom)
+        literal = instant.date().isoformat() if source == "Date" else instant.isoformat() + "Z"
+        atom = script.string_atom(literal)
+        script.assert_global(smt.eq(text, atom))
+        return atom
     return text
 
 

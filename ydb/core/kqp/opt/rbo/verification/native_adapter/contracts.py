@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import re
 
 from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
-from rbo_verifier.types import ASCII_CASE, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
+from rbo_verifier.types import ASCII_CASE, DATE_TIME_BOUNDS, FROM_UNITS, INTEGER_TYPES, STRING_TYPES, TO_UNITS, UTC_START
 from .archive import keys, load_json_artifact, require
 from .scalars import Scalar, _just
 
@@ -44,8 +44,27 @@ DOUBLE_FUNCTIONS = {
     "Math.IsFinite": "is_finite_double", "Math.Sqrt": "sqrt_double", "Math.Floor": "floor_double",
     "Math.Ceil": "ceil_double", "Math.Trunc": "trunc_double",
 }
-_SPECIAL = {*ASCII_CASE, "Math.Round", "Unicode.ToUpper", "DateTime2.IntervalFromDays", "DateTime2.GetYear",
-            "DateTime2.Parse", "DateTime2.Split", "DateTime2.MakeDate", *DOUBLE_FUNCTIONS}
+CALENDAR_FIELDS = {
+    "DateTime2.GetYear": "utc_year", "DateTime2.GetMonth": "utc_month",
+    "DateTime2.GetDayOfMonth": "utc_day", "DateTime2.GetDayOfWeek": "utc_weekday",
+    "DateTime2.GetDayOfYear": "utc_ordinal", "DateTime2.GetWeekOfYear": "utc_week",
+    "DateTime2.GetWeekOfYearIso8601": "utc_iso_week",
+}
+MAKE_UTC = {"DateTime2.MakeDate": "to_date", "DateTime2.MakeDatetime": "to_datetime",
+            "DateTime2.MakeTimestamp": "to_timestamp"}
+START_PERIOD = {"DateTime2.StartOf" + kind.removeprefix("utc_start_").title(): kind for kind in UTC_START}
+CLOCK_FIELDS = {
+    "DateTime2.GetHour": "utc_hour", "DateTime2.GetMinute": "utc_minute", "DateTime2.GetSecond": "utc_second",
+    "DateTime2.GetMillisecondOfSecond": "utc_millisecond", "DateTime2.GetMicrosecondOfSecond": "utc_microsecond",
+}
+READ_UNITS = {"DateTime2.To" + unit.title(): kind for kind, unit in TO_UNITS.items()}
+BUILD_TIME = {
+    "DateTime2." + ("Interval" if result == "Interval" else "") + "From" + unit.title(): kind
+    for kind, (unit, _, result) in FROM_UNITS.items()
+}
+_SPECIAL = {*ASCII_CASE, "Math.Round", "Unicode.ToUpper", "DateTime2.Parse", "DateTime2.Split", *DOUBLE_FUNCTIONS,
+            *CALENDAR_FIELDS, *MAKE_UTC, *CLOCK_FIELDS, *READ_UNITS, *BUILD_TIME,
+            "DateTime2.MakeTzTimestamp", *START_PERIOD}
 
 
 def load_assumptions(path):

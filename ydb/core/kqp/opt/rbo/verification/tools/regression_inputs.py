@@ -272,6 +272,40 @@ def bitwise_examples(widths):
             yield f"PRAGMA YqlSelect='force';\nSELECT id FROM `/Root/t` WHERE k > 0 AND ({term}) = 0u;"
 
 
+def temporal_examples(periods=False):
+    """Capture Split/Make, direct block calls and signed interval conversions."""
+    calendar = ("GetYear", "GetMonth", "GetDayOfMonth", "GetDayOfWeek", "GetDayOfYear",
+                "GetWeekOfYear", "GetWeekOfYearIso8601")
+    clock = ("GetHour", "GetMinute", "GetSecond", "GetMillisecondOfSecond", "GetMicrosecondOfSecond")
+    units = ("Seconds", "Milliseconds", "Microseconds")
+    interval_units = ("Days", "Hours", "Minutes", *units)
+    expressions = []
+    for column in ("d", "dt", "ts", "a", "b", "c"):
+        if periods:
+            for period in ("Year", "Quarter", "Month", "Week", "Day"):
+                expressions.append(f"DateTime::StartOf{period}({column})")
+            continue
+        for fn in (*calendar, *clock, "MakeDate", "MakeDatetime", "MakeTimestamp"):
+            expressions.append(f"DateTime::{fn}({column})")
+        for unit in units:
+            expressions.append(f"DateTime::To{unit}({column})")
+        for target in ("Date", "Datetime", "Timestamp", "Uint16", "Uint32", "Uint64", "Int64", "String"):
+            expressions.append(f"CAST({column} AS {target})")
+    if not periods:
+        for field in ("iv", "required_iv"):
+            for unit in interval_units:
+                expressions.append(f"DateTime::To{unit}({field})")
+        for prefix in ("", "required_"):
+            for unit in interval_units:
+                field = "i" if unit not in units else "k"
+                expressions.append(f"DateTime::IntervalFrom{unit}({prefix}{field})")
+            for unit in units:
+                field = "u" if unit == "Seconds" else "w"
+                expressions.append(f"DateTime::From{unit}({prefix}{field})")
+    for term in expressions:
+        yield f"PRAGMA YqlSelect='force';\nSELECT {term} AS result FROM `/Root/t` WHERE id > 3 AND k > 0;"
+
+
 def unary_examples(columns):
     """Exercise sign operations at each width, nullable predicates and Math AutoMap."""
     numbers = [term for name in columns for term in (f"+{name}", f"-{name}", f"Abs({name})")]
@@ -862,6 +896,15 @@ def prepare(directory, suite="subqueries"):
         return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, s String, t Utf8, r String NOT NULL, "
                        + fields + ", PRIMARY KEY(id)) WITH (Store = COLUMN);"])
 
+    if suite in ("temporal", "temporal-periods"):
+        periods = suite == "temporal-periods"
+        add("GeneratedPeriod" if periods else "GeneratedTemporal", None, temporal_examples(periods))
+        fields = ", ".join(f"{name} {ty}, required_{name} {ty} NOT NULL" for name, ty in (
+            ("iv", "Interval"), ("i", "Int32"), ("u", "Uint32"), ("k", "Int64"), ("w", "Uint64")))
+        return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, d Date, dt Datetime, ts Timestamp, "
+                       "a Date NOT NULL, b Datetime NOT NULL, c Timestamp NOT NULL, "
+                       + fields + ", PRIMARY KEY(id)) WITH (Store = COLUMN);"])
+
     if suite == "double-casts":
         add("GeneratedDoubleCast", None, double_cast_examples())
         return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, x Double, y Double NOT NULL, "
@@ -1109,6 +1152,7 @@ if __name__ == "__main__":
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
                                             "double-reductions", "double-distinct", "mixed-double", "double-presence",
                                             "unary", "bitwise", "extrema", "integer-text", "some", "double-casts",
+                                            "temporal", "temporal-periods",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()

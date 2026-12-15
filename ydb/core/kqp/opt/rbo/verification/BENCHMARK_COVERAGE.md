@@ -1315,6 +1315,48 @@ bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
   --row-bounds 1 2 --solver "$solver"
 ```
 
+### UTC and interval expressions
+
+Generate the two suites in separate empty directories. Capture through
+`Logical rewrites II` in generic mode. From this directory use
+
+```bash
+python3 tools/regression_inputs.py "$inputs/utc" --suite temporal
+python3 tools/regression_inputs.py "$inputs/periods" --suite temporal-periods
+```
+
+The [UTC model](TRUSTED_CORE.md#utc-dates-and-intervals) covers all 186
+calendar, clock, cast and interval examples and 30 period boundaries.
+Each generated query projects the tested expression over a filtered
+column table. These counts are separate from the frozen benchmarks.
+
+| Standalone comparison in both directions | Proofs | Counterexamples |
+|---|---:|---:|
+| Automatic at 1, 2, 3, 10 and 10¹⁸ rows | 2,160 | 0 |
+| Explicit SMT at 1 and 2 rows | 864 | 0 |
+| 90 deliberate expression changes at 1 row | 0 | 180 |
+
+With the capture directory in `periods`, compare the first two
+projections to reproduce one control. They return the start of the
+year and the start of the quarter for a nullable Date.
+For example, the solver chose 2103-07-01 on one run. The two
+projections returned midnight GMT on 2103-01-01 and 2103-07-01.
+
+```bash
+before="$periods/GeneratedPeriod-01.sql/native-structure-0.json"
+after="$periods/GeneratedPeriod-02.sql/native-structure-1.json"
+bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
+  --explicit-rows --rows 1 --solver "$solver"
+```
+
+All 180 witness inputs distinguished the two expressions in KQP with
+new RBO enabled and optimizer fallback disabled. Separately, 201
+expressions on 141 rows matched all 28,341 native results, including
+NULL, overflow, subsecond precision and the GMT zone. For each of the
+49,673 valid UTC dates we compared seven fields and five period
+boundaries with Python's Gregorian calendar, including its ISO week
+calculation. All 596,076 values agreed.
+
 ### Double casts and decimal rounding
 
 Run `python3 tools/regression_inputs.py "$inputs" --suite double-casts`

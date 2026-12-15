@@ -1,6 +1,7 @@
 import math
 import struct
 import unittest
+from datetime import date, timedelta
 from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, floating, smt
@@ -27,6 +28,8 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import (
     DATE,
     INTEGER_TYPES,
     MAX_DATE,
+    MAX_TIMESTAMP,
+    MICROS_PER_UNIT,
     integer_bounds,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.value_transport import (
@@ -1561,6 +1564,108 @@ class IntegerDomainTest(unittest.TestCase):
 
 
 class DateScalarTest(unittest.TestCase):
+    def test_calendar_boundaries(self):
+        # Cover leap-day transitions, both kinds of week number, the
+        # skipped leap day in 2100 and the endpoints of the date domain.
+        epoch = date(1970, 1, 1)
+        starts = [epoch, date(1972, 2, 26), date(1999, 12, 27), date(2000, 2, 26),
+                  date(2015, 12, 27), date(2018, 12, 27), date(2100, 2, 26), date(2105, 12, 22)]
+        encoder = Encoder(smt.Script())
+        for start in starts:
+            for offset in range(10):
+                day = start + timedelta(days=offset)
+                days = (day - epoch).days
+                first = day.replace(month=1, day=1)
+                expected = {
+                    "utc_year": day.year, "utc_month": day.month, "utc_day": day.day,
+                    "utc_weekday": day.isoweekday(), "utc_ordinal": day.timetuple().tm_yday,
+                    "utc_week": ((day - first).days + first.weekday()) // 7 + 1,
+                    "utc_iso_week": day.isocalendar()[1],
+                }
+                for kind, number in expected.items():
+                    target = "Uint16" if kind in {"utc_year", "utc_ordinal"} else "Uint8"
+                    expr = Expr(kind, (_literal("Date", days),), result_type=target, nullable=False)
+                    _infer_expr(expr, {}, "field")
+                    self.assertEqual(_ground(encoder.evaluate(expr, {}).value), number, (kind, day))
+
+    def test_unit_conversion_checks_and_signed_truncation(self):
+        cases = [
+            ("to_datetime", "Date", MAX_DATE - 1, "Datetime", False, (MAX_DATE - 1) * 86400),
+            ("to_date", "Timestamp", MAX_TIMESTAMP - 1, "Date", False, MAX_DATE - 1),
+            ("to_seconds", "Timestamp", 1_234_567, "Uint32", False, 1),
+            ("temporal_to_int", "Timestamp", 1_234_567, "Int64", False, 1_234_567),
+            ("temporal_to_int", "Timestamp", 1_234_567, "Uint16", True, None),
+            ("utc_hour", "Datetime", 86399, "Uint8", False, 23),
+            ("utc_minute", "Timestamp", MAX_TIMESTAMP - 1, "Uint8", False, 59),
+            ("utc_second", "Date", 15, "Uint8", False, 0),
+            ("utc_millisecond", "Timestamp", 1_234_567, "Uint32", False, 234),
+            ("utc_microsecond", "Timestamp", 1_234_567, "Uint32", False, 234567),
+            ("to_seconds", "Interval", -999_999, "Int64", False, 0),
+            ("to_days", "Interval", -MICROS_PER_UNIT["Date"] - 1, "Int32", False, -1),
+            ("interval_from_days", "Int32", MAX_DATE, "Interval", True, None),
+            ("interval_from_days", "Int32", -MAX_DATE, "Interval", True, None),
+            ("interval_from_milliseconds", "Int64", 2**63 - 1, "Interval", True, -1000),
+            ("timestamp_from_seconds", "Uint32", MAX_DATE * 86400, "Timestamp", True, None),
+            ("timestamp_from_microseconds", "Uint64", MAX_TIMESTAMP - 1, "Timestamp", True, MAX_TIMESTAMP - 1),
+        ]
+        for kind, source, data, target, optional, expected in cases:
+            for empty in (False, True):
+                arg = Expr("null", result_type=source, nullable=True) if empty else _literal(source, data)
+                expr = Expr(kind, (arg,), result_type=target, nullable=optional or empty)
+                _infer_expr(expr, {}, "conversion")
+                result = Encoder(smt.Script()).evaluate(expr, {})
+                self.assertEqual(_ground(result.is_null), empty or expected is None, (expr, data))
+                if not empty and expected is not None:
+                    self.assertEqual(_ground(result.value), expected, expr)
+
+    def test_temporal_type_and_nullability_checks(self):
+        for kind, source, target in (
+            ("utc_week", "Interval", "Uint8"), ("utc_day", "Date", "Uint16"),
+            ("utc_year", "Timestamp64", "Uint16"), ("to_timestamp", "Uint32", "Timestamp"),
+            ("to_minutes", "Timestamp", "Int32"), ("to_seconds", "Interval", "Uint32"),
+            ("temporal_to_int", "Datetime", "Uint16"), ("temporal_to_int", "Int32", "Int32"),
+            ("interval_from_days", "Int32", "Interval"), ("timestamp_from_seconds", "Uint32", "Timestamp"),
+        ):
+            expr = Expr(kind, (_literal(source, 0),), result_type=target, nullable=False)
+            with self.subTest(expr=expr), self.assertRaises(SnapshotError):
+                _infer_expr(expr, {}, "invalid")
+
+    def test_utc_periods_and_epoch_underflow(self):
+        epoch = date(1970, 1, 1)
+        for day in (epoch, date(1970, 1, 4), date(1970, 1, 5), date(2000, 2, 29),
+                    date(2000, 4, 1), date(2000, 9, 30), date(2100, 10, 1), date(2105, 12, 31)):
+            units = MICROS_PER_UNIT["Date"]
+            stamp = ((day - epoch).days + 1) * units - 1
+            for unit, boundary in (
+                ("year", day.replace(month=1, day=1)),
+                ("quarter", day.replace(month=((day.month - 1) // 3) * 3 + 1, day=1)),
+                ("month", day.replace(day=1)), ("week", day - timedelta(days=day.weekday())), ("day", day),
+            ):
+                expr = Expr("utc_start_" + unit, (_literal("Timestamp", stamp),),
+                            result_type="TzTimestamp", nullable=True)
+                _infer_expr(expr, {}, "start")
+                result = Encoder(smt.Script()).evaluate(expr, {})
+                self.assertEqual(_ground(result.is_null), boundary < epoch)
+                if boundary >= epoch:
+                    self.assertEqual(_ground(result.value), (boundary - epoch).days * units)
+        for expr in (_literal("TzTimestamp", 0), Expr("parameter", parameter="x", result_type="TzTimestamp", nullable=True),
+                     Expr("utc_start_day", (_literal("Date", 0),), result_type="Timestamp", nullable=True)):
+            with self.assertRaises(SnapshotError):
+                _infer_expr(expr, {}, "invalid")
+
+    def test_canonical_utc_string_literals(self):
+        for source, value, expected in (
+            ("Date", 0, "1970-01-01"), ("Datetime", 1, "1970-01-01T00:00:01Z"),
+            ("Timestamp", 1_000_000, "1970-01-01T00:00:01Z"),
+            ("Timestamp", 1_000_001, "1970-01-01T00:00:01.000001Z"),
+            ("Timestamp", MAX_TIMESTAMP - 1, "2105-12-31T23:59:59.999999Z"),
+        ):
+            encoder = Encoder(smt.Script())
+            expr = Expr("text_call", (_literal(source, value),), fingerprint="Format" + source,
+                        result_type="String", nullable=False)
+            _infer_expr(expr, {}, "format")
+            self.assertEqual(encoder.evaluate(expr, {}).value, encoder.script.string_atom(expected))
+
     def test_if_present_date_payload_or_zero_is_exact_and_non_null(self):
         expression = _if_present(
             Expr(kind="column", column="optional"),

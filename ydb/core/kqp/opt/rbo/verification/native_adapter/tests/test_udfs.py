@@ -247,6 +247,39 @@ class UdfTest(unittest.TestCase):
                     return f.call("Map", [cast, handler], u.annotation("Uint16?"))
                 self.assert_filter(f, extract, lambda _: u.literal("Uint16", day.year))
 
+    def test_split_date_component_and_clock_signature(self):
+        f = fixtures.Fixture()
+        u = Calls(f)
+        split = u.apply("DateTime2.Split", ("Date",), TM, [u.literal("Date", 59)], user=("Date",), blocks=True)
+        field = u.apply("DateTime2.GetMonth", (TM,), "Uint8", [split], user=("Date",))
+        self.assert_filter(f, lambda _: field, lambda _: u.literal("Uint8", 3))
+        for name, result in (("GetHour", 23), ("GetMinute", 59), ("GetSecond", 58)):
+            f = fixtures.Fixture()
+            u = Calls(f)
+            call = u.apply("DateTime2." + name, ("Datetime",), "Uint8", [u.literal("Datetime", 86398)],
+                           user=("Datetime",), blocks=True, automap=False)
+            self.assert_filter(f, lambda _: call, lambda _: u.literal("Uint8", result))
+            flag = next(n for n in f.expressions if n["content_hex"] == fixtures.hx("blocks"))
+            flag["content_hex"] = fixtures.hx("unknown")
+            with self.assertRaisesRegex(AdapterError, "settings differ"):
+                lower(f.raw)
+
+    def test_period_requires_utc_split_and_the_same_resource(self):
+        f = fixtures.Fixture()
+        u = Calls(f)
+        split = u.apply("DateTime2.Split", ("Date",), TM, [u.literal("Date", 0)], user=("Date",), blocks=True)
+        start = u.apply("DateTime2.StartOfWeek", (TM,), TM + "?", [split], user=("Date",))
+        arg = f.expr("Argument", "boundary", annotation=u.annotation(TM))
+        body = u.apply("DateTime2.MakeTzTimestamp", (TM,), "TzTimestamp", [arg], blocks=True)
+        handler = f.expr("Lambda", children=[f.expr("Arguments", children=[arg]), body],
+                         annotation=u.annotation("TzTimestamp"))
+        mapped = f.call("Map", [start, handler], u.annotation("TzTimestamp?"))
+        self.assert_filter(f, lambda _: f.call("Exists", [mapped], u.annotation("Bool")),
+                           lambda _: u.literal("Bool", "false"))
+        next(n for n in f.expressions if n["id"] == body)["children"][1] = split
+        with self.assertRaisesRegex(AdapterError, "own resource"):
+            lower(f.raw)
+
     def test_ascii_case_requires_exact_strict_block_descriptor(self):
         for op, expected in (("Lower", "äbc"), ("Upper", "äBC"), ("Title", "äbc")):
             f = fixtures.Fixture()

@@ -103,6 +103,16 @@ the SMT obligation itself:
 - Date, Datetime and Timestamp use unsigned epoch counts in days, seconds and
   microseconds with exclusive upper bounds 49,673, 4,291,747,200 and
   4,291,747,200,000,000, respectively, matching `udf_data_type.h`;
+- the reviewed DateTime2 calls follow `TDateTable` in
+  `yql/essentials/minikql/mkql_type_ops.cpp` and the UTC paths in
+  `yql/essentials/udfs/common/datetime2/datetime_udf.cpp`. Splitting a
+  timezone-free input and making a zoned period boundary retains zone
+  id zero. `TFromConverter` checks the product after multiplication in
+  the target layout. The verifier assumes two's-complement wrap for
+  signed Interval overflow as observed in the native build. Check this
+  assumption when changing compilers or the converter implementation.
+  UTC text uses `WriteDate`, `WriteDatetime`, `WriteTimestamp` and
+  `WriteUs` in `mkql_type_ops.cpp`.
 - the reviewed String/Utf8-to-Date `SafeCast` is deterministic, preserves input
   NULL, and returns NULL on parse failure. Its nullable parser function is an
   overapproximation; literal-only casts still use the runtime parser exactly;

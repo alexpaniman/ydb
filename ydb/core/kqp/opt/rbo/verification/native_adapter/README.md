@@ -357,6 +357,14 @@ interpretation. A mismatch that could depend on an abstract value needs
 [additional replay](#read-a-function-independent-witness). An unresolved
 mismatch or reachable string-length exclusion returns `UNKNOWN`.
 
+The [UTC and interval checks](../BENCHMARK_COVERAGE.md#utc-and-interval-expressions)
+cover calendar and clock fields, unit conversions, period boundaries
+and casts on required and optional inputs. A cast from Timestamp to
+Uint64 preserves microseconds. `DateTime::ToSeconds` returns whole
+seconds. The [UTC model](../TRUSTED_CORE.md#utc-dates-and-intervals)
+admits derived GMT period boundaries and rejects arbitrary stored
+timezones.
+
 The [integer and text suite](../BENCHMARK_COVERAGE.md#integer-casts-and-ascii-case)
 covers `SafeCast` between every fixed-width integer type and `String` or
 `Utf8`. Integer `ToString` uses the same decimal formatting. A parse can

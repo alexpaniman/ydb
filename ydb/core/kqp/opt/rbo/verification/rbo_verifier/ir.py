@@ -21,12 +21,20 @@ from .types import (
     BOOL,
     DATE,
     DATE_TIME_BOUNDS,
+    FROM_UNITS,
+    TEMPORAL_LAYOUTS,
+    TEMPORAL_UNARY,
+    TZ_TIMESTAMP,
+    UTC_START,
+    temporal_int_fits,
+    temporal_result,
     DOUBLE,
     INTEGER_TYPES,
     OPAQUE_INPUT_TYPES,
     SCALAR_EXTREMA,
     STRING_TYPES,
     TEXT_CONVERSIONS,
+    UTC_FORMAT_BYTES,
     VOID,
     bit_result,
     equality_comparison_compatible,
@@ -1260,7 +1268,7 @@ def _parse_expr(
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
 
-    if kind in DOUBLE_UNARY or kind in {"utc_year", "to_timestamp", "utf8_bytes"}:
+    if kind in DOUBLE_UNARY or kind in TEMPORAL_UNARY or kind == "utf8_bytes":
         _keys(obj, {"kind", "arg", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -2240,6 +2248,10 @@ def _infer_expr(
             if args[0].name not in INTEGER_TYPES or expr.result_type not in STRING_TYPES:
                 _fail(path, "integer formatting requires an integer and a String or Utf8 target")
             expected = ValueType(expr.result_type, args[0].nullable)
+        elif expr.fingerprint in UTC_FORMAT_BYTES:
+            if args[0].name != expr.fingerprint.removeprefix("Format"):
+                _fail(path, "UTC formatting requires the corresponding instant type")
+            expected = ValueType("String", args[0].nullable)
         elif expr.fingerprint == "Unicode.ToUpper" or expr.fingerprint in ASCII_CASE:
             carrier = "Utf8" if expr.fingerprint == "Unicode.ToUpper" else "String"
             if args[0].name != carrier:
@@ -2267,6 +2279,8 @@ def _infer_expr(
 
     if expr.kind in {"literal", "null", "opaque", "parameter"}:
         assert expr.result_type is not None and expr.nullable is not None
+        if expr.result_type == TZ_TIMESTAMP and expr.kind != "null":
+            _fail(path, "TzTimestamp requires a checked UTC period boundary")
         if expr.kind == "opaque":
             for index, arg in enumerate(expr.args):
                 infer(arg, columns, f"{path}.args[{index}]", bindings)
@@ -2614,13 +2628,22 @@ def _infer_expr(
             )
         return ValueType(expr.result_type, nullable)
 
-    if expr.kind in {"utc_year", "to_timestamp", "utf8_bytes"}:
-        sources, result = {"utc_year": ({"Timestamp"}, "Uint16"), "to_timestamp": ({"Date", "Datetime"}, "Timestamp"),
-                           "utf8_bytes": ({"Utf8"}, "String")}[expr.kind]
+    if expr.kind in TEMPORAL_UNARY or expr.kind == "utf8_bytes":
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
-        if argument.name not in sources or expr.result_type != result or expr.nullable != argument.nullable:
+        if expr.kind == "temporal_to_int":
+            result = expr.result_type
+            if (argument.name not in TEMPORAL_LAYOUTS or result not in INTEGER_TYPES
+                    or not expr.nullable and (argument.nullable or not temporal_int_fits(argument.name, result))):
+                _fail(path, "invalid temporal integer cast or missing optional result")
+            return ValueType(result, expr.nullable)
+        if expr.kind == "utf8_bytes":
+            result = "String" if argument.name == "Utf8" else None
+        else:
+            result = temporal_result(expr.kind, argument.name)
+        nullable = argument.nullable or expr.kind in FROM_UNITS or expr.kind in UTC_START
+        if result is None or expr.result_type != result or expr.nullable != nullable:
             _fail(path, f"invalid {expr.kind} input, result or nullability")
-        return ValueType(result, argument.nullable)
+        return ValueType(result, nullable)
 
     if expr.kind == "double_to_int":
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
@@ -4382,6 +4405,8 @@ def validate_catalog(catalog: tuple[Table, ...], *, binary64_mode: bool) -> dict
     _unique([table.name for table in catalog], "snapshot.schema.tables")
     for table in catalog:
         _unique([column.name for column in table.columns], f"table {table.name!r}")
+        if any(column.type == TZ_TIMESTAMP for column in table.columns):
+            _fail(f"table {table.name!r}", "stored TzTimestamp has no verified timezone")
         if not binary64_mode and any(column.type == DOUBLE for column in table.columns):
             _fail(
                 f"table {table.name!r}",

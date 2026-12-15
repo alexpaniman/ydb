@@ -269,7 +269,7 @@ def render_expression(expression: ir.Expr) -> str:
         )
     if kind in {
         "cast_decimal", "cast_integral", "widen_integral", "decimal_to_int", "decimal_abs",
-        "cast_double", "sqrt_double", "is_nan_double", "utc_year", "to_timestamp", "utf8_bytes",
+        "cast_double", "sqrt_double", "is_nan_double", *ir.TEMPORAL_UNARY, "utf8_bytes",
     }:
         if len(expression.args) != 1:
             raise InspectionError(f"{kind} expression does not have exactly one argument")
