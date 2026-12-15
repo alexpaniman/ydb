@@ -50,6 +50,26 @@ result observation applies. The [tests](native_adapter/tests/test_table_paramete
 exercise repeated reads, separate parameters, invalid declarations and
 the difference between zero and one available element.
 
+### Concatenation in a logical result
+
+The [logical demand check](rbo_verifier/logical_scalar.py) traces visible
+outputs through aliases and full sorts. On a single scan with optional
+filters and copies below the Project, every row reaching the Project must
+supply each visible `Concat` result. The arguments must be columns, literals
+or parameters. The check stops at a filter above the Project, a slice
+(including one removed for a terminal comparison), a subplan or a stage
+boundary. An unused sibling keeps its own size obligation, even when it
+shares the same expression.
+
+For each demanded occurrence the [row evaluator](rbo_verifier/relation.py)
+records a query error exactly when the row is present, both arguments are
+non-NULL and their byte lengths sum to more than 2³²−1. The sum uses SMT
+integers. The [string facts](rbo_verifier/text_facts.py) constrain the bytes
+of a successful concatenation only. Both plans failing on the same input is
+an agreement. A possible mismatch still needs concrete replay because the
+byte lengths and contents are abstract. The [boundary tests](ut/test_string_proof.py)
+check the last fitting length and first failing length with a two-byte suffix.
+
 ### Reading repeated type annotations
 
 The [native reader](native_adapter/archive.py) hashes the original file.
@@ -635,8 +655,9 @@ suffix; internal `%kqp...` transaction/materialization bindings require separate
 producer lineage and are rejected. Only Bool, the reviewed fixed-width integers,
 Date/Datetime/Timestamp/Timestamp64, String/Utf8, and Decimal are admitted. Descriptor text,
 descriptor type annotation, and result annotation must agree; scalar safety
-metadata is checked on the complete descriptor. Double, nested optionals,
-structured/list/Pg inputs, and parameter-backed row sources remain unsupported.
+metadata is checked on the complete descriptor. This scalar path excludes
+Double, nested optionals and structured, list or Pg values. The native
+adapter handles [row list parameters](#row-list-parameters) separately.
 This extension does not admit dynamic LIMIT/OFFSET or new read-range grammars.
 
 A query input has one symbolic value and (when optional) one NULL flag shared by

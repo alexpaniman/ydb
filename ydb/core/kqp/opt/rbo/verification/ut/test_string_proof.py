@@ -1,5 +1,7 @@
 import os
+import subprocess
 import unittest
+from dataclasses import replace
 
 try:
     import yatest.common as yatest_common
@@ -8,7 +10,8 @@ except ImportError:
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Column, Expr, Filter, Plan, Project, Projection, Scan, ScanColumn, Snapshot, StageEdge, Table, parse_snapshot,
+    Column, Expr, Filter, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, StageEdge,
+    Table, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
@@ -189,10 +192,111 @@ class TextFunctionTest(unittest.TestCase):
         self.assertEqual(self.compare(name(", "), name(", ")).status, "UNKNOWN")
 
 
+@unittest.skipUnless(SOLVER, "requires Z3")
+class ResultConcatTest(unittest.TestCase):
+    x = Expr("column", column="x")
+    keep = Expr("column", column="keep")
+    mark = _text_call("Concat", x, _literal("é"), nullable=True)
+
+    def snapshot(self, *, gate=None, expression=None, suffix=(), output="mark"):
+        table = Table("T", (Column("x", "Utf8", True), Column("keep", "Bool", False)), ())
+        scan = Scan("s", "T", tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None)
+        source = (scan,) if gate is None else (scan, Filter("f", "s", gate))
+        producer = Project("p", source[-1].id, (
+            Projection("keep", self.keep), Projection("mark", expression or self.mark),
+        ), False)
+        nodes = (*source, producer, *suffix)
+        return Snapshot((table,), Plan(nodes, nodes[-1].id, (output,), ()))
+
+    def problem(self, before, after=None, **options):
+        return build_transformation_pair_problem(
+            before, after or before, 1, 5000, observation_snapshot=before, explicit_rows=True, **options)
+
+    def test_error_uses_wide_byte_sum_and_only_present_non_null_rows(self):
+        # Pin the byte length symbolically. No multi-gigabyte literal is needed.
+        size = _text_call("Size", self.x, kind="Uint32", nullable=True)
+        for length, failing_row, successful_row in (
+            (None, "sat", "sat"),  # No filter, including rows with a NULL operand.
+            (2**32 - 3, "unsat", "sat"),
+            (2**32 - 2, "sat", "unsat"),
+            (2**32 - 1, "sat", "unsat"),
+        ):
+            gate = None if length is None else Expr("eq", (size, _literal(length, "Uint32")))
+            observed = {}
+            problem = self.problem(self.snapshot(gate=gate), boundary_observer=observed.__setitem__)
+            self.assertIsNone(problem.soundness_exclusion)
+            self.assertTrue(problem.requires_replay)
+            outcome, = observed["before"].outcomes
+            error = outcome.error
+            active = outcome.relation.rows[0].present
+            row, = problem.witness["T"]
+            for predicate, verdict in (
+                (error, failing_row),
+                (smt.and_(active, smt.not_(error)), successful_row),
+                (smt.and_(error, smt.not_(row.present)), "unsat"),
+                (smt.and_(error, row.cells["x"].is_null), "unsat"),
+            ):
+                result = subprocess.run([SOLVER, "-in"], input=problem.script.render_branch(predicate),
+                                        text=True, capture_output=True, check=True, timeout=10)
+                self.assertEqual(result.stdout.strip(), verdict, length)
+
+    def test_only_a_replayable_input_can_witness_a_changed_expression(self):
+        size = _text_call("Size", self.x, kind="Uint32", nullable=True)
+        for gate, expected in (
+            (Expr("eq", (size, _literal(2**32 - 1, "Uint32"))), "UNKNOWN"),
+            (Expr("eq", (self.x, _literal("ok"))), "COUNTEREXAMPLE"),
+        ):
+            marked = self.snapshot(gate=gate)
+            plain = self.snapshot(gate=gate, expression=self.x)
+            for left, right in ((marked, plain), (plain, marked)):
+                result = solve(self.problem(left, right), SOLVER, 1, 5000)
+                self.assertEqual(result.status, expected)
+                if expected == "UNKNOWN":
+                    self.assertIsNone(result.witness)
+                else:
+                    self.assertEqual(result.witness["T"][0]["x"], "ok")
+
+    def test_error_reaches_the_result_through_aliases_and_a_full_sort(self):
+        sort = Sort("sorted", "p", (SortOrder("mark", True, True),), None, "undefined")
+        alias = Project("a", "sorted", (Projection("out", Expr("column", column="mark")),), True)
+        before = self.snapshot(gate=self.keep, suffix=(sort, alias), output="out")
+        problem = self.problem(before)
+        self.assertIsNone(problem.soundness_exclusion)
+        self.assertEqual(solve(problem, SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
+        # A dropped row may have oversized operands even when the result is empty.
+        never = self.snapshot(gate=_literal(False, "Bool"))
+        changed = self.snapshot(gate=_literal(False, "Bool"), expression=self.x)
+        self.assertEqual(solve(self.problem(never, changed), SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
+
+    def test_possible_skips_keep_the_exclusion(self):
+        take = _literal(0, "Uint64")
+        for plan in (
+            self.snapshot(output="keep"),
+            self.snapshot(suffix=(Filter("filter", "p", self.keep),)),
+            self.snapshot(suffix=(Limit("limit", "p", take, None, "undefined"),)),
+            self.snapshot(suffix=(Sort("sort", "p", (SortOrder("mark", True, True),), take, "undefined"),)),
+            self.snapshot(expression=Expr("exists", (self.mark,))),
+        ):
+            with self.subTest(root=plan.plan.root, output=plan.plan.output):
+                problem = self.problem(plan)
+                self.assertEqual([b.name for b in problem.soundness_exclusions], ["text_result_size"])
+                self.assertEqual(solve(problem, SOLVER, 1, 5000).status, "UNKNOWN")
+
+    def test_observing_one_copy_does_not_discharge_a_hidden_copy(self):
+        plan = self.snapshot()
+        scan, producer = plan.plan.nodes
+        columns = (*producer.columns, Projection("hidden", self.mark))
+        shared = replace(plan, plan=replace(plan.plan, nodes=(scan, replace(producer, columns=columns))))
+        observed = {}
+        problem = self.problem(shared, boundary_observer=observed.__setitem__)
+        self.assertNotEqual(observed["before"].outcomes[0].error, smt.FALSE)
+        self.assertEqual([b.name for b in problem.soundness_exclusions], ["text_result_size"])
+        self.assertEqual(solve(problem, SOLVER, 1, 5000).status, "UNKNOWN")
+
+
 class TextInputLimitTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_limit_is_in_bytes_and_a_concrete_counterexample_must_fit(self):
-        from dataclasses import replace
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr
         initial = _text_order_snapshot("Utf8", "Utf8", True, True)

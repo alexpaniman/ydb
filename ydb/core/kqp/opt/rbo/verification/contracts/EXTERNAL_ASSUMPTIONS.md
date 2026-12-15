@@ -141,6 +141,12 @@ the SMT obligation itself:
 - every row counted by an accepted unstaged checked-Concat corridor is demanded
   when its selector is nonbinding at the declared row bound, and a checked
   Project at the staged result root is demanded for every present result row;
+- in a complete logical result, a direct `Concat` returned through copies and
+  full sorts is required for every row reaching its Project. A preceding
+  filter discards rejected rows before the Project. With a NULL operand the
+  result is NULL. Otherwise MiniKQL `ConcatStrings` checks the widened sum
+  of the two byte lengths against `UINT32_MAX` for parameter and stored
+  inputs alike. The model excludes failures from allocator pressure;
 - each accepted `opaque_double` denotes the recorded deterministic q83
   average/deviation expression over exactly three direct nullable Int64
   arguments, its fingerprint preserves the complete reviewed callable,

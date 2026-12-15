@@ -1288,11 +1288,12 @@ in `attempt.json`. Use the native structures for the offline check.
 All 100 Initial-to-stage pairs proved in both directions at two and
 10¹⁸ rows per input. The [row list bound](native_adapter/README.md#row-list-parameters)
 is independent of the number of times a parameter is used.
-At two explicit rows, SMT proved 194 of 200 directed comparisons.
-The three queries appending `"!"` can exceed the string size limit.
-Adding `--max-text-bytes 'AS_TABLE($param).value=4096'` proved the
-other six directed comparisons. The ordinary structural proof keeps the
-same checked concatenation at the same point in both plans.
+At two explicit rows, SMT also proved all 200 directed comparisons
+without a text cap. The three queries appending `"!"` can exceed the
+string size limit. On each present row the row evaluator checks whether
+the [required result](TRUSTED_CORE.md#concatenation-in-a-logical-result)
+would overflow. Both plans fail on the same inputs. The ordinary
+structural proof keeps the same concatenation at the same point in both plans.
 
 For 32 pairs of different queries, checking both directions in ordinary
 and explicit mode gave 92 counterexamples, 20 proofs and 16 schema
