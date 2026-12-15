@@ -649,7 +649,9 @@ class PartitionExpansionTest(unittest.TestCase):
             self.assertEqual(check(10**18)["proof_method"], "native_window_congruence")
             self.assertIn("candidate rows", check(10**18, "--explicit-rows")["reason"])
             right["operators"][-3]["fields"]["traits"][0]["function"] = "min"
-            self.assertIn("candidate rows", check(10**18)["reason"])
+            mismatch = check(10**18)
+            self.assertEqual((mismatch["status"], mismatch["witness_row_bound"]), ("COUNTEREXAMPLE", 2))
+            self.assertTrue(mismatch["witness"]["T"])
             self.assertEqual(check(2)["status"], "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
@@ -869,6 +871,38 @@ class PartitionExpansionTest(unittest.TestCase):
 
 
 class WindowContextTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_changed_window_prefix_uses_explicit_rows_and_lifts_only_a_witness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = (Path(tmp) / s for s in ("before", "after"))
+            left.write_text(json.dumps(filtered_top(pipeline())))
+
+            def check(bound, *limits):
+                stream = io.StringIO()
+                with redirect_stdout(stream), redirect_stderr(stream):
+                    code = main(["verify", str(left), str(right), "--observation", str(left),
+                                 "--solver", SOLVER, "--rows", str(bound), *limits])
+                return code, json.loads(stream.getvalue())
+
+            right.write_text(json.dumps(filtered_top(pipeline(), fused=True, threshold=11)))
+            for bound in (2, 10**18):
+                code, result = check(bound)
+                self.assertEqual((code, result["status"]), (1, "COUNTEREXAMPLE"))
+                self.assertEqual(result["row_bound"], bound)
+                self.assertIn("witness", result)
+            self.assertEqual(result["witness_row_bound"], 2)
+            code, result = check(10**18, "--table-rows=T=0")
+            self.assertEqual((code, result["status"]), (0, "VERIFIED_BOUNDED"))
+            self.assertNotIn("witness", result)
+
+            # LIMIT 2 agrees with LIMIT 3 on every two-row input.
+            right.write_text(json.dumps(filtered_top(pipeline(), fused=True, count=2)))
+            code, result = check(2)
+            self.assertEqual((code, result["status"], result["proof_method"]), (0, "VERIFIED_BOUNDED", "smt"))
+            code, result = check(10**18)
+            self.assertEqual(code, 2)
+            self.assertNotIn("proof_method", result)
+
     def test_filtered_top_replays_occurrences_and_slice(self):
         left = program(filtered_top(pipeline()))
         right = program(filtered_top(pipeline(alias=True), fused=True))

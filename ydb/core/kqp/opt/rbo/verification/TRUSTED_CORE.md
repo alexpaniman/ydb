@@ -2525,6 +2525,28 @@ remains open.
 
 ### Moving windows with explicit rows
 
+If both logical programs pass the window reader but replay fails,
+the [CLI](rbo_verifier/cli.py) can decode the original archives again
+for explicit SMT. It checks both SHA-256 digests and keeps the original
+observation. Replay tokens have no scalar semantics. A changed input,
+an unresolved native obligation or an assigned join cannot enter this
+retry. Arithmetic limits use the separate cap check above.
+
+The same small-input search can handle a logical pair that exhausted
+its row construction budget after structural checks. Keep every input
+restriction and cap each table at two rows. If the requested domain
+already fits, solve the full problem. Otherwise return only a concrete
+counterexample from this attempt. Agreement, a model exclusion or a
+missing witness cannot justify a result on the larger domain. The
+[prefix test](native_adapter/tests/test_window_context.py) compares
+LIMIT 2 with LIMIT 3. They agree on all two-row inputs, which leaves
+their larger comparison open.
+
+A direct pair sweep containing two rows skips duplicate probes on larger
+domains. It propagates a witness only after checking the archive digests
+and input restrictions. Intermediate comparisons with `--via` can differ
+between bounds, so each link keeps its own search.
+
 The [native adapter](native_adapter/relational.py) converts PRECEDING and
 FOLLOWING into signed offsets in sort direction. An unbounded end has
 no offset. [Admission](rbo_verifier/window_admission.py) requires a single
