@@ -3401,6 +3401,48 @@ on all three fields and 432 gave the higher value on all three.
 These counts describe the enumerated trees. They give no probabilities
 or evidence that a specific executable plan admits each tree.
 
+### Logical Double grouping and DISTINCT
+
+Generate `double-distinct` with [the input generator](tools/regression_inputs.py)
+and capture through `Logical rewrites II` in generic mode. All 80 SQL
+inputs produced two native snapshots. The standalone verifier checked
+each pair in both directions. Each row below counts SQL inputs.
+
+| Input | Proved at 2, 3 and 10¹⁸ rows | Unknown at 2 rows |
+|---|---:|---:|
+| SELECT DISTINCT or GROUP BY with COUNT(*) | 8 | 0 |
+| COUNT(DISTINCT) | 12 | 0 |
+| MIN or MAX with DISTINCT | 16 | 8 |
+| SUM, AVG or sample deviation with DISTINCT | 12 | 24 |
+| Total | 48 | 32 |
+
+The [proof](TRUSTED_CORE.md#logical-double-grouping-and-distinct)
+checks exact grouping keys and the effect of tied payloads. A positive
+filter sufficed for the extrema. Equality to 2.0 sufficed for every
+reduction. The 32 open pairs allow different orders or representatives
+in the row model. We checked these at two rows only in the main run.
+
+The explicit SMT check proved all 160 directions at one row. We also
+ran the 96 structurally proved directions with two explicit rows. SMT
+proved all 80 reductions. The other 16 expose the grouping key itself
+and remained open under independent choices of its payload.
+
+As negative controls we deleted DISTINCT from COUNT, SUM and sample
+deviation in the original captures. All 24 directions produced two-row
+counterexamples. The decoded inputs had different primary keys, equal
+group keys where applicable, and two copies of 1, 2 or 4. COUNT returned
+1 versus 2, SUM returned one copy versus twice the value, and sample
+deviation returned NaN versus zero. A separate local new-RBO execution
+with fallback disabled confirmed all three differences for each of the
+three duplicated values. These were deliberate mutations.
+
+A separate new-RBO execution with optimizer fallback disabled used
+`FromBytes(ToBytes(bits), Double)` to seed exact payloads. Reading them
+back as Uint64 confirmed both zero signs and two NaNs with bits
+`7ff8000000000012` and `fff8000000000042`. Each pair formed one group.
+In the NaN-only group MIN(DISTINCT) returned the second payload and
+SUM(DISTINCT) the first. Singleton negative zero retained its sign.
+
 ### Logical Double SUM and extrema
 
 Generate `double-reductions` with [the input generator](tools/regression_inputs.py)
@@ -3429,7 +3471,8 @@ execution checked fourteen groups and an empty input. Both orders of
 1 and NaN produced minimum 1 and maximum NaN. Swapping the signs of two
 zero inputs could change the returned sign of both extrema. The
 [model](TRUSTED_CORE.md#logical-sum-min-and-max-of-double) allows either
-tied payload. Floating DISTINCT still requires a grouping rule.
+tied payload. [Floating DISTINCT](#logical-double-grouping-and-distinct)
+also accounts for the choice of a representative before reduction.
 
 ### Logical averages of stored and computed Doubles
 

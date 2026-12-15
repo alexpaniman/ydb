@@ -321,13 +321,21 @@ Ordinary logical [AVG of Double](../TRUSTED_CORE.md#logical-avg-of-double)
 accepts stored and computed arguments. A direct cast of a retained integer
 can also use the integer AVG rules. With `--explicit-rows`, two orders
 can give different sums even on the same bag. The verifier then needs a
-replayable difference or reports `UNKNOWN`. DISTINCT on Double and physical
-Double AVG states remain outside this path.
+replayable difference or reports `UNKNOWN`. Physical Double AVG states
+remain outside this path.
 
 Logical [SUM, MIN and MAX of Double](../TRUSTED_CORE.md#logical-sum-min-and-max-of-double)
 also accept nullable, required and computed inputs. The row check allows
 different addition orders and preserves distinct tied payloads such as
-`-0.0` and `+0.0`. It excludes floating DISTINCT and split reductions.
+`-0.0` and `+0.0`. Split reductions remain outside this path.
+
+[Double grouping and DISTINCT](../TRUSTED_CORE.md#logical-double-grouping-and-distinct)
+use a common class for signed zeros and a common class for NaNs.
+The result can still expose either zero sign or different NaN bits.
+The adapter accepts COUNT(DISTINCT) and single logical SUM, AVG, MIN,
+MAX and sample deviation with DISTINCT. The `double-distinct` suite
+in [regression_inputs.py](../tools/regression_inputs.py) includes both
+unrestricted and filtered arguments.
 
 Scalar handlers cover booleans, fixed-width integers, String/Utf8, temporal
 arithmetic and Decimal. They preserve optional values, lexical bindings,
@@ -1725,8 +1733,8 @@ The logical adapter accepts a single `STDDEV_SAMPLE(DISTINCT v)` over
 an integer column. It checks deduplication at the source integer width.
 This keeps values that would collide after conversion to Double. The
 row evaluator skips NULL arguments and preserves an all-NULL group.
-Physical partial states, Double grouping and mixed DISTINCT reductions
-fall outside this rule.
+Physical partial states and mixed DISTINCT reductions fall outside this
+integer rule. Double arguments follow the [floating grouping rules](../TRUSTED_CORE.md#logical-double-grouping-and-distinct).
 
 From the verification directory, try a generated two-row proof and a
 larger [rounding example](../BENCHMARK_COVERAGE.md#distinct-sample-deviation).

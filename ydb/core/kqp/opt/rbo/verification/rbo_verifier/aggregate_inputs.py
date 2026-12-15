@@ -6,11 +6,12 @@ A condition on the histogram of one gives no guarantee about the other.
 
 from dataclasses import replace
 
+from . import floating, smt
 from .integral_average import integral_average_input
 from .integral_variance import integral_deviation_input
 from .ir import Aggregate, AggregateTrait, Filter, Project, Scan, Snapshot
 from .keys import scan_unique_key
-from .types import INTEGER_TYPES
+from .types import DOUBLE, INTEGER_TYPES, is_exact_group_type
 
 
 def _contains_scan_key(source, columns, nodes, catalog):
@@ -71,6 +72,74 @@ def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False
                 and _contains_scan_key(nodes[inner.input], required, nodes, catalog))):
         return replace(node, input=inner.input, aggregates=(replace(trait, distinct=True),))
     return node
+
+
+def _double_comparisons(source, name, nodes):
+    """Yield required comparisons on this value, following only transparent aliases."""
+    converse = {"eq": "eq", "gt": "lt", "lt": "gt", "gte": "lte", "lte": "gte"}
+    while isinstance(source, (Filter, Project)):
+        if isinstance(source, Project):
+            aliases = {c.output: c.expression.column for c in source.columns if c.expression.kind == "column"}
+            if name not in aliases:
+                return
+            name = aliases[name]
+        else:
+            pending = [source.predicate]
+            while pending:
+                predicate = pending.pop()
+                op = predicate.kind
+                if op == "and":
+                    pending.extend(predicate.args)
+                    continue
+                if op not in converse or predicate.null_safe:
+                    continue
+                column, literal = predicate.args
+                if column.kind == "literal":
+                    column, literal, op = literal, column, converse[op]
+                if (column.kind != "column" or column.column != name or literal.kind != "literal"
+                        or literal.result_type != DOUBLE or type(literal.value) is not int):
+                    continue
+                yield op, floating.literal_bits(literal.value)
+        source = nodes[source.input]
+
+
+def _stable_double_set(source, trait, nodes):
+    """Prove that choosing representatives and reordering this set cannot affect the result."""
+    if trait.function == "count":
+        return True
+    for op, value in _double_comparisons(source, trait.input, nodes):
+        # All these comparisons reject NULL and NaN. A nonzero
+        # equality fixes one bit pattern, hence at most one update.
+        positive = floating.less(floating.ZERO, value) == smt.TRUE
+        negative = floating.less(value, floating.ZERO) == smt.TRUE
+        if op == "eq" and (positive or negative):
+            return True
+        # MIN and MAX can also consume many nonzero numbers. All
+        # copies of the extreme then have exactly the same bits.
+        if trait.function in {"min", "max"}:
+            zero = floating.equal(value, floating.ZERO) == smt.TRUE
+            if ((op in {"gt", "gte"} and positive) or (op in {"lt", "lte"} and negative)
+                    or (op in {"gt", "lt"} and zero)):
+                return True
+    return False
+
+
+def fold_double_deduplication(node: Aggregate, context) -> Aggregate:
+    """Fold a private key-only group only when its chosen payload and order are immaterial."""
+    if (node.phase != "undefined" or node.distinct_all or len(node.aggregates) != 1
+            or context.parents[node.input] != {node.id} or context.snapshot.plan.subplans):
+        return node
+    trait, = node.aggregates
+    inner = context.nodes[node.input]
+    if (trait.distinct or trait.unwrap or trait.function not in {"count", "min", "max", "sum", "avg", "stddev_samp"}
+            or not isinstance(inner, Aggregate) or inner.phase != "undefined" or inner.distinct_all or inner.aggregates
+            or set(inner.keys) != set(node.keys) | {trait.input}):
+        return node
+    schema = context.schemas[inner.id]
+    if (schema[trait.input].type != DOUBLE or any(not is_exact_group_type(schema[k].type) for k in node.keys)
+            or not _stable_double_set(context.nodes[inner.input], trait, context.nodes)):
+        return node
+    return replace(node, input=inner.input, aggregates=(replace(trait, distinct=True),))
 
 
 def moment_kind(trait: AggregateTrait, include_deviation: bool) -> tuple[str, str, bool] | None:

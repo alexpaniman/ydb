@@ -101,16 +101,15 @@ class DistinctDeviationTest(unittest.TestCase):
         self.assertEqual(outputs[0].value, kernel.stddev_sample_finish(both).bits)
         self.assertEqual(outputs[2].value, kernel.stddev_sample_finish(first).bits)
 
-    def test_rejects_double_distinct_and_independent_visits(self):
-        with self.assertRaises(SnapshotError):
-            _distinct_deviation(source_type="Double")
-        plan = _distinct_deviation()
-        scan, group = plan.plan.nodes
-        additional = replace(group.aggregates[0], output="other", distinct=False)
-        for change in (replace(group, phase="intermediate"),
-                       replace(group, aggregates=(*group.aggregates, additional))):
-            with self.assertRaises(SnapshotError):
-                ValidatedPlan(replace(plan, plan=replace(plan.plan, nodes=(scan, change))))
+    def test_rejects_distinct_deviation_with_independent_visits(self):
+        for source in ("Int64", "Double"):
+            plan = _distinct_deviation(source_type=source)
+            scan, group = plan.plan.nodes
+            additional = replace(group.aggregates[0], output="other", distinct=False)
+            for change in (replace(group, phase="intermediate"),
+                           replace(group, aggregates=(*group.aggregates, additional))):
+                with self.assertRaises(SnapshotError):
+                    ValidatedPlan(replace(plan, plan=replace(plan.plan, nodes=(scan, change))))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_deleting_distinct_has_a_replayable_two_row_witness(self):

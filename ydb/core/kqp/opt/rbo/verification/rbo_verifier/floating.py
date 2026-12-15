@@ -115,6 +115,13 @@ def equal(left: Binary64, right: Binary64) -> smt.Term:
     return smt.and_(smt.not_(is_nan(left)), smt.not_(is_nan(right)), smt.eq(_order_key(left), _order_key(right)))
 
 
+def aggregate_equal(left: Binary64, right: Binary64) -> smt.Term:
+    """MiniKQL AggrEquals groups both signs of zero and all NaN payloads."""
+    if left.bits == right.bits:
+        return smt.TRUE
+    return smt.or_(smt.eq(_order_key(left), _order_key(right)), smt.and_(is_nan(left), is_nan(right)))
+
+
 def less(left: Binary64, right: Binary64) -> smt.Term:
     return smt.and_(smt.not_(is_nan(left)), smt.not_(is_nan(right)), smt.lt(_order_key(left), _order_key(right)))
 

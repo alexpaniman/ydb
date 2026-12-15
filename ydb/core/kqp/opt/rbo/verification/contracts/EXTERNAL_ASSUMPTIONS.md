@@ -25,6 +25,12 @@ addition. Both extrema return a present input from the extreme class in
 MiniKQL aggregate order. NaNs sort last and the signs of zero compare
 equal. Within a class the row check admits every input payload.
 
+For [logical Double grouping and DISTINCT](../TRUSTED_CORE.md#logical-double-grouping-and-distinct),
+new RBO uses MiniKQL aggregate equality. All NaNs are peers, as are both
+signs of zero. Each returned key is a tuple from its group. A direct
+DISTINCT reduction consumes one representative of each non-NULL class.
+These assumptions do not extend to physical hash routing or legacy plans.
+
 The row obligation requires **every enabled left/right schedule pair to agree**
 (and both execution languages to be nonempty). Thus UNSAT proves the bounded
 claim provided the runtime primitives instantiate the shared functions. SAT

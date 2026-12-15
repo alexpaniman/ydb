@@ -181,7 +181,8 @@ def infer_row(node, sources, registry):
             if name == "count":
                 signature = ("Uint64", False)
             elif name == "avg":
-                require(fields["phase"] == "Undefined" and trait["unwrap"] is False and trait["distinct"] is False
+                require(fields["phase"] == "Undefined" and trait["unwrap"] is False
+                        and (trait["distinct"] is False or source_type == "Double")
                         and (source_type in INTEGER_TYPES or source_type == "Double" or is_decimal_type(source_type)),
                         "untyped avg needs an ordinary logical integer, Double or Decimal input")
                 signature = ("Double" if source_type in INTEGER_TYPES else source_type, nullable or not fields["keys"])

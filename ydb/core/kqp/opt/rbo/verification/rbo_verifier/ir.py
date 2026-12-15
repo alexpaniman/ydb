@@ -4732,11 +4732,12 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
         elif isinstance(node, Aggregate):
             input_schema = schema_for(node.input)
             _unique(node.keys, f"node {node.id!r}.keys")
+            logical_double = binary64_mode and snapshot.stage_graph is None and node.phase == "undefined"
             for key in node.keys:
                 if key not in input_schema:
                     _fail(f"node {node.id!r}.keys", f"column {key!r} is not available")
                 key_type = input_schema[key].type
-                if key_type == DOUBLE or key_type in OPAQUE_INPUT_TYPES:
+                if key_type in OPAQUE_INPUT_TYPES or key_type == DOUBLE and not logical_double:
                     _fail(f"node {node.id!r}.keys", f"aggregate keys may not consume {key_type}")
             if not node.aggregates:
                 if node.distinct_all:
@@ -4785,23 +4786,19 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     _fail(trait_path, f"input column {trait.input!r} is not available")
                 integral_average = _is_integral_double_average(trait)
                 double_reduction = trait.binary64_reduction
-                if double_reduction and (
-                    not binary64_mode or snapshot.stage_graph is not None or node.phase != "undefined"
-                    or trait.unwrap or trait.distinct or node.distinct_all
-                ):
-                    _fail(trait_path, f"Double {trait.function} requires ordinary logical aggregation in binary64 mode")
+                if double_reduction and (not logical_double or trait.unwrap or node.distinct_all):
+                    _fail(trait_path, f"Double {trait.function} requires complete logical aggregation in binary64 mode")
                 variance = trait.function == "stddev_samp"
                 if variance and not binary64_mode:
                     _fail(trait_path, "stddev_samp requires explicit binary64 semantics")
-                # Ordinary COUNT tests presence only. DISTINCT would also
-                # need grouping equality for the floating payload.
-                count_presence = (binary64_mode and trait.function == "count" and not trait.distinct
-                                  and not trait.unwrap and trait.state is None and node.phase != "final")
+                double_count = (binary64_mode and trait.function == "count"
+                                and not trait.unwrap and trait.state is None and node.phase != "final")
                 if input_column.type == DOUBLE and not (
-                    (integral_average and node.phase == "final") or double_reduction or variance or count_presence
+                    (integral_average and node.phase == "final") or double_reduction or variance or double_count
+                    or node.distinct_all and trait.function == "distinct"
                 ):
                     _fail(trait_path, "aggregate inputs may not consume Double")
-                if trait.output_type == DOUBLE and not (integral_average or double_reduction or variance):
+                if trait.output_type == DOUBLE and not (integral_average or double_reduction or variance or node.distinct_all):
                     _fail(trait_path, "aggregates may not produce Double")
                 if input_column.type == VOID and (
                     node.distinct_all
@@ -4844,9 +4841,17 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     and node.phase == "undefined" and snapshot.stage_graph is None
                     and len(node.aggregates) == 1
                 )
+                # The representatives of a floating equivalence class can
+                # differ in bits. COUNT ignores this choice. Other direct
+                # reductions need their own visit of the surviving values.
+                double_distinct = (
+                    input_column.type == DOUBLE and logical_double and not trait.unwrap
+                    and (double_count or len(node.aggregates) == 1 and (double_reduction or variance))
+                )
                 if (
                     trait.distinct
                     and not node.distinct_all
+                    and not double_distinct
                     and not integer_distinct
                     and not distinct_average
                     and not distinct_deviation
@@ -4858,7 +4863,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         "phase-undefined count of a fixed-width "
                         "integer, String/Utf8 or nullable canonical Decimal with non-null "
                         "Uint64 output, or a phase-undefined sum, min or max of fixed-width integers "
-                        "or avg of integers or Decimal, or a single logical stddev_samp of integers",
+                        "or avg of integers or Decimal, a single logical stddev_samp of integers, "
+                        "or a logical count or single reduction of Double",
                     )
 
                 if node.distinct_all:

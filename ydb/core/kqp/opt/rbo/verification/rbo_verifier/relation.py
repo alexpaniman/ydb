@@ -1068,6 +1068,10 @@ class Evaluator:
                 # All lanes see the same visit order. Enumerate tiny bags and
                 # use bounded symbolic ordinals for larger ones, as for LIMIT.
                 source = _as_sequence_family(source, self.scalar.script, f"{self.choice_scope}:some:{node.id}")
+            if self._has_double_keys(node):
+                # Choosing the returned key payload needs no permutation of
+                # the whole group. Keep any SOME visitation above intact.
+                return RelationFamily(tuple(self._double_outcome(node, outcome) for outcome in source.outcomes))
             return map_family(
                 source,
                 lambda relation: self._aggregate(node, relation),
@@ -1383,7 +1387,7 @@ class Evaluator:
         )
 
     def _double_outcome(self, node: Aggregate, outcome: Outcome) -> Outcome:
-        """One shared reduction tree over the visited rows, before masking by group and NULLs."""
+        """Allocate shared reduction trees and independent tied-payload choices."""
         size = len(outcome.relation.rows)
         totals = [t for t in node.aggregates if t.binary64_reduction and t.function in {"sum", "avg"}]
         groups = size if node.keys else 1
@@ -1420,8 +1424,13 @@ class Evaluator:
         """
         if self.scalar.binary64 is None:
             raise RelationError("floating reductions require explicit binary64 problem semantics")
+        # A DISTINCT set has no input ordering. Visiting an arbitrary
+        # permutation and keeping the first occurrence of each class can
+        # realize every representative and every order of representatives.
+        if source.sequence and any(t.distinct and t.function != "count" for t in node.aggregates):
+            source = map_family(source, lambda r: Relation(r.columns, r.rows))
         source = visitation_family(source, self.scalar.script, f"{self.choice_scope}:visit:{node.id}")
-        if any(t.binary64_reduction for t in node.aggregates):
+        if self._has_double_keys(node) or any(t.binary64_reduction for t in node.aggregates):
             if node.phase != "undefined":
                 raise RelationError("Double reduction requires one logical group operation")
             return RelationFamily(tuple(self._double_outcome(node, outcome) for outcome in source.outcomes))
@@ -1478,7 +1487,7 @@ class Evaluator:
                 raise RelationError(
                     "DistinctAll requires aliases covering exactly its nonempty grouping keys"
                 )
-            rows.extend(self._grouped_aggregate_rows(node, source))
+            rows.extend(self._grouped_aggregate_rows(node, source, schedule))
         elif not node.keys:
             matches = tuple(row.present for row in source.rows)
             present = smt.or_(*matches) if node.phase == "intermediate" else smt.TRUE
@@ -1694,6 +1703,39 @@ class Evaluator:
             )
         return tuple(rows)
 
+    def _has_double_keys(self, node: Aggregate) -> bool:
+        return any(self.schemas[node.input][k].type == DOUBLE for k in node.keys)
+
+    def _group_keys(
+        self, node: Aggregate, source: Relation, matches: tuple[smt.Term, ...],
+        candidate: Row | None, schedule: _FloatingSchedule | None,
+    ) -> dict[str, Value]:
+        if candidate is None:
+            return {}
+        keys = {key: candidate.values[key] for key in node.keys}
+        # A physical combiner may have added a flush epoch to the keys.
+        # The evaluated row includes that private field, the input schema does not.
+        floating_keys = tuple(name for name, value in keys.items() if value.type == DOUBLE)
+        if not floating_keys or len(source.rows) < 2:
+            return keys
+        if schedule is None:
+            raise RelationError("Double group keys require a choice of representative")
+        # The candidate carries the bits of a member whenever this group
+        # is emitted. A nonmember choice falls back to those bits. Use
+        # one index for the tuple to keep multiple key fields correlated.
+        preferred = None
+        for i, (row, match) in enumerate(zip(source.rows, matches)):
+            if (match == smt.FALSE or row is candidate
+                    or all(row.values[k].value == candidate.values[k].value for k in floating_keys)):
+                continue
+            if preferred is None:
+                preferred = schedule.choose_peer()
+            take = smt.and_(match, smt.eq(preferred, smt.int_value(i)))
+            for key in floating_keys:
+                value = keys[key]
+                keys[key] = Value(DOUBLE, value.is_null, smt.ite(take, row.values[key].value, value.value))
+        return keys
+
     def _aggregate_values(
         self,
         node: Aggregate,
@@ -1703,18 +1745,14 @@ class Evaluator:
         distinct_members: dict[str, tuple[smt.Term, ...]] | None = None,
         schedule: _FloatingSchedule | None = None,
     ) -> dict[str, Value]:
+        values = self._group_keys(node, source, matches, candidate, schedule)
         if node.distinct_all:
             if candidate is None:
                 raise RelationError("DistinctAll requires a group representative")
             return {
-                trait.output: candidate.values[trait.input]
+                trait.output: values[trait.input]
                 for trait in node.aggregates
             }
-        values = (
-            {}
-            if candidate is None
-            else {key: candidate.values[key] for key in node.keys}
-        )
         # Equal floating traits share membership, visitation and grouping of
         # additions. Reuse their entire fold across output aliases.
         floating_values: dict[AggregateTrait, Value] = {}
@@ -1824,7 +1862,7 @@ class Evaluator:
     def _same_group(self, node: Aggregate, left: Row, right: Row) -> smt.Term:
         return smt.and_(
             *(
-                self.scalar.not_distinct(left.values[key], right.values[key])
+                self.scalar.same_group(left.values[key], right.values[key])
                 for key in node.keys
             )
         )

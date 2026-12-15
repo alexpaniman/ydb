@@ -1692,9 +1692,9 @@ Utf8; counterexamples involving unconstrained bytes require runtime replay.
 The [adapter](native_adapter/lower.py) preserves a stored or computed
 Double argument. The `binary64_average_v1` descriptor requires Double
 input and sum, Uint64 count and the input's exact nullability. It applies
-only to ordinary logical AVG. DISTINCT on floating inputs and physical
-state transport require separate rules. Integer range bounds never apply
-to these payloads.
+to complete logical AVG, including [DISTINCT](#logical-double-grouping-and-distinct).
+Physical state transport requires a separate rule. Integer range bounds
+never apply to these payloads.
 
 The [row evaluator](rbo_verifier/relation.py) uses one visitation for
 the whole group operation. Each [average](rbo_verifier/aggregate.py)
@@ -1721,8 +1721,8 @@ NULL mask through five slots with direct tree evaluation.
 These [reductions](rbo_verifier/aggregate.py) consume ordinary Double
 arguments in binary64 mode. NULLs and nonmembers are skipped. A global
 empty input or an all-NULL group gives NULL. Required input remains
-required in a nonempty keyed group. The adapter rejects DISTINCT and
-partial or final states on this path.
+required in a nonempty keyed group. The adapter rejects partial or final
+states on this path.
 
 SUM uses the same tree as [AVG](#logical-avg-of-double) without a
 division. [YQL](../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
@@ -1749,6 +1749,49 @@ an order-independent lookup exclude these reductions.
 The [tests](ut/test_double_reduction.py) compare both extrema against
 an independent ordering on all triples drawn from NULL, both infinities,
 two finite nonzero numbers, both zeros and two distinct NaN payloads.
+
+### Logical Double grouping and DISTINCT
+
+The [binary64 model](rbo_verifier/floating.py) distinguishes three
+observations. Ordinary SQL equality rejects every NaN. Both signs of
+zero compare equal. [MiniKQL aggregate equality](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_equals.cpp)
+also groups all NaNs together. Comparison of two returned values observes
+every non-NULL payload bit, including the sign of a zero.
+
+The [row evaluator](rbo_verifier/relation.py) emits one row per group.
+NULLs form one class. The first matching slot establishes group presence.
+A separate choice selects the returned key from any present member.
+All Double fields in a composite key use the same choice. A choice
+outside the class falls back to the original key. Each representative
+therefore occurs in the input and every member is selectable.
+
+COUNT(DISTINCT) counts the non-NULL classes. A group whose arguments
+are all NULL still exists. For SUM, AVG, MIN, MAX and sample deviation
+the direct DISTINCT reduction must stand alone. It visits an unordered
+set even after a sort. Taking the first non-NULL occurrence of each
+class in a permutation covers every choice of representatives and
+order. Put the desired representatives first in the desired order,
+then append the remaining rows. For AVG over a converted integer,
+deduplication sees the Double after rounding. Two different integers
+can contribute only one rounded value.
+
+The [structural proof](rbo_verifier/aggregate_inputs.py) can replace a
+private key-only group followed by a reduction with direct DISTINCT.
+The inner keys must be exactly the outer group keys plus the argument.
+Extra keys could keep duplicates. The outer keys must each identify
+one exact payload. COUNT never observes the representative. For any
+of the other five reductions a required equality to a nonzero Double
+literal leaves at most one possible argument. For MIN and MAX a strict
+sign restriction also suffices. The comparison excludes NaNs and both
+zeros, so every copy of the extreme has identical bits. The rule only
+follows direct column aliases and mandatory filter conjuncts.
+
+Equal sets of possible abstract payloads alone cannot justify a proof.
+The [tests](ut/test_double_distinct.py) check the exclusions, exact
+group counts, composite representatives and cases that must produce
+counterexamples. The model covers logical new-RBO groups. Physical
+hash partitioning and the [legacy DISTINCT discrepancy](FINDINGS.md#distinct-on-stored-double-zeros-changes-cardinality)
+require separate execution checks.
 
 ### Required and nullable integer AVG
 

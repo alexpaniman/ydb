@@ -403,6 +403,14 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         if not before_evaluation or (any(c.type == DOUBLE for t in snapshot.tables for c in t.columns)
                                      and not _passive_storage_double(nodes, schemas)):
             raise _OutsideAlgebra
+        # A computed Double can occur even with an all-integer catalog.
+        # Grouping may choose different payloads for the same key. The
+        # exact-value bag algebra cannot substitute one for another.
+        if schemas is not None and any(
+                isinstance(n, Aggregate) and any(schemas[n.input][k].type == DOUBLE
+                    for k in (*n.keys, *(t.input for t in n.aggregates if t.distinct)))
+                for n in nodes.values()):
+            raise _OutsideAlgebra
     literal_encoder = Encoder(smt.Script())
     conditions = PredicateFacts()
     counts = RowCardinality(conditions, before_evaluation)

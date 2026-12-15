@@ -1365,20 +1365,22 @@ def _single_double_candidate(problem: Problem) -> smt.Term | None:
     return smt.and_(*constraints) if constraints else None
 
 
-def _repeated_integer_candidate(problem: Problem) -> smt.Term | None:
-    """Try duplicate quantities within a group, allowing one varying key field."""
+def _repeated_numeric_candidate(problem: Problem) -> smt.Term | None:
+    """Try equal numeric values within a group, allowing one varying integer key field."""
     hints = []
     for rows in problem.witness.values():
         if len(rows) < 2:
             continue
         left, right = rows[:2]
-        fields = [(cell, right.cells[name]) for name, cell in left.cells.items() if family(cell.type) == "int"]
-        if not fields:
+        integers = [(cell, right.cells[name]) for name, cell in left.cells.items() if family(cell.type) == "int"]
+        doubles = [(cell, right.cells[name]) for name, cell in left.cells.items() if cell.type == "Double"]
+        if not integers and not doubles:
             continue
-        different = smt.add(*(smt.ite(smt.eq(a.value, b.value), smt.ZERO, smt.ONE) for a, b in fields))
-        allowance = smt.ONE if len(fields) > 1 else smt.ZERO
+        different = smt.add(*(smt.ite(smt.eq(a.value, b.value), smt.ZERO, smt.ONE) for a, b in integers))
+        allowance = smt.ONE if len(integers) + len(doubles) > 1 else smt.ZERO
         hints.append(smt.and_(left.present, right.present, smt.not_(smt.lt(allowance, different)),
-                              *(smt.not_(cell.is_null) for pair in fields for cell in pair)))
+                              *(smt.eq(a.value, b.value) for a, b in doubles),
+                              *(smt.not_(cell.is_null) for pair in integers + doubles for cell in pair)))
     return smt.or_(*hints) if hints else None
 
 
@@ -1459,7 +1461,7 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
             # Independent orders of different values can give a spurious
             # first candidate. Try duplicates without constraining replay.
             if {"div", "sqrt"} <= dict(problem.binary64_primitives).keys():
-                repeated = _repeated_integer_candidate(problem)
+                repeated = _repeated_numeric_candidate(problem)
                 if repeated is not None:
                     small = _small_numeric_candidate(problem, include_zero=False)
                     candidate = find_input(MismatchBranch("repeated_input", smt.and_(probe, small, repeated)))

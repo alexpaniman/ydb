@@ -400,7 +400,7 @@ class LogicalSumTest(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "nullability"):
                             lower(f.raw)
 
-    def test_logical_double_inference_requires_an_ordinary_aggregate(self):
+    def test_logical_double_inference_with_and_without_distinct(self):
         for operation in ("sum", "min", "max", "avg"):
             for keyed in (False, True):
                 for nullable in (False, True):
@@ -412,8 +412,9 @@ class LogicalSumTest(unittest.TestCase):
                     self.assertTrue(result.binary64_reduction)
                     self.assertEqual((result.output_type, result.output_nullable), ("Double", nullable or not keyed))
                     trait["distinct"] = True
-                    with self.assertRaises(AdapterError):
-                        lower(f.raw)
+                    changed, = parse_snapshot(lower(f.raw)).plan.node_map()[group["id"]].aggregates
+                    self.assertTrue(changed.distinct)
+                    self.assertEqual(changed.state, result.state)
 
     def test_inference_excludes_unknown_states_and_carriers(self):
         for source, phase, unwrap in (("Bool", "Undefined", False), ("Int64", "Final", False),
@@ -462,10 +463,13 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual((reduction.input, reduction.state.kind), ("1", "binary64_average_v1"))
             self.assertEqual((reduction.state.source_type, reduction.state.nullable), ("Double", nullable))
             self.assertIsNone(reduction.state.exact_when_count_at_most)
-            for change in ({"distinct": True}, {"unwrap": True}):
-                node["fields"]["traits"] = [trait | change]
-                with self.assertRaisesRegex(AdapterError, "ordinary logical AVG"):
-                    lower(f.raw)
+            node["fields"]["traits"] = [trait | {"distinct": True}]
+            changed, = parse_snapshot(lower(f.raw)).plan.node_map()[node["id"]].aggregates
+            self.assertTrue(changed.distinct)
+            self.assertEqual(changed.state, reduction.state)
+            node["fields"]["traits"] = [trait | {"unwrap": True}]
+            with self.assertRaisesRegex(AdapterError, "complete logical AVG"):
+                lower(f.raw)
 
     def test_logical_distinct_deviation_keeps_the_integer_input(self):
         for nullable in (False, True):
@@ -501,8 +505,13 @@ class AdapterTest(unittest.TestCase):
             trait["input"] = "1"
             self.assertEqual(mapped, lower(f.raw))
             trait.update(input="2", distinct=True)
-            with self.assertRaises(AdapterError):
-                lower(f.raw)
+            # DISTINCT observes collisions after conversion. Never move it
+            # to the integer source when recovering the AVG argument.
+            cast_plan = parse_snapshot(lower(f.raw))
+            result, = (t for n in cast_plan.plan.nodes for t in getattr(n, "aggregates", ()))
+            self.assertEqual((result.input, result.state.source_type, result.distinct), ("2", "Double", True))
+            trait["input"] = "1"
+            self.assertNotEqual(cast_plan, parse_snapshot(lower(f.raw)))
 
     def test_explicit_rows_cannot_erase_a_required_native_context(self):
         snapshot = parse_snapshot(lower(Fixture().raw))

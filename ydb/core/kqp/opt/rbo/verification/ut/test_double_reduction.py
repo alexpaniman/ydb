@@ -30,9 +30,9 @@ def _payload(value):
 
 
 class DoubleReductionTest(unittest.TestCase):
-    def test_only_complete_ordinary_double_reductions(self):
+    def test_only_complete_logical_double_reductions(self):
         for op in ("sum", "min", "max"):
-            for change in ("mode", "phase", "distinct", "unwrap", "nullable", "input", "output", "state"):
+            for change in ("mode", "phase", "unwrap", "nullable", "input", "output", "state"):
                 raw = _raw(op)
                 group = raw["plan"]["nodes"][-1]
                 trait, = group["aggregates"]
@@ -40,7 +40,7 @@ class DoubleReductionTest(unittest.TestCase):
                     del raw["semantic_mode"]
                 elif change == "phase":
                     group["phase"] = "intermediate"
-                elif change in ("distinct", "unwrap", "nullable"):
+                elif change in ("unwrap", "nullable"):
                     trait[change] = not trait[change]
                 elif change == "input":
                     trait["input"] = "k"

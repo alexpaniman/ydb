@@ -1179,7 +1179,7 @@ class SnapshotTest(unittest.TestCase):
                 with self.assertRaisesRegex(SnapshotError, message):
                     parse_snapshot(mutation)
 
-    def test_double_join_and_aggregate_roles_are_rejected(self):
+    def test_passive_double_roles_and_explicit_binary64_groups(self):
         joined = passive_double_snapshot()
         joined["plan"]["nodes"][2:] = [
             {
@@ -1261,8 +1261,13 @@ class SnapshotTest(unittest.TestCase):
         aggregated["semantic_mode"] = BINARY64_SEMANTIC_MODE
         parse_snapshot(aggregated)
         aggregated["plan"]["nodes"][2]["aggregates"][0]["distinct"] = True
-        with self.assertRaisesRegex(SnapshotError, "aggregate inputs may not consume Double"):
-            parse_snapshot(aggregated)
+        parse_snapshot(aggregated)
+        grouped["semantic_mode"] = BINARY64_SEMANTIC_MODE
+        parse_snapshot(grouped)
+        for phase in ("intermediate", "final"):
+            grouped["plan"]["nodes"][2]["phase"] = phase
+            with self.assertRaisesRegex(SnapshotError, "aggregate keys may not consume Double"):
+                parse_snapshot(grouped)
 
     def test_double_outer_bind_and_subplan_transport_are_rejected(self):
         outer_bind = passive_double_snapshot()
@@ -3274,7 +3279,7 @@ class SnapshotTest(unittest.TestCase):
             for phase in ("intermediate", "final"):
                 floating["plan"]["nodes"][-1]["phase"] = phase
                 with self.subTest(function=function, mutation=phase):
-                    with self.assertRaisesRegex(SnapshotError, "requires ordinary logical aggregation"):
+                    with self.assertRaisesRegex(SnapshotError, "requires complete logical aggregation"):
                         parse_snapshot(floating)
 
         invalid_min_state = snapshot_value(

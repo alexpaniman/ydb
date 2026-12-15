@@ -754,7 +754,7 @@ class Lowerer:
                 semantic_trait = {**trait, "type": output_type, "nullable": nullable}
                 if trait["function"] in {"sum", "min", "max"} and output_type == "Double":
                     require(self.execution is None and phase == "Undefined" and not fields["distinct_all"]
-                            and not trait["unwrap"] and not trait["distinct"], "expected ordinary logical Double reduction")
+                            and not trait["unwrap"], "expected complete logical Double reduction")
                     self.uses_binary64 = True
                 if trait["function"] in {"avg", "variance_1_1"}:
                     source = sources[0].get(trait["input"])
@@ -763,9 +763,9 @@ class Lowerer:
                     if trait["function"] == "avg" and source[0] == "Double" and phase == "Undefined":
                         # DISTINCT would discard equal rounded values before
                         # averaging. Different source integers can round alike.
-                        require(self.execution is None and not trait["distinct"] and not trait["unwrap"]
-                                and not fields["distinct_all"], "expected ordinary logical AVG of Double")
-                        name = self.integral_avg_argument(children[0], trait["input"], sources[0])
+                        require(self.execution is None and not trait["unwrap"]
+                                and not fields["distinct_all"], "expected complete logical AVG of Double")
+                        name = None if trait["distinct"] else self.integral_avg_argument(children[0], trait["input"], sources[0])
                         if name is not None:
                             semantic_trait["input"] = name
                             source = sources[0][name]
@@ -785,9 +785,9 @@ class Lowerer:
                         require(not trait["unwrap"] and not fields["distinct_all"],
                                 "unsupported variance modifiers")
                         if trait["distinct"]:
-                            require(self.execution is None and phase == "Undefined" and source[0] in INTEGER_TYPES
+                            require(self.execution is None and phase == "Undefined" and (source[0] in INTEGER_TYPES or source[0] == "Double")
                                     and len(fields["traits"]) == 1,
-                                    "DISTINCT variance needs one logical integer reduction")
+                                    "DISTINCT variance needs one logical integer or Double reduction")
                         self.uses_binary64 = True
                         semantic_trait.update(function="stddev_samp", state={"kind": "binary64_variance_v1",
                             "source_type": source[0], "nullable": source[1], "mean_type": "Double",
