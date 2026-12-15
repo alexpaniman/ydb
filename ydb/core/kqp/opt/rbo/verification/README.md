@@ -17,8 +17,10 @@ arithmetic, look at the fields in a successful verdict.
 Use [explicit rows](#cross-check-a-structural-proof-with-z3) to request
 the second check on a binary64 pair. A satisfiable abstract mismatch
 can suggest an input. A separate [witness check](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
-returns `COUNTEREXAMPLE` with `witness_method: "disjoint_outcomes"` only
-when both plans can execute and no possible outcomes agree on that input.
+returns `COUNTEREXAMPLE` only when both plans can execute and no possible
+outcomes agree on that input. The `witness_method` field distinguishes
+`disjoint_outcomes`, which leaves arithmetic functions free, from
+`binary64_ground_replay`, which also uses a small table of exact results.
 An unconfirmed mismatch stays `UNKNOWN`. See the [theorem](contracts/THEOREM.md) and the
 [assumptions card](contracts/EXTERNAL_ASSUMPTIONS.md) for the precise boundary.
 

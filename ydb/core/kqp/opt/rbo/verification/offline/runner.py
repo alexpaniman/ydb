@@ -234,10 +234,11 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
         raise OfflineError("invalid error side for a counterexample")
     if "witness_method" in verdict:
         method = verdict["witness_method"]
+        disjoint = method in ("disjoint_outcomes", "binary64_ground_replay")
         if (status != "COUNTEREXAMPLE" or not isinstance(verdict.get("witness"), dict)
-                or method not in ("function_independent", "disjoint_outcomes") or "witness_error_side" in verdict):
+                or (method != "function_independent" and not disjoint) or "witness_error_side" in verdict):
             raise OfflineError("invalid function-independent witness")
-        if method == "disjoint_outcomes" and (
+        if disjoint and (
                 verdict.get("input_semantic_mode") != "binary64_uf_universal_v1"
                 or verdict.get("proof_obligation") != "outcome_language_equality" or "semantic_mode" in verdict):
             raise OfflineError("invalid disjoint-outcome witness")

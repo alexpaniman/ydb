@@ -1330,12 +1330,31 @@ and its inputs without claiming that all reduction orders agree.
 
 At two explicit rows all 132 directed checks of the first suite proved.
 Replacing the Decimal and Double remainders with division on one side
-gave 62 counterexamples, 50 proofs and 20 inconclusive checks. Native
-execution confirmed the changed projections or filter decisions for
-all 62 witnesses. The 50 proofs cover 44 counts and six comparisons
-involving NaN or infinity. All 20 inconclusive checks depend on Double
-values under the [binary64 abstraction](TRUSTED_CORE.md#decimal-and-double-remainder).
+gave 62 counterexamples, 50 proofs and 20 inconclusive checks at
+`19a410f01e6`. The [sampled Double replay](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
+confirmed the remaining 20 counterexamples. Native execution confirmed
+the different projections or filter decisions on all 82 inputs. The 50
+proofs cover 44 counts and six comparisons involving NaN or infinity.
 The replacements were deliberate tests of the verifier.
+
+For a separate check, substitute each ordered pair of distinct operators
+from `+`, `-`, `*`, `/` and `%` for the Double operation in the three
+`f % g` examples. The positive sample alone missed six filters. For
+example, `f + g > 0` and `f * g > 0` agree for positive samples and differ
+when `f = 0` and `g = 1`. Including zero found all 20 projection and
+20 filter counterexamples, with 20 proofs for COUNT. All 40 witnesses
+matched the results from the native arithmetic query below.
+
+The [binary64 check](runtime_ut/replay_binary64.py) runs 220 native
+evaluations on stored columns. Z3 checks that the 115 distinct facts
+are consistent and imply the returned values, allowing any NaN payload.
+With `kqprun`, `libmath_udf.so` and Z3 available, run this command from
+the verification directory.
+
+```bash
+work=$(mktemp -d)
+PYTHONPATH=. python3 runtime_ut/replay_binary64.py --work "$work/double" --solver "$solver"
+```
 
 ### Checking witnesses across function interpretations
 

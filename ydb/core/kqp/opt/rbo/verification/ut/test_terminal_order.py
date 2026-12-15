@@ -392,7 +392,7 @@ class TerminalOrderBuilderScopeTest(unittest.TestCase):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, smt, terminal_order, verify
         before, after = (plan.snapshot for plan in _plans())
         problem = verify.Problem(script=object(), witness={})
-        scalar = SimpleNamespace(register_parameters=lambda value: None, semantic_mode=None,
+        scalar = SimpleNamespace(register_parameters=lambda value: None, semantic_mode=None, binary64=None,
                                  uses_abstract_udf=False, uses_abstract_integral_average=False, text_functions={}, parameters={}, list_parameters={})
         with mock.patch.object(smt, "Script", return_value=object()), \
                 mock.patch.object(verify, "Database", return_value=SimpleNamespace(witness={}, has_abstract_inputs=False)), \

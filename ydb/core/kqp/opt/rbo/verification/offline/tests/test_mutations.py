@@ -20,20 +20,59 @@ from rbo_verifier.verify import Result, build_transformation_pair_problem, solve
 SOLVER = os.environ.get("RBO_Z3")
 
 
+def double_filter(predicate):
+    f = Fixture()
+    calls = Calls(f)
+    f.scope["1"] = "Double", False
+    f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Double"
+    f.raw["operators"][1]["type"] = f.raw["operators"][2]["type"] = row_type(f.scope)
+    f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(
+        lambda row: predicate(f, calls, f.member(row, "1")), calls.annotation("Bool"))
+    return parse_snapshot(lower(f.raw))
+
+
 class MutationTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_double_filter_change_requires_zero_in_the_sample(self):
+        def plan(operator):
+            def condition(f, calls, x):
+                value = f.call(operator, [x, calls.literal("Double", "1.0")], calls.annotation("Double"))
+                return f.call(">", [value, calls.literal("Double", "0.0")], calls.annotation("Bool"))
+
+            return double_filter(condition)
+
+        before, after = plan("+"), plan("*")
+        problem = build_transformation_pair_problem(
+            before, after, 1, 5000, observation_snapshot=before, explicit_rows=True)
+        result = solve(problem, SOLVER, 1, 5000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual(result.witness_method, "binary64_ground_replay")
+        self.assertEqual(result.witness["T"][0]["x"], {"bits": "0000000000000000"})
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_removed_double_remainder_filter_has_a_replayable_witness(self):
+        def condition(f, calls, x):
+            divisor = calls.literal("Double", "2.0")
+            value = f.call("%", [x, divisor], calls.annotation("Double"))
+            return f.call(">", [value, calls.literal("Double", "0.0")], calls.annotation("Bool"))
+
+        original = double_filter(condition)
+        removed = next(m for m in mutations(original) if m.kind == "remove_filter")
+        report = check(original, removed, original, 1, SOLVER, 5000)
+        self.assertEqual(_outcome(report), "DETECTED", report)
+        verdict = report["verdict"]
+        self.assertEqual(verdict["witness_method"], "binary64_ground_replay")
+        row, = verdict["witness"]["T"]
+        self.assertIn(row["x"]["bits"], ("4000000000000000", "4010000000000000"))
+        for value, expected in (("0000000000000000", "COUNTEREXAMPLE"), ("3ff0000000000000", "UNKNOWN")):
+            p = build_transformation_pair_problem(
+                original, removed.after, 1, 5000, observation_snapshot=original, explicit_rows=True)
+            bind_witness(p, {"T": [{"k": 31, "x": {"bits": value}}]})
+            self.assertEqual(solve(p, SOLVER, 1, 5000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_disjoint_witness_replays_exact_double_bits(self):
-        f = Fixture()
-        calls = Calls(f)
-        f.scope["1"] = "Double", False
-        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Double"
-        f.raw["operators"][1]["type"] = f.raw["operators"][2]["type"] = row_type(f.scope)
-
-        def condition(row):
-            return calls.apply("Math.IsNaN", ("Double",), "Bool", [f.member(row, "1")])
-
-        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(condition, calls.annotation("Bool"))
-        original = parse_snapshot(lower(f.raw))
+        original = double_filter(lambda f, calls, x: calls.apply("Math.IsNaN", ("Double",), "Bool", [x]))
         removed = next(m for m in mutations(original) if m.kind == "remove_filter")
         report = check(original, removed, original, 1, SOLVER, 5000)
         self.assertEqual(_outcome(report), "DETECTED", report)

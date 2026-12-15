@@ -959,6 +959,12 @@ same 16 lowercase hexadecimal digits as a plan literal. For example,
 `{"bits":"8000000000000000"}` preserves negative zero. The verifier
 leaves the arithmetic functions free and reports no error direction.
 
+The method `binary64_ground_replay` checks the same execution and
+disjointness conditions using [a few exact arithmetic results](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions).
+For example, removing the filter `x % 2.0 > 0.0` changes the result on a
+row with `x = 2.0` (`{"bits":"4000000000000000"}`). A mismatch that
+requires choosing an arbitrary NaN payload remains `UNKNOWN`.
+
 Suppose two filters both require `x = "café"`.
 If one requires `EndsWith(x, "é")` and the other requires its negation,
 one row with that value distinguishes them regardless of the answer.

@@ -168,6 +168,29 @@ local choices for the emptiness tests and leaves both schedules free
 for the agreement test. Double inputs retain their 64 bits. Arithmetic
 functions, routing and visit orders can change from the candidate model.
 
+If that replay fails to confirm a difference, `binary64_ground_replay`
+can check the same condition with a [finite set of arithmetic facts](rbo_verifier/floating.py).
+The functions come from the encoder that built the pair or result bundle.
+For example, the allowed interpretations of division and remainder must
+now satisfy `2.0 / 2.0 = 1.0` and `2.0 % 2.0 = +0.0`. That suffices to
+distinguish two filters that compare these results with zero.
+
+* The table covers +0, 1, 2 and 4. Every integer conversion, addition,
+  subtraction, product, quotient and remainder with a finite result is
+  exact. Nonzero divisors are powers of two. For square root use only
+  +0, 1 and 4. Cancellation gives +0 under round-to-nearest.
+* A positive dividend divided by +0 yields positive infinity. Zero over
+  zero and remainder by zero require NaN without selecting its bits.
+  The [runtime assumptions](contracts/EXTERNAL_ASSUMPTIONS.md) apply.
+* The search first tries positive sample values for Double and integer
+  inputs. If that query is unsatisfiable, it includes zero, then drops
+  the hint if needed. The agreement check retains only the decoded
+  database, parameters and table facts.
+  Any other function value, schedule or route remains free. A shared
+  outcome, disabled execution language or reachable exclusion prevents
+  confirmation. Neither query can prove equivalence. The original proof
+  formula contains none of the table facts.
+
 For [buffered results](rbo_verifier/relation.py), both sides must be
 able to execute all slots. A possible failure on each side gives a
 shared error even when different slots fail. For joint success, the
@@ -1548,8 +1571,8 @@ rule out NaN, infinity or NULL.
 For Double, [MiniKQL](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_mod.cpp)
 uses `std::fmod`. The [binary64 kernel](rbo_verifier/floating.py) gives
 it a separate uninterpreted function on the two bit patterns. A proof
-must hold for every deterministic interpretation. A discrepancy that
-depends on picking a particular interpretation remains inconclusive.
+must hold for every deterministic interpretation. A discrepancy needs
+an independent [replay](#checking-a-witness-with-abstract-functions).
 Ordinary `COUNT` of a Double requires only its presence bit. This rule
 excludes DISTINCT, unwrapping and finalization of aggregate state.
 
