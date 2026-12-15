@@ -101,22 +101,45 @@ def blocking_filter(snapshot: Snapshot) -> Filter | None:
     """
     from .physical_congruence import _has_only_blocking_limits
 
-    if snapshot.stage_graph is not None or not _has_only_blocking_limits(snapshot):
+    if snapshot.stage_graph is not None:
         return None
     nodes = snapshot.plan.node_map()
     site = nodes[snapshot.plan.root]
     ordered = False
+    offset = None
     while _plain_projection(site) or isinstance(site, (Sort, Limit)):
         if isinstance(site, (Sort, Limit)) and site.phase != "undefined":
             return None
-        if isinstance(site, Limit) and site.ensure_at_most_one:
-            return None
+        if isinstance(site, Limit):
+            if site.ensure_at_most_one:
+                return None
+            if site.offset is not None:
+                if offset is not None or not _bounded_page(site):
+                    return None
+                offset = site.id
         if isinstance(site, Sort):
             if not site.order:
                 return None
             ordered = True
         site = nodes[site.input]
-    return site if ordered and isinstance(site, Filter) else None
+    if not ordered or not isinstance(site, Filter) or not _has_only_blocking_limits(snapshot, filter_offset=offset):
+        return None
+    return site
+
+
+def _bounded_page(limit: Limit) -> bool:
+    """Keep both ends of a literal Skip/Take interval representable in Uint64."""
+    skip, count = limit.offset, limit.count
+    return (skip is not None and all(x.kind == "literal" and x.result_type == "Uint64"
+                                     and type(x.value) is int for x in (skip, count))
+            and 0 <= skip.value < skip.value + count.value < 2**64)
+
+
+def preserves_filter_demand(snapshot: Snapshot) -> bool:
+    """Can the evaluator read the filter after stripping a terminal slice?"""
+    from .physical_congruence import _has_only_blocking_limits
+
+    return _has_only_blocking_limits(snapshot) or blocking_filter(snapshot) is not None
 
 
 def comparison_input(nodes, test: Filter):

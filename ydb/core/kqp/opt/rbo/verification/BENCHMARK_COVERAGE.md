@@ -832,34 +832,54 @@ explicit two-row SMT and with `logical_keyed_scalar_congruence` at 10¹⁸
 rows. This covers inlining while the lookup still uses the probe domain.
 Removing that domain later can introduce an error for an unrequested key.
 
-The six zero limits can skip the input. For each of the six `LIMIT 1`
-queries, three further controls add `OFFSET 1`, replace `t1.c` with
-nullable `t1.e`, or move the scalar to the SELECT list. All 24 controls
-remain `UNKNOWN` at two rows. At 10¹⁸ the nullable and projected cases
-remain `UNKNOWN`. Zero and offset limits return `UNSUPPORTED` because
-the proof declines them and explicit row construction exceeds its cap.
+Adding `OFFSET 1` to each of the six `LIMIT 1` queries also proves at
+both bounds. The six zero limits can skip the input. They remain
+`UNKNOWN` at two rows and return `UNSUPPORTED` at 10¹⁸ because explicit
+row construction exceeds its cap. Replacing `t1.c` with nullable `t1.e`
+or moving the scalar to the SELECT list in the six `LIMIT 1` queries
+leaves all twelve comparisons `UNKNOWN` at both bounds.
 
 ### Nullable operands of scalar comparisons
 
 On Decorrelation 67, 68 and 69, use nullable `t1.e` as the left operand
 of the outer comparison. Keep the three original lookup shapes and
 compare the initial plans with `Inline scalar subplans`. Each variant
-was captured without ordering, with `ORDER BY t1.a`, and with that order
-and `LIMIT 1`.
+was captured without ordering and with `ORDER BY t1.a` returning all
+rows, the first row or the second row.
 
 | Lookup filter | Proved at two rows with explicit SMT | Proved at 10¹⁸ rows |
 |---|---:|---:|
-| `t2.b = t1.e` | 9 / 9 | 9 / 9 |
-| `t2.b = t1.b AND t1.e IS NOT NULL` | 9 / 9 | 9 / 9 |
-| `t2.e IS NOT DISTINCT FROM t1.e` | 0 / 9 | 0 / 9 |
-| `t2.b = t1.b` | 0 / 9 | 0 / 9 |
+| `t2.b = t1.e` | 12 / 12 | 12 / 12 |
+| `t2.b = t1.b AND t1.e IS NOT NULL` | 12 / 12 | 12 / 12 |
+| `t2.e IS NOT DISTINCT FROM t1.e` | 0 / 12 | 0 / 12 |
+| `t2.b = t1.b` | 0 / 12 | 0 / 12 |
 
-Both directions agreed. At `15f4c8587d0` the first 18 reached the
+Both directions agreed. At `15f4c8587d0` the first 24 reached the
 construction limit at 10¹⁸ rows. Their filters imply that a nonempty
 lookup has a present operand. For case 68 the verifier also bounds the
 number of distinct payloads per parameter tuple by the number of lookup
-rows. In the last 18 cases NULL can hide a failing lookup, so the
-unconditional comparisons remain open.
+rows. In the last 24 cases NULL can hide a failing lookup. Each large
+comparison now reports `UNKNOWN` with a concrete guard example.
+
+The [replay](native_adapter/tests/check_nullable_scalars.py) also
+disables the lookup filter on a copy of each proved after-plan by
+replacing its predicate with FALSE. It fixes one probe and two matching
+rows with different payloads. The original fails even when the page
+would be empty. All 48 directed mutations yielded counterexamples with
+the correct error side. These are deliberate changes to test the verifier.
+
+From the repository root with `RBO_Z3` set, run
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin"
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite nullable-scalars
+"$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \
+  --query-dir "$work/queries" --query-mode generic --native-structure \
+  --rbo-stop-after-stage 'Inline scalar subplans' --rbo-transformation-prefix-output "$work/inline"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_nullable_scalars "$work/inline" --solver "$RBO_Z3"
+```
 
 ### Remaining logical inputs
 

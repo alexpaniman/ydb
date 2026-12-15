@@ -860,7 +860,9 @@ class KeyedScalarTests(unittest.TestCase):
             ordered = sorted_prefix(left, top=False)
             take = replace(ordered.plan.nodes[-1], input=left.plan.root)
             streaming = replace(left, plan=replace(left.plan, nodes=(*left.plan.nodes, take), root=take.id))
-            for original in (streaming, change(ordered, "take", offset=ONE),
+            capped = change(ordered, "sorted", limit=ONE)
+            for original in (streaming, change(capped, "take", offset=ONE),
+                             change(ordered, "take", offset=replace(ONE, value=2**64 - 1)),
                              change(ordered, "take", ensure_at_most_one=True)):
                 self.assertFalse(keyed_scalar_equivalent(
                     ValidatedPlan(left), ValidatedPlan(right), 2, (original, sorted_prefix(right, top=True))))
@@ -883,6 +885,56 @@ class KeyedScalarTests(unittest.TestCase):
             bind_witness(problem, rows)
             result = verify.solve(problem, SOLVER, 3, 5000)
             self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_skip_after_full_sort_requires_the_filter_even_on_an_empty_page(self):
+        def page(s):
+            return change(sorted_prefix(s, top=False), "take", offset=ONE)
+
+        def prove(a, b):
+            return verify.build_transformation_pair_problem(
+                a, b, 10**18, 5000, observation_snapshot=a, structural_only=True)
+
+        def explicit(a, b, rows=None):
+            p = verify.build_transformation_pair_problem(a, b, 2, 5000, observation_snapshot=a, explicit_rows=True)
+            if rows is not None:
+                bind_witness(p, rows)
+            return verify.solve(p, SOLVER, 2, 5000)
+
+        before, lookup = pair()
+        a, b = page(before), page(lookup)
+        self.assertEqual(prove(a, b).proof_method, "logical_keyed_scalar_congruence")
+        self.assertEqual(explicit(a, b).status, "VERIFIED_BOUNDED")
+        self.assertIsNone(prove(a, change(b, "take", offset=None)))
+        self.assertIsNone(prove(a, page(pair(domain=False)[1])))
+        rows = {"P": [dict(p=1, z=1)], "T": [dict(k=1, v=0), dict(k=1, v=0)]}
+        changed = page(deduplicate_lookup(lookup))
+        self.assertIsNone(prove(b, changed))
+        result = explicit(b, changed, rows)
+        self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
+
+        # A projected scalar on the single skipped row may be left unread.
+        _, returned = pair(output=True)
+        output = (Projection("p", col("p")), *returned.plan.nodes[-1].columns)
+        returned = change(returned, "use", columns=output)
+        returned = replace(returned, plan=replace(returned.plan, output=("p", "answer")))
+        left, right = page(returned), page(deduplicate_lookup(returned))
+        self.assertIsNone(prove(left, right))
+        self.assertEqual(explicit(left, right, rows).status, "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_guard_diagnostic_requires_the_same_page(self):
+        bound = 10**18
+        a, b = (change(sorted_prefix(s, top=False), "take", offset=ONE) for s in pair(domain=False))
+        probe = guard_probe.prepare(a, b, a, bound, 5000)
+        self.assertIsNotNone(probe)
+        report = guard_probe.check(probe, SOLVER, bound, 5000)
+        self.assertEqual(report["status"], "UNKNOWN")
+        self.assertEqual(report["guard_example"]["failed_guards"],
+                         [{"side": "after", "node": "checked", "condition": "unprobed_group"}])
+        # Both intervals end at two. Their first positions differ.
+        changed = change(b, "take", offset=None, count=replace(ONE, value=2))
+        self.assertIsNone(guard_probe.prepare(a, changed, a, bound, 5000))
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_explicit_keyed_filter_errors_below_top(self):

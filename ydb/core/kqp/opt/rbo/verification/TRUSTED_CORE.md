@@ -2078,10 +2078,14 @@ common order and limit. A positive TopSort or a positive Take over a
 sort must read all qualifying rows. A filter directly below that sort
 must therefore test every input, including a key outside the prefix.
 The [demand check](rbo_verifier/logical_scalar.py) follows simple copies
-and literals, and rejects streaming, zero, offset and cardinality-checking
-limits. A scalar used only in the output may never be read for a
-discarded row. Neither the structural proof nor explicit row SMT assumes
-that such a read occurred.
+and literals, and rejects streaming, zero and cardinality-checking limits.
+It admits one literal offset over a complete sort if the requested
+interval is nonempty and both ends fit in Uint64. Skipping rows still
+requires reading the sorted input, even if the page is empty. A scalar
+used only in the output may never be read for a discarded row. Neither
+the structural proof nor explicit row SMT assumes that such a read
+occurred. When reporting an unconsumed error, the large-bound diagnostic
+rechecks the order and both interval endpoints on the original plans.
 
 For `logical_guarded_congruence`, retain the exclusions. A
 `logical_guard_node` excludes every failing group. A

@@ -6,10 +6,9 @@ from . import smt, verify
 from .analysis import ValidatedPlan
 from .bounds import RowBound, bound_json
 from .ir import Project, Snapshot
-from .logical_proofs import guarded_inputs
+from .logical_proofs import LogicalComparison, guarded_inputs
 from .restricted_proof import prove_restricted_pair
 from .scalar_lookup import propose_guard_limits
-from .terminal_order import logical_terminal
 
 
 def applicable(before, after):
@@ -107,13 +106,12 @@ def _prove_at_bound(before, after, problem, sample, bound):
     # The small problem establishes the observation and the guard sites.
     # Its cardinality and arithmetic proofs do not extend to larger inputs.
     # Recheck the entire conditional argument, including COUNT headroom.
-    lhs, rhs = ValidatedPlan(before), ValidatedPlan(after)
-    left, right = logical_terminal(lhs), logical_terminal(rhs)
-    if left is not None and right is not None and left.order == right.order and left.limit == right.limit:
-        lhs, rhs = left.bag, right.bag
-    elif problem.observation_kind != "bag":
+    # Use the same comparison of order, start and end as the original proof.
+    ordered = problem.observation_kind != "bag"
+    pair = LogicalComparison((ValidatedPlan(before), ValidatedPlan(after)), bound, ordered)
+    if not pair.can_lift_bag_proof or (ordered and pair.terminals is None):
         return None
-    if not guarded_inputs(lhs, rhs, bound, (before, after), problem.soundness_exclusions):
+    if not guarded_inputs(*pair.inputs, bound, (before, after), problem.soundness_exclusions):
         return None
     return GuardProbe(problem, problem.observation_kind, bound, bound_json(sample))
 

@@ -889,7 +889,7 @@ def _through_projects(nodes, node):
     return node
 
 
-def _has_only_blocking_limits(snapshot):
+def _has_only_blocking_limits(snapshot, *, filter_offset=None):
     # A positive TopSort reads its input to completion. A streaming Take, or
     # a zero Take even after a sort, can avoid opening an input altogether.
     nodes = snapshot.plan.node_map()
@@ -907,7 +907,12 @@ def _has_only_blocking_limits(snapshot):
             # A positive client Take over a positive single-stream Take
             # still requests the first row from the underlying blocking sort.
             serial_limit = isinstance(source, Limit) and source.id in single and all(n in single for n in chain)
-            if node.offset is not None or not (isinstance(source, Sort) or serial_limit):
+            if not (isinstance(source, Sort) or serial_limit):
+                return False
+            # Only the filter proof can name a Skip/Take that must read a
+            # full sort. It may return no rows, even for a nonempty input.
+            if node.offset is not None and not (
+                    node.id == filter_offset and isinstance(source, Sort) and source.limit is None):
                 return False
             count = node.count
         elif isinstance(node, Sort) and node.limit is not None:

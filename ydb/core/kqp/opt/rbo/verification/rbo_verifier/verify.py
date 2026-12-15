@@ -1054,8 +1054,9 @@ def _build_problem(
         if model_demand and not complete_output:
             # Stripping a zero Take can expose a comparison that never has
             # to execute. Only a blocking sort with positive caps is safe.
-            from .physical_congruence import _has_only_blocking_limits
-            model_demand = all(_has_only_blocking_limits(s) for s in originals)
+            # A Skip above a full sort preserves demand for its input
+            # filter, even if it leaves no projected result to consume.
+            model_demand = all(logical_scalar.preserves_filter_demand(s) for s in originals)
         before_family = _evaluate_boundary(
             before, before_validated, database, scalar, router, "before",
             soundness_exclusions, before_node_observer,
