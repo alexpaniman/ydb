@@ -41,6 +41,32 @@ def aggregate_units(trait, magnitude, divisor, converted):
     return maximum // divisor
 
 
+def stable_integer_average(max_rows, units, constant_input):
+    """Bound each converted input in units of a common power of two."""
+    if constant_input and max_rows <= 4:
+        # Each present group member converts to the same binary64 x. For
+        # three members the only sum is (2*x)+x. For four, 2*x and 4*x
+        # are exact. Rounding 3*x can move the last addition by at most
+        # half an ulp of 4*x. At a tie x has an even significand (an odd
+        # one times three cannot be two modulo four), so 4*x wins. A
+        # power-of-two x makes all these sums exact. NULL groups stay NULL.
+        return True
+    if constant_input and max_rows == 5 and units <= (1 << 54) // 5 + 2:
+        # Scale the common integer x by its known power of two. The
+        # only five-input sums are RN(4x+x) and RN(RN(3x)+2x).
+        # They agree when 3x is exact. Otherwise, through 5|x| <=
+        # 2^54 both sums differ from 5x by at most one. Dividing by
+        # five rounds both to x (its ulp is 1/2 here). At the next
+        # integer, 5|x|=2^54+1, the sums round to 2^54. The following
+        # integer is even, so 3x is exact. The next odd integer fails.
+        return True
+    # Every proper subtree is a sum of at most n-1 non-NULL inputs.
+    # If those sums are exact, the last addition in any reduction tree
+    # rounds the same total once. Both plans divide by the same count.
+    exact_children = (max_rows - 1) * units <= 1 << 53 and max_rows < 1 << 64
+    return max_rows <= 2 or exact_children
+
+
 def bounded_average_sums(low, high, rows, per_value):
     """Check all proper partial sums of integer coefficients with bounded multiplicity."""
     members = min(rows, max(0, high - low + 1) * per_value)
@@ -151,28 +177,7 @@ def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts):
         return not trait.distinct and (max_rows <= 2 or stable_triple or zero_only
                                        or constant_input and exact_constant_variance(max_rows, units))
     if trait.function == "avg" and trait.state is not None and trait.state.kind == "integral_double_v1":
-        if constant_input and max_rows <= 4:
-            # Each present group member converts to the same binary64 x. For
-            # three members the only sum is (2*x)+x. For four, 2*x and 4*x
-            # are exact. Rounding 3*x can move the last addition by at most
-            # half an ulp of 4*x. At a tie x has an even significand (an odd
-            # one times three cannot be two modulo four), so 4*x wins. A
-            # power-of-two x makes all these sums exact. NULL groups stay NULL.
-            return True
-        if constant_input and max_rows == 5 and units <= (1 << 54) // 5 + 2:
-            # Scale the common integer x by its known power of two. The
-            # only five-input sums are RN(4x+x) and RN(RN(3x)+2x).
-            # They agree when 3x is exact. Otherwise, through 5|x| <=
-            # 2^54 both sums differ from 5x by at most one. Dividing by
-            # five rounds both to x (its ulp is 1/2 here). At the next
-            # integer, 5|x|=2^54+1, the sums round to 2^54. The following
-            # integer is even, so 3x is exact. The next odd integer fails.
-            return True
-        # Every proper subtree is a sum of at most n-1 non-NULL inputs.
-        # If those sums are exact, the last addition in any reduction tree
-        # rounds the same total once. Both plans divide by the same count.
-        exact_children = (max_rows - 1) * units <= 1 << 53 and max_rows < 1 << 64
-        return max_rows <= 2 or zero_only or exact_children
+        return stable_integer_average(max_rows, units, constant_input)
     if trait.function == "avg" and trait.state is not None and trait.state.kind == "decimal" and max_rows < 1 << 64:
         # The count cannot wrap, so a common sum gives a common quotient
         # even when the last addition produces a Decimal infinity.

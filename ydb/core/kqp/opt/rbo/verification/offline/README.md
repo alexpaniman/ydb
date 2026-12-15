@@ -324,6 +324,11 @@ The [window results](../BENCHMARK_COVERAGE.md#window-rewrites) separate
 logical rewrites from subsequent join planning. To include every event,
 run the sweep below with `"$corpora/windows"` as the corpus argument.
 
+The checker first uses integer restrictions already in the SQL.
+For example, with primary key `a`, the filter `a >= 0 AND a < 2`
+allows at most two contributors to any partition, even if the table
+can have 10¹⁸ rows. These facts apply only after the filter.
+
 To check a large table with a small partition, add an explicit key limit.
 For example, the following condition allows at most two occurrences of
 each `b`, including NULL. Compare with the same command without

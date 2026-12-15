@@ -3,13 +3,16 @@
 from dataclasses import dataclass, replace
 
 from . import decimal
-from .aggregate_stability import bounded_average_sums, stable_decimal_sum
+from .aggregate_stability import (
+    bounded_average_sums, common_rounded_integer, power_of_two_divisor, stable_decimal_sum, stable_integer_average,
+)
 from .bounds import (
     KeyRowBound, RowBound, TableRowBounds, column_decimal_abs_sum, column_integer_range, distinct_group_bound,
     rows_with_fixed_columns, table_rows,
 )
 from .ir import NativePartitionStep, NativeWindowProgram, Table
 from .types import INTEGER_TYPES, integer_bounds
+from .window_filters import filtered_domain
 
 
 class ReductionLimit(ValueError):
@@ -49,13 +52,18 @@ class _Partition:
         _, column, (dtype, _) = argument
         low, end = integer_bounds(dtype)
         low, high = column_integer_range(self.domain, self.table, column) or (low, end - 1)
-        if grouped:
-            # Every contributor to each Int64 SUM carries the fixed
-            # partition fields. Bound their combined absolute magnitude,
-            # ruling out both Int64 wrap and any rounded partial sum.
-            return max(abs(low), abs(high)) * rows <= 1 << 53
-        # Exact conversion of a stored value, then exact proper partial
-        # sums. The last addition can round the common total once.
+        # With three or fewer source rows, an AVG requiring more than
+        # one addition can only see singleton groups. The same holds
+        # when the group keys identify a stored occurrence.
+        if not grouped or rows <= 3 or (self.group_keys is not None and self.rows(*self.group_keys) <= 1):
+            converted = common_rounded_integer(low, high)
+            if converted is not None:
+                units = abs(converted) // power_of_two_divisor(converted)
+                return stable_integer_average(rows, units, constant_input=True)
+        # Every proper partial sum covers a proper subset of the present
+        # contributors, even across disjoint Int64 SUM groups. With two
+        # or more non-NULL groups this also prevents wrap in each SUM.
+        # Only the last addition can round the common total.
         return (max(abs(low), abs(high)) <= 1 << 53
                 and bounded_average_sums(low, high, rows, self.rows(column)))
 
@@ -112,6 +120,21 @@ def proof_method(before, after, observation, row_bound):
         return "native_window_count_order" if assigned else "native_window_congruence"
     if len(before.steps) != len(after.steps):
         raise ValueError("window pipelines have different operations")
+    # The reader permits only scan filters before the initial grouping.
+    # Their predicates must also match exactly in the comparison below.
+    filters = []
+    for initial in before.steps[1:]:
+        if not isinstance(initial, tuple) or initial[0] != "filter":
+            break
+        filters.append(initial[1])
+    else:
+        raise ValueError("window pipeline has no step after the scan filters")
+    domain = filtered_domain(table, row_bound, filters)
+    sums, group_keys = (), None
+    if isinstance(initial, tuple) and initial[0] == "aggregate":
+        _, keys, sums = initial
+        if all(key[0] == "stored" for key in keys):
+            group_keys = frozenset(key[1] for key in keys)
     expanded = False
     for left, right in zip(before.steps, after.steps):
         if left == right:
@@ -125,13 +148,7 @@ def proof_method(before, after, observation, row_bound):
         # Directly copied partition fields fix those storage columns even
         # through a previous nonempty grouping or a one-match join.
         fixed = frozenset(term[1] for term in left.partition if term[0] == "stored")
-        initial = before.steps[1]
-        sums, group_keys = (), None
-        if isinstance(initial, tuple) and initial[0] == "aggregate":
-            _, keys, sums = initial
-            if all(key[0] == "stored" for key in keys):
-                group_keys = frozenset(key[1] for key in keys)
-        partition = _Partition(table, row_bound, fixed, sums, group_keys)
+        partition = _Partition(table, domain, fixed, sums, group_keys)
         for name, argument, signature in left.calls:
             _check_reduction(name, argument, signature, partition)
     return "native_partition_expansion" if expanded else "native_scalar_product_pruning"

@@ -1797,6 +1797,33 @@ swaps with logical shortcuts disabled. The mutation checks detected
 seven changes and found four equivalent mutations. The standalone
 binary and source command agreed on all 46 endpoint verdicts.
 
+### Window bounds from SQL filters
+
+The [window-ranges generator](tools/regression_inputs.py) uses the
+repository window schema and twelve filters per query shape. Each
+comparison checks Initial against `Inline duplicated definitions`.
+The table gives complete proofs out of twelve in each direction.
+
+| Expression | At two rows before | At two rows now | At 10¹⁸ rows before | At 10¹⁸ rows now |
+|---|---:|---:|---:|---:|
+| Integer AVG | 12 | 12 | 0 | 9 |
+| Decimal AVG | 12 | 12 | 0 | 9 |
+| AVG of grouped integer sums | 0 | 12 | 0 | 9 |
+
+The reference was `a3d6f91d565`. Explicit SMT proved all 36 pairs at
+one and two rows in both directions. At 10¹⁸ rows the remaining nine
+cases need additional limits. For example, `a >= 1 OR a < 2` accepts
+every primary key, and `e = 0` leaves the Decimal argument `f` unrestricted.
+Every suggested cap on rows per `b` proved in both directions. Adding
+one to the cap left each comparison open.
+
+As negative controls, compare different predicates within each family.
+Number the filters from one and pair 1 with 2, 5 with 3, 6 with 7,
+8 with 9, 11 with 12 and 4 with 10. The verifier found witnesses for all
+18 pairs at both bounds in both directions. Evaluating the predicates
+on the 72 databases independently confirmed a difference in the
+returned primary keys or the grouped keys and sums.
+
 ### Window rewrites
 
 The [filtered-windows suite](tools/regression_inputs.py) checks 16

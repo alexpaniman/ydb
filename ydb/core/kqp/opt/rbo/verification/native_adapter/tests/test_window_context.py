@@ -837,6 +837,21 @@ class PartitionExpansionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "may round differently"):
             _check_reduction("avg", ("sum", 0), dtype, _Partition(table, domain, frozenset(), sums))
 
+    def test_avg_of_sums_can_use_a_common_conversion_only_for_singleton_groups(self):
+        from rbo_verifier.bounds import resolve_table_bounds
+        from rbo_verifier.window_proof import _Partition, _check_reduction
+
+        table = program(partition_pair(function="avg")[0]).tables[0]
+        dtype = ("Int64", True)
+        sums = ((("stored", "x", dtype), dtype),)
+        domain = resolve_table_bounds(3, [], (table,), [f"T.x={2**53}..{2**53 + 1}"])
+        part = _Partition(table, domain, frozenset(), sums, frozenset({"y"}))
+        # With three non-NULL sums every group is a singleton. Both
+        # possible x values then convert to the same binary64 number.
+        _check_reduction("avg", ("sum", 0), dtype, part)
+        with self.assertRaisesRegex(ValueError, "may round differently"):
+            _check_reduction("avg", ("sum", 0), dtype, replace(part, domain=replace(domain, default=10)))
+
     def test_two_grouped_sums_need_only_one_average_addition(self):
         from rbo_verifier.bounds import resolve_table_bounds
         from rbo_verifier.window_proof import _Partition, _check_reduction
@@ -871,6 +886,22 @@ class PartitionExpansionTest(unittest.TestCase):
 
 
 class WindowContextTest(unittest.TestCase):
+    def test_filter_bounds_are_local_to_the_matching_window_inputs(self):
+        from rbo_verifier.bounds import resolve_table_bounds
+
+        def check(key, op, threshold, *ranges):
+            left, right = (program(filtered_top(raw, key=key, op=op, threshold=threshold))
+                           for raw in partition_pair(function="avg"))
+            domain = resolve_table_bounds(10**18, [], left.tables, ranges)
+            return build_transformation_pair_problem(left, right, domain, observation_snapshot=left.observation)
+
+        self.assertEqual(check("x", "==", 0).proof_method, "native_partition_expansion")
+        # The filter and the supplied upper bound together force x = 0.
+        self.assertEqual(check("x", ">=", 0, "T.x=-100..0").proof_method, "native_partition_expansion")
+        for args in (("y", "==", 0), ("x", "==", 1), ("x", ">=", 0, "T.x=-100..1")):
+            with self.subTest(args=args), self.assertRaisesRegex(VerificationError, "may round differently"):
+                check(*args)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_changed_window_prefix_uses_explicit_rows_and_lifts_only_a_witness(self):
         with tempfile.TemporaryDirectory() as tmp:
