@@ -949,6 +949,16 @@ hypotheses. The diagnostic requires deterministic outcomes and isolated
 scalar exclusions. Its results cannot discharge an exclusion or establish
 which checks the engine evaluates.
 
+After ordinary witness propagation, `--search-scalar-witness` can
+attach the same diagnostic to unresolved native comparisons. The
+[CLI](rbo_verifier/cli.py) checks all three archive digests, including
+the full observation. It uses the supplied domain clipped to two
+rows per table and reuses a candidate only at bounds of at least two
+in that invocation. The paired and single-input branches replace just
+the search predicate in the same model. Only the paired branch can
+claim a conflict for every fixed choice. An exhausted budget, missing
+example or inability to model the check implies no conclusion.
+
 With `--paired`, both plans are also evaluated on a second database
 in the same SMT problem. It shares the parameters and every base table
 read by any checked lookup, following subplan calls and index projections.

@@ -858,6 +858,62 @@ class GlobalScalarTests(unittest.TestCase):
 
 
 class ScalarDemandTests(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_witness_search_explains_timing_once_without_changing_the_verdict(self):
+        from native_adapter.cli import check_pair
+        from native_adapter.scalar_demand import timing_example
+
+        def check(plans, *flags):
+            def load(path, **kwargs):
+                return (plans[0], "a") if str(path) == "left" else (plans[1], "b")
+
+            return check_pair(["left", "right", "--observation", "left", "--solver", SOLVER,
+                               "--integer-range=T.v=7..7", "--integer-range=P.p=0..0", *flags], load)
+
+        bounds = ("--row-bounds", "1", "2", str(10**18))
+        for plans, conflict in ((pair(), "producer"), (pushed_filter(), "every_fixed_placement")):
+            with self.subTest(conflict=conflict):
+                expected = check(plans, *bounds)
+                with mock.patch("native_adapter.scalar_demand.timing_example", wraps=timing_example) as search:
+                    code, doc = check(plans, *bounds, "--search-scalar-witness")
+                search.assert_called_once()
+                one, two, large = doc["results"]
+                self.assertNotIn("scalar_timing_example", one)
+                self.assertEqual(two["status"], "UNKNOWN")
+                self.assertNotIn("witness", two)
+                example = two.pop("scalar_timing_example")
+                self.assertEqual(example, large.pop("scalar_timing_example"))
+                self.assertEqual((code, doc), expected)
+                self.assertEqual((example["conflict"], example["row_bound"]), (conflict, 2))
+                self.assertEqual(example["candidate"]["witness"]["T"], [{"v": 7}, {"v": 7}])
+                if conflict == "producer":
+                    self.assertNotIn("lookup_only", example)
+                    self.assertEqual(example["outcomes"]["producer"], {"before": "success", "after": "error"})
+                else:
+                    self.assertEqual(example["timing_sensitive_side"], "after")
+                    self.assertEqual(example["candidate"]["witness"]["P"], [{"p": 0}])
+                    self.assertEqual(example["lookup_only"]["candidate"]["witness"]["P"], [])
+        with mock.patch("native_adapter.scalar_demand.timing_example", side_effect=verify.SolverError("diagnostic")):
+            self.assertEqual(check(pair(), "--search-scalar-witness"), check(pair()))
+        code, result = check(pair(), "--rows", "2", "--search-scalar-witness", "--table-rows=T=1")
+        self.assertEqual((code, result["status"]), (0, "VERIFIED_BOUNDED"))
+        self.assertNotIn("scalar_timing_example", result)
+
+    def test_timing_example_needs_the_original_observation_bytes(self):
+        from types import SimpleNamespace
+        from rbo_verifier.cli import _explain_scalar_timing
+
+        before, after = pair()
+        options = SimpleNamespace(before="a", after="b", diagnostic_observation_snapshot="o",
+                                  construction_timeout_ms=None)
+        verdict = {"status": "UNKNOWN", "native_structure_sha256": {
+            "before": "a", "after": "b", "observation": "original"}}
+        plans = {"a": (before, "a"), "b": (after, "b"), "o": (before, "changed")}
+        search = mock.Mock()
+        _explain_scalar_timing(options, {2: verdict}, plans.__getitem__, search)
+        search.assert_not_called()
+        self.assertNotIn("scalar_timing_example", verdict)
+
     def test_validate_anchor_even_without_guards(self):
         before, _ = pair()
         self.assertEqual(search(before, before)["status"], "NO_GUARD")

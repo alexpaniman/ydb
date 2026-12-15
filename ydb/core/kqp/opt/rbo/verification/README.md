@@ -161,6 +161,13 @@ Look in `guard_example.witness` for a small input and
 `guard_example.failed_guards` for the side and node of each failing check.
 Those counts can exceed one even when the query never reads the value.
 The `scalar_lookups` entry can give a sufficient restriction on the lookup table.
+With `--search-scalar-witness`, also look for `scalar_timing_example`.
+Its `outcomes` show success or error under two assumptions about when
+to check the count. If `conflict` is `every_fixed_placement`, compare
+the results for `candidate` and `lookup_only`. Each fixed choice of
+check timing fails on one of those inputs. The ordinary verdict stays
+inconclusive because the capture leaves actual check timing open.
+
 Use [`find-scalar-input`](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
 on the same pair. It looks for a small input where the point of evaluation
 changes whether the two plans agree on success or error.
