@@ -336,6 +336,14 @@ python3 -m native_adapter verify "$p/before.json" "$p/after.json" \
   --rows 1000000000000000000 --max-key-rows /Root/t1:b=2
 ```
 
+Omit `--max-key-rows` to ask the checker to find a sufficient cap.
+For an arithmetic limit during partition expansion, look for
+`restricted_proofs.key_rows.replay_bounds` in the `UNKNOWN` report.
+For a global partition, look under `restricted_proofs.table_rows`.
+Use that array to replace the original row and value restrictions.
+The cap applies to the input table before filtering. The original
+comparison stays open unless your data satisfies the extra condition.
+
 For the same pair a value bound permits much larger groups. The following
 check allows up to 8,589,934,593 rows per key. Every proper partial sum
 of `e` then has magnitude at most 2⁵³, so integer AVG can only round the

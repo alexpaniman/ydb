@@ -1,14 +1,19 @@
 """Small independent side conditions for native window replay."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import decimal
 from .aggregate_stability import bounded_average_sums, stable_decimal_sum
 from .bounds import (
-    RowBound, column_decimal_abs_sum, column_integer_range, distinct_group_bound, rows_with_fixed_columns, table_rows,
+    KeyRowBound, RowBound, TableRowBounds, column_decimal_abs_sum, column_integer_range, distinct_group_bound,
+    rows_with_fixed_columns, table_rows,
 )
 from .ir import NativePartitionStep, NativeWindowProgram, Table
 from .types import INTEGER_TYPES, integer_bounds
+
+
+class ReductionLimit(ValueError):
+    """A smaller input domain may suffice for this arithmetic check."""
 
 
 @dataclass(frozen=True)
@@ -60,7 +65,7 @@ def _check_reduction(name, argument, signature, partition):
     bound = partition.rows()
     dtype, _ = signature
     if name in {"count", "avg"} and bound >= 1 << 64:
-        raise ValueError("partition count may overflow Uint64")
+        raise ReductionLimit("partition count may overflow Uint64")
     if name == "count":
         return
     if dtype in INTEGER_TYPES:
@@ -68,7 +73,7 @@ def _check_reduction(name, argument, signature, partition):
         # addition modulo the output width. With two inputs, AVG has
         # at most one addition even when each conversion rounds.
         if name == "avg" and partition.members(bound) > 2 and not partition.order_independent_average(argument, bound):
-            raise ValueError("whole-partition integer AVG may round differently above two inputs")
+            raise ReductionLimit("whole-partition integer AVG may round differently above two inputs")
         if name in {"min", "max", "sum", "avg"}:
             return
     fixed = decimal.parse_type(dtype)
@@ -81,14 +86,14 @@ def _check_reduction(name, argument, signature, partition):
             if cap is not None:
                 maximum = min(maximum, cap)
         if not stable_decimal_sum(bound, maximum, magnitude):
-            raise ValueError("whole-partition Decimal reduction may overflow the accumulator")
+            raise ReductionLimit("whole-partition Decimal reduction may overflow the accumulator")
         return
     if dtype == "Interval" and name == "sum" and argument[:2] == ("literal", "Interval"):
         # window.yqls and aggregate.yqls both sum microseconds as
         # Decimal(35,0). Only the common finalizer casts through Int64
         # to Interval. A failed final cast returns NULL on both sides.
         if abs(argument[2]) * bound >= 10**decimal.MAX_PRECISION:
-            raise ValueError("whole-partition Interval sum may overflow the Decimal accumulator")
+            raise ReductionLimit("whole-partition Interval sum may overflow the Decimal accumulator")
         return
     raise ValueError(f"unreviewed whole-partition {name} over {dtype}")
 
@@ -102,7 +107,7 @@ def proof_method(before, after, observation, row_bound):
     table = next(t for t in before.tables if t.name == before.steps[0][1])
     assigned = before.assigned_count_join or after.assigned_count_join
     if assigned and table_rows(row_bound, table) >= 1 << 64:
-        raise ValueError("assigned window count may overflow Uint64")
+        raise ReductionLimit("assigned window count may overflow Uint64")
     if before.steps == after.steps:
         return "native_window_count_order" if assigned else "native_window_congruence"
     if len(before.steps) != len(after.steps):
@@ -130,3 +135,44 @@ def proof_method(before, after, observation, row_bound):
         for name, argument, signature in left.calls:
             _check_reduction(name, argument, signature, partition)
     return "native_partition_expansion" if expanded else "native_scalar_product_pruning"
+
+
+def explain_limit(before, after, bound, reason, timeout_ms, solver):
+    """Suggest one cap, then independently recheck the complete window programs."""
+    from .restricted_proof import prove_restricted_pair, restricted_report
+
+    table = next(t for t in before.tables if t.name == before.steps[0][1])
+    if table.derived_from is not None:
+        return None
+    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    # A cap per common stored key also bounds every finer partition.
+    # A global aggregate or assigned count can require a table-wide cap.
+    keys = [{t[1] for t in a.partition if t[0] == "stored"}
+            for a, b in zip(before.steps, after.steps) if a != b and isinstance(a, NativePartitionStep)]
+    columns = tuple(sorted(set.intersection(*keys))) if keys else ()
+    if before.assigned_count_join or after.assigned_count_join:
+        columns = ()
+
+    def candidate(n):
+        if not columns:
+            return replace(limits, caps={**limits.caps, table.name: n})
+        caps = {(k.table, k.columns): k for k in limits.key_row_bounds}
+        caps[table.name, columns] = KeyRowBound(table.name, columns, n)
+        return replace(limits, key_row_bounds=tuple(sorted(caps.values())))
+
+    # Search only structural checks. An accepted point always gets its
+    # own full proof, so the search need not establish a necessary bound.
+    lo, hi = 0, min(rows_with_fixed_columns(limits, table, frozenset(columns)), 1 << 64)
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        try:
+            proof_method(before, after, before.observation, candidate(mid))
+            lo = mid
+        except ReductionLimit:
+            hi = mid
+    if not lo:
+        return None
+    proof = prove_restricted_pair(before, after, before.observation, candidate(lo), timeout_ms, solver)
+    if proof is None:
+        return None
+    return restricted_report(bound, reason, {"key_rows" if columns else "table_rows": proof})

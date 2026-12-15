@@ -68,6 +68,15 @@ class VerificationError(ValueError):
     pass
 
 
+class WindowBoundError(VerificationError):
+    """Keep the original validated pair when a window reduction exceeds its bound."""
+
+    def __init__(self, reason, before, after):
+        super().__init__(reason)
+        self.before = before
+        self.after = after
+
+
 class SchemaMismatch(VerificationError):
     """The two plans have observably different root result schemas."""
 
@@ -518,6 +527,8 @@ def build_transformation_pair_problem(
         from . import window_proof
         try:
             method = window_proof.proof_method(before, after, observation_snapshot, row_bound)
+        except window_proof.ReductionLimit as error:
+            raise WindowBoundError(str(error), before, after) from error
         except ValueError as error:
             raise VerificationError(str(error)) from error
         # Replay proves equality on the requested domain. There is no

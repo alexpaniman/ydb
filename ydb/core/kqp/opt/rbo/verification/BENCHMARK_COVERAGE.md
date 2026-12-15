@@ -1748,6 +1748,27 @@ binary and source command agreed on all 46 endpoint verdicts.
 
 ### Window rewrites
 
+The [filtered-windows suite](tools/regression_inputs.py) checks 16
+queries with a stored predicate, a nullable partition key and a terminal
+`ORDER BY id LIMIT 10`. It covers ROW_NUMBER, RANK, DENSE_RANK, SUM,
+AVG, MIN, MAX and COUNT with and without a window order. For each query
+compare Initial with the result of `Inline duplicated definitions`.
+
+| Input set | Bound | Proofs at `1607f7eefb2` | Proofs now | Open with a checked cap |
+|---|---:|---:|---:|---:|
+| Filtered windows | 2 | 5 | 16 | 0 |
+| Filtered windows | 10¹⁸ | 4 | 15 | 1 |
+| Repository windows | 2 | 81 | 81 | 0 |
+| Repository windows | 10¹⁸ | 72 | 72 | 9 |
+
+These are complete logical comparisons, separate from the adjacent
+events below. Explicit row SMT independently proved all 16 filtered
+queries at one and two rows in both directions. At 10¹⁸ rows the
+filtered AVG without an order needs a bound on rows per `k`. All ten
+open comparisons now give [replay arguments](offline/README.md#check-window-expansion).
+Each cap proved in both directions. Increasing it by one left the
+comparison open. These caps are sufficient conditions.
+
 The [window workflow](offline/README.md#check-window-expansion) selects the
 81 SQL examples from `RunWindowFunctionsTest`. All 81 reached new RBO.
 The same native exporter as the [rule corpus](#offline-rule-coverage)

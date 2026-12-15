@@ -78,7 +78,7 @@ def _repeatable(steps):
             if any(name != "count" and (name == "avg" or dtype not in INTEGER_TYPES)
                    for name, _, (dtype, _) in step.calls):
                 return False
-        elif step[0] not in {"scan", "aggregate"}:
+        elif step[0] not in {"scan", "filter", "aggregate"}:
             return False
     return True
 

@@ -29,6 +29,7 @@ from .verify import (
     SchemaMismatch,
     SolverError,
     VerificationError,
+    WindowBoundError,
     build_problem,
     build_transformation_pair_problem,
     build_transformation_prefix_problem,
@@ -530,6 +531,8 @@ def _replay_scalar_products(options, native_loader, digests, inputs, observation
             return None
     try:
         return _replay_windows(options, native_loader, digests, observation, bound, solver_ms)
+    except WindowBoundError:
+        raise
     except VerificationError:
         return None  # Keep the original row diagnostic when the proof does not apply.
 
@@ -991,6 +994,19 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 verdict["after_optional_lift"] = details
         return code, _scoped(verdict, comparison_scope, observation_metadata)
     except (SnapshotError, VerificationError) as error:
+        if (isinstance(error, WindowBoundError) and options.solver is not None
+                and options.emit_smt is None and not options.explicit_rows):
+            from .window_proof import explain_limit
+            remaining = options.construction_timeout_ms
+            if remaining is not None:
+                remaining = max(1, remaining - int(1000 * (time.monotonic() - started)))
+            try:
+                with _construction_deadline(remaining):
+                    report = explain_limit(error.before, error.after, bound, str(error), solver_ms, options.solver)
+                if report is not None:
+                    return 2, _scoped(report, comparison_scope, observation_metadata)
+            except (ValueError, SolverError, _ConstructionTimeout, MemoryError):
+                pass  # A second mismatch or an interrupted recheck cannot support a restriction.
         return 2, _scoped({"status": "UNSUPPORTED", "reason": str(error)}, comparison_scope,
                           observation_metadata if restricted or "native_structure_sha256" in observation_metadata else None)
     except SolverError as error:

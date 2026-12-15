@@ -603,6 +603,15 @@ def prepare(directory, suite="subqueries"):
                                       for sql in queries_sql))
         return finish([table[:-1] + " WITH (Store = Column);"])
 
+    if suite == "filtered-windows":
+        calls = ("ROW_NUMBER()", "RANK()", "DENSE_RANK()", "SUM(a)", "AVG(a)", "MIN(b)", "MAX(a)", "COUNT(*)")
+        add("GeneratedWindow", None, (
+            f"PRAGMA YqlSelect='force';\nSELECT id, {call} OVER (PARTITION BY k{order}) AS m "
+            "FROM `/Root/q` WHERE b > 0 ORDER BY id LIMIT 10;"
+            for order in (" ORDER BY id", "") for call in calls))
+        return finish(["CREATE TABLE `/Root/q` (id Int64 NOT NULL, k Int64, a Int64, b Int64 NOT NULL, "
+                       "c Int16 NOT NULL, PRIMARY KEY (id)) WITH (STORE=COLUMN);"])
+
     if suite == "windows":
         path = RBO / "aggregation/kqp_rbo_yql_aggregation_ut.cpp"
         body = section(path.read_text(), "void RunWindowFunctionsTest(", "const THashSet<TString> WindowQueriesNotLoweredYet")
@@ -697,7 +706,8 @@ def prepare(directory, suite="subqueries"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "joins", "functions",
+    parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "filtered-windows",
+                                            "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
