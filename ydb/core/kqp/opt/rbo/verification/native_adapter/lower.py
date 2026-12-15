@@ -15,7 +15,7 @@ from rbo_verifier.types import (
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
 from . import cbo, decimal_states, relational
 from .contracts import dynumber_equal, json_member, total_call
-from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
+from .scalars import DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
 from .storage import check_ordered_reads, storage_range, olap_filter, olap_json_projection, storage_predicate
 from .subplans import Subplans
 from .udfs import UdfCalls
@@ -287,7 +287,7 @@ class Lowerer:
             return Scalar({"kind": "bound", "depth": bindings.index(node_id)}, *scalar_type(node["type"]))
         require(node["kind"] == "Callable", "free argument or non-callable scalar")
         name = unhex(node["content_hex"])
-        self.safe(node, unordered=name in {"==", "!=", "IsNotDistinctFrom", "And", "Or"})
+        self.safe(node, unordered=name in EQUALITY_CALLS or name in {"And", "Or"})
         children = node["children"]
         member = self.atom(children[1]) if name == "Member" and len(children) == 2 else None
         annotated = column_type(node["type"], member, self.carriers) if node["type"] is not None else None
