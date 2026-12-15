@@ -2329,6 +2329,17 @@ counterexample in which the original scalar was invoked before a row
 was discarded. The two timing hypotheses can predict different error
 sides. Neither one determines the unconditional verdict.
 
+With `--search-scalar-witness`, the ordinary two-row check found
+[`scalar_timing_example`](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
+on all 96 generated cases. The 48 projections and five filters gave
+a producer conflict with an empty probe. The remaining 43 filters
+gave a pair of databases ruling out every fixed choice. An independent
+check evaluated the SQL predicates on the reported rows. Both right
+rows must pass the inner predicate and have the same lookup key. For
+each paired conflict the added left row matches that key but fails the
+outer predicate. The original filter invokes the subquery on that row.
+The rewritten filter discards it before the modeled consumer.
+
 In [native replays](runtime_ut/README.md#correlated-lookup-for-a-discarded-key)
 legacy returned an empty result and new RBO raised a scalar cardinality
 error on all 96 empty-probe examples and all 43 additional filtered
@@ -3835,6 +3846,27 @@ projections. The original single-input search still found seven
 candidates. Three had no paired conflict at two rows per table.
 The paired inputs constrain possible explanations of the error behavior.
 They leave actual execution timing open and add no confirmed bugs.
+
+The ordinary verifier can now include the paired input in its report.
+Use the [single-pair command](README.md#check-a-captured-rule-change)
+with `--search-scalar-witness`. The table shows the `conflict` field
+under `scalar_timing_example`. A single-input example only establishes
+a disagreement under the named timing on that input.
+
+| TPC-DS comparison | Conflict |
+|---|---|
+| Q14 second result, scalar inlining | `every_fixed_placement` |
+| Q6, Q14 second result and Q54 whole logical plans | `every_fixed_placement` |
+| Q6 and Q54 scalar inlining | `producer` |
+| Q14 second result, logical rewrites I | `consumer` |
+
+Both directions gave the same classifications at two and 10¹⁸ rows.
+One row proved in all cases. Independent row SMT used a checked LIMIT
+for an early check and a scalar subplan at the use for a delayed check.
+It reproduced all 76 success and error comparisons. For the four paired
+cases this covered all four choices on both inputs in both directions.
+For each single input it covered all-early and all-delayed checks in
+both directions.
 
 ### Correlated aggregates and filtered outer joins
 

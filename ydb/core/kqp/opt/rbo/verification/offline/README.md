@@ -618,6 +618,9 @@ checkouts, use `--verifier-root /checkout/ydb/core/kqp/opt/rbo/verification`.
 Add `--search-scalar-witness` for one additional counterexample probe on
 inconclusive native pairs. The run records this setting in its comparison
 identity and validates each recovered witness against its search caps.
+An unresolved scalar comparison can also include a
+[`scalar_timing_example`](../native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar).
+These conditional examples do not count as ordinary counterexamples.
 Use `--explicit-rows` for direct pairs, endpoints or bundles. This mode
 excludes prefix checks and `--search-scalar-witness`. The runner checks
 the mode on every child verdict and accepts a proof only with method

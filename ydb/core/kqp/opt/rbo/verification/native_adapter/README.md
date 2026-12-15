@@ -608,6 +608,25 @@ the search caps, while `row_bound` describes the requested domain. An
 unsuccessful search leaves the original verdict in place. The verifier skips
 this extra search when it has already proved agreement outside all exclusions.
 
+If a direct pair remains inconclusive, the same flag can also return
+`scalar_timing_example`. This is a replay candidate under the
+[two timing hypotheses](#checking-when-a-logical-rewrite-demands-a-scalar).
+Read `conflict` to see which choices the example rules out.
+
+| Conflict | What to compare |
+|---|---|
+| `producer` | The plans disagree on success versus error when all checked projections check at their producers. |
+| `consumer` | The plans disagree when they delay the checks to the modeled consumers. |
+| `every_fixed_placement` | Each projection can choose either timing independently. Every fixed choice fails on the populated or the lookup-only database. |
+
+Use `candidate.witness` for the populated database and, when present,
+`lookup_only.candidate.witness` for the second one. The automatic search
+tries the paired case with at most eight rows in total and at most one
+row per table outside the checked lookups. It then tries a single input
+with up to two rows per table. Both attempts use one solver budget.
+For a larger search use [`find-scalar-input --paired`](#testing-whether-any-fixed-choice-of-check-timing-works).
+The diagnostic never changes the ordinary exit code or verdict.
+
 ### Replaying a restricted proof
 
 Each entry in `restricted_proofs` is a separate sufficient condition.

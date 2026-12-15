@@ -278,7 +278,13 @@ def _paired_condition(sites, populated, sparse):
     return smt.or_(*alternatives)
 
 
-def _search(left, right, bound, timeout_ms, *, paired=False):
+def _single_condition(symbols):
+    """A timing choice changes whether the plans agree on success versus error."""
+    agree = [smt.eq(symbols["before", mode], symbols["after", mode]) for mode in ("producer", "consumer")]
+    return smt.not_(smt.eq(*agree))
+
+
+def _search(left, right, bound, timeout_ms, *, paired=False, prefer_pair=False):
     # A blocking terminal sort and positive prefix cannot suppress an
     # input error. Keep all other operators, including the original guards.
     plans = {side: _consumer_inputs(t.bag if (t := logical_terminal(v)) else v)
@@ -293,7 +299,7 @@ def _search(left, right, bound, timeout_ms, *, paired=False):
     for root in outcomes.values():
         script.assert_global(root.enabled)
     shared = None
-    if paired:
+    if paired or prefer_pair:
         shared = _lookup_tables(plans)
         # Reuse the exact rows and parameters. Remove every unrelated
         # table together with all of its derived indexes.
@@ -309,8 +315,7 @@ def _search(left, right, bound, timeout_ms, *, paired=False):
         changed = _paired_condition(sites, symbols, sparse)
         symbols.update({("lookup_only", *key): term for key, term in sparse.items()})
     else:
-        agree = [smt.eq(*(symbols[s, mode] for s in sites)) for mode in ("producer", "consumer")]
-        changed = smt.not_(smt.eq(*agree))
+        changed = _single_condition(symbols)
     if scalar.uses_abstract_integral_average or scalar.list_parameters:
         raise ValueError("scalar timing does not support approximate AVG or list parameters")
     if scalar.text_size_exclusions:
@@ -321,10 +326,24 @@ def _search(left, right, bound, timeout_ms, *, paired=False):
                              abstract_text=bool(scalar.text_functions))
     rows = [r for table in problem.witness.values() for r in table]
     count = smt.add(*(smt.ite(r.present, smt.ONE, smt.ZERO) for r in rows))
-    sizes = (2, 4, 6, 8) if paired else (2, 4)
-    branches = [MismatchBranch(f"up_to_{n}", smt.and_(changed, smt.lt(count, smt.int_value(n + 1))))
-                for n in sizes if n < len(rows)]
-    branches.append(MismatchBranch("full", changed))
+
+    def compact(predicate, size):
+        return smt.and_(predicate, smt.lt(count, smt.int_value(size + 1)))
+
+    if prefer_pair:
+        # Try a conflict with one probe row per unrelated table first.
+        # The single-input fallback uses the same query parameters, row
+        # slots and solver budget, with no extra limit on the probe.
+        sparse_probes = (smt.not_(row.present) for name, slots in problem.witness.items() if name not in shared
+                         for row in slots[1:])
+        branches = [MismatchBranch("paired", smt.and_(compact(changed, 8), *sparse_probes))]
+        single = _single_condition(symbols)
+        branches.extend(MismatchBranch(f"single_{n}", compact(single, n)) for n in (2, 4) if n < len(rows))
+        branches.append(MismatchBranch("single", single))
+    else:
+        sizes = (2, 4, 6, 8) if paired else (2, 4)
+        branches = [MismatchBranch(f"up_to_{n}", compact(changed, n)) for n in sizes if n < len(rows)]
+        branches.append(MismatchBranch("full", changed))
     return problem, sites, symbols, branches, shared
 
 
@@ -338,8 +357,11 @@ def _example(sites, values, candidate):
     return {"candidate": candidate, "outcomes": outcomes, "guards": checks}
 
 
-def find_demand_input(before, after, observation, bound, solver, timeout_ms, construction_ms, *, paired=False):
+def find_demand_input(before, after, observation, bound, solver, timeout_ms, construction_ms, *,
+                      paired=False, prefer_pair=False):
     """A timing-sensitive example is a replay candidate, never an equivalence verdict."""
+    if paired and prefer_pair:
+        raise ValueError("the exhaustive paired search cannot fall back to a single input")
     if isinstance(bound, int):
         bound = TableRowBounds(bound, {})
     report = {"scope": "logical_scalar_demand", **bound_json(bound), "task_bound": TASKS, "attempts": []}
@@ -371,7 +393,8 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
     for search in searches:
         try:
             with _construction_deadline(construction_ms):
-                problem, sites, symbols, branches, shared = _search(left, right, search, timeout_ms, paired=paired)
+                problem, sites, symbols, branches, shared = _search(
+                    left, right, search, timeout_ms, paired=paired, prefer_pair=prefer_pair)
         except (_ConstructionTimeout, ValueError) as error:
             report["attempts"].append({**bound_json(search), "status": "UNKNOWN", "reason": str(error)})
             continue
@@ -391,7 +414,8 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
             if any(type(value) is not bool for value in values.values()):
                 raise verify.SolverError("invalid scalar timing flag")
             result = {**report, "status": "CANDIDATE", **_example(sites, values, candidate)}
-            if paired:
+            if paired or branch.name == "paired":
+                result["scope"] = "logical_scalar_demand_pair"
                 tables = {t: rows if t in shared else [] for t, rows in candidate["witness"].items()}
                 result["shared_lookup_tables"] = sorted(shared)
                 sparse = {key[1:]: v for key, v in values.items() if key[0] == "lookup_only"}
@@ -402,3 +426,20 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
     if last["status"] == "UNSAT":
         return {**report, "status": "NO_CANDIDATE"}
     return {**report, "status": "UNKNOWN", "reason": last.get("reason", "inconclusive scalar timing search")}
+
+
+def timing_example(before, after, observation, bound, solver, timeout_ms, construction_ms):
+    """Return conditional error evidence only. Never promote it to a pair verdict."""
+    result = find_demand_input(before, after, observation, bound, solver, timeout_ms, construction_ms,
+                               prefer_pair=True)
+    if result["status"] != "CANDIDATE":
+        return None
+    result.pop("attempts")
+    result["timing_assumption"] = (
+        "Each checked projection consistently checks either at its producer or at its modeled consumer.")
+    if "lookup_only" in result:
+        result["conflict"] = "every_fixed_placement"
+    else:
+        mode, = (name for name, sides in result["outcomes"].items() if sides["before"] != sides["after"])
+        result["conflict"] = mode
+    return result

@@ -113,7 +113,7 @@ def parser(*, native=False, native_endpoints=False, contracts=False, rewrites=Fa
         result.set_defaults(row_bounds=None)
     if native and not native_endpoints:
         result.add_argument("--search-scalar-witness", action="store_true",
-                            help="on an inconclusive pair, try one smaller database with room for a scalar subquery error")
+                            help="try a small scalar error witness and explain unresolved producer/consumer timing")
         result.add_argument("--via", action="append", type=Path, default=[], metavar="PLAN",
                             help="try a proof through these logical plans before general endpoint SMT (repeatable)")
     else:
@@ -168,7 +168,8 @@ def report(code, verdict):
 
 def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_capture_loader=None,
         native_observation_loader=None, native_context_prover=None, native_contract_loader=None,
-        native_explicit_loader=None, native_rewrite_loader=None, native_function_example=None) -> tuple[int, dict]:
+        native_explicit_loader=None, native_rewrite_loader=None, native_function_example=None,
+        native_scalar_example=None) -> tuple[int, dict]:
     """Run one CLI request. Batch callers consume the same verdict before JSON rendering."""
     native_endpoints = native_capture_loader is not None
     options = parser(native=native_loader is not None, native_endpoints=native_endpoints,
@@ -322,6 +323,8 @@ def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_ca
                 if options.table_rows:
                     results[bound]["table_row_bounds"] = verdict["table_row_bounds"]
                 codes[bound] = 1
+        if options.search_scalar_witness and native_scalar_example is not None:
+            _explain_scalar_timing(options, results, pair_once, native_scalar_example)
         if options.row_bounds is not None:
             return max(codes.values()), {
                 "comparison_scope": comparison_scope,
@@ -412,6 +415,36 @@ def _chain_proof(options, original, load, direct):
         domain.update(outcome_equality_metadata(domain.pop("semantic_mode")))
     return 0, {**domain, "status": "VERIFIED_BOUNDED", "proof_method": "native_pair_chain",
                "observation_kind": observation, "native_structure_sha256": hashes, "proof_chain": steps}
+
+
+def _explain_scalar_timing(options, results, load, explain):
+    """Search once per direct pair, after all unconditional witness propagation."""
+    pending = [r for n, r in results.items() if n >= 2 and r["status"] in {"UNKNOWN", "UNSUPPORTED"}
+               and r.get("native_structure_sha256")]
+    if not pending:
+        return
+    try:
+        with _construction_deadline(options.construction_timeout_ms):
+            from .guard_probe import applicable
+            if not applicable(load(options.before)[0], load(options.after)[0]):
+                return
+            # Reopen the full observation even if the primary proof used
+            # only its sorted interface. A chain may have evicted the pair.
+            before, after, anchor, digests = load_native_pair(
+                options.before, options.after, options.diagnostic_observation_snapshot, load)
+            eligible = [r for r in pending if r["native_structure_sha256"] == digests]
+            if not eligible or not isinstance(anchor, Snapshot):
+                return
+            sample = resolve_table_bounds(2, options.table_rows, before.tables, options.integer_range,
+                                          options.determines, options.max_text_bytes, options.max_key_rows,
+                                          options.max_decimal_abs_sum)
+        example = explain(before, after, anchor, sample, options.solver,
+                          options.timeout_ms, options.construction_timeout_ms)
+    except (ValueError, SolverError, _ConstructionTimeout, _ConstructionDeadlineUnavailable):
+        return  # An optional diagnostic cannot erase the original reason.
+    if example is not None:
+        for verdict in eligible:
+            verdict["scalar_timing_example"] = example
 
 
 def _scalar_witness(options, results, load, check):
