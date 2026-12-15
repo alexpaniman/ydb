@@ -6,10 +6,11 @@ Only terms created by Script.string_atom denote known bytes.
 
 import re
 from datetime import datetime, timedelta
+from itertools import islice
 from typing import Mapping
 
 from . import smt
-from .types import ASCII_CASE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICROS_PER_UNIT
+from .types import ASCII_CASE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICROS_PER_UNIT, is_ascii_needle
 
 
 # Binary tables cost at most 256 applications per function. Leaving out a
@@ -17,6 +18,8 @@ from .types import ASCII_CASE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICRO
 _MAX_ATOMS = 16
 _MAX_CHARS = 1024
 _PREDICATES = {"StartsWith": bytes.startswith, "EndsWith": bytes.endswith, "StringContains": bytes.__contains__}
+_ASCII_PREDICATES = {"StartsWithIgnoreCase": bytes.startswith, "EndsWithIgnoreCase": bytes.endswith,
+                     "StringContainsIgnoreCase": bytes.__contains__, "EqualsIgnoreCase": bytes.__eq__}
 
 
 def integer_literal(data: bytes) -> int | None:
@@ -184,6 +187,15 @@ def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]
     if cases:
         for example in ("aB", "ab", "AB", "Ab"):
             script.string_atom(example)
+    ascii_predicates = [(functions[name], test) for name, test in _ASCII_PREDICATES.items() if name in functions]
+    if len(ascii_predicates) > 1:
+        # All four operations agree on the needle itself. Extend either
+        # end to distinguish a changed anchor even for repeated letters.
+        needles = (s for s, _ in script.literal_atoms() if len(s) < _MAX_CHARS and is_ascii_needle(s))
+        for needle in list(islice(needles, 4)):
+            marker = next(c for c in "xyz" if c not in (needle[0] + needle[-1]).lower())
+            script.string_atom(marker + needle)
+            script.string_atom(needle + marker)
     atoms = {}
     for text, term in script.literal_atoms():
         if len(text) <= _MAX_CHARS:
@@ -207,11 +219,15 @@ def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]
         if "ValidateUtf8" in functions:
             # Every literal was validated by string_atom, even for String.
             script.assert_global(functions["ValidateUtf8"](left))
-        if not (predicates or concat):
+        if not (predicates or ascii_predicates or concat):
             continue
         for suffix, right in atoms.items():
             for predicate, test in predicates:
                 script.assert_global(smt.eq(predicate(left, right), smt.bool_value(test(data, suffix))))
+            if ascii_predicates and is_ascii_needle(suffix):
+                # Fold ASCII bytes only, even when the input column is Utf8.
+                for predicate, test in ascii_predicates:
+                    script.assert_global(smt.eq(predicate(left, right), smt.bool_value(test(data.lower(), suffix.lower()))))
             if concat is not None and (result := atoms.get(data + suffix)) is not None:
                 # All selected pairs fit in ui32. Never guess a rank for
                 # a result outside the literal set.

@@ -11,7 +11,7 @@ from .ir import (
     _total_probe_expression, expression_columns, plan_node_inputs, snapshot_expressions,
 )
 from .logical_congruence import _PURE, input_cardinality_bound, proven_observation
-from .types import STRING_TYPES, TEXT_CONVERSIONS
+from .types import ASCII_PREDICATES, STRING_TYPES, TEXT_CONVERSIONS
 
 
 class _OutsideProjectionProof(Exception):
@@ -145,7 +145,7 @@ def _selector_payloads_total(validated):
                 or expr.kind == "stable_pickle" and expr.source_type in STRING_TYPES
                 or expr.kind == "text_call" and expr.fingerprint not in {
                     "Size", "Substring", "StringContains", "EndsWith", "StartsWith", "ParseDate", "ParseTimestamp",
-                    *TEXT_CONVERSIONS}):
+                    *ASCII_PREDICATES, *TEXT_CONVERSIONS}):
             return False
     if any(p.error_on_null or p.require_total or p.require_at_most_one is not None
            for n in snapshot.plan.nodes if isinstance(n, Project) for p in n.columns):

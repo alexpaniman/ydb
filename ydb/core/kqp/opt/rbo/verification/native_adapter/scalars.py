@@ -8,8 +8,9 @@ import struct
 
 from rbo_verifier import decimal
 from rbo_verifier.types import (
+    ASCII_PREDICATES,
     DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, bit_result, equality_comparison_compatible, integer_bounds,
-    integer_arithmetic_type, is_decimal_type, ordering_comparison_compatible, supports_scalar_extrema,
+    integer_arithmetic_type, is_ascii_needle, is_decimal_type, ordering_comparison_compatible, supports_scalar_extrema,
     TEMPORAL_LAYOUTS, UTC_TYPES, supports_stable_pickle, temporal_arithmetic,
 )
 
@@ -124,6 +125,19 @@ def _unary_numeric(name, args):
     else:
         kind = "integer_abs" if arg.type in INTEGER_TYPES else "decimal_abs"
     return Scalar({"kind": kind, "arg": arg.expression, "type": arg.type, "nullable": arg.nullable}, *arg.signature)
+
+
+def ascii_predicate(name, args):
+    """Share the exact simple ILIKE contract between YQL and ColumnShard."""
+    require(name in ASCII_PREDICATES and len(args) == 2 and all(a.type in STRING_TYPES for a in args)
+            and not args[1].nullable and args[1].expression["kind"] == "literal",
+            "expected text and a literal for simple ILIKE")
+    pattern = args[1].expression["value"]
+    # ExpandContainsIgnoreCase dispatches non-ASCII patterns to RE2.
+    require(is_ascii_needle(pattern), "expected nonempty NUL-free ASCII pattern")
+    needle = {"kind": "literal", "type": "String", "value": pattern.lower()}
+    return Scalar({"kind": "text_call", "name": name, "args": [args[0].expression, needle],
+                   "type": "Bool", "nullable": False}, "Bool", False)
 
 
 def _starts_with(name, args):
@@ -465,6 +479,7 @@ DEFAULT_SCALAR_HANDLERS = {
     **{name: _arithmetic for name in ("+", "-", "*", "/", "%", "DecimalMul", "DecimalDiv", "DecimalMod")},
     "StablePickle": _stable_pickle,
     "StartsWith": _starts_with,
+    **{name: ascii_predicate for name in ASCII_PREDICATES},
     "Size": _size,
     **{name: _text_call for name in ("Substring", "EndsWith", "StringContains", "Concat")},
     **{name: _unary_numeric for name in ("Plus", "Minus", "Abs")},

@@ -853,6 +853,53 @@ class AdapterTest(unittest.TestCase):
                 other = {**pushed, "fingerprint": "other:" + name}
                 self.assertEqual(storage_predicate(other), other)
 
+    def test_simple_ilike_checks_both_yql_and_olap_arguments(self):
+        from native_adapter.storage import olap_filter
+
+        f = Fixture(nullable=True)
+        read = f.raw["operators"][2]
+        f.scope["1"] = "Utf8", True
+        read["type"] = row_type(f.scope)
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Utf8"
+        members = [f.expr("List", children=[f.expr("Atom", key), f.descriptor(*kind)]) for key, kind in f.scope.items()]
+        struct = f.call("StructType", members, {"kind": 9, "text": "Type<Struct>", "flags": 0})
+        source = f.call("KqpOlapApplyColumnArg", [struct, f.expr("Atom", "1")], None)
+        pattern = f.expr("Atom", "FoO")
+        literal = f.call("String", [pattern], data_type("String"))
+        args = f.expr("List", children=[source, literal])
+        name = f.expr("Atom", "String._yql_AsciiContainsIgnoreCase")
+        flag = f.descriptor("Bool")
+        udf = f.call("KqpOlapUdf", [args, name, flag], None)
+        flow = f.expr("Argument", "flow")
+        body = f.call("KqpOlapFilter", [flow, f.call("KqpOlapNot", [udf], None)], None)
+        process = f.expr("Lambda", children=[f.expr("Arguments", children=[flow]), body])
+        next(r for r in read["expressions"] if r["role"] == "olap_filter")["root"] = process
+        row = f.expr("Argument", "row", annotation=struct_type(f.scope))
+        value = f.member(row, "1")
+        logical = f.call("StringContainsIgnoreCase", [value, literal], data_type("Bool"))
+        reader = Lowerer(f.raw)
+        expected = reader.scalar(logical, row, f.scope)
+        self.assertEqual(expected.signature, ("Bool", False))
+        self.assertEqual(expected.expression["args"][1]["value"], "foo")
+        for module in ("String", "OlapKernels"):
+            reader.archive.expressions[name]["content_hex"] = hx(module + "._yql_AsciiContainsIgnoreCase")
+            self.assertEqual(olap_filter(reader, read, f.scope), {"kind": "not", "arg": expected.expression})
+
+        for node, change, error in (
+                (name, {"content_hex": hx("Unknown._yql_AsciiContainsIgnoreCase")}, "unsupported OLAP UDF"),
+                (udf, {"children": [args, name, f.descriptor("Bool", True)]}, "required Boolean"),
+                (args, {"children": [source, source]}, "expected OLAP kernel String"),
+                (source, {"children": [struct, f.expr("Atom", "0")]}, "text and a literal"),
+                (pattern, {"content_hex": hx("é")}, "ASCII pattern"),
+                (pattern, {"content_hex": hx("f\0o")}, "ASCII pattern")):
+            with self.subTest(change=change), self.assertRaisesRegex(AdapterError, error):
+                changed = Lowerer(copy.deepcopy(f.raw))
+                changed.archive.expressions[node].update(change)
+                olap_filter(changed, read, f.scope)
+        reader.archive.expressions[logical]["children"] = [value, value]
+        with self.assertRaisesRegex(AdapterError, "direct text literal"):
+            reader.scalar(logical, row, f.scope)
+
     def test_pushed_kernel_uses_positional_arguments_and_keeps_residual_predicate(self):
         f = Fixture()
         read = f.raw["operators"][2]

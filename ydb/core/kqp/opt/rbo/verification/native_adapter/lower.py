@@ -9,7 +9,7 @@ from rbo_verifier.ir import (
     BINARY64_SEMANTIC_MODE, Column, NativeContextBoundary, ResultObservation, ValueType, parse_catalog, parse_snapshot_with_schemas,
 )
 from rbo_verifier.types import (
-    DATE_TIME_BOUNDS, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TZ_TIMESTAMP, UTC_TYPES,
+    ASCII_PREDICATES, DATE_TIME_BOUNDS, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TZ_TIMESTAMP, UTC_TYPES,
     integer_bounds, is_decimal_type, is_ordered_type,
 )
 
@@ -449,6 +449,10 @@ class Lowerer:
             result = Scalar({"kind": "literal", "type": name, "value": value}, name, False)
         else:
             require(name in self.handlers, f"unsupported callable {name!r}; add a reviewed Python handler")
+            if name in ASCII_PREDICATES:
+                # The physical expander reads the literal atom directly.
+                require(len(children) == 2 and unhex(self.archive.expressions[children[1]]["content_hex"]) in STRING_TYPES,
+                        "simple ILIKE requires a direct text literal")
             args = [operand(child) for child in children]
             if name == "==" and len(args) == 2 and all(a.signature == ("DyNumber", True) for a in args):
                 result = dynumber_equal(*args)

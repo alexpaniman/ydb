@@ -1413,6 +1413,48 @@ p="$work/stages/OlapFilterPeephole-01.sql"
   --observation "$p/native-structure-0.json" --solver "$RBO_Z3" --row-bounds 1 2 10 1000000000000000000
 ```
 
+### Simple ASCII ILIKE
+
+Two [fixture suites](tools/regression_inputs.py) exercise 46 new RBO
+queries outside the frozen counts. `ilike` takes 18 predicates from
+[PredicatePushdown_SimpleAsciiILike](../../../ut/rbo/olap/kqp_rbo_olap_ut.cpp).
+`ilike-indexed` takes 28 queries from
+[SimpleILikeSameAsOldOptimizer](../../../ut/rbo/olap/olap_json_ilike_ut.cpp),
+including the fast containment kernel. Before [ASCII predicate support](TRUSTED_CORE.md#simple-ascii-ilike)
+all 46 failed to load.
+
+All 46 proved through `Inline duplicated definitions` and `Physical rewrites I`
+in both directions. Each initial plan also proved against its final execution
+plan. The bounds were 1, 2, 10 and 10¹⁸ rows per table. Explicit SMT agreed
+at one and two rows.
+
+Generate and capture once, then run the last command offline. For the other
+suite use `ilike` and `PredicatePushdown_SimpleAsciiILike-01.sql`.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite ilike-indexed
+"$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \
+  --query-dir "$work/queries" --query-mode generic --native-structure \
+  --rbo-final --rbo-transformation-prefix-output "$work/final"
+p="$work/final/SimpleILikeSameAsOldOptimizer-01.sql"
+"$v/bin/kqp_rbo_verify" --native-endpoint "$p/native-structure-0.json" "$p/native-structure-1.json" \
+  --solver "$RBO_Z3" --row-bounds 1 2 10 1000000000000000000
+```
+
+In the first control, toggle `NOT` on each predicate. All 184 comparisons
+at one and two rows in both directions produced witnesses. KQP reproduced
+the different results on the concrete tables. In particular, a NULL input
+matches `NOT ILIKE '%foo%'` under this YQL optimization.
+
+In the second control, switch a prefix to a suffix, a suffix or substring
+to a prefix, and equality to a substring. Keep the text and negation.
+Without additional literal examples all 184 comparisons stayed unknown.
+With them all produced counterexamples. KQP confirmed the differences by
+running both filters over the combined witness rows and comparing the IDs
+for each witness. The filters never inspect the reassigned IDs.
+
 ### UTC and interval expressions
 
 Generate the two suites in separate empty directories. Capture through

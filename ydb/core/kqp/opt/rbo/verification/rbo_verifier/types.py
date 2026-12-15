@@ -106,6 +106,7 @@ STRING_TYPES = frozenset({"String", "Utf8"})
 # Both -2**63 and 2**64 - 1 take twenty decimal bytes including any sign.
 MAX_FORMATTED_INTEGER_BYTES = 20
 ASCII_CASE = ("String.AsciiToLower", "String.AsciiToUpper", "String.AsciiToTitle")
+ASCII_PREDICATES = ("StringContainsIgnoreCase", "StartsWithIgnoreCase", "EndsWithIgnoreCase", "EqualsIgnoreCase")
 UNICODE_CASE = ("Unicode.ToLower", "Unicode.ToUpper", "Unicode.ToTitle")
 # Each accepted operation is total on valid Utf8. ReplaceAll is limited
 # to non-growing replacements by the expression validator.
@@ -313,6 +314,11 @@ def ordering_comparison_compatible(left: str, right: str) -> bool:
         or (left == right and left in DATE_TIME_BOUNDS)
         or decimal_comparison_compatible(left, right)
     )
+
+
+def is_ascii_needle(value: str | bytes) -> bool:
+    """Simple ILIKE kernel domain. strnicmp can stop at an embedded NUL."""
+    return bool(value) and value.isascii() and ("\0" not in value if isinstance(value, str) else b"\0" not in value)
 
 
 def family(scalar_type: str) -> str:

@@ -11,6 +11,7 @@ from .ir import DOUBLE_UNARY, NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS, Expr,
 from .list_parameters import LIST_TYPES, ListParameter
 from .types import (
     ASCII_CASE,
+    ASCII_PREDICATES,
     BIT_OPERATIONS,
     FROM_UNITS,
     TEMPORAL_LAYOUTS,
@@ -818,8 +819,8 @@ class Encoder:
                 self.text_functions[name] = self.script.fresh_function(f"byte_text:{name}", [smt.INT] * len(terms),
                                                                        smt_sort(expression.result_type))
             result = self.text_functions[name](*terms)
-            if name == "Like":
-                # Re2.Match returns false for an absent optional argument.
+            if name == "Like" or name in ASCII_PREDICATES:
+                # Both Re2.Match and the simple ILIKE kernels return false on NULL.
                 return Value(BOOL, smt.FALSE, smt.and_(smt.not_(missing), result))
             if expression.result_type in {"String", "Utf8"}:
                 self.script.register_string_term(result)
