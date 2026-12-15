@@ -241,7 +241,7 @@ class _Reader(Lowerer):
         require(op != "limit", "window prefix requires a terminal sort")
         source = self.schemas[node["input"]]
         if op == "aggregate":
-            require(len(steps) == 1, "expected one initial aggregate")
+            require(isinstance(last, tuple) and last[0] in {"scan", "filter"}, "expected one initial aggregate")
             step, outputs = _aggregate(node, values, source, schema)
             return (*steps, step), outputs
         native_order = self.archive.operators[node["id"]]["fields"]["order"]

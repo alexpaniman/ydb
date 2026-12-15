@@ -1,17 +1,19 @@
 """Check row bounds against all small bags, without using the SMT evaluator."""
 
+import operator
 import unittest
 from collections import Counter
 from itertools import combinations_with_replacement, product
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import join, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import column_integer_range, resolve_table_bounds, table_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import input_cardinality_bound
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_cardinality import outer_join_bound
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.window_filters import filtered_domain
 
 
 def small_bags():
@@ -32,6 +34,56 @@ def maxima(left_bags, right_bags, equal_nulls, keep):
         per_key = max(per_key, multiplicity(a for a, _ in matches))
         groups_per_key = max(groups_per_key, multiplicity(a for a, _ in set(matches)))
     return total, per_key, groups_per_key
+
+
+class WindowFilterTest(unittest.TestCase):
+    def test_integer_ranges_cover_all_selected_rows(self):
+        x = ("stored", "x", ("Int8", True))
+        y = ("stored", "y", ("Int8", True))
+        table = Table("t", tuple(Column(c, "Int8", True) for c in ("x", "y")), ())
+        rows = list(product((None, -128, -1, 0, 1, 127), repeat=2))
+        atoms = []
+        for field, column in enumerate((x, y)):
+            for name, compare in (("eq", operator.eq), ("lt", operator.lt), ("lte", operator.le),
+                                  ("gt", operator.gt), ("gte", operator.ge)):
+                for reverse in (False, True):
+                    literal = ("literal", "Uint32", 1)
+                    args = (literal, column) if reverse else (column, literal)
+                    outcomes = [None if v is None else compare(1, v) if reverse else compare(v, 1)
+                                for v in (row[field] for row in rows)]
+                    atoms.append(((name, False, *args), outcomes))
+        # A disjunction can be TRUE while one operand is NULL, and
+        # negation of the same expression still preserves UNKNOWN.
+        for (a, xs), (b, ys), op in product(atoms, atoms, ("and", "or")):
+            predicate = (op, (a, b))
+            decisive = op == "or"
+            outcomes = [decisive if decisive in (u, v) else None if None in (u, v) else not decisive
+                        for u, v in zip(xs, ys)]
+            for term, want in ((predicate, True), (("not", predicate), False)):
+                domain = filtered_domain(table, 50, [term])
+                for row, outcome in zip(rows, outcomes):
+                    if outcome is not want:
+                        continue
+                    self.assertGreater(table_rows(domain, table), 0, term)
+                    for column, value in zip(("x", "y"), row):
+                        limits = column_integer_range(domain, table, column)
+                        if limits is not None:
+                            self.assertIsNotNone(value, term)
+                            self.assertTrue(limits[0] <= value <= limits[1], (term, row, limits))
+
+    def test_filter_intersection_and_unrestricted_alternatives(self):
+        table = Table("t", (Column("k", "Int64", False), Column("v", "Int64", True)),
+                      (UniqueKey(("k",), False),))
+        key = ("stored", "k", ("Int64", False))
+        low = ("lte", False, ("literal", "Int32", 3), key)
+        high = ("lt", False, key, ("literal", "Int32", 5))
+        present = ("exists", ("stored", "v", ("Int64", True)))
+        domain = resolve_table_bounds(10**18, [], (table,), ["t.k=0..6"])
+        for filters, expected in (([low, high], 2), ([low, ("not", high)], 2),
+                                  ([("or", (low, high))], 7), ([("or", (high, present))], 7),
+                                  ([high, ("not", high)], 0)):
+            self.assertEqual(table_rows(filtered_domain(table, domain, filters), table), expected)
+        self.assertEqual(table_rows(domain, table), 7)
 
 
 class RowCardinalityTest(unittest.TestCase):

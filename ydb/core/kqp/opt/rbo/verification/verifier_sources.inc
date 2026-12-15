@@ -72,5 +72,6 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/verify.py
     rbo_verifier/window.py
     rbo_verifier/window_admission.py
+    rbo_verifier/window_filters.py
     rbo_verifier/window_proof.py
 )

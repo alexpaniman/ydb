@@ -15,7 +15,7 @@ from math import prod
 
 from . import decimal, smt
 from .output_contract import without_optional_lift
-from .predicate_facts import PredicateFacts
+from .predicate_facts import PredicateFacts, integer_comparison_interval
 from .row_cardinality import RowCardinality, grouping_subset, outer_join_bound
 from .aggregate_inputs import fold_argument_deduplication, moment_kind
 from .aggregate_stability import (
@@ -609,13 +609,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     if (field not in conditions.literals and conditions.equality_types.get(field) in INTEGER_TYPES
                             and literal in conditions.literals
                             and conditions.literals[literal].result_type in INTEGER_TYPES):
-                        low, high = integer_bounds(conditions.equality_types[field])
-                        cutoff = conditions.literals[literal].value
-                        lower = (expr.kind in {"gt", "gte"}) != reverse
-                        if lower:
-                            low = max(low, cutoff + (expr.kind in {"gt", "lt"}))
-                        else:
-                            high = min(high, cutoff + (expr.kind in {"gte", "lte"}))
+                        low, high = integer_comparison_interval(
+                            conditions.equality_types[field], expr.kind, conditions.literals[literal].value,
+                            reverse=reverse)
                         conditions.integer_ranges[key] = field, low, high
         if expr.result_type in _TRANSITIVE_TYPES:
             conditions.equality_types[key] = expr.result_type

@@ -451,6 +451,22 @@ SCALAR_SUITES = {
 }
 
 
+def window_range_examples():
+    predicates = (
+        "a >= 0 AND a < 2", "0 <= a AND 3 > a",
+        "a >= 0 AND a < 1000 AND e BETWEEN 1 AND 100",
+        "a >= 1 AND a <= 1000000000 AND e >= -100 AND e < 100",
+        "a > 8 AND a < 4", "e = 0", "e = 1", "a = 1 OR a = 2", "a >= 1 OR a < 2",
+        "a BETWEEN 0 AND 1 AND e IS NOT NULL", "NOT (a < 0 OR a >= 2)",
+        "a >= 0 AND a <= 2 AND e = 9007199254740993",
+    )
+    for fields, tail in (("a, AVG(e)", "ORDER BY a"), ("a, AVG(f)", "ORDER BY a"),
+                         ("b, c, SUM(e) AS s, AVG(SUM(e))", "GROUP BY b, c ORDER BY b, c")):
+        for predicate in predicates:
+            yield (f"PRAGMA YqlSelect='force';\nSELECT {fields} OVER (PARTITION BY b) AS v "
+                   f"FROM `/Root/t1` WHERE {predicate} {tail} LIMIT 10;")
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -619,14 +635,17 @@ def prepare(directory, suite="subqueries"):
         return finish(["CREATE TABLE `/Root/q` (id Int64 NOT NULL, k Int64, a Int64, b Int64 NOT NULL, "
                        "c Int16 NOT NULL, PRIMARY KEY (id)) WITH (STORE=COLUMN);"])
 
-    if suite == "windows":
+    if suite in {"windows", "window-ranges"}:
         path = RBO / "aggregation/kqp_rbo_yql_aggregation_ut.cpp"
         body = section(path.read_text(), "void RunWindowFunctionsTest(", "const THashSet<TString> WindowQueriesNotLoweredYet")
         table, *examples = literals(body)
         if not table.startswith("CREATE TABLE `/Root/t1`") or not examples or not all(
                 s.startswith(("PRAGMA", "SELECT")) and s.endswith(";") for s in examples):
             raise ValueError("unexpected window fixture DDL or queries")
-        add("Window", path, examples)
+        if suite == "window-ranges":
+            add("GeneratedWindowRange", None, window_range_examples())
+        else:
+            add("Window", path, examples)
         return finish([table + " WITH (Store = Column);"])
 
     if suite == "grouping":
@@ -714,7 +733,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "filtered-windows",
-                                            "filtered-aggregates",
+                                            "filtered-aggregates", "window-ranges",
                                             "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",

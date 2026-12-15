@@ -9,7 +9,21 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 
 from .ir import Expr
-from .types import INTEGER_TYPES
+from .types import INTEGER_TYPES, integer_bounds
+
+
+def integer_comparison_interval(dtype, op, literal, *, reverse=False):
+    """Half-open range of a present integer passing a literal comparison."""
+    low, high = integer_bounds(dtype)
+    if op == "eq":
+        return max(low, literal), min(high, literal + 1)
+    if op not in {"gt", "gte", "lt", "lte"}:
+        raise ValueError("expected an integer comparison")
+    if (op in {"gt", "gte"}) != reverse:
+        low = max(low, literal + (op in {"gt", "lt"}))
+    else:
+        high = min(high, literal + (op in {"gte", "lte"}))
+    return low, high
 
 
 def _components(edges):

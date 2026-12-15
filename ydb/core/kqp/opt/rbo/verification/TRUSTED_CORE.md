@@ -2495,6 +2495,33 @@ An optional grouped step records its keys and signed 64-bit sums. Equal
 sum inputs in a group give the same wrapped integer, including the same
 NULL result when all inputs are NULL.
 
+For [filter bounds](rbo_verifier/window_filters.py), follow the
+truth value required by WHERE. A true conjunction requires every
+operand to be true. A false disjunction requires every operand to be
+false. Intersect the required integer ranges in those two cases. In
+the other two cases, a single operand can suffice. Retain only columns
+constrained in every alternative and enclose all their ranges. NOT
+reverses the required truth value. An ordinary comparison with an
+integer literal implies a present operand even when the comparison
+must be false. No such inference is made for NULL-safe equality.
+
+Intersect these facts with the user's bounds for the surviving
+occurrences alone. Keys, dependencies and absolute-sum limits still
+hold on a subset. The complete predicate remains in both pipelines.
+In particular, two different filters with the same enclosing range
+cannot match on that basis.
+
+For AVG of grouped Int64 sums, consider the non-NULL groups in one
+partition. With at most two, both AVG implementations perform at most
+one addition on the same converted inputs. Otherwise each group and
+each proper subtree of the AVG cover a proper subset of the non-NULL
+source occurrences. The [partial sum bound](rbo_verifier/aggregate_stability.py)
+therefore checks the original contributors, including their maximum
+multiplicity per value. Exact positive and negative subtotals through
+2⁵³ also preclude Int64 wrap in a group. The final addition can round
+once. With at most three source rows, three non-NULL groups must all
+be singletons, so the common binary64 conversion test applies directly.
+
 Each window step compares the frame and both offsets, partition and
 order keys, directions, NULL flags, and ordered list of typed calls.
 Replay one execution of the **entire** step on the paired occurrences.
