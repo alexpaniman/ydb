@@ -8,9 +8,9 @@ from pathlib import Path
 
 from native_adapter.cli import load_for_verification
 from offline.witness import bind_witness
-from rbo_verifier import guard_probe, verify
-from rbo_verifier.ir import Aggregate, Expr, Filter, Project, decode_table_identity
-from tools.regression_inputs import nullable_scalar_cases, scalar_predicate_cases
+from rbo_verifier import decimal, guard_probe, verify
+from rbo_verifier.ir import Aggregate, Expr, Filter, Join, Project, decode_table_identity
+from tools.regression_inputs import SCALAR_SUITES
 
 
 BOUND = 10**18
@@ -29,24 +29,46 @@ def empty_lookup(snapshot):
     return replace(snapshot, plan=replace(plan, nodes=(*nodes, empty)))
 
 
-def duplicate_input(snapshot, predicates):
-    # One probe and two distinct payloads also fail after GROUP BY. OFFSET 1
-    # leaves the page empty but cannot suppress the filter's cardinality error.
+def duplicate_input(snapshot, suite, required):
+    """Make two matches and leave a potentially masking operand NULL."""
     tables = {decode_table_identity(t.name)["path"]: t.name for t in snapshot.tables}
-    if predicates:
-        # A self lookup reads both probe rows. Keep e NULL on both sides
-        # to distinguish a required presence test from a masked comparison.
-        pair = [dict(a=i, b=5, c=1, e=None) for i in (1, 2)]
-        if "/Root/t2" not in tables:
-            return {tables["/Root/t1"]: pair}
-        return {tables["/Root/t1"]: pair[:1], tables["/Root/t2"]: pair}
-    return {
-        tables["/Root/t1"]: [dict(a=0, b=5, c=0, e=5)],
-        tables["/Root/t2"]: [dict(a=i, b=5, c=i, e=None) for i in (1, 2)],
-    }
+    if suite == "nullable-scalars":
+        # Two distinct payloads also fail after GROUP BY.
+        return {
+            tables["/Root/t1"]: [dict(a=0, b=5, c=0, e=5 if required else None)],
+            tables["/Root/t2"]: [dict(a=i, b=5, c=i, e=None) for i in (1, 2)],
+        }
+    fields = {}
+    if suite == "scalar-types":
+        for field, value in dict(f="key", g=True, h=10, j=500).items():
+            fields[field] = value if required else None
+            fields["required_" + field] = value
+    pair = [dict(a=i, b=5, c=1, e=None, **fields) for i in (1, 2)]
+    if "/Root/t2" not in tables:
+        return {tables["/Root/t1"]: pair}
+    return {tables["/Root/t1"]: pair[:1], tables["/Root/t2"]: pair}
 
 
-def check(path, required, solver, predicates):
+def lost_matches(snapshot, key, rows):
+    """Keep the original lookup, but use ordinary equality to reattach it."""
+    plan = snapshot.plan
+    join, = [n for n in plan.nodes if isinstance(n, Join) and n.kind == "left"]
+    link, = join.keys
+    field = snapshot.tables[0].column_map()[key]
+    samples = [None] if field.nullable else []
+    if decimal.is_type(field.type):
+        samples.append(decimal.NAN)
+    if samples and not link.equal_nulls:
+        raise AssertionError(f"capture lost identity matching on {key}")
+    changed = replace(join, keys=(replace(link, equal_nulls=False),))
+    nodes = tuple(changed if n is join else n for n in plan.nodes)
+    lost = replace(snapshot, plan=replace(plan, nodes=nodes))
+    for value in samples:
+        # A single matching row must return 7. Missing it produces NULL.
+        yield lost, {name: [{**data[0], key: value, "e": 7}] for name, data in rows.items()}
+
+
+def check(path, case, solver, suite):
     before, after = (load_for_verification(path / f"native-structure-{i}.json", explicit_rows=True)[0]
                      for i in (0, 1))
 
@@ -56,6 +78,8 @@ def check(path, required, solver, predicates):
             structural_only=not explicit, explicit_rows=explicit)
 
     outcomes = Counter()
+    required = case.required
+    rows = duplicate_input(before, suite, required)
     for reverse in (False, True):
         a, b = (after, before) if reverse else (before, after)
         proof = problem(a, b)
@@ -64,22 +88,21 @@ def check(path, required, solver, predicates):
         if (proof is not None) != required or result.status != expected:
             raise AssertionError((path, reverse, expected, proof and proof.proof_method, result.status))
         outcomes[expected] += 1
-        if not required and not predicates:
+        if not required:
             probe = guard_probe.prepare(a, b, before, BOUND, TIMEOUT)
             report = guard_probe.check(probe, solver, BOUND, TIMEOUT) if probe else None
             if not report or report.get("status") != "UNKNOWN" or not report.get("guard_example"):
                 raise AssertionError((path, reverse, report))
-            continue
 
-        # Compare the checked form itself for predicate cases. A mandatory
-        # error in the original call could otherwise hide a missed read.
-        original = after if predicates else before
+        # Use the checked form itself to test demand. An unconditional
+        # error at the original call could otherwise hide a missed read.
+        original = before if required and suite == "nullable-scalars" else after
         changed = empty_lookup(after)
         x, y = (changed, original) if reverse else (original, changed)
         if problem(x, y) is not None:
             raise AssertionError((path, reverse, "proved a lost cardinality check"))
         replay = problem(x, y, explicit=True)
-        bind_witness(replay, duplicate_input(before, predicates))
+        bind_witness(replay, rows)
         result = verify.solve(replay, solver, 2, TIMEOUT)
         if not required:
             if result.status != "UNKNOWN":
@@ -89,6 +112,17 @@ def check(path, required, solver, predicates):
         if result.status != "COUNTEREXAMPLE" or result.witness_error_side != ("after" if reverse else "before"):
             raise AssertionError((path, reverse, result.status, result.witness_error_side))
         outcomes["mutation_counterexample"] += 1
+        if case.null_safe_key:
+            for lost, inputs in lost_matches(after, case.null_safe_key, rows):
+                x, y = (lost, before) if reverse else (before, lost)
+                if problem(x, y) is not None:
+                    raise AssertionError((path, reverse, "proved a lost parameter match"))
+                replay = problem(x, y, explicit=True)
+                bind_witness(replay, inputs)
+                result = verify.solve(replay, solver, 2, TIMEOUT)
+                if result.status != "COUNTEREXAMPLE" or result.witness_error_side is not None:
+                    raise AssertionError((path, reverse, result.status, result.witness_error_side))
+                outcomes["lost_match_counterexample"] += 1
     return outcomes
 
 
@@ -97,11 +131,10 @@ if __name__ == "__main__":
     parser.add_argument("captures", type=Path)
     parser.add_argument("--solver", required=True)
     parser.add_argument("--workers", type=int, default=12)
-    parser.add_argument("--suite", choices=("nullable-scalars", "scalar-predicates"), default="nullable-scalars")
+    parser.add_argument("--suite", choices=SCALAR_SUITES, default="nullable-scalars")
     args = parser.parse_args()
-    predicates = args.suite == "scalar-predicates"
-    family, cases = ("Predicate", scalar_predicate_cases) if predicates else ("Nullable", nullable_scalar_cases)
+    family, cases = SCALAR_SUITES[args.suite]
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        jobs = [pool.submit(check, args.captures / f"Generated{family}-{i:02}.sql", required, args.solver, predicates)
-                for i, (_, required) in enumerate(cases(), 1)]
+        jobs = [pool.submit(check, args.captures / f"{family}-{i:02}.sql", case, args.solver, args.suite)
+                for i, case in enumerate(cases(), 1)]
         print(sum((job.result() for job in jobs), Counter()))
