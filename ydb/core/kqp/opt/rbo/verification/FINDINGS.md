@@ -39,6 +39,34 @@ these three queries as independent new causes. Beyond the original eleven,
 we exclude preparation-only failures. We also exclude shared engine
 issues, numerical variation, plan-only evidence and deliberate mutations.
 
+## REGEXP pushdown can hide a compilation error
+
+The [one-row SQL example](runtime_ut/regexp-pushdown.md) reproduced on
+main `262f96a9c21` with both optimizers. The new RBO fixture
+`PredicatePushdown_Regexp` expects no error for the invalid pattern
+`(` when pushed. The ordinary filter raises a compilation error from
+YQL 2025.03. At 2025.02 both paths returned no rows. This shared
+pushdown issue is outside the optimizer-specific count above.
+
+The version boundary matches `ValidateRegexp`. The [OLAP compiler](../../../query_compiler/kqp_olap_compiler.cpp)
+constructs the [kernel builder](../../../../../../yql/essentials/core/arrow_kernels/request/request.h)
+without a language version. The [program registry](../../../../tx/program/registry.cpp)
+also calls [LoadKernels](../../../../../../yql/essentials/core/arrow_kernels/registry/registry.h)
+without a version. Both default to `MinLangVersion`, 2025.01 on that revision.
+The [RE2 factory](../../../../../../yql/essentials/udfs/common/re2/re2_udf.cpp)
+uses its own builder's language version for invalid-pattern validation.
+The native runs establish the discrepancy. The version defaults are a
+likely cause. The offline verifier declines to treat this pattern as total.
+
+To reproduce, build the runtime in the checkout to test and run the
+[driver](runtime_ut/check_regex.py) from the verifier directory. It saves
+the SQL, configurations, plans, errors and full result sets for each run.
+
+```bash
+(cd "$checkout" && balance ./ya make --build relwithdebinfo ydb/tests/tools/kqprun)
+python3 runtime_ut/check_regex.py "$checkout" "$(mktemp -d)" --controls
+```
+
 ## Native main replay on December 14, 2026
 
 The [issue-ready SQL examples](runtime_ut/optimizer-issues.md) include a
