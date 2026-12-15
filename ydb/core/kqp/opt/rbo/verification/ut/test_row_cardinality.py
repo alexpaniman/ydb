@@ -8,7 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import join, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UniqueKey,
+    Aggregate, Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import input_cardinality_bound
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_cardinality import outer_join_bound
@@ -78,6 +78,30 @@ class RowCardinalityTest(unittest.TestCase):
                     maximum = input_cardinality_bound(snapshot, node.id, bound, schemas, group_columns=keys)
                     self.assertIsNotNone(maximum)
                     self.assertGreaterEqual(maximum, observed)
+
+    def test_grouped_lookup_keeps_the_per_parameter_bound_through_aliases(self):
+        columns = (Column("k", "Int64", True), Column("v", "Int64", True))
+        tables = tuple(Table(t, columns, ()) for t in ("t", "u"))
+        left = Scan("left", "t", (ScanColumn("k", "a"), ScanColumn("v", "b")), None, None)
+        right = Scan("right", "u", (ScanColumn("k", "d"),), None, None)
+        domain = Aggregate("params", left.id, ("a", "b"), (), "undefined", False)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        pair = Join("pairs", domain.id, right.id, "cross", (), truth)
+        group = Aggregate("groups", pair.id, ("a", "b", "d"), (), "undefined", False)
+        rows = Filter("selected", group.id, truth)
+        copies = Project("aliases", rows.id, (
+            Projection("x", Expr("column", column="b")), Projection("y", Expr("column", column="a")),
+            Projection("again", Expr("column", column="a"))), False)
+        plan = Plan((left, right, domain, pair, group, rows, copies), copies.id, ("x", "y"), ())
+        snap = Snapshot(tables, plan)
+        schemas = ValidatedPlan(snap).schemas
+        # Two tuples (NULL, 0), (NULL, 1) and two values NULL, 1 attain
+        # both bounds. Fixing two copies of a leaves b unrestricted.
+        for size in (2, 10**18):
+            for site, keys in ((group, ("a", "b")), (copies, ("x", "y"))):
+                self.assertEqual(input_cardinality_bound(snap, site.id, size, schemas, group_columns=keys), size)
+            self.assertGreaterEqual(input_cardinality_bound(
+                snap, copies.id, size, schemas, group_columns=("y", "again")), size * size)
 
     def test_checked_prefix_covers_every_name_in_small_join_bags(self):
         bags = small_bags()

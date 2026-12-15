@@ -34,7 +34,7 @@ class GroupedProbe:
     join: Join
     consumer: str
     count: str
-    required: bool
+    nullable_operand: str | None = None
 
 
 def grouped_probe(validated, checked, column):
@@ -52,44 +52,61 @@ def grouped_probe(validated, checked, column):
             or not join.keys or join.predicate != _TRUE):
         return None
     if test is None:
-        return GroupedProbe(join, consumer or join.id, count, True) if column.output in visible else None
+        return GroupedProbe(join, consumer or join.id, count) if column.output in visible else None
     probe = comparison_probe(predicate, column.output, validated.schemas[join.left])
     if probe is None:
         return None
-    return GroupedProbe(join, test.id, count, not probe.nullable)
+    return GroupedProbe(join, test.id, count, probe.name if probe.nullable else None)
 
 
-def _all_groups_probed(validated, join):
-    """Every attachment key must come unchanged from the very same probe.
+def _present_columns(predicate: Expr):
+    """Direct operands that must be present for a filter to accept a row."""
+    for term in _conjuncts(predicate):
+        if term.kind == "not" and term.args[0].kind == "not":
+            term = term.args[0].args[0]
+        if term.kind in {"exists", "eq", "lt", "lte", "gt", "gte"} and not term.null_safe:
+            yield from (arg.column for arg in term.args if arg.kind == "column")
 
-    A filter can drop keys, and GROUP BY can coalesce duplicates. Neither
-    can invent a retained key. An ordinary equality must never lose NULL.
+
+def _all_groups_probed(validated, site: GroupedProbe):
+    """Trace each produced key to a probe that must consume its count.
+
+    A nonempty group has a contributing row. Its parameter tuple comes
+    from one probe occurrence, so all matched keys and presence facts
+    must refer to that same occurrence.
     """
+    join = site.join
     nodes, schemas = validated.snapshot.plan.node_map(), validated.schemas
     if not _closed_probe_input(join.left, nodes, {}):
         return False
-    for key in join.keys:
-        field = schemas[join.left][key.left]
-        if field.type not in INTEGER_TYPES or (field.nullable and not key.equal_nulls):
-            return False
-    fields = [k.right for k in join.keys]
+    path = []
     node = nodes[join.right]
     while isinstance(node, (Project, Filter, Aggregate)):
-        if isinstance(node, Project):
-            copies = {c.output: c.expression.column for c in node.columns if c.expression.kind == "column"}
-            if any(k not in copies for k in fields):
-                return False
-            fields = [copies[k] for k in fields]
-        if isinstance(node, Aggregate) and not set(fields).issubset(node.keys):
-            return False
+        path.append(node)
         node = nodes[node.input]
     if not isinstance(node, Join) or node.kind != "cross":
         return False
     matched = _domain_keys(join, node, nodes, schemas)
     if matched is None:
         return False
-    domain, probe = matched
-    return all(k in domain and domain[k] == probe[j.left] for k, j in zip(fields, join.keys))
+    origins, probe = matched
+    present = set()
+    for step in reversed(path):
+        if isinstance(step, Project):
+            origins = {c.output: origins[c.expression.column] for c in step.columns
+                       if c.expression.kind == "column" and c.expression.column in origins}
+        elif isinstance(step, Aggregate):
+            origins = {k: origins[k] for k in step.keys if k in origins}
+        else:
+            present.update(origins[k] for k in _present_columns(step.predicate) if k in origins)
+    for key in join.keys:
+        field = schemas[join.left][key.left]
+        origin = probe[key.left]
+        if field.type not in INTEGER_TYPES or origins.get(key.right) != origin:
+            return False
+        if field.nullable and not key.equal_nulls and origin not in present:
+            return False
+    return site.nullable_operand is None or probe[site.nullable_operand] in present
 
 
 @dataclass(frozen=True)
@@ -224,9 +241,21 @@ def _lookup(validated, checked, column, bound, timing):
     nodes[checked.id] = replace(checked, columns=columns)
     cleared = subquery_form(validated.snapshot, nodes, nodes.keys(), ())
     form = expand_lateral_joins(ValidatedPlan(cleared))
-    if timing is None and not (site.required and _all_groups_probed(form, site.join)):
-        return None
-    return _obligations(form, site.join, counted[0], site.count, bound, producer=timing == "producer")
+    join = site.join
+    if timing is None:
+        if not _all_groups_probed(form, site):
+            return None
+        # A nullable probe may use ordinary equality only when no produced
+        # key is NULL there. Match the parameter invocation's NULL-safe key
+        # in that case, for both the successful bag and the attached counts.
+        keys = tuple(replace(k, equal_nulls=True) if form.schemas[join.left][k.left].nullable else k
+                     for k in join.keys)
+        if keys != join.keys:
+            join = replace(join, keys=keys)
+            plan = form.snapshot.plan
+            updated = replace(plan, nodes=tuple(join if n.id == join.id else n for n in plan.nodes))
+            form = ValidatedPlan(replace(form.snapshot, plan=updated))
+    return _obligations(form, join, counted[0], site.count, bound, producer=timing == "producer")
 
 
 def _guards(plan):

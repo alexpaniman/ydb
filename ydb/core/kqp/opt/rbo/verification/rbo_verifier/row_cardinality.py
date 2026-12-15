@@ -14,7 +14,28 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from math import prod
 
+from .ir import Aggregate, Filter, Project
 from .predicate_facts import PredicateFacts
+
+
+def grouping_subset(nodes, root, columns):
+    """Trace a fixed tuple to part of a GROUP BY through row-local copies.
+
+    Filters can only drop groups. A projection may hide or duplicate keys,
+    so require a direct source for every field in the requested tuple.
+    """
+    node = nodes[root]
+    fields = frozenset(columns)
+    while isinstance(node, (Project, Filter)):
+        if isinstance(node, Project):
+            aliases = {c.output: c.expression.column for c in node.columns if c.expression.kind == "column"}
+            if node.logical_window or not fields <= aliases.keys():
+                return None, ()
+            fields = frozenset(aliases[k] for k in fields)
+        node = nodes[node.input]
+    if isinstance(node, Aggregate) and not node.distinct_all and fields < set(node.keys):
+        return node.id, fields
+    return None, ()
 
 
 def outer_join_bound(kind: str, left: int, right: int) -> int:
