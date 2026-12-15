@@ -7,6 +7,7 @@ import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, floating, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.average_limits import double_group_proof
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_reduction_schedules
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import RelationError
@@ -74,6 +75,17 @@ class DoubleSplitTest(unittest.TestCase):
             table = replace(pair[0].tables[0], unique_keys=(unique,))
             restricted = [ValidatedPlan(replace(s, tables=(table,))) for s in pair]
             self.assertEqual(split_aggregate_observation(*restricted, 10**18), None if distinct_nulls else "bag")
+
+    def test_double_group_rechecks_use_two_rows_only_for_proven_equal_arguments(self):
+        for grouped, filtered in product((False, True), repeat=2):
+            pair = split_distinct_pair(grouped, average=True, source_type="Double", argument_type="Double")
+            a, b = map(_restrict, pair) if filtered else pair
+            for left, right in ((a, b), (b, a)):
+                proof = double_group_proof(left, right, a, 10**18, 2000, "unused")
+                kind, flag = ("key_rows", "--max-key-rows=t:k=") if grouped else ("table_rows", "--table-rows=t=")
+                self.assertEqual(proof[kind]["replay_bounds"], [f"--rows={10**18}", flag + ("2" if filtered else "1")])
+            self.assertIsNone(double_group_proof(a, b, a, 1, 2000, "unused"))
+            self.assertIsNone(double_group_proof(a, _restrict(pair[1], 4.), a, 10**18, 2000, "unused"))
 
     def test_presence_through_aliases_but_no_filter_on_hidden_bits(self):
         pair = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double", distinct="sum")

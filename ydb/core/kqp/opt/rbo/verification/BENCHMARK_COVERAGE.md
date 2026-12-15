@@ -3411,14 +3411,16 @@ The [split proof](TRUSTED_CORE.md#logical-aggregates-split-across-union-all)
 checks each branch of the unordered union and the final merge.
 
 The standalone verifier gave the same decisions in both directions.
-Each row counts SQL inputs. We ran the larger bounds only for the 128
-cases with a stability argument independent of the bound.
+Each row counts SQL inputs. At three and ten rows we checked the 128
+cases with a stability argument independent of the bound. The 10¹⁸
+run includes the remaining cases.
 
 | Rows per table | Checked | Proved | Unknown |
 |---|---:|---:|---:|
 | 1 | 320 | 320 | 0 |
 | 2 | 320 | 168 | 152 |
-| 3, 10 and 10¹⁸, each | 128 | 128 | 0 |
+| 3 and 10, each | 128 | 128 | 0 |
+| 10¹⁸ | 320 | 128 | 192 |
 
 At two rows all 160 filtered pairs and eight unrestricted pairs with
 two counts passed. The other pairs admit different representatives or
@@ -3521,7 +3523,8 @@ python3 -m native_adapter verify-reduction-schedules "$before" "$after" --observ
 ```
 
 The first command returns `UNKNOWN` with `schedule_independent_projection`
-covering positions 0 and 2. The second reports `VERIFIED_BOUNDED` and
+covering positions 0 and 2. Its `restricted_proofs.key_rows` entry covers
+all three columns at one row per key. The second reports `VERIFIED_BOUNDED` and
 records the extra limit. The third reports `VERIFIED_BOUNDED_CONDITIONAL`
 with `joint_double_reduction_schedules_v1`.
 
@@ -3539,11 +3542,36 @@ inputs. Forward and reverse checks agreed.
 
 The explicit SMT check proved all 88 at one row and the same 86 at
 two rows. SUM and AVG can depend on rounding order or on the chosen
-representative. Their two value filters return `UNKNOWN` at two rows.
-At 10¹⁸ the structural check declines and the CLI reports `UNSUPPORTED`
-because explicit enumeration exceeds the 4,096-row construction limit. The
+representative. Their two value filters return `UNKNOWN` at both bounds.
+At 10¹⁸ the report retains the 4,096-row construction limit and supplies
+a separate proof with a limit of one row per key. The
 [projection checks](TRUSTED_CORE.md#outputs-independent-of-rounding)
 preserve the distinction between presence, a comparison and the raw bits.
+
+### Replaying Double group bounds
+
+The standalone verifier checked all 488 SQL inputs from `mixed-double`,
+`double-distinct` and `double-presence`. Both directions agreed.
+Each row counts inputs once. The last two columns partition the open
+cases by the **additional** condition under which the full result proves.
+
+| Rows per table | Proved | Unknown | Per-key limit | Table limit |
+|---|---:|---:|---:|---:|
+| 2 | 302 | 186 | 94 | 92 |
+| 10¹⁸ | 262 | 226 | 114 | 112 |
+
+We passed each report's `replay_bounds` back to the standalone command
+with the same plans and observation. All 824 restricted comparisons
+proved with matching capture digests and proof methods. At two rows
+each limit was one. At 10¹⁸ rows the verifier could allow two rows
+for 40 mixed inputs where filters constrain the ordinary reduction
+to a fixed nonzero value. The other 186 needed only a one-row check.
+These limits are sufficient. Some databases outside them can also
+produce identical observations.
+
+As a control we increased each suggested per-key limit at 10¹⁸ by
+one, leaving the other bounds unchanged. All 228 directions returned
+`UNKNOWN` and reproduced the original proof at the smaller limit.
 
 ### Logical Double grouping and DISTINCT
 
@@ -3552,7 +3580,7 @@ and capture through `Logical rewrites II` in generic mode. All 80 SQL
 inputs produced two native snapshots. The standalone verifier checked
 each pair in both directions. Each row below counts SQL inputs.
 
-| Input | Proved at 2, 3 and 10¹⁸ rows | Unknown at 2 rows |
+| Input | Proved at 2, 3 and 10¹⁸ rows | Unknown at 2 and 10¹⁸ rows |
 |---|---:|---:|
 | SELECT DISTINCT or GROUP BY with COUNT(*) | 8 | 0 |
 | COUNT(DISTINCT) | 12 | 0 |
@@ -3564,7 +3592,7 @@ The [proof](TRUSTED_CORE.md#logical-double-grouping-and-distinct)
 checks exact grouping keys and the effect of tied payloads. A positive
 filter sufficed for the extrema. Equality to 2.0 sufficed for every
 reduction. The 32 open pairs allow different orders or representatives
-in the row model. We checked these at two rows only in the main run.
+in the row model. Each now has a [replayable group or table limit](#replaying-double-group-bounds).
 
 The explicit SMT check proved all 160 directions at one row. We also
 ran the 96 structurally proved directions with two explicit rows. SMT

@@ -1,4 +1,4 @@
-"""Propose replayable input limits for integral AVG and sample deviation.
+"""Propose replayable input limits for order-sensitive aggregate results.
 
 The input shape is a search hint. Only a fresh proof of the complete pair
 can establish a restricted result, including for different join trees,
@@ -8,7 +8,7 @@ shared scans, additional aggregates and the original terminal observation.
 from collections import defaultdict
 from dataclasses import replace
 
-from .aggregate_inputs import moment_requirements
+from .aggregate_inputs import direct_group_columns, moment_requirements, stable_double_reduction
 from .analysis import ValidatedPlan
 from .bounds import KeyRowBound, TableRowBounds, table_rows
 from .group_cardinality import trace_group_input
@@ -187,6 +187,53 @@ def first_proof(snapshots, limits, prove):
             if proof is not None:
                 return {kind: proof}
     return None
+
+
+def double_group_proof(before, after, observation, bound, timeout_ms, solver):
+    """Suggest a group cap for a matched Double expansion and prove the original pair again."""
+    from .bundle import _logical_aggregate_pair
+    from .double_reductions import match_double_groups
+
+    _, left, right, _, _ = _logical_aggregate_pair(before, after, observation, bound, stable_avg_union=False)
+    groups = match_double_groups(left, right, bound)
+    if groups is None or not any(g.unstable for g in groups):
+        return None
+
+    # Two equal nonzero contributions allow only one sum. Otherwise
+    # limit each group to one row, including the group with a NULL key.
+    maximum = 2
+    for matched in groups:
+        nodes = matched.direct.snapshot.plan.node_map()
+        source = nodes[matched.group.input]
+        if any(t.output in matched.unstable and not stable_double_reduction(
+                source, t, nodes, distinct=t.distinct, max_rows=2) for t in matched.group.aggregates):
+            maximum = 1
+            break
+
+    direct = groups[0].direct.snapshot
+    location = direct_group_columns(groups[0].group, direct.plan.node_map())
+    if location is None:
+        return None
+    name, fixed = location
+    table = direct.table_map()[name]
+    if table.derived_from or table_rows(bound, table) <= maximum:
+        return None
+    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    columns = table.column_map()
+    keys = tuple(sorted(c for c in fixed if columns[c].type in STRING_TYPES
+                        or integer_bounds(columns[c].type) is not None))
+    if keys:
+        caps = {(k.table, k.columns): k.maximum for k in limits.key_row_bounds}
+        caps[name, keys] = min(maximum, caps.get((name, keys), maximum))
+        candidate = replace(limits, key_row_bounds=tuple(KeyRowBound(t, c, m) for (t, c), m in sorted(caps.items())))
+        kind = "key_rows"
+    else:
+        candidate = replace(limits, caps={**limits.caps, name: maximum})
+        kind = "table_rows"
+    if candidate == limits:
+        return None
+    proof = prove_restricted_pair(before, after, observation, candidate, timeout_ms, solver)
+    return {kind: proof} if proof is not None else None
 
 
 def restricted_proof(before, after, observation, bound, timeout_ms, solver, boundaries):
