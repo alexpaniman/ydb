@@ -829,6 +829,64 @@ command from the repository root.
 PYTHONPATH="$v" python3 -m native_adapter.tests.check_joined_scalars "$work/inline" "$work/stages" --solver "$RBO_Z3"
 ```
 
+### Correlated scalar lookups on a shared table
+
+The [generator](tools/regression_inputs.py) adds 44 queries outside
+the frozen corpus. Compare Initial with `Inline duplicated definitions`.
+The 42 simple cases vary the probe predicate, lookup table, correlation
+keys and use of the scalar. Case 05 reads
+
+```sql
+SELECT s.a FROM `/Root/t1` AS s
+WHERE s.a > 1l AND s.c > (
+    SELECT r.e FROM `/Root/t1` AS r WHERE r.b = s.b AND r.a > 0l
+)
+ORDER BY s.a;
+```
+
+The primary key is `a`. In a failing group at least two rows have
+positive keys. At most one can have key 1, so a probe must read a
+failing group. Case 06 changes the outer cutoff to 2. Two rows with
+keys 1 and 2 and a shared `b` can now produce an unread failure.
+
+| Per direction | Proved | Unknown | Construction limit |
+|---|---:|---:|---:|
+| At 10¹⁸ before the [keyed rule](TRUSTED_CORE.md#unread-groups-in-a-correlated-scalar) | 0 | 12 | 32 |
+| At two or three rows | 32 | 12 | 0 |
+| At four, ten or 10¹⁸ rows | 31 | 13 | 0 |
+
+Cases 43 and 44 join a negative key with a positive key. Each row
+points back to its partner. A failing group requires four rows.
+Case 43 probes every row. Case 44 probes only key 0, so the two
+pairs (−1, 1) and (−2, 2) with the same group key on the negative
+rows can leave the failure unread. The 13 unknowns at 10¹⁸ all
+include examples. They leave the timing of the scalar check open.
+
+Both directions agreed with explicit SMT at two, three and four
+rows. Z3 returned UNSAT on the emitted guard formulas for 05 and
+43 and SAT for 06 and 44. As negative controls, reversing the
+comparison or returning `r.d` in place of `r.e` produced a
+counterexample for every query at three rows. SQLite reproduced
+all 348 differing results across both directions and both proof
+modes at two and three rows. Each probe in those examples had at
+most one match. Case 44 needs three rows to change a result.
+
+From the repository root, capture the inputs once and use the
+standalone binary for subsequent checks. Replace `05` with `44`
+to inspect the four-row example.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite keyed-self-scalars
+"$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \
+  --query-dir "$work/queries" --query-mode generic --native-structure \
+  --rbo-stop-after-stage 'Inline duplicated definitions' --rbo-transformation-prefix-output "$work/stages"
+p="$work/stages/GeneratedKeyed-05.sql"
+"$v/bin/kqp_rbo_verify" --native "$p/native-structure-0.json" "$p/native-structure-1.json" \
+  --observation "$p/native-structure-0.json" --rows 1000000000000000000 --solver "$RBO_Z3"
+```
+
 ### Scalar filters below a sorted limit
 
 For Decorrelation 67, 68 and 69, append `ASC` or `DESC` and `LIMIT 1`,

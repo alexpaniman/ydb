@@ -87,12 +87,16 @@ def prepare(before, after, observation, bound, timeout_ms):
     # A self-join can need several base rows to produce each of the
     # two scalar values. Size the diagnostic for the checked side only.
     from .global_scalar import global_use, unread_bound
+    from .keyed_scalar import unprobed_key_bound
     width = 2
     for snapshot in (before, after):
         if not snapshot.plan.subplans:
-            use = global_use(snapshot, ValidatedPlan(snapshot).schemas)
+            validated = ValidatedPlan(snapshot)
+            use = global_use(snapshot, validated.schemas)
             if use is not None and use.guard is not None:
                 width = max(width, unread_bound(use) or 2)
+            elif (support := unprobed_key_bound(validated)) is not None:
+                width = max(width, support[1])
     width = min(size, width)
     sample = width if isinstance(bound, int) else replace(bound, default=width)
     problem = verify.build_transformation_pair_problem(before, after, sample, timeout_ms,
