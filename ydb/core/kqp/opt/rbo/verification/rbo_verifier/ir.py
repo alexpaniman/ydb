@@ -2482,8 +2482,6 @@ def _infer_expr(
         assert expr.result_type is not None and expr.nullable is not None
         left = infer(expr.args[0], columns, f"{path}.left", bindings)
         right = infer(expr.args[1], columns, f"{path}.right", bindings)
-        if expr.kind == "rem" and expr.result_type not in INTEGER_TYPES:
-            _fail(path, "rem requires a fixed-width integer result")
         temporal = temporal_arithmetic(expr.kind, left.name, right.name)
         if temporal is not None:
             result_type, can_overflow = temporal
@@ -2497,12 +2495,13 @@ def _infer_expr(
         elif decimal.is_type(expr.result_type):
             if left.name != expr.result_type:
                 _fail(path, f"Decimal {expr.kind} left operand must exactly match its result type")
-            right_may_be_integral = expr.kind in {"mul", "div"} and family(right.name) == "int"
+            accepts_integer = expr.kind in {"mul", "div", "rem"}
+            right_may_be_integral = accepts_integer and family(right.name) == "int"
             if right.name != expr.result_type and not right_may_be_integral:
                 _fail(
                     path,
                     f"Decimal {expr.kind} right operand must exactly match its result type"
-                    + (" or be integral" if expr.kind in {"mul", "div"} else ""),
+                    + (" or be integral" if accepts_integer else ""),
                 )
         else:
             if family(expr.result_type) != "int":
@@ -4196,7 +4195,7 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs
         ) and not (
             term.kind == "text_call" and term.fingerprint in {"ParseDate", "ParseTimestamp"}
         ) and not (
-            decimal_arithmetic and term.kind in {"add", "sub", "mul", "div"} and decimal.is_type(term.result_type)
+            decimal_arithmetic and term.kind in {"add", "sub", "mul", "div", "rem"} and decimal.is_type(term.result_type)
         ) and not (
             native_udfs and term.kind == "opaque" and term.fingerprint.startswith(NATIVE_UDF_FINGERPRINT_PREFIX)
         ):
@@ -4767,8 +4766,12 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 variance = trait.function == "stddev_samp"
                 if variance and not binary64_mode:
                     _fail(trait_path, "stddev_samp requires explicit binary64 semantics")
+                # Ordinary COUNT tests presence only. DISTINCT would also
+                # need grouping equality for the floating payload.
+                count_presence = (binary64_mode and trait.function == "count" and not trait.distinct
+                                  and not trait.unwrap and trait.state is None and node.phase != "final")
                 if input_column.type == DOUBLE and not (
-                    (integral_average and node.phase == "final") or variance
+                    (integral_average and node.phase == "final") or variance or count_presence
                 ):
                     _fail(trait_path, "aggregate inputs may not consume Double")
                 if trait.output_type == DOUBLE and not (integral_average or variance):

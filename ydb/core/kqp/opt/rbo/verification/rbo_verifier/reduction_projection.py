@@ -37,7 +37,7 @@ def _pure_consumer(expr: Expr) -> bool:
     while pending:
         term = pending.pop()
         if term.kind not in {"column", "bound", "null", "literal", "if", "if_present", "is_nan_double", "exists"} and not (
-                term.kind in {"add", "sub", "mul", "div"} and term.result_type == DOUBLE):
+                term.kind in {"add", "sub", "mul", "div", "rem"} and term.result_type == DOUBLE):
             return False
         pending.extend(term.args)
     return True

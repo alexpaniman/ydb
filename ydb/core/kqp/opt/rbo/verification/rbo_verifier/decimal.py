@@ -560,6 +560,45 @@ def multiply(
     )
 
 
+def remainder(left: smt.Term, right: smt.Term, result_type: str, right_type: str) -> smt.Term:
+    """MiniKQL DecimalMod works on scaled coefficients, with no rounding."""
+    spec = parse_type(result_type)
+    if spec is None:
+        raise ValueError(f"not a Decimal type: {result_type!r}")
+    if right_type == result_type:
+        divisor = right
+        valid = smt.and_(_normal(left, spec.precision), _normal(right, spec.precision))
+        keep_left = smt.FALSE
+    else:
+        _require_integer_decimal_digits(right_type)
+        # TDecimalRemainder returns the original dividend, including a
+        # special value, before multiplying an oversized integer by 10^s.
+        keep_left = smt.not_(_normal(right, spec.integral_digits))
+        divisor = smt.mul(right, smt.int_value(10**spec.scale))
+        valid = _normal(left, spec.precision)
+
+    nonzero = smt.not_(smt.eq(divisor, smt.ZERO))
+    denominator = smt.ite(nonzero, absolute(divisor), smt.ONE)
+    magnitude = smt.mod_nonnegative_by_positive(absolute(left), denominator)
+    signed = smt.ite(smt.lt(left, smt.ZERO), smt.sub(smt.ZERO, magnitude), magnitude)
+    result = smt.ite(smt.and_(valid, nonzero), signed, smt.int_value(NAN))
+    return smt.ite(keep_left, left, result)
+
+
+def remainder_bound(result_type: str, left: int | None, right: int | None,
+                    integer_divisor: int | None = None) -> int:
+    """Upper bound on a finite remainder. Both bounds are in coefficient units."""
+    spec = parse_type(result_type)
+    if spec is None:
+        raise ValueError(f"not a Decimal type: {result_type!r}")
+    bound = 10**spec.precision - 1 if left is None else left
+    if integer_divisor is not None:
+        right = abs(integer_divisor) * 10**spec.scale
+    # A finite result is strictly smaller in magnitude than its divisor.
+    # Only special or NULL results are possible for a zero divisor.
+    return bound if right is None else min(bound, max(0, right - 1))
+
+
 def divide(
     left: smt.Term,
     right: smt.Term,

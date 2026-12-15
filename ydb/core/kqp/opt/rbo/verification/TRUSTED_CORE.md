@@ -1524,6 +1524,35 @@ takes the sign of the dividend. Thus every present pair satisfies
 The NULL guard hides the substituted result. Both operations are
 deterministic and total as nullable functions.
 
+### Decimal and Double remainder
+
+For `Decimal(p,s)`, the [encoder](rbo_verifier/decimal.py) follows
+[TDecimalRemainder](../../../../../../yql/essentials/public/decimal/yql_decimal.h)
+and [Mod](../../../../../../yql/essentials/public/decimal/yql_decimal.cpp).
+Missing operands propagate NULL. An integer divisor with magnitude at
+least `10^(p-s)` returns the dividend unchanged, even for infinity.
+For smaller integer divisors, multiply by `10^s` to obtain the coefficient.
+A Decimal divisor must already have the result type. After this conversion
+a zero divisor or a nonfinite operand produces Decimal NaN. Otherwise
+take the remainder of the absolute coefficients and restore the sign
+of the dividend. No rounding occurs.
+
+Each finite remainder has magnitude at most that of its dividend and
+strictly below the divisor magnitude in coefficient units. This also
+holds for the integer shortcut because every finite coefficient is
+smaller than `10^p` in magnitude. A known upper bound `D` on a finite
+divisor therefore gives the bound `max(0, D - 1)` on a finite result.
+These bounds constrain only finite contributions to a sum. They cannot
+rule out NaN, infinity or NULL.
+
+For Double, [MiniKQL](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_mod.cpp)
+uses `std::fmod`. The [binary64 kernel](rbo_verifier/floating.py) gives
+it a separate uninterpreted function on the two bit patterns. A proof
+must hold for every deterministic interpretation. A discrepancy that
+depends on picking a particular interpretation remains inconclusive.
+Ordinary `COUNT` of a Double requires only its presence bit. This rule
+excludes DISTINCT, unwrapping and finalization of aggregate state.
+
 ### Date fallback and complete integer constants
 
 Optional Date `Coalesce` with the audited Date-zero fallback uses the same exact

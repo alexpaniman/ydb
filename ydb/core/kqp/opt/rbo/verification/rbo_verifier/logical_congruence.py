@@ -637,6 +637,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 sum_bound_terms[key] = args
                 finite_bounds[key] = decimal_additive_finite_abs_bound(
                     finite_bounds[args[0]], finite_bounds[args[1]], expr.result_type)
+            elif expr.kind == "rem":
+                divisor = conditions.literals.get(args[1])
+                literal = divisor.value if divisor is not None and divisor.result_type in INTEGER_TYPES else None
+                finite_bounds[key] = decimal.remainder_bound(
+                    expr.result_type, finite_bounds.get(args[0]), finite_bounds.get(args[1]), literal)
+                if args[0] in finite_bounds:
+                    sum_bound_terms[key] = (args[0],)
             elif expr.kind in {"mul", "div"}:
                 right = expr.args[1]
                 right_type = input_schema[right.column].type if input_schema is not None and right.kind == "column" else right.result_type

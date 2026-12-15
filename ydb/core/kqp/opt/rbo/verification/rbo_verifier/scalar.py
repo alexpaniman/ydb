@@ -400,6 +400,13 @@ class Encoder:
                 value = getattr(self.binary64, expression.kind)(self._binary64_value(left), self._binary64_value(right))
                 return Value(DOUBLE, operand_is_null, value.bits)
             if decimal.is_type(expression.result_type):
+                if expression.kind == "rem":
+                    result = decimal.remainder(left.value, right.value, expression.result_type, right.type)
+                    literal = right.value.atom if right.type in INTEGER_TYPES and right.value.operation == "int" else None
+                    divisor_bound = right.decimal_finite_abs_bound if right.type == expression.result_type else None
+                    bound = decimal.remainder_bound(expression.result_type, left.decimal_finite_abs_bound,
+                                                    divisor_bound, literal)
+                    return Value(expression.result_type, operand_is_null, result, bound)
                 if expression.kind == "add":
                     value = decimal.add(left.value, right.value, expression.result_type)
                 elif expression.kind == "sub":

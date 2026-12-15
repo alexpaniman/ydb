@@ -2059,7 +2059,7 @@ def _native(kernel, value):
         values = tuple(_float(argument) for argument in arguments)
         return _bits({
             "add": lambda a, b: a + b, "sub": lambda a, b: a - b,
-            "mul": lambda a, b: a * b, "div": _divide,
+            "mul": lambda a, b: a * b, "div": _divide, "fmod": math.fmod,
             "sqrt": lambda a: math.sqrt(a) if a >= 0.0 else math.nan,
         }[operation](*values))
     return _float(visit(value.bits))
@@ -2105,6 +2105,11 @@ class FloatingKernelTest(unittest.TestCase):
         divided = encoder.evaluate(division, {})
         self.assertEqual(divided.is_null, smt.FALSE)  # Floating division by zero is not SQL NULL.
         self.assertEqual(_native(encoder.binary64, floating.Binary64(divided.value)), math.inf)
+        remainder = _arithmetic("rem", "Double", literal(_bits(-5.5)), literal(_bits(3.0)))
+        result = encoder.evaluate(remainder, {})
+        self.assertEqual(_native(encoder.binary64, floating.Binary64(result.value)), -2.5)
+        self.assertEqual(result.is_null, smt.FALSE)
+        self.assertNotEqual(result.value.operation, divided.value.operation)
         cast = Expr("cast_double", args=(_literal("Int64", 2**53 + 1),), result_type="Double", nullable=False)
         self.assertEqual(_native(encoder.binary64, floating.Binary64(encoder.evaluate(cast, {}).value)), float(2**53 + 1))
         for count in (1, 2):

@@ -144,6 +144,10 @@ class Kernel:
     def div(self, left: Binary64, right: Binary64) -> Binary64:
         return self._apply("div", left.bits, right.bits)
 
+    def rem(self, left: Binary64, right: Binary64) -> Binary64:
+        # MiniKQL uses fmod. IEEE remainder and integer mod are different functions.
+        return self._apply("fmod", left.bits, right.bits)
+
     def sqrt(self, value: Binary64) -> Binary64:
         return self._apply("sqrt", value.bits)
 
