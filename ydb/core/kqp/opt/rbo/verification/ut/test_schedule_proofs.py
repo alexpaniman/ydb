@@ -48,6 +48,41 @@ def _problem(script, left, right, *, mode=None, excluded=False):
 
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class ScheduleProofTest(unittest.TestCase):
+    def test_sign_split_matches_magnitude_for_every_binary64_payload(self):
+        script = smt.Script()
+        bits = script.fresh_constant("bits", smt.INT)
+        value = floating.Binary64(bits)
+        magnitude = smt.mod(bits, 1 << 63)
+        signed = smt.ite(smt.lt(bits, smt.int_value(1 << 63)), magnitude, smt.sub(smt.ZERO, magnitude))
+        nan = smt.lt(smt.int_value(0x7FF0000000000000), magnitude)
+        script.assert_term(floating.domain(value))
+        script.assert_obligation(smt.or_(
+            smt.not_(smt.eq(nan, floating.is_nan(value))),
+            smt.not_(smt.eq(signed, floating._order_key(value))),
+        ))
+        result = verify._run_solver(SOLVER, script.render(timeout_ms=5000), 10)
+        self.assertEqual(result.stdout.strip(), "unsat", result.stderr)
+
+    def test_pair_search_cannot_pin_the_schedule_during_replay(self):
+        # With both choices zero, the plans disagree on two non-NULL
+        # samples. The other schedule always admits a common outcome.
+        script = smt.Script()
+        rows = []
+        for i in range(2):
+            bits = script.fresh_constant(f"value{i}", smt.INT)
+            script.assert_global(floating.domain(floating.Binary64(bits)))
+            cell = relation.WitnessCell("Double", smt.FALSE, bits)
+            rows.append(relation.WitnessRow(script.fresh_constant(f"row{i}", smt.BOOL), {"v": cell}))
+        left = _choices(script, (0, 1))
+        right = _choices(script, (0, 1), flip=True)
+        mode = floating.SEMANTIC_MODE
+        mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
+        problem = verify._finish_problem(script, {"t": tuple(rows)}, mismatch, [], semantic_mode=mode)
+        self.assertIsNotNone(verify._double_pair_candidate(problem))
+        result = verify.solve(problem, SOLVER, 2, 5000)
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertIsNone(result.witness)
+
     def compare_exact(self, problem, expected, *, proved):
         canonical = replace(problem, sufficient_proofs=(), preferred_branches=None)
         self.assertEqual(problem.formula(), canonical.formula())

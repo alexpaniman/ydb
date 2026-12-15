@@ -2668,9 +2668,9 @@ class SortingNetworkEncodingTest(unittest.TestCase):
 
     def test_aggregate_visitation_preserves_order_and_complete_binary64_states(self):
         columns = (Column("id", "Int64", False), Column("var", "Double", True), Column("avg", "Double", True))
-        for represented_order in (False, True):
+        for n, represented_order in ((2, False), (3, False), (4, False), (3, True)):
             script = smt.Script()
-            presence = tuple(script.fresh_constant(f"present_{index}", smt.BOOL) for index in range(3))
+            presence = tuple(script.fresh_constant(f"present_{index}", smt.BOOL) for index in range(n))
             rows = tuple(Row(present, {
                 "id": Value("Int64", smt.FALSE, smt.int_value(index)),
                 "var": Value("Double", smt.bool_value(index == 1), smt.int_value(index + 50),
@@ -2686,7 +2686,6 @@ class SortingNetworkEncodingTest(unittest.TestCase):
                     relation=replace(source.outcomes[0].relation, sequence=True, ordinals=ordinals), choices=choices,
                 ),))
             outcome = relation.visitation_family(source, script, "visit").outcomes[0]
-            self.assertEqual(len(outcome.choices), 3)
             if represented_order:
                 self.assertEqual(outcome.choices, source.outcomes[0].choices)
             self.assertTrue(outcome.relation.present_prefix)
@@ -2697,14 +2696,25 @@ class SortingNetworkEncodingTest(unittest.TestCase):
                 terms = (row.values["id"].value, var.is_null, var.value, *floating.state_terms(var.binary64_state),
                          avg.is_null, avg.value, *floating.state_terms(avg.binary64_state))
                 return tuple(_ground(term, constants, script) for term in terms)
-            for mask in product((False, True), repeat=3):
-                for priorities in permutations(range(3)):
-                    constants = {term.atom: present for term, present in zip(presence, mask)}
-                    constants.update((choice.term.atom, priority) for choice, priority in zip(outcome.choices, priorities))
+            for mask in product((False, True), repeat=n):
+                inputs = {term.atom: present for term, present in zip(presence, mask)}
+                actual = set()
+                assignments = (permutations(range(n)) if represented_order else
+                               product(*(range(choice.bound) for choice in outcome.choices)))
+                for assignment in assignments:
+                    constants = dict(inputs)
+                    constants.update((choice.term.atom, x) for choice, x in zip(outcome.choices, assignment, strict=True))
                     self.assertTrue(_ground(outcome.enabled, constants, script))
-                    actual = tuple(record(row, constants) for row in outcome.relation.rows if _ground(row.present, constants, script))
-                    expected = tuple(record(rows[index], constants) for index in sorted(range(3), key=priorities.__getitem__) if mask[index])
-                    self.assertEqual(actual, expected, (represented_order, mask, priorities))
+                    presence_out = tuple(_ground(row.present, constants, script) for row in outcome.relation.rows)
+                    self.assertEqual(presence_out, tuple(sorted(mask, reverse=True)))
+                    observed = tuple(record(row, constants) for row in outcome.relation.rows[:sum(mask)])
+                    if represented_order:
+                        expected = tuple(record(rows[i], constants)
+                                         for i in sorted(range(n), key=assignment.__getitem__) if mask[i])
+                        self.assertEqual(observed, expected)
+                    actual.add(observed)
+                present = [record(row, inputs) for row, keep in zip(rows, mask) if keep]
+                self.assertEqual(actual, set(permutations(present)), (n, represented_order, mask))
             fixed = single(replace(source.outcomes[0].relation, sequence=True, ordinals=None))
             self.assertIs(relation.visitation_family(fixed, script, "fixed"), fixed)
             for cap in ("MAX_SORT_NETWORK_COMPARATORS", "MAX_SORT_NETWORK_PAYLOAD_CELLS"):

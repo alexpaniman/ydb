@@ -117,6 +117,19 @@ class DoubleSplitTest(unittest.TestCase):
         self.assertEqual(answer.stdout.strip(), "sat")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_distinct_sum_and_average_replay_different_results(self):
+        direct, split = split_distinct_pair(True, source_type="Double", argument_type="Double", distinct="avg")
+        first, other = direct.plan.node_map()["group"].aggregates
+        wrong = _change(direct, "group", aggregates=(replace(first, function="sum", state=None), other))
+        problem = build_transformation_pair_problem(wrong, split, 2, observation_snapshot=direct, explicit_rows=True)
+        result = solve(problem, SOLVER, 2, 10000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+        self.assertEqual(result.witness_method, "binary64_ground_replay")
+        a, b = result.witness["t"]
+        self.assertEqual(a["k"], b["k"])
+        self.assertEqual({a["x"]["bits"], b["x"]["bits"]}, {"0000000000000000", "3ff0000000000000"})
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_padded_average_and_sum_match_empty_and_singleton_groups(self):
         for grouped, average in product((False, True), repeat=2):
             a, b = split_distinct_pair(grouped, average=average, source_type="Double",

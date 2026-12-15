@@ -1365,6 +1365,27 @@ def _single_double_candidate(problem: Problem) -> smt.Term | None:
     return smt.and_(*constraints) if constraints else None
 
 
+def _double_pair_candidate(problem: Problem) -> smt.Term | None:
+    """Try duplicate or unequal contributions whose sums and means are sampled."""
+    if len(problem.witness) != 1:
+        return None
+    rows, = problem.witness.values()
+    if len(rows) < 2 or not any(c.type == "Double" for c in rows[0].cells.values()):
+        return None
+    # 1+1 exposes lost multiplicity. For 1+0 both the sum and the
+    # mean (1/2) are covered by replay_facts. Integer keys may differ.
+    hints = [smt.not_(r.present) for r in rows[2:]]
+    for index, row in enumerate(rows[:2]):
+        hints.append(row.present)
+        for cell in row.cells.values():
+            if cell.type != "Double" and family(cell.type) != "int":
+                continue
+            hints.append(smt.not_(cell.is_null))
+            one = smt.eq(cell.value, floating.ONE.bits if cell.type == "Double" else smt.ONE)
+            hints.append(one if index == 0 else smt.or_(one, smt.eq(cell.value, smt.ZERO)))
+    return smt.and_(*hints)
+
+
 def _repeated_numeric_candidate(problem: Problem) -> smt.Term | None:
     """Try equal numeric values within a group, allowing one varying integer key field."""
     hints = []
@@ -1436,6 +1457,16 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
             candidate = find_input(MismatchBranch("literal_input", smt.and_(search.predicate, hint)))
             if candidate.status == "sat":
                 yield candidate, smt.TRUE
+        if binary64 and (pair := _double_pair_candidate(problem)) is not None:
+            facts = floating.replay_facts(problem.binary64_primitives)
+            # Try one simple schedule for discovery only. Zero selects
+            # the unswapped visit, a single flush epoch and left folds.
+            # All guards still apply and replay frees every choice.
+            choices = problem.script.quantified_choice_dependencies((search.predicate,))
+            probe = smt.and_(search.predicate, facts, pair, *(smt.eq(c, smt.ZERO) for c in choices))
+            candidate = find_input(MismatchBranch("double_pair_input", probe))
+            if candidate.status == "sat":
+                yield candidate, facts
         # MIN and MAX can disagree on signed-zero or NaN payloads while
         # sharing a possible outcome. Prefer small finite inputs for pure
         # bit comparisons before looking for an arbitrary mismatch.

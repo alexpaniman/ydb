@@ -213,8 +213,8 @@ local choices for the emptiness tests and leaves both schedules free
 for the agreement test. Double inputs retain their 64 bits. Arithmetic
 functions, routing and visit orders can change from the candidate model.
 
-If that replay fails to confirm a difference, `binary64_ground_replay`
-can check the same condition with a [finite set of arithmetic facts](rbo_verifier/floating.py).
+The `binary64_ground_replay` method checks the same condition with a
+[finite set of arithmetic facts](rbo_verifier/floating.py).
 The functions come from the encoder that built the pair or result bundle.
 For example, the allowed interpretations of division and remainder must
 now satisfy `2.0 / 2.0 = 1.0` and `2.0 % 2.0 = +0.0`. That suffices to
@@ -233,15 +233,23 @@ distinguish two filters that compare these results with zero.
 * With a Uint64 conversion and division, a short search first tries at most
   one row per table containing a Double, with each Double set to +0 or 1.
   This can expose a changed AVG argument before exploring addition orders.
-  Only disjointness on the full problem can certify a witness. The general
-  search tries positive sample values for Double and integer inputs.
+  Only disjointness on the full problem can certify a witness.
+* For one table with a Double field, the [search](rbo_verifier/verify.py)
+  also tries two rows. The first uses 1 and the second can repeat it or
+  use +0. The sample facts cover the sums and means of both pairs.
+  The solver first tries setting the free schedule choices to zero.
+  This still requires a satisfiable mismatch and all original guards.
+  A failed guess settles nothing. Replay keeps only the decoded inputs
+  and primitive facts. An [overlap test](ut/test_schedule_proofs.py)
+  shows why it has to release the schedule choices.
+* The general search tries positive sample values for Double and integer inputs.
   With division and square root it also tries two rows with
   matching integer fields except for a possible key. If the ordinary
   positive sample is unsatisfiable, it includes zero, then drops
   the hint if needed. The agreement check retains only the decoded
   database, parameters and table facts.
   When the problem needs only bit comparisons, the search can also try
-  positive finite Double samples first. This avoids starting with a pair
+  positive finite Double samples. This avoids starting with a pair
   of signed zeros whose possible extreme payloads overlap.
   Any other function value, schedule or route remains free. A shared
   outcome, disabled execution language or reachable exclusion prevents
@@ -1687,6 +1695,24 @@ This admission asserts neither actual encoded bytes nor an ordering between
 encoded values. Cross-type identity remains abstract, including String versus
 Utf8; counterexamples involving unconstrained bytes require runtime replay.
 
+### Unordered aggregate inputs
+
+The [row evaluator](rbo_verifier/relation.py) materializes one visit
+for reductions that share a row order. For an unordered input with two
+through four slots, a small sorting network moves present rows to the
+front. Each comparator may swap two present rows. The same choice moves
+every field, NULL flag and partial state. No choice can duplicate or
+remove a row.
+
+To see why all orders are possible, give the present rows ranks in the
+desired order. At each comparator choose the swap that would sort those
+ranks. With presence as the primary key, this produces exactly that
+order followed by absent slots. [Tests](ut/test_sort.py) enumerate all
+presence masks and switch settings for each size and compare the results
+with all permutations of the present records, including AVG and variance
+states. Larger inputs use an explicit permutation rank per slot. Ordered
+inputs retain their represented order.
+
 ### Logical AVG of Double
 
 The [adapter](native_adapter/lower.py) preserves a stored or computed
@@ -1769,6 +1795,13 @@ observations. Ordinary SQL equality rejects every NaN. Both signs of
 zero compare equal. [MiniKQL aggregate equality](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_equals.cpp)
 also groups all NaNs together. Comparison of two returned values observes
 every non-NULL payload bit, including the sign of a zero.
+
+For an unsigned payload `b` in the positive sign half, the numerical
+ordering key is `b`. In the negative half it is `2^63 - b`. This reverses
+the magnitude order and maps either zero to zero. A payload past infinity
+within its own sign half is NaN. A [solver check](ut/test_schedule_proofs.py)
+compares both tests against extracting the magnitude with a remainder
+for all 64-bit patterns.
 
 The [row evaluator](rbo_verifier/relation.py) emits one row per group.
 NULLs form one class. The first matching slot establishes group presence.
