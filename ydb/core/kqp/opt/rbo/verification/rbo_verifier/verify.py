@@ -1350,6 +1350,21 @@ def _small_numeric_candidate(problem: Problem, *, include_zero: bool) -> smt.Ter
                     *(small(c) for c in problem.parameters.values()))
 
 
+def _single_double_candidate(problem: Problem) -> smt.Term | None:
+    """Try one contribution before a change of addition order can mask a changed argument."""
+    constraints = []
+    for rows in problem.witness.values():
+        if not rows:
+            continue
+        columns = [cell for cell in rows[0].cells.values() if cell.type == "Double"]
+        if not columns:
+            continue
+        constraints.extend(smt.not_(row.present) for row in rows[1:])
+        for cell in columns:
+            constraints.append(smt.or_(smt.eq(cell.value, floating.ZERO.bits), smt.eq(cell.value, floating.ONE.bits)))
+    return smt.and_(*constraints) if constraints else None
+
+
 def _repeated_integer_candidate(problem: Problem) -> smt.Term | None:
     """Try duplicate quantities within a group, allowing one varying key field."""
     hints = []
@@ -1367,7 +1382,7 @@ def _repeated_integer_candidate(problem: Problem) -> smt.Term | None:
     return smt.or_(*hints) if hints else None
 
 
-def _replay_witness(problem, solver, requested, budget):
+def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
     """Prove that a concrete input distinguishes all admissible executions.
 
     An abstract model only suggests the input. Leave every admissible
@@ -1407,6 +1422,13 @@ def _replay_witness(problem, solver, requested, budget):
         return _query_obligation(replace(problem, semantic_mismatch=probe), solver, inputs, budget, probe)
 
     def candidates():
+        if ground_hint is not None:
+            facts = floating.replay_facts(problem.binary64_primitives)
+            probe = MismatchBranch("single_double_input", smt.and_(search.predicate, facts, ground_hint))
+            candidate = find_input(probe)
+            if candidate.status == "sat":
+                yield candidate, facts
+            return
         hint = _literal_text_candidate(problem)
         if hint is not None:
             candidate = find_input(MismatchBranch("literal_input", smt.and_(search.predicate, hint)))
@@ -1649,6 +1671,19 @@ def query_solver(
         # The certificate has discharged the mismatch. Any independent domain
         # obligations have already been checked above.
         return SolverQuery("unsat", {})
+
+    # A single contributing row can expose a changed AVG argument before
+    # the solver explores permutations and merge trees. Only a successful
+    # disjointness replay at the full requested bound can settle the pair.
+    if (requested and problem.can_check_disjointness and not isinstance(problem.witness, _ProvenInputs)
+            and {"div", "from_Uint64"} <= dict(problem.binary64_primitives).keys()):
+        hint = _single_double_candidate(problem)
+        remaining = budget.remaining_ms()
+        allowance = 2000 if remaining is None else min(2000, remaining // 3)
+        if hint is not None and allowance:
+            witness = _replay_witness(problem, solver, requested, _SolverBudget.start(allowance), ground_hint=hint)
+            if witness is not None:
+                return witness
 
     # Keep both the optional search and model extraction inside a short
     # deadline. Even a solver that ignores its SMT timeout cannot consume

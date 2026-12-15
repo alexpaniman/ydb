@@ -220,7 +220,8 @@ For example, the allowed interpretations of division and remainder must
 now satisfy `2.0 / 2.0 = 1.0` and `2.0 % 2.0 = +0.0`. That suffices to
 distinguish two filters that compare these results with zero.
 
-* The table covers +0, 1, 2 and 4. Every integer conversion, addition,
+* The table covers +0, 1, 2 and 4 for integer conversion and also 0.5
+  for arithmetic on Double inputs. Every sampled conversion, addition,
   subtraction, product, quotient and remainder with a finite result is
   exact. Nonzero divisors are powers of two. Finite square root inputs
   are +0, 1 and 4. Cancellation gives +0 under round-to-nearest.
@@ -229,8 +230,12 @@ distinguish two filters that compare these results with zero.
   The square root of the zero-over-zero result must likewise be NaN.
   This is the finish step for a single non-NULL sample.
   The [runtime assumptions](contracts/EXTERNAL_ASSUMPTIONS.md) apply.
-* The search first tries positive sample values for Double and integer
-  inputs. With division and square root it also tries two rows with
+* With a Uint64 conversion and division, a short search first tries at most
+  one row per table containing a Double, with each Double set to +0 or 1.
+  This can expose a changed AVG argument before exploring addition orders.
+  Only disjointness on the full problem can certify a witness. The general
+  search tries positive sample values for Double and integer inputs.
+  With division and square root it also tries two rows with
   matching integer fields except for a possible key. If the ordinary
   positive sample is unsatisfiable, it includes zero, then drops
   the hint if needed. The agreement check retains only the decoded
@@ -445,7 +450,9 @@ missing slots. Use `--explicit-rows` to compare the original sort programs.
 One common [existence check](rbo_verifier/outcomes.py) needs no solver.
 For a free permutation of `n` input slots, the guard requires distinct
 integer ranks, each between zero and `n - 1`. Giving slot `i` rank `i`
-satisfies every clause. The checker compares the complete enabled
+satisfies every rank clause. Other independent bounded choices, such as
+which adjacent partial sums to merge, admit zero. The checker verifies
+that all choice symbols are distinct and compares the complete enabled
 predicate to this formula, including the bounds from the choice audit.
 It uses this shortcut only for a plain existence question with at least
 three choices. A producer order, an input-dependent guard or a requirement
@@ -1676,6 +1683,35 @@ embedded zero bytes, arbitrary String bytes, and multibyte UTF-8 values.
 This admission asserts neither actual encoded bytes nor an ordering between
 encoded values. Cross-type identity remains abstract, including String versus
 Utf8; counterexamples involving unconstrained bytes require runtime replay.
+
+### Logical AVG of Double
+
+The [adapter](native_adapter/lower.py) preserves a stored or computed
+Double argument. The `binary64_average_v1` descriptor requires Double
+input and sum, Uint64 count and the input's exact nullability. It applies
+only to ordinary logical AVG. DISTINCT on floating inputs and physical
+state transport require separate rules. Integer range bounds never apply
+to these payloads.
+
+The [row evaluator](rbo_verifier/relation.py) uses one visitation for
+the whole group operation. Each [average](rbo_verifier/aggregate.py)
+starts from the same list of slots. A nonmember or NULL contributes
+an absent state. Combining an absent state with a present one copies
+the present payload exactly, preserving a lone negative zero. Two
+present states call the shared binary64 addition primitive in operand
+order. The final division uses the converted count of present inputs.
+A global empty group and an all-NULL group return NULL.
+
+At each step with `n` states left, the schedule chooses one of `n - 1`
+adjacent pairs to combine. Every ordered binary tree has adjacent sibling
+leaves. Collapsing such a pair and repeating constructs the whole tree.
+Skipping absent states restricts that same tree to each group and
+argument. The model includes sequential updates and partial sums without
+assuming associative addition. Independent executions may disagree.
+A [projection proof](rbo_verifier/projection_congruence.py) can instead
+match the visits and tree choices of the same operator over unchanged
+inputs. [Tests](ut/test_double_average.py) compare every schedule and
+NULL mask through five slots with direct tree evaluation.
 
 ### Required and nullable integer AVG
 

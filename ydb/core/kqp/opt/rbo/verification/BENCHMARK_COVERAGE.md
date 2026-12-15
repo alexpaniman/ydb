@@ -3401,6 +3401,26 @@ on all three fields and 432 gave the higher value on all three.
 These counts describe the enumerated trees. They give no probabilities
 or evidence that a specific executable plan admits each tree.
 
+### Logical averages of stored and computed Doubles
+
+Generate `double-averages` and capture through `Logical rewrites II` in
+generic mode. There are 72 queries over required and nullable Doubles,
+with and without filtering and grouping. Each averages `v`, `v + 1.0`
+or `v * 0.5`, alone or with COUNT or sample deviation.
+
+* All 144 directed comparisons proved by projection congruence at 2, 3
+  and 10¹⁸ rows. With `--explicit-rows`, all 144 proved at one row.
+* Pairing the 24 queries over unmodified fields with their two arithmetic
+  variants made 96 directed negative controls. All 96 gave replayed
+  counterexamples at each of 1, 2 and 3 rows. A single contributing 1
+  gives means of 1, 2 and 0.5 respectively.
+* A separate new-RBO execution with optimizer fallback disabled checked
+  eight groups including all NULL, mixed NULL and a lone negative zero.
+  The empty input produced one row with three NULL averages and count 0.
+
+These are generated checks of the [Double model](TRUSTED_CORE.md#logical-avg-of-double).
+They do not change the frozen benchmark totals.
+
 ### DISTINCT sample deviation
 
 Generate the `distinct-deviations` suite and capture through `Expand aggregation`

@@ -384,6 +384,11 @@ INTEGRAL_DOUBLE_AVERAGE_STATE = AverageStateType(
 )
 
 
+def binary64_average_state(nullable: bool) -> AverageStateType:
+    """A Double input has no integer range or two-value exactness guarantee."""
+    return AverageStateType(DOUBLE, "Uint64", nullable, "binary64_average_v1", DOUBLE)
+
+
 @dataclass(frozen=True, slots=True)
 class VarianceStateType:
     """Literal Welford physical tuple; its count is Double, not Uint64."""
@@ -406,6 +411,11 @@ class AggregateTrait:
     distinct: bool
     unwrap: bool
     state: AverageStateType | VarianceStateType | None = None
+
+    @property
+    def binary64_average(self) -> bool:
+        return (self.function == "avg" and isinstance(self.state, AverageStateType)
+                and self.state.kind == "binary64_average_v1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -749,6 +759,12 @@ def _scalar_type(value: Any, path: str) -> str:
 
 def _parse_average_state(value: Any, path: str) -> AverageStateType:
     state = _object(value, path)
+    if state.get("kind") == "binary64_average_v1":
+        _keys(state, {"kind", "source_type", "sum_type", "count_type", "nullable"}, path)
+        expected = binary64_average_state(_bool(state["nullable"], f"{path}.nullable"))
+        if any(state[key] != getattr(expected, key) for key in state):
+            _fail(path, "Double avg requires Double input and sum with a Uint64 count")
+        return expected
     if "kind" not in state:
         _keys(state, {"sum_type", "count_type", "nullable"}, path)
         return AverageStateType(
@@ -4763,6 +4779,12 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 if input_column is None:
                     _fail(trait_path, f"input column {trait.input!r} is not available")
                 integral_average = _is_integral_double_average(trait)
+                double_average = trait.binary64_average
+                if double_average and (
+                    not binary64_mode or snapshot.stage_graph is not None or node.phase != "undefined"
+                    or trait.unwrap or trait.distinct or node.distinct_all
+                ):
+                    _fail(trait_path, "Double avg requires ordinary logical aggregation in binary64 mode")
                 variance = trait.function == "stddev_samp"
                 if variance and not binary64_mode:
                     _fail(trait_path, "stddev_samp requires explicit binary64 semantics")
@@ -4771,10 +4793,10 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 count_presence = (binary64_mode and trait.function == "count" and not trait.distinct
                                   and not trait.unwrap and trait.state is None and node.phase != "final")
                 if input_column.type == DOUBLE and not (
-                    (integral_average and node.phase == "final") or variance or count_presence
+                    (integral_average and node.phase == "final") or double_average or variance or count_presence
                 ):
                     _fail(trait_path, "aggregate inputs may not consume Double")
-                if trait.output_type == DOUBLE and not (integral_average or variance):
+                if trait.output_type == DOUBLE and not (integral_average or double_average or variance):
                     _fail(trait_path, "aggregates may not produce Double")
                 if input_column.type == VOID and (
                     node.distinct_all
@@ -4926,7 +4948,13 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     if trait.output_type != DOUBLE or trait.output_nullable != expected_nullable:
                         _fail(trait_path, "stddev_samp output must be Double with exact input/phase nullability")
                 elif trait.function == "avg":
-                    if integral_average:
+                    if double_average:
+                        if (input_column.type != DOUBLE or type(trait.state.nullable) is not bool
+                                or trait.state != binary64_average_state(input_column.nullable)):
+                            _fail(trait_path, "Double avg state must match its Double input and nullability")
+                        if trait.output_type != DOUBLE or trait.output_nullable != (input_column.nullable or not node.keys):
+                            _fail(trait_path, "Double avg output must match its input and group nullability")
+                    elif integral_average:
                         _validate_integral_double_average(
                             node,
                             trait,

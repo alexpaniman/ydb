@@ -11,6 +11,14 @@ shared by every trait, and intermediate hash-combine flushes split that visitati
 into shared epochs. Final hash aggregation retains one state per group even when
 spilling. Extra orders/flushes conservatively enlarge possible executions.
 
+For [logical AVG of Double](../TRUSTED_CORE.md#logical-avg-of-double),
+the model assumes the YQL sum and count update and merge operations. A
+common ordered tree combines the visited rows, skipping NULLs separately
+for each argument. The first present value initializes a sum directly.
+Each subsequent binary addition rounds to Double. Finalization divides
+by the count converted to Double. There is no assumption of associativity,
+commutativity, or a particular NaN payload.
+
 The row obligation requires **every enabled left/right schedule pair to agree**
 (and both execution languages to be nonempty). Thus UNSAT proves the bounded
 claim provided the runtime primitives instantiate the shared functions. SAT

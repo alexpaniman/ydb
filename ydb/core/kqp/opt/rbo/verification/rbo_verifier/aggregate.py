@@ -66,7 +66,9 @@ def variance_value(
         else:
             if value.binary64_state is not None or value.average_metadata is not None:
                 raise RelationError("stddev_samp raw input cannot contain physical aggregate state")
-            item = kernel.from_bits(value.value) if value.type == "Double" else kernel.from_integer(value.value, value.type)
+            # Raw payloads already have their domain at the input boundary.
+            # Selecting them by visit order cannot introduce a new bit pattern.
+            item = floating.Binary64(value.value) if value.type == "Double" else kernel.from_integer(value.value, value.type)
             incoming = kernel.variance_init(item)
             updated = incoming if seen == smt.FALSE else kernel.variance_update(state, item)
         state = select(guard, select(seen, updated, incoming), state)
@@ -114,6 +116,53 @@ def count(guards: tuple[smt.Term, ...]) -> Value:
     # Each explicit slot adds at most one. Even the largest admitted row
     # list fits in Uint64, so this sum already equals the modular count.
     return Value("Uint64", smt.FALSE, smt.add(*(smt.ite(guard, smt.ONE, smt.ZERO) for guard in guards)))
+
+
+def binary64_average_value(
+    trait: AggregateTrait,
+    values: tuple[Value, ...],
+    guards: tuple[smt.Term, ...],
+    kernel: floating.Kernel,
+    merges: tuple[smt.Term, ...],
+) -> Value:
+    """Reduce adjacent partial sums in the chosen order, skipping absent leaves.
+
+    Every ordered binary tree can be reduced by repeatedly picking two adjacent
+    siblings. The last merge has no choice. A missing subtree is an identity,
+    so a first contribution retains its bits, including negative zero.
+    """
+    if len(merges) != max(0, len(values) - 2) or len(values) != len(guards):
+        raise AssertionError("Double avg requires one complete merge schedule")
+    if any(v.type != "Double" or v.binary64_state is not None or v.average_metadata is not None for v in values):
+        raise RelationError("Double avg requires raw Double inputs")
+    if not values:
+        return Value("Double", smt.TRUE, smt.ZERO)
+
+    def select(condition, left, right):
+        return tuple(smt.ite(condition, a, b) for a, b in zip(left, right))
+
+    def combine(left, right):
+        a, x = left
+        b, y = right
+        total = kernel.add(floating.Binary64(x), floating.Binary64(y)).bits
+        return smt.or_(a, b), smt.ite(a, smt.ite(b, total, x), y)
+
+    # As in the Welford fold, no quantified domain assertion is needed for
+    # the output of a permutation of already admitted Double payloads.
+    states = [(guard, value.value) for guard, value in zip(guards, values)]
+    for choice in merges:
+        # Before the pair keep the left slot. After it shift the right
+        # slot down by one. Only the chosen index combines both slots.
+        reduced = []
+        for i, (left, right) in enumerate(zip(states, states[1:])):
+            index = smt.int_value(i)
+            other = select(smt.lt(index, choice), left, right)
+            reduced.append(select(smt.eq(choice, index), combine(left, right), other))
+        states = reduced
+    seen, bits = states[0] if len(states) == 1 else combine(*states)
+    denominator = kernel.from_integer(count(guards).value, "Uint64")
+    mean = kernel.div(floating.Binary64(bits), denominator)
+    return Value("Double", smt.not_(seen) if trait.output_nullable else smt.FALSE, mean.bits)
 
 
 def reduce(
@@ -172,6 +221,8 @@ def reduce(
         assert trait.state is not None
         if trait.state.kind == "integral_double_v1":
             return integral_average_value(trait, phase, values, guards, integral_average)
+        if trait.state.kind != "decimal":
+            raise RelationError("Double avg needs a shared floating visitation and merge schedule")
         return decimal_average_value(trait, phase, values, guards)
     raise AssertionError(f"unsupported aggregate function {trait.function!r}")
 
