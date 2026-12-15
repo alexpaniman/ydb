@@ -39,25 +39,31 @@ def _boolean_call(name, args):
     return Scalar(expression, "Bool", any(arg.nullable for arg in args))
 
 
+NULL_SAFE_EQUALITY = ("IsNotDistinctFrom", "IsDistinctFrom")
+EQUALITY_CALLS = ("==", "!=", *NULL_SAFE_EQUALITY)
+COMPARISON_CALLS = (*EQUALITY_CALLS, "<", "<=", ">", ">=")
+
+
 def _comparison(name, args):
-    equality = name in {"==", "!=", "IsNotDistinctFrom"}
+    equality = name in EQUALITY_CALLS
+    null_safe = name in NULL_SAFE_EQUALITY
     compatible = equality_comparison_compatible if equality else ordering_comparison_compatible
     require(len(args) == 2, "comparison needs two operands")
     if any(arg.type == "Double" for arg in args):
-        require(name != "IsNotDistinctFrom" and all(arg.type == "Double" or arg.type in INTEGER_TYPES for arg in args),
+        require(not null_safe and all(arg.type == "Double" or arg.type in INTEGER_TYPES for arg in args),
                 "unsupported binary64 comparison operands")
         args = [numeric_cast("Convert", arg, ("Double", arg.nullable)) for arg in args]
     else:
         require(compatible(args[0].type, args[1].type), "unsupported comparison operands")
     expression = {"kind": "eq" if equality else {"<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}[name],
                   "left": args[0].expression, "right": args[1].expression}
-    if name == "IsNotDistinctFrom":
+    if null_safe:
         require(args[0].type == args[1].type or not any(is_decimal_type(arg.type) for arg in args),
                 "null-safe Decimal equality requires the same type")
-        return Scalar({**expression, "null_safe": True}, "Bool", False)
-    if name == "!=":
+        expression["null_safe"] = True
+    if name in {"!=", "IsDistinctFrom"}:
         expression = {"kind": "not", "arg": expression}
-    return Scalar(expression, "Bool", any(arg.nullable for arg in args))
+    return Scalar(expression, "Bool", not null_safe and any(arg.nullable for arg in args))
 
 
 def _exists(name, args):
@@ -375,7 +381,7 @@ def bool_xor(name, args):
 
 DEFAULT_SCALAR_HANDLERS = {
     **{name: _boolean_call for name in ("And", "Or", "Not")},
-    **{name: _comparison for name in ("==", "!=", "<", "<=", ">", ">=", "IsNotDistinctFrom")},
+    **{name: _comparison for name in COMPARISON_CALLS},
     **{name: _arithmetic for name in ("+", "-", "*", "/", "DecimalMul", "DecimalDiv")},
     "StablePickle": _stable_pickle,
     "StartsWith": _starts_with,

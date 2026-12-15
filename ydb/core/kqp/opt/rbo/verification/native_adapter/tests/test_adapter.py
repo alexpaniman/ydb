@@ -1107,6 +1107,15 @@ class AdapterTest(unittest.TestCase):
             with self.assertRaises(AdapterError):
                 lower(f.raw)
 
+    def test_null_safe_comparisons_reject_unmodeled_type_pairs(self):
+        from native_adapter.scalars import Scalar
+
+        for name in ("IsDistinctFrom", "IsNotDistinctFrom"):
+            for types in (("Double", "Double"), ("Decimal(9,3)", "Decimal(10,2)")):
+                args = [Scalar({"kind": "column", "column": str(i)}, t, True) for i, t in enumerate(types)]
+                with self.assertRaises(AdapterError):
+                    DEFAULT_SCALAR_HANDLERS[name](name, args)
+
     def test_abs_retains_the_exact_decimal_signature(self):
         from native_adapter.scalars import Scalar
 
@@ -1749,6 +1758,34 @@ def solve_pair(before, after):
 class SolverTest(unittest.TestCase):
     def verdict(self, before, after):
         return solve_pair(before, after).status
+
+    def test_is_distinct_from_is_a_total_comparison(self):
+        def filtered(name, lhs, rhs, *, nullable=False, negate=False):
+            f = Fixture(nullable=True)
+            annotation = data_type("Bool", nullable)
+
+            def condition(row):
+                result = f.call(name, [f.member(row, lhs), f.member(row, rhs)], annotation)
+                f.expressions[-1]["unordered_children"] = True
+                return f.call("Not", [result], annotation) if negate else result
+
+            f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(condition, annotation)
+            return f.raw
+
+        distinct = filtered("IsDistinctFrom", "0", "1")
+        inverse = filtered("IsNotDistinctFrom", "1", "0", negate=True)
+        self.assertEqual(self.verdict(distinct, inverse), "VERIFIED_BOUNDED")
+        # Two NULLs compare equal. Exactly one NULL makes DISTINCT true,
+        # whereas ordinary inequality returns UNKNOWN and rejects the row.
+        self.assertEqual(self.verdict(filtered("IsDistinctFrom", "1", "1"),
+                                      filtered("!=", "0", "0")), "VERIFIED_BOUNDED")
+        result = solve_pair(distinct, filtered("!=", "0", "1", nullable=True))
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertTrue(any(row["x"] is None for row in result.witness["T"]))
+        with self.assertRaisesRegex(AdapterError, "annotation"):
+            lower(filtered("IsDistinctFrom", "0", "1", nullable=True))
+        with self.assertRaisesRegex(AdapterError, "unsafe scalar metadata"):
+            lower(filtered("<", "0", "1", nullable=True))
 
     def test_terminal_observation_keeps_direction_selection_and_endpoint_checks(self):
         original = Fixture(nullable=True)

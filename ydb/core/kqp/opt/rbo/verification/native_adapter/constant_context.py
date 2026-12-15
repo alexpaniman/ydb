@@ -6,6 +6,7 @@ from rbo_verifier.scalar import Encoder
 
 from .archive import load_archive, unhex
 from .lower import Lowerer
+from .scalars import COMPARISON_CALLS
 from . import reannotation
 
 
@@ -13,7 +14,7 @@ from . import reannotation
 # descriptor, UDF configuration, quoted program or member name is not a site
 # where comparing the result of evaluating two data expressions is sufficient.
 _VALUE_CALLS = {
-    "And", "Or", "Not", "If", "Coalesce", "Exists", "Just", "==", "!=", "IsNotDistinctFrom", "<", "<=", ">", ">=",
+    "And", "Or", "Not", "If", "Coalesce", "Exists", "Just", *COMPARISON_CALLS,
     "+", "-", "*", "/", "DecimalAdd", "DecimalSub", "DecimalMul", "DecimalDiv",
 }
 _CONSTANT_CALLS = _VALUE_CALLS | {
