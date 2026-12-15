@@ -27,6 +27,8 @@ _INFINITY = 0x7FF0000000000000
 SEMANTIC_MODE = "binary64_uf_universal_v1"
 REPLAY_INTEGERS = (0, 1, 2, 4)
 REPLAY_OPERANDS = (*REPLAY_INTEGERS, 0.5)
+REPLAY_FRACTIONS = (-1.5, -0.5, 0.5, 1.5)
+ROUNDING_RESULTS = {"floor": (-2, -1, 0, 1), "ceil": (-1, -0.0, 1, 2), "trunc": (-1, -0.0, 0, 1)}
 Primitives = tuple[tuple[str, smt.Function], ...]
 
 
@@ -63,6 +65,26 @@ def is_nan(value: Binary64) -> smt.Term:
                    smt.lt(smt.int_value(_SIGN + _INFINITY), value.bits))
 
 
+def absolute(value: Binary64) -> Binary64:
+    """Clear just the sign bit, preserving all NaN payload bits."""
+    sign = smt.int_value(_SIGN)
+    return Binary64(smt.ite(smt.lt(value.bits, sign), value.bits, smt.sub(value.bits, sign)))
+
+
+def negate(value: Binary64) -> Binary64:
+    """Toggle the sign bit even for zero, infinity and NaN."""
+    sign = smt.int_value(_SIGN)
+    return Binary64(smt.ite(smt.lt(value.bits, sign), smt.add(value.bits, sign), smt.sub(value.bits, sign)))
+
+
+def is_infinite(value: Binary64) -> smt.Term:
+    return smt.eq(absolute(value).bits, smt.int_value(_INFINITY))
+
+
+def is_finite(value: Binary64) -> smt.Term:
+    return smt.lt(absolute(value).bits, smt.int_value(_INFINITY))
+
+
 def exact_bits(value: int | float) -> smt.Term:
     """Encode an exactly representable replay constant as unsigned bits."""
     return smt.int_value(struct.unpack(">Q", struct.pack(">d", value))[0])
@@ -71,8 +93,8 @@ def exact_bits(value: int | float) -> smt.Term:
 def replay_facts(primitives: Primitives) -> smt.Term:
     """Only for disjointness replay. Never assume these facts in a proof.
 
-    Start from positive zero and small powers of two. Every finite result
-    below is exact, with positive zero for cancellation and fmod. The one
+    Use exactly representable operands and results, with positive zero for
+    cancellation and fmod. Rounding retains the sign of zero. The one
     composed call preserves the NaN classification without fixing its bits.
     """
     facts = []
@@ -83,6 +105,11 @@ def replay_facts(primitives: Primitives) -> smt.Term:
         elif name == "sqrt":
             for x in (0, 1, 2):
                 facts.append(smt.eq(function(exact_bits(x * x)), exact_bits(x)))
+        elif name in ROUNDING_RESULTS:
+            for x, result in zip(REPLAY_FRACTIONS, ROUNDING_RESULTS[name]):
+                facts.append(smt.eq(function(exact_bits(x)), exact_bits(result)))
+            for x in (-0.0, *REPLAY_INTEGERS):
+                facts.append(smt.eq(function(exact_bits(x)), exact_bits(x)))
         elif name in {"add", "sub", "mul", "div", "fmod"}:
             for x in REPLAY_OPERANDS:
                 for y in REPLAY_OPERANDS:
@@ -238,6 +265,12 @@ class Kernel:
 
     def sqrt(self, value: Binary64) -> Binary64:
         return self._apply("sqrt", value.bits)
+
+    def round_to_integer(self, operation: str, value: Binary64) -> Binary64:
+        """Keep each total rounding function distinct, including on exceptional inputs."""
+        if operation not in ROUNDING_RESULTS:
+            raise smt.SmtError("unknown binary64 rounding operation")
+        return self._apply(operation, value.bits)
 
     @staticmethod
     def variance_init(value: Binary64) -> VarianceState:

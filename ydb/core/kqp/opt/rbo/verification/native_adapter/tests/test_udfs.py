@@ -294,6 +294,28 @@ class UdfTest(unittest.TestCase):
                 read["storage_type"] = storage
                 self.assertEqual(fixtures.SolverTest.verdict(self, f.raw, f.raw), verdict)
 
+    def test_math_automap_contracts_and_signed_zero(self):
+        for name, result, argument, expected in (
+            ("Abs", "Double", "-3.5", "3.5"), ("Floor", "Double", "-1.5", None),
+            ("Trunc", "Double", "-1.5", None), ("Ceil", "Double", "1.5", None),
+            ("IsInf", "Bool", "-0.0", "false"), ("IsFinite", "Bool", "-0.0", "true"),
+        ):
+            f = fixtures.Fixture()
+            u = Calls(f)
+            def application(_):
+                return u.apply("Math." + name, ("Double",), result, [u.literal("Double", argument)])
+            with self.subTest(name=name):
+                if expected is None:
+                    # The proof allows every implementation. Only witness
+                    # replay fixes a few rounded outputs to their real values.
+                    self.assert_filter(f, application, application)
+                else:
+                    self.assert_filter(f, application, lambda _: u.literal(result, expected))
+                flag = next(n for n in f.expressions if n["content_hex"] == fixtures.hx("strict"))
+                flag["content_hex"] = fixtures.hx("unexpected-setting")
+                with self.assertRaisesRegex(AdapterError, "settings differ"):
+                    lower(f.raw)
+
     def test_math_nan(self):
         f = fixtures.Fixture()
         u = Calls(f)

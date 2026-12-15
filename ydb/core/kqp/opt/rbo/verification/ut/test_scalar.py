@@ -1875,6 +1875,63 @@ class StringScalarTest(unittest.TestCase):
         self.assertEqual(Encoder.is_true(result), smt.FALSE)
 
 
+class Binary64ScalarTest(unittest.TestCase):
+    def setUp(self):
+        self.encoder = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)
+
+    def test_numeric_and_null_safe_equality_leave_result_identity_unchanged(self):
+        nan = 0x7FF8000000000001
+        negative = 1 << 63
+        for a, b, ordinary, grouped in (
+            (0, negative, True, True), (nan, nan, False, True), (nan, nan + negative + 1, False, True),
+            (nan, 0, False, False), (None, 0, None, False), (None, None, None, True),
+        ):
+            row = {key: Value("Double", smt.bool_value(bits is None), smt.int_value(bits or 0))
+                   for key, bits in (("x", a), ("y", b))}
+            columns = {key: Column(key, "Double", True) for key in row}
+            for safe, expected in ((False, ordinary), (True, grouped)):
+                expr = Expr("eq", args=tuple(Expr("column", column=c) for c in row), null_safe=safe)
+                self.assertEqual(_infer_expr(expr, columns, "eq", binary64_mode=True).nullable, not safe)
+                value = self.encoder.evaluate(expr, row)
+                self.assertEqual(value.is_null, smt.bool_value(expected is None))
+                if expected is not None:
+                    self.assertEqual(value.value, smt.bool_value(expected))
+            self.assertEqual(self.encoder.not_distinct(row["x"], row["y"]), smt.bool_value(a == b))
+
+    def test_finite_in_uses_numeric_equality_and_rejects_nonliteral_sets(self):
+        columns = {"x": Column("x", "Double", True), "y": Column("y", "Double", False)}
+        def membership(item):
+            return Expr("in", args=(Expr("column", column="x"), item))
+        expr = membership(_literal("Double", 0))
+        self.assertTrue(_infer_expr(expr, columns, "in", binary64_mode=True).nullable)
+        for payload, expected in ((1 << 63, True), (0x7FF8000000000000, False), (None, None)):
+            row = {"x": Value("Double", smt.bool_value(payload is None), smt.int_value(payload or 0))}
+            value = self.encoder.evaluate(expr, row)
+            self.assertEqual(value.is_null, smt.bool_value(expected is None))
+            if expected is not None:
+                self.assertEqual(value.value, smt.bool_value(expected))
+        for item in (Expr("column", column="y"), _literal("Double", 0xFFF0000000000000),
+                     _literal("Double", 0x7FF8000000000000)):
+            with self.assertRaisesRegex(SnapshotError, "finite Double literals"):
+                _infer_expr(membership(item), columns, "in", binary64_mode=True)
+
+    def test_double_unary_requires_explicit_mode_and_preserves_nulls(self):
+        columns = {"x": Column("x", "Double", True)}
+        arg = Expr("column", column="x")
+        for name in ("abs", "negate", "floor", "ceil", "trunc", "sqrt", "is_nan", "is_inf", "is_finite"):
+            result = "Bool" if name.startswith("is_") else "Double"
+            for nullable, mode in ((True, False), (False, True), (True, True)):
+                expr = Expr(name + "_double", args=(arg,), result_type=result, nullable=nullable)
+                if not (nullable and mode):
+                    with self.assertRaises(SnapshotError):
+                        _infer_expr(expr, columns, name, binary64_mode=mode)
+                    continue
+                _infer_expr(expr, columns, name, binary64_mode=True)
+                value = self.encoder.evaluate(expr, {"x": Value("Double", smt.TRUE, smt.ZERO)})
+                self.assertEqual((value.type, value.is_null), (result, smt.TRUE))
+        self.assertEqual(set(dict(self.encoder.binary64.primitives)), {"floor", "ceil", "trunc", "sqrt"})
+
+
 class PassiveDoubleScalarTest(unittest.TestCase):
     @staticmethod
     def _expression(fingerprint, columns=("a", "b", "c")):

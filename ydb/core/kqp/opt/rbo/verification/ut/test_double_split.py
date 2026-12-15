@@ -114,7 +114,9 @@ class DoubleSplitTest(unittest.TestCase):
         one = Expr("literal", result_type="Double", value=floating.exact_bits(1.).atom, nullable=False)
         inverse = Expr("div", (one, x), result_type="Double", nullable=True)
         tests = [(Expr(op, (x, one)), True) for op in ("eq", "lt", "lte", "gt", "gte")]
-        tests.extend([(Expr("is_nan_double", (x,), result_type="Bool", nullable=True), True),
+        tests.extend((Expr(name, (x,), result_type="Bool", nullable=True), True)
+                     for name in ("is_nan_double", "is_inf_double", "is_finite_double"))
+        tests.extend([(Expr("eq", (x, one), null_safe=True), True),
                       (Expr("gt", (inverse, one)), False), (Expr("eq", (x, inverse)), False)])
         for op in ("min", "max"):
             pair = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double", distinct=op)

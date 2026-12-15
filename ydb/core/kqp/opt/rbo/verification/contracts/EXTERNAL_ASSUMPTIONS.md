@@ -2,9 +2,10 @@
 
 In the row model, `semantic_mode: "binary64_uf_universal_v1"` selects
 a sufficient proof across independent schedules. Every Double is an
-unsigned IEEE-754 payload. Classification, ordinary comparison and aggregate
-ordering are bit-defined; casts/arithmetic/sqrt are shared deterministic primitive
-functions, with no assumed associativity or other algebraic laws. Welford state
+unsigned IEEE-754 payload. Sign operations, classification, ordinary and
+null-safe comparison and aggregate ordering are bit-defined.
+Casts, arithmetic, square root, floor, ceiling and truncation use separate
+shared deterministic functions with no assumed algebraic laws. Welford state
 initialization, update, merge and finalization are expanded operation by operation
 in `floating.py`. Ordinary traits in one aggregate arm share a visitation.
 Intermediate hash-combine flushes split that visitation into shared epochs.
@@ -58,7 +59,9 @@ and [fmod](../../../../../../../yql/essentials/minikql/invoke_builtins/mkql_buil
 The [sample deviation finish](../../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
 applies `Math.Sqrt` to the quotient. A square root of the NaN from
 `+0 / +0` remains NaN. All finite results in the sample are exact.
-No NaN payload is fixed.
+No NaN payload is fixed. For the [Math UDFs](../../../../../../../yql/essentials/udfs/common/math/math_udf.cpp)
+replay uses floor toward negative infinity, ceiling toward positive
+infinity and truncation toward zero, preserving the sign of a zero result.
 Bounded equivalence proofs and `disjoint_outcomes` witnesses continue to
 allow every shared deterministic implementation.
 

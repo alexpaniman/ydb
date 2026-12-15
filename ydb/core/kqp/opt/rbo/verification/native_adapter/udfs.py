@@ -4,10 +4,10 @@ from calendar import monthrange
 from datetime import date, timedelta
 import re
 
-from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
+from rbo_verifier.ir import DOUBLE_TESTS, NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import MAX_DATE, MICROS_PER_UNIT
 from .archive import require, unhex
-from .contracts import REVIEWED, total_call
+from .contracts import DOUBLE_FUNCTIONS, REVIEWED, total_call
 from .scalars import Scalar, DEFAULT_SCALAR_HANDLERS
 
 
@@ -266,10 +266,11 @@ class UdfCalls:
             src, = self.application(split, "DateTime2.Split", ("Timestamp",), TM, user=("Timestamp",), blocks=True)
             arg = operand(src)
             return Scalar({"kind": "utc_year", "arg": arg.expression, "type": "Uint16", "nullable": False}, "Uint16", False)
-        require(name in {"Math.IsNaN", "Math.Sqrt"}, f"unsupported scalar Udf {name!r}")
-        result = "Bool" if name == "Math.IsNaN" else "Double"
+        require(name in DOUBLE_FUNCTIONS, f"unsupported scalar Udf {name!r}")
+        kind = DOUBLE_FUNCTIONS[name]
+        result = "Bool" if kind in DOUBLE_TESTS else "Double"
         src, = self.application(node_id, name, ("Double",), result)
-        return Scalar({"kind": "is_nan_double" if result == "Bool" else "sqrt_double", "arg": operand(src).expression,
+        return Scalar({"kind": kind, "arg": operand(src).expression,
                        "type": result, "nullable": False}, result, False)
 
     def calendar_operands(self, source, handler, missing=None):

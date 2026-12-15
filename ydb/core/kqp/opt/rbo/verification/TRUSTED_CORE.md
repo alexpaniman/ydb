@@ -150,6 +150,30 @@ factored status predicates with directly enumerated successful tuples
 and errors under symbolic guards. The [SMT tests](ut/test_smt.py)
 check that the formula through `check-sat` stays byte-identical.
 
+### Binary64 scalar expressions
+
+The [scalar encoder](rbo_verifier/scalar.py) keeps NULL separate from the
+64-bit payload. In binary64 mode, unary minus toggles the sign bit and
+absolute value clears it. Comparing the magnitude with the encoding of
+positive infinity distinguishes finite values, infinities and NaNs.
+These operations preserve the NULL flag.
+
+| Comparison | +0 and −0 | Two different NaN payloads | Two NULLs |
+|---|---|---|---|
+| Ordinary SQL equality | true | false | NULL |
+| `IS NOT DISTINCT FROM` and grouping | true | true | true |
+| Same observed result | false | false | true |
+
+Static `IN` uses ordinary equality. The admitted Double set contains only
+finite, present literals, so a hash lookup using aggregate equality agrees
+even for a NaN probe. Neither comparison justifies substituting one Double
+payload for another. For example, a division can expose the sign of a zero.
+
+Floor, ceiling, truncation and square root each use a distinct deterministic
+function on payloads. An equivalence proof has to work for every possible
+interpretation. Only [witness replay](#checking-a-witness-with-abstract-functions)
+can use the sampled values below.
+
 ### Checking a witness with abstract functions
 
 A satisfying abstract mismatch gives a candidate input. The
@@ -239,6 +263,9 @@ distinguish two filters that compare these results with zero.
   subtraction, product, quotient and remainder with a finite result is
   exact. Nonzero divisors are powers of two. Finite square root inputs
   are +0, 1 and 4. Cancellation gives +0 under round-to-nearest.
+* Floor, ceiling and truncation preserve both zeros, 1, 2 and 4. The
+  fractional samples ±0.5 and ±1.5 distinguish all three functions.
+  At −0.5, floor returns −1 while ceiling and truncation return −0.
 * A positive dividend divided by +0 yields positive infinity. Zero over
   zero and remainder by zero require NaN without selecting its bits.
   The square root of the zero-over-zero result must likewise be NaN.
@@ -2822,8 +2849,8 @@ preserves presence. The checker conservatively requires fewer than
 2⁶⁴ inputs for either AVG or sample deviation here.
 
 The minimum and maximum each belong to a fixed aggregate class. A tie
-can change the zero sign or NaN bits. Ordinary equality, inequalities
-and IsNaN on a direct operand have the same truth value throughout the
+can change the zero sign or NaN bits. Ordinary and null-safe equality,
+inequalities and classification tests on a direct operand have the same truth value throughout the
 class. Aliases retain this property. An expression such as `1.0 / x`
 can observe the sign, so this exception stops at a computed operand.
 A value test on an unstable SUM or AVG still blocks a projection through

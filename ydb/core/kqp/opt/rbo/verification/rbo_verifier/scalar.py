@@ -7,7 +7,7 @@ from typing import Mapping, TypeAlias
 
 from . import decimal, floating, smt, stable_pickle, text_facts
 from .arithmetic_proof import ArithmeticProof
-from .ir import NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS, Expr, ValueType
+from .ir import DOUBLE_UNARY, NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS, Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
 from .types import (
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, OPAQUE_INPUT_TYPES, VOID,
@@ -350,15 +350,7 @@ class Encoder:
                 self._evaluate(item, row, bindings, relational_values)
                 for item in expression.args[1:]
             )
-            comparisons = tuple(
-                Value(
-                    BOOL,
-                    smt.or_(lookup.is_null, item.is_null),
-                    smt.eq(lookup.value, item.value),
-                )
-                for item in items
-            )
-            return self._or(comparisons)
+            return self._or(tuple(self.equal(lookup, item) for item in items))
 
         if expression.kind in {"eq", "lt", "lte", "gt", "gte"}:
             left = self._evaluate(
@@ -472,16 +464,28 @@ class Encoder:
                 _wrap_integer(raw, expression.result_type),
             )
 
-        if expression.kind in {"cast_double", "sqrt_double", "is_nan_double"}:
+        if expression.kind == "cast_double" or expression.kind in DOUBLE_UNARY:
             if self.binary64 is None:
                 raise smt.SmtError("floating scalar requires explicit binary64 semantic mode")
             argument = self._evaluate(expression.args[0], row, bindings, relational_values)
             if expression.kind == "cast_double":
                 value = self.binary64.from_integer(argument.value, argument.type)
-            elif expression.kind == "sqrt_double":
-                value = self.binary64.sqrt(self._binary64_value(argument))
             else:
-                return Value(BOOL, argument.is_null, floating.is_nan(self._binary64_value(argument)))
+                number = self._binary64_value(argument)
+                if expression.kind == "is_nan_double":
+                    return Value(BOOL, argument.is_null, floating.is_nan(number))
+                if expression.kind == "is_inf_double":
+                    return Value(BOOL, argument.is_null, floating.is_infinite(number))
+                if expression.kind == "is_finite_double":
+                    return Value(BOOL, argument.is_null, floating.is_finite(number))
+                if expression.kind == "negate_double":
+                    value = floating.negate(number)
+                elif expression.kind == "abs_double":
+                    value = floating.absolute(number)
+                elif expression.kind == "sqrt_double":
+                    value = self.binary64.sqrt(number)
+                else:
+                    value = self.binary64.round_to_integer(expression.kind.removesuffix("_double"), number)
             return Value(DOUBLE, argument.is_null, value.bits)
 
         if expression.kind == "integer_abs":
@@ -999,7 +1003,7 @@ class Encoder:
     ) -> Value:
         if self.binary64 is not None and DOUBLE in {left.type, right.type}:
             if null_safe:
-                raise smt.SmtError("null-safe binary64 scalar comparison is not admitted")
+                return Value(BOOL, smt.FALSE, self.same_group(left, right))
             lhs, rhs = self._binary64_value(left), self._binary64_value(right)
             equal = floating.equal(lhs, rhs)
             if kind == "eq":
