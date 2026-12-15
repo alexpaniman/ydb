@@ -3456,6 +3456,21 @@ in this run. The new code decided all 376.
 | Original plans with a structural proof | 336 | 3.91 s | 1.20 s |
 | Deliberately changed plans | 40 | 7.05 s | 1.03 s |
 
+A subsequent comparison against `962e6bbfc38` included all 304 open
+directions. The [witness check](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
+can rule out disjoint witnesses before trying more candidate inputs.
+Both versions gave the same verdict on all 680 comparisons. We ran each
+pair on the same CPU, alternating which version ran first across 32
+workers. The two-row explicit model used Z3 4.16.0 with a ten-second
+solver budget. Times include loading and lowering the captures,
+construction and solving, excluding Python startup.
+
+| Verdict | Directions | Previous mean | New mean |
+|---|---:|---:|---:|
+| Unknown | 304 | 8.89 s | 1.07 s |
+| Bounded proof | 336 | 1.04 s | 1.04 s |
+| Confirmed counterexample | 40 | 0.92 s | 0.93 s |
+
 To reproduce a grouped pair with two DISTINCT averages, run the following
 from the verification directory with `z3` set to the solver path. Each
 argument is filtered to one nonzero value. The last command runs offline
