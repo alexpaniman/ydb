@@ -19,7 +19,8 @@ from .ir import (
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import (
-    _plain_projection, blocking_filter, comparison_input, comparison_probe, result_source, unordered_inputs,
+    _plain_projection, blocking_filter, comparison_input, comparison_probe, preserves_filter_demand, result_source,
+    unordered_inputs,
 )
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
 from .subquery_rules import bag_consumer, copy_column, fresh_names, subquery_form
@@ -317,7 +318,7 @@ def guarded_keyed_scalar(left, right, bound, originals, exclusions):
     of site, any error is exactly a count above one at a probe. No timing
     assumption is needed. The solver must still check the exclusions.
     """
-    if any(s.semantic_mode or s.stage_graph or not _has_only_blocking_limits(s) for s in originals):
+    if any(s.semantic_mode or s.stage_graph or not preserves_filter_demand(s) for s in originals):
         return False
     sites = {b.scalar_guard_side: b for b in exclusions}
     if not sites or len(sites) != len(exclusions) or not sites.keys() <= {"before", "after"}:

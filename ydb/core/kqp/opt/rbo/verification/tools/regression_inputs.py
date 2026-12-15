@@ -383,6 +383,21 @@ def text_size_cases():
                    f"WHERE a.id = b.id AND ({cond}) ORDER BY k LIMIT 5;")
 
 
+def nullable_scalar_cases():
+    """Vary whether a nonempty scalar invocation requires a present operand."""
+    for predicate, required in (
+        ("t2.b = t1.e", True),
+        ("t2.b = t1.b AND t1.e IS NOT NULL", True),
+        ("t2.e IS NOT DISTINCT FROM t1.e", False),
+        ("t2.b = t1.b", False),
+    ):
+        for body in ("", " GROUP BY t2.c", " ORDER BY t2.c"):
+            for page in ("", " ORDER BY t1.a", " ORDER BY t1.a LIMIT 1", " ORDER BY t1.a LIMIT 1 OFFSET 1"):
+                query = ("SELECT t1.a FROM `/Root/t1` AS t1\n"
+                         f"WHERE t1.e > (SELECT t2.c FROM `/Root/t2` AS t2 WHERE {predicate}{body}){page};")
+                yield query, required
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -402,6 +417,11 @@ def prepare(directory, suite="subqueries"):
             raise ValueError(f"no SQL fixtures for {suite}")
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if suite == "nullable-scalars":
+        add("GeneratedNullable", None, (sql for sql, _ in nullable_scalar_cases()))
+        return finish([f"CREATE TABLE `/Root/{table}` (a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, "
+                       "e Int64, PRIMARY KEY (a)) WITH (STORE=COLUMN);" for table in ("t1", "t2")])
 
     if suite == "text-sizes":
         add("GeneratedBytes", None, text_size_cases())
@@ -624,7 +644,7 @@ if __name__ == "__main__":
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
-                                            "repeated-triples", "decimal-averages"),
+                                            "repeated-triples", "decimal-averages", "nullable-scalars"),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)
