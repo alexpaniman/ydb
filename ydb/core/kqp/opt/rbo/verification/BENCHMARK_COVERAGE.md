@@ -2931,7 +2931,7 @@ It proves the listed columns as a tuple with the original row multiplicities,
 ordering and limits. It uses the original row bound and needs no matching
 schedule premise. The full results remain open.
 
-At 10¹⁸ rows per table this covers 14 of the 27 open rewrites and eight
+At 10¹⁸ rows per table this covers 15 of the 27 open rewrites and nine
 of the 17 open whole logical results. Each row below gives the number
 of proved positions **per comparison**, including the whole result.
 
@@ -2945,14 +2945,22 @@ of proved positions **per comparison**, including the whole result.
 | Q27 | 2 | 6 / 7 | First average |
 | Q35 | 4 | 15 / 18 | Three averages |
 | Q77 | 3 | 2 / 5 | Three monetary totals |
+| Q85 | 1 | 1 / 4 | Three averages used to break ties on reason |
+
+Q85 orders by reason first. The [leading key proof](TRUSTED_CORE.md#outputs-independent-of-rounding)
+establishes the complete sequence of reasons returned by `LIMIT 100`.
+It gives the only changes to the 13,302 prior reports. Four filter
+pushdown reports at 3, 10, 10⁶ and 10¹⁸ rows gained this projection, as
+did the whole logical result at 10¹⁸. All five verdicts remain `UNKNOWN`.
+All 2,011 verifier tests and 61 inspector tests passed with Z3 4.16.0.
 
 At two rows Q17 has the same six proved positions. Across the five
-rewrite bounds and the two whole-result bounds, 50 reports had a
+rewrite bounds and the two whole-result bounds, 55 reports had a
 projection. The [replay](native_adapter/tests/check_reduction_projections.py)
 selected those positions on the original plans and observation. All
-100 comparisons in both directions proved. Adding any one omitted
-position left all 288 attempts open. Inserting a false filter below
-the numeric groups on one side blocked all 100 projected proofs.
+110 comparisons in both directions proved. Adding any one omitted
+position left all 318 attempts open. Inserting a false filter below
+the numeric groups on one side blocked all 110 projected proofs.
 These controls test the proof boundary. They do not establish that
 the mutated plans produce different results.
 

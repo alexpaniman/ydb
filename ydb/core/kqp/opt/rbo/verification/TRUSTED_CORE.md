@@ -2359,13 +2359,24 @@ can become a set of matching keys. The correlated comparison requires
 every remaining group to be insensitive to order.
 
 Only total consumers may disappear. A filter that needs a hidden
-number or unavailable NULL flag, an eager unwrap, or a lost sort key
-blocks the proof.
-Revalidate each reduced
-plan and prove bag equality on the **joint tuple** of surviving
+number or unavailable NULL flag, or an eager unwrap, blocks the proof.
+Revalidate each reduced plan and prove bag equality on the **joint tuple** of surviving
 positions, retaining duplicate rows and rechecking the stability of
 every retained number without coupling scans. A common visible order and slice
 then give the same possible projected sequences, including peer choices.
+
+If a later sort key may round differently, the [terminal check](rbo_verifier/terminal_order.py)
+can still compare a leading sequence of exact keys. Match positions,
+directions and NULL placement from the first sort key up to the first
+disagreement or hidden field. Require the same slice on both sides.
+Each distinct key tuple occupies a contiguous interval whose length is
+its multiplicity in the proved bag. Intersecting that interval with the
+slice fixes the number of copies returned, even at a cut through a tie.
+Later keys can only permute rows within one interval. The projection
+therefore stops at the first key the bag proof cannot retain. No payload
+or subsequent key can be inferred from this argument. Rank comparisons
+with a separate arithmetic obligation cannot be discarded.
+
 The original columns and positions are in `schedule_independent_projection`.
 The ordinary verifier requires all positions to survive before issuing
 a full proof. The [tests](native_adapter/tests/test_group_csv.py) cover

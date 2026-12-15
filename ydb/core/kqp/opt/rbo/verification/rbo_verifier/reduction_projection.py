@@ -3,6 +3,7 @@
 Remove only total reductions and their pure scalar consumers. A retained
 filter or sort must still see every field it reads. Reprove the joint bag
 of all surviving output positions, including multiplicity and errors.
+Only leading sort keys may be observed when discarding a tie-breaker.
 """
 
 from dataclasses import dataclass, replace
@@ -18,6 +19,7 @@ from .ir import (
 )
 from .logical_congruence import moment_summary, proven_observation
 from .subquery_rules import repeatable_lookup_group
+from .terminal_order import common_leading_keys
 from .types import DOUBLE
 
 
@@ -212,6 +214,11 @@ def _erase(side: ValidatedPlan, bound: RowBound) -> _Projection | None:
     return _Projection(replace(plan, nodes=tuple(nodes.values())), visible, has_reductions)
 
 
+def _has_reduction(sides):
+    return any(integral_average_input(t) or integral_deviation_input(t) or decimal_reduction(t)
+               for s in sides for n in s.snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates)
+
+
 def independent_projection(sides: tuple[ValidatedPlan, ValidatedPlan], bound: RowBound,
                            order: tuple[tuple[int, bool, bool], ...], *, require_all: bool) -> list[int] | None:
     """Indices in the original result, or None if the projected proof fails.
@@ -219,8 +226,7 @@ def independent_projection(sides: tuple[ValidatedPlan, ValidatedPlan], bound: Ro
     The caller validates the original output contract, removes a common
     terminal sort and slice, and supplies its visible sort positions.
     """
-    if not any(integral_average_input(t) or integral_deviation_input(t) or decimal_reduction(t)
-               for s in sides for n in s.snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates):
+    if not _has_reduction(sides):
         return None
     left, right = (_erase(s, bound) for s in sides)
     if left is None or right is None or not (left.has_reductions or right.has_reductions):
@@ -257,3 +263,35 @@ def independent_projection(sides: tuple[ValidatedPlan, ValidatedPlan], bound: Ro
         if correlated_bag_observation(a, b, bound) == "bag" or correlated_bag_observation(b, a, bound) == "bag":
             return indices
     return None
+
+
+def leading_key_projection(sides: tuple[ValidatedPlan, ValidatedPlan], bound: RowBound,
+                           *, require_all: bool) -> list[int] | None:
+    """Prove the sorted key sequence even when a later key depends on rounding.
+
+    A bag of leading keys fixes their sorted sequence. Every row tied on
+    that prefix contributes the same projected tuple, including where a
+    LIMIT or OFFSET cuts a tie. Never retain a payload or skip over a key.
+    """
+    if not _has_reduction(sides):
+        return None
+    prefix = common_leading_keys(sides)
+    if prefix is None:
+        return None
+    bags, keys = prefix
+    width = len(sides[0].snapshot.plan.output)
+    if require_all and len(set(keys)) != width:
+        return None
+    proven = independent_projection(bags, bound, (), require_all=require_all)
+    if not proven:
+        return None
+    if require_all:
+        # All output positions occur before the first unobserved sort key.
+        return proven if len(proven) == width else None
+    available = set(proven)
+    visible = set()
+    for position in keys:
+        if position not in available:
+            break
+        visible.add(position)
+    return sorted(visible) or None

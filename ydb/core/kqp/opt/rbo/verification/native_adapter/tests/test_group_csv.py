@@ -791,6 +791,84 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                 report = self.check("verify-reduction-schedules", *self.args, "--rows", "7")
                 self.assertNotIn("schedule_independent_projection", report)
 
+    def test_rounding_in_a_tie_breaker_preserves_only_the_leading_keys(self):
+        from rbo_verifier.bundle import logical_reduction_projection
+        from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
+        from rbo_verifier.verify import build_transformation_pair_problem
+
+        key = SortOrder("k", True, True)
+        mean = SortOrder("mean", True, True, BINARY64_ORDER_COMPARISON)
+        count = AggregateTrait("v", "count", "n", "Uint64", False, False, False)
+
+        def form(side, order, output=("n", "k", "mean"), limit=1):
+            *prefix, group, sort = side.plan.nodes
+            # Two groups can tie on k but have different means and counts.
+            group = replace(group, keys=("k", "v"), aggregates=(*group.aggregates, count))
+            sort = replace(sort, order=order, limit=replace(sort.limit, value=limit))
+            return replace(side, plan=replace(side.plan, nodes=(*prefix, group, sort), output=output))
+
+        def proof(a, b):
+            return build_transformation_pair_problem(a, b, 7, observation_snapshot=a, structural_only=True)
+
+        for a, b in ((self.before, self.after), (self.after, self.before)):
+            left = form(a, (key, mean))
+            right = form(b, (key, replace(mean, ascending=False)))
+            projection = logical_reduction_projection(left, right, left, 7)
+            self.assertEqual(projection["positions"], [1])
+            self.assertEqual(projection["observation_kind"], "sequence")
+            self.assertIsNone(proof(left, right))
+            # Replay on the original sort with the suffix hidden from output.
+            projected = [replace(s, plan=replace(s.plan, output=("k",))) for s in (left, right)]
+            self.assertEqual(proof(*projected).proof_method, "logical_reduction_projection")
+            for other in (form(b, (mean, key)), form(b, (replace(key, ascending=False), mean)),
+                          form(b, (replace(key, nulls_first=False), mean)), form(b, (key, mean), limit=2)):
+                self.assertIsNone(logical_reduction_projection(left, other, left, 7))
+
+    def test_leading_keys_preserve_the_slice_and_cannot_skip_a_hidden_key(self):
+        from rbo_verifier.bundle import logical_reduction_projection
+        from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, Limit
+
+        key = SortOrder("k", True, True)
+        value = SortOrder("v", False, False)
+        mean = SortOrder("mean", True, True, BINARY64_ORDER_COMPARISON)
+
+        def form(side, order, skip=1, having=False):
+            *prefix, group, sort = side.plan.nodes
+            nodes = [*prefix, replace(group, keys=("k", "v"))]
+            if having:
+                nodes.append(Filter("h", "g", Expr("is_nan_double", (col("mean"),), result_type="Bool", nullable=True)))
+            nodes.append(replace(sort, input=nodes[-1].id, order=order, limit=None))
+            nodes.append(Limit("take", sort.id, sort.limit, replace(sort.limit, value=skip), "undefined"))
+            return replace(side, plan=Plan(tuple(nodes), "take", ("v", "mean", "k"), ()))
+
+        left = form(self.before, (key, value, mean))
+        right = form(self.after, (key, value, mean))
+        self.assertEqual(logical_reduction_projection(left, right, left, 7)["positions"], [0, 2])
+        changed = form(self.after, (key, mean, value))
+        self.assertEqual(logical_reduction_projection(left, changed, left, 7)["positions"], [2])
+        for options in (dict(skip=0), dict(having=True)):
+            other = form(self.after, (key, value, mean), **options)
+            self.assertIsNone(logical_reduction_projection(left, other, left, 7))
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
+    def test_reversing_a_hidden_tie_breaker_matches_explicit_smt_on_the_leading_key(self):
+        from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
+        from rbo_verifier.verify import build_transformation_pair_problem, solve
+
+        def form(side, ascending):
+            *prefix, group, sort = side.plan.nodes
+            group = replace(group, keys=("k", "v"), aggregates=group.aggregates[:1])
+            order = (*sort.order, SortOrder("mean", ascending, True, BINARY64_ORDER_COMPARISON))
+            sort = replace(sort, order=order, limit=replace(sort.limit, value=1))
+            return replace(side, plan=replace(side.plan, nodes=(*prefix, group, sort), output=("k",)))
+
+        left, right = form(self.before, True), form(self.after, False)
+        bound = TableRowBounds(2, {"items": 1})
+        proof = build_transformation_pair_problem(left, right, bound, observation_snapshot=left, structural_only=True)
+        self.assertEqual(proof.proof_method, "logical_reduction_projection")
+        problem = build_transformation_pair_problem(left, right, bound, 5000, observation_snapshot=left, explicit_rows=True)
+        self.assertEqual(solve(problem, os.environ["RBO_Z3"], bound, 5000).status, "VERIFIED_BOUNDED")
+
     def test_only_a_complete_projection_can_settle_the_original_pair(self):
         from rbo_verifier.verify import build_transformation_pair_problem
 

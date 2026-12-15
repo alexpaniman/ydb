@@ -1566,6 +1566,13 @@ an average. The nine averages, sample deviations and
 coefficients of variation still need it. Always check the top-level
 verdict for the complete result.
 
+TPC-DS Q85 orders by `reason` and then by three averages. Even at 10¹⁸
+rows per table the verifier proves position `[0]`, including the exact
+sequence of reasons in the first 100 rows. Rounding can affect which row
+with a given reason wins a tie. The other fields therefore stay open.
+Q22 orders by the uncertain average first, so this check cannot establish
+which product names reach its result.
+
 The verifier checks stability separately for each argument. For example,
 if the three quantity fields really are in the range 0–100, run
 
@@ -1582,8 +1589,10 @@ The projection then includes the three averages at positions 4, 8 and
 premise. These ranges are example restrictions on the input database.
 
 The [projection proof](../TRUSTED_CORE.md#outputs-independent-of-rounding)
-requires every sort key to survive. It declines when a rounded result
-can affect row selection, trigger an error or overflow a reduction count.
+keeps every sort key when proving payload columns. If a tie-breaker
+is missing, only a common prefix of exact sort keys can be proved.
+The proof declines when a rounded result can change a retained field,
+its multiplicity or an observable error.
 Ordinary `verify` can use `logical_reduction_projection` to prove the
 complete pair when every observed field survives. This includes rewrites
 that prune an unused aggregate and checks that read only whether a raw
