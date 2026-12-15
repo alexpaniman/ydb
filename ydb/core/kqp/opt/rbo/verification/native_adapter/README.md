@@ -384,6 +384,13 @@ results. The `String::Contains`, `String::StartsWith` and `String::EndsWith`
 UDFs return false on a NULL first argument. See the [proof rules](../TRUSTED_CORE.md#unicode-text)
 for the byte bounds and the limits of the abstraction.
 
+For [simple ILIKE](../BENCHMARK_COVERAGE.md#simple-ascii-ilike), the
+adapter accepts whole-string, prefix, suffix and substring matches on
+`String` and `Utf8`. The extracted needle must be a nonempty ASCII
+literal without NUL. The [same model](../TRUSTED_CORE.md#simple-ascii-ilike)
+covers the pushed String kernels and the fast containment kernel.
+An absent input produces false, so `NOT ILIKE` retains the row.
+
 Unary `+`, `-` and `Abs` preserve the input type and nullability.
 Integer negation wraps at the input width. Double negation flips the sign
 bit even for zero. In binary64 mode the adapter also accepts `Math::Abs`,

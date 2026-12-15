@@ -865,6 +865,27 @@ def prepare(directory, suite="subqueries"):
             "PRIMARY KEY(id)) WITH (Store = Column);",
         ])
 
+    if suite in ("ilike", "ilike-indexed"):
+        if suite == "ilike":
+            path = RBO / "olap/kqp_rbo_olap_ut.cpp"
+            family = "PredicatePushdown_SimpleAsciiILike"
+            body = section(path.read_text(), f"Y_UNIT_TEST({family})", "Y_UNIT_TEST(PredicatePushdown_Regexp)")
+            ddl, _, prefix = literals(body)[:3]
+            conditions = re.findall(r'"([^"]*ILIKE[^"]*)"', section(body, "predicates = {", "};"))
+            sql = [prefix + " " + predicate for predicate in conditions]
+            count = 18
+        else:
+            path = RBO / "olap/olap_json_ilike_ut.cpp"
+            family = "SimpleILikeSameAsOldOptimizer"
+            body = section(path.read_text(), f"Y_UNIT_TEST({family})", "Y_UNIT_TEST(ReadColumnsSameAsOldOptimizer)")
+            ddl = literals(body)[0]
+            sql = re.findall(r'R"q\((.*?)\)q"', body, re.S)
+            count = 28
+        if len(set(sql)) != count or not all("PRAGMA OptimizeSimpleILike;" in s and " ILIKE " in s for s in sql):
+            raise ValueError(f"unexpected {family} fixture")
+        add(family, path, [s + ";" for s in sql])
+        return finish([ddl])
+
     if suite == "unicode":
         path = RBO / "olap/kqp_rbo_olap_ut.cpp"
         ddl, query = literals(path.read_text().split("Y_UNIT_TEST(OlapFilterPeephole)", 1)[1])[:2]
@@ -1213,7 +1234,7 @@ if __name__ == "__main__":
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
                                             "double-reductions", "double-distinct", "mixed-double", "double-presence",
                                             "unary", "bitwise", "extrema", "integer-text", "some", "double-casts",
-                                            "temporal", "temporal-periods", "unicode",
+                                            "temporal", "temporal-periods", "unicode", "ilike", "ilike-indexed",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()

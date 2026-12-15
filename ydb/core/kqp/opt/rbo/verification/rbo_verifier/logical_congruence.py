@@ -32,6 +32,7 @@ from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral
 from .scan_matching import match_scan_occurrences, scan_labels_for_aliases
 from .text_bounds import TextBounds
 from .types import (
+    ASCII_PREDICATES,
     BIT_OPERATIONS,
     SCALAR_EXTREMA,
     TEMPORAL_UNARY,
@@ -716,7 +717,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             return columns[expr.column]
         pure_text = expr.kind == "text_call" and expr.fingerprint in {
             "StartsWith", "EndsWith", "StringContains", "Substring", "Size", "Like", "ValidateUtf8",
-            "ParseDate", "ParseTimestamp", *TEXT_CONVERSIONS, *UNICODE_TEXT}
+            "ParseDate", "ParseTimestamp", *ASCII_PREDICATES, *TEXT_CONVERSIONS, *UNICODE_TEXT}
         if expr.kind == "text_call" and expr.fingerprint in UNICODE_CASE:
             # A stored string is at most 2**31-1 bytes. Changing the case of a valid
             # Utf8 input can at most double its byte length.

@@ -8,7 +8,16 @@ from rbo_verifier.ir import (
 )
 from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type
 from .archive import keys, require, uint, unhex
-from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
+from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, ascii_predicate, numeric_cast
+
+
+_ASCII_KERNELS = {
+    "String._yql_AsciiEqualsIgnoreCase": "EqualsIgnoreCase",
+    "String._yql_AsciiStartsWithIgnoreCase": "StartsWithIgnoreCase",
+    "String._yql_AsciiEndsWithIgnoreCase": "EndsWithIgnoreCase",
+    "String._yql_AsciiContainsIgnoreCase": "StringContainsIgnoreCase",
+    "OlapKernels._yql_AsciiContainsIgnoreCase": "StringContainsIgnoreCase",
+}
 
 
 def check_ordered_reads(snapshot, directions):
@@ -541,6 +550,16 @@ def _olap_predicates(reader, node, schema, row, body, flow_type):
         require(scalar.expression["kind"] == "literal" and not scalar.nullable, "expected OLAP scalar literal")
         return scalar
 
+    def ascii_kernel(root):
+        args, kernel_name, descriptor = children(root, "Callable", "KqpOlapUdf", 3)
+        name = reader.atom(kernel_name)
+        require(name in _ASCII_KERNELS, "unsupported OLAP UDF")
+        require(reader.descriptor(descriptor, require_annotation=True) == ("Bool", False),
+                "OLAP ASCII kernel must return a required Boolean")
+        column, literal = children(args, "List", arity=2)
+        children(literal, "Callable", "String", 1, untyped=False)
+        return ascii_predicate(_ASCII_KERNELS[name], [column_argument(column), operand(literal)]).expression
+
     def binary(root, *, comparison_only=False):
         op, lhs, rhs, descriptor = children(root, "List", arity=4)
         name = reader.atom(op)
@@ -578,6 +597,13 @@ def _olap_predicates(reader, node, schema, row, body, flow_type):
                 return present if name == "exists" else {"kind": "not", "arg": present}
             return binary(root).expression
         name = unhex(nodes[root]["content_hex"])
+        if name == "KqpOlapUdf":
+            return ascii_kernel(root)
+        if name == "KqpOlapNot":
+            inner, = children(root, "Callable", name, 1)
+            # Negate a required Boolean only. A nullable comparison can
+            # have different NULL semantics when inverted by the compiler.
+            return {"kind": "not", "arg": ascii_kernel(inner)}
         if name in {"KqpOlapAnd", "KqpOlapOr"}:
             args = children(root, "Callable", name)
             require(2 <= len(args) <= 64, "invalid OLAP connective arity")

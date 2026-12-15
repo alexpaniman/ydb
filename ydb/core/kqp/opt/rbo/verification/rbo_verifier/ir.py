@@ -16,6 +16,7 @@ from typing import Any, Iterator, Mapping, Sequence, TypeAlias
 from . import decimal
 from .types import (
     ASCII_CASE,
+    ASCII_PREDICATES,
     BIT_BINARY,
     BIT_OPERATIONS,
     BOOL,
@@ -43,6 +44,7 @@ from .types import (
     family,
     integer_arithmetic_type,
     integer_bounds,
+    is_ascii_needle,
     integer_comparison_compatible,
     is_exact_group_type,
     is_ordered_type,
@@ -1329,6 +1331,7 @@ def _parse_expr(
         name = _string(obj["name"], f"{path}.name")
         arities = {"Size": 1, "Like": 2, "ValidateUtf8": 1, "Concat": 2, "Substring": 3,
                    "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1,
+                   **dict.fromkeys(ASCII_PREDICATES, 2),
                    **dict.fromkeys(TEXT_CONVERSIONS, 1), **dict.fromkeys(UNICODE_CASE, 1), **UNICODE_TEXT}
         if name not in arities:
             _fail(path, "unknown text operation")
@@ -2233,6 +2236,12 @@ def _infer_expr(
             if args[0].name not in {"String", "Utf8"}:
                 _fail(path, "byte size requires String or Utf8")
             expected = ValueType("Uint32", args[0].nullable)
+        elif expr.fingerprint in ASCII_PREDICATES:
+            needle = expr.args[1]
+            if (args[0].name not in STRING_TYPES or args[1] != ValueType("String", False)
+                    or needle.kind != "literal" or not is_ascii_needle(needle.value)):
+                _fail(path, "ASCII predicate needs text and a nonempty NUL-free ASCII literal")
+            expected = ValueType("Bool", False)
         elif expr.fingerprint == "Like":
             if (args != [ValueType("String", True), ValueType("String", False)] or expr.args[1].kind != "literal"
                     or not re.fullmatch(r"[a-zA-Z0-9%_ ():-]{1,4096}", expr.args[1].value)):
@@ -4330,7 +4339,8 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs
             term.kind in {"add", "sub", "mul", "div", "rem", "cast_integral", "widen_integral", "wrap_integral"}
             and term.result_type in INTEGER_TYPES
         ) and not (
-            term.kind == "text_call" and term.fingerprint in {"ParseDate", "ParseTimestamp", *TEXT_CONVERSIONS, *UNICODE_TEXT}
+            term.kind == "text_call" and term.fingerprint in {
+                "ParseDate", "ParseTimestamp", *ASCII_PREDICATES, *TEXT_CONVERSIONS, *UNICODE_TEXT}
         ) and not (
             decimal_arithmetic and term.kind in {"add", "sub", "mul", "div", "rem"} and decimal.is_type(term.result_type)
         ) and not (

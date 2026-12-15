@@ -181,6 +181,44 @@ class TextFunctionTest(unittest.TestCase):
         present = Expr("exists", (_text_call("FormatInteger", parsed, nullable=True),))
         self.assertEqual(self.compare(present, Expr("exists", (parsed,))).status, "VERIFIED_BOUNDED")
 
+    def test_simple_ilike_checks_bytes_and_returns_false_on_null(self):
+        x, y = Expr("column", column="x"), Expr("column", column="y")
+        needle = _literal("fOo", "String")
+        examples = {"StringContainsIgnoreCase": {"FOo", "Fooé", "éfoo", "\0fooé"},
+                    "StartsWithIgnoreCase": {"FOo", "Fooé"},
+                    "EndsWithIgnoreCase": {"FOo", "éfoo"},
+                    "EqualsIgnoreCase": {"FOo"}}
+        for name, matches in examples.items():
+            optional = _text_call(name, y, needle, kind="Bool")
+            absent = Expr("not", (Expr("exists", (y,)),))
+            self.assertEqual(self.compare(Expr("not", (optional,)), _literal(True, "Bool"), gate=absent).status,
+                             "VERIFIED_BOUNDED")
+            call = _text_call(name, x, needle, kind="Bool")
+            for value in ("FOo", "Fooé", "éfoo", "\0fooé", "f\0o", "fÖo"):
+                gate = Expr("eq", (x, _literal(value)))
+                with self.subTest(name=name, value=value):
+                    result = self.compare(call, _literal(value in matches, "Bool"), gate=gate)
+                    self.assertEqual(result.status, "VERIFIED_BOUNDED")
+
+    def test_simple_ilike_witness_distinguishes_anchors_without_a_gate(self):
+        x = Expr("column", column="x")
+        for pattern in ("foo", "xxx", "xy"):
+            needle = _literal(pattern, "String")
+            contains = _text_call("StringContainsIgnoreCase", x, needle, kind="Bool")
+            prefix = _text_call("StartsWithIgnoreCase", x, needle, kind="Bool")
+            changed = self.compare(contains, prefix)
+            self.assertEqual(changed.status, "COUNTEREXAMPLE")
+            value = changed.witness["T"][0]["x"].lower()
+            self.assertIn(pattern, value)
+            self.assertFalse(value.startswith(pattern))
+
+    def test_simple_ilike_requires_a_supported_ascii_needle(self):
+        x = Expr("column", column="x")
+        for needle in (x, _literal("é", "String"), _literal("a\0b", "String"), _literal("", "String")):
+            with self.assertRaisesRegex(SnapshotError, "ASCII predicate"):
+                call = _text_call("EqualsIgnoreCase", x, needle, kind="Bool")
+                self.compare(call, _literal(True, "Bool"), x_type="String")
+
     def test_unicode_length_counts_code_points_and_preserves_nulls(self):
         x, y = Expr("column", column="x"), Expr("column", column="y")
         for value in ("", "abc", "é", "e\u0301", "é\x00𐐀"):

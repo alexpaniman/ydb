@@ -252,6 +252,32 @@ each reviewed Unicode UDF. The verifier never infers platform-specific
 character classifications from Python. A candidate counterexample
 must survive the [independent check](#checking-a-witness-with-abstract-functions).
 
+### Simple ASCII ILIKE
+
+The [YQL expander](../../../../../../yql/essentials/core/peephole_opt/yql_opt_peephole_physical.cpp)
+chooses the ASCII kernels only for ASCII pattern bytes. The adapter checks
+the direct literal on the logical call. For a pushed filter it checks the
+[kernel name](native_adapter/storage.py), argument order, column descriptor,
+literal and required Bool result independently of the original predicate.
+Only the four String kernels and the [accelerated containment kernel](../../../../formats/arrow/program/ascii_contains/ascii_contains.cpp)
+share this contract.
+
+The [scalar model](rbo_verifier/scalar.py) gives equality, prefix, suffix
+and containment separate deterministic functions. Each returns false on
+SQL NULL, so negation returns true. Only the needle is canonicalized.
+For literal pairs the [byte facts](rbo_verifier/text_facts.py) fold A–Z
+on both sides. The [prefix, suffix and equality helpers](../../../../../../util/string/ascii.h)
+compare lengths and use `strnicmp`. This assumes the ASCII case mapping
+of the C locale. Excluding NUL from the needle makes a zero in the
+compared input either a mismatch or outside the compared bytes. A NUL
+in the input to containment is an ordinary byte.
+
+For example, `foo` matches both `%foo%` and `foo%`. Adding `xfoo` to
+the concrete literals distinguishes them. The SMT model still admits
+other byte strings. Discovery uses a bounded number of these examples
+and [replay](#checking-a-witness-with-abstract-functions) checks the
+distinction with unfixed function graphs.
+
 ### Binary64 scalar expressions
 
 The [scalar encoder](rbo_verifier/scalar.py) keeps NULL separate from the
