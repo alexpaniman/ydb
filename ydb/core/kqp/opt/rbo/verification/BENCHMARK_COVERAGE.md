@@ -886,21 +886,50 @@ at 10¹⁸ rows with structural proofs.
 The total rose from 8 to 28 of 44 compared with `b210d8add80`. In the
 remaining 16 cases the consumer may skip the check. For instance, a
 matched nonnullable payload can be recognized by the join match flag.
-All 16 return `UNKNOWN` at two rows. At the large bound ten return
-`UNKNOWN` and six exceed the row construction limit.
+All 16 return `UNKNOWN` at both bounds. At the large bound each now
+includes an example of a reachable cardinality check. Six previously
+exceeded the row construction limit. For those six the verifier proves
+equivalence only on inputs where every producer count is at most one.
 
 The replay also compares each checked plan with a copy that discards
 all lookup rows. With two matching rows and NULL in every nullable
 field, each of the 28 proved cases yields a counterexample in both
 directions. The other 16 remain inconclusive on this input.
 
-From the repository root with `RBO_Z3` set, run the following for each suite.
-Set `suite=nullable-scalars` to replay the preceding 48 cases.
+### Types of correlated scalar keys and values
+
+The `scalar-types` suite uses Bool, Utf8, Date and Decimal(12,2).
+The first two groups of tests select a nullable value by an integer
+key. The last two select a nullable integer by a key of each tested
+type. Keys are tested with both ordinary and NULL-safe equality.
+
+| Use | Explicit SMT at two rows | Structural proof at 10¹⁸ rows |
+|---|---:|---:|
+| IS NULL or IS NOT DISTINCT FROM on the returned value | 8 / 8 | 8 / 8 |
+| Ordinary comparison with a nullable probe | 0 / 4 | 0 / 4 |
+| Nullable lookup key | 16 / 16 | 16 / 16 |
+| Required lookup key | 16 / 16 | 16 / 16 |
+
+Both directions agree. The four remaining comparisons have concrete
+guard examples. The replay removes lookup rows and checks for a lost
+cardinality error in all 40 proved cases. All 80 directed mutations
+yield counterexamples. The other eight mutations remain inconclusive.
+
+For NULL-safe comparisons inside the lookup, a second mutation changes
+only the join that reattaches the result to the probe. With one lookup
+row, a NULL key or a Decimal NaN must recover the value 7. Ordinary
+equality instead loses the match and returns NULL. All 24 directed
+checks produce result differences without cardinality errors.
+
+### Replaying the scalar suites
+
+From the repository root with `RBO_Z3` set, choose `nullable-scalars`,
+`scalar-predicates` or `scalar-types`.
 
 ```bash
 v=ydb/core/kqp/opt/rbo/verification
 balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin"
-suite=scalar-predicates
+suite=scalar-types
 work=$(mktemp -d)
 python3 "$v/tools/regression_inputs.py" "$work" --suite "$suite"
 "$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \

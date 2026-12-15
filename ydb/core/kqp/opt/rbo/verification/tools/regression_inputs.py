@@ -383,6 +383,13 @@ def text_size_cases():
                    f"WHERE a.id = b.id AND ({cond}) ORDER BY k LIMIT 5;")
 
 
+@dataclass(frozen=True)
+class ScalarCase:
+    sql: str
+    required: bool
+    null_safe_key: str | None = None
+
+
 def nullable_scalar_cases():
     """Vary whether a nonempty scalar invocation requires a present operand."""
     for predicate, required in (
@@ -395,7 +402,7 @@ def nullable_scalar_cases():
             for page in ("", " ORDER BY t1.a", " ORDER BY t1.a LIMIT 1", " ORDER BY t1.a LIMIT 1 OFFSET 1"):
                 query = ("SELECT t1.a FROM `/Root/t1` AS t1\n"
                          f"WHERE t1.e > (SELECT t2.c FROM `/Root/t2` AS t2 WHERE {predicate}{body}){page};")
-                yield query, required
+                yield ScalarCase(query, required)
 
 
 def scalar_predicate_cases():
@@ -415,7 +422,33 @@ def scalar_predicate_cases():
                 ("t1.e != {}", False), ("t1.e IS NOT NULL AND t1.e != {}", False),
                 ("IF(t1.a == t1.a, true, t1.c != {})", False),
             ):
-                yield f"SELECT t1.a FROM `/Root/t1` AS t1 WHERE {predicate.format(scalar)};", required
+                yield ScalarCase(f"SELECT t1.a FROM `/Root/t1` AS t1 WHERE {predicate.format(scalar)};", required)
+
+
+SCALAR_FIELDS = {"f": "Utf8", "g": "Bool", "h": "Date", "j": "Decimal(12,2)"}
+
+
+def scalar_type_cases():
+    """Vary the payload type and the parameter type independently."""
+    for field in SCALAR_FIELDS:
+        scalar = f"(SELECT t2.{field} FROM `/Root/t2` AS t2 WHERE t2.b = t1.b)"
+        for predicate, required in ((f"{scalar} IS NULL", True),
+                                    (f"t1.{field} IS NOT DISTINCT FROM {scalar}", True),
+                                    (f"t1.{field} = {scalar}", False)):
+            yield ScalarCase(f"SELECT t1.a FROM `/Root/t1` AS t1 WHERE {predicate};", required)
+        for key in (field, f"required_{field}"):
+            for op in ("=", "IS NOT DISTINCT FROM"):
+                scalar = f"(SELECT t2.e FROM `/Root/t2` AS t2 WHERE t2.{key} {op} t1.{key})"
+                for predicate in (f"{scalar} IS NULL", f"t1.b <> {scalar}"):
+                    yield ScalarCase(f"SELECT t1.a FROM `/Root/t1` AS t1 WHERE {predicate};",
+                                     True, key if op == "IS NOT DISTINCT FROM" else None)
+
+
+SCALAR_SUITES = {
+    "nullable-scalars": ("GeneratedNullable", nullable_scalar_cases),
+    "scalar-predicates": ("GeneratedPredicate", scalar_predicate_cases),
+    "scalar-types": ("GeneratedType", scalar_type_cases),
+}
 
 
 def prepare(directory, suite="subqueries"):
@@ -438,13 +471,15 @@ def prepare(directory, suite="subqueries"):
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
-    if suite in ("nullable-scalars", "scalar-predicates"):
-        if suite == "nullable-scalars":
-            add("GeneratedNullable", None, (sql for sql, _ in nullable_scalar_cases()))
-        else:
-            add("GeneratedPredicate", None, (sql for sql, _ in scalar_predicate_cases()))
-        return finish([f"CREATE TABLE `/Root/{table}` (a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, "
-                       "e Int64, PRIMARY KEY (a)) WITH (STORE=COLUMN);" for table in ("t1", "t2")])
+    if suite in SCALAR_SUITES:
+        family, cases = SCALAR_SUITES[suite]
+        add(family, None, (case.sql for case in cases()))
+        fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, e Int64"
+        if suite == "scalar-types":
+            for name, dtype in SCALAR_FIELDS.items():
+                fields += f", {name} {dtype}, required_{name} {dtype} NOT NULL"
+        return finish([f"CREATE TABLE `/Root/{table}` ({fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"
+                       for table in ("t1", "t2")])
 
     if suite == "text-sizes":
         add("GeneratedBytes", None, text_size_cases())
@@ -667,7 +702,7 @@ if __name__ == "__main__":
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
-                                            "repeated-triples", "decimal-averages", "nullable-scalars", "scalar-predicates"),
+                                            "repeated-triples", "decimal-averages", *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)
