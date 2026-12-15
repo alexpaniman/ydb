@@ -3425,20 +3425,36 @@ two counts passed. The other pairs admit different representatives or
 orders in the binary64 model. Of the 160 filtered pairs, 40 use ordinary
 SUM or AVG on a fixed value. The proof for these uses the two-row bound.
 
-The explicit SMT check independently proved all 640 directions at one
-row. We checked all 336 directions with a structural proof at two rows.
-SMT proved 312 with a ten-second solver budget. All 24 timeouts proved
-on retry with a sixty-second budget.
+The [explicit SMT check](TRUSTED_CORE.md#unordered-aggregate-inputs)
+independently proved all 640 directions at one row. We also checked all
+336 directions with a structural proof at two rows. All 336 passed with
+a ten-second solver budget. At `0794edcda37` the same standalone run
+proved 312 and needed a longer timeout for the remaining 24.
 
 As negative controls we removed DISTINCT from COUNT or SUM, replaced AVG
 with SUM, or exchanged MIN and MAX in one snapshot. With two explicit
-rows and a ten-second solver budget, 17 of 40 directions gave replayed
-counterexamples. Retrying the open directions with sixty seconds raised
-that to 21. The remaining 19 include all eight AVG-to-SUM changes, four
-SUM changes and seven changes to extrema. None proved equivalent. These
-are deliberately changed plans. Separately, 11 original SQL inputs ran
-locally with new RBO and fallback disabled. All matched an independent
+rows and a ten-second solver budget, all 40 directions gave replayed
+counterexamples. At `0794edcda37` the standalone run found 17, increasing
+to 21 with a sixty-second retry. Of the 40 current witnesses, 24 need
+only disjoint outcomes and 16 use sampled arithmetic. For example, on
+the two distinct values 1 and 0, SUM gives 1 and AVG gives 0.5. We
+checked each decoded input independently. These are deliberately changed
+plans. Separately, 11 original SQL inputs ran locally with new RBO and
+fallback disabled. All matched an independent
 calculation over nine rows with duplicates and an all-NULL group.
+
+We also timed the Python verifier against `0794edcda37` on these two-row
+comparisons. Each direction used the same CPU for both versions, alternating
+which version ran first. Times include reading and lowering the captures,
+building the explicit row model and solving with Z3 4.16.0. They exclude
+Python startup. The means include checks that reached the ten-second
+solver limit. The older code timed out on 26 of the original directions
+in this run. The new code decided all 376.
+
+| Comparison | Directions | Previous mean | New mean |
+|---|---:|---:|---:|
+| Original plans with a structural proof | 336 | 3.91 s | 1.20 s |
+| Deliberately changed plans | 40 | 7.05 s | 1.03 s |
 
 To reproduce a grouped pair with two DISTINCT averages, run the following
 from the verification directory with `z3` set to the solver path. Each
@@ -3521,8 +3537,8 @@ nullable and required columns, in global and keyed groups. In another
 control, change the input of SUM or MAX from `v` to `v + 1.0`.
 The 24 directed comparisons proved 16 single-row identities and found
 eight single-row differences. At two and three rows all 24 produced
-counterexamples. The active arguments in all 56 witnesses were drawn
-from 1, 2 and 4. We checked the resulting groups and arithmetic
+counterexamples. With the two-row search the active arguments in all
+56 witnesses were drawn from 0 and 1. We checked the groups and arithmetic
 independently on the decoded inputs.
 
 With new RBO enabled and optimizer fallback disabled, a separate local

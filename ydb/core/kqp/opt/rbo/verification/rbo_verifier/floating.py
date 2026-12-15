@@ -56,7 +56,11 @@ def domain(value: Binary64) -> smt.Term:
 
 
 def is_nan(value: Binary64) -> smt.Term:
-    return smt.lt(smt.int_value(_INFINITY), smt.mod(value.bits, _SIGN))
+    # Within either sign half, precisely the payloads above that
+    # sign's infinity have a nonzero fraction and an all-ones exponent.
+    return smt.ite(smt.lt(value.bits, smt.int_value(_SIGN)),
+                   smt.lt(smt.int_value(_INFINITY), value.bits),
+                   smt.lt(smt.int_value(_SIGN + _INFINITY), value.bits))
 
 
 def exact_bits(value: int | float) -> smt.Term:
@@ -106,8 +110,10 @@ def replay_facts(primitives: Primitives) -> smt.Term:
 
 
 def _order_key(value: Binary64) -> smt.Term:
-    magnitude = smt.mod(value.bits, _SIGN)
-    return smt.ite(smt.lt(value.bits, smt.int_value(_SIGN)), magnitude, smt.sub(smt.ZERO, magnitude))
+    # An admitted negative payload is sign + magnitude. Subtraction
+    # reverses the magnitude order and maps both signed zeros to zero.
+    sign = smt.int_value(_SIGN)
+    return smt.ite(smt.lt(value.bits, sign), value.bits, smt.sub(sign, value.bits))
 
 
 def equal(left: Binary64, right: Binary64) -> smt.Term:

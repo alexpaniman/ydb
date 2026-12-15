@@ -3702,30 +3702,9 @@ class _SortingNetworkLayout:
     occurrence: Occurrence | None
     partition_facts: frozenset[PartitionFact]
 
-
-@dataclass(frozen=True, slots=True)
-class _SortingNetworkRowCodec:
-    """Pack one complete semantic row into one exact SMT datatype value."""
-
-    layout: _SortingNetworkLayout
-    product: smt.ProductSort
-
-    @classmethod
-    def create(
-        cls,
-        relation: Relation,
-        script: smt.Script,
-        hint: str,
-    ) -> "_SortingNetworkRowCodec":
-        layout = _sorting_network_layout(relation)
-        return cls(
-            layout,
-            script.fresh_product_sort(hint, layout.lane_sorts),
-        )
-
-    def pack(self, row: Row) -> smt.Term:
+    def fields(self, row: Row) -> tuple[smt.Term, ...]:
         lanes: list[smt.Term] = [row.present]
-        for column in self.layout.columns:
+        for column in self.columns:
             value = row.values[column.column.name]
             lanes.extend((value.is_null, value.value))
             state_layout = column.average_metadata
@@ -3748,14 +3727,11 @@ class _SortingNetworkRowCodec:
                 if type(state) is not column.binary64_state[0]:
                     raise RelationError("sorting network row lost its binary64 physical state")
                 lanes.extend(floating.state_terms(state))
-        return self.product.pack(*lanes)
+        return tuple(lanes)
 
-    def present(self, payload: smt.Term) -> smt.Term:
-        return self.product.select(payload, 0)
-
+    @staticmethod
     def value(
-        self,
-        payload: smt.Term,
+        read: Callable[[int], smt.Term],
         column: _SortingNetworkColumnLayout,
     ) -> Value:
         average_state = None
@@ -3763,32 +3739,64 @@ class _SortingNetworkRowCodec:
         if isinstance(state_layout, _DecimalAverageStateLayout):
             average_state = DecimalAverageState(
                 sum_type=state_layout.sum_type,
-                sum=self.product.select(payload, state_layout.sum_lane),
-                count=self.product.select(payload, state_layout.count_lane),
+                sum=read(state_layout.sum_lane),
+                count=read(state_layout.count_lane),
                 finite_abs_bound=state_layout.finite_abs_bound,
                 count_bound=state_layout.count_bound,
             )
         elif isinstance(state_layout, _IntegralAverageStateLayout):
             average_state = IntegralAverageState(
-                count=self.product.select(payload, state_layout.count_lane),
-                minimum=self.product.select(payload, state_layout.minimum_lane),
-                maximum=self.product.select(payload, state_layout.maximum_lane),
-                total=self.product.select(payload, state_layout.total_lane),
-                positive_total=self.product.select(payload, state_layout.positive_total_lane),
+                count=read(state_layout.count_lane),
+                minimum=read(state_layout.minimum_lane),
+                maximum=read(state_layout.maximum_lane),
+                total=read(state_layout.total_lane),
+                positive_total=read(state_layout.positive_total_lane),
                 count_bound=state_layout.count_bound,
             )
         binary64_state = None
         if column.binary64_state is not None:
             kind, lanes = column.binary64_state
-            binary64_state = floating.unpack_state(kind, tuple(self.product.select(payload, lane) for lane in lanes))
+            binary64_state = floating.unpack_state(kind, tuple(read(lane) for lane in lanes))
         return Value(
             column.column.type,
-            self.product.select(payload, column.null_lane),
-            self.product.select(payload, column.value_lane),
+            read(column.null_lane),
+            read(column.value_lane),
             column.decimal_finite_abs_bound,
             average_state,
             binary64_state=binary64_state,
         )
+
+    def row(self, read: Callable[[int], smt.Term]) -> Row:
+        return Row(
+            read(0),
+            {c.column.name: self.value(read, c) for c in self.columns},
+            self.occurrence,
+            self.partition_facts,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _SortingNetworkRowCodec:
+    """Pack one complete semantic row into one exact SMT datatype value."""
+
+    layout: _SortingNetworkLayout
+    product: smt.ProductSort
+
+    @classmethod
+    def create(
+        cls,
+        relation: Relation,
+        script: smt.Script,
+        hint: str,
+    ) -> "_SortingNetworkRowCodec":
+        layout = _sorting_network_layout(relation)
+        return cls(
+            layout,
+            script.fresh_product_sort(hint, layout.lane_sorts),
+        )
+
+    def pack(self, row: Row) -> smt.Term:
+        return self.product.pack(*self.layout.fields(row))
 
     def key_row(
         self,
@@ -3800,23 +3808,15 @@ class _SortingNetworkRowCodec:
             for column in self.layout.columns
         }
         return Row(
-            self.present(payload),
+            self.product.select(payload, 0),
             {
-                item.column: self.value(payload, by_name[item.column])
+                item.column: self.layout.value(lambda lane: self.product.select(payload, lane), by_name[item.column])
                 for item in order
             },
         )
 
     def unpack(self, payload: smt.Term) -> Row:
-        return Row(
-            self.present(payload),
-            {
-                column.column.name: self.value(payload, column)
-                for column in self.layout.columns
-            },
-            self.layout.occurrence,
-            self.layout.partition_facts,
-        )
+        return self.layout.row(lambda lane: self.product.select(payload, lane))
 
 
 @dataclass(frozen=True, slots=True)
@@ -4023,6 +4023,41 @@ def _sorting_network_layout(relation: Relation) -> _SortingNetworkLayout:
     )
 
 
+# Sorting networks on two through four rows. A two-row input split
+# into two partial arms already has four slots at the final merge.
+_VISIT_COMPARATORS = {
+    2: ((0, 1),),
+    3: ((0, 1), (1, 2), (0, 1)),
+    4: ((0, 1), (2, 3), (0, 2), (1, 3), (1, 2)),
+}
+
+
+def _small_visit(source: Outcome, script: smt.Script, decision: str) -> Outcome:
+    """Visit an unordered bag in any order, with absent rows at the end.
+
+    Sort by presence. When both rows are present the comparator may
+    exchange them freely. To realize any desired order, assign its ranks
+    to the input rows and make each switch imitate sorting by that rank
+    within the present class. Conversely each switch only swaps whole
+    rows, so no setting can add, drop or splice an occurrence.
+    """
+    relation = source.relation
+    layout = _sorting_network_layout(relation)
+    rows = [layout.fields(relation.rows[i]) for i in live_row_indices(relation.rows)]
+    choices = []
+    for step, (i, j) in enumerate(_VISIT_COMPARATORS[len(rows)]):
+        bit = script.fresh_constant(f"{decision}:swap:{step}", smt.INT)
+        choices.append(BoundedChoice(bit, 2, smt.ZERO))
+        a, b = rows[i], rows[j]
+        swap = smt.and_(b[0], smt.or_(smt.not_(a[0]), smt.eq(bit, smt.ONE)))
+        rows[i] = (smt.or_(a[0], b[0]), *(smt.ite(swap, y, x) for x, y in zip(a[1:], b[1:], strict=True)))
+        rows[j] = (smt.and_(a[0], b[0]), *(smt.ite(swap, x, y) for x, y in zip(a[1:], b[1:], strict=True)))
+    script.register_quantified_choices((c.term, c.bound) for c in choices)
+    result = replace(relation, rows=tuple(layout.row(row.__getitem__) for row in rows),
+                     sequence=True, order=(), ordinals=None, present_prefix=True)
+    return replace(source, relation=result, choices=_merge_choices(source.choices, tuple(choices)))
+
+
 def visitation_family(
     source: RelationFamily,
     script: smt.Script,
@@ -4030,9 +4065,9 @@ def visitation_family(
 ) -> RelationFamily:
     """Materialize one shared aggregate input order, including physical state.
 
-    Represented sequences keep their order. Unordered inputs receive one finite
-    permutation rank per candidate, shared by every downstream aggregate trait.
-    A bitonic payload network costs O(N log² N), without pairwise row selection.
+    Represented sequences keep their order. Small unordered inputs use
+    scalar switches. Larger ones use one permutation rank per candidate
+    and a bitonic payload network costing O(N log² N).
     """
     if source.sequence and all(outcome.relation.ordinals is None for outcome in source.outcomes):
         return source
@@ -4040,6 +4075,8 @@ def visitation_family(
     payload_cells = sum(_sorting_network_payload_cells(outcome.relation) for outcome in source.outcomes)
     if comparisons > MAX_SORT_NETWORK_COMPARATORS or payload_cells > MAX_SORT_NETWORK_PAYLOAD_CELLS:
         raise RelationError("aggregate visitation exceeds sorting-network construction audit bounds")
+    if not source.sequence and all(_live_row_count(o.relation) in _VISIT_COMPARATORS for o in source.outcomes):
+        return RelationFamily(tuple(_small_visit(o, script, f"{decision}:{i}") for i, o in enumerate(source.outcomes)))
     return _sorting_network_family(source, (), script, decision, preserve_input_order=source.sequence)
 
 
