@@ -60,6 +60,11 @@ To find what changed between two optimizer builds, use the
 It also runs on saved captures. See the [latest offline results](BENCHMARK_COVERAGE.md#current-offline-results)
 for the two-row coverage, remaining gaps and generated SQL cases.
 
+For logical plans reading [`AS_TABLE($rows)`](native_adapter/README.md#row-list-parameters),
+`--rows` also bounds the length of each row list. To set a smaller
+limit on just that list, add `--table-rows 'AS_TABLE($rows)=1'`.
+Counterexamples give the list elements under `witness["AS_TABLE($rows)"]`.
+
 To check a whole rule across queries in one run, use an
 [imported corpus](offline/README.md#prepare-a-rule-corpus-once).
 

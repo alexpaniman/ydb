@@ -1274,6 +1274,46 @@ the behavior of unfamiliar overloads, failure modes and new plan shapes.
 See the [pure UDF contract](native_adapter/README.md#check-a-new-pure-udf)
 before making assumptions about a new call.
 
+### Logical AS_TABLE queries
+
+Run `python3 tools/regression_inputs.py "$inputs" --suite table-parameters`
+and capture through `Inline duplicated definitions` in generic mode.
+The three [AsTable queries](../../../ut/rbo/basic/kqp_rbo_yql_basic_ut.cpp)
+and 97 generated inputs include repeated and independent parameters,
+joins with a stored table, grouped and windowed aggregates, filters,
+unions and 19 scalar field types. They use the existing native archives.
+The old C++ snapshot rejection for parameter sources can still appear
+in `attempt.json`. Use the native structures for the offline check.
+
+All 100 Initial-to-stage pairs proved in both directions at two and
+10¹⁸ rows per input. The [row list bound](native_adapter/README.md#row-list-parameters)
+is independent of the number of times a parameter is used.
+At two explicit rows, SMT proved 194 of 200 directed comparisons.
+The three queries appending `"!"` can exceed the string size limit.
+Adding `--max-text-bytes 'AS_TABLE($param).value=4096'` proved the
+other six directed comparisons. The ordinary structural proof keeps the
+same checked concatenation at the same point in both plans.
+
+For 32 pairs of different queries, checking both directions in ordinary
+and explicit mode gave 92 counterexamples, 20 proofs and 16 schema
+mismatches. The schema checks distinguish `id` from `p.id`. Matching
+the output aliases exposed changes in self-join multiplicity. Replaying
+all 43 distinct query and input combinations from the 92 counterexamples
+as typed parameters in `kqprun` with new RBO enabled and optimizer fallback disabled
+confirmed the differing result bags. These are deliberate controls.
+
+For one reproducible control, set `captures` to the capture directory
+for this suite and compare `SELECT id` with `SELECT DISTINCT id`.
+The verifier proves equivalence for one list element. At two elements
+it returns a list with two equal IDs under `witness["AS_TABLE($param)"]`.
+
+```bash
+before="$captures/GeneratedTableParameter-17.sql/native-structure-1.json"
+after="$captures/GeneratedTableParameter-10.sql/native-structure-1.json"
+bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
+  --row-bounds 1 2 --solver "$solver"
+```
+
 ### Integer remainder in projections, filters and grouping keys
 
 Run `python3 tools/regression_inputs.py "$inputs" --suite remainders`

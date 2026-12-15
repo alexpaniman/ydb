@@ -208,7 +208,7 @@ class _Reader(Lowerer):
         steps, values = pipelines[self.raw["root"]]
         require(("unit_product",) not in steps, "unit products must replace unused scalar reductions")
         require(isinstance(steps[-1], tuple) and steps[-1][0] == "sort", "missing terminal sort")
-        interface = ResultObservation(parse_catalog(self.raw["catalog"]), tuple(Column(k, *t) for k, t in output.items()),
+        interface = ResultObservation(parse_catalog(self.input_catalog()), tuple(Column(k, *t) for k, t in output.items()),
                                       True, {}, self.semantic_mode())
         tables = validate_catalog(interface.tables, binary64_mode=interface.semantic_mode == BINARY64_SEMANTIC_MODE)
         if self.unstaged_joins:
@@ -222,9 +222,9 @@ class _Reader(Lowerer):
         op = node["op"]
         schema = self.schemas[node["id"]]
         if op == "scan":
-            require(node["pushed_limit"] is None and "predicate" not in node, "expected full scan")
+            require(node.get("pushed_limit") is None and "predicate" not in node, "expected full scan")
             values = {c["output"]: ("stored", c["source"], schema[c["output"]]) for c in node["columns"]}
-            return (("scan", node["table"], node["storage"]),), values
+            return (("scan", node["table"], node.get("storage")),), values
         if op == "join":
             return joined_partition(self, node, pipelines)
         steps, values = pipelines[node["input"]]

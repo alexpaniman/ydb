@@ -46,8 +46,9 @@ execution. Pair archives by root ordinal. Evaluate each original root against
 its matching candidate under that original root's observation.
 
 The interpreter covers reads, filters, maps, joins, limits, roots, unit sources,
-sorts, aggregates, grouping sets, unions, replication ports and packed CBO
-trees. A packed join can emit one empty struct per match when later
+[row lists](#row-list-parameters), sorts, aggregates, grouping sets,
+unions, replication ports and packed CBO trees. A packed join can emit
+one empty struct per match when later
 operators only need the row count. The adapter preserves those occurrences
 through an ordered identity projection. The validator accepts a projection
 with no columns only when it preserves an empty input schema and order.
@@ -940,6 +941,27 @@ a mismatch for every implementation satisfying the contract. For example,
 dropping a filter can add a row regardless of the digest in its output.
 Changing a hash argument may have no effect if the two inputs collide.
 Unrecognized calls still produce `UNSUPPORTED` without a matching contract.
+
+### Row list parameters
+
+The logical adapter accepts a direct external `List<Struct<...>>` in
+`AS_TABLE`. The usual offline command works for queries such as
+
+```sql
+DECLARE $rows AS List<Struct<id:Int32,value:String?>>;
+SELECT id, COUNT(value) AS n FROM AS_TABLE($rows) GROUP BY id;
+```
+
+The [input relation](../TRUSTED_CORE.md#row-list-parameters) is named
+`AS_TABLE($rows)`. The `--rows` bound applies independently to each
+list and stored table. Quote the name in shell arguments, for example
+`--table-rows 'AS_TABLE($rows)=1'`. A counterexample includes an array
+under `witness["AS_TABLE($rows)"]`. Bind that array as the value of
+`$rows`, including any duplicate elements. Scalar parameters still
+appear under `parameters`. Two scans of the same parameter always use
+the same array. The logical comparison observes bags unless the query
+asks for ordering. This support excludes arbitrary list expressions and
+physical stage inputs.
 
 ### Read a function-independent witness
 

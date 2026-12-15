@@ -37,6 +37,7 @@ PY_SRCS(
     native_adapter/source_profile.py
     native_adapter/storage.py
     native_adapter/subplans.py
+    native_adapter/table_parameters.py
     native_adapter/udfs.py
     native_adapter/verify_corpus.py
     native_adapter/window_context.py

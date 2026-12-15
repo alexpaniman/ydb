@@ -13,7 +13,7 @@ from rbo_verifier.types import (
 )
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
-from . import cbo, decimal_states, relational
+from . import cbo, decimal_states, relational, table_parameters
 from .contracts import dynumber_equal, json_member, total_call
 from .scalars import DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
 from .storage import check_ordered_reads, storage_range, olap_filter, olap_json_projection, storage_predicate
@@ -102,6 +102,8 @@ class Lowerer:
         self.explicit_rows = explicit_rows
         self.execution = self.raw.get("execution") if endpoint else None
         self.unstaged_filtered_reads = set()
+        self.parameter_tables = {}
+        self.parameter_scans = {}
         self.unstaged_joins = set()
         self.unstaged_obligation = None
         self.stage_expansions = {}
@@ -224,6 +226,7 @@ class Lowerer:
                 and annotation["text"] == printed, "List Parameter descriptor disagrees with its type")
         parameter = self.atom(collection["children"][0])
         require(len(parameter) > 1 and parameter.startswith("$"), "list parameter must be external")
+        require(parameter not in self.parameter_tables, "AS_TABLE parameter also declared as a scalar list")
         return parameter, ValueType("List<Optional<String>>" if nullable else "List<String>", False)
 
     def sql_in(self, children, operand, annotated):
@@ -323,6 +326,7 @@ class Lowerer:
                     "Parameter descriptor differs from the result")
             parameter = self.atom(children[0])
             require(len(parameter) > 1 and parameter.startswith("$"), "only external SQL parameters are inputs")
+            require(parameter not in self.parameter_tables, "AS_TABLE parameter also declared as a scalar")
             result = Scalar({"kind": "parameter", "name": parameter, "type": annotated[0],
                              "nullable": annotated[1]}, *annotated)
         elif name in {"SafeCast", "Convert"}:
@@ -723,6 +727,8 @@ class Lowerer:
                     source["columns"].append(string(column))
             return {"op": "union_all", "inputs": inputs, "output": output, "ordered": boolean(fields["ordered"])}
         if kind == "EmptySource":
+            if node["id"] in self.parameter_scans:
+                return self.parameter_scans[node["id"]]
             keys(fields, set())
             roles = self.roles(node, {"input"})
             require(not schema and roles["input"] is None, "external EmptySource input is unsupported")
@@ -879,8 +885,9 @@ class Lowerer:
         self.reachable.add(node_id)
         kind = node["kind"]
         if self.execution is None:
+            logical = node["complete"] or node_id in self.unstaged_filtered_reads or node_id in self.parameter_scans
             require(node["stage_id"] is None and (node_id in self.unstaged_joins or
-                    (node["complete"] or node_id in self.unstaged_filtered_reads) and not node["physical_properties_present"]),
+                    logical and not node["physical_properties_present"]),
                     "incomplete or physically assigned operator")
         else:
             require(kind in {"Root", "Read", "EmptySource", "Map", "Filter", "Join", "Aggregate", "Window", "Replicate", "Sort", "TopSort", "Limit", "UnionAll"},
@@ -1166,6 +1173,12 @@ class Lowerer:
                 incomplete = [node for node in self.archive.operators.values() if not node["complete"]]
                 require(incomplete, "incomplete logical capture without an identified operator")
                 for node in incomplete:
+                    if node["kind"] == "EmptySource":
+                        name, table, scan = table_parameters.lower_source(self, node, row_type)
+                        require(self.parameter_tables.setdefault(name, table) == table,
+                                f"inconsistent AS_TABLE declarations for {name}")
+                        self.parameter_scans[node["id"]] = scan
+                        continue
                     if node["kind"] == "Join" and "unstaged_properties" in node and not self.endpoint:
                         self.unstaged_joins.add(node["id"])
                         continue
@@ -1181,11 +1194,19 @@ class Lowerer:
         self.tables = {}
         for table in array(self.raw["catalog"]["tables"]):
             name = string(table.get("name"))
+            require(not name.startswith("AS_TABLE(") and not str(table.get("derived_from", "")).startswith("AS_TABLE("),
+                    "reserved AS_TABLE catalog identity")
             require(name not in self.tables, "duplicate catalog table")
             self.tables[name] = table
         require(self.archive.operators[self.raw["root"]]["kind"] == "Root", "archive root must be Root")
         self.carrier_definitions, self.state_pads, self.avg_sources = decimal_states.resolve_carriers(self.archive, scalar_type)
         self.subplans = Subplans(self.archive, lambda raw: row_type(raw, self.carriers))
+
+    def input_catalog(self):
+        if not self.parameter_tables:
+            return self.raw["catalog"]
+        parameters = [self.parameter_tables[name] for name in sorted(self.parameter_tables)]
+        return {"tables": [*self.raw["catalog"]["tables"], *parameters]}
 
     def sorted_observation(self):
         """Recover the logical result interface without evaluating the input of a terminal sort."""
@@ -1239,7 +1260,8 @@ class Lowerer:
                                  not self.raw.get("unordered_result", False), parameters, mode)
 
     def semantic_mode(self):
-        if self.uses_binary64 or any(column["type"] == "Double" for table in self.tables.values() for column in table["columns"]):
+        if self.uses_binary64 or any(column["type"] == "Double"
+                                     for table in self.input_catalog()["tables"] for column in table["columns"]):
             return BINARY64_SEMANTIC_MODE
         return None
 
@@ -1263,7 +1285,7 @@ class Lowerer:
                 pending.extend(source["node"] for source in node.get("inputs", []))
             for node_id in retired - used:
                 del self.nodes[node_id]
-        snapshot = {"format": "ydb-rbo-semantic-snapshot", "version": 1, "schema": self.raw["catalog"],
+        snapshot = {"format": "ydb-rbo-semantic-snapshot", "version": 1, "schema": self.input_catalog(),
                     "plan": {"nodes": list(self.nodes.values()), "root": self.raw["root"], "output": list(schema),
                              "subplans": list(self.subplans.descriptors.values())},
                     "stage_graph": None}
