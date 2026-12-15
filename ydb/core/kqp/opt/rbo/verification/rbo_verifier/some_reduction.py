@@ -1,4 +1,4 @@
-"""A shared visit order for a split, global integer SOME reduction."""
+"""A shared visit order for a split, global SOME reduction."""
 
 from dataclasses import dataclass
 

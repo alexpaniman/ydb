@@ -341,6 +341,12 @@ trait. The `double-distinct` and [`mixed-double`](../BENCHMARK_COVERAGE.md#mixed
 suites in [regression_inputs.py](../tools/regression_inputs.py) include
 both unrestricted and filtered arguments.
 
+Logical [SOME](../TRUSTED_CORE.md#shared-visit-order-for-some) supports
+integers, Bool, String, Utf8, Decimal, temporal values and Double. All
+arguments use one row order. For example, a NULL in one column can cause
+its selected value to come from a later row than the other outputs.
+See the [shared-order checks](../BENCHMARK_COVERAGE.md#shared-order-some).
+
 Scalar handlers cover booleans, fixed-width integers, String/Utf8, temporal
 arithmetic and Decimal. They preserve optional values, lexical bindings,
 external parameters, SQL IN collections and checked casts. Normalized DateTime2

@@ -14,7 +14,7 @@ from typing import Callable
 from . import decimal, floating, smt
 from .errors import DecimalAccumulatorLimit, RelationError
 from .ir import AggregateTrait
-from .types import MAX_TIMESTAMP, integer_bounds
+from .types import BOOL, MAX_TIMESTAMP, STRING_TYPES, integer_bounds
 from .scalar import (
     DecimalAverageState,
     DecimalSumState,
@@ -22,6 +22,7 @@ from .scalar import (
     IntegralAverageState,
     Value,
     date_domain,
+    max_selected_text_bytes,
 )
 
 
@@ -116,6 +117,35 @@ def count(guards: tuple[smt.Term, ...]) -> Value:
     # Each explicit slot adds at most one. Even the largest admitted row
     # list fits in Uint64, so this sum already equals the modular count.
     return Value("Uint64", smt.FALSE, smt.add(*(smt.ite(guard, smt.ONE, smt.ZERO) for guard in guards)))
+
+
+def some(
+    trait: AggregateTrait,
+    values: tuple[Value, ...],
+    guards: tuple[smt.Term, ...],
+    ordinals: tuple[smt.Term, ...] | None,
+) -> Value:
+    """First present non-NULL input in the order shared by all SOME lanes.
+
+    The physical updater and YQL some_traits_factory_raw both keep a present
+    state. With an enumerated visit order, row position is already the rank.
+    """
+    payload = smt.FALSE if trait.output_type == BOOL else smt.ZERO
+    best, seen = smt.ZERO, smt.FALSE
+    for i, (value, member) in enumerate(zip(values, guards, strict=True)):
+        earlier = smt.lt(ordinals[i], best) if ordinals is not None else smt.FALSE
+        choose = smt.and_(member, smt.or_(smt.not_(seen), earlier))
+        payload = smt.ite(choose, value.value, payload)
+        if ordinals is not None:
+            best = smt.ite(choose, ordinals[i], best)
+        seen = smt.or_(seen, member)
+    missing = smt.not_(seen) if trait.output_nullable else smt.FALSE
+    # Copy the payload only. No intermediate SUM/AVG state survives selection.
+    candidates = [v for v, g in zip(values, guards) if g != smt.FALSE]
+    bound = (max((decimal_finite_abs_bound(v) for v in candidates), default=0)
+             if decimal.is_type(trait.output_type) else None)
+    length = max_selected_text_bytes(candidates) if trait.output_type in STRING_TYPES else None
+    return Value(trait.output_type, missing, payload, decimal_finite_abs_bound=bound, max_text_bytes=length)
 
 
 def binary64_extremum(

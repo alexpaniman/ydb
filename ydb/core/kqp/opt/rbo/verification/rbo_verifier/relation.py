@@ -1874,17 +1874,7 @@ class Evaluator:
             return aggregate_kernel.binary64_total(trait, values, non_null, self.scalar.binary64, schedule.merges,
                                                    reverse, phase=node.phase)
         if trait.function == "some":
-            # YQL some_traits_factory_raw reduces with Coalesce(state, item).
-            # Select the first non-null member, including the all-null/empty case.
-            best, payload = smt.ZERO, smt.ZERO
-            seen = smt.FALSE
-            for i, (value, member) in enumerate(zip(values, non_null)):
-                rank = source.ordinals[i] if source.ordinals is not None else smt.int_value(i)
-                choose = smt.and_(member, smt.or_(smt.not_(seen), smt.lt(rank, best)))
-                payload = smt.ite(choose, value.value, payload)
-                best = smt.ite(choose, rank, best)
-                seen = smt.or_(seen, member)
-            return Value(trait.output_type, smt.not_(seen) if trait.output_nullable else smt.FALSE, payload)
+            return aggregate_kernel.some(trait, values, non_null, source.ordinals)
         if (
             trait.function == "sum"
             and decimal.is_type(trait.output_type)

@@ -216,6 +216,17 @@ def integer_text_examples(integers):
             yield select(f"String::AsciiTo{op}({source})")
 
 
+def some_examples(table):
+    """Keep row choice shared between required and optional arguments."""
+    for keys, suffix in (("", ""), ("k, ", " GROUP BY k")):
+        for terms in ("SOME(x) AS a", "SOME(z) AS a", "SOME(y) AS a",
+                      "SOME(x) AS a, SOME(y) AS b, SOME(z) AS c",
+                      "SOME(x) AS a, SOME(y) AS b, COUNT(x) AS n",
+                      "SOME(x) AS a, SOME(id) AS b, MIN(k) AS m"):
+            yield (f"PRAGMA YqlSelect='force';\nSELECT {keys}{terms} FROM `/Root/{table}` "
+                   f"WHERE k > 0 AND id > 3{suffix};")
+
+
 def extrema_examples(table):
     """Scalar, NULL-propagating extrema over common and mixed integer inputs."""
     for fn in ("GREATEST", "LEAST"):
@@ -836,15 +847,21 @@ def prepare(directory, suite="subqueries"):
         return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, s String, t Utf8, r String NOT NULL, "
                        + fields + ", PRIMARY KEY(id)) WITH (Store = COLUMN);"])
 
-    if suite == "extrema":
+    if suite in ("extrema", "some"):
         schema = []
         types = ("Int8", "Int16", "Int32", "Int64", "Uint8", "Uint16", "Uint32", "Uint64",
                  "Double", "Decimal(12,2)", "String", "Utf8", "Bool", "Date", "Datetime", "Timestamp", "Interval")
-        for i, (x, t) in enumerate([(t, t) for t in types] + [("Int32", "Int64")]):
+        pairs = [(t, t) for t in types]
+        if suite == "extrema":
+            pairs.append(("Int32", "Int64"))
+        for i, (x, t) in enumerate(pairs):
             table = f"t{i}"
             schema.append(f"CREATE TABLE `/Root/{table}` (id Int64 NOT NULL, k Int64, x {x}, y {t}, z {t} NOT NULL, "
                           "PRIMARY KEY(id)) WITH (Store = COLUMN);")
-            add(f"GeneratedExtrema{i:02}", None, extrema_examples(table))
+            if suite == "some":
+                add(f"GeneratedSome{i:02}", None, some_examples(table))
+            else:
+                add(f"GeneratedExtrema{i:02}", None, extrema_examples(table))
         return finish(schema)
 
     if suite == "bitwise":
@@ -1071,7 +1088,7 @@ if __name__ == "__main__":
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
                                             "double-reductions", "double-distinct", "mixed-double", "double-presence",
-                                            "unary", "bitwise", "extrema", "integer-text",
+                                            "unary", "bitwise", "extrema", "integer-text", "some",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()

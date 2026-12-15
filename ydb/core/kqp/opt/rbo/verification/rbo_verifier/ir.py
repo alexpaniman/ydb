@@ -4811,8 +4811,10 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 for t in node.aggregates:
                     if t.function == "some":
                         continue
-                    if (snapshot.stage_graph is not None or t.distinct or t.unwrap
-                            or t.function not in {"count", "min", "max", "sum"} or t.output_type not in INTEGER_TYPES):
+                    stable = (t.function == "count"
+                              or t.function in {"min", "max"} and is_exact_group_type(t.output_type)
+                              or t.function == "sum" and t.output_type in INTEGER_TYPES)
+                    if snapshot.stage_graph is not None or t.distinct or t.unwrap or not stable:
                         _fail(f"node {node.id!r}.aggregates", "unsupported reduction alongside some")
 
             output_names = (() if node.distinct_all else node.keys) + tuple(
@@ -4839,12 +4841,16 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     _fail(trait_path, "stddev_samp requires explicit binary64 semantics")
                 double_count = (binary64_mode and trait.function == "count"
                                 and not trait.unwrap and trait.state is None and node.phase != "final")
+                # SOME copies the chosen bits, even for NaNs and signed zeros.
+                # It uses the group's shared visit order without any arithmetic.
+                double_some = logical_double and trait.function == "some" and input_column.type == DOUBLE
                 if input_column.type == DOUBLE and not (
                     (integral_average and node.phase == "final") or double_reduction or variance or double_count
-                    or node.distinct_all and trait.function == "distinct"
+                    or double_some or node.distinct_all and trait.function == "distinct"
                 ):
                     _fail(trait_path, "aggregate inputs may not consume Double")
-                if trait.output_type == DOUBLE and not (integral_average or double_reduction or variance or node.distinct_all):
+                if trait.output_type == DOUBLE and not (
+                        integral_average or double_reduction or variance or double_some or node.distinct_all):
                     _fail(trait_path, "aggregates may not produce Double")
                 if input_column.type == VOID and (
                     node.distinct_all
@@ -4984,10 +4990,9 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         )
                 elif trait.function in {"max", "min", "some"}:
                     function = trait.function
-                    if function == "some" and ((node.phase != "undefined" and snapshot.stage_graph is None)
-                                               or input_column.type not in INTEGER_TYPES):
-                        _fail(trait_path, "some requires an integer reduction with shared visit order")
-                    if not is_exact_group_type(input_column.type):
+                    if function == "some" and node.phase != "undefined" and snapshot.stage_graph is None:
+                        _fail(trait_path, "partial some requires a validated stage graph")
+                    if not double_some and not is_exact_group_type(input_column.type):
                         _fail(
                             trait_path,
                             f"{function} does not support {input_column.type!r}; "

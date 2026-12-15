@@ -1315,6 +1315,32 @@ bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
   --row-bounds 1 2 --solver "$solver"
 ```
 
+### Shared-order SOME
+
+Generate `python3 tools/regression_inputs.py "$inputs" --suite some`
+and capture through `Logical rewrites II` in generic mode. These 204
+additional queries exercise [SOME](TRUSTED_CORE.md#shared-visit-order-for-some)
+on 17 scalar types with required and optional arguments, global and
+keyed groups, multiple selections, COUNT and integer MIN.
+
+| Standalone check in both directions | Proofs | Counterexamples | Unknown |
+|---|---:|---:|---:|
+| Projection congruence at 1, 2, 3, 10 and 10¹⁸ rows, per bound | 408 | 0 | 0 |
+| Explicit SMT at one row | 408 | 0 | 0 |
+| Explicit SMT at two rows | 384 | 0 | 24 |
+| Change SOME(x) to SOME(y) at two rows | 0 | 68 | 0 |
+
+All 24 inconclusive comparisons involved Double. The explicit binary64
+check compares independent schedules, which can return different rows.
+Projection congruence matches the shared visit order on both sides.
+Enumerating both possible visit orders on the control witnesses gave
+disjoint output sets in all 68 cases.
+
+In a separate KQP run, three rows per group supplied all 512 patterns
+of NULLs in three optional columns. Each group returned six SOME
+results and a count. All 512 tuples agreed with a single shared order
+within their group, including selections of Bool, text and Double values.
+
 ### Integer casts and ASCII case
 
 Run `python3 tools/regression_inputs.py "$inputs" --suite integer-text`
