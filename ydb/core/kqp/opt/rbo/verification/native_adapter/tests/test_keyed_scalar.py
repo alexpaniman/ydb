@@ -14,7 +14,7 @@ from native_adapter.cli import main
 from native_adapter.scalar_demand import _search, find_demand_input
 from native_adapter.scalar_timing import verify_timing
 from offline.witness import bind_witness
-from rbo_verifier import guard_probe, smt, verify
+from rbo_verifier import decimal, guard_probe, smt, verify
 from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, OuterBind, Plan, Project, Projection,
@@ -22,6 +22,7 @@ from rbo_verifier.ir import (
     Limit, SnapshotError, Stage, StageEdge, StageGraph, StageOutput, SubplanOutput, Table, UniqueKey, WINDOW_RANK_FRAME,
 )
 from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
+from rbo_verifier.logical_congruence import input_cardinality_bound
 from rbo_verifier.relation import Database
 from rbo_verifier.scalar import Encoder
 from rbo_verifier.stages import Router
@@ -36,17 +37,18 @@ def col(name):
     return Expr("column", column=name)
 
 
-def pair(*, domain=True, nullable=False, null_safe=False, gate=None, output=False):
+def pair(*, domain=True, nullable=False, null_safe=False, gate=None, output=False,
+         key_type="Int64", payload="Int64"):
     """p -> scalar(v where k = p), against a checked lookup by key."""
-    tables = (Table("P", (Column("p", "Int64", nullable), Column("z", "Int64", False)), ()),
-              Table("T", (Column("k", "Int64", nullable), Column("v", "Int64", True)), ()))
+    tables = (Table("P", (Column("p", key_type, nullable), Column("z", "Int64", False)), ()),
+              Table("T", (Column("k", key_type, nullable), Column("v", payload, True)), ()))
     probe = Scan("probe", "P", (ScanColumn("p", "p"), ScanColumn("z", "z")), None, None)
     lookup = Scan("lookup", "T", (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
-    bind = OuterBind("bind", lookup.id, "p", "Int64", nullable, "arg")
+    bind = OuterBind("bind", lookup.id, "p", key_type, nullable, "arg")
     match = Expr("eq", (col("arg"), col("k")), null_safe=null_safe)
     body = Filter("body", bind.id, match)
     result = Project("result", body.id, (Projection("v", col("v")),), False)
-    call = ScalarSubplan("s", result.id, SubplanOutput("v", "Int64", True), ("use",), ("p",))
+    call = ScalarSubplan("s", result.id, SubplanOutput("v", payload, True), ("use",), ("p",))
     comparison = Expr("gt", (col("z"), col("s")))
     use = Filter("use", probe.id, comparison)
     if output:
@@ -73,7 +75,7 @@ def pair(*, domain=True, nullable=False, null_safe=False, gate=None, output=Fals
                                          Projection("one", ONE)), False)
     group = Aggregate("group", marked.id, (key,), (
         AggregateTrait("one", "count", "n", "Uint64", False, False, False),
-        AggregateTrait("v", "min", "m", "Int64", True, False, False),
+        AggregateTrait("v", "min", "m", payload, True, False, False),
     ), "undefined", False)
     checked = Project("checked", group.id, (Projection(key, col(key)), Projection("n", col("n")),
                                              Projection("s", col("m"), require_at_most_one="n")), False)
@@ -650,6 +652,48 @@ class AssignedScalarTests(unittest.TestCase):
 
 
 class KeyedScalarTests(unittest.TestCase):
+    def test_only_a_complete_parameter_tuple_fixes_the_group(self):
+        for dtype in ("Bool", "Date", "Utf8", "Decimal(12,2)"):
+            _, snapshot = pair(key_type=dtype, nullable=True)
+            probe, lookup = snapshot.plan.nodes[:2]
+            keys = Aggregate("keys", probe.id, ("p", "z"), (), "undefined", False)
+            cross = Join("cross", keys.id, lookup.id, "cross", (), TRUE)
+            plan = Plan((probe, lookup, keys, cross), cross.id, ("p", "z"), ())
+            snapshot = replace(snapshot, plan=plan)
+            schemas = ValidatedPlan(snapshot).schemas
+            for fixed, limit in ((("p", "z"), 7), (("p",), 49)):
+                # Seven rows with the same p but different z can all
+                # contribute to that one p, once for each lookup row.
+                self.assertEqual(input_cardinality_bound(snapshot, cross.id, 7, schemas, group_columns=fixed),
+                                 limit, (dtype, fixed))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_keyed_scalar_reattaches_decimal_nan_even_for_required_keys(self):
+        rows = {"P": [dict(p=decimal.NAN, z=0)], "T": [dict(k=decimal.NAN, v=42)]}
+        for nullable in (False, True):
+            before, after = pair(key_type="Decimal(12,2)", output=True, nullable=nullable, null_safe=True)
+            exact = change(after, "attach", keys=(JoinKey("p", "arg", equal_nulls=True),))
+            lost = change(after, "attach", keys=(JoinKey("p", "arg"),))
+            self.assertTrue(proves(before, exact))
+            self.assertFalse(proves(before, lost))
+            for other, expected in ((exact, "VERIFIED_BOUNDED"), (lost, "COUNTEREXAMPLE")):
+                p = verify.build_transformation_pair_problem(
+                    before, other, 2, 5000, observation_snapshot=before, explicit_rows=True)
+                bind_witness(p, rows)
+                self.assertEqual(verify.solve(p, SOLVER, 2, 5000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_keyed_singleton_keeps_the_complete_payload_type(self):
+        for dtype in ("Bool", "Date", "Timestamp", "Utf8", "String", "Decimal(12,2)"):
+            with self.subTest(dtype=dtype):
+                a, b = pair(output=True, payload=dtype)
+                self.assertTrue(proves(a, b))
+                self.assertTrue(proves(b, a))
+                self.assertFalse(proves(a, deduplicate_lookup(b)))
+                p = verify.build_transformation_pair_problem(
+                    a, b, 2, 5000, observation_snapshot=a, explicit_rows=True)
+                self.assertEqual(verify.solve(p, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_error_and_exclusion_match_duplicate_base_rows(self):
         # Three slots allow a bad group and an unrelated good group to coexist.
@@ -1028,6 +1072,30 @@ class KeyedScalarTests(unittest.TestCase):
             report = verify_timing(left, right, left, 10**18, None, 5000, 5000, "consumer")
             self.assertEqual(report["status"], "VERIFIED_BOUNDED_CONDITIONAL")
             self.assertEqual(report["proof_method"], "keyed_scalar_demand_congruence")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_masked_filter_only_proves_the_domain_without_producer_failures(self):
+        bound = 10**18
+        direct = Expr("gt", (col("z"), col("s")))
+        masked = Expr("if", (TRUE, TRUE, direct), result_type="Bool", nullable=True)
+        before, after = (change(s, "use", predicate=masked) for s in pair())
+        for a, b, side in ((before, after, "after"), (after, before, "before")):
+            self.assertFalse(proves(a, b))
+            self.assertFalse(proves(a, b, timing="consumer"))
+            probe = guard_probe.prepare(a, b, before, bound, 5000)
+            self.assertIsNotNone(probe)
+            report = guard_probe.check(probe, SOLVER, bound, 5000)
+            self.assertEqual(report["status"], "UNKNOWN")
+            self.assertEqual(report["in_domain_proof_method"], "logical_guarded_congruence")
+            self.assertEqual(report["guard_example"]["failed_guards"],
+                             [{"side": side, "node": "checked", "condition": "producer_count"}])
+            rows = report["guard_example"]["witness"]
+            self.assertEqual(len(rows["T"]), 2)
+            self.assertTrue(any(all(t["k"] == p["p"] for t in rows["T"]) for p in rows["P"]))
+        # Neither the complete predicate nor the attached counts may be lost.
+        wrong = change(after, "use", predicate=replace(masked, args=(TRUE, replace(TRUE, value=False), direct)))
+        self.assertIsNone(guard_probe.prepare(before, wrong, before, bound, 5000))
+        self.assertIsNone(guard_probe.prepare(before, deduplicate_lookup(after), before, bound, 5000))
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_removed_domain_still_checks_the_unprobed_failure(self):

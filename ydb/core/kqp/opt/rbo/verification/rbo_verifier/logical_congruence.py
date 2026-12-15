@@ -32,8 +32,8 @@ from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral
 from .scan_matching import match_scan_occurrences, scan_labels_for_aliases
 from .text_bounds import TextBounds
 from .types import (
-    DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_ordered_type,
-    VOID, key_matches_itself, partition_reduction_type,
+    DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, VOID,
+    integer_bounds, is_exact_group_type, key_matches_itself, partition_reduction_type,
 )
 from .ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, OuterBind, Project, Projection,
@@ -239,7 +239,7 @@ def _partition_window_join(join, group, row_input, aliases, schemas):
         return None
     for (field, key), link in zip(links, join.keys):
         column = schemas[group.input][key]
-        if (rows[field] != grouped[key] or not (column.type in _TRANSITIVE_TYPES | {"Bool"} or decimal.is_type(column.type))
+        if (rows[field] != grouped[key] or not is_exact_group_type(column.type)
                 or not key_matches_itself(column.type, column.nullable, equal_nulls=link.equal_nulls)):
             return None
     partition = tuple(grouped[key] for key in group.keys)
@@ -919,7 +919,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             if isinstance(sub, ScalarSubplan):
                 value = inner.columns[sub.output.column]
                 if not inner.exactly_one:
-                    if not before_evaluation or not (sub.output.type == "Bool" or is_ordered_type(sub.output.type)):
+                    if not before_evaluation or not is_exact_group_type(sub.output.type):
                         raise _OutsideAlgebra
                     if counts.product_bound(inner) > 1:
                         if (not match_scalar_errors or not isinstance(node, Filter) or len(bindings[node.id]) != 1
@@ -1688,7 +1688,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             rows = _Rows(frozenset((group,)), lifted, columns, source.max_rows if keys else 1, exactly_one=not keys)
             if before_evaluation and keys:
                 rows = replace(rows, max_rows=counts.group_bound(source.max_rows, keys, source.predicates))
-            if schemas is not None and all(schemas[node.input][k].type in _TRANSITIVE_TYPES for k in node.keys):
+            # A fixed tuple selects at most one group, including for NULL
+            # and Decimal NaN. This does not add SQL equality links.
+            if schemas is not None and all(is_exact_group_type(schemas[node.input][k].type) for k in node.keys):
                 projected = {source.columns[k]: group_key(k) for k in node.keys}
                 counts.record_group(group, source, projected)
                 if node.id == bound_group:

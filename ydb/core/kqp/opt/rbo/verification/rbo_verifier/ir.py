@@ -25,6 +25,7 @@ from .types import (
     equality_comparison_compatible,
     family,
     integer_bounds,
+    is_exact_group_type,
     is_ordered_type,
     is_scalar_type,
     ordering_comparison_compatible,
@@ -4858,7 +4859,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                                                or input_column.type not in INTEGER_TYPES
                                                or any(t.function != "some" for t in node.aggregates)):
                         _fail(trait_path, "some requires an integer reduction with shared visit order")
-                    if input_column.type != BOOL and not is_ordered_type(input_column.type):
+                    if not is_exact_group_type(input_column.type):
                         _fail(
                             trait_path,
                             f"{function} does not support {input_column.type!r}; "

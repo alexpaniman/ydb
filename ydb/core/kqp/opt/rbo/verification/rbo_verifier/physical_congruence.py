@@ -15,7 +15,7 @@ from .ir import (
     _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, column_shard_routes, plan_node_inputs, snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
 from .logical_congruence import _padded_column, input_cardinality_bound, proven_observation
-from .types import INTEGER_TYPES, STRING_TYPES, is_decimal_type, is_ordered_type, shuffle_key_type
+from .types import INTEGER_TYPES, STRING_TYPES, is_decimal_type, is_exact_group_type, shuffle_key_type
 
 
 def _combined_group(partial, final):
@@ -570,7 +570,7 @@ def _counted_scalar(nodes, checked, value, schemas, *, allow_group_keys=False):
     if (count is None or count.function != "count" or count.output_type != "Uint64" or count.output_nullable
             or schemas[group.input][count.input].nullable
             or sole is None or sole.function != "min" or (not group.keys and not sole.output_nullable)
-            or not (sole.output_type == "Bool" or is_ordered_type(sole.output_type))):
+            or not is_exact_group_type(sole.output_type)):
         return None
     return group, sole
 

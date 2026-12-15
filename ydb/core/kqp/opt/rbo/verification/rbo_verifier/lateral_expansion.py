@@ -18,7 +18,7 @@ from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names, grouped_aggregate,
     is_key_only_group, is_scalar_group, positive_prefix, projection_chain, repeatable_lookup_group, subquery_form,
 )
-from .types import INTEGER_TYPES, STRING_TYPES
+from .types import INTEGER_TYPES, STRING_TYPES, key_matches_itself
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
@@ -288,7 +288,7 @@ def repeatable_ordered_slice(validated, sub, nodes):
 def parameter_invocations(validated, sub, consumer, nodes, fresh):
     """Run a repeatable body once per DISTINCT parameter tuple.
 
-    The attachment compares nullable parameters with NULL-safe equality.
+    The attachment must recognize a copied NULL or Decimal NaN.
     Callers must justify sharing the result and retain any cardinality error.
     """
     if not _closed_probe_input(consumer.input, nodes, {}):
@@ -309,7 +309,13 @@ def parameter_invocations(validated, sub, consumer, nodes, fresh):
             nodes[ident] = replace(node, dependency=name, output=node.local_column)
             bindings.append((ident, name))
     apply = LateralApply(fresh("lookup"), domain.id, sub.root, tuple(sorted(bindings)))
-    match = tuple(JoinKey(k, v, validated.schemas[consumer.input][k].nullable) for k, v in names.items())
+
+    def attach(key, field):
+        source = validated.schemas[consumer.input][key]
+        ordinary = key_matches_itself(source.type, source.nullable, equal_nulls=False)
+        return JoinKey(key, field, equal_nulls=not ordinary)
+
+    match = tuple(attach(k, v) for k, v in names.items())
     return params, domain, apply, match
 
 
