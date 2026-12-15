@@ -18,7 +18,9 @@ from .ir import (
 )
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import _plain_projection, comparison_input, comparison_probe, result_source, unordered_inputs
+from .logical_scalar import (
+    _plain_projection, blocking_filter, comparison_input, comparison_probe, result_source, unordered_inputs,
+)
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
 from .subquery_rules import bag_consumer, copy_column, fresh_names, subquery_form
 from .types import INTEGER_TYPES
@@ -255,14 +257,18 @@ def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None):
     """A timing hypothesis belongs exclusively to the conditional diagnostic."""
     if not any(_guards(s.plan) for s in originals):
         return False
-    # Even a blocking top sort may leave a projected scalar outside the
-    # returned prefix. Do not infer demand for every group through a slice.
-    if timing is None and any(isinstance(n, Limit) or (isinstance(n, Sort) and n.limit is not None)
-                              for s in originals for n in s.plan.nodes):
+    if timing not in (None, "producer", "consumer") or any(s.semantic_mode or s.stage_graph for s in originals):
         return False
-    if (timing not in (None, "producer", "consumer")
-            or any(s.semantic_mode or s.stage_graph or not _has_only_blocking_limits(s) for s in originals)):
-        return False
+    # The compared input bags may already have lost the terminal sort
+    # and slice. Check demand at the original filter on each side.
+    for side in originals:
+        if timing is not None:
+            if not _has_only_blocking_limits(side):
+                return False
+        elif any(isinstance(n, Limit) or (isinstance(n, Sort) and n.limit is not None) for n in side.plan.nodes):
+            test = blocking_filter(side)
+            if test is None or any(sub.consumers != (test.id,) for sub in side.plan.subplans):
+                return False
     try:
         a = _split(left, bound, timing)
         if a is None:

@@ -13,8 +13,8 @@ from dataclasses import replace
 from . import smt
 from .analysis import ValidatedPlan
 from .ir import (
-    Aggregate, Expr, Filter, Join, LateralApply, PlanNode, Project, Projection,
-    ScalarSubplan, Sort, plan_node_inputs,
+    Aggregate, Expr, Filter, Join, LateralApply, Limit, PlanNode, Project, Projection,
+    ScalarSubplan, Snapshot, Sort, plan_node_inputs,
 )
 from .relation import Evaluator, MismatchBranch, Relation, RelationFamily, successful_family_reachable
 from .types import family
@@ -93,6 +93,32 @@ def result_source(nodes, plan, *, through_computed=False):
     return node, visible, consumer
 
 
+def blocking_filter(snapshot: Snapshot) -> Filter | None:
+    """Find a filter that must finish before a positive sorted prefix can return.
+
+    Sorting needs every qualifying row. This forces the filter to test all
+    its inputs, but does not force any projected value on a discarded row.
+    """
+    from .physical_congruence import _has_only_blocking_limits
+
+    if snapshot.stage_graph is not None or not _has_only_blocking_limits(snapshot):
+        return None
+    nodes = snapshot.plan.node_map()
+    site = nodes[snapshot.plan.root]
+    ordered = False
+    while _plain_projection(site) or isinstance(site, (Sort, Limit)):
+        if isinstance(site, (Sort, Limit)) and site.phase != "undefined":
+            return None
+        if isinstance(site, Limit) and site.ensure_at_most_one:
+            return None
+        if isinstance(site, Sort):
+            if not site.order:
+                return None
+            ordered = True
+        site = nodes[site.input]
+    return site if ordered and isinstance(site, Filter) else None
+
+
 def comparison_input(nodes, test: Filter):
     """Trace both operands simultaneously, including swaps and repeated aliases."""
     node = nodes[test.input]
@@ -158,6 +184,10 @@ def _can_avoid_failure(evaluator, checked, side, complete_output):
                for c in checked.columns):
         return None
     current, visible, _ = result_source(nodes, evaluator.snapshot.plan, through_computed=True)
+    if isinstance(current, (Sort, Limit)):
+        current = blocking_filter(evaluator.snapshot)
+        if current is None:
+            return None
     test = current if isinstance(current, Filter) else None
     join, predicate = comparison_input(nodes, test) if test else (current, None)
     if not isinstance(join, Join) or join.kind != "left" or join.right != checked.id:

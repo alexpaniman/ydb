@@ -2056,11 +2056,21 @@ For `logical_keyed_scalar_congruence`, review the two obligations in
    testing the value. Equal bags agree on the existence of a count above
    one. A strict proof also traces each attachment key through copies,
    filters and grouping keys to the same probe domain. It checks NULL
-   matching, rejects slices and requires a comparison with a nonnullable
-   probe or a value returned directly to the caller. This rules out a
+   matching and requires a comparison with a nonnullable probe or a
+   value returned directly to the caller. This rules out a
    failing producer with no consumer. An independent filter may move
    before the invocation only when any body row implies it. The skipped
    invocations are then empty.
+
+For a sorted prefix, check both original roots before removing the
+common order and limit. A positive TopSort or a positive Take over a
+sort must read all qualifying rows. A filter directly below that sort
+must therefore test every input, including a key outside the prefix.
+The [demand check](rbo_verifier/logical_scalar.py) follows simple copies
+and literals, and rejects streaming, zero, offset and cardinality-checking
+limits. A scalar used only in the output may never be read for a
+discarded row. Neither the structural proof nor explicit row SMT assumes
+that such a read occurred.
 
 For `logical_guarded_congruence`, retain the exclusions. A
 `logical_guard_node` excludes every failing group. A
