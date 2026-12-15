@@ -209,6 +209,19 @@ def double_average_examples():
                                f"SELECT {key}AVG({argument}) AS mean{extra} FROM `/Root/t`{predicate}{group};")
 
 
+def double_distinct_examples():
+    """Include classes with tied payloads and predicates that make them impossible."""
+    for column in ("v", "required_v"):
+        for key, group in (("", ""), ("k, ", " GROUP BY k")):
+            for predicate in ("", f" WHERE {column} > 0.0", f" WHERE {column} = 2.0"):
+                for op in ("COUNT", "SUM", "MIN", "MAX", "AVG", "STDDEV_SAMPLE"):
+                    yield ("PRAGMA YqlSelect='force';\n"
+                           f"SELECT {key}{op}(DISTINCT {column}) AS reduced FROM `/Root/t`{predicate}{group};")
+            yield f"PRAGMA YqlSelect='force';\nSELECT DISTINCT {key}{column} FROM `/Root/t`;"
+            yield (f"PRAGMA YqlSelect='force';\nSELECT {key}{column}, COUNT(*) AS n FROM `/Root/t` "
+                   f"GROUP BY {key}{column};")
+
+
 def double_reduction_examples():
     """Include changed arguments, mixed folds and groups with no contributing value."""
     for column in ("v", "required_v"):
@@ -718,9 +731,11 @@ def prepare(directory, suite="subqueries"):
             "CREATE TABLE `/Root/dims` (id Int64 NOT NULL, k Int64, PRIMARY KEY(id)) WITH (Store = COLUMN);",
         ])
 
-    if suite in ("double-averages", "double-reductions"):
+    if suite in ("double-averages", "double-reductions", "double-distinct"):
         if suite == "double-averages":
             add("GeneratedDoubleAverage", None, double_average_examples())
+        elif suite == "double-distinct":
+            add("GeneratedDoubleDistinct", None, double_distinct_examples())
         else:
             add("GeneratedDoubleReduction", None, double_reduction_examples())
         return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, v Double, required_v Double NOT NULL, "
@@ -919,7 +934,7 @@ if __name__ == "__main__":
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
-                                            "double-reductions", *SCALAR_SUITES),
+                                            "double-reductions", "double-distinct", *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

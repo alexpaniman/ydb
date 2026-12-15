@@ -23,7 +23,7 @@ def double_average(nullable=True, grouped=False):
 
 class DoubleAverageTest(unittest.TestCase):
     def test_requires_exact_logical_state(self):
-        for change in ("mode", "phase", "distinct", "unwrap", "nullable", "input", "source_type", "sum_type",
+        for change in ("mode", "phase", "unwrap", "nullable", "input", "source_type", "sum_type",
                        "count_type", "state_nullable", "exact_when_count_at_most"):
             raw = double_average()
             group = raw["plan"]["nodes"][-1]
@@ -34,7 +34,7 @@ class DoubleAverageTest(unittest.TestCase):
                 group["phase"] = "intermediate"
             elif change == "input":
                 trait["input"] = "k"
-            elif change in ("nullable", "distinct", "unwrap"):
+            elif change in ("nullable", "unwrap"):
                 trait[change] = not trait[change]
             elif change == "state_nullable":
                 trait["state"]["nullable"] = False

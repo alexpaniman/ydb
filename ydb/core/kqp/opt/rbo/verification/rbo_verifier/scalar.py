@@ -817,13 +817,21 @@ class Encoder:
     def aggregate_equal(left: Value, right: Value) -> smt.Term:
         """Return MiniKQL aggregate equality for two non-NULL values.
 
-        Aggregate de-duplication compares the underlying value codes.  This
-        differs from ordinary Decimal equality only for NaN, whose raw code is
-        equal to itself even though SQL equality reports false.
+        Decimal NaN has a single code. Double has many NaN payloads and
+        two encodings of zero. Result comparisons still observe exact bits.
         """
 
         assert left.type == right.type
+        if left.type == DOUBLE:
+            return floating.aggregate_equal(floating.Binary64(left.value), floating.Binary64(right.value))
         return smt.eq(left.value, right.value)
+
+    @classmethod
+    def same_group(cls, left: Value, right: Value) -> smt.Term:
+        return smt.or_(
+            smt.and_(left.is_null, right.is_null),
+            smt.and_(smt.not_(left.is_null), smt.not_(right.is_null), cls.aggregate_equal(left, right)),
+        )
 
     @staticmethod
     def not_distinct(left: Value, right: Value) -> smt.Term:

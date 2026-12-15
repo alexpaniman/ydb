@@ -554,8 +554,10 @@ Returning the DISTINCT subquery as a scalar succeeded under new RBO and
 raised a cardinality error under legacy in four paired minimal-table runs.
 Two equal positive zeros or two equal negative zeros yielded a single scalar
 in both modes. Both physical plans included a HashV2 shuffle between aggregate
-stages. The new-RBO representative could have either sign. Verification of
-Double grouping remains open. Run `zero_distinct` or `zero_scalar` to reproduce
+stages. The new-RBO representative could have either sign. The verifier
+now models [logical new-RBO groups](TRUSTED_CORE.md#logical-double-grouping-and-distinct).
+Legacy execution and physical partitioning remain outside that proof.
+Run `zero_distinct` or `zero_scalar` to reproduce
 the cardinality difference. [Replay instructions](runtime_ut/README.md#scalar-subquery-demand)
 
 ## TPC-DS Q6, Q14 and Q54 can raise a scalar error with empty sales tables

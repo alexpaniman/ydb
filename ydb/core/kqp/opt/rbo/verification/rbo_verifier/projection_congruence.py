@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import replace
 
+from .aggregate_inputs import fold_double_deduplication
 from .analysis import AnalysisError, analyze_validated
 from .ir import (
     Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
@@ -302,6 +303,11 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
             seen[key] = site, {k: field(("input field", site, c)) for k, c in schema.items()}
             return seen[key]
         node = context.nodes[key]
+        if isinstance(node, Aggregate) and abstract_input is None and abstract_body is None:
+            folded = fold_double_deduplication(node, context)
+            if folded is not node:
+                layouts.append((Aggregate, node.keys, node.aggregates))
+                node = folded
         if (abstract_body is None and abstract_input is None and _plain_global_count(node)
                 and not live_fields(key)
                 and _closed_probe_input(node.input, context.nodes, context.subplans_by_consumer)):
