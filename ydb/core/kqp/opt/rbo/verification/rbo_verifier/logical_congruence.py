@@ -1532,15 +1532,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         facts = replace(facts, at_most_two_values=True)
                         if stable_aggregate(t, maximum, facts):
                             continue
-                    if unstable is not None and (
-                            integral_average_input(t) or integral_deviation_input(t) or decimal_reduction(t)):
-                        unstable.add(t.output)
-                        continue
-                    if (bound_root is not None or t.state is None or t.state.kind not in
-                            {"binary64_variance_v1", "integral_double_v1"}):
+                    if bound_root is not None and unstable is None:
                         raise _OutsideAlgebra
-                    if (t.function == "avg" and t.state.kind == "integral_double_v1" and not t.unwrap
-                            and units is not None and converted is None):
+                    average = integral_average_input(t, allow_distinct=True)
+                    if average and units is not None and converted is None:
                         # DISTINCT keeps one occurrence of each source integer
                         # before conversion. Different integers can still round
                         # to the same Double and must contribute separately.
@@ -1558,6 +1553,15 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             high = min(units, min(hi, stop - 1) // divisor)
                             if bounded_average_sums(low, high, maximum, per_value):
                                 continue
+                    # A projection can use all facts about this group's
+                    # input, including a DISTINCT value bound. It cannot
+                    # assume a particular HAVING or downstream join.
+                    if unstable is not None and (average or integral_deviation_input(t) or decimal_reduction(t)):
+                        unstable.add(t.output)
+                        continue
+                    if (bound_root is not None or t.state is None or t.state.kind not in
+                            {"binary64_variance_v1", "integral_double_v1"}):
+                        raise _OutsideAlgebra
                     if not t.unwrap and not t.distinct:
                         if rejected is None:
                             rejected = rejected_variance_group(node, source, intervals, maximum, group_constants)

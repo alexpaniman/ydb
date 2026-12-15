@@ -18,6 +18,7 @@ from .ir import (
     expression_columns, plan_node_inputs,
 )
 from .logical_congruence import moment_summary, proven_observation
+from .split_aggregate import collapse_for_bag_proof
 from .subquery_rules import repeatable_lookup_group
 from .terminal_order import common_leading_keys
 from .types import DOUBLE
@@ -91,12 +92,16 @@ class _Private:
                 and (not self.markers or self.markers.isdisjoint(_value_columns(expr))))
 
 
+def _moment(trait: AggregateTrait) -> bool:
+    return integral_average_input(trait, allow_distinct=True) or integral_deviation_input(trait)
+
+
 def _hide_reductions(side, group, bound, needed):
     """Keep the groups and their multiplicities. Only hide total reductions."""
     if group.phase != "undefined" or group.distinct_all:
         return None
     floating = side.snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
-    moments = {t.output for t in group.aggregates if floating and (integral_average_input(t) or integral_deviation_input(t))}
+    moments = {t.output for t in group.aggregates if floating and _moment(t)}
     decimals = {t.output for t in group.aggregates if decimal_reduction(t)}
     if not (moments or decimals):
         return group, _Private(), False
@@ -118,10 +123,11 @@ def _hide_reductions(side, group, bound, needed):
                 return None
             discarded.add(t.output)
         else:
-            # MIN sees a member iff the raw moment does. Singleton sample
+            # MIN sees a member iff the raw moment does. DISTINCT preserves
+            # presence and cannot increase the row count. Singleton sample
             # deviation is a present NaN. AVG's Uint64 count can wrap and
             # block finalization can then emit NULL.
-            if integral_average_input(t) and maximum >= 1 << 64:
+            if integral_average_input(t, allow_distinct=True) and maximum >= 1 << 64:
                 if not t.output_nullable:
                     return None
                 discarded.add(t.output)
@@ -157,10 +163,14 @@ def _forward(node, private):
 
 
 def _erase(side: ValidatedPlan, bound: RowBound) -> _Projection | None:
+    # Split reductions use disjoint, NULL-padded columns. Reconstruct the
+    # complete inputs before deciding which results may be hidden. The
+    # surviving bags must still agree without any shared scan order.
+    side = collapse_for_bag_proof(side)
+    if side is None:
+        return None
     snapshot = side.snapshot
     plan = snapshot.plan
-    if snapshot.stage_graph:
-        return None
     nodes = plan.node_map()
     protected = {k for s in plan.subplans for k in (s.root, *s.consumers)}
     visited = set()
@@ -215,7 +225,7 @@ def _erase(side: ValidatedPlan, bound: RowBound) -> _Projection | None:
 
 
 def _has_reduction(sides):
-    return any(integral_average_input(t) or integral_deviation_input(t) or decimal_reduction(t)
+    return any(_moment(t) or decimal_reduction(t)
                for s in sides for n in s.snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates)
 
 

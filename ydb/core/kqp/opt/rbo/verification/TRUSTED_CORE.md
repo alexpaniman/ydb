@@ -2362,8 +2362,15 @@ checks this calculation and rejects the change.
 
 [The projection checker](rbo_verifier/reduction_projection.py) can prove
 part of the same result without assuming a correspondence of reduction
-schedules. It follows the result through filters, maps and unordered
-UNION ALL down to the first single-phase group on each branch. The
+schedules. For a [split aggregate](#logical-aggregates-split-across-union-all),
+first reconstruct each argument bag. Check the common input, grouping
+keys, unique producer and NULL padding of each lane, including the
+empty-group defaults and every removed unwrap. This step gives no
+guarantee about visitation or merge order. The proof of the retained
+outputs must work with independent orders on the two sides.
+
+The checker follows the result through filters, maps and unordered
+UNION ALL down to the first reconstructed or single-phase group on each branch. The
 affected nodes must form a private tree. A second consumer, a subplan
 binding or a shared result inside that tree prevents erasure. Inputs
 below the groups can still contain shared producers and subqueries.
@@ -2377,7 +2384,14 @@ pass checks every use before accepting a proof.
 
 Keep certified numeric fields that can affect the observation. For each
 remaining integral AVG or sample deviation, use a private MIN of the
-same argument. These reductions must have no DISTINCT or unwrap.
+same argument. Neither reduction may unwrap. Only integral AVG may
+use DISTINCT. Deduplication preserves presence and cannot increase the
+count. It can also make an average stable. For example, each Int16
+input to AVG(DISTINCT) occurs at most once, so even the sum of absolute
+values fits exactly in a Double. Apply the multiplicity bound to
+source integers before conversion because different integers can round
+to the same Double.
+
 MIN has a value exactly when at least one group member supplies a
 non-NULL argument. It retains this property at every group size.
 Group membership and multiplicity are unchanged. Only direct aliases
