@@ -508,6 +508,59 @@ def decimal_reduction_examples():
                    f"SELECT k, {op}({expr}) AS v FROM `/Root/rem` WHERE id >= 0 GROUP BY k;")
 
 
+def table_parameter_examples():
+    prefix = "PRAGMA YqlSelect='force';\n"
+    t = "`/Root/q`"
+    for tag in ("", "?"):
+        decl = f"DECLARE $param AS List<Struct<id:Int32{tag},value:String{tag}>>;\n"
+        other = decl.replace("$param", "$other")
+        for sql in (
+            "SELECT id, value FROM AS_TABLE($param);",
+            "SELECT id FROM AS_TABLE($param) WHERE id = 2;",
+            "SELECT id FROM AS_TABLE($param) WHERE id > 0 ORDER BY id LIMIT 2;",
+            "SELECT COUNT(*) AS n FROM AS_TABLE($param);",
+            "SELECT id,MIN(value) AS v FROM AS_TABLE($param) GROUP BY id;",
+            "SELECT id FROM AS_TABLE($param) UNION ALL SELECT id FROM AS_TABLE($param);",
+            f"SELECT p.id,q.v FROM AS_TABLE($param) AS p JOIN {t} AS q ON p.id=q.id;",
+            "SELECT p.id,q.value FROM AS_TABLE($param) AS p JOIN AS_TABLE($param) AS q ON p.id=q.id;",
+            "DECLARE $other AS List<Struct<id:Int32,value:String>>; "
+            "SELECT p.id,q.value FROM AS_TABLE($param) AS p JOIN AS_TABLE($other) AS q ON p.id=q.id;",
+            "SELECT DISTINCT id FROM AS_TABLE($param);",
+            'SELECT id, value || "!" AS v FROM AS_TABLE($param);',
+            "SELECT * FROM AS_TABLE($param);",
+            'SELECT id, value FROM AS_TABLE($param) WHERE value = "marked";',
+            f"SELECT id FROM {t} WHERE id IN (SELECT id FROM AS_TABLE($param));",
+            "SELECT id,SUM(id) AS x FROM AS_TABLE($param) GROUP BY id HAVING COUNT(*) > 1;",
+            "SELECT id, value FROM AS_TABLE($param) ORDER BY value LIMIT 2;",
+            "SELECT id FROM AS_TABLE($param);",
+            "SELECT id FROM AS_TABLE($param) WHERE id <> 2;",
+            "SELECT id FROM AS_TABLE($param) WHERE id IS NOT NULL;",
+            "SELECT id FROM AS_TABLE($param) WHERE id = id;",
+            "SELECT id, COUNT(*) AS n FROM AS_TABLE($param) GROUP BY id;",
+            "SELECT id, COUNT(value) AS n FROM AS_TABLE($param) GROUP BY id;",
+            "SELECT id FROM AS_TABLE($param) WHERE id >= 2;",
+            "SELECT id FROM AS_TABLE($param) WHERE id > 2;",
+            other + "SELECT id FROM AS_TABLE($param) UNION ALL SELECT id FROM AS_TABLE($other);",
+            other + "SELECT id FROM AS_TABLE($other) UNION ALL SELECT id FROM AS_TABLE($param);",
+            other + "SELECT id FROM AS_TABLE($param) UNION ALL SELECT id FROM AS_TABLE($other) WHERE id > 2;",
+            other + "SELECT id FROM AS_TABLE($other) UNION ALL SELECT id FROM AS_TABLE($param) WHERE id > 2;",
+            f"SELECT p.id,q.v FROM AS_TABLE($param) AS p LEFT JOIN {t} AS q ON p.id=q.id;",
+            "DECLARE $x AS Int32; SELECT id FROM AS_TABLE($param) WHERE id = $x;",
+            "DECLARE $x AS Int32; SELECT id FROM AS_TABLE($param) WHERE id <> $x;",
+            "SELECT p.id FROM AS_TABLE($param) AS p;",
+        ):
+            yield prefix + decl + sql
+        for label in ("p.id", "p.id AS id"):
+            for join in ("CROSS JOIN AS_TABLE($param) AS q", "JOIN AS_TABLE($param) AS q ON p.id=q.id"):
+                yield prefix + decl + f"SELECT {label} FROM AS_TABLE($param) AS p {join};"
+        for window in ("COUNT(*) OVER (PARTITION BY id)", "SUM(id) OVER (ORDER BY id)", "DENSE_RANK() OVER (ORDER BY id)"):
+            yield prefix + decl + f"SELECT id, {window} AS n FROM AS_TABLE($param) WHERE id >= 0 ORDER BY id;"
+    for dtype in ("Bool", "Int8", "Int16", "Int32", "Int64", "Uint8", "Uint16", "Uint32", "Uint64", "Double",
+                  "String", "Utf8", "Decimal(15,3)", "Date", "Datetime", "Timestamp", "Interval", "JsonDocument", "DyNumber"):
+        yield (prefix + f"DECLARE $rows AS List<Struct<z:{dtype},a:{dtype}?,keyid:Uint64>>;\n"
+               "SELECT a,z,keyid FROM AS_TABLE($rows) WHERE keyid > 0u;")
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -527,6 +580,16 @@ def prepare(directory, suite="subqueries"):
             raise ValueError(f"no SQL fixtures for {suite}")
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if suite == "table-parameters":
+        path = RBO / "basic/kqp_rbo_yql_basic_ut.cpp"
+        body = section(path.read_text(), "Y_UNIT_TEST_TWIN(AsTable,", "Y_UNIT_TEST_TWIN(SqlInScalarListParameters,")
+        queries_sql = [s for s in literals(body) if s.startswith("DECLARE")]
+        if not queries_sql or not all("AS_TABLE($param)" in sql for sql in queries_sql):
+            raise ValueError("unexpected AS_TABLE queries")
+        add("AsTable", path, queries_sql)
+        add("GeneratedTableParameter", None, table_parameter_examples())
+        return finish(["CREATE TABLE `/Root/q` (id Int32 NOT NULL, v String, PRIMARY KEY (id)) WITH (STORE=COLUMN);"])
 
     if suite == "numeric-remainders":
         add("GeneratedNumericRemainder", None, numeric_remainder_examples())
@@ -800,7 +863,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "filtered-windows",
                                             "filtered-aggregates", "window-ranges", "remainders",
-                                            "numeric-remainders", "decimal-reductions",
+                                            "numeric-remainders", "decimal-reductions", "table-parameters",
                                             "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",

@@ -25,6 +25,31 @@ its premise cannot be established.
 | Compare two executions | [observation](rbo_verifier/observation.py) | Errors agree with errors. Successful observations require identical multiplicities or identical ordered rows, as chosen above. |
 | Compare all possible executions | [outcomes](rbo_verifier/outcomes.py), [comparison proofs](rbo_verifier/comparison_proofs.py), [solver protocol](rbo_verifier/verify.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
 
+### Row list parameters
+
+The [exporter](native_structure_export_impl.h) marks an `EmptySource`
+with an input as incomplete and preserves its expression. The
+[adapter](native_adapter/table_parameters.py) accepts that form only
+for an unstaged logical leaf with a single direct external `Parameter`.
+It checks the ListType and StructType descriptors, field names, types
+and nullability against the annotated list. Following
+[ComputeTypes](../kqp_rbo_type_ann.cpp), the registry name of each
+output ID selects the source field. Changing the order of the numbered
+fields cannot swap their meanings.
+
+The [lowerer](native_adapter/lower.py) creates one ordinary bounded
+input relation per parameter name. It keeps the full declaration even
+when the consumer needs only some fields or just a count. Equal names
+must agree on their declarations. `AS_TABLE(` is reserved at the start
+of a catalog identity so a physical table cannot supply these rows.
+The relation has no unique keys, storage limits or routing metadata.
+The empty list, repeated rows and NULLs in optional fields are possible.
+Each list of length at most the table bound maps to the corresponding
+row slots. Both plans read the same slots. The usual SQL bag or sorted
+result observation applies. The [tests](native_adapter/tests/test_table_parameters.py)
+exercise repeated reads, separate parameters, invalid declarations and
+the difference between zero and one available element.
+
 ### Reading repeated type annotations
 
 The [native reader](native_adapter/archive.py) hashes the original file.
