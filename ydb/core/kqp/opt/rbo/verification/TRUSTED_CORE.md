@@ -217,6 +217,41 @@ format adds a dot and six digits for a nonzero fraction, giving 27 bytes.
 The symbolic model constrains length and injectivity. A difference that
 depends on the other bytes still needs witness validation.
 
+### Unicode text
+
+The [adapter](native_adapter/udfs.py) checks the function name, both
+copies of the signature, argument types, AutoMap, optional argument
+count and execution flags. The [runtime implementations](../../../../../../yql/essentials/udfs/common/unicode_base/lib/unicode_base_udf.h)
+take valid Utf8. For each present value with `n` code points and `b`
+bytes, `n ≤ b ≤ 4n` and `b < 2³²`. A count of zero identifies the
+empty string. For a selected literal, the [SMT facts](rbo_verifier/text_facts.py)
+use its actual code point count. Combining marks count separately.
+
+`Unicode::Substring` [skips twice](../../../../../../util/charset/utf8.cpp).
+Clip the offset to `n`, then clip the length to the remaining count.
+A NULL offset means zero. A missing or NULL length takes the rest.
+This avoids overflow when both arguments are large. The resulting
+string has exactly the clipped count and can use at most the source
+byte length. Taking all code points returns the source. Otherwise the
+content can remain abstract, shared across calls with the same source
+and clipped bounds.
+
+`Unicode::Strip` can only remove characters. `Unicode::ReplaceAll`
+uses [SubstGlobal](../../../../../../util/string/subst.cpp), which
+skips empty patterns and replaces non-overlapping occurrences.
+Replacing a pattern with itself leaves the input unchanged. The
+checker requires a literal replacement. For a nonempty literal
+pattern, its byte length bounds the replacement length. A variable
+pattern permits a replacement of at most one byte. Either the pattern
+is empty or each occurrence consumes at least that many bytes.
+
+The [string predicates](../../../../../../yql/essentials/udfs/common/string/string_udf.cpp)
+wrap the corresponding byte tests with a false result on missing
+input. Character classes use separate deterministic functions for
+each reviewed Unicode UDF. The verifier never infers platform-specific
+character classifications from Python. A candidate counterexample
+must survive the [independent check](#checking-a-witness-with-abstract-functions).
+
 ### Binary64 scalar expressions
 
 The [scalar encoder](rbo_verifier/scalar.py) keeps NULL separate from the
@@ -2361,9 +2396,11 @@ passes to that aggregate.
 For AVG of the byte size of a stored string, a signed 32-bit upper bound on
 the cell length gives an exact binary64 sum through 4,194,304 input rows.
 One more row still gives the same final rounded average in every grouping.
-That storage bound also allows direct `Unicode.ToUpper` on required or
-optional Utf8. Each output code point uses at most twice its input byte
-length, and a NULL input returns NULL.
+That storage bound also allows direct `Unicode.ToUpper`, `Unicode.ToLower`
+and `Unicode.ToTitle` on required or optional Utf8. The wide character
+mapping keeps ASCII within ASCII and maps each non-ASCII code point
+to at most four bytes. Thus the output uses at most twice the input
+byte length. A NULL input returns NULL.
 A DataShard scan supplies a 16 MiB per-cell bound, giving an exact byte-length
 sum for AVG through 536,870,912 rows. A ColumnShard scan
 supplies the signed 32-bit Arrow byte-offset bound. A Project can tighten

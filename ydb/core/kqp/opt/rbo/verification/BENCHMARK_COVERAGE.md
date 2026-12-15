@@ -1373,6 +1373,46 @@ bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
   --row-bounds 1 2 --solver "$solver"
 ```
 
+### Unicode and string predicates
+
+The [OLAP test](../../../ut/rbo/olap/kqp_rbo_olap_ut.cpp) uses
+`Unicode::GetLength`, `Unicode::Substring`, `Unicode::ReplaceAll` and
+`String::Contains` in a filter below DISTINCT. The [generator](tools/regression_inputs.py)
+also projects 24 expressions on a required and an optional column.
+These 49 queries are separate from the frozen benchmark counts.
+
+At `c00c38032ea`, two queries proved and 47 failed to load. After
+adding [Unicode support](TRUSTED_CORE.md#unicode-text), all 49 proved
+in both directions at 1, 2, 10 and 10¹⁸ rows per table. Explicit SMT
+agreed at one and two rows. All 196 deliberate changes across both
+directions and both small bounds gave counterexamples.
+
+For the OLAP control, change `END IN ('c')` to `END IN ('s')`. On the
+one-row input `(D, S, V) = ('l', 'm', 'm')` the original returns
+`'m'` and the changed query returns no rows. KQP reproduced all four
+examples with OLAP pushdown disabled because the test ColumnShard
+lacked the Unicode module. This checks logical evaluation only.
+For the generated cases, add one to the length, negate a predicate
+or invert the filter on D. Evaluating the expressions and filters
+in KQP on each distinct witness row reproduced all 192 differences
+after applying the original ordering.
+
+From the repository root, capture the plans once and replay a pair
+offline. Add `--rows 2 --explicit-rows` in place of `--row-bounds ...`
+to check the small bounds independently.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite unicode
+"$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \
+  --query-dir "$work/queries" --query-mode generic --native-structure \
+  --rbo-stop-after-stage 'Inline duplicated definitions' --rbo-transformation-prefix-output "$work/stages"
+p="$work/stages/OlapFilterPeephole-01.sql"
+"$v/bin/kqp_rbo_verify" --native "$p/native-structure-0.json" "$p/native-structure-1.json" \
+  --observation "$p/native-structure-0.json" --solver "$RBO_Z3" --row-bounds 1 2 10 1000000000000000000
+```
+
 ### UTC and interval expressions
 
 Generate the two suites in separate empty directories. Capture through

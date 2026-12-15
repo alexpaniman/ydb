@@ -11,7 +11,7 @@ except ImportError:
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column, Expr, Filter, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, StageEdge,
-    Table, parse_snapshot,
+    SnapshotError, Table, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
@@ -180,6 +180,54 @@ class TextFunctionTest(unittest.TestCase):
         parsed = _text_call("ParseInteger", y, kind="Int64", nullable=True)
         present = Expr("exists", (_text_call("FormatInteger", parsed, nullable=True),))
         self.assertEqual(self.compare(present, Expr("exists", (parsed,))).status, "VERIFIED_BOUNDED")
+
+    def test_unicode_length_counts_code_points_and_preserves_nulls(self):
+        x, y = Expr("column", column="x"), Expr("column", column="y")
+        for value in ("", "abc", "é", "e\u0301", "é\x00𐐀"):
+            n = _text_call("Unicode.GetLength", x, kind="Uint64")
+            gate = Expr("eq", (x, _literal(value)))
+            self.assertEqual(self.compare(n, _literal(len(value), "Uint64"), gate=gate).status, "VERIFIED_BOUNDED")
+            if not value.isascii():
+                changed = self.compare(n, _literal(len(value.encode()), "Uint64"), gate=gate)
+                self.assertEqual(changed.status, "COUNTEREXAMPLE")
+        length = _text_call("Unicode.GetLength", y, kind="Uint64", nullable=True)
+        self.assertEqual(self.compare(Expr("exists", (length,)), Expr("exists", (y,))).status, "VERIFIED_BOUNDED")
+
+    def test_unicode_substring_skips_offset_then_length(self):
+        x = Expr("column", column="x")
+        n = _text_call("Unicode.GetLength", x, kind="Uint64")
+        null = Expr("null", result_type="Uint64", nullable=True)
+        one = _literal(1, "Uint64")
+        huge = _literal(2**64 - 1, "Uint64")
+
+        def part(offset, length):
+            return _text_call("Unicode.Substring", x, offset, length)
+
+        for sliced, expected in ((part(null, null), x), (part(null, n), x),
+                                 (part(n, huge), _literal("")), (part(huge, one), _literal(""))):
+            self.assertEqual(self.compare(sliced, expected).status, "VERIFIED_BOUNDED")
+        gate = Expr("eq", (x, _literal("é☀😀")))
+        for length, expected in ((huge, 2), (null, 2), (one, 1)):
+            count = _text_call("Unicode.GetLength", part(one, length), kind="Uint64")
+            self.assertEqual(self.compare(count, _literal(expected, "Uint64"), gate=gate).status, "VERIFIED_BOUNDED")
+
+    def test_unicode_replace_checks_bytes_and_empty_pattern(self):
+        x = Expr("column", column="x")
+        same = _text_call("Unicode.ReplaceAll", x, _literal(""), _literal("added"))
+        self.assertEqual(self.compare(same, x).status, "VERIFIED_BOUNDED")
+        smaller = _text_call("Unicode.ReplaceAll", x, _literal("é"), _literal("ab"))
+
+        def size(term):
+            return _text_call("Size", term, kind="Uint32")
+
+        test = Expr("lte", (size(smaller), size(x)))
+        self.assertEqual(self.compare(test, _literal(True, "Bool")).status, "VERIFIED_BOUNDED")
+        for needle in (x, _literal("a")):
+            longer = _text_call("Unicode.ReplaceAll", x, needle, _literal("é"))
+            with self.assertRaisesRegex(SnapshotError, "non-growing"):
+                self.compare(longer, x)
+        with self.assertRaisesRegex(SnapshotError, "Utf8"):
+            self.compare(_text_call("Unicode.GetLength", x, kind="Uint64"), _literal(0, "Uint64"), x_type="String")
 
     def test_ascii_case_preserves_length_but_operations_differ(self):
         x = Expr("column", column="x")

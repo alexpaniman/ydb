@@ -36,6 +36,8 @@ from .types import (
     SCALAR_EXTREMA,
     TEMPORAL_UNARY,
     TEXT_CONVERSIONS,
+    UNICODE_CASE,
+    UNICODE_TEXT,
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, VOID,
     integer_bounds, is_exact_group_type, key_matches_itself, partition_reduction_type,
 )
@@ -714,9 +716,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             return columns[expr.column]
         pure_text = expr.kind == "text_call" and expr.fingerprint in {
             "StartsWith", "EndsWith", "StringContains", "Substring", "Size", "Like", "ValidateUtf8",
-            "ParseDate", "ParseTimestamp", *TEXT_CONVERSIONS}
-        if expr.kind == "text_call" and expr.fingerprint == "Unicode.ToUpper":
-            # A stored string is at most 2**31-1 bytes. Uppercasing a valid
+            "ParseDate", "ParseTimestamp", *TEXT_CONVERSIONS, *UNICODE_TEXT}
+        if expr.kind == "text_call" and expr.fingerprint in UNICODE_CASE:
+            # A stored string is at most 2**31-1 bytes. Changing the case of a valid
             # Utf8 input can at most double its byte length.
             arg, = expr.args
             pure_text = not before_evaluation or all(text.bound(arg, columns, env, limits) <= MAX_STORED_TEXT_BYTES

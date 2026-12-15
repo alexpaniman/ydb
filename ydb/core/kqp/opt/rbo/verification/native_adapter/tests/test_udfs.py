@@ -36,7 +36,7 @@ class Calls:
     def list(self, *children):
         return self.f.expr("List", children=children)
 
-    def apply(self, name, args, result, values, *, user=(), blocks=False, automap=True):
+    def apply(self, name, args, result, values, *, user=(), blocks=False, automap=True, optional_last=False):
         f = self.f
         def described(call, text, children):
             return f.call(call, children, {"kind": 9, "text": f"Type<{text}>", "flags": 0})
@@ -49,9 +49,13 @@ class Calls:
             usertype = self.desc("Void")
         params = [self.list(self.desc(args[0]), *([self.atom(""), self.atom("1")] if automap else [])),
                   *(self.list(self.desc(a)) for a in args[1:])]
-        argtypes = ",".join((args[0] + ("{Flags:AutoMap}" if automap else ""), *args[1:]))
+        descriptors = [args[0] + ("{Flags:AutoMap}" if automap else ""), *args[1:]]
+        if optional_last:
+            descriptors[-1] = "[" + descriptors[-1] + "]"
+        argtypes = ",".join(descriptors)
         signature = f"Callable<({argtypes})->{result}>"
-        cached = described("CallableType", signature, [self.list(), self.list(self.desc(result)), *params])
+        header = self.list(self.atom("1")) if optional_last else self.list()
+        cached = described("CallableType", signature, [header, self.list(self.desc(result)), *params])
         flags = [self.list(self.atom(v)) for v in (("blocks", "strict") if blocks else ("strict",))]
         fn = f.call("Udf", [self.atom(name), f.call("Void", [], fixtures.data_type("Void")), usertype, self.atom(""),
                             cached, self.desc("Void"), self.atom(""), self.list(*flags)],
@@ -100,6 +104,40 @@ class UdfTest(unittest.TestCase):
         f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(predicate, fixtures.data_type("Bool"))
         self.assertEqual(fixtures.SolverTest.verdict(self, before, f.raw), "VERIFIED_BOUNDED")
         self.assertEqual(fixtures.SolverTest.verdict(self, f.drop_filter(), f.raw), "COUNTEREXAMPLE")
+
+    def test_unicode_substring_checks_optional_length_and_character_count(self):
+        for supplied in (True, False):
+            f = fixtures.Fixture()
+            u = Calls(f)
+
+            def count(_):
+                def index(n):
+                    return f.call("Just", [u.literal("Uint64", n)], u.annotation("Uint64?"))
+
+                values = [u.literal("Utf8", "é日🙂"), index(1)]
+                if supplied:
+                    values.append(index(1))
+                part = u.apply("Unicode.Substring", ("Utf8", "Uint64?", "Uint64?"), "Utf8", values,
+                               blocks=True, optional_last=True)
+                return u.apply("Unicode.GetLength", ("Utf8",), "Uint64", [part], blocks=True)
+
+            self.assert_filter(f, count, lambda _: u.literal("Uint64", 1 if supplied else 2))
+            flag = next(n for n in f.expressions if n["content_hex"] == fixtures.hx("blocks"))
+            flag["content_hex"] = fixtures.hx("unexpected-setting")
+            with self.assertRaises(AdapterError):
+                lower(f.raw)
+
+    def test_string_udfs_on_missing_haystack_return_false(self):
+        for name in ("String.Contains", "String.StartsWith", "String.EndsWith"):
+            f = fixtures.Fixture()
+            u = Calls(f)
+
+            def predicate(_):
+                missing = f.call("Nothing", [u.desc("String?")], u.annotation("String?"))
+                return u.apply(name, ("String?", "String"), "Bool", [missing, u.literal("String", "")],
+                               blocks=name == "String.Contains", automap=False)
+
+            self.assert_filter(f, predicate, lambda _: u.literal("Bool", "false"))
 
     def test_day_interval_and_udf_signature(self):
         f = fixtures.Fixture()
