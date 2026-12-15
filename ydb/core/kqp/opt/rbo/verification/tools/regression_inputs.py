@@ -198,6 +198,16 @@ def distinct_deviation_examples(kind):
                        f"SELECT {key}STDDEV_SAMPLE(DISTINCT {column}) AS sd FROM `/Root/t{kind}`{predicate}{group};")
 
 
+def extrema_examples(table):
+    """Scalar, NULL-propagating extrema over common and mixed integer inputs."""
+    for fn in ("GREATEST", "LEAST"):
+        for args in ("x, y", "x, z", "x, y, z", "y, x, z, y"):
+            yield (f"PRAGMA YqlSelect='force';\nSELECT {fn}({args}) AS result FROM `/Root/{table}` "
+                   "WHERE k > 0 AND id > 3;")
+        yield (f"PRAGMA YqlSelect='force';\nSELECT id FROM `/Root/{table}` "
+               f"WHERE k > 0 AND {fn}(x, y, z) = z;")
+
+
 def bitwise_examples(widths):
     """Cover both directions, out-of-range counts and mixed unsigned widths."""
     def select(term):
@@ -801,6 +811,17 @@ def prepare(directory, suite="subqueries"):
             "CREATE TABLE `/Root/dims` (id Int64 NOT NULL, k Int64, PRIMARY KEY(id)) WITH (Store = COLUMN);",
         ])
 
+    if suite == "extrema":
+        schema = []
+        types = ("Int8", "Int16", "Int32", "Int64", "Uint8", "Uint16", "Uint32", "Uint64",
+                 "Double", "Decimal(12,2)", "String", "Utf8", "Bool", "Date", "Datetime", "Timestamp", "Interval")
+        for i, (x, t) in enumerate([(t, t) for t in types] + [("Int32", "Int64")]):
+            table = f"t{i}"
+            schema.append(f"CREATE TABLE `/Root/{table}` (id Int64 NOT NULL, k Int64, x {x}, y {t}, z {t} NOT NULL, "
+                          "PRIMARY KEY(id)) WITH (Store = COLUMN);")
+            add(f"GeneratedExtrema{i:02}", None, extrema_examples(table))
+        return finish(schema)
+
     if suite == "bitwise":
         widths = (8, 16, 32, 64)
         fields = [f"i{w} Int{w}, u{w} Uint{w}, v{w} Uint{w} NOT NULL" for w in widths]
@@ -1025,7 +1046,7 @@ if __name__ == "__main__":
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
                                             "double-reductions", "double-distinct", "mixed-double", "double-presence",
-                                            "unary", "bitwise",
+                                            "unary", "bitwise", "extrema",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()

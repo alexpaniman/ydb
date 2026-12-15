@@ -284,6 +284,14 @@ def is_ordered_type(scalar_type: str) -> bool:
     )
 
 
+SCALAR_EXTREMA = frozenset({"least", "greatest"})
+
+
+def supports_scalar_extrema(scalar_type: str) -> bool:
+    """Data slots with reviewed MiniKQL scalar Min and Max overloads."""
+    return scalar_type in {BOOL, DOUBLE} or (is_ordered_type(scalar_type) and scalar_type != "Timestamp64")
+
+
 def is_exact_group_type(scalar_type: str) -> bool:
     """Grouping preserves one exact value, including NULL and Decimal NaN.
 

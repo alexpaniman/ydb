@@ -266,6 +266,18 @@ class Kernel:
     def sqrt(self, value: Binary64) -> Binary64:
         return self._apply("sqrt", value.bits)
 
+    def scalar_extremum(self, left: Binary64, right: Binary64, *, maximum: bool) -> Binary64:
+        """C fmin/fmax and LLVM minnum/maxnum can differ on exceptional payloads."""
+        x, y = _order_key(left), _order_key(right)
+        tied_zero_signs = smt.and_(smt.eq(x, y), smt.not_(smt.eq(left.bits, right.bits)))
+        ambiguous = smt.or_(is_nan(left), is_nan(right), tied_zero_signs)
+        choose_left = smt.lt(y, x) if maximum else smt.lt(x, y)
+        exact = smt.ite(choose_left, left.bits, right.bits)
+        if ambiguous == smt.FALSE:
+            return Binary64(exact)
+        other = self._apply("fmax" if maximum else "fmin", left.bits, right.bits)
+        return Binary64(smt.ite(ambiguous, other.bits, exact))
+
     def round_to_integer(self, operation: str, value: Binary64) -> Binary64:
         """Keep each total rounding function distinct, including on exceptional inputs."""
         if operation not in ROUNDING_RESULTS:

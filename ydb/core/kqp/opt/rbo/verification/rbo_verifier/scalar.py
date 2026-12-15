@@ -11,6 +11,7 @@ from .ir import DOUBLE_UNARY, NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS, Expr,
 from .list_parameters import LIST_TYPES, ListParameter
 from .types import (
     BIT_OPERATIONS,
+    SCALAR_EXTREMA,
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, OPAQUE_INPUT_TYPES, VOID,
     family, integer_bounds, integer_width, is_scalar_type,
 )
@@ -366,6 +367,10 @@ class Encoder:
                 right,
                 null_safe=expression.kind == "eq" and expression.null_safe,
             )
+
+        if expression.kind in SCALAR_EXTREMA:
+            left, right = (self._evaluate(arg, row, bindings, relational_values) for arg in expression.args)
+            return self._extremum(left, right, maximum=expression.kind == "greatest")
 
         if expression.kind in BIT_OPERATIONS:
             width = integer_width(expression.result_type)
@@ -1002,6 +1007,28 @@ class Encoder:
             assert isinstance(value, decimal.Literal)
             return smt.int_value(decimal.literal_code(value, scalar_type))
         return _literal(scalar_type, value)
+
+    def _extremum(self, left: Value, right: Value, *, maximum: bool) -> Value:
+        """Strict scalar Min or Max. Both operands already have the common type."""
+        dtype = left.type
+        x, y = left.value, right.value
+        if dtype == DOUBLE:
+            if self.binary64 is None:
+                raise smt.SmtError("Double extrema require explicit binary64 mode")
+            value = self.binary64.scalar_extremum(
+                self._binary64_value(left), self._binary64_value(right), maximum=maximum).bits
+        elif dtype == BOOL:
+            value = smt.or_(x, y) if maximum else smt.and_(x, y)
+        else:
+            # Strings use their byte-order ranks. Decimal coefficients have
+            # equal scales and ordered infinities. Either Min or Max prefers
+            # a comparable operand over Decimal NaN.
+            value = smt.ite(smt.lt(y, x) if maximum else smt.lt(x, y), x, y)
+            if decimal.is_type(dtype):
+                nan = smt.int_value(decimal.NAN)
+                value = smt.ite(smt.eq(x, nan), y, smt.ite(smt.eq(y, nan), x, value))
+        limit = max_selected_text_bytes((left, right)) if dtype in {"String", "Utf8"} else None
+        return Value(dtype, smt.or_(left.is_null, right.is_null), value, max_text_bytes=limit)
 
     def _comparison(
         self,

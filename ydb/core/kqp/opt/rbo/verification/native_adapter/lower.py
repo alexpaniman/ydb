@@ -290,7 +290,7 @@ class Lowerer:
             return Scalar({"kind": "bound", "depth": bindings.index(node_id)}, *scalar_type(node["type"]))
         require(node["kind"] == "Callable", "free argument or non-callable scalar")
         name = unhex(node["content_hex"])
-        self.safe(node, unordered=name in EQUALITY_CALLS or name in {"And", "Or"})
+        self.safe(node, unordered=name in EQUALITY_CALLS or name in {"And", "Or", "Min", "Max"})
         children = node["children"]
         member = self.atom(children[1]) if name == "Member" and len(children) == 2 else None
         annotated = column_type(node["type"], member, self.carriers) if node["type"] is not None else None

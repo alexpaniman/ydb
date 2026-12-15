@@ -12,6 +12,11 @@ Intermediate hash-combine flushes split that visitation into shared epochs.
 Final hash aggregation retains one state per group even when
 spilling. Extra orders/flushes conservatively enlarge possible executions.
 
+[Scalar Double extrema](../TRUSTED_CORE.md#scalar-minimum-and-maximum)
+assume the ordinary numerical order for non-NaN operands, including
+infinities and subnormals. Opposite signs of zero and inputs containing
+NaNs use arbitrary shared deterministic primitives on ordered payloads.
+
 For [logical AVG of Double](../TRUSTED_CORE.md#logical-avg-of-double),
 the model assumes the YQL sum and count update and merge operations. A
 common ordered tree combines the visited rows, skipping NULLs separately

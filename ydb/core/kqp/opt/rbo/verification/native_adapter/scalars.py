@@ -9,7 +9,8 @@ import struct
 from rbo_verifier import decimal
 from rbo_verifier.types import (
     DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, bit_result, equality_comparison_compatible, integer_bounds,
-    integer_arithmetic_type, is_decimal_type, ordering_comparison_compatible, supports_stable_pickle, temporal_arithmetic,
+    integer_arithmetic_type, is_decimal_type, ordering_comparison_compatible, supports_scalar_extrema,
+    supports_stable_pickle, temporal_arithmetic,
 )
 
 from .archive import AdapterError, require
@@ -75,6 +76,24 @@ _BIT_OPERATIONS = {
     "BitAnd": "bit_and", "BitOr": "bit_or", "BitXor": "bit_xor", "BitNot": "bit_not",
     "ShiftLeft": "shift_left", "ShiftRight": "shift_right", "RotLeft": "rotate_left", "RotRight": "rotate_right",
 }
+
+
+def _extremum(name, args):
+    require(len(args) >= 2 and supports_scalar_extrema(args[0].type)
+            and all(a.signature == args[0].signature for a in args),
+            f"{name} requires at least two operands converted to the same supported type")
+    dtype, nullable = args[0].signature
+
+    def combine(begin, end):
+        # TProgramBuilder::BuildMinMax splits at size / 2. Retain the
+        # captured order even when YQL sets its unordered children flag.
+        if end == begin + 1:
+            return args[begin].expression
+        middle = (begin + end) // 2
+        return {"kind": "least" if name == "Min" else "greatest", "type": dtype, "nullable": nullable,
+                "left": combine(begin, middle), "right": combine(middle, end)}
+
+    return Scalar(combine(0, len(args)), dtype, nullable)
 
 
 def _bit_operation(name, args):
@@ -417,6 +436,8 @@ def bool_xor(name, args):
 
 
 DEFAULT_SCALAR_HANDLERS = {
+    "Min": _extremum,
+    "Max": _extremum,
     **{name: _bit_operation for name in _BIT_OPERATIONS},
     **{name: _boolean_call for name in ("And", "Or", "Not")},
     **{name: _comparison for name in COMPARISON_CALLS},

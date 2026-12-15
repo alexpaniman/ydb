@@ -360,6 +360,12 @@ The [binary64 model](../TRUSTED_CORE.md#binary64-scalar-expressions)
 distinguishes numeric equality, null-safe equality and exact result bits.
 Static Double `IN` lists require finite Double literals.
 
+Scalar `GREATEST` and `LEAST` require at least two inputs converted to
+one common type. Any missing argument gives NULL. The adapter retains
+the captured order and MiniKQL's binary evaluation tree. See the
+[scalar extrema model](../TRUSTED_CORE.md#scalar-minimum-and-maximum)
+for Decimal NaNs and Double ties.
+
 The integer handlers cover `+`, `-`, `*`, `/` and `%` across all pairs of
 signed and unsigned 8-, 16-, 32- and 64-bit types. For example, `-7 % 3`
 is −1 and `7 % -3` is 1. Both integer division and remainder return NULL

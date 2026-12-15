@@ -150,6 +150,32 @@ factored status predicates with directly enumerated successful tuples
 and errors under symbolic guards. The [SMT tests](ut/test_smt.py)
 check that the formula through `check-sat` stays byte-identical.
 
+### Scalar minimum and maximum
+
+`LEAST` and `GREATEST` lower to YQL `Min` and `Max`. The [adapter](native_adapter/scalars.py)
+requires the common data type and optionality inserted by YQL. It splits
+each list of arguments after the first ⌊n/2⌋ entries, following
+[BuildMinMax](../../../../../../yql/essentials/minikql/mkql_program_builder.cpp).
+The native archive retains child order even when YQL marks the inputs
+unordered. The verifier retains that order through each binary call.
+
+Any missing operand makes a scalar result NULL. The [encoder](rbo_verifier/scalar.py)
+orders integers and the supported temporal values numerically, text by
+its byte-order rank and Booleans with false first. A text result inherits
+the larger of the two byte bounds when both are known. With equal-scale
+Decimal operands, [Min](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_min.cpp)
+and [Max](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_max.cpp)
+prefer a comparable operand over NaN. Two Decimal NaNs return NaN.
+
+For Double, the [kernel](rbo_verifier/floating.py) selects the exact
+numeric extremum unless either operand is NaN or the two zero signs
+differ. These cases use separate shared functions for scalar minimum
+and maximum on the ordered pair of input payloads. This leaves the
+exceptional result unconstrained for both proofs and witness replay.
+Swapping the operands can therefore give `UNKNOWN` when output bits matter.
+The [regression examples](BENCHMARK_COVERAGE.md#scalar-extrema) include
+both swapping arguments and changing the operation itself.
+
 ### Binary64 scalar expressions
 
 The [scalar encoder](rbo_verifier/scalar.py) keeps NULL separate from the
