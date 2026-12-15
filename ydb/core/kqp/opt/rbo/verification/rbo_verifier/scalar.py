@@ -5,13 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Mapping, TypeAlias
 
-from . import decimal, floating, smt, stable_pickle, text_facts
+from . import decimal, floating, smt, stable_pickle, temporal, text_facts
 from .arithmetic_proof import ArithmeticProof
 from .ir import DOUBLE_UNARY, NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS, Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
 from .types import (
     ASCII_CASE,
     BIT_OPERATIONS,
+    FROM_UNITS,
+    TEMPORAL_LAYOUTS,
+    TEMPORAL_UNARY,
+    UNIT_MICROS,
+    UTC_FORMAT_BYTES,
+    UTC_START,
+    temporal_int_fits,
     MAX_FORMATTED_INTEGER_BYTES,
     SCALAR_EXTREMA,
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, OPAQUE_INPUT_TYPES, VOID,
@@ -569,21 +576,25 @@ class Encoder:
                 finite_abs_bound,
             )
 
-        if expression.kind in {"utc_year", "to_timestamp"}:
+        if expression.kind in TEMPORAL_UNARY:
             argument = self._evaluate(expression.args[0], row, bindings, relational_values)
-            if expression.kind == "to_timestamp":
-                value = smt.mul(argument.value, smt.int_value(MICROS_PER_UNIT[argument.type]))
-            else:
-                # DateTime2's UTC Timestamp domain spans 1970 through early 2106.
-                # Count four-year cycles from leap year 1968. Gregorian 2100
-                # omits Feb 29, so add its skipped day from Mar 1 onward.
-                days = smt.div(argument.value, MICROS_PER_UNIT["Date"])
-                march_2100 = smt.int_value(47541)
-                shifted = smt.add(days, smt.ite(smt.lt(days, march_2100), smt.int_value(731), smt.int_value(732)))
-                cycle = smt.div(shifted, 1461)
-                remainder = smt.mod(shifted, 1461)
-                value = smt.add(smt.int_value(1968), smt.mul(cycle, smt.int_value(4)),
-                                smt.div(smt.mul(remainder, smt.int_value(4)), 1461))
+            if expression.kind in UTC_START:
+                value = temporal.period_start(expression.kind, argument.type, argument.value)
+                missing = smt.or_(argument.is_null, smt.lt(value, smt.ZERO))
+                return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, value))
+            if expression.kind == "temporal_to_int":
+                if temporal_int_fits(argument.type, expression.result_type):
+                    return Value(expression.result_type, argument.is_null, argument.value)
+                missing = smt.or_(argument.is_null, smt.not_(integer_domain(argument.value, expression.result_type)))
+                return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, argument.value))
+            if expression.kind in FROM_UNITS:
+                # DateTime2 TFromConverter checks the 64-bit product's domain.
+                unit, _, result = FROM_UNITS[expression.kind]
+                product = smt.mul(argument.value, smt.int_value(UNIT_MICROS[unit]))
+                value = _wrap_integer(product, TEMPORAL_LAYOUTS[result])
+                missing = smt.or_(argument.is_null, smt.not_(date_domain(value, result)))
+                return Value(result, missing, smt.ite(missing, smt.ZERO, value))
+            value = temporal.convert(expression.kind, argument.type, argument.value)
             return Value(expression.result_type, argument.is_null, value)
 
         if expression.kind == "wrap_integral":
@@ -740,6 +751,10 @@ class Encoder:
             if name == "FormatInteger":
                 text = text_facts.format_integer(self.script, self.text_functions, args[0].value, args[0].is_null)
                 return Value(expression.result_type, args[0].is_null, text, max_text_bytes=MAX_FORMATTED_INTEGER_BYTES)
+            if name in UTC_FORMAT_BYTES:
+                arg, = args
+                text = text_facts.format_utc(self.script, self.text_functions, arg.type, arg.value, arg.is_null)
+                return Value("String", arg.is_null, text, max_text_bytes=UTC_FORMAT_BYTES[name])
             if name == "ParseInteger":
                 value, valid, minus = text_facts.integer_parts(self.script, self.text_functions, args[0].value)
                 missing = smt.or_(args[0].is_null, smt.not_(valid), smt.not_(integer_domain(value, expression.result_type)))

@@ -34,6 +34,7 @@ from .text_bounds import TextBounds
 from .types import (
     BIT_OPERATIONS,
     SCALAR_EXTREMA,
+    TEMPORAL_UNARY,
     TEXT_CONVERSIONS,
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, VOID,
     integer_bounds, is_exact_group_type, key_matches_itself, partition_reduction_type,
@@ -61,7 +62,7 @@ _PURE = frozenset({
     "literal", "null", "void", "parameter", "bound", "exists", "not", "and", "or", "eq",
     "lt", "lte", "gt", "gte", "in", "add", "sub", "mul", "div", "rem", "if", "if_present",
     "utf8_bytes", "widen_integral", "wrap_integral", "cast_integral", "decimal_to_int", "decimal_abs", "integer_abs",
-    "cast_decimal", "utc_year", "to_timestamp", "stable_pickle", "cast_double", *DOUBLE_UNARY, "opaque_double",
+    "cast_decimal", *TEMPORAL_UNARY, "stable_pickle", "cast_double", *DOUBLE_UNARY, "opaque_double",
     "double_to_int", "round_double",
 })
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)

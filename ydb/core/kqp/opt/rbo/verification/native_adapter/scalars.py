@@ -10,7 +10,7 @@ from rbo_verifier import decimal
 from rbo_verifier.types import (
     DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, bit_result, equality_comparison_compatible, integer_bounds,
     integer_arithmetic_type, is_decimal_type, ordering_comparison_compatible, supports_scalar_extrema,
-    supports_stable_pickle, temporal_arithmetic,
+    TEMPORAL_LAYOUTS, UTC_TYPES, supports_stable_pickle, temporal_arithmetic,
 )
 
 from .archive import AdapterError, require
@@ -336,10 +336,19 @@ def numeric_cast(callable_name, source, target):
         result = Scalar({"kind": "utf8_bytes", "arg": source.expression, "type": name,
                          "nullable": source.nullable}, name, source.nullable)
         return _just("Just", [result]) if nullable and not result.nullable else result
-    if source.type in {"Date", "Datetime"} and name == "Timestamp":
-        result = Scalar({"kind": "to_timestamp", "arg": source.expression, "type": name,
+    if source.type in UTC_TYPES and name in UTC_TYPES:
+        require(callable_name == "SafeCast" or callable_name == "Convert" and name == "Timestamp",
+                "unsupported temporal conversion")
+        result = Scalar({"kind": "to_" + name.lower(), "arg": source.expression, "type": name,
                          "nullable": source.nullable}, name, source.nullable)
         return _just("Just", [result]) if nullable and not result.nullable else result
+    if callable_name in {"SafeCast", "ToString"} and source.type in UTC_TYPES and name == "String":
+        require(nullable == source.nullable, "UTC formatting must preserve nullability")
+        return Scalar({"kind": "text_call", "name": "Format" + source.type, "args": [source.expression],
+                       "type": name, "nullable": nullable}, *target)
+    if callable_name == "SafeCast" and source.type in TEMPORAL_LAYOUTS and name in INTEGER_TYPES:
+        return Scalar({"kind": "temporal_to_int", "arg": source.expression, "type": name,
+                       "nullable": nullable}, *target)
     if (callable_name == "SafeCast" and target == ("Date", True) and source.signature == ("Int32", False)
             and source.expression == {"kind": "literal", "type": "Int32", "value": 0}):
         return _just("Just", [Scalar({"kind": "literal", "type": "Date", "value": 0}, "Date", False)])

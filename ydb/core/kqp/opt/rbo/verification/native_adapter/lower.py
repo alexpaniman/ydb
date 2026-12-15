@@ -9,7 +9,8 @@ from rbo_verifier.ir import (
     BINARY64_SEMANTIC_MODE, Column, NativeContextBoundary, ResultObservation, ValueType, parse_catalog, parse_snapshot_with_schemas,
 )
 from rbo_verifier.types import (
-    DATE_TIME_BOUNDS, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, integer_bounds, is_decimal_type, is_ordered_type,
+    DATE_TIME_BOUNDS, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TZ_TIMESTAMP, UTC_TYPES,
+    integer_bounds, is_decimal_type, is_ordered_type,
 )
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
@@ -47,7 +48,8 @@ def scalar_type(raw):
         return "Void", False
     nullable = raw["kind"] == 8
     item = raw["item"] if nullable else raw
-    require(item["kind"] == 6 and supported_type(item["text"]), "unreviewed scalar type")
+    require(item["kind"] == 6 and (supported_type(item["text"]) or item["text"] == TZ_TIMESTAMP),
+            "unreviewed scalar type")
     if nullable:
         require(raw["text"] in {f"Optional<{item['text']}>", f"{item['text']}?"},
                 "Optional type text/structure disagree")
@@ -382,13 +384,16 @@ class Lowerer:
         elif name == "ToString":
             require(len(children) == 1, "ToString needs one argument")
             value = operand(children[0])
-            require(value.type in STRING_TYPES | INTEGER_TYPES and annotated == ("String", value.nullable),
-                    "ToString requires String, Utf8 or an integer")
+            require(value.type in STRING_TYPES | INTEGER_TYPES | UTC_TYPES.keys() and annotated == ("String", value.nullable),
+                    "ToString requires String, Utf8, an integer or a UTC instant")
             result = numeric_cast(name, value, annotated)
         elif (name in {"Map", "IfPresent"} and len(children) == (3 if name == "IfPresent" else 2)
               and (source_type := self.archive.expressions[children[0]]["type"])
               and source_type["kind"] == 8 and source_type["item"]["kind"] == 14):
-            result = self.udfs.calendar_date(*children, operand=operand)
+            if name == "Map" and annotated == (TZ_TIMESTAMP, True):
+                result = self.udfs.period_start(*children, operand=operand)
+            else:
+                result = self.udfs.calendar_date(*children, operand=operand)
         elif name in {"IfPresent", "Map", "FlatMap"}:
             require(len(children) == (3 if name == "IfPresent" else 2), f"invalid optional {name} arity")
             optional = operand(children[0])

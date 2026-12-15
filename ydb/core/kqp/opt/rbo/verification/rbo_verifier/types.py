@@ -19,7 +19,6 @@ MAX_TIMESTAMP = MAX_DATE * MICROS_PER_UNIT["Date"]
 # Inclusive lower and exclusive upper bounds, mirroring udf_data_type.h.
 # Date/Datetime/Timestamp use unsigned epoch days/seconds/microseconds;
 # Timestamp64 uses signed microseconds and has a distinct, wider domain.
-# Cross-type temporal conversions remain unsupported.
 DATE_TIME_BOUNDS = {
     DATE: (0, MAX_DATE),
     "Datetime": (0, MAX_DATE * 86_400),
@@ -27,6 +26,56 @@ DATE_TIME_BOUNDS = {
     "Interval": (1 - MAX_TIMESTAMP, MAX_TIMESTAMP),
     "Timestamp64": (-4_611_669_897_600_000_000, 4_611_669_811_200_000_000),
 }
+
+# UTC instants are stored in three different units. Interval is a signed
+# duration and only participates in the unit operations below.
+UTC_TYPES = {"Date": "Uint16", "Datetime": "Uint32", "Timestamp": "Uint64"}
+TEMPORAL_LAYOUTS = {**UTC_TYPES, "Interval": "Int64"}
+UTC_CASTS = {f"to_{name.lower()}": name for name in UTC_TYPES}
+# Only derived values with timezone id 0 are admitted. Keep this result
+# distinct from a Timestamp, even though its payload is the same instant.
+TZ_TIMESTAMP = "TzTimestamp"
+UTC_START = frozenset(f"utc_start_{unit}" for unit in ("year", "quarter", "month", "week", "day"))
+UTC_COMPONENTS = {
+    "utc_year": "Uint16", "utc_month": "Uint8", "utc_day": "Uint8",
+    "utc_weekday": "Uint8", "utc_ordinal": "Uint16", "utc_week": "Uint8", "utc_iso_week": "Uint8",
+    "utc_hour": "Uint8", "utc_minute": "Uint8", "utc_second": "Uint8",
+    "utc_millisecond": "Uint32", "utc_microsecond": "Uint32",
+}
+UNIT_MICROS = {
+    "days": MICROS_PER_UNIT["Date"], "hours": 3_600_000_000, "minutes": 60_000_000,
+    "seconds": 1_000_000, "milliseconds": 1_000, "microseconds": 1,
+}
+EPOCH_UNITS = {"seconds": "Uint32", "milliseconds": "Uint64", "microseconds": "Uint64"}
+INTERVAL_UNITS = {unit: "Int64" if unit in EPOCH_UNITS else "Int32" for unit in UNIT_MICROS}
+TO_UNITS = {f"to_{unit}": unit for unit in UNIT_MICROS}
+FROM_UNITS = {
+    **{f"timestamp_from_{unit}": (unit, source, "Timestamp") for unit, source in EPOCH_UNITS.items()},
+    **{f"interval_from_{unit}": (unit, source, "Interval") for unit, source in INTERVAL_UNITS.items()},
+}
+TEMPORAL_UNARY = frozenset({"temporal_to_int", *UTC_CASTS, *UTC_COMPONENTS, *TO_UNITS, *FROM_UNITS, *UTC_START})
+
+
+def temporal_result(kind: str, source: str) -> str | None:
+    if kind in FROM_UNITS:
+        _, expected, result = FROM_UNITS[kind]
+        return result if source == expected else None
+    if kind in TO_UNITS:
+        unit = TO_UNITS[kind]
+        if source == "Interval":
+            return INTERVAL_UNITS[unit]
+        return EPOCH_UNITS.get(unit) if source in UTC_TYPES else None
+    if source in UTC_TYPES:
+        if kind in UTC_START:
+            return TZ_TIMESTAMP
+        return UTC_CASTS.get(kind) or UTC_COMPONENTS.get(kind)
+    return None
+
+
+def temporal_int_fits(source: str, target: str) -> bool:
+    low, high = DATE_TIME_BOUNDS[source]
+    minimum, maximum = integer_bounds(target)
+    return minimum <= low and high <= maximum
 
 
 def temporal_arithmetic(operation: str, left: str, right: str) -> tuple[str, bool] | None:
@@ -57,7 +106,8 @@ STRING_TYPES = frozenset({"String", "Utf8"})
 # Both -2**63 and 2**64 - 1 take twenty decimal bytes including any sign.
 MAX_FORMATTED_INTEGER_BYTES = 20
 ASCII_CASE = ("String.AsciiToLower", "String.AsciiToUpper", "String.AsciiToTitle")
-TEXT_CONVERSIONS = frozenset({"ParseInteger", "FormatInteger", *ASCII_CASE})
+UTC_FORMAT_BYTES = {"FormatDate": 10, "FormatDatetime": 20, "FormatTimestamp": 27}
+TEXT_CONVERSIONS = frozenset({"ParseInteger", "FormatInteger", *ASCII_CASE, *UTC_FORMAT_BYTES})
 
 
 def sum_result_type(input_type: str) -> str | None:
@@ -74,7 +124,7 @@ STABLE_PICKLE_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "T
 # Opaque input tokens support identity and transport only. Their arbitrary
 # SMT representatives cannot be decoded into concrete database witnesses.
 OPAQUE_INPUT_TYPES = frozenset({"JsonDocument", "DyNumber"})
-FIXED_SCALAR_TYPES = frozenset({BOOL, DOUBLE, *DATE_TIME_BOUNDS}) | INTEGER_TYPES | STRING_TYPES | OPAQUE_INPUT_TYPES
+FIXED_SCALAR_TYPES = frozenset({BOOL, DOUBLE, TZ_TIMESTAMP, *DATE_TIME_BOUNDS}) | INTEGER_TYPES | STRING_TYPES | OPAQUE_INPUT_TYPES
 
 
 def is_decimal_type(scalar_type: str) -> bool:
@@ -274,7 +324,7 @@ def family(scalar_type: str) -> str:
         return "date"
     if scalar_type == DOUBLE:
         return "carrier"
-    if is_decimal_type(scalar_type) or scalar_type in OPAQUE_INPUT_TYPES:
+    if is_decimal_type(scalar_type) or scalar_type in OPAQUE_INPUT_TYPES or scalar_type == TZ_TIMESTAMP:
         return "atom"
     raise ValueError(f"unsupported scalar type {scalar_type!r}")
 
