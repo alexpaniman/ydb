@@ -14,7 +14,7 @@ from .ir import (
     Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort, UnionAll,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import _plain_projection, comparison_input
+from .logical_scalar import _plain_projection, comparison_input, filter_read
 from .physical_congruence import (
     _closed_lookup, _counted_scalar, _has_only_blocking_limits, _lookup_survives_probe, guarded_logical_bags,
 )
@@ -41,21 +41,9 @@ class _Demand:
 
 
 def _comparison(predicate, value, probe, probe_columns):
-    """Inequality is often captured as NOT of an ordinary equality."""
-    if predicate.kind == "not":
-        predicate, = predicate.args
-    if predicate.null_safe or predicate.kind not in {"eq", "lt", "lte", "gt", "gte"}:
-        return None
-    x, y = predicate.args
-    if x.kind == "column" and x.column == value:
-        x, y = y, x
-    if y.kind != "column" or y.column != value:
-        return None
-    if x.kind == "literal" and x.value is not None:
-        return _Demand(probe)
-    if x.kind == "column" and x.column in probe_columns:
-        return _Demand(probe, x.column if probe_columns[x.column].nullable else None)
-    return None
+    # A global lookup always has a nullable result, including on empty input.
+    read = filter_read(predicate, value, probe_columns, nullable_value=True)
+    return _Demand(probe, read.nullable_operand) if read is not None else None
 
 
 def _checked_use(nodes, schemas, site, visible, checked, column):

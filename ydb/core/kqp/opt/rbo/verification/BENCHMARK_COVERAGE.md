@@ -862,23 +862,51 @@ rows. In the last 24 cases NULL can hide a failing lookup. Each large
 comparison now reports `UNKNOWN` with a concrete guard example.
 
 The [replay](native_adapter/tests/check_nullable_scalars.py) also
-disables the lookup filter on a copy of each proved after-plan by
-replacing its predicate with FALSE. It fixes one probe and two matching
+inserts a FALSE filter before the scalar COUNT/MIN on a copy of each
+proved after-plan. It fixes one probe and two matching
 rows with different payloads. The original fails even when the page
 would be empty. All 48 directed mutations yielded counterexamples with
 the correct error side. These are deliberate changes to test the verifier.
 
-From the repository root with `RBO_Z3` set, run
+### Predicates on checked scalars
+
+The `scalar-predicates` suite varies the predicate, the nullability of
+the selected field and the lookup shape. It uses a correlated lookup
+by a nonnullable key or an uncorrelated lookup on the probe table itself.
+Both directions gave the same results at two rows with explicit SMT and
+at 10¹⁸ rows with structural proofs.
+
+| Outer predicate | Keyed proofs | Global proofs |
+|---|---:|---:|
+| Inequality, negated equality and comparisons with a literal | 8 / 8 | 8 / 8 |
+| IS NULL or IS NOT NULL | 2 / 4 | 4 / 4 |
+| IS DISTINCT FROM or IS NOT DISTINCT FROM with nullable t1.e | 2 / 4 | 4 / 4 |
+| Nullable inequality, guarded inequality or an unused IF branch | 0 / 6 | 0 / 6 |
+
+The total rose from 8 to 28 of 44 compared with `b210d8add80`. In the
+remaining 16 cases the consumer may skip the check. For instance, a
+matched nonnullable payload can be recognized by the join match flag.
+All 16 return `UNKNOWN` at two rows. At the large bound ten return
+`UNKNOWN` and six exceed the row construction limit.
+
+The replay also compares each checked plan with a copy that discards
+all lookup rows. With two matching rows and NULL in every nullable
+field, each of the 28 proved cases yields a counterexample in both
+directions. The other 16 remain inconclusive on this input.
+
+From the repository root with `RBO_Z3` set, run the following for each suite.
+Set `suite=nullable-scalars` to replay the preceding 48 cases.
 
 ```bash
 v=ydb/core/kqp/opt/rbo/verification
 balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin"
+suite=scalar-predicates
 work=$(mktemp -d)
-python3 "$v/tools/regression_inputs.py" "$work" --suite nullable-scalars
+python3 "$v/tools/regression_inputs.py" "$work" --suite "$suite"
 "$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \
   --query-dir "$work/queries" --query-mode generic --native-structure \
   --rbo-stop-after-stage 'Inline scalar subplans' --rbo-transformation-prefix-output "$work/inline"
-PYTHONPATH="$v" python3 -m native_adapter.tests.check_nullable_scalars "$work/inline" --solver "$RBO_Z3"
+PYTHONPATH="$v" python3 -m native_adapter.tests.check_nullable_scalars "$work/inline" --solver "$RBO_Z3" --suite "$suite"
 ```
 
 ### Remaining logical inputs

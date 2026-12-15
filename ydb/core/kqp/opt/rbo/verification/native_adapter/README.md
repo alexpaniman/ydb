@@ -258,6 +258,15 @@ row per invocation and the same value for repeated parameters. An empty
 body yields NULL, and repeated outer rows keep their multiplicity. For a
 Decimal sum, the per-group bounds must also cover every partial sum.
 
+For a scalar lookup that can return multiple rows, the verifier checks
+whether the rewritten filter must read the value and trigger the same
+cardinality error. It follows aliases, negation, direct comparisons and
+NULL tests. `IS DISTINCT FROM` and `IS NOT DISTINCT FROM` return a
+nonnullable Boolean, including when both inputs are NULL. Both require
+matching Decimal types and exclude Double. A nullable operand in an
+ordinary comparison can still mask the error. See the
+[generated examples](../BENCHMARK_COVERAGE.md#predicates-on-checked-scalars).
+
 The `native_expression_congruence` proof compares the executable logical
 programs and permits closed scalar substitutions. It matches the operator graph, output fields, subplan
 consumers, expression sharing and lambda bindings. A changed value operand

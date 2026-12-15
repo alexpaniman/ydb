@@ -2028,9 +2028,9 @@ A hidden column cannot establish a returned use.
    fails when there is a probe and the lookup has more than one row.
 2. For each checked scalar, prove a failing lookup implies a required
    read. A constant row or a scan admitting the contributing lookup rows
-   guarantees a probe. Static comparison proofs also require a non-NULL
-   operand. Otherwise the row evaluator tests for a present probe with
-   a non-NULL operand on that same row, or any probe for a direct output.
+   guarantees a probe. If the read depends on a non-NULL operand, prove
+   its presence statically or test for a probe with a non-NULL operand
+   on that same row in the row evaluator.
    It keeps an exclusion for a failing count without such a read. Only
    the guarded proof can use this exclusion, and the solver must check it.
 3. Compare successful bags with the checks removed. With a probe, MIN
@@ -2056,13 +2056,24 @@ For `logical_keyed_scalar_congruence`, review the two obligations in
    testing the value. Equal bags agree on the existence of a count above
    one. A strict proof also traces each attachment key through copies,
    filters and grouping keys to the same probe domain. It checks NULL
-   matching and requires a comparison with a present probe operand or
-   a value returned directly to the caller. This rules out a
+   matching and requires a filter that must read the value or a
+   value returned directly to the caller. This rules out a
    failing producer with no consumer. An independent filter may move
    before the invocation only when any body row implies it. The skipped
    invocations are then empty.
 
-A nullable operand needs evidence only for groups that could fail.
+Both proofs and the row evaluator use [the same read test](rbo_verifier/logical_scalar.py).
+Trace direct aliases simultaneously. For demand only, discard enclosing
+`NOT` operators because they need their operand. Ordinary comparisons
+require a present operand opposite the scalar, including a non-NULL
+literal. A NULL test on a nullable checked value must read its NULL flag.
+So must a NULL-safe comparison with a NULL operand. Check nullability
+**before** the left join. If only join padding can introduce NULL, the
+match flag alone can answer those tests. A keyless MIN always has an
+optional result. The test stops at conditional branches and conjunctions.
+The successful-value proof still compares the complete predicates.
+
+An ordinary comparison needs evidence of presence only for groups that could fail.
 Each group has a contributing row from the parameter domain. Trace the
 domain fields through copies and grouping keys, retaining evidence from
 mandatory filter conjuncts. A successful ordinary comparison requires
