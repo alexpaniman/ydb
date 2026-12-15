@@ -774,8 +774,12 @@ class Lowerer:
                             require(is_decimal_type(source[0]) or final_source, "expected a reviewed Final AVG state")
                             source = final_source or source
                     if trait["function"] == "variance_1_1":
-                        require(not trait["distinct"] and not trait["unwrap"] and not fields["distinct_all"],
+                        require(not trait["unwrap"] and not fields["distinct_all"],
                                 "unsupported variance modifiers")
+                        if trait["distinct"]:
+                            require(self.execution is None and phase == "Undefined" and source[0] in INTEGER_TYPES
+                                    and len(fields["traits"]) == 1,
+                                    "DISTINCT variance needs one logical integer reduction")
                         self.uses_binary64 = True
                         semantic_trait.update(function="stddev_samp", state={"kind": "binary64_variance_v1",
                             "source_type": source[0], "nullable": source[1], "mean_type": "Double",

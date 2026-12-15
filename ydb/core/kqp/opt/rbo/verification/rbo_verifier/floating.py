@@ -66,9 +66,9 @@ def exact_bits(value: int | float) -> smt.Term:
 def replay_facts(primitives: Primitives) -> smt.Term:
     """Only for disjointness replay. Never assume these facts in a proof.
 
-    All arguments are positive zero or small powers of two. Every finite
-    result below is exact, with positive zero for cancellation and fmod.
-    No call determines a particular NaN payload.
+    Start from positive zero and small powers of two. Every finite result
+    below is exact, with positive zero for cancellation and fmod. The one
+    composed call preserves the NaN classification without fixing its bits.
     """
     facts = []
     for name, function in primitives:
@@ -95,6 +95,12 @@ def replay_facts(primitives: Primitives) -> smt.Term:
                     else:
                         value = {"add": x + y, "sub": x - y, "mul": x * y}[name]
                     facts.append(smt.eq(result, exact_bits(value)))
+    functions = dict(primitives)
+    if "sqrt" in functions and "div" in functions:
+        # A singleton Welford state finishes with sqrt(+0 / +0).
+        # Two copies of the same small integer instead give sqrt(+0).
+        quotient = functions["div"](ZERO.bits, ZERO.bits)
+        facts.append(is_nan(Binary64(functions["sqrt"](quotient))))
     return smt.and_(*facts)
 
 

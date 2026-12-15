@@ -189,6 +189,15 @@ def integral_average_examples(kind):
                    f"FROM `/Root/t{kind}` WHERE {predicate}{group};")
 
 
+def distinct_deviation_examples(kind):
+    """Compare direct and expanded integer STDDEV_SAMPLE over the same value set."""
+    for column in ("v", "required_v"):
+        for key, group in (("", ""), ("k, ", " GROUP BY k")):
+            for predicate in ("", f" WHERE {column} BETWEEN 1 AND 3", f" WHERE {column} BETWEEN 1 AND 4"):
+                yield ("PRAGMA YqlSelect='force';\n"
+                       f"SELECT {key}STDDEV_SAMPLE(DISTINCT {column}) AS sd FROM `/Root/t{kind}`{predicate}{group};")
+
+
 def mixed_moment_examples():
     """Keep the average of a narrow column alongside a wider, order-sensitive reduction."""
     for aggregate in ("AVG", "STDDEV_SAMP"):
@@ -685,6 +694,14 @@ def prepare(directory, suite="subqueries"):
             "CREATE TABLE `/Root/dims` (id Int64 NOT NULL, k Int64, PRIMARY KEY(id)) WITH (Store = COLUMN);",
         ])
 
+    if suite == "distinct-deviations":
+        schema = []
+        for kind in ("Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32", "Int64", "Uint64"):
+            schema.append(f"CREATE TABLE `/Root/t{kind}` (id Int64 NOT NULL, k Int64, v {kind}, required_v {kind} NOT NULL, "
+                          "PRIMARY KEY(id)) WITH (Store = COLUMN);")
+            add(f"GeneratedDeviation{kind}", None, distinct_deviation_examples(kind))
+        return finish(schema)
+
     if suite == "integer-averages":
         schema = []
         for kind in ("Int64", "Uint64"):
@@ -869,7 +886,7 @@ if __name__ == "__main__":
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
-                                            "repeated-triples", "decimal-averages", *SCALAR_SUITES),
+                                            "repeated-triples", "distinct-deviations", "decimal-averages", *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

@@ -14,8 +14,8 @@ from .types import INTEGER_TYPES, integer_bounds
 DEVIATION_INPUT_CONDITION = "integral_sample_deviation_v1"
 
 
-def integral_deviation_input(trait):
-    return (trait.function == "stddev_samp" and not trait.unwrap and not trait.distinct
+def integral_deviation_input(trait, *, allow_distinct=False):
+    return (trait.function == "stddev_samp" and not trait.unwrap and (allow_distinct or not trait.distinct)
             and trait.state is not None and trait.state.kind == "binary64_variance_v1"
             and trait.state.source_type in INTEGER_TYPES)
 

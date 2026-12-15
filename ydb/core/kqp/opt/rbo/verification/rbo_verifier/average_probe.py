@@ -38,7 +38,7 @@ def applicable(before, after, bound):
     rows = bound if isinstance(bound, int) else bound.default
 
     def candidate(group, trait):
-        if integral_deviation_input(trait):
+        if integral_deviation_input(trait, allow_distinct=True):
             return group.phase == "undefined" and trait.input not in group.keys
         if not integral_average_input(trait, allow_distinct=True):
             return False
@@ -143,9 +143,10 @@ def _sample_bound(before, bound, target):
     """Try a small histogram. This restriction can only produce a diagnostic."""
     repeated = target["argument"] in target["keys"]
     maximum = 5 if repeated else 3
-    if target.get("function") == "stddev_samp" and sum(isinstance(n, Scan) for n in before.plan.nodes) <= 2:
+    if (target.get("function") == "stddev_samp" and not target.get("distinct")
+            and sum(isinstance(n, Scan) for n in before.plan.nodes) <= 2):
         # A foreign-key lookup may need four fact rows for two copies of
-        # both values. Keep the smaller sample across deeper join trees.
+        # both values. DISTINCT can only use the three-value example.
         maximum = 4
     sample = (TableRowBounds(min(maximum, bound), {}) if isinstance(bound, int)
               else replace(bound, default=min(maximum, bound.default)))
@@ -188,9 +189,11 @@ def _histograms(group):
         # All copies of a grouping key collapse to at most one value.
         return ()
     if group["function"] == "stddev_samp":
-        if repeated or group.get("distinct"):
+        if repeated:
             return ()
-        return tuple(Counter(orders[0]) for orders in DEVIATION_ORDERS)
+        # Only the three-row example has distinct input values.
+        orders = DEVIATION_ORDERS[:1] if group.get("distinct") else DEVIATION_ORDERS
+        return tuple(Counter(pair[0]) for pair in orders)
     if group.get("distinct"):
         return (Counter(DISTINCT_VALUES),)
     if repeated:
@@ -288,8 +291,9 @@ def prepare(before, after, observation, bound, timeout_ms):
                              smt.eq(copies(), smt.int_value(5)))
     elif target.get("distinct"):
         # Exactly three distinct non-NULL inputs survive deduplication.
-        histogram = smt.and_(smt.eq(copies(), smt.int_value(len(DISTINCT_VALUES))),
-                             *(smt.eq(copies(value), smt.ONE) for value in DISTINCT_VALUES))
+        counts, = _histograms(target)
+        histogram = smt.and_(smt.eq(copies(), smt.int_value(len(counts))),
+                             *(smt.eq(copies(value), smt.ONE) for value in counts))
     else:
         four = script.fresh_constant("four contributors", smt.BOOL)
         total = smt.eq(copies(), smt.ite(four, smt.int_value(4), smt.int_value(3)))

@@ -26,7 +26,8 @@ def _contains_scan_key(source, columns, nodes, catalog):
     return key is not None and key <= columns
 
 
-def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False, catalog=None) -> Aggregate:
+def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False, recheck_deviation=False,
+                                catalog=None) -> Aggregate:
     """Recognize a single reduction over distinct (group keys, argument).
 
     The inner group emits one representative per value, including NULL.
@@ -45,6 +46,11 @@ def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False
         if (node.phase != "intermediate" and not (recheck_average and node.phase == "undefined")
                 or trait.state is None
                 or trait.state.kind not in {"decimal", "integral_double_v1"}):
+            return node
+    elif integral_deviation_input(trait):
+        # A key-only group can change the order of the surviving integers.
+        # Only the logical bag proof rechecks Welford stability after this fold.
+        if not recheck_deviation or node.phase != "undefined":
             return node
     elif trait.state is not None:
         return node
@@ -69,7 +75,8 @@ def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False
 
 def moment_kind(trait: AggregateTrait, include_deviation: bool) -> tuple[str, str, bool] | None:
     """Identify the arithmetic and multiplicity required on one input field."""
-    if integral_average_input(trait, allow_distinct=True) or include_deviation and integral_deviation_input(trait):
+    if (integral_average_input(trait, allow_distinct=True)
+            or include_deviation and integral_deviation_input(trait, allow_distinct=True)):
         return trait.state.source_type, trait.function, trait.distinct
     return None
 
@@ -85,6 +92,12 @@ def moment_requirements(snapshot: Snapshot, include_deviation: bool, *, include_
             group = fold_argument_deduplication(group, nodes)
         elif group.phase != "undefined":
             continue
+        elif (include_deviation and snapshot.stage_graph is None and len(group.aggregates) == 1
+              and integral_deviation_input(group.aggregates[0])):
+            # Report the pre-group input and require one copy of each raw
+            # integer. The CSV and SMT checks can then read the same rows
+            # in either direction of the DISTINCT expansion.
+            group = fold_argument_deduplication(group, nodes, recheck_deviation=True)
         lanes = {(t.input, kind) for t in group.aggregates if (kind := moment_kind(t, include_deviation)) is not None}
         for arg, (source_type, function, distinct) in sorted(lanes):
             entry = {"node": group.id, "input": group.input, "keys": list(group.keys), "argument": arg, "type": source_type}

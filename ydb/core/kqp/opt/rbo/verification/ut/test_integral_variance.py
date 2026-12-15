@@ -5,16 +5,130 @@ from itertools import combinations
 import math
 import unittest
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_aggregate_inputs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.integral_variance import (
     _rounded_sqrt, deviation_profile, sequential_sample_deviation, stable_variance_domain,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Column, Expr, Filter, Project, Projection, ScanColumn, VarianceStateType, parse_snapshot,
+    Column, Expr, Filter, Project, Projection, ScanColumn, SnapshotError, VarianceStateType, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem
-from .test_integral_average import snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database, Evaluator, Relation, Row
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, solve
+from .test_integral_average import SOLVER, snapshot
+
+
+def _distinct_deviation(*, grouped=True, source_type="Int64"):
+    raw = snapshot(source_type, True, grouped=grouped, binary64=True)
+    scan, group = raw["plan"]["nodes"]
+    table = raw["schema"]["tables"][0]
+    for name, kind in (("id", "Int64"), ("unused", "Double")):
+        table["columns"].append({"name": name, "type": kind, "nullable": False})
+        scan["columns"].append({"source": name, "output": name})
+    table["unique_keys"] = [{"columns": ["id"], "nulls_distinct": False}]
+    group["aggregates"][0].update(function="stddev_samp", distinct=True, output="sd",
+                                  state=asdict(VarianceStateType(source_type, True)))
+    raw["plan"]["output"][-1] = "sd"
+    return parse_snapshot(raw)
+
+
+def _expanded_deviation(direct, extra=()):
+    scan, group = direct.plan.nodes
+    inner = replace(group, id="unique", keys=(*group.keys, "v", *extra), aggregates=())
+    plain = replace(group, input=inner.id, aggregates=(replace(group.aggregates[0], distinct=False),))
+    return replace(direct, plan=replace(direct.plan, nodes=(scan, inner, plain)))
+
+
+class DistinctDeviationTest(unittest.TestCase):
+    def test_fold_checks_exact_keys_and_recomputes_order_independence(self):
+        for grouped in (False, True):
+            direct = _distinct_deviation(grouped=grouped)
+            scan, group = direct.plan.nodes
+            grouped_values = _expanded_deviation(direct)
+            wrong = _expanded_deviation(direct, ("id",))
+            for left, right in ((direct, grouped_values), (grouped_values, direct)):
+                self.assertEqual(build_transformation_pair_problem(
+                    left, right, 2, observation_snapshot=direct).proof_method, "logical_bag_congruence")
+                self.assertFalse(verify_logical_aggregate_inputs(left, right, direct, 3)[0])
+                for upper, stable in ((3, True), (4, False)):
+                    bound = TableRowBounds(10**18, {}, integer_ranges={("T", "v"): (1, upper)})
+                    self.assertEqual(verify_logical_aggregate_inputs(left, right, direct, bound)[0], stable)
+                proved, terms, _, _ = verify_logical_aggregate_inputs(
+                    left, right, direct, 10**18, include_deviation=True)
+                self.assertTrue(proved)
+                self.assertEqual(terms, [{"argument": "v", "keys": list(group.keys), "type": "Int64",
+                                          "node": group.id, "input": scan.id, "function": "stddev_samp",
+                                          "distinct": True}])
+            self.assertFalse(verify_logical_aggregate_inputs(direct, wrong, direct, 2)[0])
+            self.assertFalse(verify_logical_aggregate_inputs(direct, wrong, direct, 3, include_deviation=True)[0])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_rounding_example_uses_three_distinct_values_in_both_directions(self):
+        direct = _distinct_deviation()
+        expanded = _expanded_deviation(direct)
+        for left, right in ((direct, expanded), (expanded, direct)):
+            probe = average_probe.prepare(left, right, direct, 10**18, 5000)
+            result = average_probe.check(probe, SOLVER, 10**18, 5000)
+            self.assertEqual(result["status"], "UNKNOWN")
+            example = result["rounding_example"]
+            rows = example["witness"]["T"]
+            self.assertEqual(example["sample_bounds"]["row_bound"], 3)
+            self.assertEqual(sorted(r["v"] for r in rows), [1, 2, 4])
+            self.assertEqual(len({r["k"] for r in rows}), 1)
+            self.assertEqual(len({r["result_hex"] for r in example["reductions"]}), 2)
+
+    def test_masks_raw_integer_duplicates_before_conversion(self):
+        plan = _distinct_deviation()
+        script = smt.Script()
+        encoder = Encoder(script, semantic_mode=plan.semantic_mode)
+        evaluator = Evaluator(plan, Database(plan, 1, script), encoder)
+        _, group = plan.plan.nodes
+        x = 2**53
+        self.assertEqual(float(x), float(x + 1))
+        rows = tuple(Row(smt.TRUE, {"k": Value("Int32", smt.FALSE, smt.int_value(key)),
+                                    "v": Value("Int64", smt.bool_value(v is None), smt.int_value(v or 0))})
+                     for key, v in ((0, x), (1, None), (0, x), (0, x + 1), (2, x)))
+        result = evaluator._aggregate(group, Relation(plan.tables[0].columns[:2], rows))
+        outputs = [row.values["sd"] for row in result.rows if row.present == smt.TRUE]
+        self.assertEqual([v.is_null for v in outputs], [smt.FALSE, smt.TRUE, smt.FALSE])
+        kernel = encoder.binary64
+        first = kernel.variance_init(kernel.from_integer(smt.int_value(x), "Int64"))
+        both = kernel.variance_update(first, kernel.from_integer(smt.int_value(x + 1), "Int64"))
+        self.assertEqual(outputs[0].value, kernel.stddev_sample_finish(both).bits)
+        self.assertEqual(outputs[2].value, kernel.stddev_sample_finish(first).bits)
+
+    def test_rejects_double_distinct_and_independent_visits(self):
+        with self.assertRaises(SnapshotError):
+            _distinct_deviation(source_type="Double")
+        plan = _distinct_deviation()
+        scan, group = plan.plan.nodes
+        additional = replace(group.aggregates[0], output="other", distinct=False)
+        for change in (replace(group, phase="intermediate"),
+                       replace(group, aggregates=(*group.aggregates, additional))):
+            with self.assertRaises(SnapshotError):
+                ValidatedPlan(replace(plan, plan=replace(plan.plan, nodes=(scan, change))))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_deleting_distinct_has_a_replayable_two_row_witness(self):
+        for grouped in (False, True):
+            direct = _distinct_deviation(grouped=grouped)
+            scan, group = direct.plan.nodes
+            changed = replace(group, aggregates=(replace(group.aggregates[0], distinct=False),))
+            ordinary = replace(direct, plan=replace(direct.plan, nodes=(scan, changed)))
+            for left, right in ((direct, ordinary), (ordinary, direct)):
+                problem = build_transformation_pair_problem(left, right, 2, observation_snapshot=direct)
+                result = solve(problem, SOLVER, 2, 10000)
+                self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "binary64_ground_replay"))
+                a, b = result.witness["T"]
+                self.assertNotEqual(a["id"], b["id"])
+                self.assertIsNotNone(a["v"])
+                self.assertEqual(a["v"], b["v"])
+                if grouped:
+                    self.assertEqual(a["k"], b["k"])
 
 
 class IntegralVarianceTest(unittest.TestCase):

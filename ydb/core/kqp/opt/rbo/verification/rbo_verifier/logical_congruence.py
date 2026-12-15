@@ -276,8 +276,9 @@ def _passive_storage_double(nodes, schemas):
                 return False
         elif isinstance(node, Aggregate):
             operands = (*node.keys, *(t.input for t in node.aggregates))
-            if (any(schemas[node.input][k].type == DOUBLE for k in operands)
-                    or any(t.output_type == DOUBLE for t in node.aggregates)):
+            # A Double result from integer arguments does not inspect a
+            # stored Double. It still needs the ordinary stability proof.
+            if any(schemas[node.input][k].type == DOUBLE for k in operands):
                 return False
         elif not isinstance(node, (EmptySource, Limit)):
             return False
@@ -358,7 +359,7 @@ class _ScheduledReductions:
         self.matches[group] = node_id, lanes
 
 
-def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False, row_bound=decimal.INF,
+def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False, fold_deviation=False, row_bound=decimal.INF,
                schemas=None, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
                group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
                concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False,
@@ -1399,7 +1400,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                                    if schemas[node.id][name].type in INTEGER_TYPES})
         elif isinstance(node, Aggregate) and node.phase in {"undefined", "final"}:
             if fold_distinct and node.phase == "undefined":
-                node = fold_argument_deduplication(node, nodes, catalog=catalog)
+                node = fold_argument_deduplication(node, nodes, catalog=catalog,
+                                                   recheck_deviation=before_evaluation and fold_deviation)
             counts_rows = (before_evaluation and schemas is not None and not node.keys and not node.distinct_all
                            and node.aggregates and all(t.function == "count" and not t.distinct and not t.unwrap and t.state is None
                                                        and not schemas[node.input][t.input].nullable for t in node.aggregates))
@@ -1439,7 +1441,14 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 assumed_maximum = None
                 if group_limits is not None or moment_inputs is not None:
                     shape = source.bag(), keys
-                    if (initial_group_limit is not None or record_moment_inputs) and node is nodes[node_id]:
+                    original = node is nodes[node_id]
+                    # The exact (key, integer) deduplication also used by
+                    # moment_requirements preserves the DISTINCT histogram.
+                    # Its input cardinality can be larger than its output.
+                    deduplicated = (not original and len(node.aggregates) == 1
+                                    and node.aggregates[0].function == "stddev_samp" and node.aggregates[0].distinct)
+                    if ((initial_group_limit is not None and original)
+                            or record_moment_inputs and (original or deduplicated)):
                         # Anchor the premise on an actual Initial group over a
                         # positive relational input. A folded deduplication
                         # can consume more rows than the original aggregate.
@@ -1455,7 +1464,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                                         or isinstance(n, Project) and not n.logical_window
                                         or isinstance(n, Join) and n.kind in {"cross", "inner"}
                                         for n in (nodes[k] for k in inputs))):
-                            if initial_group_limit is not None:
+                            if initial_group_limit is not None and original:
                                 group_limits[shape] = initial_group_limit
                             if record_moment_inputs and snapshot.semantic_mode is not None:
                                 for trait in node.aggregates:
@@ -1531,7 +1540,15 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         if stable_aggregate(t, group_maximum, facts):
                             continue
                     maximum = source.max_rows if group_maximum is None else group_maximum
-                    if (maximum == 3 and integral_deviation_input(t)
+                    deviation = integral_deviation_input(t, allow_distinct=True)
+                    if deviation and t.distinct:
+                        # The Welford kernel sees each surviving raw integer
+                        # once. Only its arithmetic uses the reduced count.
+                        # The group identity and signature retain DISTINCT.
+                        maximum = min(maximum, 1 if value in keys else counts.distinct_nonnull_bound(source, keys, value))
+                        if stable_aggregate(replace(t, distinct=False), maximum, facts):
+                            continue
+                    if (maximum == 3 and deviation and not t.distinct
                             and counts.distinct_nonnull_bound(source, keys, value) <= 2):
                         facts = replace(facts, at_most_two_values=True)
                         if stable_aggregate(t, maximum, facts):
@@ -1560,7 +1577,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     # A projection can use all facts about this group's
                     # input, including a DISTINCT value bound. It cannot
                     # assume a particular HAVING or downstream join.
-                    if unstable is not None and (average or integral_deviation_input(t) or decimal_reduction(t)):
+                    if unstable is not None and (average or deviation or decimal_reduction(t)):
                         unstable.add(t.output)
                         continue
                     if (bound_root is not None or t.state is None or t.state.kind not in
@@ -1583,7 +1600,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     observable = companion_bounds[node.id]
                     if observable is not None and stable_aggregate(t, observable, facts):
                         continue
-                    if snapshot.semantic_mode is not None and integral_deviation_input(t):
+                    if snapshot.semantic_mode is not None and deviation:
                         lo, end = integer_bounds(t.state.source_type)
                         start, stop = intervals.get(value, (lo, end))
                         low, high = stored_integer_intervals.get(value, (lo, end - 1))
@@ -1595,7 +1612,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             allowed = tuple(sorted(x for x in choices if low <= x <= high and x % divisor == 0))
                             if observable is not None:
                                 maximum = min(maximum, observable)
-                            copies = counts.joined_row_bound(source, keys | {value}, nonnull=(value,))
+                            copies = 1 if t.distinct else counts.joined_row_bound(source, keys | {value}, nonnull=(value,))
                             if stable_variance_domain(allowed, copies, maximum):
                                 continue
                     raise _OutsideAlgebra
@@ -1962,6 +1979,9 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
 
     labels = scan_labels_for_aliases(before, after)
     strategies = (labels, (None, None)) if labels[0] else ((None, None),)
+    fold_deviation = before_evaluation and before.semantic_mode is not None and any(
+        t.distinct and t.function == "stddev_samp" for side in (before, after)
+        for n in side.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates)
     try:
         for fold_distinct in _distinct_strategies(before, after, before_evaluation):
             for label_pair in strategies:
@@ -1970,6 +1990,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                 concat_inputs = set() if bounded_concat_inputs else None
                 left, right = (
                     _signature(snapshot, intern, before_evaluation=before_evaluation, fold_distinct=fold_distinct,
+                               fold_deviation=fold_deviation,
                                row_bound=row_bound, schemas=schema,
                                scan_labels=scan_labels, group_limits=group_limits,
                                initial_group_limit=initial_group_limit if side == 0 else None,

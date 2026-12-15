@@ -1707,6 +1707,33 @@ establish [outcome equality](../contracts/THEOREM.md#reading-a-binary64-verdict)
 by proving that the choices correspond. That proof needs no extra
 schedule premise.
 
+### Checking DISTINCT sample deviation
+
+The logical adapter accepts a single `STDDEV_SAMPLE(DISTINCT v)` over
+an integer column. It checks deduplication at the source integer width.
+This keeps values that would collide after conversion to Double. The
+row evaluator skips NULL arguments and preserves an all-NULL group.
+Physical partial states, Double grouping and mixed DISTINCT reductions
+fall outside this rule.
+
+From the verification directory, try a generated two-row proof and a
+larger [rounding example](../BENCHMARK_COVERAGE.md#distinct-sample-deviation).
+
+```bash
+work=$(mktemp -d)
+python3 tools/regression_inputs.py "$work/inputs" --suite distinct-deviations
+prefix_capture/bin/kqp_rbo_prefix_capture --schema "$work/inputs/schema.sql" \
+  --query-dir "$work/inputs/queries" --rbo-transformation-prefix-output "$work/captured" \
+  --native-structure --query-mode generic --rbo-stop-after-stage "Expand aggregation"
+pair="$work/captured/GeneratedDeviationInt64-04.sql"
+bin/kqp_rbo_verify --native "$pair/native-structure-0.json" "$pair/native-structure-1.json" \
+  --observation "$pair/native-structure-0.json" --row-bounds 2 3 --solver "$z3"
+```
+
+Expect a proof at two rows and `UNKNOWN` at three rows, with exit
+code 2. Change `04` to `05` to restrict the quantities to 1 through 3.
+Both bounds then prove, even if the group contains duplicates.
+
 ### Understanding an AVG rounding example
 
 The ordinary `verify` command can explain why a proof depends on how

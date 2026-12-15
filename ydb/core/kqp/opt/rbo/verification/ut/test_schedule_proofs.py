@@ -199,6 +199,7 @@ class ScheduleProofTest(unittest.TestCase):
                 check(kernel.div(a, b), x / y if y else (math.inf if x else math.nan))
                 check(kernel.rem(a, b), math.fmod(x, y) if y else math.nan)
 
+        check(kernel.sqrt(kernel.div(floating.ZERO, floating.ZERO)), math.nan)
         facts = floating.replay_facts(kernel.primitives)
         script.assert_obligation(smt.TRUE)
         for query, answer in ((facts, "sat"), (smt.and_(facts, smt.not_(smt.and_(*expected))), "unsat")):

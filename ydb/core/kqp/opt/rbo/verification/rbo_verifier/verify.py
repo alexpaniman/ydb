@@ -1350,6 +1350,23 @@ def _small_numeric_candidate(problem: Problem, *, include_zero: bool) -> smt.Ter
                     *(small(c) for c in problem.parameters.values()))
 
 
+def _repeated_integer_candidate(problem: Problem) -> smt.Term | None:
+    """Try duplicate quantities within a group, allowing one varying key field."""
+    hints = []
+    for rows in problem.witness.values():
+        if len(rows) < 2:
+            continue
+        left, right = rows[:2]
+        fields = [(cell, right.cells[name]) for name, cell in left.cells.items() if family(cell.type) == "int"]
+        if not fields:
+            continue
+        different = smt.add(*(smt.ite(smt.eq(a.value, b.value), smt.ZERO, smt.ONE) for a, b in fields))
+        allowance = smt.ONE if len(fields) > 1 else smt.ZERO
+        hints.append(smt.and_(left.present, right.present, smt.not_(smt.lt(allowance, different)),
+                              *(smt.not_(cell.is_null) for pair in fields for cell in pair)))
+    return smt.or_(*hints) if hints else None
+
+
 def _replay_witness(problem, solver, requested, budget):
     """Prove that a concrete input distinguishes all admissible executions.
 
@@ -1407,6 +1424,16 @@ def _replay_witness(problem, solver, requested, budget):
         if binary64 and problem.binary64_primitives:
             facts = floating.replay_facts(problem.binary64_primitives)
             probe = smt.and_(search.predicate, facts)
+            # Welford reduces two copies to zero but one copy to NaN.
+            # Independent orders of different values can give a spurious
+            # first candidate. Try duplicates without constraining replay.
+            if {"div", "sqrt"} <= dict(problem.binary64_primitives).keys():
+                repeated = _repeated_integer_candidate(problem)
+                if repeated is not None:
+                    small = _small_numeric_candidate(problem, include_zero=False)
+                    candidate = find_input(MismatchBranch("repeated_input", smt.and_(probe, small, repeated)))
+                    if candidate.status == "sat":
+                        yield candidate, facts
             # Zero can separate predicates such as x+y > 0 and x*y > 0.
             # Bound inputs can also require keys outside the sample.
             for include_zero in (False, True):
