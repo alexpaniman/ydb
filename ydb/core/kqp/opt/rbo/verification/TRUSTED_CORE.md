@@ -959,6 +959,17 @@ the search predicate in the same model. Only the paired branch can
 claim a conflict for every fixed choice. An exhausted budget, missing
 example or inability to model the check implies no conclusion.
 
+After a conflict under one timing, [`explain_timing`](native_adapter/scalar_timing.py)
+uses the example only to select the other timing to check. It revalidates
+the original plans and observation at the requested bound, preserving
+all input restrictions. Only a structural proof covering errors and
+successful results can produce `scalar_timing_proof` here. This check
+runs no further solver search. A sweep tries the largest bound first
+and reuses a proof only at smaller bounds in the same domain. For
+example, a proof that depends on a nonwrapping COUNT at two rows
+cannot justify agreement at 2⁶⁴ rows. All such proofs remain conditional
+on the stated timing.
+
 With `--paired`, both plans are also evaluated on a second database
 in the same SMT problem. It shares the parameters and every base table
 read by any checked lookup, following subplan calls and index projections.

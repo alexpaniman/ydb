@@ -167,6 +167,10 @@ to check the count. If `conflict` is `every_fixed_placement`, compare
 the results for `candidate` and `lookup_only`. Each fixed choice of
 check timing fails on one of those inputs. The ordinary verdict stays
 inconclusive because the capture leaves actual check timing open.
+When one timing fails, look for `scalar_timing_proof` as well. A
+`VERIFIED_BOUNDED_CONDITIONAL` result proves that both plans agree
+on errors and successful results up to the reported bound under the
+other timing assumption.
 
 Use [`find-scalar-input`](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
 on the same pair. It looks for a small input where the point of evaluation

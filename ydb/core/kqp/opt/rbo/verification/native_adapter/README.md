@@ -627,6 +627,17 @@ with up to two rows per table. Both attempts use one solver budget.
 For a larger search use [`find-scalar-input --paired`](#testing-whether-any-fixed-choice-of-check-timing-works).
 The diagnostic never changes the ordinary exit code or verdict.
 
+For a `producer` or `consumer` conflict, the verifier also tries to
+prove equivalence under the other timing. A `scalar_timing_proof`
+with status `VERIFIED_BOUNDED_CONDITIONAL` covers both errors and
+successful results at its own `row_bound`, including your input
+restrictions. The two-row limit applies only to the example search.
+In a sweep, `implied_by_row_bound` identifies a larger proof reused
+at a smaller bound. To replay the proof, run
+[`verify-scalar-timing`](#checking-when-a-logical-rewrite-demands-a-scalar)
+with the same plans, observation and bounds, passing the reported
+`timing` to `--timing`.
+
 ### Replaying a restricted proof
 
 Each entry in `restricted_proofs` is a separate sufficient condition.
