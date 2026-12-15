@@ -332,12 +332,15 @@ class Lowerer:
         elif name in {"SafeCast", "Convert"}:
             require(len(children) == 2, f"{name} requires a value and a type")
             target = self.archive.expressions[children[1]]
+            source = operand(children[0])
             if name == "Convert" and target["kind"] == "Atom":
                 require(self.atom(children[1]) == annotated[0], "Convert target differs from its result")
             else:
-                require(self.descriptor(children[1], require_annotation=True) == annotated,
-                        f"{name} target differs from its result")
-            source = operand(children[0])
+                descriptor = self.descriptor(children[1], require_annotation=True)
+                # Convert can carry a bare DataType under optional propagation.
+                propagated = (name == "Convert" and source.type in INTEGER_TYPES and annotated[0] in INTEGER_TYPES
+                              and source.nullable and annotated[1] and descriptor == (annotated[0], False))
+                require(descriptor == annotated or propagated, f"{name} target differs from its result")
             if name == "SafeCast" and source.type == "Utf8" and annotated == ("Double", True):
                 result = total_call("builtin:SafeCast.Utf8ToDouble", [source], "Double?")
             elif name == "SafeCast" and annotated[0] in OPAQUE_INPUT_TYPES and annotated[1]:

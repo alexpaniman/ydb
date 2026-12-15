@@ -1215,6 +1215,58 @@ class AdapterTest(unittest.TestCase):
             with self.assertRaises(AdapterError):
                 absolute("Abs", args)
 
+    def test_bit_operations_require_registered_unsigned_overloads(self):
+        from native_adapter.scalars import Scalar
+        from rbo_verifier.ir import Column, SnapshotError, _infer_expr, _parse_expr
+        from rbo_verifier.scalar import Encoder, Value
+        from rbo_verifier import smt
+
+        def operand(name, kind, nullable):
+            return Scalar({"kind": "column", "column": name}, kind, nullable)
+
+        x = operand("x", "Uint16", True)
+        narrow = operand("n", "Uint8", False)
+        wide = operand("w", "Uint64", False)
+        columns = {s.expression["column"]: Column(s.expression["column"], *s.signature) for s in (x, narrow, wide)}
+        for name in ("BitOr", "BitXor", "BitAnd", "BitNot", "ShiftLeft", "ShiftRight", "RotLeft", "RotRight"):
+            binary_mask = name in ("BitOr", "BitXor", "BitAnd")
+            other = wide if binary_mask else narrow
+            args = [x] if name == "BitNot" else [x, other]
+            lowered = DEFAULT_SCALAR_HANDLERS[name](name, args)
+            self.assertEqual(lowered.signature, ("Uint64" if binary_mask else "Uint16", True))
+            expr = _parse_expr(lowered.expression, name)
+            _infer_expr(expr, columns, name)
+            for missing in (smt.FALSE, smt.TRUE):
+                row = {key: Value(c.type, missing if key == "x" else smt.FALSE, smt.ONE) for key, c in columns.items()}
+                self.assertEqual(Encoder(smt.Script()).evaluate(expr, row).is_null, missing)
+            for change in ({"type": "Uint8"}, {"nullable": False}):
+                with self.assertRaises(SnapshotError):
+                    _infer_expr(_parse_expr({**lowered.expression, **change}, name), columns, name)
+            with self.assertRaises(AdapterError):
+                DEFAULT_SCALAR_HANDLERS[name](name, [operand("x", "Int16", True), *args[1:]])
+            if name.startswith(("Shift", "Rot")):
+                for bad in (wide, operand("n", "Uint8", True)):
+                    with self.assertRaises(AdapterError):
+                        DEFAULT_SCALAR_HANDLERS[name](name, [x, bad])
+
+    def test_signed_shift_input_conversion_differs_from_checked_cast(self):
+        from native_adapter.scalars import Scalar, numeric_cast
+        from rbo_verifier import smt
+        from rbo_verifier.ir import Column, _infer_expr, _parse_expr
+        from rbo_verifier.scalar import Encoder, Value
+
+        for width in (8, 16, 32, 64):
+            src = Scalar({"kind": "column", "column": "x"}, f"Int{width}", True)
+            row = {"x": Value(src.type, smt.FALSE, smt.int_value(-1))}
+            for call in ("Convert", "SafeCast"):
+                value = numeric_cast(call, src, (f"Uint{width}", True))
+                expr = _parse_expr(value.expression, call)
+                _infer_expr(expr, {"x": Column("x", *src.signature)}, call)
+                payload = Encoder(smt.Script()).evaluate(expr, row)
+                self.assertEqual(payload.is_null, smt.bool_value(call == "SafeCast"))
+                if call == "Convert":
+                    self.assertEqual(payload.value, smt.int_value((1 << width) - 1))
+
     def test_native_sign_operations_preserve_width_and_decimal_special_values(self):
         from native_adapter.scalars import Scalar
         from rbo_verifier import decimal, smt

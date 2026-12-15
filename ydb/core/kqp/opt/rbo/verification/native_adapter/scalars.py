@@ -8,7 +8,7 @@ import struct
 
 from rbo_verifier import decimal
 from rbo_verifier.types import (
-    DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, equality_comparison_compatible, integer_bounds,
+    DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, bit_result, equality_comparison_compatible, integer_bounds,
     integer_arithmetic_type, is_decimal_type, ordering_comparison_compatible, supports_stable_pickle, temporal_arithmetic,
 )
 
@@ -69,6 +69,21 @@ def _comparison(name, args):
 def _exists(name, args):
     require(len(args) == 1, "Exists requires one operand")
     return Scalar({"kind": "exists", "arg": args[0].expression}, "Bool", False)
+
+
+_BIT_OPERATIONS = {
+    "BitAnd": "bit_and", "BitOr": "bit_or", "BitXor": "bit_xor", "BitNot": "bit_not",
+    "ShiftLeft": "shift_left", "ShiftRight": "shift_right", "RotLeft": "rotate_left", "RotRight": "rotate_right",
+}
+
+
+def _bit_operation(name, args):
+    kind = _BIT_OPERATIONS[name]
+    result = bit_result(kind, tuple(arg.signature for arg in args))
+    require(result is not None, f"invalid {name} operand types or count")
+    fields = ("arg",) if len(args) == 1 else ("left", "right")
+    inputs = {field: arg.expression for field, arg in zip(fields, args)}
+    return Scalar({"kind": kind, "type": result[0], "nullable": result[1], **inputs}, *result)
 
 
 def _unary_numeric(name, args):
@@ -329,6 +344,12 @@ def numeric_cast(callable_name, source, target):
     if callable_name == "SafeCast" and is_decimal_type(source.type) and name in INTEGER_TYPES and nullable:
         return Scalar({"kind": "decimal_to_int", "arg": source.expression, "type": name, "nullable": True}, *target)
     if name in INTEGER_TYPES and source.type in INTEGER_TYPES:
+        # ShiftWrapper converts a signed input to its unsigned bit pattern.
+        # Convert is a native static_cast. SafeCast can instead return NULL.
+        if callable_name == "Convert" and source.type.startswith("Int") and name == "Uint" + source.type[3:]:
+            require(nullable == source.nullable, "unsigned Convert must preserve nullability")
+            return Scalar({"kind": "wrap_integral", "arg": source.expression,
+                           "type": name, "nullable": nullable}, *target)
         low, high = integer_bounds(source.type)
         dest_low, dest_high = integer_bounds(name)
         if source.expression["kind"] == "literal" and dest_low <= source.expression["value"] < dest_high:
@@ -396,6 +417,7 @@ def bool_xor(name, args):
 
 
 DEFAULT_SCALAR_HANDLERS = {
+    **{name: _bit_operation for name in _BIT_OPERATIONS},
     **{name: _boolean_call for name in ("And", "Or", "Not")},
     **{name: _comparison for name in COMPARISON_CALLS},
     **{name: _arithmetic for name in ("+", "-", "*", "/", "%", "DecimalMul", "DecimalDiv", "DecimalMod")},

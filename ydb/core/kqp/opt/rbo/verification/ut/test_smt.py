@@ -36,6 +36,59 @@ def _structurally_repeated_successor_comparison(name):
 
 
 class SmtTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
+    def test_unsigned_operations_match_reference_values_at_width_boundaries(self):
+        mismatches = []
+        for width in (8, 16, 32, 64):
+            mask = (1 << width) - 1
+            for value in (0, 1, mask >> 1, mask, mask - 4, -(1 << (width - 1)), -23):
+                x = value & mask
+                arg = smt.int_value(value)
+                inverted = smt.unsigned_bits("bit_not", width, arg)
+                mismatches.append(smt.not_(smt.eq(inverted, smt.int_value((~x) & mask))))
+                for count in (0, 1, width - 1, width, width + 1, 255):
+                    r = count % width
+                    for op, expected in (
+                        ("shift_left", (x << count) & mask), ("shift_right", x >> count),
+                        ("rotate_left", ((x << r) | (x >> (width - r))) & mask),
+                        ("rotate_right", ((x >> r) | (x << (width - r))) & mask),
+                        ("bit_and", x & count), ("bit_or", x | count), ("bit_xor", x ^ count),
+                    ):
+                        result = smt.unsigned_bits(op, width, arg, smt.int_value(count))
+                        mismatches.append(smt.not_(smt.eq(result, smt.int_value(expected))))
+        script = smt.Script()
+        script.assert_obligation(smt.or_(*mismatches))
+        solved = subprocess.run((SOLVER, "-in"), input=script.render(), text=True,
+                                capture_output=True, check=True, timeout=10)
+        self.assertEqual(solved.stdout.strip(), "unsat", solved.stderr)
+
+    @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
+    def test_variable_rotations_match_two_shifts_for_every_word_and_count(self):
+        # Widths are powers of two. A complementary shift by the full
+        # width contributes zero when the reduced count is zero.
+        for width in (8, 16, 32, 64):
+            value, count = smt.symbol("x", smt.INT), smt.symbol("n", smt.INT)
+            for direction in ("left", "right"):
+                result = smt.unsigned_bits("rotate_" + direction, width, value, count)
+                word = f"((_ int_to_bv {width}) x)"
+                step = f"(bvand ((_ int_to_bv {width}) n) (_ bv{width - 1} {width}))"
+                other = f"(bvsub (_ bv{width} {width}) {step})"
+                left, right = (step, other) if direction == "left" else (other, step)
+                reference = f"(bvor (bvshl {word} {left}) (bvlshr {word} {right}))"
+                query = ("(declare-const x Int) (declare-const n Int) "
+                         f"(assert (distinct {result.render_shared()} (ubv_to_int {reference}))) (check-sat)")
+                solved = subprocess.run((SOLVER, "-in"), input=query, text=True,
+                                        capture_output=True, check=True, timeout=10)
+                self.assertEqual(solved.stdout.strip(), "unsat", (width, direction, solved.stderr))
+
+    def test_invalid_bit_operations_cannot_supply_a_solver_operator(self):
+        for kind, width, args in (
+            ("bit_not", 7, (smt.ONE,)), ("bit_or", 8, (smt.ONE,)), ("shift_left", 32, (smt.ONE, smt.TRUE)),
+            ("unknown", 16, (smt.ZERO, smt.ONE)), ("bit_and", 64, (smt.ONE, smt.ONE, smt.ONE)),
+        ):
+            with self.assertRaises(smt.SmtError):
+                smt.unsigned_bits(kind, width, *args)
+
     def test_model_flags_leave_the_checked_formula_byte_identical(self):
         script = smt.Script()
         x = script.fresh_constant("x", smt.INT)

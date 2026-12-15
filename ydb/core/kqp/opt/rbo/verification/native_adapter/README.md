@@ -367,6 +367,13 @@ for a zero divisor or signed minimum divided by −1. A mixed calculation
 can wrap an operand before this check. See the [integer arithmetic
 rules](../TRUSTED_CORE.md#integer-promotion-division-and-remainder).
 
+Bitwise `&`, `|`, `^` and `~` accept unsigned integers. The result uses
+the widest input width. Shifts `<<` and `>>` and rotations `|<<` and `>>|`
+require a nonnullable Uint8 count. Signed shift inputs reach the adapter
+through a same-width unsigned `Convert`. A shift by the width returns zero.
+Rotating by the width preserves the input. See the [bitwise model](../TRUSTED_CORE.md#integer-bit-operations)
+and [reproducible checks](../BENCHMARK_COVERAGE.md#bitwise-expressions).
+
 `DecimalMod` accepts a matching Decimal divisor or an integer. It preserves
 the dividend's scale and propagates NULL. A present zero divisor produces
 Decimal NaN. In binary64 mode, Double `%` uses a deterministic function of

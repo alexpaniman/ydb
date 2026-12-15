@@ -198,6 +198,26 @@ def distinct_deviation_examples(kind):
                        f"SELECT {key}STDDEV_SAMPLE(DISTINCT {column}) AS sd FROM `/Root/t{kind}`{predicate}{group};")
 
 
+def bitwise_examples(widths):
+    """Cover both directions, out-of-range counts and mixed unsigned widths."""
+    def select(term):
+        return f"PRAGMA YqlSelect='force';\nSELECT {term} AS result FROM `/Root/t` WHERE k > 0 AND id > 3;"
+
+    for width in widths:
+        for column in (f"u{width}", f"i{width}"):
+            for op in ("<<", ">>", "|<<", ">>|"):
+                for count in (0, width - 1, width, "n"):
+                    yield select(f"{column} {op} {count}")
+        yield select(f"~u{width}")
+        for other in widths:
+            for op in ("&", "|", "^"):
+                yield select(f"u{width} {op} v{other}")
+        for term in (f"(u{width} |<< n) >>| n", f"(u{width} ^ v{width}) ^ v{width}",
+                     f"(i{width} >> n) & 7u", f"~(u{width} & v{width})"):
+            yield select(term)
+            yield f"PRAGMA YqlSelect='force';\nSELECT id FROM `/Root/t` WHERE k > 0 AND ({term}) = 0u;"
+
+
 def unary_examples(columns):
     """Exercise sign operations at each width, nullable predicates and Math AutoMap."""
     numbers = [term for name in columns for term in (f"+{name}", f"-{name}", f"Abs({name})")]
@@ -781,6 +801,13 @@ def prepare(directory, suite="subqueries"):
             "CREATE TABLE `/Root/dims` (id Int64 NOT NULL, k Int64, PRIMARY KEY(id)) WITH (Store = COLUMN);",
         ])
 
+    if suite == "bitwise":
+        widths = (8, 16, 32, 64)
+        fields = [f"i{w} Int{w}, u{w} Uint{w}, v{w} Uint{w} NOT NULL" for w in widths]
+        add("GeneratedBits", None, bitwise_examples(widths))
+        return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, n Uint8 NOT NULL, "
+                       + ", ".join(fields) + ", PRIMARY KEY(id)) WITH (Store = COLUMN);"])
+
     if suite == "unary":
         columns = {"id": "Int64 NOT NULL", "k": "Int64", "d": "Decimal(12,2)", "x": "Double", "y": "Double NOT NULL"}
         for width in (8, 16, 32, 64):
@@ -997,7 +1024,8 @@ if __name__ == "__main__":
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
-                                            "double-reductions", "double-distinct", "mixed-double", "double-presence", "unary",
+                                            "double-reductions", "double-distinct", "mixed-double", "double-presence",
+                                            "unary", "bitwise",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()

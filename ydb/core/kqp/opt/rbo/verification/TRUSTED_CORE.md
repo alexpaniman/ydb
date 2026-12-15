@@ -1656,6 +1656,37 @@ takes the sign of the dividend. Thus every present pair satisfies
 The NULL guard hides the substituted result. Both operations are
 deterministic and total as nullable functions.
 
+### Integer bit operations
+
+The [type checker](rbo_verifier/types.py) uses the eight MiniKQL bitwise
+operations over unsigned 8-, 16-, 32- and 64-bit words. Binary masks
+zero-extend to the wider width. Bitwise complement keeps the input
+width. The result is NULL if any operand is NULL. Shift and rotation
+counts must be present Uint8 values. For signed data operands the
+[YQL type handler](../../../../../../yql/essentials/core/type_ann/type_ann_core.cpp)
+inserts a conversion to an unsigned word of the same width. A native
+`Convert` therefore preserves the low bits of negative values. A checked
+`SafeCast` to an unsigned type returns NULL for those values.
+
+The [SMT encoder](rbo_verifier/smt.py) uses fixed-size bitvectors inside
+these operations. At width w, `int_to_bv` takes the low w bits and
+`ubv_to_int` returns the unsigned value. The latter is injective at a
+fixed width, so equal-width results can be compared directly as words.
+Counts fit even at the smallest width. Logical shifts return zero when
+the count reaches or exceeds w. Z3's `ext_rotate_left` and
+`ext_rotate_right` reduce the count modulo w. The [kernel tests](ut/test_smt.py)
+prove both variable rotations equivalent to two complementary logical
+shifts and a bitwise OR at each width.
+
+For exact row comparisons the [witness search](rbo_verifier/verify.py)
+can try at most one row per table and three input patterns. It assigns 1 to
+fields involved in bit operations, then alternates all-zero and all-one
+words in both orders. Unrelated keys and NULL flags stay free. Every
+probe conjoins the extra restrictions with the original mismatch. Only
+a satisfying model can settle a probe. Failed attempts leave the full
+obligation intact. These probes and the existing single-row division
+search share at most 500 ms and one fifth of the remaining deadline.
+
 ### Decimal and Double remainder
 
 For `Decimal(p,s)`, the [encoder](rbo_verifier/decimal.py) follows
