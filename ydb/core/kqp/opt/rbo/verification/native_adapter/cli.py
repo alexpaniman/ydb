@@ -68,14 +68,14 @@ def check_pair(arguments, loader):
     from .contracts import load_assumptions
     from .inventory import resolve_rewrite
     from .json_example import subcolumn_example
-    from .scalar_demand import timing_example
+    from .scalar_timing import explain_timing
     return run([*arguments, "--diagnostic-transformation-pair"],
                native_loader=partial(loader, allow_native_context=True),
                native_explicit_loader=partial(loader, allow_native_context=True, explicit_rows=True),
                native_observation_loader=partial(loader, observation=True),
                native_rewrite_loader=resolve_rewrite, native_function_example=subcolumn_example,
                native_context_prover=check_files, native_contract_loader=load_assumptions,
-               native_scalar_example=timing_example)
+               native_scalar_timing=explain_timing)
 
 
 def main(arguments=None):

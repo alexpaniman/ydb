@@ -3868,6 +3868,18 @@ cases this covered all four choices on both inputs in both directions.
 For each single input it covered all-early and all-delayed checks in
 both directions.
 
+At two rows, the verifier also proved equivalence under the other
+timing for all three single-input cases. Q6 scalar inlining proved
+with consumer checks and Q14 logical rewrites I proved with producer
+checks through 10¹⁸ rows. Q54 scalar inlining proved with consumer
+checks at 2, 3, 10 and 10⁶ rows. At 10¹⁸ the decimal sum bounds
+no longer suffice for that proof.
+
+Of 96 generated scalar comparisons left open at two rows, 43 had
+paired conflicts and 53 had a producer conflict with a conditional
+proof for consumer checks. The same split held at 10¹⁸ rows.
+These diagnostics leave the ordinary verdicts unchanged.
+
 ### Correlated aggregates and filtered outer joins
 
 Verifier `4f2e2598deb` proves 19 additional stages at both large bounds

@@ -883,21 +883,48 @@ class ScalarDemandTests(unittest.TestCase):
                 self.assertNotIn("witness", two)
                 example = two.pop("scalar_timing_example")
                 self.assertEqual(example, large.pop("scalar_timing_example"))
-                self.assertEqual((code, doc), expected)
                 self.assertEqual((example["conflict"], example["row_bound"]), (conflict, 2))
                 self.assertEqual(example["candidate"]["witness"]["T"], [{"v": 7}, {"v": 7}])
                 if conflict == "producer":
                     self.assertNotIn("lookup_only", example)
                     self.assertEqual(example["outcomes"]["producer"], {"before": "success", "after": "error"})
+                    full = large.pop("scalar_timing_proof")
+                    self.assertEqual((full["status"], full["timing"]), ("VERIFIED_BOUNDED_CONDITIONAL", "consumer"))
+                    self.assertEqual(full["row_bound"], 10**18)
+                    self.assertEqual(full["integer_ranges"], large["integer_ranges"])
+                    self.assertEqual(two.pop("scalar_timing_proof"), {
+                        **full, "row_bound": 2, "implied_by_row_bound": 10**18})
                 else:
                     self.assertEqual(example["timing_sensitive_side"], "after")
                     self.assertEqual(example["candidate"]["witness"]["P"], [{"p": 0}])
                     self.assertEqual(example["lookup_only"]["candidate"]["witness"]["P"], [])
+                self.assertEqual((code, doc), expected)
         with mock.patch("native_adapter.scalar_demand.timing_example", side_effect=verify.SolverError("diagnostic")):
             self.assertEqual(check(pair(), "--search-scalar-witness"), check(pair()))
         code, result = check(pair(), "--rows", "2", "--search-scalar-witness", "--table-rows=T=1")
         self.assertEqual((code, result["status"]), (0, "VERIFIED_BOUNDED"))
         self.assertNotIn("scalar_timing_example", result)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_timing_proof_is_not_inferred_from_either_a_sample_or_a_smaller_proof(self):
+        from native_adapter.cli import check_pair
+
+        before, after = pair()
+
+        def load(path, **kwargs):
+            return (before, "a") if str(path) == "left" else (after, "b")
+
+        # COUNT may wrap at 2**64. At that bound a small producer
+        # conflict says nothing about the consumer proof.
+        with mock.patch("native_adapter.scalar_timing._problem", side_effect=AssertionError("unexpected SMT")):
+            code, result = check_pair(["left", "right", "--observation", "left", "--solver", SOLVER,
+                                       "--search-scalar-witness", "--row-bounds", "2", "22", str(2**64)], load)
+        self.assertEqual(code, 2)
+        small, medium, huge = result["results"]
+        self.assertEqual(small["scalar_timing_proof"]["implied_by_row_bound"], 22)
+        self.assertEqual(medium["scalar_timing_proof"]["row_bound"], 22)
+        self.assertEqual(huge["scalar_timing_example"]["conflict"], "producer")
+        self.assertNotIn("scalar_timing_proof", huge)
 
     def test_timing_example_needs_the_original_observation_bytes(self):
         from types import SimpleNamespace

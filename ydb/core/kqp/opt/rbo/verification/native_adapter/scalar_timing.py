@@ -177,7 +177,33 @@ def _problem(plans, sites, bound, timing, timeout_ms, *, errors_only):
     return problem, branches, flags
 
 
-def verify_timing(before, after, observation, bound, solver, timeout_ms, construction_ms, timing):
+def explain_timing(before, after, observation, domain, sizes, solver, timeout_ms, construction_ms):
+    """Keep the small counterexample search separate from the full-domain proof."""
+    from .scalar_demand import timing_example
+
+    sample = replace(domain, default=2)
+    example = timing_example(before, after, observation, sample, solver, timeout_ms, construction_ms)
+    if example is None or example["conflict"] == "every_fixed_placement":
+        return example, None
+
+    # A single example rules out one hypothesis. It provides no positive
+    # evidence for the other. Check the original plans again, including
+    # all successful values, at the actual requested bounds.
+    alternative = "consumer" if example["conflict"] == "producer" else "producer"
+    for size in sorted(sizes, reverse=True):
+        bound = replace(domain, default=size)
+        try:
+            proof = verify_timing(before, after, observation, bound, solver, timeout_ms,
+                                  construction_ms, alternative, structural_only=True)
+        except (ValueError, _ConstructionTimeout):
+            break  # Keep the example even if the secondary proof is unavailable.
+        if proof is not None and proof["status"] == "VERIFIED_BOUNDED_CONDITIONAL":
+            return example, proof
+    return example, None
+
+
+def verify_timing(before, after, observation, bound, solver, timeout_ms, construction_ms, timing, *,
+                  structural_only=False):
     """A verdict under an explicit timing contract never changes the ordinary verdict."""
     if isinstance(bound, int):
         bound = TableRowBounds(bound, {})
@@ -221,6 +247,8 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "keyed_scalar_demand_congruence"}
         if _structural(plans, sites, timing, bound):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "scalar_demand_congruence"}
+    if structural_only:
+        return None
     # A small counterexample is valid at every larger cap. Compare successful
     # results too, unless a terminal limit could hide their difference.
     searches = [(bound, False)]
