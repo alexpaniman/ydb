@@ -326,6 +326,14 @@ interpretation. A mismatch that could depend on an abstract value needs
 [additional replay](#read-a-function-independent-witness). An unresolved
 mismatch or reachable string-length exclusion returns `UNKNOWN`.
 
+The integer handlers cover `+`, `-`, `*`, `/` and `%` across all pairs of
+signed and unsigned 8-, 16-, 32- and 64-bit types. For example, `-7 % 3`
+is −1 and `7 % -3` is 1. Both integer division and remainder return NULL
+for a zero divisor or signed minimum divided by −1. A mixed calculation
+can wrap an operand before this check. See the [integer arithmetic
+rules](../TRUSTED_CORE.md#integer-promotion-division-and-remainder).
+Floating-point and Decimal remainder remain unsupported.
+
 At the logical pair boundary, catalog keys and grouping keys can establish that
 a join has at most one matching row on one side. The verifier then allocates
 one candidate per row of the other side. The verifier can also prove equivalence

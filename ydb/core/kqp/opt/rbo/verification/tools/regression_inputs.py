@@ -467,6 +467,19 @@ def window_range_examples():
                    f"FROM `/Root/t1` WHERE {predicate} {tail} LIMIT 10;")
 
 
+def remainder_examples():
+    expressions = (
+        "x % 2", "x % -3", "x % y", "id % x", "id % 0", "id % -1", "p % q", "p % 2u", "q % q",
+        "z % id", "id % z", "(x % 10) % 3", "(y % 7) % (id % 5)", "id % 3l", "id % 2u", "p % x", "z % 3",
+    )
+    table = "`/Root/ints`"
+    prefix = "PRAGMA YqlSelect='force';\n"
+    for expr in expressions:
+        yield prefix + f"SELECT id, {expr} AS r FROM {table} WHERE id >= 0 ORDER BY id LIMIT 7;"
+        yield prefix + f"SELECT id FROM {table} WHERE ({expr}) = 0 AND id <> 1 ORDER BY id;"
+        yield prefix + f"$v=SELECT id, {expr} AS k FROM {table}; SELECT k, COUNT(*) AS n FROM $v GROUP BY k ORDER BY k;"
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -486,6 +499,21 @@ def prepare(directory, suite="subqueries"):
             raise ValueError(f"no SQL fixtures for {suite}")
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if suite == "remainders":
+        path = RBO / "physical/kqp_rbo_yql_physical_ut.cpp"
+        body = section(path.read_text(), "void TestReplicateBranchPushdown(", "RunReplicateAggregationQueries(")
+        branches = re.findall(r'\{R"\((.*?)\)"', body, re.S)
+        if not branches:
+            raise ValueError("missing replicate branch queries")
+        prefix = "PRAGMA YqlSelect='force';\n$input = SELECT COALESCE(a % 2, 0) AS k, b FROM `/Root/replicate`;\n"
+        add("ReplicateBranch", path, (prefix + query for query in branches))
+        add("GeneratedRemainder", None, remainder_examples())
+        return finish([
+            "CREATE TABLE `/Root/replicate` (a Int64 NOT NULL, b Int64 NOT NULL, PRIMARY KEY(a)) WITH (Store = Column);",
+            "CREATE TABLE `/Root/ints` (id Int64 NOT NULL, x Int64, y Int64, z Int32, p Uint64, q Uint32, "
+            "PRIMARY KEY(id)) WITH (Store = Column);",
+        ])
 
     if suite in SCALAR_SUITES:
         family, cases = SCALAR_SUITES[suite]
@@ -733,7 +761,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "filtered-windows",
-                                            "filtered-aggregates", "window-ranges",
+                                            "filtered-aggregates", "window-ranges", "remainders",
                                             "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",

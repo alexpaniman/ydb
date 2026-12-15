@@ -1121,6 +1121,9 @@ class SmtTest(unittest.TestCase):
     def test_nonnegative_by_positive_symbolic_division_is_narrow_and_exact(self):
         dividend = smt.symbol("dividend", smt.INT)
         divisor = smt.symbol("divisor", smt.INT)
+        self.assertEqual(smt.mod_nonnegative_by_positive(dividend, divisor).render(), "(mod dividend divisor)")
+        self.assertEqual(smt.mod_nonnegative_by_positive(smt.int_value(17), smt.int_value(5)), smt.int_value(2))
+        self.assertIs(smt.mod_nonnegative_by_positive(dividend, smt.ONE), smt.ZERO)
         self.assertEqual(
             smt.div_nonnegative_by_positive(dividend, divisor).render(),
             "(div dividend divisor)",
@@ -1149,6 +1152,8 @@ class SmtTest(unittest.TestCase):
                         invalid_dividend,
                         invalid_divisor,
                     )
+                with self.assertRaises(smt.SmtError):
+                    smt.mod_nonnegative_by_positive(invalid_dividend, invalid_divisor)
 
     def test_integer_arithmetic_is_typed_and_constant_folded(self):
         left = smt.symbol("left", smt.INT)

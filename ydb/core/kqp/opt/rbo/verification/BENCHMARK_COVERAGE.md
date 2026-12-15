@@ -1274,6 +1274,37 @@ the behavior of unfamiliar overloads, failure modes and new plan shapes.
 See the [pure UDF contract](native_adapter/README.md#check-a-new-pure-udf)
 before making assumptions about a new call.
 
+### Integer remainder in projections, filters and grouping keys
+
+Run `python3 tools/regression_inputs.py "$inputs" --suite remainders`
+to prepare the SQL and schema. Capture through `Inline duplicated definitions`.
+Five queries come from [TestReplicateBranchPushdown](../../../ut/rbo/physical/kqp_rbo_yql_physical_ut.cpp)
+and use `COALESCE(a % 2, 0)`. Another 51 use 17 expressions in projections,
+filters and grouping keys. These comparisons are additional to the 886
+frozen rewrites.
+
+At `9371b7f6007` all 56 pairs stopped at the unsupported callable `%`.
+With [integer remainder](TRUSTED_CORE.md#integer-promotion-division-and-remainder),
+all 56 proved in both directions at two and 10¹⁸ rows per table.
+At two rows `--explicit-rows` also proved all 112 directed comparisons.
+Replacing `%` with `/` in one plan gave 104 counterexamples. An independent
+calculation over the SQL inputs confirmed each witness. The other eight
+directed checks proved equivalent. Three queries always used a zero
+divisor and one counted rows without reading the changed value.
+These changes were deliberate tests of the verifier.
+
+A [separate native query](runtime_ut/replay_integer_arithmetic.py)
+evaluated 196 rows of boundary values and NULLs for all 64 ordered
+integer type pairs. The verifier agreed with YDB on the result type
+and all 62,720 values across `+`, `-`, `*`, `/` and `%`. To repeat this
+check with a built `kqprun`, run the following from the verification
+directory. It saves the generated input, native plan and result rows.
+
+```bash
+work=$(mktemp -d)
+PYTHONPATH=. python3 runtime_ut/replay_integer_arithmetic.py --work "$work/integers"
+```
+
 ### Checking witnesses across function interpretations
 
 The [agreement check](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)

@@ -1156,6 +1156,44 @@ class AdapterTest(unittest.TestCase):
             with self.assertRaises(AdapterError):
                 absolute("Abs", args)
 
+    def test_registered_integer_arithmetic_slots_and_wrap(self):
+        from rbo_verifier import smt
+        from rbo_verifier.ir import Column, _infer_expr, _parse_expr
+        from rbo_verifier.scalar import Encoder, Value
+        from native_adapter.scalars import Scalar
+
+        # Native overload order, low to high. Signed wins ties of equal width.
+        types = ("Uint8", "Int8", "Uint16", "Int16", "Uint32", "Int32", "Uint64", "Int64")
+        for i, left in enumerate(types):
+            for j, right in enumerate(types):
+                result = types[max(i, j)]
+                args = [Scalar({"kind": "column", "column": k}, t, True) for k, t in (("x", left), ("y", right))]
+                columns = {"x": Column("x", left, True), "y": Column("y", right, True)}
+                for op in ("+", "-", "*", "/", "%"):
+                    value = DEFAULT_SCALAR_HANDLERS[op](op, args)
+                    self.assertEqual(value.signature, (result, True), (op, left, right))
+                    _infer_expr(_parse_expr(value.expression, "expr"), columns, "expr")
+
+        for left, x, right, y, op, expected in (
+            ("Uint8", 249, "Int8", 3, "%", -1),
+            ("Uint8", 128, "Int8", -1, "%", None),
+            ("Int8", -128, "Uint8", 255, "/", None),
+            ("Int8", -2, "Uint16", 7, "%", 65534 % 7),
+            ("Int8", 7, "Uint8", 254, "/", -3),
+            ("Int8", -2, "Uint16", 7, "/", 65534 // 7),
+            ("Uint64", 2**64 - 1, "Int64", -3, "*", 3),
+        ):
+            args = [Scalar({"kind": "column", "column": k}, t, False) for k, t in (("x", left), ("y", right))]
+            expr = _parse_expr(DEFAULT_SCALAR_HANDLERS[op](op, args).expression, "expr")
+            value = Encoder(smt.Script()).evaluate(expr, {
+                "x": Value(left, smt.FALSE, smt.int_value(x)), "y": Value(right, smt.FALSE, smt.int_value(y))})
+            self.assertEqual(value.is_null, smt.bool_value(expected is None))
+            self.assertEqual(value.value, smt.int_value(expected or 0))
+        for dtype in ("Double", "Decimal(12,2)", "Bool"):
+            operand = Scalar({"kind": "column", "column": "a"}, dtype, False)
+            with self.assertRaisesRegex(AdapterError, "integer operands"):
+                DEFAULT_SCALAR_HANDLERS["%"]("%", [operand, operand])
+
     def test_closed_scalar_arithmetic_keeps_date_domain_and_binary64_rounding(self):
         from native_adapter.scalars import Scalar, DEFAULT_SCALAR_HANDLERS, _normal_double_quotient
         from rbo_verifier.types import MAX_DATE, MICROS_PER_UNIT
@@ -3297,6 +3335,23 @@ class SolverTest(unittest.TestCase):
         once.wrap("Aggregate", once.scope, {"phase": "Undefined", "distinct_all": False,
                   "pushed_to_olap": False, "keys": list(once.scope), "traits": []})
         self.assertEqual(self.verdict(once.raw, fixture.raw), "VERIFIED_BOUNDED")
+
+    def test_native_remainder_and_division_agree_at_zero_but_differ_at_two(self):
+        def plan(op, divisor):
+            fixture = Fixture()
+            def predicate(arg):
+                value = fixture.call(op, [fixture.member(arg, "0"), fixture.literal(divisor)], data_type("Int32", True))
+                key = fixture.call("Coalesce", [value, fixture.literal(0)], data_type())
+                return fixture.call("==", [key, fixture.literal(1)], data_type("Bool"))
+            fixture.raw["operators"][1]["expressions"][0]["root"] = fixture.lambda_(predicate, data_type("Bool"))
+            return fixture.raw
+
+        self.assertEqual(self.verdict(plan("%", 2), plan("/", 2)), "COUNTEREXAMPLE")
+        self.assertEqual(self.verdict(plan("%", 0), plan("/", 0)), "VERIFIED_BOUNDED")
+        malformed = plan("%", 2)
+        next(n for n in malformed["expressions"] if n["content_hex"] == hx("%"))["type"] = data_type()
+        with self.assertRaisesRegex(AdapterError, "result annotation"):
+            lower(malformed)
 
     def test_optional_division_and_decimal_literal_rounding(self):
         fixture = Fixture()

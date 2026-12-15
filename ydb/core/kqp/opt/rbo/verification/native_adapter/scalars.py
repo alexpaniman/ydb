@@ -9,7 +9,7 @@ import struct
 from rbo_verifier import decimal
 from rbo_verifier.types import (
     DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, equality_comparison_compatible, integer_bounds,
-    is_decimal_type, ordering_comparison_compatible, supports_stable_pickle, temporal_arithmetic,
+    integer_arithmetic_type, is_decimal_type, ordering_comparison_compatible, supports_stable_pickle, temporal_arithmetic,
 )
 
 from .archive import AdapterError, require
@@ -166,9 +166,23 @@ def _normal_double_quotient(left, right):
     return {"bits": f"{sign | (exponent << 52) | (significand - unit):016x}"}
 
 
+def _integer_operand(arg, target):
+    """MiniKQL converts both arguments to the registered result slot."""
+    low, high = integer_bounds(arg.type)
+    dest_low, dest_high = integer_bounds(target)
+    if dest_low <= low and high <= dest_high:
+        return numeric_cast("Convert", arg, (target, arg.nullable))
+    # Equal-width unsigned to signed, or a narrower signed integer to
+    # unsigned. Out-of-range values wrap instead of becoming NULL.
+    return Scalar({"kind": "wrap_integral", "arg": arg.expression, "type": target, "nullable": arg.nullable},
+                  target, arg.nullable)
+
+
 def _arithmetic(name, args):
     require(len(args) == 2, "arithmetic needs two operands")
-    operation = {"+": "add", "-": "sub", "*": "mul", "/": "div",
+    if name == "%":
+        require(all(a.type in INTEGER_TYPES for a in args), "remainder requires two integer operands")
+    operation = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem",
                  "DecimalMul": "mul", "DecimalDiv": "div"}[name]
     if name == "/" and all(arg.signature == ("Double", False) and arg.expression["kind"] == "literal" for arg in args):
         value = _normal_double_quotient(*(arg.expression["value"] for arg in args))
@@ -202,18 +216,13 @@ def _arithmetic(name, args):
         if "Double" in numeric and numeric <= INTEGER_TYPES | {"Double"}:
             args = [numeric_cast("Convert", a, ("Double", a.nullable)) for a in args]
         elif numeric <= INTEGER_TYPES:
-            # MiniKQL promotes these mixed-width integer operands to the
-            # wider slot. Require an exact conversion of both values.
-            wide = max(numeric, key=lambda t: integer_bounds(t)[1] - integer_bounds(t)[0])
-            narrow, = numeric - {wide}
-            require(integer_bounds(narrow)[1] - integer_bounds(narrow)[0] < integer_bounds(wide)[1] - integer_bounds(wide)[0],
-                    "mixed signedness at the same width needs an explicit conversion")
-            args = [numeric_cast("Convert", a, (wide, a.nullable)) for a in args]
+            target = integer_arithmetic_type(args[0].type, args[1].type)
+            args = [_integer_operand(a, target) for a in args]
     require(len(args) == 2 and args[0].type == args[1].type, "arithmetic operand types differ")
     scalar_type = args[0].type
     require(scalar_type == "Double" or scalar_type in INTEGER_TYPES or (name in {"+", "-"} and is_decimal_type(scalar_type)),
             "unsupported arithmetic operand type")
-    nullable = (name == "/" and scalar_type in INTEGER_TYPES) or any(arg.nullable for arg in args)
+    nullable = (name in {"/", "%"} and scalar_type in INTEGER_TYPES) or any(arg.nullable for arg in args)
     return Scalar({"kind": operation, "type": scalar_type,
                    "nullable": nullable, "left": args[0].expression, "right": args[1].expression},
                   scalar_type, nullable)
@@ -382,7 +391,7 @@ def bool_xor(name, args):
 DEFAULT_SCALAR_HANDLERS = {
     **{name: _boolean_call for name in ("And", "Or", "Not")},
     **{name: _comparison for name in COMPARISON_CALLS},
-    **{name: _arithmetic for name in ("+", "-", "*", "/", "DecimalMul", "DecimalDiv")},
+    **{name: _arithmetic for name in ("+", "-", "*", "/", "%", "DecimalMul", "DecimalDiv")},
     "StablePickle": _stable_pickle,
     "StartsWith": _starts_with,
     "Size": _size,

@@ -320,6 +320,33 @@ class IntegralDivisionTest(unittest.TestCase):
         self.assertIn("(- 1)", actual.is_null.render())
 
 
+class IntegralRemainderTest(unittest.TestCase):
+    def test_remainder_matches_truncated_quotient_at_integer_boundaries(self):
+        for dtype in INTEGER_TYPES:
+            low, end = integer_bounds(dtype)
+            samples = [v for v in (low, low + 1, -7, -3, -1, 0, 1, 3, 7, end - 1) if low <= v < end]
+            expr = _arithmetic("rem", dtype, Expr("column", column="a"), Expr("column", column="b"), nullable=True)
+            for a in [None, *samples]:
+                for b in [None, *samples]:
+                    with self.subTest(dtype=dtype, a=a, b=b):
+                        quotient = None if a is None or b is None else _integral_division_reference(dtype, a, b)
+                        actual = Encoder(smt.Script()).evaluate(expr, {
+                            k: Value(dtype, smt.bool_value(v is None), smt.int_value(-1 if v is None else v))
+                            for k, v in (("a", a), ("b", b))
+                        })
+                        self.assertEqual(actual.is_null, smt.bool_value(quotient is None))
+                        self.assertEqual(_ground(actual.value), 0 if quotient is None else a - b * quotient)
+
+    def test_symbolic_remainder_guards_divisor_and_restores_dividend_sign(self):
+        expr = _arithmetic("rem", "Int64", Expr("column", column="a"), Expr("column", column="b"), nullable=True)
+        row = {k: Value("Int64", smt.FALSE, smt.symbol(k, smt.INT)) for k in ("a", "b")}
+        result = Encoder(smt.Script()).evaluate(expr, row)
+        self.assertIn("(mod ", result.value.render())
+        self.assertIn("(ite (= b 0) 1", result.value.render())
+        self.assertIn("(- 9223372036854775808)", result.is_null.render())
+        self.assertIn("(- 1)", result.is_null.render())
+
+
 class IntegralSafeCastTest(unittest.TestCase):
     def test_symbolic_nullness_and_canonical_payload_are_exact(self):
         script = smt.Script()

@@ -941,15 +941,8 @@ def div(term: Term, divisor: int) -> Term:
     return Term(INT, "div", (term, int_value(divisor)))
 
 
-def div_nonnegative_by_positive(dividend: Term, divisor: Term) -> Term:
-    """Floor a nonnegative integer by a positive symbolic integer.
-
-    This deliberately narrow primitive is the only trusted-kernel entry point
-    for SMT ``div`` with a symbolic divisor.  Callers must construct terms that
-    satisfy the two sign preconditions for every model; known constants are
-    checked here so an obviously invalid use fails closed.
-    """
-
+def _check_division_magnitudes(dividend: Term, divisor: Term) -> None:
+    """Callers must ensure both sign conditions in every model. Check known constants here."""
     _require(dividend, INT)
     _require(divisor, INT)
     if dividend.operation == "int":
@@ -960,12 +953,27 @@ def div_nonnegative_by_positive(dividend: Term, divisor: Term) -> Term:
         assert isinstance(divisor.atom, int)
         if divisor.atom <= 0:
             raise SmtError("divisor must be a positive integer")
-        if divisor.atom == 1:
-            return dividend
+
+
+def div_nonnegative_by_positive(dividend: Term, divisor: Term) -> Term:
+    """Floor a nonnegative integer by a positive symbolic integer."""
+    _check_division_magnitudes(dividend, divisor)
+    if divisor == ONE:
+        return dividend
     if dividend.operation == "int" and divisor.operation == "int":
         assert isinstance(dividend.atom, int) and isinstance(divisor.atom, int)
         return int_value(dividend.atom // divisor.atom)
     return Term(INT, "div", (dividend, divisor))
+
+
+def mod_nonnegative_by_positive(dividend: Term, divisor: Term) -> Term:
+    """Unsigned remainder of two magnitudes with a strictly positive divisor."""
+    _check_division_magnitudes(dividend, divisor)
+    if divisor == ONE:
+        return ZERO
+    if divisor.operation == "int":
+        return mod(dividend, divisor.atom)
+    return Term(INT, "mod", (dividend, divisor))
 
 
 def mod(term: Term, modulus: int) -> Term:
