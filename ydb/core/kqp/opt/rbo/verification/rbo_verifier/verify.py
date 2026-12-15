@@ -60,7 +60,7 @@ from .stages import (
     Router,
     StageError,
 )
-from .types import family, is_decimal_type
+from .types import family, integer_bounds, is_decimal_type
 from .list_parameters import ListParameter, ListWitnessError, prepare_witnesses, decode_lists
 
 
@@ -1561,6 +1561,38 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
     return None
 
 
+def _can_sample_rows(problem: Problem) -> bool:
+    return (problem.semantic_mismatch is not None and bool(problem.mismatch_branches)
+            and not problem.requires_replay and not problem.list_parameters
+            and not problem.uses_structural_reduction and not isinstance(problem.witness, _ProvenInputs)
+            and sum(map(len, problem.witness.values())) <= 256)
+
+
+def _bit_candidates(problem: Problem) -> Iterator[MismatchBranch]:
+    """Try low bits and complementary masks before solving mixed Int and BV constraints."""
+    if not problem.script.bit_operands or not _can_sample_rows(problem):
+        return
+    fields = [cell for rows in problem.witness.values() if rows for cell in rows[0].cells.values()]
+    fields.extend(problem.parameters.values())
+    involved = problem.script.bit_inputs(cell.value for cell in fields)
+    masks = {}
+    for cell in fields:
+        if cell.value in involved and (bounds := integer_bounds(cell.type)) is not None:
+            low, high = bounds
+            masks[cell.value] = -1 if low < 0 else high - 1
+    if not masks:
+        return
+    # Leave unrelated keys, predicates and NULL flags free. Each probe
+    # retains the original mismatch and only restricts its inputs.
+    absent = [smt.not_(row.present) for rows in problem.witness.values() for row in rows[1:]]
+    for phase in (None, 0, 1):
+        pins = []
+        for i, (term, mask) in enumerate(masks.items()):
+            value = 1 if phase is None else (mask if i % 2 == phase else 0)
+            pins.append(smt.eq(term, smt.int_value(value)))
+        yield MismatchBranch("bit_input", smt.and_(problem.semantic_mismatch.predicate, *absent, *pins))
+
+
 def _single_row_candidate(problem: Problem) -> MismatchBranch | None:
     """Restrict the original mismatch to at most one row in each table.
 
@@ -1569,10 +1601,8 @@ def _single_row_candidate(problem: Problem) -> MismatchBranch | None:
     databases with more rows and must never discharge an obligation.
     """
     mismatch = problem.semantic_mismatch
-    if (mismatch is None or not problem.mismatch_branches or problem.requires_replay or problem.list_parameters
-            or problem.uses_structural_reduction or isinstance(problem.witness, _ProvenInputs)
+    if (not _can_sample_rows(problem)
             or not any(len(rows) >= 4 for rows in problem.witness.values())
-            or sum(map(len, problem.witness.values())) > 256
             or not smt.has_parallel_divisions(mismatch.predicate)):
         return None
     absent = [smt.not_(row.present) for rows in problem.witness.values() for row in rows[1:]]
@@ -1763,16 +1793,21 @@ def query_solver(
     # Keep both the optional search and model extraction inside a short
     # deadline. Even a solver that ignores its SMT timeout cannot consume
     # the process grace period at the expense of the unrestricted query.
-    candidate = _single_row_candidate(problem) if requested else None
-    if candidate is not None:
+    candidates = list(_bit_candidates(problem)) if requested else []
+    if requested and (single := _single_row_candidate(problem)) is not None:
+        candidates.append(single)
+    if candidates:
         remaining = budget.remaining_ms()
         allowance = 500 if remaining is None else min(500, remaining // 5)
-        if allowance:
+        search_budget = _SolverBudget.start(allowance) if allowance else None
+        for candidate in candidates:
+            if search_budget is None or search_budget.remaining_ms() == 0:
+                break
             probe = _query_obligation(
                 replace(problem, semantic_mismatch=candidate), solver, exact_requested,
-                _SolverBudget.start(allowance), candidate, witness_errors=problem.witness_errors,
+                search_budget, candidate, witness_errors=problem.witness_errors,
             )
-            if probe.status == "sat" and budget.remaining_ms() != 0:
+            if probe.status == "sat" and probe.values and budget.remaining_ms() != 0:
                 return classify_exact(probe)
 
     portfolio = problem.preferred_branches

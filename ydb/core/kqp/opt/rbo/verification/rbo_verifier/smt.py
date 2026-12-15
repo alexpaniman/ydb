@@ -738,6 +738,33 @@ def or_(*terms: Term) -> Term:
     return _junction("or", FALSE, TRUE, terms)
 
 
+_BIT_OPERATORS = {
+    "bit_not": "bvnot", "bit_and": "bvand", "bit_or": "bvor", "bit_xor": "bvxor",
+    "shift_left": "bvshl", "shift_right": "bvlshr",
+    "rotate_left": "ext_rotate_left", "rotate_right": "ext_rotate_right",
+}
+
+
+def unsigned_bits(kind: str, width: int, *args: Term) -> Term:
+    """Keep bitvectors local to unsigned operations on integer payloads."""
+    if type(width) is not int or width not in (8, 16, 32, 64):
+        raise SmtError("unsupported bit width")
+    if kind not in _BIT_OPERATORS or len(args) != (1 if kind == "bit_not" else 2):
+        raise SmtError("invalid bit operation arity")
+    sort = f"(_ BitVec {width})"
+
+    def bits(value):
+        _require(value, INT)
+        if value.operation == "ubv_to_int" and value.arguments[0].sort == sort:
+            return value.arguments[0]
+        return Term(sort, f"(_ int_to_bv {width})", (value,))
+
+    # Z3's variable rotations take counts modulo the width. Logical
+    # shifts return zero once the count reaches the width.
+    result = Term(sort, _BIT_OPERATORS[kind], tuple(bits(arg) for arg in args))
+    return Term(INT, "ubv_to_int", (result,))
+
+
 def eq(left: Term, right: Term) -> Term:
     if left.sort != right.sort:
         raise SmtError(f"equality sort mismatch: {left.sort} and {right.sort}")
@@ -745,6 +772,9 @@ def eq(left: Term, right: Term) -> Term:
         return TRUE
     if left.operation in {"bool", "int"} and right.operation == left.operation:
         return bool_value(left.atom == right.atom)
+    if left.operation == right.operation == "ubv_to_int" and left.arguments[0].sort == right.arguments[0].sort:
+        # Conversion to an unsigned integer is injective at a fixed width.
+        return eq(left.arguments[0], right.arguments[0])
     return Term(BOOL, "=", (left, right))
 
 
@@ -1192,9 +1222,15 @@ class Script:
         self._string_atom_values: dict[int, str] = {}
         self._string_terms: dict[int, Term] = {}
         self.bounded_text_inputs: list[tuple[Term, Term, Term, int]] = []
+        self.bit_operands: set[Term] = set()
         self._string_universe: StringOrderUniverse | None = None
         self._quantified_choices: dict[SymbolKey, tuple[Term, int]] = {}
         self._obligation_index: int | None = None
+
+    def bit_inputs(self, candidates: Iterable[Term]) -> set[Term]:
+        """Find input symbols involved in bit operations for witness search."""
+        named = {_symbol_key(t): t for t in candidates if t.operation == "symbol"}
+        return {named[k] for k in _dependencies_many(self.bit_operands, set(named))}
 
     def fresh_constant(self, hint: str, sort: str) -> Term:
         name = f"v_{self._next_symbol}"

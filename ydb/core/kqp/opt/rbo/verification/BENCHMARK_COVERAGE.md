@@ -1315,6 +1315,37 @@ bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
   --row-bounds 1 2 --solver "$solver"
 ```
 
+### Bitwise expressions
+
+Run `python3 tools/regression_inputs.py "$inputs" --suite bitwise`
+and capture through `Logical rewrites II` in generic mode. The [integer
+bit operations](TRUSTED_CORE.md#integer-bit-operations) suite adds 212
+queries outside the frozen comparisons. Every input produced two
+snapshots. The standalone verifier proved all 424 directed comparisons
+at 1, 2, 3, 10 and 10¹⁸ rows per table. Explicit row checks proved all
+424 at one row and all 424 at two. A further 56 directed comparisons
+at two explicit rows checked differently written identities, including
+undoing a rotation or applying the same required XOR mask twice.
+
+For example, compare `u64 << 0` with `(u64 |<< n) >>| n` for every
+Uint8 count using the captured plans.
+
+```bash
+before="$captures/GeneratedBits-160.sql/native-structure-0.json"
+after="$captures/GeneratedBits-205.sql/native-structure-1.json"
+bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
+  --rows 2 --explicit-rows --solver "$solver"
+```
+
+Changing an operator in each second snapshot and checking both directions
+at two explicit rows gave 136 proofs and 288 single-row counterexamples.
+Swapping directions preserves shifts by zero or the full width and
+rotations by either count. Rotating a word also preserves its equality
+to zero. Every other mutation changed the result for at least one input.
+An independent integer evaluation checked the output bags on all 288
+witnesses. Local KQP execution of the original and changed expressions
+confirmed each difference. The mutations test the verifier.
+
 ### Unary arithmetic and nullable predicates
 
 Run `python3 tools/regression_inputs.py "$inputs" --suite unary` and

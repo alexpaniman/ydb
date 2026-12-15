@@ -145,6 +145,23 @@ def integer_bounds(scalar_type: str) -> tuple[int, int] | None:
     return -half, half
 
 
+BIT_SHIFTS = frozenset({"shift_left", "shift_right", "rotate_left", "rotate_right"})
+BIT_BINARY = BIT_SHIFTS | {"bit_and", "bit_or", "bit_xor"}
+BIT_OPERATIONS = BIT_BINARY | {"bit_not"}
+
+
+def bit_result(kind: str, operands: tuple[tuple[str, bool], ...]) -> tuple[str, bool] | None:
+    """MiniKQL registers unsigned operands, with a required Uint8 shift count."""
+    if kind not in BIT_OPERATIONS or len(operands) != (1 if kind == "bit_not" else 2):
+        return None
+    if any(t not in INTEGER_TYPES or not t.startswith("Uint") for t, _ in operands):
+        return None
+    if kind in BIT_SHIFTS:
+        return operands[0] if operands[1] == ("Uint8", False) else None
+    widest = max((t for t, _ in operands), key=integer_width)
+    return widest, any(nullable for _, nullable in operands)
+
+
 def integer_arithmetic_type(left: str, right: str) -> str | None:
     """MiniKQL binary integral overloads use the wider slot, signed on a tie."""
     if left not in INTEGER_TYPES or right not in INTEGER_TYPES:

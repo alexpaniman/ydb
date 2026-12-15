@@ -15,6 +15,8 @@ from typing import Any, Iterator, Mapping, Sequence, TypeAlias
 
 from . import decimal
 from .types import (
+    BIT_BINARY,
+    BIT_OPERATIONS,
     BOOL,
     DATE,
     DATE_TIME_BOUNDS,
@@ -22,6 +24,7 @@ from .types import (
     INTEGER_TYPES,
     OPAQUE_INPUT_TYPES,
     VOID,
+    bit_result,
     equality_comparison_compatible,
     family,
     integer_arithmetic_type,
@@ -1192,7 +1195,7 @@ def _parse_expr(
             null_safe=_bool(obj.get("null_safe", False), f"{path}.null_safe"),
         )
 
-    if kind in {"add", "sub", "mul", "div", "rem"}:
+    if kind in BIT_BINARY or kind in {"add", "sub", "mul", "div", "rem"}:
         _keys(obj, {"kind", "left", "right", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -1204,7 +1207,7 @@ def _parse_expr(
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
 
-    if kind in {"integer_abs", "decimal_abs"}:
+    if kind in {"integer_abs", "decimal_abs", "bit_not"}:
         _keys(obj, {"kind", "arg", "type", "nullable"}, path)
         return Expr(kind=kind, args=(parse_child(obj["arg"], f"{path}.arg"),),
                     result_type=_scalar_type(obj["type"], f"{path}.type"),
@@ -2508,6 +2511,13 @@ def _infer_expr(
             _fail(path, f"{expr.kind} requires integer, String/Utf8, Date, or Decimal arguments")
         return ValueType(BOOL, False if expr.null_safe else left.nullable or right.nullable)
 
+    if expr.kind in BIT_OPERATIONS:
+        args = tuple(infer(arg, columns, f"{path}.args[{i}]", bindings) for i, arg in enumerate(expr.args))
+        expected = bit_result(expr.kind, tuple((arg.name, arg.nullable) for arg in args))
+        if expected != (expr.result_type, expr.nullable):
+            _fail(path, f"invalid {expr.kind} operands, result width or nullability")
+        return ValueType(*expected)
+
     if expr.kind in {"add", "sub", "mul", "div", "rem"}:
         assert expr.result_type is not None and expr.nullable is not None
         left = infer(expr.args[0], columns, f"{path}.left", bindings)
@@ -2632,9 +2642,10 @@ def _infer_expr(
 
     if expr.kind == "wrap_integral":
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
+        unsigned_bits = argument.name.startswith("Int") and expr.result_type == "Uint" + argument.name[3:]
         if (expr.result_type not in INTEGER_TYPES or argument.name not in INTEGER_TYPES
                 or expr.nullable != argument.nullable
-                or integer_arithmetic_type(argument.name, expr.result_type) != expr.result_type
+                or (not unsigned_bits and integer_arithmetic_type(argument.name, expr.result_type) != expr.result_type)
                 or integer_comparison_compatible(argument.name, expr.result_type)):
             _fail(path, "invalid signedness conversion for integer arithmetic")
         return ValueType(expr.result_type, argument.nullable)

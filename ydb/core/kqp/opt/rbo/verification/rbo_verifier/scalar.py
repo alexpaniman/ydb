@@ -10,6 +10,7 @@ from .arithmetic_proof import ArithmeticProof
 from .ir import DOUBLE_UNARY, NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS, Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
 from .types import (
+    BIT_OPERATIONS,
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, OPAQUE_INPUT_TYPES, VOID,
     family, integer_bounds, integer_width, is_scalar_type,
 )
@@ -365,6 +366,14 @@ class Encoder:
                 right,
                 null_safe=expression.kind == "eq" and expression.null_safe,
             )
+
+        if expression.kind in BIT_OPERATIONS:
+            width = integer_width(expression.result_type)
+            args = tuple(self._evaluate(arg, row, bindings, relational_values) for arg in expression.args)
+            operands = tuple(arg.value for arg in args)
+            self.script.bit_operands.update(operands)
+            payload = smt.unsigned_bits(expression.kind, width, *operands)
+            return Value(expression.result_type, smt.or_(*(arg.is_null for arg in args)), payload)
 
         if expression.kind in {"add", "sub", "mul", "div", "rem"}:
             assert expression.result_type is not None

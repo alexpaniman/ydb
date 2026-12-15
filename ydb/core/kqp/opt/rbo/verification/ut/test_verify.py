@@ -3979,6 +3979,34 @@ class SolverProtocolTest(unittest.TestCase):
             replace(exact, branches=exact.branches + (relation_model.MismatchBranch("extra", b),)),
         ))
 
+    @unittest.skipUnless(SOLVER, "requires Z3 for bitwise witness search")
+    def test_bit_samples_only_establish_witnesses_and_leave_other_fields_free(self):
+        for required in (1, 3):
+            script = smt.Script()
+            x = script.fresh_constant("x", smt.INT)
+            key = script.fresh_constant("key", smt.INT)
+            present = script.fresh_constant("present", smt.BOOL)
+            row = relation_model.WitnessRow(present, {
+                "x": Value("Uint8", smt.FALSE, x), "key": Value("Uint8", smt.FALSE, key),
+            })
+            script.bit_operands.add(x)
+            mask = smt.unsigned_bits("bit_and", 8, x, smt.ONE)
+            predicate = smt.and_(present, smt.eq(mask, smt.ONE), smt.eq(key, smt.int_value(42)),
+                                 smt.eq(x, smt.int_value(required)))
+            mismatch = relation_model.MismatchBranch("original", predicate)
+            script.assert_obligation(predicate)
+            problem = Problem(script, {"T": (row,)}, mismatch_branches=(mismatch,), semantic_mismatch=mismatch,
+                              preferred_branches=(mismatch,))
+            original = problem.formula()
+            self.assertFalse(list(verifier._bit_candidates(replace(problem, abstract_udf=True))))
+            with mock.patch.object(verifier, "_query_obligation", wraps=verifier._query_obligation) as ask:
+                result = solve(problem, SOLVER, 1, 5000)
+            self.assertEqual(problem.formula(), original)
+            self.assertEqual(result.status, "COUNTEREXAMPLE")
+            self.assertEqual(result.witness, {"T": [{"x": required, "key": 42}]})
+            probes = [call.args[4].name for call in ask.call_args_list]
+            self.assertEqual(probes, ["bit_input"] if required == 1 else ["bit_input"] * 3 + ["original"])
+
     @staticmethod
     def _division_problem(needs_two):
         script = smt.Script()
