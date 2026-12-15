@@ -2473,6 +2473,10 @@ occurrence on the other side. The two sides can read different unused
 columns. Follow every referenced column back to its source, through copies
 and a short list of total integer operations. Reject guarded projections
 unless a global reduction below proves the value present.
+An initial filter records the typed predicate over stored columns. The
+checker keeps comparisons, NULL tests, Boolean connectives and integer
+or Boolean literals. A copied scan on the grouped side of a join must
+select exactly the same occurrences, including the same NULL behavior.
 An optional grouped step records its keys and signed 64-bit sums. Equal
 sum inputs in a group give the same wrapped integer, including the same
 NULL result when all inputs are NULL.
@@ -2482,7 +2486,11 @@ order keys, directions, NULL flags, and ordered list of typed calls.
 Replay one execution of the **entire** step on the paired occurrences.
 That preserves errors, peer order and dependencies between results. Bind
 outputs by step and slot, so a later window or the final sort must use the
-same values. Compare the ordered result labels and types with the original
+same values. A terminal TopSort takes the same prefix as a complete sort
+followed by a positive literal LIMIT with no offset. Repeat the same
+ordering of tied rows before applying the slice. Keep the offset when
+present and decline a second slice, an unsorted limit or LIMIT 0.
+Compare the ordered result labels and types with the original
 observation. The argument works in both directions. It does not need a row
 bound or a formula for the value of an unfamiliar frame.
 
@@ -2491,6 +2499,15 @@ the mismatch as `native_window_congruence`. The trusted part is that replay
 argument. Z3 sees the reduced obligation. The
 [mutation tests](native_adapter/tests/test_window_context.py) exercise each
 binding and the boundary with explicit evaluation.
+
+If a partition reduction exceeds its arithmetic bound, the
+[diagnostic](rbo_verifier/window_proof.py) tries a cap on rows per
+common stored partition key. Without a common key it caps the base
+table. It preserves any limits already supplied. A binary search over
+the structural checks only proposes a candidate. The complete comparison
+must prove again at that cap before the report includes it, including
+all later windows, filters and the final slice. The requested bound
+remains open.
 
 ### Moving windows with explicit rows
 

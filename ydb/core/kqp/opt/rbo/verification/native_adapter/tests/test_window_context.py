@@ -57,6 +57,39 @@ def program(raw):
     return read_program(NativeArchive(raw))
 
 
+def filtered_top(raw, *, fused=False, count=3, offset=None, op=">", key="x", threshold=10, only=None):
+    """Filter the scan, including any repeated read, before taking a sorted prefix."""
+    f = Fixture()
+    f.raw, f.expressions = raw, raw["expressions"]
+    for scan in list(raw["operators"]):
+        if scan["kind"] != "Read" or only is not None and scan["id"] != only:
+            continue
+        columns = {bytes.fromhex(c["column_hex"]).decode(): c["id"] for c in scan["fields"]["columns"]}
+        f.scope = {iu: ("Int64", k != "k") for k, iu in columns.items()}
+        name = columns[key]
+        pred = f.lambda_(lambda row: f.call(op, [f.member(row, name), f.literal(threshold)],
+                                           data_type("Bool", True)), data_type("Bool", True))
+        ident = "filter_" + scan["id"]
+        for node in raw["operators"]:
+            node["children"] = [ident if c == scan["id"] else c for c in node["children"]]
+        raw["operators"].append(f.op(ident, "Filter", [scan["id"]], scan["type"],
+                                     {"partially_pushed_down": False}, [{"role": "predicate", "root": pred}]))
+
+    def amount(value):
+        return f.lambda_(lambda _: f.call("Uint64", [f.expr("Atom", str(value))], None), None)
+
+    sort = next(n for n in raw["operators"] if n["kind"] == "Sort")
+    if fused:
+        sort.update(kind="TopSort", expressions=[{"role": "limit", "root": amount(count)}])
+    else:
+        limit = f.op("limit", "Limit", [sort["id"]], sort["type"], {"phase": "Undefined"},
+                     [{"role": "count", "root": amount(count)},
+                      {"role": "offset", "root": amount(offset) if offset is not None else None}])
+        raw["operators"].append(limit)
+        raw["operators"][0]["children"] = [limit["id"]]
+    return raw
+
+
 def partition_pair(grouped=True, function="sum"):
     raw = pipeline()
     root, scan, window, sort = raw["operators"]
@@ -530,6 +563,42 @@ class ExplicitWindowTest(unittest.TestCase):
 
 
 class PartitionExpansionTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_numeric_limit_rechecks_the_whole_window_and_replays_its_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = (Path(tmp) / s for s in ("before", "after"))
+
+            def check(*limits):
+                stream = io.StringIO()
+                with redirect_stdout(stream), redirect_stderr(stream):
+                    code = main(["verify", str(left), str(right), "--observation", str(left),
+                                 "--solver", SOLVER, *limits])
+                return code, json.loads(stream.getvalue())
+
+            for grouped, kind, expected in ((True, "key_rows", "--max-key-rows=T:y=2"),
+                                             (False, "table_rows", "--table-rows=T=2")):
+                before, after = partition_pair(grouped=grouped, function="avg")
+                left.write_text(json.dumps(filtered_top(before)))
+                right.write_text(json.dumps(filtered_top(copy.deepcopy(after), fused=True)))
+                bound = "--rows=1000000000000000000"
+                code, result = check(bound)
+                self.assertEqual((code, result["status"]), (2, "UNKNOWN"))
+                self.assertNotIn("proof_method", result)
+                proof = result["restricted_proofs"][kind]
+                self.assertEqual(proof["replay_bounds"], [bound, expected])
+                code, replay = check(*proof["replay_bounds"])
+                self.assertEqual((code, replay["status"]), (0, "VERIFIED_BOUNDED"))
+                self.assertEqual(replay["proof_method"], "native_partition_expansion")
+                code, wider = check(bound, expected[:-1] + "3")
+                self.assertEqual((code, wider["status"]), (2, "UNKNOWN"))
+                self.assertEqual(wider["restricted_proofs"][kind], proof)
+                # The numerical check runs before the terminal sort comparison.
+                # A smaller partition cannot repair a different prefix.
+                right.write_text(json.dumps(filtered_top(after, fused=True, count=2)))
+                code, changed = check(bound)
+                self.assertEqual(code, 2)
+                self.assertNotIn("restricted_proofs", changed)
+
     def test_partition_cap_applies_to_expansion_and_join_assignment(self):
         from rbo_verifier.bounds import resolve_table_bounds
 
@@ -800,6 +869,33 @@ class PartitionExpansionTest(unittest.TestCase):
 
 
 class WindowContextTest(unittest.TestCase):
+    def test_filtered_top_replays_occurrences_and_slice(self):
+        left = program(filtered_top(pipeline()))
+        right = program(filtered_top(pipeline(alias=True), fused=True))
+        self.assertIsNotNone(left)
+        for a, b in ((left, right), (right, left)):
+            proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=left.observation)
+            self.assertEqual(proof.proof_method, "native_window_congruence")
+        for change in (dict(op=">="), dict(key="y"), dict(threshold=11), dict(count=2), dict(offset=1)):
+            with self.subTest(**change):
+                other = program(filtered_top(pipeline(), **change))
+                self.assertIsNotNone(other)
+                with self.assertRaises(VerificationError):
+                    build_transformation_pair_problem(left, other, 2, observation_snapshot=left.observation)
+        self.assertIsNone(program(filtered_top(pipeline(), count=0)))
+
+    def test_both_window_join_inputs_must_scan_the_same_filtered_rows(self):
+        before, after = partition_pair()
+        copied = private_scans(after)
+        before["catalog"] = copy.deepcopy(copied["catalog"])
+        left = program(filtered_top(before))
+        self.assertIsNotNone(left)
+        right = program(filtered_top(copy.deepcopy(copied), fused=True))
+        proof = build_transformation_pair_problem(left, right, 10**18, observation_snapshot=left.observation)
+        self.assertEqual(proof.proof_method, "native_partition_expansion")
+        for scan in (node for node in copied["operators"] if node["kind"] == "Read"):
+            self.assertIsNone(program(filtered_top(copy.deepcopy(copied), only=scan["id"])))
+
     def test_frame_that_can_be_empty_makes_required_sum_optional(self):
         raw = pipeline()
         window = raw["operators"][2]["fields"]

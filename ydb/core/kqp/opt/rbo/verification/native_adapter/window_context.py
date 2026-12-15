@@ -28,6 +28,32 @@ def _order(items, inputs):
     return tuple((inputs[k["column"]], k["ascending"], k["nulls_first"]) for k in items)
 
 
+def _scan_predicate(expr, inputs):
+    """Keep the typed selection on stored occurrences, including SQL NULL tests."""
+    kind = expr["kind"]
+    if kind == "column":
+        value = inputs[expr["column"]]
+        require(value[0] == "stored", "window filter must read stored fields")
+        return value
+    if kind == "literal" and (expr["type"] in INTEGER_TYPES or expr["type"] == "Bool"):
+        return kind, expr["type"], expr["value"]
+    if kind in {"not", "exists"}:
+        return kind, _scan_predicate(expr["arg"], inputs)
+    if kind in {"and", "or"}:
+        return kind, tuple(_scan_predicate(arg, inputs) for arg in expr["args"])
+    require(kind in {"eq", "lt", "lte", "gt", "gte"}, "unsupported window filter")
+    return (kind, expr.get("null_safe", False), _scan_predicate(expr["left"], inputs),
+            _scan_predicate(expr["right"], inputs))
+
+
+def _terminal_sort(order, count, offset=None):
+    # Lowerer.count has already checked each closed Uint64 literal. A
+    # positive prefix demands the sort input even when there are no rows.
+    size = None if count is None else count["value"]
+    require(size != 0, "window evaluation under LIMIT 0 is not guaranteed")
+    return "sort", order, size, offset["value"] if offset else 0
+
+
 def _can_be_empty(frame):
     # Mirror TWindowFrame::IsNeverEmpty. Offsets of zero still include
     # the current row on the corresponding side.
@@ -159,8 +185,8 @@ class _Reader(Lowerer):
         require("execution" not in self.raw and not self.raw["subplans"] and not self.raw.get("unordered_result"),
                 "expected closed ordered query")
         kinds = {op["kind"] for op in self.archive.operators.values()}
-        require(kinds <= {"Root", "Read", "Map", "Window", "Aggregate", "Sort", "Replicate", "Join", "CBOTree",
-                          "EmptySource"},
+        require(kinds <= {"Root", "Read", "Filter", "Map", "Window", "Aggregate", "Sort", "TopSort", "Limit",
+                          "Replicate", "Join", "CBOTree", "EmptySource"},
                 "unsupported window pipeline operator")
         self.prepare()
         require(not self.unstaged_filtered_reads, "unresolved scan in window pipeline")
@@ -204,7 +230,15 @@ class _Reader(Lowerer):
         steps, values = pipelines[node["input"]]
         if op == "project":
             return steps, _project(node, values)
-        require(not isinstance(steps[-1], tuple) or steps[-1][0] != "sort", "operation after terminal sort")
+        last = steps[-1]
+        if isinstance(last, tuple) and last[0] == "sort":
+            require(op == "limit" and node["phase"] == "undefined" and last[2] is None,
+                    "expected one terminal slice after sort")
+            return (*steps[:-1], _terminal_sort(last[1], node["count"], node["offset"])), values
+        if op == "filter":
+            require(isinstance(last, tuple) and last[0] in {"scan", "filter"}, "expected filter before windows")
+            return (*steps, ("filter", _scan_predicate(node["predicate"], values))), values
+        require(op != "limit", "window prefix requires a terminal sort")
         source = self.schemas[node["input"]]
         if op == "aggregate":
             require(len(steps) == 1, "expected one initial aggregate")
@@ -216,9 +250,8 @@ class _Reader(Lowerer):
         order = _order(native_order, values)
         if op == "window":
             return _window(node, source, values, steps, order)
-        require(op == "sort" and node["phase"] == "undefined" and order and node["limit"] is None,
-                "expected one complete terminal sort")
-        return (*steps, ("sort", order)), values
+        require(op == "sort" and node["phase"] == "undefined" and order, "expected one terminal sort")
+        return (*steps, _terminal_sort(order, node["limit"])), values
 
 
 def _window(node, source, inputs, steps, order):
