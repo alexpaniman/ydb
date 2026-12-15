@@ -97,10 +97,10 @@ def resolve_carriers(archive, scalar_type):
             require(len(producers) == 1, "expected one AVG producer")
             logical, _ = producers[0]
             sources[final["id"], output] = producers[0]
-            if logical in INTEGER_TYPES:
+            if logical in INTEGER_TYPES or logical == "Double":
                 logical = "Double"
             else:
-                require(decimal.is_type(logical), "expected an integral or Decimal AVG producer")
+                require(decimal.is_type(logical), "expected an integer, Double or Decimal AVG producer")
             carrier = f"Tuple<{sum_type(logical)},Uint64>"
             for node_id, name, annotation in members:
                 if tuple_item(annotation):

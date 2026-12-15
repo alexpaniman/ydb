@@ -9,6 +9,7 @@ TEST_SRCS(
     test_double_average.py
     test_double_distinct.py
     test_double_reduction.py
+    test_double_split.py
     test_full_join.py
     test_integral_average.py
     test_integral_variance.py

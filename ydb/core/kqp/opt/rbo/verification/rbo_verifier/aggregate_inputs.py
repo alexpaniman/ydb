@@ -27,20 +27,25 @@ def _contains_scan_key(source, columns, nodes, catalog):
     return key is not None and key <= columns
 
 
-def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False, recheck_deviation=False,
+def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False, recheck_deviation=False, split_double=False,
                                 catalog=None) -> Aggregate:
     """Recognize a single reduction over distinct (group keys, argument).
 
     The inner group emits one representative per value, including NULL.
     Each admitted reduction ignores that NULL but retains the enclosing
-    group. SUM uses the same fixed-width addition on both sides.
+    group. A floating reduction still needs a separate stability check.
     """
     if node.distinct_all or len(node.aggregates) != 1:
         return node
     trait, = node.aggregates
     if trait.distinct or trait.unwrap:
         return node
-    if trait.function == "avg":
+    if trait.binary64_reduction:
+        # This exposes the input set only. The split proof checks every
+        # lane for stability before comparing the reconstructed operators.
+        if not split_double or node.phase != "intermediate":
+            return node
+    elif trait.function == "avg":
         # A completed AVG may change visitation order when deduplication
         # moves. Only fold it for a proof that rechecks arithmetic stability
         # on the full pre-deduplication bag, without assuming scan order.
@@ -103,20 +108,23 @@ def _double_comparisons(source, name, nodes):
         source = nodes[source.input]
 
 
-def _stable_double_set(source, trait, nodes):
+def stable_double_reduction(source, trait, nodes, *, distinct, max_rows=None):
     """Prove that choosing representatives and reordering this set cannot affect the result."""
-    if trait.function == "count":
+    if trait.function == "count" or max_rows is not None and max_rows <= 1:
         return True
     for op, value in _double_comparisons(source, trait.input, nodes):
         # All these comparisons reject NULL and NaN. A nonzero
-        # equality fixes one bit pattern, hence at most one update.
+        # equality fixes one bit pattern. DISTINCT leaves at most one
+        # member. Two ordinary copies have a single possible sum x+x.
         positive = floating.less(floating.ZERO, value) == smt.TRUE
         negative = floating.less(value, floating.ZERO) == smt.TRUE
-        if op == "eq" and (positive or negative):
+        extrema = trait.function in {"min", "max"}
+        if (op == "eq" and (positive or negative)
+                and (distinct or extrema or max_rows is not None and max_rows <= 2)):
             return True
         # MIN and MAX can also consume many nonzero numbers. All
         # copies of the extreme then have exactly the same bits.
-        if trait.function in {"min", "max"}:
+        if extrema:
             zero = floating.equal(value, floating.ZERO) == smt.TRUE
             if ((op in {"gt", "gte"} and positive) or (op in {"lt", "lte"} and negative)
                     or (op in {"gt", "lt"} and zero)):
@@ -137,7 +145,7 @@ def fold_double_deduplication(node: Aggregate, context) -> Aggregate:
         return node
     schema = context.schemas[inner.id]
     if (schema[trait.input].type != DOUBLE or any(not is_exact_group_type(schema[k].type) for k in node.keys)
-            or not _stable_double_set(context.nodes[inner.input], trait, context.nodes)):
+            or not stable_double_reduction(context.nodes[inner.input], trait, context.nodes, distinct=True)):
         return node
     return replace(node, input=inner.input, aggregates=(replace(trait, distinct=True),))
 

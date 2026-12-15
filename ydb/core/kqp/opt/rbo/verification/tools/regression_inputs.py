@@ -209,6 +209,23 @@ def double_average_examples():
                                f"SELECT {key}AVG({argument}) AS mean{extra} FROM `/Root/t`{predicate}{group};")
 
 
+def mixed_double_examples():
+    """Split one or two sets across nullable and required floating arguments."""
+    for reduced in ("COUNT", "SUM", "AVG", "MIN", "MAX"):
+        for extra in ("COUNT", "SUM", "MIN", "AVG"):
+            for first, second in (("v", "required_v"), ("required_v", "v")):
+                for key, group in (("", ""), ("k, ", " GROUP BY k")):
+                    for distinct in ("", "DISTINCT "):
+                        select = (f"SELECT {key}{reduced}(DISTINCT {first}) AS reduced, "
+                                  f"{extra}({distinct}{second}) AS extra FROM `/Root/t`")
+                        # Extrema can observe many distinct nonzero values.
+                        # Sums and averages can have one surviving argument.
+                        left = "> 0.0" if reduced in {"MIN", "MAX", "COUNT"} else "= 2.0"
+                        right = "> 0.0" if extra in {"MIN", "COUNT"} else "= 4.0"
+                        for predicate in ("", f" WHERE {first} {left} AND {second} {right}"):
+                            yield f"PRAGMA YqlSelect='force';\n{select}{predicate}{group};"
+
+
 def double_distinct_examples():
     """Include classes with tied payloads and predicates that make them impossible."""
     for column in ("v", "required_v"):
@@ -731,11 +748,13 @@ def prepare(directory, suite="subqueries"):
             "CREATE TABLE `/Root/dims` (id Int64 NOT NULL, k Int64, PRIMARY KEY(id)) WITH (Store = COLUMN);",
         ])
 
-    if suite in ("double-averages", "double-reductions", "double-distinct"):
+    if suite in ("double-averages", "double-reductions", "double-distinct", "mixed-double"):
         if suite == "double-averages":
             add("GeneratedDoubleAverage", None, double_average_examples())
         elif suite == "double-distinct":
             add("GeneratedDoubleDistinct", None, double_distinct_examples())
+        elif suite == "mixed-double":
+            add("GeneratedMixedDouble", None, mixed_double_examples())
         else:
             add("GeneratedDoubleReduction", None, double_reduction_examples())
         return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, v Double, required_v Double NOT NULL, "
@@ -934,7 +953,7 @@ if __name__ == "__main__":
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
-                                            "double-reductions", "double-distinct", *SCALAR_SUITES),
+                                            "double-reductions", "double-distinct", "mixed-double", *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

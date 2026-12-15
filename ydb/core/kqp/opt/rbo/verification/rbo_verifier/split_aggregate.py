@@ -3,13 +3,14 @@
 from collections import defaultdict
 from dataclasses import replace
 
-from .aggregate_inputs import fold_argument_deduplication
+from .aggregate_inputs import fold_argument_deduplication, stable_double_reduction
 from .aggregate_stability import AggregateFacts, stable_aggregate
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
+from .bounds import table_rows
 from .ir import Aggregate, Expr, Filter, Project, Projection, Scan, SnapshotError, UnionAll, plan_node_inputs
 from .logical_congruence import _padded_column, proven_observation
 from .scan_matching import filtered_scan, rename_predicate
-from .types import DOUBLE, INTEGER_TYPES
+from .types import DOUBLE, INTEGER_TYPES, is_exact_group_type
 
 
 class _OutsideSplit(Exception):
@@ -27,12 +28,12 @@ def _combined_trait(start, end, grouped):
             or (count and start.output_nullable)):
         raise _OutsideSplit
     if start.function == "avg":
-        if (not start.state or start.state.kind not in {"decimal", "integral_double_v1"}
+        if (not start.state or start.state.kind not in {"decimal", "integral_double_v1", "binary64_average_v1"}
                 or start.state != end.state):
             raise _OutsideSplit
     elif (start.function not in {"count", "min", "max", "sum"} or start.state or end.state
           or (count and start.output_type != "Uint64")
-          or (start.distinct and not count and start.output_type not in INTEGER_TYPES)):
+          or (start.distinct and not count and start.output_type not in INTEGER_TYPES and not start.binary64_reduction)):
         raise _OutsideSplit
     return replace(start, output=end.output, output_nullable=start.output_nullable or (not grouped and not count))
 
@@ -119,7 +120,7 @@ def _merge_arm(arm, union, final, nodes, take, merged, arm_input):
 
     # Fold deduplication only for a single reduction on that exact value.
     # Independent lanes must retain their own multiplicities.
-    folded = fold_argument_deduplication(partial, nodes)
+    folded = fold_argument_deduplication(partial, nodes, split_double=True)
     if folded is not partial:
         take(partial.input, Aggregate)
     source, inputs = arm_input(folded.input)
@@ -276,6 +277,45 @@ def split_unwraps_total(validated):
         for node in candidate.snapshot.plan.nodes if isinstance(node, Project) for p in node.columns)
 
 
+def _has_double_partials(plan):
+    return any(isinstance(n, Aggregate) and n.phase == "intermediate"
+               and any(plan.schemas[n.input][t.input].type == DOUBLE for t in n.aggregates)
+               for n in plan.snapshot.plan.nodes)
+
+
+def _stable_split(original, collapsed, bound):
+    """Prove every reconstructed group insensitive to set visits, flushes and final merges."""
+    if original is collapsed:
+        return True
+    snapshot = collapsed.snapshot
+    if snapshot.plan.subplans:
+        return False
+    nodes = snapshot.plan.node_map()
+    tables = {t.name: t for t in snapshot.tables}
+    for final in original.snapshot.plan.nodes:
+        if not isinstance(final, Aggregate) or final.phase != "final":
+            continue
+        group = nodes[final.id]
+        schema = collapsed.schemas[group.input]
+        if any(not is_exact_group_type(schema[key].type) for key in group.keys):
+            return False
+        source = scan = nodes[group.input]
+        while isinstance(scan, (Filter, Project)):
+            if isinstance(scan, Project) and scan.logical_window:
+                return False
+            scan = nodes[scan.input]
+        if not isinstance(scan, Scan):
+            return False
+        rows = table_rows(bound, tables[scan.table])
+        for trait in group.aggregates:
+            if trait.function == "count" or trait.output_type in INTEGER_TYPES:
+                continue
+            if (not trait.binary64_reduction or not stable_double_reduction(
+                    source, trait, nodes, distinct=trait.distinct, max_rows=rows)):
+                return False
+    return True
+
+
 def split_aggregate_observation(before, after, row_bound, *, exact_avg_inputs=False):
     """Prove the normalized bags, including aggregate bounds on both sides."""
     left, right = collapse_for_bag_proof(before), collapse_for_bag_proof(after)
@@ -283,6 +323,12 @@ def split_aggregate_observation(before, after, row_bound, *, exact_avg_inputs=Fa
         return None
     if left is before and right is after:
         return None
+    if ((_has_double_partials(before) or _has_double_partials(after))
+            and _stable_split(before, left, row_bound) and _stable_split(after, right, row_bound)):
+        from .projection_congruence import projected_observation
+        result = projected_observation(left, right, require_layout_change=False)
+        if result == "bag":
+            return result
     # A two-phase AVG may regroup partial sums. Require a proof independent
     # of visitation order, even when both inputs are the very same scan.
     # For the optional stability premise, _merge_arm preserves the full

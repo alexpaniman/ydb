@@ -2881,8 +2881,8 @@ def _validate_average_state_dataflow(
 ) -> frozenset[tuple[str, str]]:
     """Validate direct and union-carried aggregate states.
 
-    Binary64 variance uses one direct intermediate-to-final edge. Decimal and
-    integral AVG also admit padded multi-aggregate branches: one projection of the intermediate state,
+    Binary64 variance uses one direct intermediate-to-final edge. Decimal,
+    integral and binary64 AVG also admit padded branches with a projection of the intermediate state,
     logical-null Project pads for every other branch, and an unordered,
     explicitly mapped UnionAll tree.  Every node/column that still carries the
     hidden tuple is returned for the StageGraph routing audit.
@@ -3017,10 +3017,10 @@ def _validate_average_state_dataflow(
         final_trait: AggregateTrait,
     ) -> None:
         path = f"node {final.id!r}.aggregates"
-        integral = _is_integral_double_average(final_trait)
+        double_sum = _is_integral_double_average(final_trait) or final_trait.binary64_average
         plain_decimal = (not final.keys and decimal.is_type(final_trait.output_type)
                          and final_trait.state is not None and final_trait.state.kind == "decimal")
-        if not (integral or plain_decimal) or final.distinct_all or final_trait.distinct or final_trait.unwrap:
+        if not (double_sum or plain_decimal) or final.distinct_all or final_trait.distinct or final_trait.unwrap:
             _fail(
                 path,
                 "an indirect avg carrier is modeled only for one plain "
@@ -3119,7 +3119,7 @@ def _validate_average_state_dataflow(
                     _fail(node_path, "an avg state may only be wrapped in Just")
                 expression = member
             if expression.kind == "column":
-                if integral or lifted:
+                if double_sum or lifted:
                     source_column = expression.column
                     trait = next((t for t in source.aggregates if t.output == source_column), None)
                     if trait is None:
@@ -4786,8 +4786,9 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     _fail(trait_path, f"input column {trait.input!r} is not available")
                 integral_average = _is_integral_double_average(trait)
                 double_reduction = trait.binary64_reduction
-                if double_reduction and (not logical_double or trait.unwrap or node.distinct_all):
-                    _fail(trait_path, f"Double {trait.function} requires complete logical aggregation in binary64 mode")
+                if double_reduction and (not binary64_mode or snapshot.stage_graph is not None
+                                         or trait.unwrap or node.distinct_all):
+                    _fail(trait_path, f"Double {trait.function} requires logical aggregation in binary64 mode")
                 variance = trait.function == "stddev_samp"
                 if variance and not binary64_mode:
                     _fail(trait_path, "stddev_samp requires explicit binary64 semantics")
@@ -4846,7 +4847,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 # reductions need their own visit of the surviving values.
                 double_distinct = (
                     input_column.type == DOUBLE and logical_double and not trait.unwrap
-                    and (double_count or len(node.aggregates) == 1 and (double_reduction or variance))
+                    and (double_count or double_reduction or len(node.aggregates) == 1 and variance)
                 )
                 if (
                     trait.distinct
@@ -4864,7 +4865,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         "integer, String/Utf8 or nullable canonical Decimal with non-null "
                         "Uint64 output, or a phase-undefined sum, min or max of fixed-width integers "
                         "or avg of integers or Decimal, a single logical stddev_samp of integers, "
-                        "or a logical count or single reduction of Double",
+                        "or a logical count, sum, min, max, avg or single stddev_samp of Double",
                     )
 
                 if node.distinct_all:
@@ -4897,10 +4898,16 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 elif double_reduction:
                     if input_column.type != DOUBLE or trait.output_type != DOUBLE:
                         _fail(trait_path, f"Double {trait.function} requires Double input and output")
-                    if trait.output_nullable != (input_column.nullable or not node.keys):
+                    if trait.output_nullable != (input_column.nullable or not node.keys and node.phase != "intermediate"):
                         _fail(trait_path, f"Double {trait.function} output must match its input and group nullability")
                     if trait.binary64_average:
-                        if type(trait.state.nullable) is not bool or trait.state != binary64_average_state(input_column.nullable):
+                        # Padding in a UNION ALL may make the final argument
+                        # optional even for a required source. Dataflow below
+                        # still checks the exact state at its unique producer.
+                        padded = node.phase == "final" and input_column.nullable
+                        if (type(trait.state.nullable) is not bool
+                                or trait.state != binary64_average_state(trait.state.nullable)
+                                or not padded and trait.state.nullable != input_column.nullable):
                             _fail(trait_path, "Double avg state must match its Double input and nullability")
                     elif trait.state is not None:
                         _fail(trait_path, f"Double {trait.function} cannot consume aggregate state")

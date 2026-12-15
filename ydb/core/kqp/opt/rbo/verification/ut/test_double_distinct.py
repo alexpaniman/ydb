@@ -144,12 +144,15 @@ class DoubleDistinctTest(unittest.TestCase):
                                         capture_output=True, check=True, timeout=10)
                 self.assertEqual(answer.stdout.strip(), "sat")
 
-    def test_direct_distinct_must_have_a_separate_visit(self):
+    def test_distinct_inputs_can_only_be_deduplicated_in_the_logical_group(self):
         for op in ("min", "max", "sum", "avg"):
             plan = _direct(op)
             scan, node = plan.plan.nodes
             other = replace(node.aggregates[0], output="other", distinct=False)
-            for changed in (replace(node, phase="intermediate"), replace(node, aggregates=(*node.aggregates, other))):
+            mixed = replace(node, aggregates=(*node.aggregates, other))
+            ValidatedPlan(replace(plan, plan=replace(plan.plan, nodes=(scan, mixed))))
+            for phase in ("intermediate", "final"):
+                changed = replace(mixed, phase=phase)
                 with self.assertRaises(SnapshotError):
                     ValidatedPlan(replace(plan, plan=replace(plan.plan, nodes=(scan, changed))))
 

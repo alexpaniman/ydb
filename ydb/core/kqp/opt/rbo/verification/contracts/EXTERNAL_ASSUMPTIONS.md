@@ -6,9 +6,9 @@ unsigned IEEE-754 payload. Classification, ordinary comparison and aggregate
 ordering are bit-defined; casts/arithmetic/sqrt are shared deterministic primitive
 functions, with no assumed associativity or other algebraic laws. Welford state
 initialization, update, merge and finalization are expanded operation by operation
-in `floating.py`; no whole-aggregate black box is used. A single visitation is
-shared by every trait, and intermediate hash-combine flushes split that visitation
-into shared epochs. Final hash aggregation retains one state per group even when
+in `floating.py`. Ordinary traits in one aggregate arm share a visitation.
+Intermediate hash-combine flushes split that visitation into shared epochs.
+Final hash aggregation retains one state per group even when
 spilling. Extra orders/flushes conservatively enlarge possible executions.
 
 For [logical AVG of Double](../TRUSTED_CORE.md#logical-avg-of-double),
@@ -16,8 +16,9 @@ the model assumes the YQL sum and count update and merge operations. A
 common ordered tree combines the visited rows, skipping NULLs separately
 for each argument. The first present value initializes a sum directly.
 Each subsequent binary addition rounds to Double. Finalization divides
-by the count converted to Double. There is no assumption of associativity,
-commutativity, or a particular NaN payload.
+by the count converted to Double. Logical partials carry their sums and
+counts. The final AVG adds those counts before division. There is no
+assumption of associativity, commutativity, or a particular NaN payload.
 
 For [logical Double SUM, MIN and MAX](../TRUSTED_CORE.md#logical-sum-min-and-max-of-double),
 SUM uses that same tree with either operand order allowed at each
@@ -29,6 +30,8 @@ For [logical Double grouping and DISTINCT](../TRUSTED_CORE.md#logical-double-gro
 new RBO uses MiniKQL aggregate equality. All NaNs are peers, as are both
 signs of zero. Each returned key is a tuple from its group. A direct
 DISTINCT reduction consumes one representative of each non-NULL class.
+Separate DISTINCT reductions may choose representatives and orders
+independently, even when they read the same argument.
 These assumptions do not extend to physical hash routing or legacy plans.
 
 The row obligation requires **every enabled left/right schedule pair to agree**

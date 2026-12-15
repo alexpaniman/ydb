@@ -1692,18 +1692,29 @@ Utf8; counterexamples involving unconstrained bytes require runtime replay.
 The [adapter](native_adapter/lower.py) preserves a stored or computed
 Double argument. The `binary64_average_v1` descriptor requires Double
 input and sum, Uint64 count and the input's exact nullability. It applies
-to complete logical AVG, including [DISTINCT](#logical-double-grouping-and-distinct).
+to complete logical AVG, including [DISTINCT](#logical-double-grouping-and-distinct),
+and to intermediate and final AVG in unstaged plans.
 Physical state transport requires a separate rule. Integer range bounds
 never apply to these payloads.
 
 The [row evaluator](rbo_verifier/relation.py) uses one visitation for
-the whole group operation. Each [average](rbo_verifier/aggregate.py)
-starts from the same list of slots. A nonmember or NULL contributes
+the ordinary reductions in a group operation. Each [average](rbo_verifier/aggregate.py)
+starts from the slots in its visit. A nonmember or NULL contributes
 an absent state. Combining an absent state with a present one copies
 the present payload exactly, preserving a lone negative zero. Two
 present states call the shared binary64 addition primitive in operand
 order. The final division uses the converted count of present inputs.
 A global empty group and an all-NULL group return NULL.
+
+An intermediate AVG stops before division. Its state carries the rounded
+sum and the exact number of contributing inputs. The final AVG adds the
+counts of present states and divides the merged sum once. For example,
+merging partials for (1, 2) and (4) divides 7 by 3. Treating the two
+partials as equally weighted means would give 2.75. The
+[state validator](rbo_verifier/ir.py) traces the final input to a matching
+producer, directly or through [padded branches](#logical-aggregates-split-across-union-all).
+The row model supplies inert tuple fields for NULL padding. The NULL flag
+prevents their use. Permutations carry the sum and count together.
 
 At each step with `n` states left, the schedule chooses one of `n - 1`
 adjacent pairs to combine. Every ordered binary tree has adjacent sibling
@@ -1721,8 +1732,9 @@ NULL mask through five slots with direct tree evaluation.
 These [reductions](rbo_verifier/aggregate.py) consume ordinary Double
 arguments in binary64 mode. NULLs and nonmembers are skipped. A global
 empty input or an all-NULL group gives NULL. Required input remains
-required in a nonempty keyed group. The adapter rejects partial or final
-states on this path.
+required in a nonempty keyed group. An unstaged intermediate reduction
+returns a scalar partial. The final reduction applies the same operation
+to the non-NULL partials.
 
 SUM uses the same tree as [AVG](#logical-avg-of-double) without a
 division. [YQL](../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
@@ -1766,14 +1778,22 @@ outside the class falls back to the original key. Each representative
 therefore occurs in the input and every member is selectable.
 
 COUNT(DISTINCT) counts the non-NULL classes. A group whose arguments
-are all NULL still exists. For SUM, AVG, MIN, MAX and sample deviation
-the direct DISTINCT reduction must stand alone. It visits an unordered
-set even after a sort. Taking the first non-NULL occurrence of each
+are all NULL still exists. A logical aggregate can have up to two direct
+DISTINCT traits. DISTINCT sample deviation still requires a single trait.
+Each SUM, AVG, MIN or MAX with DISTINCT may visit its own unordered set,
+even after a sort. Taking the first non-NULL occurrence of each
 class in a permutation covers every choice of representatives and
 order. Put the desired representatives first in the desired order,
 then append the remaining rows. For AVG over a converted integer,
 deduplication sees the Double after rounding. Two different integers
 can contribute only one rounded value.
+
+An independent visit permutes the original keys and argument and selects
+the first present member of each class within each group. It rejoins the
+group by key equality, so changing one visit never changes which rows
+contribute to another. When all order-sensitive reductions use DISTINCT,
+the first can use the main permutation. The [tests](ut/test_double_split.py)
+exercise two sets that pick opposite signs for a zero.
 
 The [structural proof](rbo_verifier/aggregate_inputs.py) can replace a
 private key-only group followed by a reduction with direct DISTINCT.
@@ -3926,6 +3946,23 @@ input, all partials are absent. The final row must restore zero for COUNT
 and NULL for the other aggregates. With keys, every arm covers all groups.
 The certificate only removes a checked unwrap when each contributing
 partial is required and the projection preserves the keys and outputs.
+
+For unstaged Double reductions, each intermediate arm can flush its
+group map between any two visited rows. The [row evaluator](rbo_verifier/relation.py)
+uses a common nondecreasing epoch number for all reductions in that arm.
+Each (key, epoch) produces one partial. The final visit can reorder all
+partials and skips the padding separately for each result.
+
+The [Double split proof](rbo_verifier/split_aggregate.py) requires exact
+group keys. It reconstructs the direct reductions and checks each for
+stability before comparing the projected bags. With at most one source
+row no reduction can regroup values. At larger bounds COUNT ignores
+payload bits. MIN and MAX can use the [strict sign check](#logical-double-grouping-and-distinct).
+Equality to a fixed nonzero Double permits one DISTINCT contribution.
+For ordinary SUM or AVG it permits at most two input rows, since the only
+possible addition then combines two identical values. Larger sums could
+round differently. The [tests](ut/test_double_split.py) cover changed
+filters, extra deduplication keys, incorrect state sources and empty groups.
 
 Internal nodes must have a single consumer and cannot be exposed through
 subplans. The verifier validates the reconstructed schema and compares
