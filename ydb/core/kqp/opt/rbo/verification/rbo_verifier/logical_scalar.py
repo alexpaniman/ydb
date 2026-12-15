@@ -1,4 +1,4 @@
-"""Local proof rules for logical scalar subqueries.
+"""Local proof rules for logical scalar expressions and subqueries.
 
 Order erasure is a validated plan transformation before evaluation.
 Demand analysis operates afterwards on the original error guards and
@@ -15,7 +15,7 @@ from . import smt
 from .analysis import ValidatedPlan
 from .ir import (
     Aggregate, Column, Expr, Filter, Join, LateralApply, Limit, PlanNode, Project, Projection,
-    ScalarSubplan, Snapshot, Sort, plan_node_inputs,
+    ScalarSubplan, Scan, Snapshot, Sort, plan_node_inputs,
 )
 from .relation import Evaluator, MismatchBranch, Relation, RelationFamily, successful_family_reachable
 from .types import family
@@ -92,6 +92,37 @@ def result_source(nodes, plan, *, through_computed=False):
             consumer = node.id
         node = nodes[node.input]
     return node, visible, consumer
+
+
+def result_concats(snapshot: Snapshot, nodes: Mapping[str, PlanNode]) -> Mapping[str, frozenset[str]]:
+    """Find Concat outputs read on every row of a complete logical result.
+
+    Walk back only through direct copies and full sorts. A filter below
+    the producer defines its input. A filter above it can skip its value.
+    Restrict the input to a single scan with no other consumers or slices.
+    """
+    if snapshot.stage_graph is not None or snapshot.plan.subplans:
+        return {}
+    producer, visible, _ = result_source(nodes, snapshot.plan)
+    if not isinstance(producer, Project) or producer.logical_window:
+        return {}
+    required = set()
+    for column in producer.columns:
+        if _plain_value(column):
+            continue
+        expr = column.expression
+        if (column.error_on_null or column.require_total or column.require_at_most_one is not None
+                or expr.kind != "text_call" or expr.fingerprint != "Concat"
+                or any(arg.kind not in {"column", "literal", "parameter"} for arg in expr.args)):
+            return {}
+        if column.output in visible:
+            required.add(column.output)
+    source = nodes[producer.input]
+    while isinstance(source, Filter) or _plain_projection(source):
+        source = nodes[source.input]
+    if not isinstance(source, Scan) or source.pushed_limit is not None or not required:
+        return {}
+    return {producer.id: frozenset(required)}
 
 
 def blocking_filter(snapshot: Snapshot) -> Filter | None:

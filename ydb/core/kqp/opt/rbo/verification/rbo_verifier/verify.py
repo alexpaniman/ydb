@@ -916,6 +916,8 @@ def _evaluate_boundary(
             node_observer=observed,
             project_input_observer=totality,
             _context=context,
+            result_concats=(logical_scalar.result_concats(snapshot, context.nodes)
+                            if model_scalar_demand and complete_output else None),
         )
         result = evaluator.root()
         if model_scalar_demand and totality is not None:

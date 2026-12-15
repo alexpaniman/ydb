@@ -600,10 +600,12 @@ class Evaluator:
         _correlated_pair_budget: _CorrelatedPairBudget | None = None,
         _boolean_subplan_pair_budget: _BooleanSubplanPairBudget | None = None,
         project_input_observer: NodeObserver | None = None,
+        result_concats: Mapping[str, frozenset[str]] | None = None,
     ) -> None:
         self.snapshot = snapshot
         self.database = database
         self.scalar = scalar
+        self.result_concats = result_concats or {}
         if _context is None:
             try:
                 _context = analyze_snapshot(snapshot)
@@ -815,6 +817,7 @@ class Evaluator:
                 self.project_input_observer(self.choice_scope, node.id, source)
             columns = self._columns(node.id)
             windows, ranks, row_windows = effects.partition_windows, effects.ranks, effects.row_windows
+            required_concats = self.result_concats.get(node.id)
 
             def project(
                 relation: Relation,
@@ -822,6 +825,8 @@ class Evaluator:
                 supplied_relational_values: (
                     tuple[Mapping[Expr, Value], ...] | None
                 ) = None,
+                *,
+                failures: list[smt.Term] | None = None,
             ) -> Relation:
                 relational_values = tuple(
                     dict(values) for values in (
@@ -858,6 +863,12 @@ class Evaluator:
                     values = dict(row.values) | bindings(row_index, row)
                     projected = {}
                     for projection in node.columns:
+                        if required_concats and projection.output in required_concats:
+                            assert failures is not None
+                            value, failure = self.scalar.result_concat(projection.expression, values)
+                            failures.append(smt.and_(row.present, failure))
+                            projected[projection.output] = value
+                            continue
                         value = self.scalar.evaluate(
                             projection.expression,
                             values,
@@ -919,6 +930,19 @@ class Evaluator:
                         for expression in effects.checked_concats
                     ),
                 )
+
+            if required_concats:
+                # The demand proof admits no other effects at this Project.
+                # Keep the error with its own source outcome, even on ties.
+                assert not (effects.has_errors or effects.require_totality or windows or ranks
+                            or row_windows or self.snapshot.plan.subplans)
+
+                def result_project(outcome: Outcome) -> Outcome:
+                    failures = []
+                    result = project(outcome.relation, lambda _index, _row: {}, failures=failures)
+                    return replace(outcome, relation=result, error=smt.or_(outcome.error, *failures))
+
+                return RelationFamily(tuple(map(result_project, source.outcomes)))
 
             if ranks or row_windows:
                 # Windows cannot invoke subplans themselves. Subplans below
