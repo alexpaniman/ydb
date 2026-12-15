@@ -26,7 +26,10 @@ Only `binary64_ground_replay` witnesses require the
 They assume IEEE binary64 round-to-nearest with nontrapping division
 and remainder, MiniKQL [floating division](../../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_div.cpp)
 and [fmod](../../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_mod.cpp).
-All finite results in the sample are exact. No NaN payload is fixed.
+The [sample deviation finish](../../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
+applies `Math.Sqrt` to the quotient. A square root of the NaN from
+`+0 / +0` remains NaN. All finite results in the sample are exact.
+No NaN payload is fixed.
 Bounded equivalence proofs and `disjoint_outcomes` witnesses continue to
 allow every shared deterministic implementation.
 

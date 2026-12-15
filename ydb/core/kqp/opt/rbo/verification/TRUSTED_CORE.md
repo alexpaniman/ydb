@@ -222,13 +222,17 @@ distinguish two filters that compare these results with zero.
 
 * The table covers +0, 1, 2 and 4. Every integer conversion, addition,
   subtraction, product, quotient and remainder with a finite result is
-  exact. Nonzero divisors are powers of two. For square root use only
-  +0, 1 and 4. Cancellation gives +0 under round-to-nearest.
+  exact. Nonzero divisors are powers of two. Finite square root inputs
+  are +0, 1 and 4. Cancellation gives +0 under round-to-nearest.
 * A positive dividend divided by +0 yields positive infinity. Zero over
   zero and remainder by zero require NaN without selecting its bits.
+  The square root of the zero-over-zero result must likewise be NaN.
+  This is the finish step for a single non-NULL sample.
   The [runtime assumptions](contracts/EXTERNAL_ASSUMPTIONS.md) apply.
 * The search first tries positive sample values for Double and integer
-  inputs. If that query is unsatisfiable, it includes zero, then drops
+  inputs. With division and square root it also tries two rows with
+  matching integer fields except for a possible key. If the ordinary
+  positive sample is unsatisfiable, it includes zero, then drops
   the hint if needed. The agreement check retains only the decoded
   database, parameters and table facts.
   Any other function value, schedule or route remains free. A shared
@@ -2073,6 +2077,24 @@ finish on both sides. This is an IEEE round-to-nearest-even argument in the
 structural proof. The reference row encoding still treats binary64 arithmetic
 as shared uninterpreted primitives. At three inputs even the integers 0, 1
 and 3 can yield different rounded sample deviations.
+
+For a logical `STDDEV_SAMPLE(DISTINCT v)` the [row evaluator](rbo_verifier/relation.py)
+selects the first present non-NULL occurrence of each integer in each
+group, before conversion to Double. This order matters. The distinct
+Int64 values 2⁵³ and 2⁵³+1 convert to the same Double. Together they
+give zero deviation. A single surviving value would give NaN.
+An all-NULL group remains present with a NULL result. The admitted
+aggregate has a single trait and no physical stages.
+
+The [bag proof](rbo_verifier/aggregate_inputs.py) can compare that
+aggregate with an ordinary deviation over a key-only group on exactly
+the outer keys and `v`. An extra key could preserve two copies of one
+value. The signature retains DISTINCT and rechecks order independence
+on the surviving integers. For a finite domain the proof considers
+at most one copy of each raw integer. For a conditional proof the
+histogram uses the same rule in both directions. A limit on the size
+of a deduplicated group cannot bound its original input. The
+[regressions](ut/test_integral_variance.py) exercise each of these checks.
 
 A self-join can further restrict the groups that contribute to its output.
 When both sides read the same grouped bag and require distinct integer values

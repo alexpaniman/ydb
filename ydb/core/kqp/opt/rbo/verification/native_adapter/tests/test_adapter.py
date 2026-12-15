@@ -432,6 +432,21 @@ class LogicalSumTest(unittest.TestCase):
 
 
 class AdapterTest(unittest.TestCase):
+    def test_logical_distinct_deviation_keeps_the_integer_input(self):
+        for nullable in (False, True):
+            f = Fixture(nullable=nullable)
+            f.raw = f.drop_filter()
+            trait = {"input": "1", "output": "2", "function": "variance_1_1", "distinct": True, "unwrap": False}
+            node = f.wrap("Aggregate", {"2": ("Double", True)}, {
+                "phase": "Undefined", "keys": [], "pushed_to_olap": False, "distinct_all": False, "traits": [trait]})
+            f.raw["operators"][0]["fields"]["columns"] = [{"id": "2", "label_hex": hx("sd")}]
+            reduction, = parse_snapshot(lower(f.raw)).plan.node_map()[node["id"]].aggregates
+            self.assertEqual((reduction.input, reduction.function, reduction.distinct), ("1", "stddev_samp", True))
+            self.assertEqual((reduction.state.source_type, reduction.state.nullable), ("Int32", nullable))
+            node["fields"]["phase"] = "Intermediate"
+            with self.assertRaisesRegex(AdapterError, "DISTINCT variance"):
+                lower(f.raw)
+
     def test_logical_avg_converts_each_integer_once(self):
         for nullable in (False, True):
             f = Fixture(nullable=nullable)

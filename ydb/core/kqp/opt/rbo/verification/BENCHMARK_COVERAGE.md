@@ -1386,8 +1386,8 @@ when `f = 0` and `g = 1`. Including zero found all 20 projection and
 20 filter counterexamples, with 20 proofs for COUNT. All 40 witnesses
 matched the results from the native arithmetic query below.
 
-The [binary64 check](runtime_ut/replay_binary64.py) runs 220 native
-evaluations on stored columns. Z3 checks that the 115 distinct facts
+The [binary64 check](runtime_ut/replay_binary64.py) checks 221 native
+results on stored columns. Z3 checks that the 116 distinct facts
 are consistent and imply the returned values, allowing any NaN payload.
 With `kqprun`, `libmath_udf.so` and Z3 available, run this command from
 the verification directory.
@@ -3400,6 +3400,40 @@ a row update. Of these 528 choices, 96 gave the lower sample deviation
 on all three fields and 432 gave the higher value on all three.
 These counts describe the enumerated trees. They give no probabilities
 or evidence that a specific executable plan admits each tree.
+
+### DISTINCT sample deviation
+
+Generate the `distinct-deviations` suite and capture through `Expand aggregation`
+in generic mode. The 96 queries cover eight signed and unsigned integer
+types, nullable and required inputs, global and keyed groups, and three
+domains. The direct plan uses `STDDEV_SAMPLE(DISTINCT v)`. The expanded
+plan groups by the keys and `v` before computing the deviation. The
+[proof](TRUSTED_CORE.md#other-aggregate-input-bounds) checks both directions.
+All 192 directed comparisons also proved with one explicit row. At two
+rows the ordinary proof uses the symmetry of the squared difference.
+With structural proofs disabled, the four pilot queries stayed unknown
+in both directions at two rows because the SMT primitives alone do not
+give that identity.
+
+| Input domain | Directed comparisons | Proved at 2 rows | Proved at 3 rows | Proved at 10¹⁸ rows |
+|---|---:|---:|---:|---:|
+| Full integer type | 64 | 64 | 0 | 0 |
+| 1 through 3 | 64 | 64 | 64 | 64 |
+| 1 through 4 | 64 | 64 | 0 | 0 |
+
+All 256 unknowns at the larger bounds include three distinct values
+in a single group. Visiting 1, 2, 4 gives `0x1.870be4c1c28b2p+0`.
+Visiting 2, 4, 1 gives `0x1.870be4c1c28b1p+0`. We checked the input
+keys, filters, group and both binary64 reductions independently for each
+example. These are witnesses to order dependence. Equivalence of the
+plans' possible outcomes remains open.
+
+As a control, dropping DISTINCT entirely produced a two-row
+counterexample for both the grouped and global queries in both
+directions. Two equal non-NULL integers give zero deviation before
+deduplication and NaN afterwards. A native run with new RBO enabled
+and fallback disabled confirmed the difference on a repeated 7.
+Two distinct integers 2⁵³ and 2⁵³+1 gave zero after DISTINCT.
 
 ### Three-row deviations after a lookup
 

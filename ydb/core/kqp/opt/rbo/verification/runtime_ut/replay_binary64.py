@@ -30,6 +30,7 @@ def prepare(work):
     seed = f"UPSERT INTO {table} (id, x, y, {', '.join(columns)}) VALUES " + ",\n".join(values) + ";"
     outputs = [f"x {op} y AS v{i}" for i, op in enumerate("+-*/%")]
     outputs.append("Math::Sqrt(x) AS s")
+    outputs.append("Math::Sqrt(x / y) AS root_ratio")
     outputs.extend(f"CAST({key} AS Double) AS c{i}" for i, key in enumerate(columns))
     query = f"PRAGMA YqlSelect='force';\nSELECT id, x, y, {', '.join(outputs)} FROM {table} ORDER BY id;"
     for name, text in (("schema.yql", schema), ("seed.yql", seed), ("query.yql", query),
@@ -53,6 +54,7 @@ def check(work, solver):
         b = floating.Binary64(floating.exact_bits(y))
         calls = [op(a, b) for op in (kernel.add, kernel.sub, kernel.mul, kernel.div, kernel.rem)]
         calls.append(kernel.sqrt(a) if x != 2 else None)
+        calls.append(kernel.sqrt(kernel.div(a, b)) if x == y == 0 else None)
         calls.extend(kernel.from_integer(smt.int_value(x), name) for name in TYPES.values())
         for cell, call in zip(values, calls, strict=True):
             if call is None:

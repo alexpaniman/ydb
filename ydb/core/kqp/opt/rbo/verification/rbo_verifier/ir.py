@@ -4810,11 +4810,19 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     trait.function == "avg" and node.phase == "undefined" and not trait.unwrap
                     and (input_column.type in INTEGER_TYPES or decimal.is_type(input_column.type))
                 )
+                # Deduplicate the original integers before Welford conversion.
+                # A mixed reduction would need independent visitation choices.
+                distinct_deviation = (
+                    variance and input_column.type in INTEGER_TYPES and not trait.unwrap
+                    and node.phase == "undefined" and snapshot.stage_graph is None
+                    and len(node.aggregates) == 1
+                )
                 if (
                     trait.distinct
                     and not node.distinct_all
                     and not integer_distinct
                     and not distinct_average
+                    and not distinct_deviation
                     and not _is_exact_count_distinct(node, trait, input_column)
                 ):
                     _fail(
@@ -4823,7 +4831,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                         "phase-undefined count of a fixed-width "
                         "integer, String/Utf8 or nullable canonical Decimal with non-null "
                         "Uint64 output, or a phase-undefined sum, min or max of fixed-width integers "
-                        "or avg of integers or Decimal",
+                        "or avg of integers or Decimal, or a single logical stddev_samp of integers",
                     )
 
                 if node.distinct_all:
