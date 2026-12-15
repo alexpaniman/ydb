@@ -364,11 +364,13 @@ def _logical_aggregate_pair(before, after, observation, row_bound, *, stable_avg
 
 
 def _projection_report(left, right, ordered, order, row_bound):
-    from .reduction_projection import independent_projection
+    from .reduction_projection import independent_projection, leading_key_projection
 
-    if ordered and not order:
-        return None
-    indices = independent_projection((left, right), row_bound, order, require_all=False)
+    indices = None
+    if order or not ordered:
+        indices = independent_projection((left, right), row_bound, order, require_all=False)
+    if not indices and not order:
+        indices = leading_key_projection((left, right), row_bound, require_all=False)
     if not indices:
         return None
     fields = left.snapshot.plan.output

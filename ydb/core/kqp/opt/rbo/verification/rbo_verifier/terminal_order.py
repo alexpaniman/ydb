@@ -257,6 +257,32 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False, allow_
     may copy columns and lift them to optional. No subplan may observe a
     replaced node.
     """
+    parts = _terminal_parts(validated, stable_avg_union=stable_avg_union, allow_offset=allow_offset)
+    return LogicalTerminal(*parts) if parts else None
+
+
+def common_leading_keys(sides: tuple[ValidatedPlan, ValidatedPlan]):
+    """Expose the input bags and the common visible prefix of two sort orders.
+
+    Only the key positions in this prefix may be observed. An unobserved
+    suffix can reorder peers, so this is never a full LogicalTerminal.
+    """
+    a, b = (_terminal_parts(v, leading_only=True, allow_offset=True) for v in sides)
+    if a is None or b is None:
+        return None
+    left_bag, left_order, left_limit, left_start = a
+    right_bag, right_order, right_limit, right_start = b
+    if (left_start, left_limit) != (right_start, right_limit):
+        return None
+    positions = []
+    for left, right in zip(left_order, right_order):
+        if left != right:
+            break
+        positions.append(left[0])
+    return ((left_bag, right_bag), positions) if positions else None
+
+
+def _terminal_parts(validated: ValidatedPlan, *, stable_avg_union=False, allow_offset=False, leading_only=False):
     from .ir import BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Limit, UnionAll, plan_node_inputs
 
     snap = validated.snapshot
@@ -333,6 +359,9 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False, allow_
         return node.id, column
 
     sources = [origin(name) for name in visible]
+    if leading_only and any(k.comparison not in (None, BINARY64_ORDER_COMPARISON) for k in current.order):
+        # A rank comparison can carry a separate exactness obligation.
+        return None
     # This opt-in requires a separate stability check on the completed
     # means. Require ties to agree on every result field.
     average_order = (stable_avg_union and snap.semantic_mode == BINARY64_SEMANTIC_MODE
@@ -346,6 +375,8 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False, allow_
                 and key.comparison == BINARY64_ORDER_COMPARISON)
         if not mean and (key.comparison is not None or info.type == DOUBLE or info.integral_avg_rank
                          or not is_ordered_type(info.type) or name not in sources):
+            if leading_only and signature:
+                break
             return None
         signature.append((sources.index(name), key.ascending, key.nulls_first))
     if current.limit is not None and isinstance(nodes[current.input], UnionAll):
@@ -363,7 +394,7 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False, allow_
             snap.plan, nodes=tuple(updates.get(n.id, n) for n in snap.plan.nodes))))
     except SnapshotError:
         return None
-    return LogicalTerminal(bag, tuple(signature), limit, start)
+    return bag, tuple(signature), limit, start
 
 
 def _complete(terminal, family):

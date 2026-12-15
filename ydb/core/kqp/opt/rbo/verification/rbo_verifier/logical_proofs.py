@@ -223,6 +223,10 @@ class LogicalComparison:
         checked = logical_concat_observation(*roots, bound)
         if checked is not None:
             return self._root_proof("logical_checked_concat_congruence", checked[0])
+        if self.terminals is None:
+            from .reduction_projection import leading_key_projection
+            if leading_key_projection(roots, bound, require_all=True):
+                return self._root_proof("logical_reduction_projection", "sequence")
         if self.terminals is None and roots[0].snapshot.semantic_mode == BINARY64_SEMANTIC_MODE:
             from .terminal_order import stable_average_union_observation
             result = stable_average_union_observation(*roots, bound)
