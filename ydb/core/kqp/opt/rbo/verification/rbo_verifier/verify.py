@@ -61,7 +61,7 @@ from .stages import (
     Router,
     StageError,
 )
-from .types import family, integer_bounds, is_decimal_type
+from .types import OPAQUE_INPUT_TYPES, family, integer_bounds, is_decimal_type
 from .list_parameters import ListParameter, ListWitnessError, prepare_witnesses, decode_lists
 
 
@@ -1456,9 +1456,19 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
         return (family(cell.type) in {"int", "bool", "date", "string"} or is_decimal_type(cell.type)
                 or (binary64 and cell.type == "Double"))
 
-    if (not all(concrete(p) for p in problem.parameters.values())
-            or not all(concrete(c) for rows in problem.witness.values() for row in rows for c in row.cells.values())):
+    if not all(concrete(p) for p in problem.parameters.values()):
         return None
+    # An opaque atom has no decoding to a database value. NULL does.
+    # Restrict only candidate discovery. _input_constraints pins each
+    # null flag on replay and leaves the hidden payload unconstrained.
+    nulls = []
+    for rows in problem.witness.values():
+        for row in rows:
+            for cell in row.cells.values():
+                if cell.type in OPAQUE_INPUT_TYPES and cell.is_null != smt.FALSE:
+                    nulls.append(cell.is_null)
+                elif not concrete(cell):
+                    return None
     inputs = problem.witness_values()
     if not set(requested).issubset(inputs):
         return None
@@ -1467,7 +1477,7 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
     # weak for replay. It can miss an agreeing pair among other outcomes.
     blocker = problem.disjointness_blocker if binary64 else smt.not_(mismatch.predicate)
     guard = problem.soundness_exclusion.predicate if problem.soundness_exclusion is not None else smt.FALSE
-    search = MismatchBranch("candidate_input", smt.and_(mismatch.predicate, smt.not_(guard)))
+    search = MismatchBranch("candidate_input", smt.and_(mismatch.predicate, smt.not_(guard), *nulls))
     if search.predicate == smt.FALSE:
         return None
 

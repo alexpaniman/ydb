@@ -446,7 +446,11 @@ independent slots can agree exactly when each slot has an agreeing
 pair of successful executions. The [schedule tests](ut/test_schedule_proofs.py)
 exercise overlaps, empty languages, masked differences and guards.
 
-Replay excludes opaque input values, passive Double, lists, abstract
+Replay can bind nullable `JsonDocument` and `DyNumber` table columns
+to SQL NULL. Only candidate search adds this restriction. Replay pins
+the null flag and leaves the hidden payload free. A failed search under
+this restriction cannot prove equivalence. Replay still excludes all
+present opaque values, passive Double, lists, abstract
 integral AVG carriers and requests for additional model probes. A certified buffered
 slot can fail on both sides and mask a sibling difference. When the
 [bundle comparison](rbo_verifier/bundle.py) skips a slot with a possible
