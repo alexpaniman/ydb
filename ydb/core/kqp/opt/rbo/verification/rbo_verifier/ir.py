@@ -23,6 +23,7 @@ from .types import (
     DOUBLE,
     INTEGER_TYPES,
     OPAQUE_INPUT_TYPES,
+    SCALAR_EXTREMA,
     VOID,
     bit_result,
     equality_comparison_compatible,
@@ -35,6 +36,7 @@ from .types import (
     is_scalar_type,
     ordering_comparison_compatible,
     partition_reduction_type,
+    supports_scalar_extrema,
     static_in_comparison_compatible,
     sum_result_type,
     supports_null_equal_join,
@@ -1195,7 +1197,7 @@ def _parse_expr(
             null_safe=_bool(obj.get("null_safe", False), f"{path}.null_safe"),
         )
 
-    if kind in BIT_BINARY or kind in {"add", "sub", "mul", "div", "rem"}:
+    if kind in BIT_BINARY or kind in SCALAR_EXTREMA or kind in {"add", "sub", "mul", "div", "rem"}:
         _keys(obj, {"kind", "left", "right", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -2510,6 +2512,15 @@ def _infer_expr(
         if expr.kind != "eq" and not ordering_comparison_compatible(left.name, right.name):
             _fail(path, f"{expr.kind} requires integer, String/Utf8, Date, or Decimal arguments")
         return ValueType(BOOL, False if expr.null_safe else left.nullable or right.nullable)
+
+    if expr.kind in SCALAR_EXTREMA:
+        left = infer(expr.args[0], columns, f"{path}.left", bindings)
+        right = infer(expr.args[1], columns, f"{path}.right", bindings)
+        if (left != right or not supports_scalar_extrema(left.name)
+                or (left.name == DOUBLE and not binary64_mode)
+                or (expr.result_type, expr.nullable) != (left.name, left.nullable)):
+            _fail(path, f"invalid {expr.kind} operands, result type or nullability")
+        return left
 
     if expr.kind in BIT_OPERATIONS:
         args = tuple(infer(arg, columns, f"{path}.args[{i}]", bindings) for i, arg in enumerate(expr.args))

@@ -33,6 +33,7 @@ from .scan_matching import match_scan_occurrences, scan_labels_for_aliases
 from .text_bounds import TextBounds
 from .types import (
     BIT_OPERATIONS,
+    SCALAR_EXTREMA,
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, VOID,
     integer_bounds, is_exact_group_type, key_matches_itself, partition_reduction_type,
 )
@@ -55,6 +56,7 @@ class _OutsideAlgebra(Exception):
 # the row evaluator. The pre-evaluation signature admits a narrower fragment.
 _PURE = frozenset({
     *BIT_OPERATIONS,
+    *SCALAR_EXTREMA,
     "literal", "null", "void", "parameter", "bound", "exists", "not", "and", "or", "eq",
     "lt", "lte", "gt", "gte", "in", "add", "sub", "mul", "div", "rem", "if", "if_present",
     "utf8_bytes", "widen_integral", "wrap_integral", "cast_integral", "decimal_to_int", "decimal_abs", "integer_abs",

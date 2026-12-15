@@ -1875,6 +1875,53 @@ class StringScalarTest(unittest.TestCase):
         self.assertEqual(Encoder.is_true(result), smt.FALSE)
 
 
+class ScalarExtremaTest(unittest.TestCase):
+    def test_scalar_extrema_propagate_null_and_prefer_comparable_decimal(self):
+        encoder = Encoder(smt.Script())
+        values = (None, -decimal.INF, -1, 0, 1, decimal.INF, decimal.NAN)
+        for kind, choose in (("least", min), ("greatest", max)):
+            args = tuple(Expr("column", column=c) for c in "xy")
+            expr = Expr(kind, args, result_type="Decimal(12,2)", nullable=True)
+            for x in values:
+                for y in values:
+                    row = {k: Value(expr.result_type, smt.bool_value(v is None), smt.int_value(v or 0))
+                           for k, v in zip("xy", (x, y))}
+                    result = encoder.evaluate(expr, row)
+                    self.assertEqual(result.is_null, smt.bool_value(None in (x, y)))
+                    if None not in (x, y):
+                        expected = choose((v for v in (x, y) if v != decimal.NAN), default=decimal.NAN)
+                        self.assertEqual(result.value, smt.int_value(expected))
+
+    def test_extrema_of_text_retain_a_bound_for_either_selection(self):
+        encoder = Encoder(smt.Script())
+        for kind, selected in (("least", smt.ZERO), ("greatest", smt.ONE)):
+            left = Value("Utf8", smt.FALSE, smt.ZERO, max_text_bytes=9)
+            right = Value("Utf8", smt.FALSE, smt.ONE, max_text_bytes=4)
+            result = encoder._extremum(left, right, maximum=kind == "greatest")
+            self.assertEqual((result.value, result.max_text_bytes), (selected, 9))
+
+    def test_double_extrema_are_exact_away_from_nan_and_opposite_zeros(self):
+        for kind, expected in (("least", -math.inf), ("greatest", 3.0)):
+            encoder = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)
+            def operation(x, y):
+                args = tuple(_literal("Double", floating.exact_bits(v).atom) for v in (x, y))
+                return Expr(kind, args, result_type="Double", nullable=False)
+            expr = operation(-math.inf, 3.0)
+            with self.assertRaises(SnapshotError):
+                _infer_expr(expr, {}, "extrema")
+            _infer_expr(expr, {}, "extrema", binary64_mode=True)
+            self.assertEqual(encoder.evaluate(expr, {}).value, floating.exact_bits(expected))
+            self.assertEqual(encoder.evaluate(operation(-0., -0.), {}).value, floating.exact_bits(-0.))
+            self.assertFalse(encoder.binary64.primitives)
+            for x, y in ((-0., 0.), (math.nan, 1.), (1., math.nan)):
+                a = encoder.evaluate(operation(x, y), {})
+                b = encoder.evaluate(operation(y, x), {})
+                self.assertEqual(a.is_null, smt.FALSE)
+                self.assertNotEqual(a.value.operation, "int")
+                self.assertNotEqual(a.value, b.value)
+            self.assertEqual(floating.replay_facts(encoder.binary64.primitives), smt.TRUE)
+
+
 class Binary64ScalarTest(unittest.TestCase):
     def setUp(self):
         self.encoder = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)

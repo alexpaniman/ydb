@@ -1315,6 +1315,42 @@ bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
   --row-bounds 1 2 --solver "$solver"
 ```
 
+### Scalar extrema
+
+Run `python3 tools/regression_inputs.py "$inputs" --suite extrema`
+and capture through `Logical rewrites II` in generic mode. These 180
+queries cover [scalar minimum and maximum](TRUSTED_CORE.md#scalar-minimum-and-maximum)
+in projections and filters over 18 type combinations. They exercise
+nullable operands, common-type conversions and calls with two to four
+arguments. They are additional to the frozen corpus.
+
+The standalone binary proved all 360 directed comparisons at 1, 2, 3,
+10 and 10¹⁸ rows per table. Four Double inputs had byte-identical native
+snapshots. Explicit SMT checks proved all 360 comparisons at both one
+and two rows.
+
+| Two-row control | Proofs | Counterexamples | Unknown |
+|---|---:|---:|---:|
+| Change GREATEST to LEAST and compare in both directions | 0 | 180 | 0 |
+| Swap two operands and compare in both directions | 68 | 0 | 4 |
+
+An independent evaluation of the output bags confirmed all 180 witnesses.
+The four open comparisons involve Double operands. Swapping the inputs
+can affect NaN payloads or the selected zero sign. Separate local KQP
+checks covered 1,656 results for integers, Decimal, Utf8, Bool and Double.
+All 1,523 exact predictions agreed. The remaining 133 involved an
+abstract floating-point result.
+
+For example, compare `GREATEST(x, y)` with `LEAST(x, y)` on Int64 inputs.
+Both plans retain rows with `k > 0 AND id > 3`.
+
+```bash
+before="$captures/GeneratedExtrema03-01.sql/native-structure-0.json"
+after="$captures/GeneratedExtrema03-06.sql/native-structure-1.json"
+bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
+  --rows 2 --explicit-rows --solver "$solver"
+```
+
 ### Bitwise expressions
 
 Run `python3 tools/regression_inputs.py "$inputs" --suite bitwise`

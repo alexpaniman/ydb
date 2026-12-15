@@ -1215,6 +1215,31 @@ class AdapterTest(unittest.TestCase):
             with self.assertRaises(AdapterError):
                 absolute("Abs", args)
 
+    def test_scalar_extrema_match_native_splits_after_common_type_conversion(self):
+        from native_adapter.scalars import Scalar
+        from rbo_verifier.ir import Column, SnapshotError, _infer_expr, _parse_expr
+
+        def column(name, dtype="Int32", nullable=True):
+            return Scalar({"kind": "column", "column": name}, dtype, nullable)
+
+        for name, kind in (("Min", "least"), ("Max", "greatest")):
+            op = DEFAULT_SCALAR_HANDLERS[name]
+            args = [column(c) for c in "abcde"]
+            expr = op(name, args).expression
+            self.assertEqual(expr["kind"], kind)
+            self.assertEqual(expr["left"], op(name, args[:2]).expression)
+            self.assertEqual(expr["right"]["left"], args[2].expression)
+            self.assertEqual(expr["right"]["right"], op(name, args[3:]).expression)
+            columns = {c: Column(c, "Int32", True) for c in "abcde"}
+            _infer_expr(_parse_expr(expr, name), columns, name)
+            for change in ({"type": "Int64"}, {"nullable": False}):
+                with self.assertRaises(SnapshotError):
+                    _infer_expr(_parse_expr({**expr, **change}, name), columns, name)
+            for invalid in ([], args[:1], [args[0], column("b", "Int64")],
+                            [args[0], column("b", nullable=False)], [column("a", "Json")] * 2):
+                with self.assertRaises(AdapterError):
+                    op(name, invalid)
+
     def test_bit_operations_require_registered_unsigned_overloads(self):
         from native_adapter.scalars import Scalar
         from rbo_verifier.ir import Column, SnapshotError, _infer_expr, _parse_expr
