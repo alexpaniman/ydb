@@ -25,6 +25,33 @@ its premise cannot be established.
 | Compare two executions | [observation](rbo_verifier/observation.py) | Errors agree with errors. Successful observations require identical multiplicities or identical ordered rows, as chosen above. |
 | Compare all possible executions | [outcomes](rbo_verifier/outcomes.py), [comparison proofs](rbo_verifier/comparison_proofs.py), [solver protocol](rbo_verifier/verify.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
 
+### Reading repeated type annotations
+
+The [native reader](native_adapter/archive.py) hashes the original file.
+During read-only verification of large plans, byte-identical struct
+member arrays can share storage within that file. The decoder looks
+for the exporter's compact `"items":[{"name_hex":` spelling. It keeps
+the field name and colon in place. The quote following `items` cannot
+be escaped, so a valid JSON document requires a value after that colon.
+Each candidate array must parse as one complete JSON value using the
+same duplicate-key and constant checks as the original reader.
+
+The decoder temporarily substitutes a number of the form `0e+N` followed
+by a space. The space prevents an adjacent digit from extending the
+number. If the file contains `0e+` anywhere, the reader skips substitution.
+The standard JSON decoder passes each number's exact text to
+`parse_float`, which restores the corresponding array before validation.
+If a candidate boundary or the reduced document fails to parse, the
+reader retries the original bytes. Editable archives always use the
+original reader.
+
+The validator checks each enclosing type separately. For a shared
+array it can reuse a successful check at the same nesting depth. It
+charges all descendant nodes again for each occurrence. The
+[adapter tests](native_adapter/tests/test_adapter.py) cover depth,
+node counts, malformed boundaries and distinctions such as `false`
+versus `0` that Python equality alone would miss.
+
 ### Following an explicit comparison
 
 Start at `compare_normalized` once the evaluator has checked the scope

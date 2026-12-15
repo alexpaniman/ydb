@@ -1734,6 +1734,67 @@ class AdapterTest(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaisesRegex(AdapterError, f"duplicate JSON key: {name}"):
                     load_archive(path)
 
+    def test_readonly_struct_sharing_preserves_bytes_and_every_type_visit(self):
+        raw = Fixture(nullable=True).raw
+        data = json.dumps(raw, sort_keys=True, separators=(",", ":")).encode()
+        with tempfile.TemporaryDirectory() as temporary, mock.patch("native_adapter.archive._SHARE_TYPES_FROM", 0):
+            path = Path(temporary) / "native.json"
+            path.write_bytes(data)
+            editable = load_archive(path)
+            shared, digest = load_archive(path, with_digest=True, share_types=True)
+            self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+            self.assertEqual(shared.raw, editable.raw)
+            self.assertEqual(shared._type_nodes, editable._type_nodes)
+            self.assertEqual(lower(shared), lower(editable))
+
+            def members(archive):
+                return [op["type"]["item"]["items"] for op in archive.raw["operators"][1:3]]
+
+            self.assertIsNot(*members(editable))
+            self.assertIs(*members(shared))
+            # A change in one occurrence must still be validated, even
+            # when Python equality would identify an integer with a bool.
+            raw["operators"][2]["type"]["item"]["items"][0]["type"]["flags"] = False
+            path.write_text(json.dumps(raw, sort_keys=True, separators=(",", ":")))
+            with self.assertRaisesRegex(AdapterError, "nonnegative integer"):
+                load_archive(path, share_types=True)
+
+    def test_shared_members_do_not_bypass_depth_or_node_budgets(self):
+        raw = Fixture().raw
+        for node in raw["operators"] + raw["expressions"]:
+            node["type"] = None
+        row = struct_type({str(i): ("Int32", False) for i in range(20)})
+        first, second = raw["operators"][:2]
+        first["type"] = second["type"] = row
+        self.assertEqual(NativeArchive(raw)._type_nodes, 42)
+        with mock.patch("native_adapter.archive.MAX_REFERENCES", 41), self.assertRaisesRegex(
+                AdapterError, "type depth/node budget"):
+            NativeArchive(raw)
+        for _ in range(64):
+            second["type"] = {"kind": 5, "text": "List", "flags": 0, "item": second["type"]}
+        with self.assertRaisesRegex(AdapterError, "type depth/node budget"):
+            NativeArchive(raw)
+
+    def test_member_array_decoding_matches_json_at_token_boundaries(self):
+        from native_adapter.archive import _decode, _decode_readonly
+
+        obj = b'{"items":[{"name_hex":"00","type":null}]}'
+        prefix = b'{"a":' + obj + b',"b":' + obj + b',"c":'
+        for value in (b'0e+0', b'-0.0', b'4e-2', b'"0e+1"', b'1e40', b'{"other":2}',
+                      obj.replace(b'"00"', b'"a]b"'), obj.replace(b'null', b'[{}]'),
+                      obj.replace(b'items', b'key\\"items'), obj.replace(b'00', b'11')):
+            data = prefix + value + b'}'
+            with self.subTest(value=value):
+                self.assertEqual(json.dumps(_decode_readonly(data)), json.dumps(_decode(data)))
+
+        for value in (b'Infinity', b'NaN', b'-Infinity', b'0.', b'1, "b": 2',
+                      obj.replace(b']', b']0'), obj.replace(b']', b']e1'),
+                      obj.replace(b'null', br'null,"t\u0079pe":1'), obj[:-2]):
+            data = prefix + value + b'}'
+            for decode in (_decode, _decode_readonly):
+                with self.subTest(value=value, decode=decode), self.assertRaises(ValueError):
+                    decode(data)
+
     def test_validate_repeated_type_annotations_and_opaque_hex(self):
         raw = Fixture(nullable=True).raw
         # A diagnostic label can contain arbitrary bytes. Its hex spelling

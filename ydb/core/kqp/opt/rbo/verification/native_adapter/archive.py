@@ -11,6 +11,8 @@ MAX_BYTES = 64 << 20
 MAX_NODES = 65_536
 MAX_REFERENCES = MAX_NODES * 8
 MAX_DEPTH = 128
+# Small plans seldom repeat enough wide rows to pay for a second scan.
+_SHARE_TYPES_FROM = 128 << 10
 
 
 class AdapterError(ValueError):
@@ -119,18 +121,72 @@ def archive_digest(path):
     return hashlib.sha256(_read_bytes(path)).hexdigest()
 
 
-def load_json_artifact(path):
+def _invalid_constant(value):
+    raise AdapterError(f"invalid JSON constant: {value}")
+
+
+def _decode(data, *, parse_float=float):
+    return json.loads(data, object_pairs_hook=_json_object, parse_constant=_invalid_constant, parse_float=parse_float)
+
+
+def _decode_readonly(data):
+    """Share identical struct member arrays within one read-only native plan."""
+    # The exporter repeats entire input schemas at many expression nodes.
+    # Match only its compact UTF-8 spelling. Neither an existing number
+    # nor a string in the input may supply one of our temporary tokens.
+    prefix = b'"items":'
+    start = prefix + b'[{"name_hex":'
+    if not data.startswith(b'{"') or not 2 <= data.count(start) <= MAX_NODES or b'0e+' in data:
+        return _decode(data)
+
+    tokens = {}
+    members = {}
+    chunks = []
+    cursor = 0
+    while (pos := data.find(start, cursor)) >= 0:
+        pos += len(prefix)
+        end = data.find(b']', pos)
+        if end < 0:
+            return _decode(data)
+        payload = data[pos:end + 1]
+        if payload not in tokens:
+            # The first ']' is only a guess. An embedded ']' or a nested
+            # array will fail standalone decoding. Use the original reader
+            # in that case, also preserving its diagnostics on invalid JSON.
+            try:
+                values = _decode(payload)
+            except (ValueError, RecursionError):
+                return _decode(data)
+            token = f"0e+{len(tokens)}"
+            members[token] = values
+            tokens[payload] = token.encode("ascii") + b" "
+        chunks.extend((data[cursor:pos], tokens[payload]))
+        cursor = end + 1
+    chunks.append(data[cursor:])
+
+    # The unescaped quote ending 'items' and the colon force a value
+    # position in any valid document. The trailing space prevents suffix
+    # digits from extending a token. parse_float receives the exact spelling.
+    def restore(token):
+        return members[token] if token in members else float(token)
+
+    try:
+        return _decode(b"".join(chunks), parse_float=restore)
+    except (ValueError, RecursionError):
+        return _decode(data)
+
+
+def load_json_artifact(path, *, share_types=False):
     data = _read_bytes(path)
     try:
-        raw = json.loads(data, object_pairs_hook=_json_object,
-                         parse_constant=lambda value: (_ for _ in ()).throw(AdapterError(f"invalid JSON constant: {value}")))
+        raw = _decode_readonly(data) if share_types and len(data) >= _SHARE_TYPES_FROM else _decode(data)
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise AdapterError(f"invalid archive JSON: {error}") from error
     return raw, hashlib.sha256(data).hexdigest()
 
 
-def load_archive(path, *, with_digest=False):
-    raw, digest = load_json_artifact(path)
+def load_archive(path, *, with_digest=False, share_types=False):
+    raw, digest = load_json_artifact(path, share_types=share_types)
     archive = NativeArchive(raw)
     return (archive, digest) if with_digest else archive
 
@@ -165,6 +221,7 @@ class NativeArchive:
         self.registry = unique_map(raw["registry"])
         require(string(raw["root"]) in self.operators, "missing root operator")
         self._type_nodes = 0
+        self._member_counts = {}
         for item in self.registry.values():
             keys(item, {"id", "alias_hex", "column_hex"})
             require(re.fullmatch(r"0|[1-9][0-9]*", item["id"]) is not None, "IU ID must be canonical decimal")
@@ -229,6 +286,7 @@ class NativeArchive:
                 boolean(node["used_in_depends_on"])
             if node["kind"] in {"Atom", "Argument", "World"}:
                 require(not node["children"], "leaf expression has children")
+        del self._member_counts
         self._acyclic(self.operators)
         self._acyclic(self.expressions)
         # Subplan bindings are validated against operator schemas during lowering.
@@ -253,13 +311,25 @@ class NativeArchive:
             require(value["item"] is not None, "missing item type")
             self._type(value["item"], depth + 1)
         if kind == 3:
-            for item in array(value["items"]):
-                keys(item, _MEMBER_FIELDS)
-                # Optimizer source/provenance expressions can retain repeated SQL
-                # labels. Interpreted IU rows check uniqueness at scope binding.
-                _check_hex(item["name_hex"])
-                require(item["type"] is not None, "untyped struct member")
-                self._type(item["type"], depth + 1)
+            self._members(array(value["items"]), depth)
+
+    def _members(self, items, depth):
+        # All lists stay live in self.raw throughout validation. Reuse
+        # only an identical list at the same depth and charge every visit.
+        key = id(items), depth
+        if key in self._member_counts:
+            self._type_nodes += self._member_counts[key]
+            require(self._type_nodes <= MAX_REFERENCES, "type depth/node budget exceeded")
+            return
+        initial = self._type_nodes
+        for item in items:
+            keys(item, _MEMBER_FIELDS)
+            # Optimizer source/provenance expressions can retain repeated SQL
+            # labels. Interpreted IU rows check uniqueness at scope binding.
+            _check_hex(item["name_hex"])
+            require(item["type"] is not None, "untyped struct member")
+            self._type(item["type"], depth + 1)
+        self._member_counts[key] = self._type_nodes - initial
 
     @staticmethod
     def _edges(node):

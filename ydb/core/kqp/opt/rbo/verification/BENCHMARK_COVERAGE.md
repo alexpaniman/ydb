@@ -58,6 +58,23 @@ with an open stage at two rows. These counts describe the individual
 rewrites. The [physical endpoint check](#physical-endpoint-results)
 compares the Initial and routed Final results directly.
 
+With [shared type annotations](TRUSTED_CORE.md#reading-repeated-type-annotations),
+the [batch verifier](offline/README.md#quick-batch-check) averaged 20.26
+seconds for 886 rewrites at two rows, down from 25.19 seconds at
+`60d39074f2f`. The two pairs took 25.79 and 20.38 seconds with the old
+binary first, then 20.14 and 24.60 with the new binary first. Mean elapsed
+time fell 19.6% and mean CPU time fell 24.7%. All four runs used the
+same 18 CPUs, 18 workers, `--search-scalar-witness` and 60-second solver
+and construction limits. Other checks ran on separate CPUs.
+
+The old and new readers agreed on the decoded contents, SHA-256 and
+type node counts of 7,782 distinct archives. In fresh Python processes,
+peak resident memory while reading each of the three largest frozen
+rewrite inputs fell from 81–88 MiB to 44–51 MiB. This measures the
+reader alone. The standalone verifier reproduced all 15,188 verdicts
+in 15 batches field for field. All 2,051 verifier tests and 61 inspector
+tests passed.
+
 At `0e4e0272ff1` the [batch verifier](offline/README.md#quick-batch-check)
 reproduced the previous reports for the 886 rewrites at all five bounds.
 Across the broader regression set all 13,302 verdicts matched field for
