@@ -478,10 +478,12 @@ time.sleep(5)
         self.assertEqual(decode(1, status="COUNTEREXAMPLE", **witness)["witness_method"], "function_independent")
         disjoint = dict(witness, status="COUNTEREXAMPLE", witness_method="disjoint_outcomes",
                         input_semantic_mode="binary64_uf_universal_v1", proof_obligation="outcome_language_equality")
-        self.assertEqual(decode(1, **disjoint)["witness_method"], "disjoint_outcomes")
-        for field in ("input_semantic_mode", "proof_obligation"):
-            with self.assertRaisesRegex(OfflineError, "disjoint-outcome witness"):
-                decode(1, **(disjoint | {field: None}))
+        for method in ("disjoint_outcomes", "binary64_ground_replay"):
+            disjoint["witness_method"] = method
+            self.assertEqual(decode(1, **disjoint)["witness_method"], method)
+            for field in ("input_semantic_mode", "proof_obligation"):
+                with self.assertRaisesRegex(OfflineError, "disjoint-outcome witness"):
+                    decode(1, **(disjoint | {field: None}))
         for code, change in ((1, {"witness": None}), (1, {"witness_method": "guess"}),
                              (1, {"witness_error_side": "before"}), (2, {"status": "UNKNOWN"})):
             with self.assertRaisesRegex(OfflineError, "function-independent witness"):

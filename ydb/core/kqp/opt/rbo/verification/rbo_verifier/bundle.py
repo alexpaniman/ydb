@@ -583,6 +583,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
                     boundary_observer(side, family)
         return _finish_problem(
             script, database.witness, mismatch, exclusions, scalar.semantic_mode,
+            binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
             abstract_integral_average=scalar.uses_abstract_integral_average,
             abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
             text_functions=scalar.text_functions, omitted_text_error=omitted_text_error,

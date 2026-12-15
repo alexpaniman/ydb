@@ -52,17 +52,22 @@ def prepare(work):
     return rows
 
 
-def execute(work):
+def run_kqprun(work, *, udfs=()):
     with (work / "run.log").open("w") as log:
         subprocess.run([
             KQPRUN / "kqprun", "--app-config", "config.conf", "--scheme-query", "schema.yql",
+            *(arg for udf in udfs for arg in ("--udf", udf)),
             "--script-query", "seed.yql", "--script-query", "query.yql", "-C", "query", "-C", "query",
             "--node-count", "1", "--stats-mode", "none", "--stats-mode", "profile", "--plan-format", "json",
             "--script-plan-file", "/dev/null", "--script-plan-file", "plan.json",
             "--script-ast-file", "/dev/null", "--script-ast-file", "program.yql",
             "--result-file", "rows.json", "--result-format", "full-json",
         ], cwd=work, stdout=log, stderr=subprocess.STDOUT, timeout=180, check=True)
-    return json.loads((work / "rows.json").read_text())
+    return (work / "rows.json").read_text()
+
+
+def execute(work):
+    return json.loads(run_kqprun(work))
 
 
 def check(rows, result):

@@ -21,6 +21,15 @@ as elsewhere in the verifier. Mixed result bundles use this
 same mode for every root and side; receipts record it. The integral-AVG
 arithmetic exclusion remains mandatory in the corresponding row checks.
 
+Only `binary64_ground_replay` witnesses require the
+[sampled primitive values](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions).
+They assume IEEE binary64 round-to-nearest with nontrapping division
+and remainder, MiniKQL [floating division](../../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_div.cpp)
+and [fmod](../../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_mod.cpp).
+All finite results in the sample are exact. No NaN payload is fixed.
+Bounded equivalence proofs and `disjoint_outcomes` witnesses continue to
+allow every shared deterministic implementation.
+
 A [structural proof](THEOREM.md#reading-a-binary64-verdict) can instead
 match the choices of concrete operators. It must preserve every possible
 observation in both directions. Its verdict names the input mode separately

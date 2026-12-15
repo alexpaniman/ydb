@@ -1,9 +1,9 @@
 """Binary64 payloads and literal variance state transitions.
 
 Arithmetic primitives are shared deterministic UFs over unsigned IEEE bit
-patterns, not real arithmetic and not aggregate-sized black boxes. Only their
-payload range is constrained: no commutativity, associativity or special-value
-laws are assumed. Classification and comparisons are exact bit operations.
+patterns, not real arithmetic and not aggregate-sized black boxes. Bounded
+proofs constrain only the payload range. A separate witness replay can
+instantiate a few exact calls. Classification and comparisons use bits.
 
 This kernel is for an explicit all-bits floating problem mode, never passive
 Double identity tokens. Its arithmetic overapproximation must use a sufficient
@@ -15,6 +15,7 @@ and flush/merge schedules. State methods below consume non-NULL values/states.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import struct
 
 from . import smt
 from .types import integer_bounds
@@ -24,6 +25,8 @@ _SIGN = 1 << 63
 _LIMIT = 1 << 64
 _INFINITY = 0x7FF0000000000000
 SEMANTIC_MODE = "binary64_uf_universal_v1"
+REPLAY_INTEGERS = (0, 1, 2, 4)
+Primitives = tuple[tuple[str, smt.Function], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +56,46 @@ def domain(value: Binary64) -> smt.Term:
 
 def is_nan(value: Binary64) -> smt.Term:
     return smt.lt(smt.int_value(_INFINITY), smt.mod(value.bits, _SIGN))
+
+
+def exact_bits(value: int | float) -> smt.Term:
+    """Encode an exactly representable replay constant as unsigned bits."""
+    return smt.int_value(struct.unpack(">Q", struct.pack(">d", value))[0])
+
+
+def replay_facts(primitives: Primitives) -> smt.Term:
+    """Only for disjointness replay. Never assume these facts in a proof.
+
+    All arguments are positive zero or small powers of two. Every finite
+    result below is exact, with positive zero for cancellation and fmod.
+    No call determines a particular NaN payload.
+    """
+    facts = []
+    for name, function in primitives:
+        if name.startswith("from_"):
+            for x in REPLAY_INTEGERS:
+                facts.append(smt.eq(function(smt.int_value(x)), exact_bits(x)))
+        elif name == "sqrt":
+            for x in (0, 1, 2):
+                facts.append(smt.eq(function(exact_bits(x * x)), exact_bits(x)))
+        elif name in {"add", "sub", "mul", "div", "fmod"}:
+            for x in REPLAY_INTEGERS:
+                for y in REPLAY_INTEGERS:
+                    result = function(exact_bits(x), exact_bits(y))
+                    if y == 0 and name in {"div", "fmod"}:
+                        if name == "div" and x != 0:
+                            facts.append(smt.eq(result, smt.int_value(_INFINITY)))
+                        else:
+                            facts.append(is_nan(Binary64(result)))
+                        continue
+                    if name == "div":
+                        value = x / y
+                    elif name == "fmod":
+                        value = x % y
+                    else:
+                        value = {"add": x + y, "sub": x - y, "mul": x * y}[name]
+                    facts.append(smt.eq(result, exact_bits(value)))
+    return smt.and_(*facts)
 
 
 def _order_key(value: Binary64) -> smt.Term:
@@ -101,6 +144,10 @@ class Kernel:
         self.script = script
         self._functions: dict[str, smt.Function] = {}
         self._bounded: set[smt.Term] = set()
+
+    @property
+    def primitives(self) -> Primitives:
+        return tuple(self._functions.items())
 
     def from_bits(self, bits: smt.Term) -> Binary64:
         """Admit a payload supplied by an explicit floating-mode boundary."""

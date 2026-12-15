@@ -10,7 +10,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, TypeAlias
 
-from . import logical_scalar, smt
+from . import floating, logical_scalar, smt
 from .bounds import RowBound, bound_json, table_rows
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
@@ -161,6 +161,7 @@ class Problem:
     solver_row_bound: int | None = None
     # Separate replay obligation for a fixed concrete input in binary64 mode.
     disjointness_blocker: smt.Term | None = None
+    binary64_primitives: floating.Primitives = ()
 
     @property
     def requires_replay(self) -> bool:
@@ -1138,6 +1139,7 @@ def _build_problem(
                                                    "a text result may exceed the size limit"))
     problem = _finish_problem(
         script, database.witness, mismatch, soundness_exclusions, scalar.semantic_mode,
+        binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
         abstract_integral_average=scalar.uses_abstract_integral_average,
         abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
         text_functions=scalar.text_functions,
@@ -1201,6 +1203,7 @@ def _finish_problem(
     soundness_exclusions: list[MismatchBranch],
     semantic_mode: str | None = None,
     *,
+    binary64_primitives: floating.Primitives = (),
     abstract_integral_average: bool = False,
     abstract_udf: bool = False,
     abstract_text: bool = False,
@@ -1248,6 +1251,7 @@ def _finish_problem(
         sufficient_proofs=mismatch.sufficient_proofs,
         witness_errors=mismatch.witness_errors,
         disjointness_blocker=mismatch.disjointness_blocker,
+        binary64_primitives=binary64_primitives,
         semantic_mode=semantic_mode,
         abstract_integral_average=abstract_integral_average,
         abstract_udf=abstract_udf,
@@ -1328,8 +1332,24 @@ def _literal_text_candidate(problem: Problem) -> smt.Term | None:
     return smt.and_(*pins) if pins else None
 
 
-def _function_independent_witness(problem, solver, requested, budget):
-    """Prove that a concrete input distinguishes the plans for every UF.
+def _small_numeric_candidate(problem: Problem, *, include_zero: bool) -> smt.Term:
+    """Search hint only. The replay query uses the decoded inputs instead."""
+    # Avoid a spurious difference between two unspecified NaN payloads
+    # when both operands are zero. Constants can still force zero.
+    sample = tuple(x for x in floating.REPLAY_INTEGERS if include_zero or x > 0)
+    numbers = tuple(map(smt.int_value, sample))
+    bits = tuple(map(floating.exact_bits, sample))
+
+    def small(cell):
+        domain = bits if cell.type == "Double" else numbers if family(cell.type) == "int" else ()
+        return smt.or_(*(smt.eq(cell.value, value) for value in domain)) if domain else smt.TRUE
+
+    return smt.and_(*(small(c) for rows in problem.witness.values() for row in rows for c in row.cells.values()),
+                    *(small(c) for c in problem.parameters.values()))
+
+
+def _replay_witness(problem, solver, requested, budget):
+    """Prove that a concrete input distinguishes all admissible executions.
 
     An abstract model only suggests the input. Leave every admissible
     function graph possible on the second check. Preserve comparisons
@@ -1372,28 +1392,43 @@ def _function_independent_witness(problem, solver, requested, budget):
         if hint is not None:
             candidate = find_input(MismatchBranch("literal_input", smt.and_(search.predicate, hint)))
             if candidate.status == "sat":
-                yield candidate
+                yield candidate, smt.TRUE
         candidate = find_input(search)
         if candidate.status != "sat":
             return
-        yield candidate
+        yield candidate, smt.TRUE
         change = problem.script.alternate_literal_comparison(mismatch.predicate, candidate.values)
         if change != smt.FALSE:
             candidate = find_input(MismatchBranch("alternate_input", smt.and_(search.predicate, change)))
             if candidate.status == "sat":
-                yield candidate
+                yield candidate, smt.TRUE
+        if binary64 and problem.binary64_primitives:
+            facts = floating.replay_facts(problem.binary64_primitives)
+            probe = smt.and_(search.predicate, facts)
+            # Zero can separate predicates such as x+y > 0 and x*y > 0.
+            # Bound inputs can also require keys outside the sample.
+            for include_zero in (False, True):
+                hint = _small_numeric_candidate(problem, include_zero=include_zero)
+                candidate = find_input(MismatchBranch("binary64_input", smt.and_(probe, hint)))
+                if candidate.status != "unsat" or hint == smt.TRUE:
+                    break
+            else:
+                candidate = find_input(MismatchBranch("binary64_input", probe))
+            if candidate.status == "sat":
+                yield candidate, facts
 
-    for candidate in candidates():
+    for candidate, facts in candidates():
         if _text_witness_error(problem, candidate.values):
             continue
-        # Only the database and parameters survive the first query.
-        # A different UF graph, schedule or route might agree, disable
-        # a plan or trip a guard. Rule out all three possibilities.
+        # Retain only the input and independently established primitive
+        # facts. Never copy a function result or schedule from the model.
         agreement = MismatchBranch("agreement_on_candidate", smt.and_(
-            _input_constraints(problem, candidate.values), smt.or_(guard, blocker),
+            facts, _input_constraints(problem, candidate.values), smt.or_(guard, blocker),
         ))
         check = _query_obligation(replace(problem, semantic_mismatch=agreement), solver, (), budget, agreement)
         if check.status == "unsat":
+            if facts != smt.TRUE:
+                return replace(candidate, phase="binary64_ground_replay")
             return replace(candidate, phase="disjoint_outcomes" if binary64 else "function_independent")
         if check.status != "sat":
             break
@@ -1514,7 +1549,7 @@ def query_solver(
         if query.status != "sat":
             return query
         if problem.requires_replay:
-            witness = _function_independent_witness(problem, solver, requested, budget)
+            witness = _replay_witness(problem, solver, requested, budget)
             if witness is not None:
                 return witness
             return SolverQuery("unknown", {}, _abstract_mismatch_reason(problem), "abstract")
@@ -1540,7 +1575,7 @@ def query_solver(
             if problem.requires_replay:
                 # Replay rules out every exclusion on the proposed input,
                 # including exclusions that depend on the unknown function.
-                witness = _function_independent_witness(problem, solver, requested, budget)
+                witness = _replay_witness(problem, solver, requested, budget)
                 if witness is not None:
                     return witness
             elif problem.semantic_mismatch is not None:
@@ -1859,11 +1894,12 @@ def solve(
     if query.status != "sat":
         raise SolverError(f"unexpected solver status {query.status!r}")
 
+    disjoint = query.phase in ("disjoint_outcomes", "binary64_ground_replay")
     try:
-        inputs = decode_model_inputs(problem, query.values, binary64_bits=query.phase == "disjoint_outcomes")
+        inputs = decode_model_inputs(problem, query.values, binary64_bits=disjoint)
     except ListWitnessError as error:
         return Result("UNKNOWN", row_bound, reason=str(error), semantic_mode=problem.semantic_mode)
-    if query.phase == "disjoint_outcomes":
+    if disjoint:
         return Result("COUNTEREXAMPLE", row_bound, witness_method=query.phase,
                       input_semantic_mode=problem.semantic_mode, **inputs)
     method = "function_independent" if query.phase == "function_independent" else None

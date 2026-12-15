@@ -100,8 +100,12 @@ may establish a counterexample to outcome language equality. On the fixed
 input, for every allowed interpretation of the primitives, both languages
 must be nonempty and their intersection must be empty. Every model-domain
 exclusion must also be impossible on this input, including the integral-AVG
-arithmetic exclusion below. This verdict records `input_semantic_mode` and
-`witness_method: "disjoint_outcomes"`. Otherwise the abstract mismatch
+arithmetic exclusion below. This verdict records `input_semantic_mode`.
+The method `disjoint_outcomes` allows arbitrary shared arithmetic
+functions. The method `binary64_ground_replay` requires agreement with
+[the sampled values](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
+and leaves all other calls unconstrained. Both methods check disjointness
+over every allowed interpretation. An unconfirmed abstract mismatch
 stays `UNKNOWN`. Omitting the mode preserves the default comparison and
 its existing admission rules.
 

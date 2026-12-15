@@ -1,6 +1,8 @@
 """Cross-check sufficient schedule proofs against the exact outcome languages."""
 
+import math
 import os
+import struct
 import unittest
 from dataclasses import replace
 from itertools import permutations, product
@@ -167,6 +169,76 @@ class ScheduleProofTest(unittest.TestCase):
                 item = verify._finish_problem(script, {}, mismatch, guards, semantic_mode=mode)
                 result = verify.solve(item, SOLVER, 2, 5000)
                 self.assertEqual(result.status, "COUNTEREXAMPLE" if use == "irrelevant" else "UNKNOWN")
+
+    def test_ground_replay_facts_are_consistent_and_match_binary64(self):
+        script = smt.Script()
+        kernel = floating.Kernel(script)
+        expected = []
+
+        def bits(value):
+            return int.from_bytes(struct.pack("<d", value), "little")
+
+        def check(actual, value):
+            if math.isnan(value):
+                expected.append(floating.is_nan(actual))
+            else:
+                expected.append(smt.eq(actual.bits, smt.int_value(bits(value))))
+
+        for x in (0., 1., 2., 4.):
+            a = floating.literal_bits(bits(x))
+            for kind in ("Int", "Uint"):
+                for width in (8, 16, 32, 64):
+                    check(kernel.from_integer(smt.int_value(int(x)), f"{kind}{width}"), x)
+            if x != 2:
+                check(kernel.sqrt(a), math.sqrt(x))
+            for y in (0., 1., 2., 4.):
+                b = floating.literal_bits(bits(y))
+                check(kernel.add(a, b), x + y)
+                check(kernel.sub(a, b), x - y)
+                check(kernel.mul(a, b), x * y)
+                check(kernel.div(a, b), x / y if y else (math.inf if x else math.nan))
+                check(kernel.rem(a, b), math.fmod(x, y) if y else math.nan)
+
+        facts = floating.replay_facts(kernel.primitives)
+        script.assert_obligation(smt.TRUE)
+        for query, answer in ((facts, "sat"), (smt.and_(facts, smt.not_(smt.and_(*expected))), "unsat")):
+            result = verify._run_solver(SOLVER, script.render_branch(query, timeout_ms=5000), 10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), answer)
+
+    def test_ground_replay_checks_every_execution_and_guard(self):
+        mode = floating.SEMANTIC_MODE
+        for case in ("different", "same", "unsampled", "guard", "empty", "overlap", "nan"):
+            with self.subTest(case=case):
+                script = smt.Script()
+                encoder = Encoder(script, semantic_mode=mode)
+                kernel = encoder.binary64
+                x = kernel.from_integer(smt.int_value(3 if case == "unsampled" else 2), "Int64")
+                y = floating.ZERO if case == "nan" else x
+                remainder = kernel.rem(x, y)
+                quotient = kernel.div(floating.ZERO if case == "nan" else x, y)
+                # The abstract model can choose to make these operations
+                # different. The small exact table must independently force it.
+                zero = smt.eq(remainder.bits, smt.ZERO)
+                left = _family(remainder.bits, enabled=smt.not_(zero) if case == "empty" else smt.TRUE)
+                right = _family(smt.ZERO if case == "same" else quotient.bits)
+                if case == "overlap":
+                    right = relation.RelationFamily(right.outcomes + _family(smt.ZERO).outcomes)
+                guards = [relation.MismatchBranch("excluded", zero)] if case == "guard" else []
+                mismatch = relation.family_mismatch(left, right, encoder)
+                item = verify._finish_problem(script, {}, mismatch, guards, semantic_mode=mode,
+                                              binary64_primitives=kernel.primitives)
+                old = replace(item, binary64_primitives=())
+                self.assertEqual(item.formula(), old.formula())
+                self.assertEqual(verify.solve(old, SOLVER, 1, 5000).status, "UNKNOWN")
+                result = verify.solve(item, SOLVER, 1, 5000)
+                if case == "different":
+                    self.assertEqual(result.status, "COUNTEREXAMPLE")
+                    self.assertEqual(result.witness_method, "binary64_ground_replay")
+                    self.assertEqual(result.input_semantic_mode, mode)
+                else:
+                    self.assertEqual(result.status, "UNKNOWN")
+                    self.assertIsNone(result.witness)
 
     def test_disjoint_replay_requires_both_obligation_and_mode(self):
         script = smt.Script()

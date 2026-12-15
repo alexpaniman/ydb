@@ -302,7 +302,7 @@ class EndpointProbeHookTests(unittest.TestCase):
         cases.append((True, None, None, False, True))  # A terminal order certificate stays separate.
         for enabled, observer, observed_order, declined, certified in cases:
             source = SimpleNamespace(semantic_mode=None, unordered_result=False)
-            enc = SimpleNamespace(register_parameters=Mock(), semantic_mode=None,
+            enc = SimpleNamespace(register_parameters=Mock(), semantic_mode=None, binary64=None,
                                   uses_abstract_udf=False, uses_abstract_integral_average=False, text_functions={}, parameters={}, list_parameters={})
             exclusion = object()
             roots = iter((object(), object()))
