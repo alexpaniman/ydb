@@ -34,6 +34,8 @@ from .types import (
     SCALAR_EXTREMA,
     STRING_TYPES,
     TEXT_CONVERSIONS,
+    UNICODE_CASE,
+    UNICODE_TEXT,
     UTC_FORMAT_BYTES,
     VOID,
     bit_result,
@@ -1325,9 +1327,9 @@ def _parse_expr(
     if kind == "text_call":
         _keys(obj, {"kind", "name", "type", "nullable", "args"}, path)
         name = _string(obj["name"], f"{path}.name")
-        arities = {"Size": 1, "Like": 2, "ValidateUtf8": 1, "Unicode.ToUpper": 1, "Concat": 2, "Substring": 3,
+        arities = {"Size": 1, "Like": 2, "ValidateUtf8": 1, "Concat": 2, "Substring": 3,
                    "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1,
-                   **dict.fromkeys(TEXT_CONVERSIONS, 1)}
+                   **dict.fromkeys(TEXT_CONVERSIONS, 1), **dict.fromkeys(UNICODE_CASE, 1), **UNICODE_TEXT}
         if name not in arities:
             _fail(path, "unknown text operation")
         args = _array(obj["args"], f"{path}.args")
@@ -2252,8 +2254,23 @@ def _infer_expr(
             if args[0].name != expr.fingerprint.removeprefix("Format"):
                 _fail(path, "UTC formatting requires the corresponding instant type")
             expected = ValueType("String", args[0].nullable)
-        elif expr.fingerprint == "Unicode.ToUpper" or expr.fingerprint in ASCII_CASE:
-            carrier = "Utf8" if expr.fingerprint == "Unicode.ToUpper" else "String"
+        elif expr.fingerprint in UNICODE_TEXT:
+            if args[0].name != "Utf8":
+                _fail(path, f"{expr.fingerprint} needs a Utf8 value")
+            if expr.fingerprint == "Unicode.Substring" and [a.name for a in args[1:]] != ["Uint64", "Uint64"]:
+                _fail(path, "Unicode.Substring needs two Uint64 bounds")
+            if expr.fingerprint == "Unicode.ReplaceAll":
+                if args[1:] != [ValueType("Utf8", False)] * 2:
+                    _fail(path, "Unicode.ReplaceAll needs required Utf8 pattern and replacement")
+                _, pattern, replacement = expr.args
+                # SubstGlobal skips an empty pattern. Otherwise every
+                # non-overlapping occurrence takes at least one byte.
+                width = len(pattern.value.encode("utf-8")) if pattern.kind == "literal" else 1
+                if replacement.kind != "literal" or (width and len(replacement.value.encode("utf-8")) > width):
+                    _fail(path, "Unicode.ReplaceAll needs a non-growing literal replacement")
+            expected = ValueType("Uint64" if expr.fingerprint == "Unicode.GetLength" else "Utf8", args[0].nullable)
+        elif expr.fingerprint in UNICODE_CASE or expr.fingerprint in ASCII_CASE:
+            carrier = "Utf8" if expr.fingerprint in UNICODE_CASE else "String"
             if args[0].name != carrier:
                 _fail(path, f"{expr.fingerprint} needs a {carrier} value")
             expected = args[0]
@@ -4313,7 +4330,7 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs
             term.kind in {"add", "sub", "mul", "div", "rem", "cast_integral", "widen_integral", "wrap_integral"}
             and term.result_type in INTEGER_TYPES
         ) and not (
-            term.kind == "text_call" and term.fingerprint in {"ParseDate", "ParseTimestamp", *TEXT_CONVERSIONS}
+            term.kind == "text_call" and term.fingerprint in {"ParseDate", "ParseTimestamp", *TEXT_CONVERSIONS, *UNICODE_TEXT}
         ) and not (
             decimal_arithmetic and term.kind in {"add", "sub", "mul", "div", "rem"} and decimal.is_type(term.result_type)
         ) and not (

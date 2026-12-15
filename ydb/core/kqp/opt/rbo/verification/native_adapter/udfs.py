@@ -6,11 +6,13 @@ import re
 
 from rbo_verifier.ir import DOUBLE_TESTS, NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import (
-    ASCII_CASE, EPOCH_UNITS, FROM_UNITS, MAX_DATE, MICROS_PER_UNIT, TO_UNITS, TZ_TIMESTAMP, UTC_TYPES, temporal_result,
+    ASCII_CASE, EPOCH_UNITS, FROM_UNITS, MAX_DATE, MICROS_PER_UNIT, TO_UNITS, TZ_TIMESTAMP, UNICODE_CASE, UNICODE_TEXT,
+    UTC_TYPES, temporal_result,
 )
 from .archive import require, unhex
 from .contracts import (
-    BUILD_TIME, CALENDAR_FIELDS, CLOCK_FIELDS, DOUBLE_FUNCTIONS, MAKE_UTC, READ_UNITS, REVIEWED, START_PERIOD, total_call,
+    BUILD_TIME, CALENDAR_FIELDS, CLOCK_FIELDS, DOUBLE_FUNCTIONS, MAKE_UTC, READ_UNITS, REVIEWED, START_PERIOD,
+    STRING_PREDICATES, total_call,
 )
 from .scalars import Scalar, DEFAULT_SCALAR_HANDLERS
 
@@ -95,9 +97,9 @@ class UdfCalls:
         _annotation(self.nodes[node_id], 9, f"Type<{printed}>")
         return self.children(node_id, "Callable", len(items), "TupleType")
 
-    def check(self, node_id, name, args, result, *, user=(), blocks=False, automap=True):
+    def check(self, node_id, name, args, result, *, user=(), blocks=False, automap=True, optional_last=False):
         # Check both copies of the signature, including per-argument flags.
-        key = (node_id, name, args, result, user, blocks, automap)
+        key = (node_id, name, args, result, user, blocks, automap, optional_last)
         if key in self.validated:
             return
         udf_name, config, user_type, options, cached, config_type, tail, settings = self.children(
@@ -116,11 +118,20 @@ class UdfCalls:
             self.tuple(params, ())
         else:
             self.descriptor(user_type, "Void")
-        signature = "Callable<(" + ",".join(a + ("{Flags:AutoMap}" if automap and i == 0 else "") for i, a in enumerate(args)) + ")->" + result + ">"
+        printed = list(args)
+        if automap:
+            printed[0] += "{Flags:AutoMap}"
+        if optional_last:
+            printed[-1] = "[" + printed[-1] + "]"
+        signature = "Callable<(" + ",".join(printed) + ")->" + result + ">"
         _annotation(self.nodes[node_id], 12, signature)
         _annotation(self.nodes[cached], 9, f"Type<{signature}>")
         header, ret, *params = self.children(cached, "Callable", 2 + len(args), "CallableType")
-        self.children(header, "List", 0)
+        if optional_last:
+            count, = self.children(header, "List", 1)
+            require(self.lowerer.atom(count) == "1", "expected one optional Udf argument")
+        else:
+            self.children(header, "List", 0)
         desc, = self.children(ret, "List", 1)
         self.descriptor(desc, result)
         for i, (param, expected) in enumerate(zip(params, args)):
@@ -134,9 +145,12 @@ class UdfCalls:
             require(self.lowerer.atom(flag) == expected, "Udf settings differ")
         self.validated.add(key)
 
-    def application(self, node_id, name, args, result, **settings):
-        udf, *operands = self.children(node_id, "Callable", 1 + len(args), "Apply")
-        self.check(udf, name, args, result, **settings)
+    def application(self, node_id, name, args, result, *, optional_last=False, **settings):
+        size = 1 + len(args)
+        if optional_last and len(self.nodes[node_id]["children"]) == size - 1:
+            size -= 1
+        udf, *operands = self.children(node_id, "Callable", size, "Apply")
+        self.check(udf, name, args, result, optional_last=optional_last, **settings)
         _value_type(self.nodes[node_id], result)
         for child, expected in zip(operands, args):
             _value_type(self.nodes[child], expected)
@@ -308,6 +322,37 @@ class UdfCalls:
                              user=(source,), blocks=True, automap=False)
         return Scalar({"kind": kind, "arg": arg.expression, "type": result, "nullable": nullable}, result, nullable)
 
+    def unicode_substring(self, node_id, operand):
+        src, *bounds = self.application(node_id, "Unicode.Substring", ("Utf8", "Uint64?", "Uint64?"),
+                                        "Utf8", blocks=True, optional_last=True)
+        args = [operand(src).expression]
+        for bound in bounds:
+            value = operand(bound)
+            args.append(value.guaranteed_value or value.expression)
+        if len(bounds) == 1:
+            args.append({"kind": "null", "type": "Uint64"})
+        if args[0]["kind"] == "literal" and all(a["kind"] in {"literal", "null"} for a in args[1:]):
+            text = args[0]["value"]
+            start = args[1].get("value", 0)
+            size = args[2].get("value", len(text))
+            return Scalar({"kind": "literal", "type": "Utf8", "value": text[start:start + size]}, "Utf8", False)
+        return Scalar({"kind": "text_call", "name": "Unicode.Substring", "args": args,
+                       "type": "Utf8", "nullable": False}, "Utf8", False)
+
+    def string_predicate(self, node_id, name, operand):
+        src, pattern = self.application(node_id, name, ("String?", "String"), "Bool",
+                                        automap=False, blocks=name == "String.Contains")
+        text, needle = operand(src), operand(pattern)
+        if text.guaranteed_value is not None:
+            text = Scalar(text.guaranteed_value, "String", False)
+        op = STRING_PREDICATES[name]
+        result = DEFAULT_SCALAR_HANDLERS[op](op, [text, needle])
+        if not result.nullable:
+            return result
+        # Unlike the builtins, the UDFs return false for an absent haystack.
+        no_match = Scalar({"kind": "literal", "type": "Bool", "value": False}, "Bool", False)
+        return DEFAULT_SCALAR_HANDLERS["Coalesce"]("Coalesce", [result, no_match])
+
     def scalar(self, node_id, operand):
         fn = self.nodes[self.nodes[node_id]["children"][0]] if self.nodes[node_id]["children"] else None
         if fn and fn["kind"] == "Callable" and unhex(fn["content_hex"]) == "AssumeStrict":
@@ -339,12 +384,23 @@ class UdfCalls:
                         text = Scalar({"kind": "literal", "type": "String", "value": decoded}, "String", False)
                         return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [text])
             return total_call(name, values, contract.result)
-        if name == "Unicode.ToUpper" or name in ASCII_CASE:
-            carrier = "Utf8" if name == "Unicode.ToUpper" else "String"
+        if name in STRING_PREDICATES:
+            return self.string_predicate(node_id, name, operand)
+        if name == "Unicode.Substring":
+            return self.unicode_substring(node_id, operand)
+        if name in UNICODE_TEXT:
+            result = "Uint64" if name == "Unicode.GetLength" else "Utf8"
+            args = self.application(node_id, name, ("Utf8",) * UNICODE_TEXT[name], result, blocks=True)
+            return Scalar({"kind": "text_call", "name": name, "args": [operand(a).expression for a in args],
+                           "type": result, "nullable": False}, result, False)
+        if name in UNICODE_CASE or name in ASCII_CASE:
+            carrier = "Utf8" if name in UNICODE_CASE else "String"
             src, = self.application(node_id, name, (carrier,), carrier, blocks=True)
             arg = operand(src)
-            if name == "Unicode.ToUpper" and arg.expression["kind"] == "literal" and arg.expression["value"].isascii():
-                return Scalar({**arg.expression, "value": arg.expression["value"].upper()}, "Utf8", False)
+            if (name in {"Unicode.ToUpper", "Unicode.ToLower"} and arg.expression["kind"] == "literal"
+                    and arg.expression["value"].isascii()):
+                convert = str.upper if name == "Unicode.ToUpper" else str.lower
+                return Scalar({**arg.expression, "value": convert(arg.expression["value"])}, "Utf8", False)
             return Scalar({"kind": "text_call", "name": name, "args": [arg.expression],
                            "type": carrier, "nullable": False}, carrier, False)
         if name in CALENDAR_FIELDS or name in MAKE_UTC:

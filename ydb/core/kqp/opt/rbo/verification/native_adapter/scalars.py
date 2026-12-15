@@ -302,6 +302,8 @@ def _coalesce(name, args):
     require(len(args) == 2 and args[0].nullable and args[0].type == args[1].type,
             "Coalesce needs an optional and a matching fallback")
     value, fallback = args
+    if fallback.expression["kind"] == "literal" and value.guaranteed_value == fallback.expression:
+        return fallback
     if fallback.guaranteed_value is not None:
         return _just("Just", [_coalesce(name, [value, _unwrap("Unwrap", [fallback])])])
     present = Scalar({"kind": "bound", "depth": 0}, value.type, False)

@@ -554,6 +554,24 @@ def joined_scalar_examples():
             yield f"{prefix}id AS k, ({union}) AS v FROM {rhs} WHERE {gate};"
 
 
+def unicode_examples():
+    """Keep character indices distinct from byte offsets and exercise AutoMap on V."""
+    for column in ("S", "V"):
+        for expression in (
+            "Unicode::GetLength({x})", "Unicode::Substring({x}, 1ul)", "Unicode::Substring({x}, 1ul, 2ul)",
+            "Unicode::Substring({x}, Unicode::GetLength({x}) - 8)",
+            "Unicode::Substring({x}, NULL, 0ul)", "Unicode::Substring({x}, 18446744073709551615ul)",
+            'Unicode::ReplaceAll({x}, D, ""u)', 'Unicode::ReplaceAll({x}, "é"u, "xy"u)',
+            'Unicode::ReplaceAll({x}, "a"u, "b"u)', "Unicode::Strip({x})",
+            *("Unicode::To" + case + "({x})" for case in ("Lower", "Upper", "Title")),
+            *("Unicode::Is" + prop + "({x})" for prop in
+              ("Ascii", "Space", "Upper", "Lower", "Digit", "Alpha", "Alnum", "Hex")),
+            *("String::" + fn + '({x}, "abc")' for fn in ("Contains", "StartsWith", "EndsWith")),
+        ):
+            yield (f"SELECT {expression.format(x=column)} AS result FROM `/Root/test` "
+                   'WHERE D != "skip"u ORDER BY D, S;')
+
+
 def keyed_self_scalar_examples():
     """Test whether every group with two lookup rows must reach a probe."""
     prefix = "PRAGMA YqlSelect='force';\nSELECT "
@@ -846,6 +864,15 @@ def prepare(directory, suite="subqueries"):
             "CREATE TABLE `/Root/ints` (id Int64 NOT NULL, x Int64, y Int64, z Int32, p Uint64, q Uint32, "
             "PRIMARY KEY(id)) WITH (Store = Column);",
         ])
+
+    if suite == "unicode":
+        path = RBO / "olap/kqp_rbo_olap_ut.cpp"
+        ddl, query = literals(path.read_text().split("Y_UNIT_TEST(OlapFilterPeephole)", 1)[1])[:2]
+        if not ddl.startswith("CREATE TABLE `/Root/test`") or "Unicode::ReplaceAll" not in query:
+            raise ValueError("unexpected OlapFilterPeephole fixture")
+        add("OlapFilterPeephole", path, [query])
+        add("GeneratedUnicode", None, unicode_examples())
+        return finish([ddl])
 
     if suite == "keyed-self-scalars":
         add("GeneratedKeyed", None, keyed_self_scalar_examples())
@@ -1186,7 +1213,7 @@ if __name__ == "__main__":
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
                                             "double-reductions", "double-distinct", "mixed-double", "double-presence",
                                             "unary", "bitwise", "extrema", "integer-text", "some", "double-casts",
-                                            "temporal", "temporal-periods",
+                                            "temporal", "temporal-periods", "unicode",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()

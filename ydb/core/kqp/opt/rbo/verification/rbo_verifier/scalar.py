@@ -15,6 +15,7 @@ from .types import (
     FROM_UNITS,
     TEMPORAL_LAYOUTS,
     TEMPORAL_UNARY,
+    UNICODE_CASE,
     UNIT_MICROS,
     UTC_FORMAT_BYTES,
     UTC_START,
@@ -748,6 +749,16 @@ class Encoder:
             max_bytes = None
             if name == "Size":
                 return Value("Uint32", args[0].is_null, self._byte_length(args[0]))
+            if name == "Unicode.GetLength":
+                arg, = args
+                count = text_facts.codepoints(self.script, self.text_functions, arg.value, arg.is_null)
+                return Value("Uint64", arg.is_null, count)
+            if name == "Unicode.Substring":
+                text, offset, length = args
+                start = smt.ite(offset.is_null, smt.ZERO, offset.value)
+                size = smt.ite(length.is_null, smt.int_value(2**64 - 1), length.value)
+                part = text_facts.unicode_slice(self.script, self.text_functions, text.value, start, size, text.is_null)
+                return Value("Utf8", text.is_null, part, max_text_bytes=text.max_text_bytes)
             if name == "FormatInteger":
                 text = text_facts.format_integer(self.script, self.text_functions, args[0].value, args[0].is_null)
                 return Value(expression.result_type, args[0].is_null, text, max_text_bytes=MAX_FORMATTED_INTEGER_BYTES)
@@ -766,17 +777,17 @@ class Encoder:
                     self.text_functions[name] = self.script.fresh_function(name, [smt.INT], smt.BOOL)
                 missing = smt.or_(args[0].is_null, smt.not_(self.text_functions[name](*terms)))
                 return Value("Utf8", missing, args[0].value, max_text_bytes=args[0].max_text_bytes)
-            if name in ASCII_CASE:
+            if name in ASCII_CASE or name in {"Unicode.Strip", "Unicode.ReplaceAll"}:
                 max_bytes = args[0].max_text_bytes
                 missing = args[0].is_null
-            elif name == "Unicode.ToUpper":
+            elif name in UNICODE_CASE:
                 if args[0].is_null == smt.TRUE:
                     return self.null(expression.result_type)
                 # util/charset/wide.cpp maps one code point to one code point.
                 # ASCII stays ASCII. Every other input uses >=2 bytes and its
                 # output uses <=4 bytes. MiniKQL uses ui32 for string length.
                 if args[0].max_text_bytes is None or 2 * args[0].max_text_bytes >= 2**32:
-                    raise smt.SmtError("Unicode.ToUpper result size cannot be bounded by ui32")
+                    raise smt.SmtError(f"{name} result size cannot be bounded by ui32")
                 max_bytes = 2 * args[0].max_text_bytes
                 missing = args[0].is_null
             elif name == "Concat":
@@ -815,6 +826,16 @@ class Encoder:
                 if name in ASCII_CASE:
                     length = text_facts.length_function(self.script, self.text_functions)
                     self.script.assert_choice_invariant(smt.or_(missing, smt.eq(length(result), length(terms[0]))))
+                elif name in {"Unicode.Strip", "Unicode.ReplaceAll"}:
+                    length = text_facts.length_function(self.script, self.text_functions)
+                    grows = smt.lt(length(terms[0]), length(result))
+                    self.script.assert_choice_invariant(smt.or_(missing, smt.not_(grows)))
+                    if name == "Unicode.ReplaceAll":
+                        # SubstGlobal skips an empty pattern. Substituting
+                        # identical bytes is also an identity on every input.
+                        text, pattern, replacement = terms
+                        same = smt.or_(smt.eq(pattern, self.script.string_atom("")), smt.eq(pattern, replacement))
+                        self.script.assert_choice_invariant(smt.or_(missing, smt.not_(same), smt.eq(result, text)))
             elif expression.result_type in DATE_TIME_BOUNDS:
                 self.script.assert_choice_invariant(smt.or_(missing, date_domain(result, expression.result_type)))
             return Value(expression.result_type, missing, result, max_text_bytes=max_bytes)

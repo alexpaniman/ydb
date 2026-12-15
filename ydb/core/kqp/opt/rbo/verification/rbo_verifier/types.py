@@ -106,6 +106,10 @@ STRING_TYPES = frozenset({"String", "Utf8"})
 # Both -2**63 and 2**64 - 1 take twenty decimal bytes including any sign.
 MAX_FORMATTED_INTEGER_BYTES = 20
 ASCII_CASE = ("String.AsciiToLower", "String.AsciiToUpper", "String.AsciiToTitle")
+UNICODE_CASE = ("Unicode.ToLower", "Unicode.ToUpper", "Unicode.ToTitle")
+# Each accepted operation is total on valid Utf8. ReplaceAll is limited
+# to non-growing replacements by the expression validator.
+UNICODE_TEXT = {"Unicode.GetLength": 1, "Unicode.Strip": 1, "Unicode.Substring": 3, "Unicode.ReplaceAll": 3}
 UTC_FORMAT_BYTES = {"FormatDate": 10, "FormatDatetime": 20, "FormatTimestamp": 27}
 TEXT_CONVERSIONS = frozenset({"ParseInteger", "FormatInteger", *ASCII_CASE, *UTC_FORMAT_BYTES})
 

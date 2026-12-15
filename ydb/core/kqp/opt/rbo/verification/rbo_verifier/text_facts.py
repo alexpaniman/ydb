@@ -113,6 +113,43 @@ def length_function(script: smt.Script, functions: dict[str, smt.Function]) -> s
     return functions["byte_length"]
 
 
+def codepoints(script: smt.Script, functions: dict[str, smt.Function], text: smt.Term, missing: smt.Term) -> smt.Term:
+    """Count Unicode scalar values. A present Utf8 value has one to four bytes per character."""
+    name = "Unicode.GetLength"
+    if name not in functions:
+        functions[name] = script.fresh_function(name, [smt.INT], smt.INT)
+    count = functions[name](text)
+    size = length_function(script, functions)(text)
+    # Every MiniKQL string has a ui32 byte length. A particular column's
+    # smaller storage cap need not hold on an unselected branch.
+    valid = smt.and_(smt.lt(size, smt.int_value(2**32)),
+                     smt.not_(smt.lt(count, smt.ZERO)), smt.not_(smt.lt(size, count)),
+                     smt.not_(smt.lt(smt.mul(count, smt.int_value(4)), size)),
+                     smt.eq(smt.eq(count, smt.ZERO), smt.eq(text, script.string_atom(""))))
+    script.assert_choice_invariant(smt.or_(missing, valid))
+    return count
+
+
+def unicode_slice(script: smt.Script, functions: dict[str, smt.Function], source: smt.Term, offset: smt.Term,
+                  length: smt.Term, missing: smt.Term) -> smt.Term:
+    """SubstrUTF8 skips twice. Adding offset and length in Uint64 would wrap."""
+    n = codepoints(script, functions, source, missing)
+    start = smt.ite(smt.lt(offset, n), offset, n)
+    remaining = smt.sub(n, start)
+    taken = smt.ite(smt.lt(length, remaining), length, remaining)
+    name = "Unicode.Substring"
+    if name not in functions:
+        functions[name] = script.fresh_function(name, [smt.INT] * 3, smt.INT)
+    part = functions[name](source, start, taken)
+    script.register_string_term(part)
+    size = length_function(script, functions)
+    valid = smt.and_(smt.eq(codepoints(script, functions, part, missing), taken),
+                     smt.not_(smt.lt(size(source), size(part))),
+                     smt.or_(smt.lt(taken, n), smt.eq(part, source)))
+    script.assert_choice_invariant(smt.or_(missing, valid))
+    return part
+
+
 def concat(script: smt.Script, functions: dict[str, smt.Function], left: smt.Term, right: smt.Term,
            unavailable: smt.Term) -> smt.Term:
     """Track byte length and cancellation for each successful concatenation."""
@@ -164,6 +201,9 @@ def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]
                 script.assert_global(smt.eq(functions[name](left), result))
         if "byte_length" in functions:
             script.assert_global(smt.eq(functions["byte_length"](left), smt.int_value(len(data))))
+        if "Unicode.GetLength" in functions:
+            count = len(data.decode("utf-8"))
+            script.assert_global(smt.eq(functions["Unicode.GetLength"](left), smt.int_value(count)))
         if "ValidateUtf8" in functions:
             # Every literal was validated by string_atom, even for String.
             script.assert_global(functions["ValidateUtf8"](left))

@@ -373,6 +373,17 @@ and back checks the destination range. The reverse order can drop a plus
 sign or leading zeros. The adapter also checks the strict block signatures
 of `String::AsciiToLower`, `String::AsciiToUpper` and `String::AsciiToTitle`.
 
+The [Unicode suite](../BENCHMARK_COVERAGE.md#unicode-and-string-predicates)
+includes the new RBO `OlapFilterPeephole` query. `Unicode::GetLength`
+and `Unicode::Substring` count code points. `Size` and the builtin
+`Substring` use bytes. The Unicode operations also include `Strip`,
+`ToLower`, `ToUpper`, `ToTitle` and non-growing `ReplaceAll` with a
+literal replacement. The eight `Unicode::Is*` character predicates in
+[contracts.py](contracts.py) have deterministic but otherwise abstract
+results. The `String::Contains`, `String::StartsWith` and `String::EndsWith`
+UDFs return false on a NULL first argument. See the [proof rules](../TRUSTED_CORE.md#unicode-text)
+for the byte bounds and the limits of the abstraction.
+
 Unary `+`, `-` and `Abs` preserve the input type and nullability.
 Integer negation wraps at the input width. Double negation flips the sign
 bit even for zero. In binary64 mode the adapter also accepts `Math::Abs`,

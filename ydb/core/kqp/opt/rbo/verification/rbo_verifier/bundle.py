@@ -23,6 +23,7 @@ from .ir import (
 from .relation import Database, MismatchBranch, RelationError, bundle_mismatch, check_bundle_choices, successful_family_reachable
 from .scalar import Encoder as ScalarEncoder
 from .stages import Router, StageError
+from .types import UNICODE_CASE
 from .verify import (
     BoundaryObserver,
     Problem,
@@ -115,7 +116,7 @@ def _common_error_kind(snapshot: Snapshot) -> str | None:
     # A native Concat can be certified by comparing equal length failures.
     # Dropping such a slot suffices for a proof, but an apparent mismatch
     # then needs replay because the common error may mask it.
-    if any(e.kind == "text_call" and e.fingerprint in {"Concat", "Unicode.ToUpper"} for e in snapshot_expressions(snapshot)):
+    if any(e.kind == "text_call" and e.fingerprint in {"Concat", *UNICODE_CASE} for e in snapshot_expressions(snapshot)):
         return "text_size"
     if snapshot.plan.subplans:
         return "modeled"

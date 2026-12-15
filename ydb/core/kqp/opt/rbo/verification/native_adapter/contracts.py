@@ -8,7 +8,9 @@ from dataclasses import dataclass
 import re
 
 from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
-from rbo_verifier.types import ASCII_CASE, DATE_TIME_BOUNDS, FROM_UNITS, INTEGER_TYPES, STRING_TYPES, TO_UNITS, UTC_START
+from rbo_verifier.types import (
+    ASCII_CASE, DATE_TIME_BOUNDS, FROM_UNITS, INTEGER_TYPES, STRING_TYPES, TO_UNITS, UNICODE_CASE, UNICODE_TEXT, UTC_START,
+)
 from .archive import keys, load_json_artifact, require
 from .scalars import Scalar, _just
 
@@ -36,6 +38,10 @@ REVIEWED = {
     "Digest.FarmHashFingerprint32": TotalUdf(("String",), "Uint32"),
     "Digest.FarmHashFingerprint64": TotalUdf(("String",), "Uint64"),
     "String.HexDecode": TotalUdf(("String?",), "String?", automap=False, blocks=True),
+    # TCheckAllChars in unicode_base_udf.h visits each code point of
+    # a well-formed Utf8 value. Its character tables are left abstract.
+    **{"Unicode.Is" + kind: TotalUdf(("Utf8",), "Bool", blocks=True)
+       for kind in ("Ascii", "Space", "Upper", "Lower", "Digit", "Alpha", "Alnum", "Hex")},
 }
 
 _TYPES = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool"}
@@ -62,7 +68,9 @@ BUILD_TIME = {
     "DateTime2." + ("Interval" if result == "Interval" else "") + "From" + unit.title(): kind
     for kind, (unit, _, result) in FROM_UNITS.items()
 }
-_SPECIAL = {*ASCII_CASE, "Math.Round", "Unicode.ToUpper", "DateTime2.Parse", "DateTime2.Split", *DOUBLE_FUNCTIONS,
+STRING_PREDICATES = {"String.Contains": "StringContains", "String.StartsWith": "StartsWith", "String.EndsWith": "EndsWith"}
+_SPECIAL = {*ASCII_CASE, *UNICODE_CASE, *UNICODE_TEXT, *STRING_PREDICATES,
+            "Math.Round", "DateTime2.Parse", "DateTime2.Split", *DOUBLE_FUNCTIONS,
             *CALENDAR_FIELDS, *MAKE_UTC, *CLOCK_FIELDS, *READ_UNITS, *BUILD_TIME,
             "DateTime2.MakeTzTimestamp", *START_PERIOD}
 
