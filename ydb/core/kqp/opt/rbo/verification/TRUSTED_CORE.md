@@ -229,7 +229,7 @@ a failing group unprobed, that candidate cannot establish a difference.
   and [byte facts](rbo_verifier/text_facts.py) below. Every actual execution on the decoded input
   admits such a ranking by the [string order argument](rbo_verifier/string_order.py).
   Other inputs can share this ranking, which can make confirmation harder.
-* For text calls, first try assigning the shortest literal or NULL to
+* For text calls, first try assigning one of the 16 shortest literals or NULL to
   string fields and parameters. If needed, try unrestricted inputs, then
   change a direct input comparison with a literal. This last search skips
   quantifiers and limits its graph walk to 16,384 nodes. All attempts share
@@ -257,6 +257,26 @@ Use those bytes for length, validity, prefix, suffix and containment tests.
 Fix a concatenated result only when its bytes also appear in the selected
 set. Skipping literals admits extra interpretations. A representative
 chosen to display a string rank supplies no such facts.
+
+Integer parsing shares three functions of the byte rank across all widths.
+They give a mathematical integer, validity in the union of supported ranges,
+and the presence of a leading minus. A successful cast also requires that
+the number fits the destination. Unsigned targets reject the minus even
+on zero. The literal parser accepts an optional sign and one or more
+ASCII digits. It strips leading zeros before checking for overflow.
+
+Formatting a present integer yields at most 20 bytes. On that rank the
+decoder must succeed, recover the original value and report a minus
+exactly for negative values. This left inverse proves round trips and
+injectivity. Only a canonical spelling can fix the formatted rank of a
+literal integer. For example, `+001` and `1` parse alike and only `1` is
+the result of formatting that number.
+
+ASCII case functions keep the input byte length. A selected literal fixes
+their output rank when the resulting bytes also occur in the selected set.
+Integer boundary strings and mixed case examples provide extra literal
+atoms for witness search. Inputs still range over the full order model.
+Every witness must survive the same independent replay.
 
 For each present, successful `Concat(x, y)`, the byte length is the sum
 of the operand lengths. Given the result and either operand, removing

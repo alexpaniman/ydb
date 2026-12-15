@@ -54,6 +54,10 @@ INTEGER_TYPES = frozenset(
 )
 
 STRING_TYPES = frozenset({"String", "Utf8"})
+# Both -2**63 and 2**64 - 1 take twenty decimal bytes including any sign.
+MAX_FORMATTED_INTEGER_BYTES = 20
+ASCII_CASE = ("String.AsciiToLower", "String.AsciiToUpper", "String.AsciiToTitle")
+TEXT_CONVERSIONS = frozenset({"ParseInteger", "FormatInteger", *ASCII_CASE})
 
 
 def sum_result_type(input_type: str) -> str | None:

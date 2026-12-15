@@ -4,9 +4,11 @@ An order rank between literals can stand for many different strings.
 Only terms created by Script.string_atom denote known bytes.
 """
 
+import re
 from typing import Mapping
 
 from . import smt
+from .types import ASCII_CASE, MAX_FORMATTED_INTEGER_BYTES
 
 
 # Binary tables cost at most 256 applications per function. Leaving out a
@@ -14,6 +16,69 @@ from . import smt
 _MAX_ATOMS = 16
 _MAX_CHARS = 1024
 _PREDICATES = {"StartsWith": bytes.startswith, "EndsWith": bytes.endswith, "StringContains": bytes.__contains__}
+
+
+def integer_literal(data: bytes) -> int | None:
+    """MiniKQL NumberFromString before the destination range and unsigned sign checks."""
+    if not re.fullmatch(rb"[+-]?[0-9]+", data):
+        return None
+    digits = data.lstrip(b"+-0")
+    if len(digits) > MAX_FORMATTED_INTEGER_BYTES:
+        return None
+    value = int(digits or b"0")
+    if data.startswith(b"-"):
+        value = -value
+    return value if -(2**63) <= value < 2**64 else None
+
+
+def ascii_case(name: str, data: bytes) -> bytes:
+    if name == "String.AsciiToLower":
+        return data.lower()
+    if name == "String.AsciiToUpper":
+        return data.upper()
+    assert name == "String.AsciiToTitle"
+    # TString::to_title uppercases only the first byte, then lowercases the rest.
+    return data[:1].upper() + data[1:].lower()
+
+
+def integer_parts(script: smt.Script, functions: dict[str, smt.Function],
+                  text: smt.Term) -> tuple[smt.Term, smt.Term, smt.Term]:
+    """A shared mathematical integer, parse success and the original minus sign.
+
+    All target widths can use the same decoder. The sign matters for -0,
+    which parses as signed zero but fails every unsigned conversion.
+    """
+    if "Integer:value" not in functions:
+        for field, sort in (("value", smt.INT), ("valid", smt.BOOL), ("minus", smt.BOOL)):
+            name = "Integer:" + field
+            functions[name] = script.fresh_function(name, [smt.INT], sort)
+    return (functions["Integer:value"](text), functions["Integer:valid"](text), functions["Integer:minus"](text))
+
+
+def format_integer(script: smt.Script, functions: dict[str, smt.Function], value: smt.Term,
+                   missing: smt.Term) -> smt.Term:
+    """Only assert a left inverse. Both +001 and 1 parse as the same integer."""
+    if "FormatInteger" not in functions:
+        functions["FormatInteger"] = script.fresh_function("FormatInteger", [smt.INT], smt.INT)
+    text = functions["FormatInteger"](value)
+    script.register_string_term(text)
+    decoded, valid, minus = integer_parts(script, functions, text)
+    facts = smt.and_(valid, smt.eq(decoded, value), smt.eq(minus, smt.lt(value, smt.ZERO)))
+    script.assert_choice_invariant(smt.or_(missing, facts))
+    return text
+
+
+def _integer_facts(script: smt.Script, functions: Mapping[str, smt.Function], data: bytes, term: smt.Term) -> None:
+    value = integer_literal(data)
+    valid = functions["Integer:valid"](term)
+    if value is None:
+        script.assert_global(smt.not_(valid))
+        return
+    script.assert_global(valid)
+    script.assert_global(smt.eq(functions["Integer:minus"](term), smt.bool_value(data.startswith(b"-"))))
+    script.assert_global(smt.eq(functions["Integer:value"](term), smt.int_value(value)))
+    if "FormatInteger" in functions and data == str(value).encode("ascii"):
+        script.assert_global(smt.eq(functions["FormatInteger"](smt.int_value(value)), term))
 
 
 def length_function(script: smt.Script, functions: dict[str, smt.Function]) -> smt.Function:
@@ -46,6 +111,16 @@ def concat(script: smt.Script, functions: dict[str, smt.Function], left: smt.Ter
 
 def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]) -> None:
     """Constrain deterministic functions on a small set of exact byte arguments."""
+    cases = [name for name in ASCII_CASE if name in functions]
+    # Provide concrete witness candidates even for plans without literals.
+    # Other byte values remain in the model as order representatives.
+    if "Integer:value" in functions:
+        # Distinguish signedness and every pair of integer widths.
+        for example in ("-1", "0", "1", "+001", "128", "256", "32768", "65536", "2147483648", "4294967296"):
+            script.string_atom(example)
+    if cases:
+        for example in ("aB", "ab", "AB", "Ab"):
+            script.string_atom(example)
     atoms = {}
     for text, term in script.literal_atoms():
         if len(text) <= _MAX_CHARS:
@@ -56,6 +131,11 @@ def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]
     predicates = [(functions[name], test) for name, test in _PREDICATES.items() if name in functions]
     concat = functions.get("Concat")
     for data, left in atoms.items():
+        if "Integer:value" in functions:
+            _integer_facts(script, functions, data, left)
+        for name in cases:
+            if (result := atoms.get(ascii_case(name, data))) is not None:
+                script.assert_global(smt.eq(functions[name](left), result))
         if "byte_length" in functions:
             script.assert_global(smt.eq(functions["byte_length"](left), smt.int_value(len(data))))
         if "ValidateUtf8" in functions:

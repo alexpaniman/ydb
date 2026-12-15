@@ -8,7 +8,7 @@ import struct
 
 from rbo_verifier import decimal
 from rbo_verifier.types import (
-    DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, bit_result, equality_comparison_compatible, integer_bounds,
+    DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, bit_result, equality_comparison_compatible, integer_bounds,
     integer_arithmetic_type, is_decimal_type, ordering_comparison_compatible, supports_scalar_extrema,
     supports_stable_pickle, temporal_arithmetic,
 )
@@ -318,6 +318,14 @@ def numeric_cast(callable_name, source, target):
         return source
     if name == source.type and nullable:
         return _just("Just", [source])
+    if callable_name in {"SafeCast", "ToString"} and source.type in INTEGER_TYPES and name in STRING_TYPES:
+        require(nullable == source.nullable, "integer formatting must preserve nullability")
+        return Scalar({"kind": "text_call", "name": "FormatInteger", "args": [source.expression],
+                       "type": name, "nullable": nullable}, *target)
+    if callable_name == "SafeCast" and source.type in STRING_TYPES and name in INTEGER_TYPES:
+        require(nullable, "integer parsing must allow NULL on invalid input")
+        return Scalar({"kind": "text_call", "name": "ParseInteger", "args": [source.expression],
+                       "type": name, "nullable": True}, *target)
     if callable_name == "SafeCast" and source.type == "String" and target == ("Utf8", True):
         # The archive decoder has already validated UTF-8 for text literals.
         if source.expression["kind"] == "literal":

@@ -1315,6 +1315,38 @@ bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
   --row-bounds 1 2 --solver "$solver"
 ```
 
+### Integer casts and ASCII case
+
+Run `python3 tools/regression_inputs.py "$inputs" --suite integer-text`
+and capture through `Logical rewrites II` in generic mode. These 89 extra
+queries cover signed and unsigned 8-, 16-, 32- and 64-bit conversions,
+both text carriers, round trips, NULL tests and the three ASCII case UDFs.
+
+| Standalone check in both directions | Proofs | Counterexamples | Unknown |
+|---|---:|---:|---:|
+| Logical bag congruence at 1, 2, 3, 10 and 10¹⁸ rows, per bound | 178 | 0 | 0 |
+| Explicit SMT at one and two rows, per bound | 178 | 0 | 0 |
+| Changed expressions or filters at two rows | 0 | 178 | 0 |
+
+The controls change the source column, cast width or ASCII operation.
+Both default and explicit checks found all 178 differences. KQP evaluated
+the original SQL expressions and predicates on all 356 witness rows.
+The output bags differed in all 178 comparisons. A separate KQP run over
+61 inputs matched all 3,294 scalar results, including malformed numbers,
+overflow, NULLs, non-ASCII text and signed zero.
+
+For example, inputs 05 and 25 filter on `CAST(s AS Int8) IS NULL` and
+`CAST(s AS Int16) IS NULL`. With `k = 1` and `s = "256"`, only the first
+query returns that row. To reproduce, set `captures` to this suite's
+capture directory and run
+
+```bash
+before="$captures/GeneratedIntText-05.sql/native-structure-0.json"
+after="$captures/GeneratedIntText-25.sql/native-structure-1.json"
+bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
+  --rows 2 --explicit-rows --solver "$solver"
+```
+
 ### Scalar extrema
 
 Run `python3 tools/regression_inputs.py "$inputs" --suite extrema`

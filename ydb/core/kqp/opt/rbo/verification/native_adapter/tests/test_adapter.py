@@ -1292,6 +1292,30 @@ class AdapterTest(unittest.TestCase):
                 if call == "Convert":
                     self.assertEqual(payload.value, smt.int_value((1 << width) - 1))
 
+    def test_integer_text_cast_signatures_are_checked_again_in_the_ir(self):
+        from native_adapter.scalars import Scalar, numeric_cast
+        from rbo_verifier.ir import Column, SnapshotError, _infer_expr, _parse_expr
+
+        for nullable in (False, True):
+            for kind in ("String", "Utf8"):
+                for src, dst in (("Uint64", kind), (kind, "Int8")):
+                    arg = Scalar({"kind": "column", "column": "x"}, src, nullable)
+                    columns = {"x": Column("x", src, nullable)}
+                    optional = nullable or src == kind
+                    result = numeric_cast("SafeCast", arg, (dst, optional))
+                    expr = _parse_expr(result.expression, "cast")
+                    inferred = _infer_expr(expr, columns, "cast")
+                    self.assertEqual((inferred.name, inferred.nullable), (dst, optional))
+                    for changes in ({"type": "Double"}, {"nullable": not optional}, {"args": []}):
+                        with self.assertRaises(SnapshotError):
+                            _infer_expr(_parse_expr({**result.expression, **changes}, "cast"), columns, "cast")
+                    with self.assertRaises(AdapterError):
+                        numeric_cast("SafeCast", arg, (dst, not optional))
+                    with self.assertRaises(AdapterError):
+                        numeric_cast("Convert", arg, (dst, optional))
+                    if dst == "String":
+                        self.assertEqual(numeric_cast("ToString", arg, (dst, optional)), result)
+
     def test_native_sign_operations_preserve_width_and_decimal_special_values(self):
         from native_adapter.scalars import Scalar
         from rbo_verifier import decimal, smt

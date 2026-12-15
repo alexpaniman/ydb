@@ -112,8 +112,8 @@ def _text_call(name, *args, kind="Utf8", nullable=False):
 
 @unittest.skipUnless(SOLVER, "requires Z3")
 class TextFunctionTest(unittest.TestCase):
-    def compare(self, left, right, *, gate=None):
-        table = Table("T", (Column("x", "Utf8", False), Column("y", "Utf8", True), Column("z", "Utf8", True)), ())
+    def compare(self, left, right, *, gate=None, x_type="Utf8"):
+        table = Table("T", (Column("x", x_type, False), Column("y", "Utf8", True), Column("z", "Utf8", True)), ())
         scan = Scan("s", "T", tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None, storage="column")
         source = (scan,) if gate is None else (scan, Filter("f", "s", gate))
 
@@ -124,6 +124,77 @@ class TextFunctionTest(unittest.TestCase):
         a, b = plan(left), plan(right)
         p = build_transformation_pair_problem(a, b, 1, 5000, observation_snapshot=a, explicit_rows=True)
         return solve(p, SOLVER, 1, 5000)
+
+    def test_integer_round_trip_requires_destination_range(self):
+        x = Expr("column", column="x")
+        for source in ("Int64", "Uint64"):
+            for kind in ("String", "Utf8"):
+                formatted = _text_call("FormatInteger", x, kind=kind)
+                for target in ("Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32"):
+                    parsed = _text_call("ParseInteger", formatted, kind=target, nullable=True)
+                    cast = Expr("cast_integral", (x,), result_type=target, nullable=True)
+                    self.assertEqual(self.compare(parsed, cast, x_type=source).status, "VERIFIED_BOUNDED")
+                present = Expr("exists", (_text_call("ParseInteger", formatted, kind=source, nullable=True),))
+                self.assertEqual(self.compare(present, _literal(True, "Bool"), x_type=source).status, "VERIFIED_BOUNDED")
+                narrowed = _text_call("ParseInteger", formatted, kind="Uint32", nullable=True)
+                fits = Expr("exists", (narrowed,))
+                self.assertEqual(self.compare(fits, _literal(True, "Bool"), x_type=source).status, "COUNTEREXAMPLE")
+
+    def test_parser_width_change_has_a_concrete_overflow_witness(self):
+        x = Expr("column", column="x")
+
+        def accepted(kind):
+            return Expr("exists", (_text_call("ParseInteger", x, kind=kind, nullable=True),))
+
+        for width, wider in ((8, 16), (16, 32), (32, 64)):
+            result = self.compare(accepted(f"Uint{width}"), accepted(f"Uint{wider}"))
+            self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "function_independent"))
+            value = int(result.witness["T"][0]["x"])
+            self.assertTrue(2**width <= value < 2**wider)
+
+    def test_integer_parser_rejects_bad_bytes_and_overflow(self):
+        for text, kind, expected in (
+            ("-0", "Int8", 0), ("-0", "Uint8", None), ("+000255", "Uint8", 255), ("256", "Uint8", None),
+            ("-128", "Int8", -128), ("-129", "Int8", None), ("0" * 1000 + "1", "Int8", 1),
+            (" 2", "Uint32", None), ("2\n", "Int32", None), ("+", "Uint32", None), ("１", "Int32", None),
+            ("2\x00", "Uint64", None), ("0x2", "Int32", None), ("", "Int64", None), ("9" * 80, "Int64", None),
+            (str(2**64 - 1), "Uint64", 2**64 - 1), (str(2**64), "Uint64", None),
+            (str(-(2**63)), "Int64", -(2**63)), (str(-(2**63) - 1), "Int64", None),
+        ):
+            with self.subTest(text=text, kind=kind):
+                parsed = _text_call("ParseInteger", _literal(text), kind=kind, nullable=True)
+                if expected is None:
+                    check = Expr("not", (Expr("exists", (parsed,)),))
+                else:
+                    check = Expr("eq", (parsed, _literal(expected, kind)), null_safe=True)
+                self.assertEqual(self.compare(check, _literal(True, "Bool")).status, "VERIFIED_BOUNDED")
+
+    def test_parsing_and_reformatting_need_not_preserve_spelling(self):
+        text = _literal("+001")
+        parsed = _text_call("ParseInteger", text, kind="Int64", nullable=True)
+        canonical = _text_call("FormatInteger", parsed, nullable=True)
+        for spelling, expected in (("1", "VERIFIED_BOUNDED"), ("+001", "COUNTEREXAMPLE")):
+            match = Expr("eq", (canonical, _literal(spelling)), null_safe=True)
+            self.assertEqual(self.compare(match, _literal(True, "Bool")).status, expected)
+        y = Expr("column", column="y")
+        parsed = _text_call("ParseInteger", y, kind="Int64", nullable=True)
+        present = Expr("exists", (_text_call("FormatInteger", parsed, nullable=True),))
+        self.assertEqual(self.compare(present, Expr("exists", (parsed,))).status, "VERIFIED_BOUNDED")
+
+    def test_ascii_case_preserves_length_but_operations_differ(self):
+        x = Expr("column", column="x")
+        lower = _text_call("String.AsciiToLower", x, kind="String")
+        title = _text_call("String.AsciiToTitle", x, kind="String")
+
+        def size(term):
+            return _text_call("Size", term, kind="Uint32")
+
+        self.assertEqual(self.compare(size(lower), size(x), x_type="String").status, "VERIFIED_BOUNDED")
+        result = self.compare(lower, title, x_type="String")
+        self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "function_independent"))
+        raw = _literal("a\x00B ÄZ", "String")
+        title = _text_call("String.AsciiToTitle", raw, kind="String")
+        self.assertEqual(self.compare(title, _literal("A\x00b Äz", "String")).status, "VERIFIED_BOUNDED")
 
     def test_literal_facts_use_actual_bytes(self):
         full = _literal("東京\x00é")

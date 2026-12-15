@@ -5,7 +5,7 @@ from datetime import date, timedelta
 import re
 
 from rbo_verifier.ir import DOUBLE_TESTS, NATIVE_UDF_FINGERPRINT_PREFIX
-from rbo_verifier.types import MAX_DATE, MICROS_PER_UNIT
+from rbo_verifier.types import ASCII_CASE, MAX_DATE, MICROS_PER_UNIT
 from .archive import require, unhex
 from .contracts import DOUBLE_FUNCTIONS, REVIEWED, total_call
 from .scalars import Scalar, DEFAULT_SCALAR_HANDLERS
@@ -246,13 +246,14 @@ class UdfCalls:
                         text = Scalar({"kind": "literal", "type": "String", "value": decoded}, "String", False)
                         return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [text])
             return total_call(name, values, contract.result)
-        if name == "Unicode.ToUpper":
-            src, = self.application(node_id, name, ("Utf8",), "Utf8", blocks=True)
+        if name == "Unicode.ToUpper" or name in ASCII_CASE:
+            carrier = "Utf8" if name == "Unicode.ToUpper" else "String"
+            src, = self.application(node_id, name, (carrier,), carrier, blocks=True)
             arg = operand(src)
-            if arg.expression["kind"] == "literal" and arg.expression["value"].isascii():
+            if name == "Unicode.ToUpper" and arg.expression["kind"] == "literal" and arg.expression["value"].isascii():
                 return Scalar({**arg.expression, "value": arg.expression["value"].upper()}, "Utf8", False)
             return Scalar({"kind": "text_call", "name": name, "args": [arg.expression],
-                           "type": "Utf8", "nullable": False}, "Utf8", False)
+                           "type": carrier, "nullable": False}, carrier, False)
         if name == "DateTime2.IntervalFromDays":
             src, = self.application(node_id, name, ("Int32",), "Interval?", blocks=True)
             arg = operand(src)

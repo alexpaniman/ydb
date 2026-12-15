@@ -15,6 +15,7 @@ from typing import Any, Iterator, Mapping, Sequence, TypeAlias
 
 from . import decimal
 from .types import (
+    ASCII_CASE,
     BIT_BINARY,
     BIT_OPERATIONS,
     BOOL,
@@ -24,6 +25,8 @@ from .types import (
     INTEGER_TYPES,
     OPAQUE_INPUT_TYPES,
     SCALAR_EXTREMA,
+    STRING_TYPES,
+    TEXT_CONVERSIONS,
     VOID,
     bit_result,
     equality_comparison_compatible,
@@ -1297,7 +1300,9 @@ def _parse_expr(
     if kind == "text_call":
         _keys(obj, {"kind", "name", "type", "nullable", "args"}, path)
         name = _string(obj["name"], f"{path}.name")
-        arities = {"Size": 1, "Like": 2, "ValidateUtf8": 1, "Unicode.ToUpper": 1, "Concat": 2, "Substring": 3, "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1}
+        arities = {"Size": 1, "Like": 2, "ValidateUtf8": 1, "Unicode.ToUpper": 1, "Concat": 2, "Substring": 3,
+                   "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1,
+                   **dict.fromkeys(TEXT_CONVERSIONS, 1)}
         if name not in arities:
             _fail(path, "unknown text operation")
         args = _array(obj["args"], f"{path}.args")
@@ -2210,9 +2215,18 @@ def _infer_expr(
             if args[0].name != "String":
                 _fail(path, "UTF-8 validation needs a byte String")
             expected = ValueType("Utf8", True)
-        elif expr.fingerprint == "Unicode.ToUpper":
-            if args[0].name != "Utf8":
-                _fail(path, "Unicode.ToUpper needs a Utf8 value")
+        elif expr.fingerprint == "ParseInteger":
+            if args[0].name not in STRING_TYPES or expr.result_type not in INTEGER_TYPES:
+                _fail(path, "integer parsing requires String or Utf8 and an integer target")
+            expected = ValueType(expr.result_type, True)
+        elif expr.fingerprint == "FormatInteger":
+            if args[0].name not in INTEGER_TYPES or expr.result_type not in STRING_TYPES:
+                _fail(path, "integer formatting requires an integer and a String or Utf8 target")
+            expected = ValueType(expr.result_type, args[0].nullable)
+        elif expr.fingerprint == "Unicode.ToUpper" or expr.fingerprint in ASCII_CASE:
+            carrier = "Utf8" if expr.fingerprint == "Unicode.ToUpper" else "String"
+            if args[0].name != carrier:
+                _fail(path, f"{expr.fingerprint} needs a {carrier} value")
             expected = args[0]
         elif expr.fingerprint == "Concat":
             if any(a.name not in {"Utf8", "String"} for a in args):
@@ -4245,7 +4259,7 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs
             term.kind in {"add", "sub", "mul", "div", "rem", "cast_integral", "widen_integral", "wrap_integral"}
             and term.result_type in INTEGER_TYPES
         ) and not (
-            term.kind == "text_call" and term.fingerprint in {"ParseDate", "ParseTimestamp"}
+            term.kind == "text_call" and term.fingerprint in {"ParseDate", "ParseTimestamp", *TEXT_CONVERSIONS}
         ) and not (
             decimal_arithmetic and term.kind in {"add", "sub", "mul", "div", "rem"} and decimal.is_type(term.result_type)
         ) and not (
