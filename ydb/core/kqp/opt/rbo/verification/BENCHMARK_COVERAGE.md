@@ -3401,6 +3401,36 @@ on all three fields and 432 gave the higher value on all three.
 These counts describe the enumerated trees. They give no probabilities
 or evidence that a specific executable plan admits each tree.
 
+### Logical Double SUM and extrema
+
+Generate `double-reductions` with [the input generator](tools/regression_inputs.py)
+and capture through `Logical rewrites II` in generic mode. The 96 SQL inputs
+combine required and optional Doubles, global and keyed groups, and
+filtered and unfiltered scans. They apply SUM, MIN or MAX to a stored
+column, an addition or an IF that can return NULL. Mixed groups compute
+all three together with AVG and COUNT.
+
+All 192 directed comparisons proved by projection congruence at 2, 3 and
+10¹⁸ rows per table. All 192 also proved in the explicit row model with
+one row. The [row tests](ut/test_double_reduction.py) cover payload ties,
+the operand order of floating SUM and changes to the chosen aggregate.
+
+For a separate control, replace SUM with MIN or MIN with MAX, over
+nullable and required columns, in global and keyed groups. In another
+control, change the input of SUM or MAX from `v` to `v + 1.0`.
+The 24 directed comparisons proved 16 single-row identities and found
+eight single-row differences. At two and three rows all 24 produced
+counterexamples. The active arguments in all 56 witnesses were drawn
+from 1, 2 and 4. We checked the resulting groups and arithmetic
+independently on the decoded inputs.
+
+With new RBO enabled and optimizer fallback disabled, a separate local
+execution checked fourteen groups and an empty input. Both orders of
+1 and NaN produced minimum 1 and maximum NaN. Swapping the signs of two
+zero inputs could change the returned sign of both extrema. The
+[model](TRUSTED_CORE.md#logical-sum-min-and-max-of-double) allows either
+tied payload. Floating DISTINCT still requires a grouping rule.
+
 ### Logical averages of stored and computed Doubles
 
 Generate `double-averages` and capture through `Logical rewrites II` in

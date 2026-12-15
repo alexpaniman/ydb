@@ -752,6 +752,10 @@ class Lowerer:
                         f"unreviewed aggregate function {trait['function']!r}")
                 output_type, nullable = schema[output]
                 semantic_trait = {**trait, "type": output_type, "nullable": nullable}
+                if trait["function"] in {"sum", "min", "max"} and output_type == "Double":
+                    require(self.execution is None and phase == "Undefined" and not fields["distinct_all"]
+                            and not trait["unwrap"] and not trait["distinct"], "expected ordinary logical Double reduction")
+                    self.uses_binary64 = True
                 if trait["function"] in {"avg", "variance_1_1"}:
                     source = sources[0].get(trait["input"])
                     final_source = self.avg_sources.get((node["id"], output))

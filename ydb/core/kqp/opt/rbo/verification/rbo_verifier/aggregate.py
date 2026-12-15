@@ -118,12 +118,39 @@ def count(guards: tuple[smt.Term, ...]) -> Value:
     return Value("Uint64", smt.FALSE, smt.add(*(smt.ite(guard, smt.ONE, smt.ZERO) for guard in guards)))
 
 
-def binary64_average_value(
+def binary64_extremum(
+    trait: AggregateTrait,
+    values: tuple[Value, ...],
+    guards: tuple[smt.Term, ...],
+    preferred: smt.Term,
+) -> Value:
+    """Keep any payload in the extreme peer class, including signed zeros and NaNs.
+
+    Compute a default representative and prefer the chosen slot when tied.
+    A later strict improvement always wins. The selector may point at a
+    missing, NULL or non-extreme slot without changing the result class.
+    """
+    seen, best = smt.FALSE, smt.ZERO
+    for index, (guard, value) in enumerate(zip(guards, values, strict=True)):
+        if guard == smt.FALSE:
+            continue
+        x, y = floating.Binary64(value.value), floating.Binary64(best)
+        smaller, larger = floating.aggregate_less(x, y), floating.aggregate_less(y, x)
+        better, worse = (smaller, larger) if trait.function == "min" else (larger, smaller)
+        chosen = smt.and_(smt.eq(preferred, smt.int_value(index)), smt.not_(worse))
+        take = smt.and_(guard, smt.or_(smt.not_(seen), better, chosen))
+        best = smt.ite(take, value.value, best)
+        seen = smt.or_(seen, guard)
+    return Value("Double", smt.not_(seen) if trait.output_nullable else smt.FALSE, best)
+
+
+def binary64_total(
     trait: AggregateTrait,
     values: tuple[Value, ...],
     guards: tuple[smt.Term, ...],
     kernel: floating.Kernel,
     merges: tuple[smt.Term, ...],
+    reverse: tuple[smt.Term, ...] = (),
 ) -> Value:
     """Reduce adjacent partial sums in the chosen order, skipping absent leaves.
 
@@ -132,37 +159,44 @@ def binary64_average_value(
     so a first contribution retains its bits, including negative zero.
     """
     if len(merges) != max(0, len(values) - 2) or len(values) != len(guards):
-        raise AssertionError("Double avg requires one complete merge schedule")
-    if any(v.type != "Double" or v.binary64_state is not None or v.average_metadata is not None for v in values):
-        raise RelationError("Double avg requires raw Double inputs")
+        raise AssertionError("Double total requires one complete merge schedule")
+    if len(reverse) != (max(0, len(values) - 1) if trait.function == "sum" else 0):
+        raise AssertionError("Double SUM needs an operand order at every merge")
     if not values:
         return Value("Double", smt.TRUE, smt.ZERO)
 
     def select(condition, left, right):
         return tuple(smt.ite(condition, a, b) for a, b in zip(left, right))
 
-    def combine(left, right):
+    def combine(left, right, step):
         a, x = left
         b, y = right
-        total = kernel.add(floating.Binary64(x), floating.Binary64(y)).bits
+        # YQL simple_traits_factory_map updates SUM with (input, state).
+        # The RBO sum builder uses (state, input). Allow both orientations
+        # without assuming that addition commutes for every NaN payload.
+        lhs, rhs = select(reverse[step], (y, x), (x, y)) if reverse else (x, y)
+        total = kernel.add(floating.Binary64(lhs), floating.Binary64(rhs)).bits
         return smt.or_(a, b), smt.ite(a, smt.ite(b, total, x), y)
 
     # As in the Welford fold, no quantified domain assertion is needed for
     # the output of a permutation of already admitted Double payloads.
     states = [(guard, value.value) for guard, value in zip(guards, values)]
-    for choice in merges:
+    for step, choice in enumerate(merges):
         # Before the pair keep the left slot. After it shift the right
         # slot down by one. Only the chosen index combines both slots.
         reduced = []
         for i, (left, right) in enumerate(zip(states, states[1:])):
             index = smt.int_value(i)
             other = select(smt.lt(index, choice), left, right)
-            reduced.append(select(smt.eq(choice, index), combine(left, right), other))
+            reduced.append(select(smt.eq(choice, index), combine(left, right, step), other))
         states = reduced
-    seen, bits = states[0] if len(states) == 1 else combine(*states)
+    seen, bits = states[0] if len(states) == 1 else combine(*states, len(merges))
+    missing = smt.not_(seen) if trait.output_nullable else smt.FALSE
+    if trait.function == "sum":
+        return Value("Double", missing, bits)
     denominator = kernel.from_integer(count(guards).value, "Uint64")
     mean = kernel.div(floating.Binary64(bits), denominator)
-    return Value("Double", smt.not_(seen) if trait.output_nullable else smt.FALSE, mean.bits)
+    return Value("Double", missing, mean.bits)
 
 
 def reduce(
@@ -176,6 +210,8 @@ def reduce(
 ) -> Value:
     """Reduce one selected group; phase describes physical AVG state lanes."""
 
+    if trait.binary64_reduction:
+        raise RelationError("Double reduction requires its floating schedule")
     if trait.function == "count":
         return count(guards)
     if trait.function in {"max", "min"}:
@@ -221,8 +257,6 @@ def reduce(
         assert trait.state is not None
         if trait.state.kind == "integral_double_v1":
             return integral_average_value(trait, phase, values, guards, integral_average)
-        if trait.state.kind != "decimal":
-            raise RelationError("Double avg needs a shared floating visitation and merge schedule")
         return decimal_average_value(trait, phase, values, guards)
     raise AssertionError(f"unsupported aggregate function {trait.function!r}")
 

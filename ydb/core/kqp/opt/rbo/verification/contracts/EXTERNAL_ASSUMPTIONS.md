@@ -19,6 +19,12 @@ Each subsequent binary addition rounds to Double. Finalization divides
 by the count converted to Double. There is no assumption of associativity,
 commutativity, or a particular NaN payload.
 
+For [logical Double SUM, MIN and MAX](../TRUSTED_CORE.md#logical-sum-min-and-max-of-double),
+SUM uses that same tree with either operand order allowed at each
+addition. Both extrema return a present input from the extreme class in
+MiniKQL aggregate order. NaNs sort last and the signs of zero compare
+equal. Within a class the row check admits every input payload.
+
 The row obligation requires **every enabled left/right schedule pair to agree**
 (and both execution languages to be nonempty). Thus UNSAT proves the bounded
 claim provided the runtime primitives instantiate the shared functions. SAT

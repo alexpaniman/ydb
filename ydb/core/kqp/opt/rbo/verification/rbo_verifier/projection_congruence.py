@@ -444,6 +444,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
                 # therefore produces the same bits at both output aliases.
                 reusable = (node.phase == "undefined" and not node.distinct_all and not trait.distinct
                             and not trait.unwrap and argument not in partial
+                            and not (trait.binary64_reduction and trait.function in {"min", "max"})
                             and trait.function in {"count", "min", "max", "sum", "avg", "stddev_samp"})
                 index = reductions.get(descriptor) if reusable else None
                 if index is None:

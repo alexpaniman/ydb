@@ -180,6 +180,15 @@ class _DelayedCrossPlan:
 
 
 @dataclass(frozen=True, slots=True)
+class _FloatingSchedule:
+    """Total reductions share a tree. Each extremum may return any tied payload."""
+
+    merges: tuple[smt.Term, ...]
+    reverse_sum: tuple[smt.Term, ...]
+    choose_peer: Callable[[], smt.Term]
+
+
+@dataclass(frozen=True, slots=True)
 class BoundedChoice:
     """One globally inspectable, locally quantified relational choice."""
 
@@ -1044,7 +1053,7 @@ class Evaluator:
             return family
 
         if isinstance(node, Aggregate):
-            if any(trait.function == "stddev_samp" or trait.binary64_average for trait in node.aggregates):
+            if any(trait.function == "stddev_samp" or trait.binary64_reduction for trait in node.aggregates):
                 return self._floating_aggregate_family(node, self._input(node.id, 0, node.input))
             source = self._input(node.id, 0, node.input)
             if any(trait.function == "some" for trait in node.aggregates):
@@ -1373,24 +1382,32 @@ class Evaluator:
             self.scalar.integral_integer_average,
         )
 
-    def _average_outcome(self, node: Aggregate, outcome: Outcome) -> Outcome:
+    def _double_outcome(self, node: Aggregate, outcome: Outcome) -> Outcome:
         """One shared reduction tree over the visited rows, before masking by group and NULLs."""
         size = len(outcome.relation.rows)
-        lanes = sum(t.binary64_average for t in node.aggregates)
+        totals = [t for t in node.aggregates if t.binary64_reduction and t.function in {"sum", "avg"}]
         groups = size if node.keys else 1
-        _require_relation_row_pairs(groups * lanes * _unordered_row_pairs(size), "Double avg merge tree")
+        _require_relation_row_pairs(groups * len(totals) * _unordered_row_pairs(size), "Double reduction tree")
         script = self.scalar.script
-        choices = tuple(BoundedChoice(
-            script.fresh_constant(f"{self.choice_scope}:avg:{node.id}:{n}", smt.INT), n - 1, smt.ZERO,
-        ) for n in range(size, 2, -1))
+        choices = []
+
+        def choose(kind, bound):
+            if bound <= 1:
+                return smt.ZERO
+            term = script.fresh_constant(f"{self.choice_scope}:{kind}:{node.id}:{len(choices)}", smt.INT)
+            choices.append(BoundedChoice(term, bound, smt.ZERO))
+            return term
+
+        merges = tuple(choose("merge", n - 1) for n in range(size, 2, -1)) if totals else ()
+        reverse = ()
+        if any(t.function == "sum" for t in totals):
+            reverse = tuple(smt.eq(choose("reverse_sum", 2), smt.ONE) for _ in range(size - 1))
+        schedule = _FloatingSchedule(merges, reverse, lambda: choose("peer", size))
+        result = self._aggregate(node, outcome.relation, schedule)
         script.register_quantified_choices((c.term, c.bound) for c in choices)
         # The outcome audit adds each registered range exactly once, as
         # for the preceding visitation ranks.
-        return replace(
-            outcome,
-            relation=self._aggregate(node, outcome.relation, tuple(c.term for c in choices)),
-            choices=_merge_choices(outcome.choices, choices),
-        )
+        return replace(outcome, relation=result, choices=_merge_choices(outcome.choices, tuple(choices)))
 
     def _floating_aggregate_family(self, node: Aggregate, source: RelationFamily) -> RelationFamily:
         """Share one visitation and global flush epoch across all traits.
@@ -1404,10 +1421,10 @@ class Evaluator:
         if self.scalar.binary64 is None:
             raise RelationError("floating reductions require explicit binary64 problem semantics")
         source = visitation_family(source, self.scalar.script, f"{self.choice_scope}:visit:{node.id}")
-        if any(t.binary64_average for t in node.aggregates):
+        if any(t.binary64_reduction for t in node.aggregates):
             if node.phase != "undefined":
-                raise RelationError("Double avg requires one logical group operation")
-            return RelationFamily(tuple(self._average_outcome(node, outcome) for outcome in source.outcomes))
+                raise RelationError("Double reduction requires one logical group operation")
+            return RelationFamily(tuple(self._double_outcome(node, outcome) for outcome in source.outcomes))
         if node.phase != "intermediate":
             return map_family(source, lambda relation: self._aggregate(node, relation))
         epoch_name = "$binary64_flush_epoch"
@@ -1440,7 +1457,7 @@ class Evaluator:
             ))
         return RelationFamily(tuple(outcomes))
 
-    def _aggregate(self, node: Aggregate, source: Relation, merges: tuple[smt.Term, ...] = ()) -> Relation:
+    def _aggregate(self, node: Aggregate, source: Relation, schedule: _FloatingSchedule | None = None) -> Relation:
         modeled_functions = (
             {"distinct"}
             if node.distinct_all
@@ -1468,7 +1485,7 @@ class Evaluator:
             rows.append(
                 Row(
                     present,
-                    self._aggregate_values(node, source, matches, None, merges=merges),
+                    self._aggregate_values(node, source, matches, None, schedule=schedule),
                     Occurrence("aggregate", node.id),
                     (
                         _common_partition_facts(source.rows)
@@ -1478,7 +1495,7 @@ class Evaluator:
                 )
             )
         else:
-            rows.extend(self._grouped_aggregate_rows(node, source, merges))
+            rows.extend(self._grouped_aggregate_rows(node, source, schedule))
         return Relation(
             self._columns(node.id),
             tuple(rows),
@@ -1512,7 +1529,7 @@ class Evaluator:
         self,
         node: Aggregate,
         source: Relation,
-        merges: tuple[smt.Term, ...] = (),
+        schedule: _FloatingSchedule | None = None,
     ) -> tuple[Row, ...]:
         row_count = len(source.rows)
         directional_pair_count = row_count * row_count
@@ -1546,7 +1563,7 @@ class Evaluator:
                 class_comparisons,
                 "grouped aggregate class comparison",
             )
-            return self._shared_grouped_aggregate_rows(node, source, classes, merges)
+            return self._shared_grouped_aggregate_rows(node, source, classes, schedule)
 
         if directional_pair_count <= MAX_RELATION_ROW_PAIRS:
             _require_relation_row_pairs(
@@ -1567,7 +1584,7 @@ class Evaluator:
                             candidate.present,
                             smt.not_(smt.or_(*earlier)),
                         ),
-                        self._aggregate_values(node, source, matches, candidate, distinct_members, merges),
+                        self._aggregate_values(node, source, matches, candidate, distinct_members, schedule),
                         _derived_occurrence(
                             "aggregate",
                             node.id,
@@ -1586,7 +1603,7 @@ class Evaluator:
             node,
             source,
             tuple((index,) for index in range(row_count)),
-            merges,
+            schedule,
         )
 
     def _shared_grouped_aggregate_rows(
@@ -1594,7 +1611,7 @@ class Evaluator:
         node: Aggregate,
         source: Relation,
         classes: tuple[tuple[int, ...], ...],
-        merges: tuple[smt.Term, ...] = (),
+        schedule: _FloatingSchedule | None = None,
     ) -> tuple[Row, ...]:
         representatives = tuple(
             source.rows[members[0]]
@@ -1662,7 +1679,7 @@ class Evaluator:
                         class_presence[class_index],
                         smt.not_(smt.or_(*earlier)),
                     ),
-                    self._aggregate_values(node, source, matches, candidate, distinct_members, merges),
+                    self._aggregate_values(node, source, matches, candidate, distinct_members, schedule),
                     (
                         _derived_occurrence(
                             "aggregate",
@@ -1684,7 +1701,7 @@ class Evaluator:
         matches: tuple[smt.Term, ...],
         candidate: Row | None,
         distinct_members: dict[str, tuple[smt.Term, ...]] | None = None,
-        merges: tuple[smt.Term, ...] = (),
+        schedule: _FloatingSchedule | None = None,
     ) -> dict[str, Value]:
         if node.distinct_all:
             if candidate is None:
@@ -1702,7 +1719,8 @@ class Evaluator:
         # additions. Reuse their entire fold across output aliases.
         floating_values: dict[AggregateTrait, Value] = {}
         for trait in node.aggregates:
-            ordered = trait.function == "stddev_samp" or trait.binary64_average
+            ordered = (trait.function == "stddev_samp" or
+                       trait.binary64_reduction and trait.function in {"sum", "avg"})
             signature = replace(trait, output="") if ordered else None
             if signature is not None and signature in floating_values:
                 values[trait.output] = floating_values[signature]
@@ -1713,7 +1731,7 @@ class Evaluator:
                 guards = tuple(smt.and_(match, first) for match, first in zip(matches, distinct_members[trait.input]))
             else:
                 guards = None
-            values[trait.output] = self._aggregate_value(node, trait, source, matches, guards, merges)
+            values[trait.output] = self._aggregate_value(node, trait, source, matches, guards, schedule)
             if signature is not None:
                 floating_values[signature] = values[trait.output]
         return values
@@ -1725,7 +1743,7 @@ class Evaluator:
         source: Relation,
         matches: tuple[smt.Term, ...],
         non_null: tuple[smt.Term, ...] | None = None,
-        merges: tuple[smt.Term, ...] = (),
+        schedule: _FloatingSchedule | None = None,
     ) -> Value:
         values = tuple(row.values[trait.input] for row in source.rows)
         if non_null is None:
@@ -1734,12 +1752,18 @@ class Evaluator:
             non_null = aggregate_kernel.non_null_membership(
                 values, matches, distinct=trait.distinct, equal=self.scalar.aggregate_equal,
             )
-        if trait.function == "stddev_samp" or trait.binary64_average:
+        if trait.function == "stddev_samp" or trait.binary64_reduction:
             if self.scalar.binary64 is None:
                 raise RelationError("floating reductions require explicit binary64 problem semantics")
-            if trait.binary64_average:
-                return aggregate_kernel.binary64_average_value(trait, values, non_null, self.scalar.binary64, merges)
-            return aggregate_kernel.variance_value(trait, node.phase, values, non_null, self.scalar.binary64)
+            if trait.function == "stddev_samp":
+                return aggregate_kernel.variance_value(trait, node.phase, values, non_null, self.scalar.binary64)
+            if schedule is None or any(v.type != "Double" or v.binary64_state is not None
+                                       or v.average_metadata is not None for v in values):
+                raise RelationError("Double reduction requires scheduled raw Double inputs")
+            if trait.function in {"min", "max"}:
+                return aggregate_kernel.binary64_extremum(trait, values, non_null, schedule.choose_peer())
+            reverse = schedule.reverse_sum if trait.function == "sum" else ()
+            return aggregate_kernel.binary64_total(trait, values, non_null, self.scalar.binary64, schedule.merges, reverse)
         if trait.function == "some":
             # YQL some_traits_factory_raw reduces with Coalesce(state, item).
             # Select the first non-null member, including the all-null/empty case.
