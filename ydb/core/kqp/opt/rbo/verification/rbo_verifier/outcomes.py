@@ -116,15 +116,18 @@ class FamilyMismatch:
 
 
 def _unrestricted_permutation(outcome: Outcome) -> bool:
-    """Prove nonemptiness only for the complete guard of a free permutation."""
+    """Prove existence for a free permutation and independent bounded choices."""
     guard, choices = outcome.enabled, outcome.choices
-    n = len(choices)
-    if (n < 3 or guard.operation != "and" or len(guard.arguments) != 2 * n + 1
-            or guard.arguments[0].operation != "distinct" or any(c.bound != n for c in choices)):
+    if (len(choices) < 3 or guard.operation != "and" or len(guard.arguments) != 2 * len(choices) + 1
+            or guard.arguments[0].operation != "distinct"):
         return False
-    ranks = tuple(c.term for c in choices)
-    # Assigning rank i to slot i witnesses this exact predicate. Even one
-    # additional guard (e.g. producer order) needs the general check.
+    n = len(guard.arguments[0].arguments)
+    if (not 3 <= n <= len(choices) or any(c.bound != n for c in choices[:n])
+            or len({c.term for c in choices}) != len(choices)):
+        return False
+    ranks = tuple(c.term for c in choices[:n])
+    # Give rank i to slot i and zero to all remaining choices (e.g. AVG
+    # merge positions). Any other guard still needs the general check.
     return guard == smt.and_(smt.distinct(*ranks), *(p for c in choices for p in c.range_constraints()))
 
 

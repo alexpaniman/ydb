@@ -432,6 +432,26 @@ class LogicalSumTest(unittest.TestCase):
 
 
 class AdapterTest(unittest.TestCase):
+    def test_logical_average_of_stored_double_preserves_the_payload_input(self):
+        for nullable in (False, True):
+            f = Fixture(nullable=nullable)
+            f.raw = f.drop_filter()
+            f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Double"
+            read, = (op for op in f.raw["operators"] if op["kind"] == "Read")
+            read["type"] = row_type(f.scope | {"1": ("Double", nullable)})
+            trait = {"input": "1", "output": "2", "function": "avg", "distinct": False, "unwrap": False}
+            node = f.wrap("Aggregate", {"2": ("Double", True)}, {
+                "phase": "Undefined", "keys": [], "pushed_to_olap": False, "distinct_all": False, "traits": [trait]})
+            f.raw["operators"][0]["fields"]["columns"] = [{"id": "2", "label_hex": hx("mean")}]
+            reduction, = parse_snapshot(lower(f.raw)).plan.node_map()[node["id"]].aggregates
+            self.assertEqual((reduction.input, reduction.state.kind), ("1", "binary64_average_v1"))
+            self.assertEqual((reduction.state.source_type, reduction.state.nullable), ("Double", nullable))
+            self.assertIsNone(reduction.state.exact_when_count_at_most)
+            for change in ({"distinct": True}, {"unwrap": True}):
+                node["fields"]["traits"] = [trait | change]
+                with self.assertRaisesRegex(AdapterError, "ordinary logical AVG"):
+                    lower(f.raw)
+
     def test_logical_distinct_deviation_keeps_the_integer_input(self):
         for nullable in (False, True):
             f = Fixture(nullable=nullable)

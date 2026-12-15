@@ -184,14 +184,15 @@ class ScheduleProofTest(unittest.TestCase):
             else:
                 expected.append(smt.eq(actual.bits, smt.int_value(bits(value))))
 
-        for x in (0., 1., 2., 4.):
+        for x in (0., 0.5, 1., 2., 4.):
             a = floating.literal_bits(bits(x))
-            for kind in ("Int", "Uint"):
-                for width in (8, 16, 32, 64):
-                    check(kernel.from_integer(smt.int_value(int(x)), f"{kind}{width}"), x)
-            if x != 2:
+            if x.is_integer():
+                for kind in ("Int", "Uint"):
+                    for width in (8, 16, 32, 64):
+                        check(kernel.from_integer(smt.int_value(int(x)), f"{kind}{width}"), x)
+            if x in (0., 1., 4.):
                 check(kernel.sqrt(a), math.sqrt(x))
-            for y in (0., 1., 2., 4.):
+            for y in (0., 0.5, 1., 2., 4.):
                 b = floating.literal_bits(bits(y))
                 check(kernel.add(a, b), x + y)
                 check(kernel.sub(a, b), x - y)
@@ -307,6 +308,22 @@ class ScheduleProofTest(unittest.TestCase):
         overlap = relation.MismatchBranch("overlap", item.disjointness_blocker)
         answers = verify.query_diagnostic_obligations(item, [differs, overlap], SOLVER, 5000)
         self.assertEqual([x.status for x in answers], ["sat", "sat"])
+
+    def test_permutation_with_additional_merge_positions(self):
+        for guarded in (False, True):
+            script = smt.Script()
+            ranks = tuple(script.fresh_constant("visit", smt.INT) for _ in range(4))
+            choices = tuple(relation.BoundedChoice(r, 4) for r in ranks)
+            merges = tuple(relation.BoundedChoice(script.fresh_constant("merge", smt.INT), n) for n in (3, 2))
+            enabled = smt.distinct(*ranks)
+            if guarded:
+                enabled = smt.and_(enabled, smt.eq(merges[-1].term, smt.int_value(2)))
+            family = _family(merges[-1].term, enabled=enabled, choices=choices + merges)
+            item = _problem(script, family, _family(smt.ZERO), mode=floating.SEMANTIC_MODE)
+            empty, _, differs = item.mismatch_branches
+            self.assertEqual(empty.predicate == smt.FALSE, not guarded)
+            checks = verify.query_diagnostic_obligations(item, [empty, differs], SOLVER, 5000)
+            self.assertEqual([x.status for x in checks], ["sat", "unsat"] if guarded else ["unsat", "sat"])
 
     def test_permutation_with_a_guard_or_small_domain_can_have_no_visits(self):
         for kind in ("guard", "range", "response"):

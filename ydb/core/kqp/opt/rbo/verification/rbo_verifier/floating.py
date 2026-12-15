@@ -26,6 +26,7 @@ _LIMIT = 1 << 64
 _INFINITY = 0x7FF0000000000000
 SEMANTIC_MODE = "binary64_uf_universal_v1"
 REPLAY_INTEGERS = (0, 1, 2, 4)
+REPLAY_OPERANDS = (*REPLAY_INTEGERS, 0.5)
 Primitives = tuple[tuple[str, smt.Function], ...]
 
 
@@ -79,8 +80,8 @@ def replay_facts(primitives: Primitives) -> smt.Term:
             for x in (0, 1, 2):
                 facts.append(smt.eq(function(exact_bits(x * x)), exact_bits(x)))
         elif name in {"add", "sub", "mul", "div", "fmod"}:
-            for x in REPLAY_INTEGERS:
-                for y in REPLAY_INTEGERS:
+            for x in REPLAY_OPERANDS:
+                for y in REPLAY_OPERANDS:
                     result = function(exact_bits(x), exact_bits(y))
                     if y == 0 and name in {"div", "fmod"}:
                         if name == "div" and x != 0:

@@ -317,6 +317,13 @@ union and projection mappings to the original intermediate AVG. The semantic
 validator checks the producer, typed null padding, final consumer and result.
 Each scalar cardinality guard creates an obligation on its actual input rows.
 
+Ordinary logical [AVG of Double](../TRUSTED_CORE.md#logical-avg-of-double)
+accepts stored and computed arguments. A direct cast of a retained integer
+can also use the integer AVG rules. With `--explicit-rows`, two orders
+can give different sums even on the same bag. The verifier then needs a
+replayable difference or reports `UNKNOWN`. DISTINCT on Double and physical
+Double AVG states remain outside this path.
+
 Scalar handlers cover booleans, fixed-width integers, String/Utf8, temporal
 arithmetic and Decimal. They preserve optional values, lexical bindings,
 external parameters, SQL IN collections and checked casts. Normalized DateTime2

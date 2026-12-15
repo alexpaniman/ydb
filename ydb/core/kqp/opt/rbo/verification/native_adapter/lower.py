@@ -628,18 +628,20 @@ class Lowerer:
                 "kind": kind, "keys": key_pairs, "predicate": predicate}
 
     def integral_avg_argument(self, producer, field, schema):
-        """Recover the integer that ordinary AVG would itself convert to Double."""
+        """Recover a retained integer when AVG would perform this same conversion."""
         node = self.nodes[producer]
-        require(node["op"] == "project" and self.execution is None, "expected a logical cast before AVG")
+        if node["op"] != "project":
+            return None
         columns = {c["output"]: c["expression"] for c in node["columns"]}
         cast = columns[field]
-        require(cast["kind"] == "cast_double" and cast["arg"]["kind"] == "column",
-                "expected a direct integer conversion before AVG")
+        if cast["kind"] != "cast_double" or cast["arg"]["kind"] != "column" or cast["source_type"] not in INTEGER_TYPES:
+            return None
         name = cast["arg"]["column"]
-        require(columns.get(name) == {"kind": "column", "column": name}
+        if (columns.get(name) == {"kind": "column", "column": name}
                 and schema[name] == (cast["source_type"], cast["nullable"])
-                and schema[field] == ("Double", cast["nullable"]), "AVG must retain the original integer input")
-        return name
+                and schema[field] == ("Double", cast["nullable"])):
+            return name
+        return None
 
     def analytical(self, node, sources, schema):
         kind = node["kind"]
@@ -754,13 +756,15 @@ class Lowerer:
                     source = sources[0].get(trait["input"])
                     final_source = self.avg_sources.get((node["id"], output))
                     require(source and phase in {"Undefined", "Intermediate", "Final"}, "expected a reviewed aggregate input")
-                    if (trait["function"] == "avg" and source[0] == "Double" and phase == "Undefined"
-                            and trait["distinct"] is False and trait["unwrap"] is False):
+                    if trait["function"] == "avg" and source[0] == "Double" and phase == "Undefined":
                         # DISTINCT would discard equal rounded values before
                         # averaging. Different source integers can round alike.
+                        require(self.execution is None and not trait["distinct"] and not trait["unwrap"]
+                                and not fields["distinct_all"], "expected ordinary logical AVG of Double")
                         name = self.integral_avg_argument(children[0], trait["input"], sources[0])
-                        semantic_trait["input"] = name
-                        source = sources[0][name]
+                        if name is not None:
+                            semantic_trait["input"] = name
+                            source = sources[0][name]
                     if phase == "Final":
                         if trait["function"] == "variance_1_1":
                             producer = self.nodes[children[0]]
@@ -787,6 +791,11 @@ class Lowerer:
                     elif is_decimal_type(source[0]):
                         semantic_trait["state"] = {"sum_type": decimal.sum_type(source[0]),
                                                    "count_type": "Uint64", "nullable": source[1]}
+                    elif source[0] == "Double":
+                        require(phase == "Undefined", "expected ordinary logical AVG of Double")
+                        self.uses_binary64 = True
+                        semantic_trait["state"] = {"kind": "binary64_average_v1", "source_type": "Double",
+                                                   "sum_type": "Double", "count_type": "Uint64", "nullable": source[1]}
                     else:
                         require(source[0] in INTEGER_TYPES and (not trait["distinct"] or phase == "Undefined") and
                                 (not trait["unwrap"] or (final_source and fields["keys"]))
