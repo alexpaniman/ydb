@@ -369,7 +369,10 @@ Unary `+`, `-` and `Abs` preserve the input type and nullability.
 Integer negation wraps at the input width. Double negation flips the sign
 bit even for zero. In binary64 mode the adapter also accepts `Math::Abs`,
 `Math::IsNaN`, `Math::IsInf`, `Math::IsFinite`, `Math::Sqrt`, `Math::Floor`,
-`Math::Ceil` and `Math::Trunc` with their checked AutoMap signatures.
+`Math::Ceil`, `Math::Trunc` and `Math::Round` with their checked AutoMap
+signatures. Round accepts positional or named Int32 precision. An omitted
+or NULL precision means zero. Double `SafeCast` to any fixed-width integer
+checks the input range before truncation and returns NULL on failure.
 The [binary64 model](../TRUSTED_CORE.md#binary64-scalar-expressions)
 distinguishes numeric equality, null-safe equality and exact result bits.
 Static Double `IN` lists require finite Double literals.

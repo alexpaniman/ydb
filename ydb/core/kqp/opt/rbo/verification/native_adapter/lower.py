@@ -314,6 +314,17 @@ class Lowerer:
             column = self.atom(children[1])
             require(column in scope, "Member references an absent input IU")
             result = Scalar({"kind": "column", "column": column}, *scope[column])
+        elif name == "Nth":
+            # NamedApply AutoMap can bind the argument through Nth((x,), 0).
+            # A larger tuple could hide evaluation of a discarded expression.
+            require(len(children) == 2 and self.atom(children[1]) == "0", "expected singleton Nth at index zero")
+            source = self.archive.expressions[children[0]]
+            self.safe(source)
+            require(source["kind"] == "List" and len(source["children"]) == 1, "Nth requires a singleton tuple")
+            result = operand(source["children"][0])
+            item = result.type + ("?" if result.nullable else "")
+            require(source["type"] and source["type"]["kind"] == 2 and source["type"]["text"] == f"Tuple<{item}>",
+                    "Nth tuple type does not match its argument")
         elif name == "Void":
             require(not children and annotated == ("Void", False), "invalid Void constructor")
             result = Scalar({"kind": "void"}, *annotated)
@@ -366,6 +377,8 @@ class Lowerer:
             result = self.sql_in(children, operand, annotated)
         elif name == "Apply":
             result = self.udfs.scalar(node_id, operand)
+        elif name == "NamedApply":
+            result = self.udfs.round_call(node_id, operand, named=True)
         elif name == "ToString":
             require(len(children) == 1, "ToString needs one argument")
             value = operand(children[0])

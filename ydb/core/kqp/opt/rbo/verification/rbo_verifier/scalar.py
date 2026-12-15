@@ -480,6 +480,17 @@ class Encoder:
                 _wrap_integer(raw, expression.result_type),
             )
 
+        if expression.kind == "double_to_int":
+            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
+            valid, whole = floating.to_integer(self._binary64_value(argument), expression.result_type)
+            return Value(expression.result_type, smt.or_(argument.is_null, smt.not_(valid)), whole)
+
+        if expression.kind == "round_double":
+            number, precision = [self._evaluate(a, row, bindings, relational_values) for a in expression.args]
+            value = self._binary64_value(number)
+            shift = smt.ite(precision.is_null, smt.ZERO, precision.value)
+            return Value(DOUBLE, number.is_null, self.binary64.round_decimal(value, shift).bits)
+
         if expression.kind == "cast_double" or expression.kind in DOUBLE_UNARY:
             if self.binary64 is None:
                 raise smt.SmtError("floating scalar requires explicit binary64 semantic mode")

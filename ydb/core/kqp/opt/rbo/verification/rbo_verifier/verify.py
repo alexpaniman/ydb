@@ -1343,7 +1343,7 @@ def _small_numeric_candidate(problem: Problem, *, include_zero: bool) -> smt.Ter
     numbers = tuple(map(smt.int_value, sample))
     bits = tuple(map(floating.exact_bits, sample))
     # Floor, ceil and truncation agree on every integral sample.
-    if any(name in floating.ROUNDING_RESULTS for name, _ in problem.binary64_primitives):
+    if any(name == "round" or name in floating.ROUNDING_RESULTS for name, _ in problem.binary64_primitives):
         bits += tuple(map(floating.exact_bits, floating.REPLAY_FRACTIONS))
 
     def small(cell):

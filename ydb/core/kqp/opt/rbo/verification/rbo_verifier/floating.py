@@ -90,11 +90,45 @@ def exact_bits(value: int | float) -> smt.Term:
     return smt.int_value(struct.unpack(">Q", struct.pack(">d", value))[0])
 
 
+def to_integer(value: Binary64, target: str) -> tuple[smt.Term, smt.Term]:
+    """Return MiniKQL TFloatToIntegralImpl's success flag and truncated integer."""
+    bounds = integer_bounds(target)
+    if bounds is None:
+        raise smt.SmtError("binary64 narrowing requires an integer target")
+    low, end = bounds
+    negative = smt.not_(smt.lt(value.bits, smt.int_value(_SIGN)))
+    magnitude = absolute(value).bits
+    fraction_unit = 1 << 52
+    # Finite positive payloads are ordered by magnitude. Check the original
+    # number against the inclusive endpoints *before* truncation. For 64-bit
+    # targets the largest allowed Double is one ULP below the power of two.
+    maximum = end - max(1, end >> 53)
+    positive_ok = smt.not_(smt.lt(exact_bits(maximum), magnitude))
+    # Zero and subnormals convert to zero even with an unsigned destination.
+    negative_ok = (smt.not_(smt.lt(exact_bits(-low), magnitude)) if low < 0
+                   else smt.lt(magnitude, smt.int_value(fraction_unit)))
+    valid = smt.ite(negative, negative_ok, positive_ok)
+
+    # A normal has magnitude (2^52 + fraction) * 2^(exponent - 1023 - 52).
+    # Put the leading one at bit 63. For magnitudes >= 1 in range,
+    # truncation now needs a right shift of 0..63. Compose its six bits
+    # with division by constants to stay in linear integer arithmetic.
+    exponent = smt.div(magnitude, fraction_unit)
+    whole = smt.add(smt.int_value(1 << 63), smt.mul(smt.mod(magnitude, fraction_unit), smt.int_value(1 << 11)))
+    shift = smt.sub(smt.int_value(1023 + 63), exponent)
+    for step in (32, 16, 8, 4, 2, 1):
+        skip = smt.lt(shift, smt.int_value(step))
+        whole = smt.ite(skip, whole, smt.div(whole, 1 << step))
+        shift = smt.ite(skip, shift, smt.sub(shift, smt.int_value(step)))
+    whole = smt.ite(smt.lt(magnitude, ONE.bits), smt.ZERO, whole)
+    return valid, smt.ite(negative, smt.sub(smt.ZERO, whole), whole)
+
+
 def replay_facts(primitives: Primitives) -> smt.Term:
     """Only for disjointness replay. Never assume these facts in a proof.
 
     Use exactly representable operands and results, with positive zero for
-    cancellation and fmod. Rounding retains the sign of zero. The one
+    cancellation and fmod. Floor, ceil and trunc retain signed zero. The one
     composed call preserves the NaN classification without fixing its bits.
     """
     facts = []
@@ -105,6 +139,21 @@ def replay_facts(primitives: Primitives) -> smt.Term:
         elif name == "sqrt":
             for x in (0, 1, 2):
                 facts.append(smt.eq(function(exact_bits(x * x)), exact_bits(x)))
+        elif name == "round":
+            # Math::Round uses floor(x / 10^p + 0.5) * 10^p, so ties go
+            # toward positive infinity and -0 becomes +0.
+            for x, result in zip(REPLAY_FRACTIONS, (-1, 0, 1, 2), strict=True):
+                facts.append(smt.eq(function(exact_bits(x), smt.ZERO), exact_bits(result)))
+            for x in (-0.0, *REPLAY_INTEGERS):
+                facts.append(smt.eq(function(exact_bits(x), smt.ZERO), exact_bits(abs(x))))
+            # These inputs are half-integers in [-1.5, 4]. Rounding to
+            # hundredths recovers the input (with positive zero). Rounding
+            # with any positive shift in the sample gives positive zero.
+            for x in (*REPLAY_FRACTIONS, -0.0, *REPLAY_INTEGERS):
+                bits = exact_bits(x)
+                facts.append(smt.eq(function(bits, smt.int_value(-2)), exact_bits(x or 0)))
+                for precision in (1, 2, 4):
+                    facts.append(smt.eq(function(bits, smt.int_value(precision)), ZERO.bits))
         elif name in ROUNDING_RESULTS:
             for x, result in zip(REPLAY_FRACTIONS, ROUNDING_RESULTS[name]):
                 facts.append(smt.eq(function(exact_bits(x)), exact_bits(result)))
@@ -277,6 +326,10 @@ class Kernel:
             return Binary64(exact)
         other = self._apply("fmax" if maximum else "fmin", left.bits, right.bits)
         return Binary64(smt.ite(ambiguous, other.bits, exact))
+
+    def round_decimal(self, value: Binary64, precision: smt.Term) -> Binary64:
+        """One shared deterministic operation over the input bits and effective precision."""
+        return self._apply("round", value.bits, precision)
 
     def round_to_integer(self, operation: str, value: Binary64) -> Binary64:
         """Keep each total rounding function distinct, including on exceptional inputs."""

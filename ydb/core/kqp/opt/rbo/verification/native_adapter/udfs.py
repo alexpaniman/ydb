@@ -217,11 +217,50 @@ class UdfCalls:
         return Scalar({"kind": "text_call", "name": "Like", "args": [value.expression, pattern.expression],
                        "type": "Bool", "nullable": False}, "Bool", False)
 
+    def round_call(self, node_id, operand, *, named=False):
+        """Check both copies of the optional, named Precision parameter."""
+        if named:
+            fn, positional, options = self.children(node_id, "Callable", 3, "NamedApply")
+            source, = self.children(positional, "List", 1)
+            _annotation(self.nodes[positional], 2, "Tuple<Double>")
+            pair, = self.children(options, "Callable", 1, "AsStruct")
+            _annotation(self.nodes[options], 3, "Struct<'Precision':Int32?>")
+            fields = self.nodes[options]["type"]["items"]
+            require(len(fields) == 1 and unhex(fields[0]["name_hex"]) == "Precision",
+                    "unexpected Math.Round option descriptor")
+            _value_type(fields[0], "Int32?")
+            name, precision = self.children(pair, "List", 2)
+            require(self.lowerer.atom(name) == "Precision", "unexpected Math.Round parameter")
+        else:
+            count = len(self.nodes[node_id]["children"])
+            require(count in (2, 3), "Math.Round expects a number and optional precision")
+            fn, source, *extra = self.children(node_id, "Callable", count, "Apply")
+            precision = extra[0] if extra else None
+        signature = "Callable<(Double{Flags:AutoMap},['Precision':Int32?])->Double>"
+        double = ("DataType", "Double")
+        cached = ("CallableType", (None, "1"), (None, double), (None, double, "", "1"),
+                  (None, ("OptionalType", ("DataType", "Int32")), "Precision"))
+        config, config_type = self.configured_udf(fn, "Math.Round", signature, cached, (None, (None, "strict")))
+        self.tree(config, ("Void",))
+        self.tree(config_type, ("VoidType",))
+        _value_type(self.nodes[node_id], "Double")
+        _value_type(self.nodes[source], "Double")
+        if precision is None:
+            shift = {"kind": "literal", "type": "Int32", "value": 0}
+        else:
+            _value_type(self.nodes[precision], "Int32?")
+            supplied = operand(precision)
+            shift = supplied.guaranteed_value or supplied.expression
+        return Scalar({"kind": "round_double", "left": operand(source).expression, "right": shift,
+                       "type": "Double", "nullable": False}, "Double", False)
+
     def scalar(self, node_id, operand):
         fn = self.nodes[self.nodes[node_id]["children"][0]] if self.nodes[node_id]["children"] else None
         if fn and fn["kind"] == "Callable" and unhex(fn["content_hex"]) == "AssumeStrict":
             return self.compiled_like(node_id, operand)
         name = self.name(node_id)
+        if name == "Math.Round":
+            return self.round_call(node_id, operand)
         contract = REVIEWED.get(name) or self.lowerer.assumed_udfs.get(name)
         if contract is not None:
             operands = self.application(node_id, name, contract.args, contract.result,

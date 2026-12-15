@@ -195,8 +195,24 @@ finite, present literals, so a hash lookup using aggregate equality agrees
 even for a NaN probe. Neither comparison justifies substituting one Double
 payload for another. For example, a division can expose the sign of a zero.
 
+The [Double to integer conversion](rbo_verifier/floating.py) compares
+the original magnitude against the inclusive bounds before truncation.
+For example, 127.5 fails an Int8 cast. The largest allowed Double for a
+64-bit destination is the predecessor of 2⁶³ or 2⁶⁴. NaNs and infinities
+lie above either finite bound. Both zeros and all subnormals convert to
+zero, including negative subnormals cast to unsigned integers.
+
+For a normal magnitude at least one, shift the 53-bit significand left
+by eleven. The resulting integer has its leading bit at position 63.
+For an in-range exponent E before bias removal the remaining shift is
+`1023 + 63 - E` positions to the right, between 0 and 63. Six conditional
+divisions by constant powers of two implement this exactly. Restoring
+the sign after division gives truncation toward zero. The procedure
+uses only integer arithmetic and comparisons in SMT.
+
 Floor, ceiling, truncation and square root each use a distinct deterministic
-function on payloads. An equivalence proof has to work for every possible
+function on payloads. Math::Round also takes the Int32 precision, with
+zero for an absent argument or NULL. An equivalence proof has to work for every possible
 interpretation. Only [witness replay](#checking-a-witness-with-abstract-functions)
 can use the sampled values below.
 
@@ -312,6 +328,10 @@ distinguish two filters that compare these results with zero.
 * Floor, ceiling and truncation preserve both zeros, 1, 2 and 4. The
   fractional samples ±0.5 and ±1.5 distinguish all three functions.
   At −0.5, floor returns −1 while ceiling and truncation return −0.
+* Math::Round at precision zero returns −1, +0, 1 and 2 for −1.5,
+  −0.5, 0.5 and 1.5. For these fractions and the small integral sample,
+  precision −2 recovers the number and precisions 1, 2 and 4 yield +0.
+  The result for −0 is always +0 on this grid.
 * A positive dividend divided by +0 yields positive infinity. Zero over
   zero and remainder by zero require NaN without selecting its bits.
   The square root of the zero-over-zero result must likewise be NaN.

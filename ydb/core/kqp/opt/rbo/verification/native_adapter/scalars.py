@@ -370,6 +370,8 @@ def numeric_cast(callable_name, source, target):
                        "type": name, "nullable": True}, name, True)
     if callable_name == "SafeCast" and is_decimal_type(source.type) and name in INTEGER_TYPES and nullable:
         return Scalar({"kind": "decimal_to_int", "arg": source.expression, "type": name, "nullable": True}, *target)
+    if callable_name == "SafeCast" and source.type == "Double" and name in INTEGER_TYPES and nullable:
+        return Scalar({"kind": "double_to_int", "arg": source.expression, "type": name, "nullable": True}, *target)
     if name in INTEGER_TYPES and source.type in INTEGER_TYPES:
         # ShiftWrapper converts a signed input to its unsigned bit pattern.
         # Convert is a native static_cast. SafeCast can instead return NULL.
