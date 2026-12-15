@@ -369,8 +369,8 @@ class Lowerer:
         elif name == "ToString":
             require(len(children) == 1, "ToString needs one argument")
             value = operand(children[0])
-            require(value.type in STRING_TYPES and annotated == ("String", value.nullable),
-                    "ToString requires a String or Utf8 argument")
+            require(value.type in STRING_TYPES | INTEGER_TYPES and annotated == ("String", value.nullable),
+                    "ToString requires String, Utf8 or an integer")
             result = numeric_cast(name, value, annotated)
         elif (name in {"Map", "IfPresent"} and len(children) == (3 if name == "IfPresent" else 2)
               and (source_type := self.archive.expressions[children[0]]["type"])

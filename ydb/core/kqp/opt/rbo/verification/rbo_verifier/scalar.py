@@ -10,7 +10,9 @@ from .arithmetic_proof import ArithmeticProof
 from .ir import DOUBLE_UNARY, NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS, Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
 from .types import (
+    ASCII_CASE,
     BIT_OPERATIONS,
+    MAX_FORMATTED_INTEGER_BYTES,
     SCALAR_EXTREMA,
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, OPAQUE_INPUT_TYPES, VOID,
     family, integer_bounds, integer_width, is_scalar_type,
@@ -724,12 +726,24 @@ class Encoder:
             max_bytes = None
             if name == "Size":
                 return Value("Uint32", args[0].is_null, self._byte_length(args[0]))
+            if name == "FormatInteger":
+                text = text_facts.format_integer(self.script, self.text_functions, args[0].value, args[0].is_null)
+                return Value(expression.result_type, args[0].is_null, text, max_text_bytes=MAX_FORMATTED_INTEGER_BYTES)
+            if name == "ParseInteger":
+                value, valid, minus = text_facts.integer_parts(self.script, self.text_functions, args[0].value)
+                missing = smt.or_(args[0].is_null, smt.not_(valid), smt.not_(integer_domain(value, expression.result_type)))
+                if expression.result_type.startswith("Uint"):
+                    missing = smt.or_(missing, minus)
+                return Value(expression.result_type, missing, value)
             if name == "ValidateUtf8":
                 if name not in self.text_functions:
                     self.text_functions[name] = self.script.fresh_function(name, [smt.INT], smt.BOOL)
                 missing = smt.or_(args[0].is_null, smt.not_(self.text_functions[name](*terms)))
                 return Value("Utf8", missing, args[0].value, max_text_bytes=args[0].max_text_bytes)
-            if name == "Unicode.ToUpper":
+            if name in ASCII_CASE:
+                max_bytes = args[0].max_text_bytes
+                missing = args[0].is_null
+            elif name == "Unicode.ToUpper":
                 if args[0].is_null == smt.TRUE:
                     return self.null(expression.result_type)
                 # util/charset/wide.cpp maps one code point to one code point.
@@ -772,6 +786,9 @@ class Encoder:
                 return Value(BOOL, smt.FALSE, smt.and_(smt.not_(missing), result))
             if expression.result_type in {"String", "Utf8"}:
                 self.script.register_string_term(result)
+                if name in ASCII_CASE:
+                    length = text_facts.length_function(self.script, self.text_functions)
+                    self.script.assert_choice_invariant(smt.or_(missing, smt.eq(length(result), length(terms[0]))))
             elif expression.result_type in DATE_TIME_BOUNDS:
                 self.script.assert_choice_invariant(smt.or_(missing, date_domain(result, expression.result_type)))
             return Value(expression.result_type, missing, result, max_text_bytes=max_bytes)

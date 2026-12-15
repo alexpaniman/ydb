@@ -34,6 +34,7 @@ from .text_bounds import TextBounds
 from .types import (
     BIT_OPERATIONS,
     SCALAR_EXTREMA,
+    TEXT_CONVERSIONS,
     DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, VOID,
     integer_bounds, is_exact_group_type, key_matches_itself, partition_reduction_type,
 )
@@ -710,7 +711,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         if expr.kind == "column":
             return columns[expr.column]
         pure_text = expr.kind == "text_call" and expr.fingerprint in {
-            "StartsWith", "EndsWith", "StringContains", "Substring", "Size", "Like", "ValidateUtf8", "ParseDate", "ParseTimestamp"}
+            "StartsWith", "EndsWith", "StringContains", "Substring", "Size", "Like", "ValidateUtf8",
+            "ParseDate", "ParseTimestamp", *TEXT_CONVERSIONS}
         if expr.kind == "text_call" and expr.fingerprint == "Unicode.ToUpper":
             # A stored string is at most 2**31-1 bytes. Uppercasing a valid
             # Utf8 input can at most double its byte length.

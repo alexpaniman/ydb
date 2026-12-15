@@ -96,6 +96,14 @@ the SMT obligation itself:
 - the reviewed String/Utf8-to-Date `SafeCast` is deterministic, preserves input
   NULL, and returns NULL on parse failure. Its nullable parser function is an
   overapproximation; literal-only casts still use the runtime parser exactly;
+- fixed-width integer formatting uses MiniKQL `ValueToString` in
+  `yql/essentials/minikql/mkql_type_ops.cpp`. Its decimal bytes are the
+  same for `String` and `Utf8`. Parsing uses `NumberFromString` and the
+  base-10 integer parser in `util/string/cast.cpp`. Every unsigned target
+  rejects a leading minus sign, including `-0`.
+- the three strict `String.AsciiTo*` UDFs use the byte transformations
+  in `util/generic/string.cpp`. They preserve byte length. Title case
+  uppercases the first byte and lowercases all subsequent bytes.
 - each accepted fixed-width integer, Boolean, temporal or text `StablePickle` uses
   MiniKQL's stable `TValuePacker`. Within one base type it is injective on
   present values and NULL; present Optional values have the same encoding as

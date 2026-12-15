@@ -247,6 +247,18 @@ class UdfTest(unittest.TestCase):
                     return f.call("Map", [cast, handler], u.annotation("Uint16?"))
                 self.assert_filter(f, extract, lambda _: u.literal("Uint16", day.year))
 
+    def test_ascii_case_requires_exact_strict_block_descriptor(self):
+        for op, expected in (("Lower", "äbc"), ("Upper", "äBC"), ("Title", "äbc")):
+            f = fixtures.Fixture()
+            u = Calls(f)
+            name = "String.AsciiTo" + op
+            self.assert_filter(f, lambda _: u.apply(name, ("String",), "String", [u.literal("String", "äBc")],
+                                                    blocks=True), lambda _: u.literal("String", expected))
+            flag = next(n for n in f.expressions if n["content_hex"] == fixtures.hx("strict"))
+            flag["content_hex"] = fixtures.hx("custom")
+            with self.assertRaises(AdapterError):
+                lower(f.raw)
+
     def test_validated_utf8_uppercase_and_mixed_byte_concat(self):
         f = fixtures.Fixture(nullable=True)
         u = Calls(f)

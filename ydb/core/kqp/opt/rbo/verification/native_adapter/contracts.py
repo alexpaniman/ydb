@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import re
 
 from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
-from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
+from rbo_verifier.types import ASCII_CASE, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 from .archive import keys, load_json_artifact, require
 from .scalars import Scalar, _just
 
@@ -44,7 +44,7 @@ DOUBLE_FUNCTIONS = {
     "Math.IsFinite": "is_finite_double", "Math.Sqrt": "sqrt_double", "Math.Floor": "floor_double",
     "Math.Ceil": "ceil_double", "Math.Trunc": "trunc_double",
 }
-_SPECIAL = {"Unicode.ToUpper", "DateTime2.IntervalFromDays", "DateTime2.GetYear",
+_SPECIAL = {*ASCII_CASE, "Unicode.ToUpper", "DateTime2.IntervalFromDays", "DateTime2.GetYear",
             "DateTime2.Parse", "DateTime2.Split", "DateTime2.MakeDate", *DOUBLE_FUNCTIONS}
 
 

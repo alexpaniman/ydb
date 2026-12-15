@@ -7,6 +7,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from heapq import nsmallest
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, TypeAlias
 
@@ -1308,7 +1309,7 @@ def _input_constraints(problem: Problem, values: Mapping[str, bool | int | str])
 
 
 def _literal_text_candidate(problem: Problem) -> smt.Term | None:
-    """Try a concrete short string before arbitrary order representatives.
+    """Try concrete short strings before arbitrary order representatives.
 
     An absent input slot has no pinned payload during replay. Make the
     string-bearing rows present so speculative size checks see concrete
@@ -1316,13 +1317,13 @@ def _literal_text_candidate(problem: Problem) -> smt.Term | None:
     """
     if not problem.abstract_text:
         return None
-    literal = min(problem.script.literal_atoms(), key=lambda pair: len(pair[0]), default=None)
-    if literal is None:
+    literals = nsmallest(16, problem.script.literal_atoms(), key=lambda pair: len(pair[0]))
+    if not literals:
         return None
     pins = []
 
     def suggest(cell):
-        return smt.or_(cell.is_null, smt.eq(cell.value, literal[1]))
+        return smt.or_(cell.is_null, *(smt.eq(cell.value, term) for _, term in literals))
 
     for rows in problem.witness.values():
         for row in rows:

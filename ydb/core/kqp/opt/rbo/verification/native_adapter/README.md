@@ -351,6 +351,14 @@ interpretation. A mismatch that could depend on an abstract value needs
 [additional replay](#read-a-function-independent-witness). An unresolved
 mismatch or reachable string-length exclusion returns `UNKNOWN`.
 
+The [integer and text suite](../BENCHMARK_COVERAGE.md#integer-casts-and-ascii-case)
+covers `SafeCast` between every fixed-width integer type and `String` or
+`Utf8`. Integer `ToString` uses the same decimal formatting. A parse can
+return NULL on malformed bytes or overflow. Converting an integer to text
+and back checks the destination range. The reverse order can drop a plus
+sign or leading zeros. The adapter also checks the strict block signatures
+of `String::AsciiToLower`, `String::AsciiToUpper` and `String::AsciiToTitle`.
+
 Unary `+`, `-` and `Abs` preserve the input type and nullability.
 Integer negation wraps at the input width. Double negation flips the sign
 bit even for zero. In binary64 mode the adapter also accepts `Math::Abs`,

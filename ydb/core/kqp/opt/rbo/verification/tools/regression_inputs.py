@@ -198,6 +198,24 @@ def distinct_deviation_examples(kind):
                        f"SELECT {key}STDDEV_SAMPLE(DISTINCT {column}) AS sd FROM `/Root/t{kind}`{predicate}{group};")
 
 
+def integer_text_examples(integers):
+    """Include nullable inputs, either byte carrier and cross-width round trips."""
+    def select(term):
+        return f"PRAGMA YqlSelect='force';\nSELECT {term} AS result FROM `/Root/t` WHERE k > 0 AND id > 3;"
+
+    for column, target in integers.items():
+        for source, carrier in (("s", "String"), ("t", "Utf8")):
+            yield select(f"CAST({source} AS {target})")
+            yield select(f"CAST({column} AS {carrier})")
+            yield select(f"CAST(CAST({column} AS {carrier}) AS {target})")
+            yield select(f"CAST(CAST(id AS {carrier}) AS {target})")
+            yield (f"PRAGMA YqlSelect='force';\nSELECT id FROM `/Root/t` "
+                   f"WHERE k > 0 AND CAST({source} AS {target}) IS NULL;")
+    for source in ("s", "t", "r"):
+        for op in ("Lower", "Upper", "Title"):
+            yield select(f"String::AsciiTo{op}({source})")
+
+
 def extrema_examples(table):
     """Scalar, NULL-propagating extrema over common and mixed integer inputs."""
     for fn in ("GREATEST", "LEAST"):
@@ -811,6 +829,13 @@ def prepare(directory, suite="subqueries"):
             "CREATE TABLE `/Root/dims` (id Int64 NOT NULL, k Int64, PRIMARY KEY(id)) WITH (Store = COLUMN);",
         ])
 
+    if suite == "integer-text":
+        integers = {f"{kind[0].lower()}{w}": f"{kind}{w}" for w in (8, 16, 32, 64) for kind in ("Int", "Uint")}
+        fields = ", ".join(f"{column} {t}" for column, t in integers.items())
+        add("GeneratedIntText", None, integer_text_examples(integers))
+        return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, s String, t Utf8, r String NOT NULL, "
+                       + fields + ", PRIMARY KEY(id)) WITH (Store = COLUMN);"])
+
     if suite == "extrema":
         schema = []
         types = ("Int8", "Int16", "Int32", "Int64", "Uint8", "Uint16", "Uint32", "Uint64",
@@ -1046,7 +1071,7 @@ if __name__ == "__main__":
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
                                             "double-reductions", "double-distinct", "mixed-double", "double-presence",
-                                            "unary", "bitwise", "extrema",
+                                            "unary", "bitwise", "extrema", "integer-text",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()
