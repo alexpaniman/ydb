@@ -34,6 +34,12 @@ Separate DISTINCT reductions may choose representatives and orders
 independently, even when they read the same argument.
 These assumptions do not extend to physical hash routing or legacy plans.
 
+Only the separate [conditional schedule check](../TRUSTED_CORE.md#matching-logical-reduction-schedules)
+can assume `joint_double_reduction_schedules_v1`. Its premise concerns
+the entire set of choices across the result, including which representatives
+and reduction orders can occur together. Ordinary verification and the
+reported schedule-independent columns use no such premise.
+
 The row obligation requires **every enabled left/right schedule pair to agree**
 (and both execution languages to be nonempty). Thus UNSAT proves the bounded
 claim provided the runtime primitives instantiate the shared functions. SAT

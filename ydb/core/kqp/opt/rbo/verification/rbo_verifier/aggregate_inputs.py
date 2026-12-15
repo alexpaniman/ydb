@@ -7,6 +7,7 @@ A condition on the histogram of one gives no guarantee about the other.
 from dataclasses import replace
 
 from . import floating, smt
+from .bounds import rows_with_fixed_columns
 from .integral_average import integral_average_input
 from .integral_variance import integral_deviation_input
 from .ir import Aggregate, AggregateTrait, Filter, Project, Scan, Snapshot
@@ -132,8 +133,25 @@ def stable_double_reduction(source, trait, nodes, *, distinct, max_rows=None):
     return False
 
 
-def fold_double_deduplication(node: Aggregate, context) -> Aggregate:
-    """Fold a private key-only group only when its chosen payload and order are immaterial."""
+def scan_group_bound(group, snapshot, nodes, bound):
+    """Bound each group using only stored fields fixed by transparent aliases."""
+    fixed = set(group.keys)
+    source = nodes[group.input]
+    while isinstance(source, (Filter, Project)):
+        if isinstance(source, Project):
+            if source.logical_window:
+                return None
+            fixed = {c.expression.column for c in source.columns
+                     if c.output in fixed and c.expression.kind == "column"}
+        source = nodes[source.input]
+    if not isinstance(source, Scan):
+        return None
+    columns = {c.source for c in source.columns if c.output in fixed}
+    return rows_with_fixed_columns(bound, snapshot.table_map()[source.table], columns)
+
+
+def double_distinct_input(node: Aggregate, context) -> Aggregate:
+    """Expose the input classes. Callers must justify all representative and order choices."""
     if (node.phase != "undefined" or node.distinct_all or len(node.aggregates) != 1
             or context.parents[node.input] != {node.id} or context.snapshot.plan.subplans):
         return node
@@ -144,10 +162,18 @@ def fold_double_deduplication(node: Aggregate, context) -> Aggregate:
             or set(inner.keys) != set(node.keys) | {trait.input}):
         return node
     schema = context.schemas[inner.id]
-    if (schema[trait.input].type != DOUBLE or any(not is_exact_group_type(schema[k].type) for k in node.keys)
-            or not stable_double_reduction(context.nodes[inner.input], trait, context.nodes, distinct=True)):
+    if schema[trait.input].type != DOUBLE or any(not is_exact_group_type(schema[k].type) for k in node.keys):
         return node
     return replace(node, input=inner.input, aggregates=(replace(trait, distinct=True),))
+
+
+def fold_double_deduplication(node: Aggregate, context) -> Aggregate:
+    """Fold a private key-only group only when its chosen payload and order are immaterial."""
+    direct = double_distinct_input(node, context)
+    if direct is not node and stable_double_reduction(
+            context.nodes[direct.input], direct.aggregates[0], context.nodes, distinct=True):
+        return direct
+    return node
 
 
 def moment_kind(trait: AggregateTrait, include_deviation: bool) -> tuple[str, str, bool] | None:

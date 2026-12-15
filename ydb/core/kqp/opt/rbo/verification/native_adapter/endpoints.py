@@ -180,6 +180,16 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                     report["input_semantic_mode"] = mode
                 if sites:
                     report["matched_reductions"] = sites
+                    if "double_group_traits" in sites[0]:
+                        report.update(
+                            schedule_condition="joint_double_reduction_schedules_v1",
+                            assumption="For each input the plans admit the same nonempty set of joint choices "
+                                       "across all groups and traits. Match DISTINCT representatives, ordered "
+                                       "reduction trees over contributing values after expanding partial states, "
+                                       "operand order, Welford updates and merges, and winners of tied extrema. "
+                                       "Preserve correlations between choices and all uses of each result.",
+                            claim="Equality of possible results under this assumption. Independent runs can differ.",
+                        )
                 else:
                     report["reason"] = f"could not match joint reduction inputs, sharing and {kind} observations"
                 slots = [{"proved": bool(sites)}]

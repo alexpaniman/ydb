@@ -9,6 +9,8 @@ import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_reduction_schedules
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.double_reductions import match_double_groups
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, SnapshotError, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
@@ -74,6 +76,27 @@ def _filtered(plan, op, literal, *, reverse=False):
 
 
 class DoubleDistinctTest(unittest.TestCase):
+    def test_single_distinct_schedule_tracks_the_selected_payload(self):
+        for op in ("sum", "avg", "min", "max", "stddev_samp"):
+            direct = _direct(op, grouped=True)
+            expanded = _expand(direct)
+            for a, b in ((direct, expanded), (expanded, direct)):
+                sites, _, _, visible = verify_logical_reduction_schedules(a, b, direct, 10**18)
+                site, = sites
+                trait, = site["double_group_traits"]
+                self.assertEqual((trait["function"], trait["distinct"]), (op, True))
+                self.assertEqual(visible["positions"], [0])
+                self.assertIsNone(build_transformation_pair_problem(
+                    a, b, 10**18, observation_snapshot=direct, structural_only=True))
+                groups = match_double_groups(ValidatedPlan(a), ValidatedPlan(b), 1)
+                self.assertTrue(all(not side.unstable for side in groups))
+
+    def test_no_presence_shortcut_with_unrepresentable_counts(self):
+        for op in ("avg", "stddev_samp"):
+            direct = _direct(op)
+            sides = tuple(map(ValidatedPlan, (direct, _expand(direct))))
+            self.assertIsNone(match_double_groups(*sides, 1 << 64))
+
     def test_grouping_and_observed_bits_are_separate(self):
         for a, b in product(PAYLOADS, repeat=2):
             x, y = _value(a), _value(b)
