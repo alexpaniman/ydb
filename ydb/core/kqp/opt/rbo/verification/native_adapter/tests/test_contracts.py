@@ -336,14 +336,46 @@ class ContractTest(unittest.TestCase):
             self.assertNotIn("witness_method", report)
 
     @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
-    def test_opaque_catalog_column_blocks_a_nonconcrete_counterexample(self):
-        fixture = fixtures.Fixture()
-        table = fixture.raw["catalog"]["tables"][0]
-        table["columns"].append(dict(name="doc", type="JsonDocument", nullable=True))
-        verdict = self.verify(fixture.raw, fixture.drop_filter())
+    def test_opaque_catalog_column_can_only_be_replayed_as_null(self):
+        for kind in ("JsonDocument", "DyNumber"):
+            fixture = fixtures.Fixture()
+            table = fixture.raw["catalog"]["tables"][0]
+            table["columns"].append(dict(name="doc", type=kind, nullable=True))
+            verdict = self.verify(fixture.raw, fixture.drop_filter(), "--rows", "1")
+            self.assertEqual(verdict["status"], "COUNTEREXAMPLE", verdict)
+            self.assertEqual(verdict["witness_method"], "function_independent")
+            row, = verdict["witness"]["T"]
+            self.assertIsNone(row["doc"])
+            self.assertLessEqual(row["x"], 10)
+
+            table["columns"][-1]["nullable"] = False
+            verdict = self.verify(fixture.raw, fixture.drop_filter(), "--rows", "1")
+            self.assertEqual(verdict["status"], "UNKNOWN", verdict)
+            self.assertNotIn("witness", verdict)
+            self.assertIn("opaque input", verdict["reason"])
+
+    @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
+    def test_null_only_search_cannot_prove_a_filter_redundant(self):
+        f = fixtures.Fixture(nullable=True)
+        f.scope["1"] = "JsonDocument", True
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "JsonDocument"
+        root, pred, read = f.raw["operators"]
+        root["fields"]["columns"] = root["fields"]["columns"][:1]
+        read["type"] = pred["type"] = fixtures.row_type(f.scope)
+        flag = fixtures.data_type("Bool")
+
+        def present(row):
+            return f.call("Exists", [f.member(row, "1")], flag)
+
+        pred["expressions"][0]["root"] = f.lambda_(present, flag)
+        verdict = self.verify(f.raw, f.drop_filter(), "--rows", "1")
+        self.assertEqual(verdict["status"], "COUNTEREXAMPLE", verdict)
+        self.assertIsNone(verdict["witness"]["T"][0]["x"])
+        # Dropping WHERE x IS NULL only changes rows with real documents.
+        pred["expressions"][0]["root"] = f.lambda_(lambda row: f.call("Not", [present(row)], flag), flag)
+        verdict = self.verify(f.raw, f.drop_filter(), "--rows", "1")
         self.assertEqual(verdict["status"], "UNKNOWN", verdict)
         self.assertNotIn("witness", verdict)
-        self.assertIn("opaque input", verdict["reason"])
 
     @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
     def test_column_projection_checks_its_own_signature(self):
