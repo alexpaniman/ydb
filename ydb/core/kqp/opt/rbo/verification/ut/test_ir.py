@@ -3277,9 +3277,13 @@ class SnapshotTest(unittest.TestCase):
             floating["semantic_mode"] = BINARY64_SEMANTIC_MODE
             parse_snapshot(floating)
             for phase in ("intermediate", "final"):
-                floating["plan"]["nodes"][-1]["phase"] = phase
+                node = floating["plan"]["nodes"][-1]
+                node["phase"] = phase
                 with self.subTest(function=function, mutation=phase):
-                    with self.assertRaisesRegex(SnapshotError, "requires complete logical aggregation"):
+                    node["aggregates"][0]["nullable"] = phase == "final"
+                    parse_snapshot(floating)
+                    node["aggregates"][0]["nullable"] = phase != "final"
+                    with self.assertRaisesRegex(SnapshotError, "group nullability"):
                         parse_snapshot(floating)
 
         invalid_min_state = snapshot_value(

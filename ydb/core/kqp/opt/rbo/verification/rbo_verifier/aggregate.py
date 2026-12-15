@@ -151,6 +151,8 @@ def binary64_total(
     kernel: floating.Kernel,
     merges: tuple[smt.Term, ...],
     reverse: tuple[smt.Term, ...] = (),
+    *,
+    phase: str = "undefined",
 ) -> Value:
     """Reduce adjacent partial sums in the chosen order, skipping absent leaves.
 
@@ -163,7 +165,8 @@ def binary64_total(
     if len(reverse) != (max(0, len(values) - 1) if trait.function == "sum" else 0):
         raise AssertionError("Double SUM needs an operand order at every merge")
     if not values:
-        return Value("Double", smt.TRUE, smt.ZERO)
+        empty = floating.AverageState(floating.ZERO, smt.ZERO) if trait.binary64_average and phase == "intermediate" else None
+        return Value("Double", smt.TRUE, smt.ZERO, binary64_state=empty)
 
     def select(condition, left, right):
         return tuple(smt.ite(condition, a, b) for a, b in zip(left, right))
@@ -180,7 +183,23 @@ def binary64_total(
 
     # As in the Welford fold, no quantified domain assertion is needed for
     # the output of a permutation of already admitted Double payloads.
-    states = [(guard, value.value) for guard, value in zip(guards, values)]
+    if phase == "final" and trait.binary64_average:
+        # A partial carries its sum, never its rounded mean. Each input
+        # belongs to at most one partial and the count fits in Uint64 at
+        # the explicit row bounds. Ignore a padded or all-NULL partial.
+        states, counts = [], []
+        for value, guard in zip(values, guards):
+            part = value.binary64_state
+            if not isinstance(part, floating.AverageState):
+                raise RelationError("final Double AVG requires a matching sum/count state")
+            states.append((guard, part.total.bits))
+            counts.append(smt.ite(guard, part.count, smt.ZERO))
+        members = smt.add(*counts)
+    else:
+        if any(value.binary64_state is not None for value in values):
+            raise RelationError("Double reduction requires raw inputs")
+        states = [(guard, value.value) for guard, value in zip(guards, values)]
+        members = count(guards).value if trait.binary64_average else None
     for step, choice in enumerate(merges):
         # Before the pair keep the left slot. After it shift the right
         # slot down by one. Only the chosen index combines both slots.
@@ -194,7 +213,10 @@ def binary64_total(
     missing = smt.not_(seen) if trait.output_nullable else smt.FALSE
     if trait.function == "sum":
         return Value("Double", missing, bits)
-    denominator = kernel.from_integer(count(guards).value, "Uint64")
+    if phase == "intermediate":
+        state = floating.AverageState(floating.Binary64(bits), members)
+        return Value("Double", missing, bits, binary64_state=state)
+    denominator = kernel.from_integer(members, "Uint64")
     mean = kernel.div(floating.Binary64(bits), denominator)
     return Value("Double", missing, mean.bits)
 

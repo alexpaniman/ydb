@@ -129,10 +129,11 @@ def _merge_binary64_states(
         return None
     if any(value.average_metadata is not None or value.decimal_sum_state is not None for value in values):
         raise ValueTransportError("binary64 physical state cannot carry legacy aggregate metadata")
-    if any(not isinstance(state, floating.VarianceState) for state in states):
+    kind = type(states[0])
+    if kind not in (floating.VarianceState, floating.AverageState) or any(type(state) is not kind for state in states):
         raise ValueTransportError("exclusive row compaction mixed binary64 physical state layouts")
     fields = tuple(select(items) for items in zip(*(floating.state_terms(state) for state in states)))
-    return floating.VarianceState(*(floating.Binary64(term) for term in fields))
+    return floating.unpack_state(kind, fields)
 
 
 def _merge_average_states(

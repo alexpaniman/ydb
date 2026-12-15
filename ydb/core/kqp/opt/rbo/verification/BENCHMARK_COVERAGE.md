@@ -3401,6 +3401,65 @@ on all three fields and 432 gave the higher value on all three.
 These counts describe the enumerated trees. They give no probabilities
 or evidence that a specific executable plan admits each tree.
 
+### Mixed Double reductions
+
+Generate `mixed-double` with [the input generator](tools/regression_inputs.py)
+and capture through `Logical rewrites II` in generic mode. All 320 SQL
+inputs produced two native snapshots. Each combines a DISTINCT reduction
+with another reduction on a different Double field. Half have a filter.
+The [split proof](TRUSTED_CORE.md#logical-aggregates-split-across-union-all)
+checks each branch of the unordered union and the final merge.
+
+The standalone verifier gave the same decisions in both directions.
+Each row counts SQL inputs. We ran the larger bounds only for the 128
+cases with a stability argument independent of the bound.
+
+| Rows per table | Checked | Proved | Unknown |
+|---|---:|---:|---:|
+| 1 | 320 | 320 | 0 |
+| 2 | 320 | 168 | 152 |
+| 3, 10 and 10¹⁸, each | 128 | 128 | 0 |
+
+At two rows all 160 filtered pairs and eight unrestricted pairs with
+two counts passed. The other pairs admit different representatives or
+orders in the binary64 model. Of the 160 filtered pairs, 40 use ordinary
+SUM or AVG on a fixed value. The proof for these uses the two-row bound.
+
+The explicit SMT check independently proved all 640 directions at one
+row. We checked all 336 directions with a structural proof at two rows.
+SMT proved 312 with a ten-second solver budget. All 24 timeouts proved
+on retry with a sixty-second budget.
+
+As negative controls we removed DISTINCT from COUNT or SUM, replaced AVG
+with SUM, or exchanged MIN and MAX in one snapshot. With two explicit
+rows and a ten-second solver budget, 17 of 40 directions gave replayed
+counterexamples. Retrying the open directions with sixty seconds raised
+that to 21. The remaining 19 include all eight AVG-to-SUM changes, four
+SUM changes and seven changes to extrema. None proved equivalent. These
+are deliberately changed plans. Separately, 11 original SQL inputs ran
+locally with new RBO and fallback disabled. All matched an independent
+calculation over nine rows with duplicates and an all-NULL group.
+
+To reproduce a grouped pair with two DISTINCT averages, run the following
+from the verification directory with `z3` set to the solver path. Each
+argument is filtered to one nonzero value. The last command runs offline
+and reports `logical_split_aggregate_congruence` at both bounds.
+
+```bash
+work=$(mktemp -d)
+python3 tools/regression_inputs.py "$work/inputs" --suite mixed-double
+mkdir "$work/selected"
+name=GeneratedMixedDouble-184.sql
+cp "$work/inputs/queries/$name" "$work/selected/"
+prefix_capture/bin/kqp_rbo_prefix_capture --schema "$work/inputs/schema.sql" \
+  --query-dir "$work/selected" --rbo-transformation-prefix-output "$work/captured" \
+  --native-structure --query-mode generic --rbo-stop-after-stage "Logical rewrites II"
+pair="$work/captured/$name"
+before="$pair/native-structure-0.json"
+bin/kqp_rbo_verify --native "$before" "$pair/native-structure-1.json" \
+  --observation "$before" --row-bounds 2 1000000000000000000 --solver "$z3"
+```
+
 ### Logical Double grouping and DISTINCT
 
 Generate `double-distinct` with [the input generator](tools/regression_inputs.py)

@@ -327,15 +327,18 @@ remain outside this path.
 Logical [SUM, MIN and MAX of Double](../TRUSTED_CORE.md#logical-sum-min-and-max-of-double)
 also accept nullable, required and computed inputs. The row check allows
 different addition orders and preserves distinct tied payloads such as
-`-0.0` and `+0.0`. Split reductions remain outside this path.
+`-0.0` and `+0.0`. For [unstaged split reductions](../TRUSTED_CORE.md#logical-aggregates-split-across-union-all),
+the adapter checks intermediate and final SUM, MIN, MAX and AVG. AVG
+carries its sum and count through the union, including typed NULL padding.
 
 [Double grouping and DISTINCT](../TRUSTED_CORE.md#logical-double-grouping-and-distinct)
 use a common class for signed zeros and a common class for NaNs.
 The result can still expose either zero sign or different NaN bits.
-The adapter accepts COUNT(DISTINCT) and single logical SUM, AVG, MIN,
-MAX and sample deviation with DISTINCT. The `double-distinct` suite
-in [regression_inputs.py](../tools/regression_inputs.py) includes both
-unrestricted and filtered arguments.
+The adapter accepts mixed COUNT, SUM, AVG, MIN and MAX with up to two
+direct DISTINCT traits. DISTINCT sample deviation requires a single
+trait. The `double-distinct` and [`mixed-double`](../BENCHMARK_COVERAGE.md#mixed-double-reductions)
+suites in [regression_inputs.py](../tools/regression_inputs.py) include
+both unrestricted and filtered arguments.
 
 Scalar handlers cover booleans, fixed-width integers, String/Utf8, temporal
 arithmetic and Decimal. They preserve optional values, lexical bindings,

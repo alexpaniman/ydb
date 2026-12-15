@@ -21,6 +21,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
     ResultObservation, Scan, ScanColumn, Snapshot, SnapshotError, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
+    binary64_average_state,
     BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, ExistsSubplan, InSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, input_cardinality_bound, proven_observation
@@ -147,16 +148,20 @@ def split_distinct_pair(grouped, average=False, required_value=False, source_typ
     if integral_distinct:
         first_type = "Double"
         state = AverageStateType("Double", "Uint64", True, "integral_double_v1", argument_type, 2)
+    elif distinct == "avg" and argument_type == "Double":
+        state = binary64_average_state(True)
     elif distinct == "avg":
         state = AverageStateType(decimal.sum_type(argument_type), "Uint64", True)
     first = AggregateTrait("x", distinct, "n", first_type, not counting, True, False, state)
-    stat = AggregateTrait("v", "sum", "m", "Int64", not grouped, False, False)
+    stat = AggregateTrait("v", "sum", "m", "Double" if source_type == "Double" else "Int64", not grouped, False, False)
     if average:
-        state = AverageStateType("Double", "Uint64", False, "integral_double_v1", source_type, 2)
+        state = (binary64_average_state(not required) if source_type == "Double" else
+                 AverageStateType("Double", "Uint64", False, "integral_double_v1", source_type, 2))
         stat = replace(stat, function="avg", output_type="Double", state=state)
     group = Aggregate("group", scan.id, keys, (first, stat), "undefined", False)
     before = Snapshot((table,), Plan((scan, group), group.id, keys + ("n", "m"), ()),
-                      semantic_mode=BINARY64_SEMANTIC_MODE if average or integral_distinct else None)
+                      semantic_mode=BINARY64_SEMANTIC_MODE if average or integral_distinct
+                      or "Double" in (source_type, argument_type) else None)
 
     def alias(field, output=None):
         return Projection(output or field, Expr("column", column=field))

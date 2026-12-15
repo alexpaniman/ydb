@@ -142,13 +142,34 @@ class VarianceState:
             raise smt.SmtError("binary64 variance state requires three bit payloads")
 
 
-State = VarianceState
+@dataclass(frozen=True, slots=True)
+class AverageState:
+    """Unfinalized binary64 sum and exact number of contributing inputs."""
+    total: Binary64
+    count: smt.Term
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.total, Binary64) or not isinstance(self.count, smt.Term) or self.count.sort != smt.INT:
+            raise smt.SmtError("binary64 average state requires a bit payload and an integer count")
+
+
+State = VarianceState | AverageState
 
 
 def state_terms(state: State) -> tuple[smt.Term, ...]:
     if isinstance(state, VarianceState):
         return state.mean.bits, state.count.bits, state.m2.bits
+    if isinstance(state, AverageState):
+        return state.total.bits, state.count
     raise smt.SmtError("unknown binary64 physical state layout")
+
+
+def unpack_state(kind: type[State], fields: tuple[smt.Term, ...]) -> State:
+    if kind is VarianceState and len(fields) == 3:
+        return VarianceState(*(Binary64(bits) for bits in fields))
+    if kind is AverageState and len(fields) == 2:
+        return AverageState(Binary64(fields[0]), fields[1])
+    raise smt.SmtError("invalid binary64 physical state layout")
 
 
 class Kernel:

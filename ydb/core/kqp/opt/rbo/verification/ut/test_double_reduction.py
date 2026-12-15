@@ -30,7 +30,7 @@ def _payload(value):
 
 
 class DoubleReductionTest(unittest.TestCase):
-    def test_only_complete_logical_double_reductions(self):
+    def test_logical_double_reductions_reject_incompatible_metadata(self):
         for op in ("sum", "min", "max"):
             for change in ("mode", "phase", "unwrap", "nullable", "input", "output", "state"):
                 raw = _raw(op)
@@ -40,6 +40,8 @@ class DoubleReductionTest(unittest.TestCase):
                     del raw["semantic_mode"]
                 elif change == "phase":
                     group["phase"] = "intermediate"
+                    # A required input makes every nonempty partial required.
+                    raw["schema"]["tables"][0]["columns"][1]["nullable"] = False
                 elif change in ("unwrap", "nullable"):
                     trait[change] = not trait[change]
                 elif change == "input":

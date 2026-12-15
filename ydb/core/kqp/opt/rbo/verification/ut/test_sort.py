@@ -2667,7 +2667,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
                 self.assertEqual(actual, expected, (keys, priorities))
 
     def test_aggregate_visitation_preserves_order_and_complete_binary64_states(self):
-        columns = (Column("id", "Int64", False), Column("var", "Double", True))
+        columns = (Column("id", "Int64", False), Column("var", "Double", True), Column("avg", "Double", True))
         for represented_order in (False, True):
             script = smt.Script()
             presence = tuple(script.fresh_constant(f"present_{index}", smt.BOOL) for index in range(3))
@@ -2675,6 +2675,8 @@ class SortingNetworkEncodingTest(unittest.TestCase):
                 "id": Value("Int64", smt.FALSE, smt.int_value(index)),
                 "var": Value("Double", smt.bool_value(index == 1), smt.int_value(index + 50),
                              binary64_state=floating.VarianceState(*(floating.literal_bits(index + offset) for offset in (30, 40, 50)))),
+                "avg": Value("Double", smt.bool_value(index == 2), smt.int_value(index + 60),
+                             binary64_state=floating.AverageState(floating.literal_bits(index + 60), smt.int_value(index + 1))),
             }) for index, present in enumerate(presence))
             source = single(Relation(columns, rows))
             if represented_order:
@@ -2691,7 +2693,9 @@ class SortingNetworkEncodingTest(unittest.TestCase):
 
             def record(row, constants):
                 var = row.values["var"]
-                terms = (row.values["id"].value, var.is_null, var.value, *floating.state_terms(var.binary64_state))
+                avg = row.values["avg"]
+                terms = (row.values["id"].value, var.is_null, var.value, *floating.state_terms(var.binary64_state),
+                         avg.is_null, avg.value, *floating.state_terms(avg.binary64_state))
                 return tuple(_ground(term, constants, script) for term in terms)
             for mask in product((False, True), repeat=3):
                 for priorities in permutations(range(3)):
