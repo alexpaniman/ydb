@@ -2,6 +2,7 @@
 
 import re
 
+from rbo_verifier import regexp
 from rbo_verifier.ir import (
     NATIVE_UDF_FINGERPRINT_PREFIX, Project, Sort, _parse_expr, _total_probe_expression,
     expression_columns, plan_node_inputs,
@@ -628,7 +629,7 @@ def _olap_predicates(reader, node, schema, row, body, flow_type):
             if expr["kind"] == "literal":
                 return expr["type"] in kernel_types
             if expr["kind"] == "text_call":
-                return expr["name"] == "Size" and all(total(a) for a in expr["args"])
+                return expr["name"] in ("Size", *regexp.OPERATIONS) and all(total(a) for a in expr["args"])
             if expr["kind"] not in {"null", "column", "bound", "utf8_bytes", "if_present", "if",
                                     "eq", "lt", "gt", "lte", "gte", "and", "or", "not", "exists"}:
                 return False

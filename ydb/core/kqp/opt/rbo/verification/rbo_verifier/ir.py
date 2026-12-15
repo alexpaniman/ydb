@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence, TypeAlias
 
-from . import decimal
+from . import decimal, regexp
 from .types import (
     ASCII_CASE,
     ASCII_PREDICATES,
@@ -35,6 +35,7 @@ from .types import (
     SCALAR_EXTREMA,
     STRING_TYPES,
     TEXT_CONVERSIONS,
+    TOTAL_TEXT_PREDICATES,
     UNICODE_CASE,
     UNICODE_TEXT,
     UTC_FORMAT_BYTES,
@@ -1331,7 +1332,7 @@ def _parse_expr(
         name = _string(obj["name"], f"{path}.name")
         arities = {"Size": 1, "Like": 2, "ValidateUtf8": 1, "Concat": 2, "Substring": 3,
                    "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1,
-                   **dict.fromkeys(ASCII_PREDICATES, 2),
+                   **dict.fromkeys(TOTAL_TEXT_PREDICATES, 2),
                    **dict.fromkeys(TEXT_CONVERSIONS, 1), **dict.fromkeys(UNICODE_CASE, 1), **UNICODE_TEXT}
         if name not in arities:
             _fail(path, "unknown text operation")
@@ -2241,6 +2242,11 @@ def _infer_expr(
             if (args[0].name not in STRING_TYPES or args[1] != ValueType("String", False)
                     or needle.kind != "literal" or not is_ascii_needle(needle.value)):
                 _fail(path, "ASCII predicate needs text and a nonempty NUL-free ASCII literal")
+            expected = ValueType("Bool", False)
+        elif expr.fingerprint in regexp.OPERATIONS:
+            if (args != [ValueType("String", True), ValueType("String", False)]
+                    or expr.args[1].kind != "literal" or regexp.parse(expr.args[1].value) is None):
+                _fail(path, "RE2 predicate needs Optional<String> and a checked literal pattern")
             expected = ValueType("Bool", False)
         elif expr.fingerprint == "Like":
             if (args != [ValueType("String", True), ValueType("String", False)] or expr.args[1].kind != "literal"
@@ -4340,7 +4346,7 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs
             and term.result_type in INTEGER_TYPES
         ) and not (
             term.kind == "text_call" and term.fingerprint in {
-                "ParseDate", "ParseTimestamp", *ASCII_PREDICATES, *TEXT_CONVERSIONS, *UNICODE_TEXT}
+                "ParseDate", "ParseTimestamp", *TOTAL_TEXT_PREDICATES, *TEXT_CONVERSIONS, *UNICODE_TEXT}
         ) and not (
             decimal_arithmetic and term.kind in {"add", "sub", "mul", "div", "rem"} and decimal.is_type(term.result_type)
         ) and not (

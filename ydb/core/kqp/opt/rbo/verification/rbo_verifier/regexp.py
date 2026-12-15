@@ -1,0 +1,98 @@
+"""Checked fragment of default Re2.Grep and Re2.Match for exact literal facts.
+
+Do not evaluate a captured pattern using Python's regex engine. Among other
+differences, RE2's default $ means end of input even after a final newline.
+"""
+
+from dataclasses import dataclass
+from functools import lru_cache
+
+
+OPERATIONS = ("Re2.Grep", "Re2.Match")
+_META = r"\.^$*+?()[]{}|"
+
+
+@dataclass(frozen=True)
+class _Atom:
+    characters: str
+    exclude: bool
+    repeat: str
+
+
+@dataclass(frozen=True)
+class Pattern:
+    start: bool
+    end: bool
+    ascii: bool
+    atoms: tuple[_Atom, ...]
+
+    def matches(self, data: bytes, *, full: bool) -> bool:
+        # ExtractOptions uses Latin-1 for an ASCII pattern, including
+        # on Utf8 input. Every known string atom is valid UTF-8.
+        text = data.decode("latin1" if self.ascii else "utf-8")
+        # Positions reachable after each atom. Repetitions propagate
+        # left to right with no recursive search or backtracking.
+        reachable = {0} if self.start or full else set(range(len(text) + 1))
+        for atom in self.atoms:
+            ends = set()
+            for i, char in enumerate(text):
+                if i in reachable or (atom.repeat in ("+", "*") and i in ends):
+                    if (char in atom.characters) != atom.exclude:
+                        ends.add(i + 1)
+            if atom.repeat in ("?", "*"):
+                ends.update(reachable)
+            if not ends:
+                return False
+            reachable = ends
+        return len(text) in reachable if self.end or full else bool(reachable)
+
+    def example(self) -> str:
+        """One short search hint. It cannot establish a verdict."""
+        # Negated ASCII alphanumeric classes and dot both admit a space.
+        return "".join(" " if a.exclude else a.characters[0] for a in self.atoms if a.repeat not in ("?", "*"))
+
+
+@lru_cache(maxsize=256)
+def parse(pattern: str) -> Pattern | None:
+    """Admit only bounded, unambiguous RE2 syntax that cannot fail compilation."""
+    if len(pattern) > 256:
+        return None
+    start = pattern.startswith("^")
+    end = False
+    atoms = []
+    pos = int(start)
+    while pos < len(pattern):
+        chars = pattern[pos]
+        pos += 1
+        exclude = False
+        if chars == "$" and pos == len(pattern):
+            end = True
+            break
+        if chars == ".":
+            chars, exclude = "\n", True
+        elif chars == "\\":
+            if pos == len(pattern) or pattern[pos] not in _META:
+                return None
+            chars = pattern[pos]
+            pos += 1
+        elif chars == "[":
+            close = pattern.find("]", pos)
+            if close < 0:
+                return None
+            exclude = pattern[pos] == "^"
+            chars = pattern[pos + int(exclude):close]
+            if not chars.isascii():
+                return None
+            if len(chars) == 3 and chars[1] == "-" and chars[0] <= chars[2] and (chars[0] + chars[2]).isalnum():
+                chars = "".join(map(chr, range(ord(chars[0]), ord(chars[2]) + 1)))
+            elif not chars.isalnum():
+                return None
+            pos = close + 1
+        elif chars in _META:
+            return None
+        repeat = ""
+        if pos < len(pattern) and pattern[pos] in "*+?":
+            repeat = pattern[pos]
+            pos += 1
+        atoms.append(_Atom(chars, exclude, repeat))
+    return Pattern(start, end, pattern.isascii(), tuple(atoms))

@@ -252,6 +252,37 @@ each reviewed Unicode UDF. The verifier never infers platform-specific
 character classifications from Python. A candidate counterexample
 must survive the [independent check](#checking-a-witness-with-abstract-functions).
 
+### Regular expressions
+
+The [adapter](native_adapter/udfs.py) checks the callable signature, run
+configuration and absent options of `Re2.Grep` and `Re2.Match`. This includes
+the lambda used by the storage filter. Only the outer application inside
+that lambda may omit its type. Missing input returns false.
+
+A [small parser](rbo_verifier/regexp.py) limits the pattern to 256 code
+points. It accepts literals, escaped metacharacters, dot, simple ASCII
+classes and ranges, the quantifiers `?`, `+`, `*` and outer anchors.
+It rejects grouping, alternation, mode flags and unrecognized syntax.
+Compilation must be safe before we treat the call as total. In particular,
+[pushing an invalid pattern into storage](FINDINGS.md#regexp-pushdown-can-hide-a-compilation-error)
+can change whether the query fails.
+
+SMT uses separate deterministic predicates for a substring search and
+a full match. With both anchors the accepted grammar forces a full match,
+so both calls can use the same predicate. The end anchor requires the
+actual end of input, including after a final newline.
+
+For known byte pairs the [literal constraints](rbo_verifier/text_facts.py)
+use a forward scan over reachable input positions. The [YQL UDF](../../../../../../yql/essentials/udfs/common/re2/re2_udf.cpp)
+chooses the encoding from the pattern. An ASCII pattern consumes bytes
+even on Utf8 input. Other accepted patterns consume Unicode code points
+on the valid UTF-8 literals we enumerate. A work limit stops the scan
+after at most a million budgeted pattern and input position pairs.
+Omitting facts leaves more outcomes possible. A constructed example
+only helps the solver find an input. As with other abstract functions,
+a [witness check](#checking-a-witness-with-abstract-functions) must
+establish that the difference survives the remaining choices.
+
 ### Simple ASCII ILIKE
 
 The [YQL expander](../../../../../../yql/essentials/core/peephole_opt/yql_opt_peephole_physical.cpp)

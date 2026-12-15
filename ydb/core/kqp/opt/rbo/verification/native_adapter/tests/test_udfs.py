@@ -4,7 +4,7 @@ from datetime import date
 import unittest
 
 from native_adapter import AdapterError
-from native_adapter.lower import lower
+from native_adapter.lower import Lowerer, lower
 from native_adapter.constant_context import proves_constant_context
 from . import test_adapter as fixtures
 
@@ -94,6 +94,51 @@ class Calls:
 
 @unittest.skipUnless(fixtures.SOLVER, "set RBO_Z3")
 class UdfTest(unittest.TestCase):
+    def test_default_regexp_requires_a_checked_literal_and_no_options(self):
+        f = fixtures.Fixture()
+        calls = Calls(f)
+        fields = ("CaseSensitive DotNl Literal LogErrors LongestMatch MaxMem NeverCapture NeverNl "
+                  "OneLine PerlClasses PosixSyntax Utf8 WordBoundary").split()
+        types = {name: "Uint64" if name == "MaxMem" else "Bool" for name in fields}
+        printed = "Struct<" + ",".join(f"'{k}':{v}" for k, v in types.items()) + ">"
+        signature = f"Tuple<String,{printed}?>"
+
+        def descriptor(name, text, args):
+            return f.call(name, args, {"kind": 9, "text": f"Type<{text}>", "flags": 0})
+
+        members = [calls.list(calls.atom(k), calls.desc(v)) for k, v in types.items()]
+        struct = descriptor("StructType", printed, members)
+        optional = descriptor("OptionalType", printed + "?", [struct])
+        config_type = descriptor("TupleType", signature, [calls.desc("String"), optional])
+        item = fixtures.struct_type({k: (v, False) for k, v in types.items()})
+        item["text"] = printed
+        settings = f.call("Nothing", [optional], {"kind": 8, "text": f"Optional<{printed}>", "flags": 0, "item": item})
+        pattern = calls.literal("String", "^a")
+        config = f.expr("List", children=[pattern, settings], annotation={"kind": 2, "text": signature, "flags": 0})
+        value = f.call("Nothing", [calls.desc("String?")], calls.annotation("String?"))
+        test = calls.apply("Re2.Grep", ("String?",), "Bool", [value], automap=False)
+        nodes = {e["id"]: e for e in f.expressions}
+        fn = nodes[test]["children"][0]
+        args = nodes[fn]["children"]
+        args[1], args[5], args[7] = config, config_type, calls.list()
+        atom = nodes[pattern]["children"][0]
+        for text, expected in (("^a", "Re2.Grep"), (r"^a\$", "Re2.Grep"), ("^a$", "Re2.Match")):
+            nodes[atom]["content_hex"] = fixtures.hx(text)
+            actual = Lowerer(f.raw).scalar(test, None, {})
+            self.assertEqual(actual.expression["name"], expected)
+            self.assertEqual(actual.signature, ("Bool", False))
+        nodes[atom]["content_hex"] = fixtures.hx("(")
+        with self.assertRaisesRegex(AdapterError, "unsupported RE2 pattern"):
+            Lowerer(f.raw).scalar(test, None, {})
+        nodes[atom]["content_hex"] = fixtures.hx("abc")
+        item["items"][0]["type"]["text"] = "Uint32"
+        with self.assertRaisesRegex(AdapterError, "expected Bool"):
+            Lowerer(f.raw).scalar(test, None, {})
+        item["items"][0]["type"]["text"] = "Bool"
+        nodes[settings]["content_hex"] = fixtures.hx("Just")
+        with self.assertRaisesRegex(AdapterError, "expected Nothing"):
+            Lowerer(f.raw).scalar(test, None, {})
+
     def assert_filter(self, f, expression, expected):
         before = fixtures.Fixture().raw
         def predicate(row):

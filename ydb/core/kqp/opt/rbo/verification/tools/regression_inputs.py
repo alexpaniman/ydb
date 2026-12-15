@@ -554,6 +554,18 @@ def joined_scalar_examples():
             yield f"{prefix}id AS k, ({union}) AS v FROM {rhs} WHERE {gate};"
 
 
+def regexp_examples():
+    patterns = (".*foo.*", "foo.ar", "nomatch", "foo", "^foo$", "^.$", "foo..ar", ".*", "a.*b",
+                "a$", "foo.+ar", "foox?ar", "[a-z]", "f[Oo]o", "[^a]", r"foo\.foo", "é")
+    for full in (False, True):
+        for column in ("str", "u_str"):
+            for pattern in patterns:
+                literal = json.dumps(pattern, ensure_ascii=False)
+                predicate = f"Re2::Match({literal})({column})" if full else f"{column} REGEXP {literal}"
+                yield ('PRAGMA Kikimr.OptEnableOlapPushdownRegexp = "true";\n'
+                       f'SELECT id FROM `/Root/foo` WHERE {predicate} ORDER BY id;')
+
+
 def unicode_examples():
     """Keep character indices distinct from byte offsets and exercise AutoMap on V."""
     for column in ("S", "V"):
@@ -864,6 +876,20 @@ def prepare(directory, suite="subqueries"):
             "CREATE TABLE `/Root/ints` (id Int64 NOT NULL, x Int64, y Int64, z Int32, p Uint64, q Uint32, "
             "PRIMARY KEY(id)) WITH (Store = Column);",
         ])
+
+    if suite == "regexp":
+        path = RBO / "olap/kqp_rbo_olap_ut.cpp"
+        body = section(path.read_text(), "Y_UNIT_TEST(PredicatePushdown_Regexp)",
+                       "Y_UNIT_TEST(PredicatePushdown_MixStrictAndNotStrict)")
+        ddl, _, enabled, default, invalid = literals(body)
+        conditions = re.findall(r'"([^"]*REGEXP[^"]*)"', section(body, "predicates = {", "};"))
+        if len(conditions) != 6 or "REGEXP '('" not in invalid:
+            raise ValueError("unexpected PredicatePushdown_Regexp fixture")
+        add("PredicatePushdown_Regexp", path,
+            [f"{prefix} {condition} ORDER BY id;" for prefix in (enabled, default) for condition in conditions])
+        add("InvalidRegexp", path, [invalid])
+        add("GeneratedRegexp", None, regexp_examples())
+        return finish([ddl])
 
     if suite in ("ilike", "ilike-indexed"):
         if suite == "ilike":
@@ -1234,7 +1260,7 @@ if __name__ == "__main__":
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
                                             "double-reductions", "double-distinct", "mixed-double", "double-presence",
                                             "unary", "bitwise", "extrema", "integer-text", "some", "double-casts",
-                                            "temporal", "temporal-periods", "unicode", "ilike", "ilike-indexed",
+                                            "temporal", "temporal-periods", "unicode", "ilike", "ilike-indexed", "regexp",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()
