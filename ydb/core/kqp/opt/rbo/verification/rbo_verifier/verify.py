@@ -1405,6 +1405,32 @@ def _repeated_numeric_candidate(problem: Problem) -> smt.Term | None:
     return smt.or_(*hints) if hints else None
 
 
+def _disjoint_replay_impossible(problem: Problem, solver: str | Path, budget: _SolverBudget) -> bool:
+    """Test a necessary condition for a disjoint witness.
+
+    A replay must rule out the blocker for *every* choice assignment.
+    In particular it must do so with every free choice set to zero.
+    The blocker still checks the enabled guards, so an illegal schedule
+    cannot manufacture agreement. Leave all inputs and operations free.
+    Even a proof of overlap says nothing about the other outcomes.
+    """
+    blocker = problem.disjointness_blocker
+    if blocker is None or not problem.can_check_disjointness:
+        return False
+    remaining = budget.remaining_ms()
+    allowance = 2000 if remaining is None else min(2000, remaining // 4)
+    if not allowance:
+        return False
+    probe = _SolverBudget.start(allowance)
+    choices = problem.script.quantified_choice_dependencies((blocker,))
+    if not choices:
+        return False
+    predicate = smt.and_(smt.not_(blocker), *(smt.eq(c, smt.ZERO) for c in choices))
+    branch = MismatchBranch("possible_disjoint_input", predicate)
+    query = _query_obligation(replace(problem, semantic_mismatch=branch), solver, (), probe, branch)
+    return query.status == "unsat"
+
+
 def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
     """Prove that a concrete input distinguishes all admissible executions.
 
@@ -1467,6 +1493,10 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
             candidate = find_input(MismatchBranch("double_pair_input", probe))
             if candidate.status == "sat":
                 yield candidate, facts
+        # A SAT mismatch may just reflect two different schedules. Check
+        # whether any input can pass replay before sampling more models.
+        if _disjoint_replay_impossible(problem, solver, budget):
+            return
         # MIN and MAX can disagree on signed-zero or NaN payloads while
         # sharing a possible outcome. Prefer small finite inputs for pure
         # bit comparisons before looking for an arbitrary mismatch.

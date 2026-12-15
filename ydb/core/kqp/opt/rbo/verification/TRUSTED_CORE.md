@@ -186,6 +186,20 @@ a failing group unprobed, that candidate cannot establish a difference.
   the original solver deadline. Search constraints apply only to candidate
   queries. Failure to find a witness never proves equivalence.
 
+After the small binary64 probes, the verifier can sometimes rule out
+every disjoint witness with one SMT query. Replay requires that no
+choice of schedules permits either an empty execution language or a
+shared outcome. Test this necessary condition with all free choice
+variables set to zero. Leave the database and arithmetic functions
+unrestricted. Keep the original enabled guards and quantified checks
+for empty languages. A disabled schedule cannot supply an agreement.
+
+UNSAT here stops only the search for a disjoint witness. For example,
+the sets {0, 1} and {0} have a shared outcome and still differ. The
+verdict stays `UNKNOWN`. SAT or a timeout continues the search with
+the original replay obligation and all schedules free. This preliminary
+query receives at most two seconds and a quarter of the remaining budget.
+
 The [byte facts](rbo_verifier/text_facts.py) use up to 16 literal atoms
 of at most 1,024 code points each. This bounds pairwise checks at 256 per
 function. Each atom has known UTF-8 bytes, even for a `String` constant.

@@ -48,6 +48,55 @@ def _problem(script, left, right, *, mode=None, excluded=False):
 
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class ScheduleProofTest(unittest.TestCase):
+    def test_overlap_only_stops_witness_search_and_never_proves_equality(self):
+        # Both plans can return zero. Only the left can also return one.
+        script = smt.Script()
+        mode = floating.SEMANTIC_MODE
+        left, right = _choices(script, (0, 1)), _choices(script, (0,))
+        mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
+        problem = verify._finish_problem(script, {}, mismatch, [], semantic_mode=mode)
+        with patch.object(verify, "_query_obligation", wraps=verify._query_obligation) as checks:
+            result = verify.solve(problem, SOLVER, 2, 5000)
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertIsNone(result.witness)
+        names = [call.args[4].name for call in checks.call_args_list if call.args[4]]
+        self.assertIn("possible_disjoint_input", names)
+        self.assertNotIn("candidate_input", names)
+
+    def test_disabled_zero_schedule_cannot_hide_a_disjoint_witness(self):
+        # The result expressions agree at choice zero but that choice is
+        # disabled on the right. Every legal pair disagrees.
+        script = smt.Script()
+        mode = floating.SEMANTIC_MODE
+        left, right = _choices(script, (0,)), _choices(script, (1,))
+        mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
+        problem = verify._finish_problem(script, {}, mismatch, [], semantic_mode=mode)
+        self.assertFalse(verify._disjoint_replay_impossible(problem, SOLVER, verify._SolverBudget.start(5000)))
+        self.assertEqual(verify.solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
+
+    def test_replay_precheck_leaves_the_database_free_and_falls_back_on_timeout(self):
+        script = smt.Script()
+        mode = floating.SEMANTIC_MODE
+        present = script.fresh_constant("present", smt.BOOL)
+        rows = (relation.WitnessRow(present, {}),)
+        left = _family(smt.ite(present, smt.ONE, smt.ZERO))
+        right = _choices(script, (0,))
+        mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
+        problem = verify._finish_problem(script, {"t": rows}, mismatch, [], semantic_mode=mode)
+        check = verify._query_obligation
+
+        def timeout(*args, **kwargs):
+            if args[4] and args[4].name == "possible_disjoint_input":
+                return verify.SolverQuery("unknown", {})
+            return check(*args, **kwargs)
+
+        for implementation in (check, timeout):
+            with patch.object(verify, "_query_obligation", side_effect=implementation) as checks:
+                verdict = verify.solve(problem, SOLVER, 1, 5000)
+            self.assertTrue(any(c.args[4] and c.args[4].name == "possible_disjoint_input" for c in checks.call_args_list))
+            self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+            self.assertEqual(verdict.witness, {"t": [{}]})
+
     def test_sign_split_matches_magnitude_for_every_binary64_payload(self):
         script = smt.Script()
         bits = script.fresh_constant("bits", smt.INT)
