@@ -324,6 +324,11 @@ can give different sums even on the same bag. The verifier then needs a
 replayable difference or reports `UNKNOWN`. DISTINCT on Double and physical
 Double AVG states remain outside this path.
 
+Logical [SUM, MIN and MAX of Double](../TRUSTED_CORE.md#logical-sum-min-and-max-of-double)
+also accept nullable, required and computed inputs. The row check allows
+different addition orders and preserves distinct tied payloads such as
+`-0.0` and `+0.0`. It excludes floating DISTINCT and split reductions.
+
 Scalar handlers cover booleans, fixed-width integers, String/Utf8, temporal
 arithmetic and Decimal. They preserve optional values, lexical bindings,
 external parameters, SQL IN collections and checked casts. Normalized DateTime2

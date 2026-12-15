@@ -1434,6 +1434,15 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
             candidate = find_input(MismatchBranch("literal_input", smt.and_(search.predicate, hint)))
             if candidate.status == "sat":
                 yield candidate, smt.TRUE
+        # MIN and MAX can disagree on signed-zero or NaN payloads while
+        # sharing a possible outcome. Prefer small finite inputs for pure
+        # bit comparisons before looking for an arbitrary mismatch.
+        if binary64 and not problem.binary64_primitives and any(
+                c.type == "Double" for rows in problem.witness.values() for row in rows for c in row.cells.values()):
+            small = _small_numeric_candidate(problem, include_zero=False)
+            candidate = find_input(MismatchBranch("finite_input", smt.and_(search.predicate, small)))
+            if candidate.status == "sat":
+                yield candidate, smt.TRUE
         candidate = find_input(search)
         if candidate.status != "sat":
             return

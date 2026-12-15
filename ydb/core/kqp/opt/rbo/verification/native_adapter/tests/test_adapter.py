@@ -400,6 +400,21 @@ class LogicalSumTest(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "nullability"):
                             lower(f.raw)
 
+    def test_logical_double_inference_requires_an_ordinary_aggregate(self):
+        for operation in ("sum", "min", "max", "avg"):
+            for keyed in (False, True):
+                for nullable in (False, True):
+                    f, _, group = self.grouped_sum("Double", nullable, keyed=keyed)
+                    trait, = group["fields"]["traits"]
+                    trait["function"] = operation
+                    plan = parse_snapshot(lower(f.raw))
+                    result, = plan.plan.node_map()[group["id"]].aggregates
+                    self.assertTrue(result.binary64_reduction)
+                    self.assertEqual((result.output_type, result.output_nullable), ("Double", nullable or not keyed))
+                    trait["distinct"] = True
+                    with self.assertRaises(AdapterError):
+                        lower(f.raw)
+
     def test_inference_excludes_unknown_states_and_carriers(self):
         for source, phase, unwrap in (("Bool", "Undefined", False), ("Int64", "Final", False),
                                       ("Int64", "Intermediate", False), ("Int64", "Undefined", True)):

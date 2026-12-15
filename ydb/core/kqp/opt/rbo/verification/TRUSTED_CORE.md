@@ -240,6 +240,9 @@ distinguish two filters that compare these results with zero.
   positive sample is unsatisfiable, it includes zero, then drops
   the hint if needed. The agreement check retains only the decoded
   database, parameters and table facts.
+  When the problem needs only bit comparisons, the search can also try
+  positive finite Double samples first. This avoids starting with a pair
+  of signed zeros whose possible extreme payloads overlap.
   Any other function value, schedule or route remains free. A shared
   outcome, disabled execution language or reachable exclusion prevents
   confirmation. Neither query can prove equivalence. The original proof
@@ -1712,6 +1715,40 @@ A [projection proof](rbo_verifier/projection_congruence.py) can instead
 match the visits and tree choices of the same operator over unchanged
 inputs. [Tests](ut/test_double_average.py) compare every schedule and
 NULL mask through five slots with direct tree evaluation.
+
+### Logical SUM, MIN and MAX of Double
+
+These [reductions](rbo_verifier/aggregate.py) consume ordinary Double
+arguments in binary64 mode. NULLs and nonmembers are skipped. A global
+empty input or an all-NULL group gives NULL. Required input remains
+required in a nonempty keyed group. The adapter rejects DISTINCT and
+partial or final states on this path.
+
+SUM uses the same tree as [AVG](#logical-avg-of-double) without a
+division. [YQL](../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
+applies `AggrAdd(input, state)` for a SUM update. The
+[RBO builder](../physical_conversion/kqp_rbo_physical_aggregation_builder.cpp)
+uses `AggrAdd(state, input)`. Each combination can take either order,
+shared by the SUM lanes. This includes both implementations even on NaNs.
+The [choice audit](#checking-a-proposed-ordering) checks both the tree
+positions and the operand-order choices.
+
+[MiniKQL MIN](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_min.cpp)
+orders NaNs after all numbers, as does
+[MAX](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_max.cpp).
+Signed zeros are peers. All NaNs are peers. Selecting different members
+of a peer class can change observable bits. For each group and extremum
+the evaluator lets one slot win a tie. Every strictly better value must
+replace the current value. Thus only an extreme can survive, and choosing
+any extreme slot preserves its payload through the rest of the scan.
+This covers any reduction order without specifying a tie policy. Different
+extrema may choose independently, which can only make the universal check
+and disjointness replay harder. Proofs that erase input ordering or reuse
+an order-independent lookup exclude these reductions.
+
+The [tests](ut/test_double_reduction.py) compare both extrema against
+an independent ordering on all triples drawn from NULL, both infinities,
+two finite nonzero numbers, both zeros and two distinct NaN payloads.
 
 ### Required and nullable integer AVG
 

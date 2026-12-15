@@ -3258,7 +3258,7 @@ class SnapshotTest(unittest.TestCase):
                 ):
                     parse_snapshot(wrong_integer_type)
 
-            unsupported = snapshot_value(
+            floating = snapshot_value(
                 function,
                 input_type="Double",
                 phase="undefined",
@@ -3266,13 +3266,16 @@ class SnapshotTest(unittest.TestCase):
                 input_nullable=False,
                 output_nullable=True,
             )
-            unsupported["semantic_mode"] = BINARY64_SEMANTIC_MODE
-            with self.subTest(function=function, mutation="unsupported input type"):
-                with self.assertRaisesRegex(
-                    SnapshotError,
-                    "aggregate inputs may not consume Double",
-                ):
-                    parse_snapshot(unsupported)
+            with self.subTest(function=function, mutation="missing binary64 mode"):
+                with self.assertRaisesRegex(SnapshotError, "base-table Double needs explicit binary64 semantics"):
+                    parse_snapshot(floating)
+            floating["semantic_mode"] = BINARY64_SEMANTIC_MODE
+            parse_snapshot(floating)
+            for phase in ("intermediate", "final"):
+                floating["plan"]["nodes"][-1]["phase"] = phase
+                with self.subTest(function=function, mutation=phase):
+                    with self.assertRaisesRegex(SnapshotError, "requires ordinary logical aggregation"):
+                        parse_snapshot(floating)
 
         invalid_min_state = snapshot_value(
             "min",

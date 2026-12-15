@@ -182,13 +182,13 @@ def infer_row(node, sources, registry):
                 signature = ("Uint64", False)
             elif name == "avg":
                 require(fields["phase"] == "Undefined" and trait["unwrap"] is False and trait["distinct"] is False
-                        and (source_type in INTEGER_TYPES or is_decimal_type(source_type)),
-                        "untyped avg needs an ordinary logical integer or Decimal input")
+                        and (source_type in INTEGER_TYPES or source_type == "Double" or is_decimal_type(source_type)),
+                        "untyped avg needs an ordinary logical integer, Double or Decimal input")
                 signature = ("Double" if source_type in INTEGER_TYPES else source_type, nullable or not fields["keys"])
             elif name == "sum":
                 # Final SUM can merge partial COUNTs, with a different
                 # empty-input rule. Only infer the original logical SUM.
-                result_type = sum_result_type(source_type)
+                result_type = "Double" if source_type == "Double" else sum_result_type(source_type)
                 require(result_type is not None and fields["phase"] == "Undefined" and trait["unwrap"] is False,
                         "untyped sum needs a supported logical input without Unwrap")
                 signature = (result_type, nullable or not fields["keys"])

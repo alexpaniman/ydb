@@ -53,7 +53,7 @@ class DoubleAverageTest(unittest.TestCase):
                 guards = tuple(map(smt.bool_value, mask))
                 values = tuple(Value("Double", smt.not_(guard), bits) for guard, bits in zip(guards, payloads))
                 for schedule in product(*(range(n - 1) for n in range(size, 2, -1))):
-                    actual = aggregate.binary64_average_value(
+                    actual = aggregate.binary64_total(
                         trait, values, guards, kernel, tuple(map(smt.int_value, schedule)))
                     self.assertEqual(actual.is_null, smt.bool_value(not any(mask)))
                     if not any(mask):

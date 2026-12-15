@@ -28,7 +28,7 @@ def _bag_input(node: PlanNode) -> str | None:
         # observe a sequence and must stop the walk below.
         return node.right
     if (isinstance(node, Aggregate) and node.phase == "undefined" and node.aggregates
-            and all(t.function in {"count", "min", "max"} for t in node.aggregates)):
+            and all(t.function in {"count", "min", "max"} and not t.binary64_reduction for t in node.aggregates)):
         return node.input
     return None
 
