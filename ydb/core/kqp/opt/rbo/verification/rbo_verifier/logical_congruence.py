@@ -62,6 +62,7 @@ _PURE = frozenset({
     "lt", "lte", "gt", "gte", "in", "add", "sub", "mul", "div", "rem", "if", "if_present",
     "utf8_bytes", "widen_integral", "wrap_integral", "cast_integral", "decimal_to_int", "decimal_abs", "integer_abs",
     "cast_decimal", "utc_year", "to_timestamp", "stable_pickle", "cast_double", *DOUBLE_UNARY, "opaque_double",
+    "double_to_int", "round_double",
 })
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 _VOID = Expr("void", result_type=VOID, nullable=False)

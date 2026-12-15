@@ -1315,6 +1315,30 @@ bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
   --row-bounds 1 2 --solver "$solver"
 ```
 
+### Double casts and decimal rounding
+
+Run `python3 tools/regression_inputs.py "$inputs" --suite double-casts`
+and capture through `Logical rewrites II` in generic mode. These 62
+additional queries exercise [Double to integer casts](TRUSTED_CORE.md#binary64-scalar-expressions)
+and `Math::Round` with omitted, literal, named or column precision.
+
+| Standalone check in both directions | Proofs | Counterexamples | Unknown |
+|---|---:|---:|---:|
+| Projection congruence at 1, 2, 3, 10 and 10¹⁸ rows, per bound | 124 | 0 | 0 |
+| Explicit SMT at one and two rows, per bound | 124 | 0 | 0 |
+| Omitted precision versus zero | 4 | 0 | 0 |
+| Change rounding, precision or signedness in a NULL test | 0 | 68 | 0 |
+
+KQP reproduced all 68 differing output bags on the verifier inputs.
+Reading back both Double columns preserved their exact bits. The verifier
+established disjoint outcomes directly in 16 cases and used sampled
+primitive values for replay in 52. Separately, 664 cast results on 83
+boundary inputs and 63 rounding results matched native execution.
+
+Inputs 01 and 02 illustrate why adding a round before a cast can change
+the result. With `id = 4`, `k = 1` and `x = 0.5`, `CAST(x AS Int8)`
+returns 0 while `CAST(Math::Round(x) AS Int8)` returns 1.
+
 ### Shared-order SOME
 
 Generate `python3 tools/regression_inputs.py "$inputs" --suite some`

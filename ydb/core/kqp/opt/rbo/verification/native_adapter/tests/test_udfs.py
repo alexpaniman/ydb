@@ -328,6 +328,37 @@ class UdfTest(unittest.TestCase):
                 with self.assertRaisesRegex(AdapterError, "settings differ"):
                     lower(f.raw)
 
+    def test_round_precision_is_optional_and_named(self):
+        f = fixtures.Fixture()
+        u = Calls(f)
+        signature = "Callable<(Double{Flags:AutoMap},['Precision':Int32?])->Double>"
+        ty = {"kind": 9, "text": f"Type<{signature}>", "flags": 0}
+        cached = f.call("CallableType", [u.list(u.atom("1")), u.list(u.desc("Double")),
+                        u.list(u.desc("Double"), u.atom(""), u.atom("1")),
+                        u.list(u.desc("Int32?"), u.atom("Precision"))], ty)
+        fn = f.call("Udf", [u.atom("Math.Round"), f.call("Void", [], fixtures.data_type("Void")),
+                           u.desc("Void"), u.atom(""), cached, u.desc("Void"), u.atom(""),
+                           u.list(u.list(u.atom("strict")))], {"kind": 12, "text": signature, "flags": 0})
+        number = u.literal("Double", "-0.5")
+        singleton = {"kind": 2, "text": "Tuple<Double>", "flags": 0}
+        positional = f.expr("List", children=[number], annotation=singleton)
+        index = u.atom("0")
+        argument = f.call("Nth", [positional, index], u.annotation("Double"))
+        shift = f.call("Just", [u.literal("Int32", 0)], u.annotation("Int32?"))
+        field = u.atom("Precision")
+        option_type = {"kind": 3, "text": "Struct<'Precision':Int32?>", "flags": 0,
+                       "items": [{"name_hex": fixtures.hx("Precision"), "type": u.annotation("Int32?")}]}
+        options = f.call("AsStruct", [u.list(field, shift)], option_type)
+        self.assert_filter(f, lambda _: f.call("Apply", [fn, argument], u.annotation("Double")),
+                           lambda _: f.call("NamedApply", [fn, positional, options], u.annotation("Double")))
+        for node, replacement in ((field, "precision"), (index, "1")):
+            target = next(n for n in f.expressions if n["id"] == node)
+            saved = target["content_hex"]
+            target["content_hex"] = fixtures.hx(replacement)
+            with self.assertRaises(AdapterError):
+                lower(f.raw)
+            target["content_hex"] = saved
+
     def test_math_nan(self):
         f = fixtures.Fixture()
         u = Calls(f)

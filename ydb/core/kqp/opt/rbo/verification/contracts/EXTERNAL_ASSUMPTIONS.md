@@ -56,6 +56,12 @@ as elsewhere in the verifier. Mixed result bundles use this
 same mode for every root and side; receipts record it. The integral-AVG
 arithmetic exclusion remains mandatory in the corresponding row checks.
 
+Double to integer `SafeCast` follows
+[`TFloatToIntegralImpl`](../../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_convert.cpp)
+and [`MaxFloor`](../../../../../../../util/generic/ylimits.h). Both the
+interpreter and generated code classify zero and subnormal inputs before
+range checks. A normal input must fit before truncation toward zero.
+
 Only `binary64_ground_replay` witnesses require the
 [sampled primitive values](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions).
 They assume IEEE binary64 round-to-nearest with nontrapping division
@@ -67,6 +73,10 @@ applies `Math.Sqrt` to the quotient. A square root of the NaN from
 No NaN payload is fixed. For the [Math UDFs](../../../../../../../yql/essentials/udfs/common/math/math_udf.cpp)
 replay uses floor toward negative infinity, ceiling toward positive
 infinity and truncation toward zero, preserving the sign of a zero result.
+For `Math.Round`, the [runtime](../../../../../../../yql/essentials/udfs/common/math/math_ir.h)
+defaults an omitted or NULL precision to zero. The sampled results use
+[`RoundToDecimal<long double>`](../../../../../../../yql/essentials/udfs/common/math/lib/round.h)
+with factor `10^precision`, followed by conversion to Double.
 Bounded equivalence proofs and `disjoint_outcomes` witnesses continue to
 allow every shared deterministic implementation.
 

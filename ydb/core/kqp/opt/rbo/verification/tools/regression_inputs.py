@@ -216,6 +216,21 @@ def integer_text_examples(integers):
             yield select(f"String::AsciiTo{op}({source})")
 
 
+def double_cast_examples():
+    """Narrow a Double before or after a checked rounding operation."""
+    for column in ("x", "y"):
+        for width in (8, 16, 32, 64):
+            for kind in ("Int", "Uint"):
+                cast = f"CAST({column} AS {kind}{width})"
+                for term in (cast, f"CAST(Math::Round({column}) AS {kind}{width})"):
+                    yield (f"PRAGMA YqlSelect='force';\nSELECT {term} AS result FROM `/Root/t` "
+                           "WHERE k > 0 AND id > 3;")
+                yield f"PRAGMA YqlSelect='force';\nSELECT id FROM `/Root/t` WHERE k > 0 AND {cast} IS NULL;"
+        for precision in ("", ", 0", ", 2", ", -2", ", p", ", q", ", 1 AS Precision"):
+            yield (f"PRAGMA YqlSelect='force';\nSELECT Math::Round({column}{precision}) AS result "
+                   "FROM `/Root/t` WHERE k > 0 AND id > 3;")
+
+
 def some_examples(table):
     """Keep row choice shared between required and optional arguments."""
     for keys, suffix in (("", ""), ("k, ", " GROUP BY k")):
@@ -847,6 +862,11 @@ def prepare(directory, suite="subqueries"):
         return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, s String, t Utf8, r String NOT NULL, "
                        + fields + ", PRIMARY KEY(id)) WITH (Store = COLUMN);"])
 
+    if suite == "double-casts":
+        add("GeneratedDoubleCast", None, double_cast_examples())
+        return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, x Double, y Double NOT NULL, "
+                       "p Int32, q Int32 NOT NULL, PRIMARY KEY(id)) WITH (Store = COLUMN);"])
+
     if suite in ("extrema", "some"):
         schema = []
         types = ("Int8", "Int16", "Int32", "Int64", "Uint8", "Uint16", "Uint32", "Uint64",
@@ -1088,7 +1108,7 @@ if __name__ == "__main__":
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
                                             "double-reductions", "double-distinct", "mixed-double", "double-presence",
-                                            "unary", "bitwise", "extrema", "integer-text", "some",
+                                            "unary", "bitwise", "extrema", "integer-text", "some", "double-casts",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()

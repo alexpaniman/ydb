@@ -1200,7 +1200,7 @@ def _parse_expr(
             null_safe=_bool(obj.get("null_safe", False), f"{path}.null_safe"),
         )
 
-    if kind in BIT_BINARY or kind in SCALAR_EXTREMA or kind in {"add", "sub", "mul", "div", "rem"}:
+    if kind in BIT_BINARY or kind in SCALAR_EXTREMA or kind in {"add", "sub", "mul", "div", "rem", "round_double"}:
         _keys(obj, {"kind", "left", "right", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -1252,7 +1252,7 @@ def _parse_expr(
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
 
-    if kind in {"cast_integral", "widen_integral", "wrap_integral", "decimal_to_int"}:
+    if kind in {"cast_integral", "widen_integral", "wrap_integral", "decimal_to_int", "double_to_int"}:
         _keys(obj, {"kind", "arg", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -2604,6 +2604,20 @@ def _infer_expr(
         if argument.name not in sources or expr.result_type != result or expr.nullable != argument.nullable:
             _fail(path, f"invalid {expr.kind} input, result or nullability")
         return ValueType(result, argument.nullable)
+
+    if expr.kind == "double_to_int":
+        argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
+        if not binary64_mode or argument.name != DOUBLE or expr.result_type not in INTEGER_TYPES or not expr.nullable:
+            _fail(path, "double_to_int requires binary64 mode, a Double input and a nullable integer result")
+        return ValueType(expr.result_type, True)
+
+    if expr.kind == "round_double":
+        argument = infer(expr.args[0], columns, f"{path}.left", bindings)
+        precision = infer(expr.args[1], columns, f"{path}.right", bindings)
+        if (not binary64_mode or argument.name != DOUBLE or precision.name != "Int32"
+                or ValueType(expr.result_type, expr.nullable) != argument):
+            _fail(path, "round_double requires binary64 mode, Double and Int32 precision")
+        return argument
 
     if expr.kind == "cast_double" or expr.kind in DOUBLE_UNARY:
         if not binary64_mode:

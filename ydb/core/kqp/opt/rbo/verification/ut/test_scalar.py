@@ -1926,6 +1926,49 @@ class Binary64ScalarTest(unittest.TestCase):
     def setUp(self):
         self.encoder = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)
 
+    def test_integer_cast_checks_range_before_truncation(self):
+        x = Expr("column", column="x")
+        for kind in sorted(INTEGER_TYPES):
+            low, end = integer_bounds(kind)
+            samples = [None, -math.inf, math.inf, math.nan, -0.0, 0.0, -0.5, 0.5, -1.5, 1.5,
+                       -5e-324, 5e-324, -2.0**-1022, -2.0**-1023]
+            for boundary in (float(low), float(end - 1), float(end)):
+                samples.extend((math.nextafter(boundary, -math.inf), boundary, math.nextafter(boundary, math.inf)))
+            for power in range(64):
+                samples.extend((1.75 * 2**power, -1.75 * 2**power))
+            expr = Expr("double_to_int", (x,), result_type=kind, nullable=True)
+            for number in samples:
+                payload = floating.exact_bits(0 if number is None else number)
+                row = {"x": Value("Double", smt.bool_value(number is None), payload)}
+                with self.subTest(kind=kind, number=number):
+                    result = self.encoder.evaluate(expr, row)
+                    # Python compares the float directly against exact integer
+                    # endpoints, even when end - 1 is not representable.
+                    present = number is not None and (abs(number) < 2.0**-1022 or low <= number <= end - 1)
+                    self.assertEqual(_ground(result.is_null), not present)
+                    if present:
+                        self.assertEqual(_ground(result.value), int(number))
+
+    def test_double_cast_and_round_signatures(self):
+        columns = {"x": Column("x", "Double", False), "p": Column("p", "Int32", True)}
+        x, p = Expr("column", column="x"), Expr("column", column="p")
+        cast = Expr("double_to_int", (x,), result_type="Uint64", nullable=True)
+        rounding = Expr("round_double", (x, p), result_type="Double", nullable=False)
+        for expr in (cast, rounding):
+            with self.assertRaises(SnapshotError):
+                _infer_expr(expr, columns, "op")
+            self.assertEqual(_infer_expr(expr, columns, "op", binary64_mode=True).name, expr.result_type)
+        for malformed in (Expr("double_to_int", (x,), result_type="Uint64", nullable=False),
+                          Expr("double_to_int", (p,), result_type="Int64", nullable=True),
+                          Expr("round_double", (x, x), result_type="Double", nullable=False)):
+            with self.assertRaises(SnapshotError):
+                _infer_expr(malformed, columns, "op", binary64_mode=True)
+        row = {"x": Value("Double", smt.FALSE, floating.ONE.bits)}
+        absent = self.encoder.evaluate(rounding, {**row, "p": Value("Int32", smt.TRUE, smt.ONE)})
+        zero = self.encoder.evaluate(rounding, {**row, "p": Value("Int32", smt.FALSE, smt.ZERO)})
+        self.assertEqual(absent, zero)
+        self.assertEqual(absent.is_null, smt.FALSE)
+
     def test_numeric_and_null_safe_equality_leave_result_identity_unchanged(self):
         nan = 0x7FF8000000000001
         negative = 1 << 63

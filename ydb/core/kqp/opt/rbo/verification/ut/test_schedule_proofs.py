@@ -295,6 +295,10 @@ class ScheduleProofTest(unittest.TestCase):
                 rounded = getattr(math, name)(x)
                 expected_value = rounded or math.copysign(0.0, x)
                 check(kernel.round_to_integer(name, floating.literal_bits(bits(x))), expected_value)
+            for precision in (-2, 0, 1, 2, 4):
+                factor = 10.0 ** precision
+                expected_value = math.floor(x / factor + 0.5) * factor
+                check(kernel.round_decimal(floating.literal_bits(bits(x)), smt.int_value(precision)), expected_value)
         check(kernel.sqrt(kernel.div(floating.ZERO, floating.ZERO)), math.nan)
         facts = floating.replay_facts(kernel.primitives)
         script.assert_obligation(smt.TRUE)
