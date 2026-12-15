@@ -343,21 +343,27 @@ def guarded_keyed_scalar(left, right, bound, originals, exclusions):
     of site, any error is exactly a count above one at a probe. No timing
     assumption is needed. The solver must still check the exclusions.
     """
-    if any(s.semantic_mode or s.stage_graph or not preserves_filter_demand(s) for s in originals):
+    sites = {b.scalar_guard_side: b.logical_guard_node or b.matched_guard_node for b in exclusions}
+    if len(sites) != len(exclusions):
         return False
-    sites = {b.scalar_guard_side: b for b in exclusions}
-    if not sites or len(sites) != len(exclusions) or not sites.keys() <= {"before", "after"}:
+    raw = {b.scalar_guard_side for b in exclusions if b.logical_guard_node is not None}
+    return _guarded_bags(left, right, bound, originals, sites, raw)
+
+
+def _guarded_bags(left, right, bound, originals, sites, raw):
+    """Compare outputs and attached counts at the original bound, subject to the named exclusions."""
+    if (not sites or not sites.keys() <= {"before", "after"}
+            or any(s.semantic_mode or s.stage_graph or not preserves_filter_demand(s) for s in originals)):
         return False
     try:
         obligations = []
         for side, validated in (("before", left), ("after", right)):
             plan = validated.snapshot.plan
             guards = [n.id for n, _ in _guards(plan)]
-            site = sites.get(side)
-            if guards != ([site.logical_guard_node or site.matched_guard_node] if site else []):
+            if guards != ([sites[side]] if side in sites else []):
                 return False
             # Compare attached counts, as justified by the exclusions above.
-            split = _split(validated, bound, "consumer", raw_guard=site.logical_guard_node if site else None)
+            split = _split(validated, bound, "consumer", raw_guard=sites[side] if side in raw else None)
             if split is None:
                 return False
             obligations.append(split)
@@ -380,3 +386,50 @@ def guarded_keyed_scalar(left, right, bound, originals, exclusions):
         return False
     except SnapshotError:
         return False
+
+
+def unprobed_key_bound(validated: ValidatedPlan) -> tuple[str, int] | None:
+    """Return the guard site and the row support for two occurrences of one key.
+
+    Keep the inputs of two occurrences in that group. Positive bag operators
+    lose rows under deletion, so the probe can only shrink. Every surviving
+    group retains its key and its count cannot increase, with Uint64 headroom
+    checked separately at the full bound. Hence no new failing match can
+    appear. A match on MIN, the count or a computed output lacks this property.
+    This also sizes diagnostics. A proof additionally needs _guarded_bags
+    to establish totality, demand and equality at the original bound.
+    """
+    from .global_scalar import unprobed_bound
+    snapshot = validated.snapshot
+    guards = _guards(snapshot.plan)
+    if len(guards) != 1:
+        return None
+    (checked, column), = guards
+    join = _attachment(validated, checked, column)
+    nodes = snapshot.plan.node_map()
+    counted = _counted_scalar(nodes, checked, column, validated.schemas, allow_group_keys=True)
+    if join is None or not counted or not counted[0].keys:
+        return None
+    group, _ = counted
+    keys = {c.output for c in checked.columns
+            if c.expression.kind == "column" and c.expression.column in group.keys}
+    if any(key.right not in keys for key in join.keys):
+        return None
+    width = unprobed_bound(snapshot, group.input, snapshot, join.left)
+    return (checked.id, width) if width is not None else None
+
+
+def guard_reduction(left, right, bound, originals) -> tuple[frozenset[tuple[str, str]], int] | None:
+    """Reduce only unused failures. The row evaluator must confirm the same matched sites."""
+    sites = {}
+    maximum = 0
+    for side, validated in (("before", left), ("after", right)):
+        support = unprobed_key_bound(validated)
+        if support is None:
+            # _guarded_bags rejects any guard absent from sites.
+            continue
+        sites[side], width = support
+        maximum = max(maximum, width)
+    if not _guarded_bags(left, right, bound, originals, sites, raw=frozenset()):
+        return None
+    return frozenset(sites.items()), maximum

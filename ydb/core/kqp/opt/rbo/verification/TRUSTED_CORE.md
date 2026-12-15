@@ -2747,6 +2747,29 @@ the failing count. Outer joins and anti joins are excluded because
 deleting a match can introduce a probe. A nontrivial aggregate can
 change its output value when one of its input rows disappears.
 
+#### Unread groups in a correlated scalar
+
+The [keyed rule](rbo_verifier/keyed_scalar.py) applies the same
+source bound to one group in a checked COUNT/MIN lookup. Before
+reducing the rows, it proves equality of the successful result bags
+and agreement on failures at probes for the requested bound. It
+checks COUNT headroom at that bound too. This leaves only the
+possibility that a group fails and no failing group is read.
+
+Keep two input occurrences from one failing group, with both of their
+derivations. The group still fails because COUNT includes every row.
+Other groups can disappear or shrink. The left join must match only
+on direct copies of group keys, with no residual predicate. Otherwise
+a changing MIN or COUNT could introduce a match. Every probe that
+survives deletion keeps its key and any operand required to read the
+scalar. Consequently every failing read in the smaller database would
+also have occurred in the original one.
+
+The evaluator must identify exactly the same checked sites as the
+proof and exclude all unread failures there. A satisfiable exclusion
+leaves the comparison inconclusive. The [four-row control](native_adapter/tests/test_keyed_scalar.py)
+shows why retaining just two base rows for a self-join would be unsafe.
+
 The [bag comparison](rbo_verifier/logical_congruence.py) can normalize
 MIN over separate duplicate elimination to MIN(DISTINCT value). A
 neighboring COUNT can prevent the same normalization on the other side.

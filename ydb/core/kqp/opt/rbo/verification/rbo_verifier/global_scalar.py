@@ -215,7 +215,7 @@ def global_scalar_equivalent(left, right, bound, originals, *, exclusions=()):
     })
 
 
-def _row_support(fragment: Snapshot) -> Counter[str] | None:
+def _row_support(fragment: Snapshot, root: str) -> Counter[str] | None:
     """Bound the base rows needed to preserve one occurrence in a closed lookup.
 
     Every accepted node is monotone under deletion. Keep a derivation of
@@ -250,15 +250,19 @@ def _row_support(fragment: Snapshot) -> Counter[str] | None:
             return maximum
         return None
 
-    return support(fragment.plan.root)
+    return support(root)
+
+
+def unprobed_bound(lookup: Snapshot, source: str, probe: Snapshot, consumer: str) -> int | None:
+    """Keep two derivations per failing lookup. Probe rows need no witnesses."""
+    rows = _row_support(lookup, source)
+    if rows is None or _row_support(probe, consumer) is None:
+        return None
+    return 2 * max(rows.values(), default=1)
 
 
 def unread_bound(use: GlobalUse) -> int | None:
-    """Keep two derivations per failing lookup. Probe rows need no witnesses."""
-    rows = _row_support(use.lookup)
-    if rows is None or _row_support(use.probe) is None:
-        return None
-    return 2 * max(rows.values(), default=1)
+    return unprobed_bound(use.lookup, use.lookup.plan.root, use.probe, use.probe.plan.root)
 
 
 def guard_reduction(left, right, bound, originals) -> tuple[frozenset[tuple[str, str]], int] | None:

@@ -246,8 +246,10 @@ class LogicalComparison:
         """Check the original observation and any terminal before reducing a guard query."""
         if self.input_order is not False or self._input_proof("logical_guarded_congruence", "bag") is None:
             return None
-        from .global_scalar import guard_reduction
-        return guard_reduction(*self.inputs, self.row_bound, tuple(root.snapshot for root in self.roots))
+        from . import global_scalar, keyed_scalar
+        originals = tuple(root.snapshot for root in self.roots)
+        return (global_scalar.guard_reduction(*self.inputs, self.row_bound, originals)
+                or keyed_scalar.guard_reduction(*self.inputs, self.row_bound, originals))
 
     def in_domain_method(
         self,

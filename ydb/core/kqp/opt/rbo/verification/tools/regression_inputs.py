@@ -554,6 +554,33 @@ def joined_scalar_examples():
             yield f"{prefix}id AS k, ({union}) AS v FROM {rhs} WHERE {gate};"
 
 
+def keyed_self_scalar_examples():
+    """Test whether every group with two lookup rows must reach a probe."""
+    prefix = "PRAGMA YqlSelect='force';\nSELECT "
+    for key in ("r.b = s.b", "r.d = s.d", "r.b = s.b AND r.c = s.c"):
+        for project in (False, True):
+            # With r.a > 0 a probe can miss at most one lookup row if
+            # s.a > 1, but can miss a whole failing pair if s.a > 2.
+            for table, outer, inner in (
+                ("t1", "", ""), ("t1", "", "r.a > 0l"),
+                ("t1", "s.a > 0l", "r.a > 0l"), ("t1", "s.a > 0l", "r.a > 1l"),
+                ("t1", "s.a > 1l", "r.a > 0l"), ("t1", "s.a > 2l", "r.a > 0l"),
+                ("t2", "", ""),
+            ):
+                body = key + (f" AND {inner}" if inner else "")
+                scalar = f"(SELECT r.e FROM `/Root/{table}` AS r WHERE {body})"
+                fields = f"s.a, {scalar} AS v" if project else "s.a"
+                predicates = [p for p in (outer, "" if project else f"s.c > {scalar}") if p]
+                where = " WHERE " + " AND ".join(predicates) if predicates else ""
+                yield f"{prefix}{fields} FROM `/Root/t1` AS s{where} ORDER BY s.a;"
+
+    # Each matching pair needs a distinct negative and positive primary key.
+    scalar = ("(SELECT r.e FROM `/Root/t1` AS r INNER JOIN `/Root/t1` AS q "
+              "ON r.c = q.a AND r.a = q.c WHERE r.a < 0l AND q.a > 0l AND r.b = s.b)")
+    for where in ("", " WHERE s.a = 0l"):
+        yield f"{prefix}s.a, {scalar} AS v FROM `/Root/t1` AS s{where} ORDER BY s.a;"
+
+
 def text_size_cases():
     """Vary the byte check independently of the two-byte separator in the output."""
     for coalesce in (False, True):
@@ -819,6 +846,12 @@ def prepare(directory, suite="subqueries"):
             "CREATE TABLE `/Root/ints` (id Int64 NOT NULL, x Int64, y Int64, z Int32, p Uint64, q Uint32, "
             "PRIMARY KEY(id)) WITH (Store = Column);",
         ])
+
+    if suite == "keyed-self-scalars":
+        add("GeneratedKeyed", None, keyed_self_scalar_examples())
+        fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, d Int64, e Int64"
+        return finish([f"CREATE TABLE `/Root/{table}` ({fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"
+                       for table in ("t1", "t2")])
 
     if suite in SCALAR_SUITES:
         family, cases = SCALAR_SUITES[suite]
@@ -1147,7 +1180,8 @@ if __name__ == "__main__":
                                             "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
-                                            "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
+                                            "filtered-scalars", "distinct-scalars", "joined-scalars", "keyed-self-scalars",
+                                            "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
                                             "double-reductions", "double-distinct", "mixed-double", "double-presence",

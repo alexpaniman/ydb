@@ -21,7 +21,7 @@ from rbo_verifier.ir import (
     NativeContextBoundary, RequiredGroupBound, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder,
     Limit, SnapshotError, Stage, StageEdge, StageGraph, StageOutput, SubplanOutput, Table, UniqueKey, WINDOW_RANK_FRAME,
 )
-from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
+from rbo_verifier.keyed_scalar import guard_reduction, keyed_scalar_equivalent, unprobed_key_bound
 from rbo_verifier.logical_congruence import input_cardinality_bound
 from rbo_verifier.relation import Database
 from rbo_verifier.scalar import Encoder
@@ -87,6 +87,34 @@ def pair(*, domain=True, nullable=False, null_safe=False, gate=None, output=Fals
 def change(snapshot, ident, **fields):
     nodes = tuple(replace(n, **fields) if n.id == ident else n for n in snapshot.plan.nodes)
     return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes))
+
+
+def self_lookup(*, cutoff=1, unique=True, output=True, nullable=False, joined=False):
+    """Use one table for the probe and the decorrelated scalar."""
+    def test(name, op, value):
+        return Expr(op, (col(name), Expr("literal", result_type="Int64", nullable=False, value=value)))
+
+    for snapshot in pair(domain=False, output=output, nullable=nullable):
+        table = snapshot.tables[0]
+        columns = (*table.columns, Column("v", "Int64", True), Column("ref", "Int64", False))
+        table = replace(table, columns=columns, unique_keys=(UniqueKey(("z",), False),) if unique else ())
+        probe, lookup, *rest = snapshot.plan.nodes
+        lookup = replace(lookup, table=table.name, columns=(
+            ScanColumn("p", "k"), ScanColumn("v", "v"), ScanColumn("z", "w"), ScanColumn("ref", "target")))
+        if joined:
+            # Each negative id points at a positive id that points back.
+            # Two occurrences require four rows, none with the probe id 0.
+            probe = replace(probe, predicate=test("z", "eq", 0))
+            negative = replace(lookup, id="negative", predicate=test("w", "lt", 0))
+            positive = Scan("positive", table.name, (ScanColumn("z", "r"), ScanColumn("ref", "partner")),
+                            test("r", "gt", 0), None)
+            both = Join(lookup.id, negative.id, positive.id, "inner",
+                        (JoinKey("w", "partner"), JoinKey("target", "r")), TRUE)
+            nodes = (probe, negative, positive, both, *rest)
+        else:
+            nodes = (replace(probe, predicate=test("z", "gt", cutoff)),
+                     replace(lookup, predicate=test("w", "gt", 0)), *rest)
+        yield replace(snapshot, tables=(table,), plan=replace(snapshot.plan, nodes=nodes))
 
 
 def deduplicate_lookup(before):
@@ -652,6 +680,54 @@ class AssignedScalarTests(unittest.TestCase):
 
 
 class KeyedScalarTests(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_unprobed_failure_depends_on_shared_unique_key_and_cutoff(self):
+        bound = 10**18
+        for options, status in (
+            ({}, "VERIFIED_BOUNDED"),
+            (dict(output=False, nullable=True), "VERIFIED_BOUNDED"),
+            (dict(cutoff=2), "UNKNOWN"),
+            (dict(unique=False), "UNKNOWN"),
+        ):
+            before, after = self_lookup(**options)
+            for a, b in ((before, after), (after, before)):
+                with self.subTest(options=options, reverse=a is after):
+                    problem = verify.build_transformation_pair_problem(a, b, bound, 5000, observation_snapshot=before)
+                    self.assertEqual(problem.solver_row_bound, 2)
+                    self.assertEqual(problem.proof_method, "logical_guarded_congruence")
+                    self.assertEqual(verify.solve(problem, SOLVER, bound, 5000).status, status)
+                    explicit = verify.build_transformation_pair_problem(
+                        a, b, 2, 5000, observation_snapshot=before, explicit_rows=True)
+                    self.assertIsNone(explicit.solver_row_bound)
+                    self.assertEqual(verify.solve(explicit, SOLVER, 2, 5000).status, status)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_unprobed_self_join_needs_two_complete_derivations(self):
+        a, b = self_lookup(joined=True)
+        for bound, status in ((3, "VERIFIED_BOUNDED"), (4, "UNKNOWN"), (10**18, "UNKNOWN")):
+            problem = verify.build_transformation_pair_problem(
+                a, b, bound, 5000, observation_snapshot=a, explicit_rows=bound <= 4)
+            self.assertEqual(problem.solver_row_bound, 4 if bound > 4 else None)
+            self.assertEqual(verify.solve(problem, SOLVER, bound, 5000).status, status)
+        probe = guard_probe.prepare(a, b, a, 10**18, 5000)
+        example = guard_probe.check(probe, SOLVER, 10**18, 5000)["guard_example"]
+        self.assertEqual(example["sample_bounds"]["row_bound"], 4)
+        self.assertEqual(len(example["witness"]["P"]), 4)
+
+    def test_reduction_requires_stable_group_keys_and_full_count_headroom(self):
+        a, b = self_lookup(unique=False)
+        checked = b.plan.node_map()["checked"]
+        self.assertEqual(unprobed_key_bound(ValidatedPlan(b)), ("checked", 2))
+        self.assertIsNone(guard_reduction(ValidatedPlan(a), ValidatedPlan(b), 2**64, (a, b)))
+        # MIN can change after deletion, creating a new match.
+        changed = change(b, "checked", columns=(*checked.columns, Projection("m", col("m"))))
+        changed = change(changed, "attach", keys=(JoinKey("p", "m"),))
+        self.assertIsNone(unprobed_key_bound(ValidatedPlan(changed)))
+        limit = Limit("first", "probe", ONE, None, "undefined")
+        limited = change(b, "attach", left=limit.id)
+        limited = replace(limited, plan=replace(limited.plan, nodes=(*limited.plan.nodes, limit)))
+        self.assertIsNone(unprobed_key_bound(ValidatedPlan(limited)))
+
     def test_only_a_complete_parameter_tuple_fixes_the_group(self):
         for dtype in ("Bool", "Date", "Utf8", "Decimal(12,2)"):
             _, snapshot = pair(key_type=dtype, nullable=True)
