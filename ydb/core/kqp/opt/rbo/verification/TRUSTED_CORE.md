@@ -4170,6 +4170,16 @@ uses a common nondecreasing epoch number for all reductions in that arm.
 Each (key, epoch) produces one partial. The final visit can reorder all
 partials and skips the padding separately for each result.
 
+Even a keyless intermediate can emit one row per input. The [aggregate
+definition](rbo_verifier/ir.py) shares the flush condition with the row
+evaluator, the [LIMIT check](rbo_verifier/analysis.py) and the [shared
+subtree proof](rbo_verifier/shared_subtrees.py). For example, two LIMIT 1
+branches over the same partial SUM can both select rows. A completed
+keyless SUM emits at most one row per task. The distinction also matters
+for a later AVG. Separate flushes of MIN(Double) can pass `2^53`, `1`
+and `-2^53` through an Int64 cast to AVG. Adding the first two in
+binary64 loses the unit. Cancelling the large values first preserves it.
+
 The [Double split proof](rbo_verifier/split_aggregate.py) requires exact
 group keys. It reconstructs the direct reductions and checks each for
 stability before comparing the projected bags. With at most one source

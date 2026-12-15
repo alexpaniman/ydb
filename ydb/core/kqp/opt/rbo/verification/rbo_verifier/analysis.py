@@ -372,10 +372,11 @@ def _order_insensitive_limits(
     @cache
     def bound(node_id: str) -> int | None:
         node = nodes[node_id]
-        if isinstance(node, EmptySource) or (
-            isinstance(node, Aggregate) and not node.keys and not node.distinct_all
-        ):
+        if isinstance(node, EmptySource):
             return tasks[node_id]
+        if isinstance(node, Aggregate):
+            # Each nonempty (key, flush epoch) requires at least one input.
+            return tasks[node_id] if node.at_most_one_row_per_task else input_bound(node)
         if isinstance(node, (Project, Filter, OuterBind, Sort, Limit)):
             source = input_bound(node)
             if isinstance(node, Limit):

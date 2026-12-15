@@ -51,8 +51,7 @@ def order_independent_groups(context, bound, work_limit):
         n = nodes[key]
         if isinstance(n, Scan):
             return table_rows(bound, tables[n.table])
-        if isinstance(n, EmptySource) or (isinstance(n, Aggregate) and not n.keys
-                and not (n.phase == "intermediate" and any(t.function == "stddev_samp" for t in n.aggregates))):
+        if isinstance(n, EmptySource) or isinstance(n, Aggregate) and n.at_most_one_row_per_task:
             return 1
         if isinstance(n, (Project, Filter, Sort, Aggregate, OuterBind)):
             return max_rows(n.input)
@@ -79,7 +78,7 @@ def order_independent_groups(context, bound, work_limit):
     def stable_group(key):
         n = nodes[key]
         schema = context.schemas[n.input]
-        if any(schema[k].type == DOUBLE for k in n.keys):
+        if n.may_flush or any(schema[k].type == DOUBLE for k in n.keys):
             return False
 
         def stable(rows):
@@ -160,7 +159,7 @@ def _copyable_nodes(context, bound, families, work_limit):
             n = nodes[parent]
             if isinstance(n, Sort) and n.phase == "undefined":
                 continue  # A fresh sort admits every ordering of its peers.
-            if isinstance(n, Aggregate) and not n.keys and stable_group(parent):
+            if isinstance(n, Aggregate) and n.at_most_one_row_per_task and stable_group(parent):
                 continue  # A single group has no output visitation to preserve.
             if isinstance(n, UnionAll) and (final := split_arms(parent).get(key)) is not None:
                 # This input contributes nothing to order-sensitive states.
