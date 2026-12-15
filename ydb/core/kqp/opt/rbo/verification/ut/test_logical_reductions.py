@@ -2,17 +2,24 @@
 from itertools import permutations, product
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import endpoint_probe, verify
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, endpoint_probe, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    AggregateTrait, BINARY64_SEMANTIC_MODE, SnapshotError, parse_snapshot,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_logical_kernel_problem_for_tests, query_solver
 from .test_key_only_aggregate import _snapshot
 from .test_verify import SOLVER
 
 
-def reduction(name, *, repeated=False, distinct=False):
+def reduction(name, *, repeated=False, distinct=False, kind="Int64"):
     decimal = name == "avg"
-    raw = _snapshot(type_name="Decimal(7,2)" if decimal else "Int64")
-    lane = dict(input="a.k", output="v", function=name, type="Decimal(7,2)" if decimal else "Int64",
+    if decimal:
+        kind = "Decimal(7,2)"
+    raw = _snapshot(type_name=kind)
+    if kind == "Double":
+        raw["semantic_mode"] = BINARY64_SEMANTIC_MODE
+    lane = dict(input="a.k", output="v", function=name, type=kind,
                 nullable=True, distinct=distinct, unwrap=False)
     if decimal:
         lane["state"] = dict(sum_type="Decimal(35,2)", count_type="Uint64", nullable=True)
@@ -23,6 +30,34 @@ def reduction(name, *, repeated=False, distinct=False):
 
 
 class LogicalReductionTest(unittest.TestCase):
+    def test_some_preserves_selected_payload_in_visit_order(self):
+        for kind, a, b in (("Bool", smt.FALSE, smt.TRUE), ("Utf8", smt.ZERO, smt.ONE),
+                           ("Double", smt.int_value(1 << 63), smt.int_value(0x7FF800000000003F)),
+                           ("Decimal(7,2)", smt.int_value(-70), smt.int_value(288))):
+            with self.subTest(kind=kind):
+                trait = AggregateTrait("x", "some", "y", kind, True, False, False)
+                values = (Value(kind, smt.FALSE, a, max_text_bytes=13),
+                          Value(kind, smt.FALSE, b, max_text_bytes=29))
+                for ranks, expected in ((None, a), ((smt.ONE, smt.ZERO), b)):
+                    result = aggregate.some(trait, values, (smt.TRUE, smt.TRUE), ranks)
+                    self.assertEqual((result.is_null, result.value), (smt.FALSE, expected))
+                    if kind == "Utf8":
+                        self.assertEqual(result.max_text_bytes, 29)
+                self.assertEqual(aggregate.some(trait, values, (smt.FALSE, smt.TRUE), None).value, b)
+                self.assertEqual(aggregate.some(trait, values, (smt.FALSE, smt.FALSE), None).is_null, smt.TRUE)
+                self.assertEqual(aggregate.some(trait, (), (), None).is_null, smt.TRUE)
+
+    def test_some_double_requires_logical_binary64_and_exact_type(self):
+        raw = reduction("some", kind="Double")
+        parse_snapshot(raw)
+        del raw["semantic_mode"]
+        with self.assertRaises(SnapshotError):
+            parse_snapshot(raw)
+        raw = reduction("some", kind="Utf8")
+        raw["plan"]["nodes"][-1]["aggregates"][0]["type"] = "String"
+        with self.assertRaises(SnapshotError):
+            parse_snapshot(raw)
+
     def test_partial_or_distinct_some_rejected(self):
         for change in (dict(phase="intermediate"), dict(phase="final")):
             raw = reduction("some")
@@ -38,10 +73,11 @@ class LogicalReductionTest(unittest.TestCase):
 
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
     def test_some_choices_include_both_extrema_and_ignore_null(self):
-        for bound, expected in ((0, "unsat"), (1, "unsat"), (2, "sat")):
-            for fn in ("min", "max"):
-                with self.subTest(bound=bound, comparison=fn):
-                    self.assertEqual(self.solve(reduction("some"), reduction(fn), bound), expected)
+        for kind in ("Int64", "Bool", "String", "Utf8", "Date", "Interval", "Decimal(7,2)"):
+            for bound, expected in ((0, "unsat"), (1, "unsat"), (2, "sat")):
+                for fn in ("min", "max"):
+                    with self.subTest(bound=bound, comparison=fn, kind=kind):
+                        self.assertEqual(self.solve(reduction("some", kind=kind), reduction(fn, kind=kind), bound), expected)
 
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
     def test_two_some_lanes_share_order(self):
@@ -85,14 +121,15 @@ class LogicalReductionTest(unittest.TestCase):
         self.assertEqual(self.solve(left, right, 3), "sat")
 
 
-def split_some(*, nullable=True, repeat=False, swap=False, parallel=False):
-    a = reduction("some", repeated=True)
-    b = _snapshot(staged=True)
+def split_some(*, nullable=True, repeat=False, swap=False, parallel=False, kind="Int64"):
+    a = reduction("some", repeated=True, kind=kind)
+    b = _snapshot(staged=True, type_name=kind)
     for raw in (a, b):
         raw["schema"]["tables"][0]["columns"][0]["nullable"] = nullable
     lanes = a["plan"]["nodes"][-1]["aggregates"]
     if not repeat:
         lanes[1]["input"] = "a.x"
+        lanes[1]["type"] = "Int64"
     partial, final = b["plan"]["nodes"][1:]
     partial.update(keys=[], aggregates=[dict(t, output=t["output"] + "1", nullable=nullable and t["input"] == "a.k")
                                         for t in lanes])
@@ -105,6 +142,19 @@ def split_some(*, nullable=True, repeat=False, swap=False, parallel=False):
 
 
 class PhysicalSomeTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_shared_order_across_scalar_types_still_needs_two_row_audit(self):
+        for kind in ("Utf8", "Bool", "Decimal(7,2)", "Timestamp"):
+            with self.subTest(kind=kind):
+                a, b = split_some(kind=kind)
+                check = verify.build_problem(a, b, 2, 5000, use_physical_congruence=False)
+                self.assertEqual(verify.solve(check, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+                with self.assertRaisesRegex(verify.VerificationError, "shared order"):
+                    verify.build_problem(a, b, 3, 5000, use_physical_congruence=True)
+                a, b = split_some(kind=kind, repeat=True)
+                self.assertEqual(verify.build_problem(a, b, 10**18, 5000, use_physical_congruence=True).proof_method,
+                                 "physical_plan_congruence")
+
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
     def test_explicit_and_structural_results_agree_on_tiny_inputs(self):
         for size in (0, 1, 2):

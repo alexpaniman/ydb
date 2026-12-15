@@ -2322,18 +2322,26 @@ The original accumulator headroom and binary64 conditions still apply.
 Float/Double/Bool AVG remains unsupported. A counterexample involving the abstract
 non-binary64 result carrier still requires runtime replay.
 
-Logical integer SOME uses a shared arbitrary row order for all SOME
+### Shared visit order for SOME
+
+Logical SOME uses a shared arbitrary row order for all SOME
 arguments in the group. Each argument takes the first non-null member
 and returns NULL if there is none, following the Coalesce reduction in
 `yql/essentials/mount/lib/yql/aggregate.yqls`. The evaluator enumerates
 small permutations and uses bounded symbolic ordinals for larger bags.
-An ordinary logical group can also contain COUNT and integer MIN, MAX
-and SUM without DISTINCT or checked unwrapping. These use every qualifying
+The [selector](rbo_verifier/aggregate.py) copies the exact Bool, integer,
+temporal, Decimal or text payload. It propagates the largest candidate
+bound on Decimal magnitude or byte length. In logical binary64 mode it
+can also copy Double bits, preserving the sign of zero and NaN payloads.
+
+An ordinary logical group can also contain COUNT, integer SUM and MIN
+or MAX over exact grouping types without DISTINCT or checked unwrapping.
+These use every qualifying
 occurrence and give the same result under each shared order. In
 particular, adding a count cannot give two SOME calls independent choices.
 
 The [split SOME proof](rbo_verifier/some_reduction.py) covers a global
-integer reduction on an unfiltered scan, one intermediate stage and a
+reduction over exact grouping types on an unfiltered scan, one intermediate stage and a
 serial gather into a final reduction. The [native update](../physical_conversion/kqp_rbo_physical_aggregation_builder.cpp)
 keeps the previous state for a required input and uses Coalesce on
 optional values. The proof traces direct copies through both phases to
