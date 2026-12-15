@@ -145,6 +145,13 @@ def integer_bounds(scalar_type: str) -> tuple[int, int] | None:
     return -half, half
 
 
+def integer_arithmetic_type(left: str, right: str) -> str | None:
+    """MiniKQL binary integral overloads use the wider slot, signed on a tie."""
+    if left not in INTEGER_TYPES or right not in INTEGER_TYPES:
+        return None
+    return max((left, right), key=lambda t: (integer_width(t), t.startswith("Int")))
+
+
 def integer_comparison_compatible(left: str, right: str) -> bool:
     """Whether YQL's common integer type preserves both operands exactly."""
 

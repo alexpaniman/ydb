@@ -2536,6 +2536,29 @@ class SnapshotTest(unittest.TestCase):
                     ):
                         parse_snapshot(wrong)
 
+    def test_integral_remainder_and_wrapping_operand_validation(self):
+        def remainder(result="Int32", *, source="Int32", wrap=False, nullable=True):
+            snapshot = integral_div_snapshot(result, left_type=source, result_nullable=nullable)
+            expr = snapshot["plan"]["nodes"][1]["predicate"]["left"]
+            expr["kind"] = "rem"
+            if wrap:
+                expr["left"] = {"kind": "wrap_integral", "type": result, "nullable": False, "arg": expr["left"]}
+            return snapshot
+
+        for source, target in (("Uint32", "Int32"), ("Int32", "Uint64")):
+            parse_snapshot(remainder(target, source=source, wrap=True))
+            with self.assertRaisesRegex(SnapshotError, "exactly the same type"):
+                parse_snapshot(remainder(target, source=source))
+        with self.assertRaisesRegex(SnapshotError, "integral rem result must be nullable"):
+            parse_snapshot(remainder(nullable=False))
+        for source, target in (("Int64", "Uint32"), ("Int32", "Int32"), ("Uint16", "Int32"), ("Bool", "Int32")):
+            with self.subTest(source=source, target=target), self.assertRaisesRegex(SnapshotError, "signedness"):
+                parse_snapshot(remainder(target, source=source, wrap=True))
+        boolean = remainder("Bool", source="Bool")
+        boolean["plan"]["nodes"][1]["predicate"]["right"]["value"] = False
+        with self.assertRaisesRegex(SnapshotError, "fixed-width integer"):
+            parse_snapshot(boolean)
+
     def test_integral_division_requires_one_exact_fixed_width_type(self):
         for scalar_type in sorted(INTEGER_TYPES):
             with self.subTest(scalar_type=scalar_type):

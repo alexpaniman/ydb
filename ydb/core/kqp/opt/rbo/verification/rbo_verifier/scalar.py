@@ -374,7 +374,7 @@ class Encoder:
                 null_safe=expression.kind == "eq" and expression.null_safe,
             )
 
-        if expression.kind in {"add", "sub", "mul", "div"}:
+        if expression.kind in {"add", "sub", "mul", "div", "rem"}:
             assert expression.result_type is not None
             left = self._evaluate(
                 expression.args[0], row, bindings, relational_values
@@ -438,8 +438,9 @@ class Encoder:
                     value,
                     finite_abs_bound,
                 )
-            if expression.kind == "div":
-                value, arithmetic_is_null = _divide_integer(
+            if expression.kind in {"div", "rem"}:
+                value, arithmetic_is_null = _integer_division(
+                    expression.kind,
                     smt.ite(left.is_null, smt.ZERO, left.value),
                     smt.ite(right.is_null, smt.ZERO, right.value),
                     expression.result_type,
@@ -546,6 +547,10 @@ class Encoder:
                 value = smt.add(smt.int_value(1968), smt.mul(cycle, smt.int_value(4)),
                                 smt.div(smt.mul(remainder, smt.int_value(4)), 1461))
             return Value(expression.result_type, argument.is_null, value)
+
+        if expression.kind == "wrap_integral":
+            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
+            return Value(expression.result_type, argument.is_null, _wrap_integer(argument.value, expression.result_type))
 
         if expression.kind in {"widen_integral", "utf8_bytes"}:
             argument = self._evaluate(expression.args[0], row, bindings, relational_values)
@@ -1216,16 +1221,16 @@ def _wrap_integer(value: smt.Term, scalar_type: str) -> smt.Term:
     )
 
 
-def _divide_integer(
+def _integer_division(
+    kind: str,
     left: smt.Term,
     right: smt.Term,
     scalar_type: str,
 ) -> tuple[smt.Term, smt.Term]:
-    """MiniKQL fixed-width integral division with an explicit NULL guard.
+    """MiniKQL fixed-width integral quotient or remainder with the same NULL guard.
 
-    SMT integer ``div`` rounds negative quotients toward minus infinity, while
-    C++ and MiniKQL truncate toward zero. Divide nonnegative magnitudes using
-    the narrow trusted primitive, then restore the sign. Replacing an invalid
+    C++ and MiniKQL truncate toward zero. Divide nonnegative magnitudes and
+    restore the quotient sign or the dividend sign for a remainder. Replacing an invalid
     zero denominator by one prevents SMT's totalized zero-division value from
     leaking into any observable branch. Callers canonicalize NULL payloads to
     zero; snapshot domain constraints bound every remaining present operand.
@@ -1268,14 +1273,12 @@ def _divide_integer(
         smt.ONE,
         right_magnitude,
     )
-    magnitude = smt.div_nonnegative_by_positive(
-        left_magnitude,
-        safe_denominator,
-    )
-    negative = smt.not_(smt.eq(left_negative, right_negative))
-    quotient = smt.ite(
-        negative,
-        smt.sub(smt.ZERO, magnitude),
-        magnitude,
-    )
-    return quotient, smt.or_(right_is_zero, overflow)
+    if kind == "rem":
+        magnitude = smt.mod_nonnegative_by_positive(left_magnitude, safe_denominator)
+        negative = left_negative
+    else:
+        assert kind == "div"
+        magnitude = smt.div_nonnegative_by_positive(left_magnitude, safe_denominator)
+        negative = smt.not_(smt.eq(left_negative, right_negative))
+    result = smt.ite(negative, smt.sub(smt.ZERO, magnitude), magnitude)
+    return result, smt.or_(right_is_zero, overflow)

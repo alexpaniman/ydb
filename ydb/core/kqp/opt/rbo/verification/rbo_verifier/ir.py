@@ -24,7 +24,9 @@ from .types import (
     VOID,
     equality_comparison_compatible,
     family,
+    integer_arithmetic_type,
     integer_bounds,
+    integer_comparison_compatible,
     is_exact_group_type,
     is_ordered_type,
     is_scalar_type,
@@ -1165,7 +1167,7 @@ def _parse_expr(
             null_safe=_bool(obj.get("null_safe", False), f"{path}.null_safe"),
         )
 
-    if kind in {"add", "sub", "mul", "div"}:
+    if kind in {"add", "sub", "mul", "div", "rem"}:
         _keys(obj, {"kind", "left", "right", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -1217,7 +1219,7 @@ def _parse_expr(
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
 
-    if kind in {"cast_integral", "widen_integral", "decimal_to_int"}:
+    if kind in {"cast_integral", "widen_integral", "wrap_integral", "decimal_to_int"}:
         _keys(obj, {"kind", "arg", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -2476,10 +2478,12 @@ def _infer_expr(
             _fail(path, f"{expr.kind} requires integer, String/Utf8, Date, or Decimal arguments")
         return ValueType(BOOL, False if expr.null_safe else left.nullable or right.nullable)
 
-    if expr.kind in {"add", "sub", "mul", "div"}:
+    if expr.kind in {"add", "sub", "mul", "div", "rem"}:
         assert expr.result_type is not None and expr.nullable is not None
         left = infer(expr.args[0], columns, f"{path}.left", bindings)
         right = infer(expr.args[1], columns, f"{path}.right", bindings)
+        if expr.kind == "rem" and expr.result_type not in INTEGER_TYPES:
+            _fail(path, "rem requires a fixed-width integer result")
         temporal = temporal_arithmetic(expr.kind, left.name, right.name)
         if temporal is not None:
             result_type, can_overflow = temporal
@@ -2516,17 +2520,14 @@ def _infer_expr(
                     f"{expr.kind} operands and result must have exactly the same type: "
                     f"{left.name!r}, {right.name!r}, and {expr.result_type!r}",
                 )
-        nullable = (
-            True
-            if expr.kind == "div" and family(expr.result_type) == "int"
-            else left.nullable or right.nullable
-        )
+        partial = expr.kind in {"div", "rem"} and expr.result_type in INTEGER_TYPES
+        nullable = partial or left.nullable or right.nullable
         if expr.nullable != nullable:
             _fail(
                 path,
                 (
-                    "integral div result must be nullable"
-                    if expr.kind == "div" and family(expr.result_type) == "int"
+                    f"integral {expr.kind} result must be nullable"
+                    if partial
                     else f"{expr.kind} nullability must equal the OR of operand nullability"
                 ),
             )
@@ -2599,6 +2600,15 @@ def _infer_expr(
         if dtype is None or dtype.integral_digits < 1 or integer_bounds(expr.result_type) is None or expr.nullable is not True:
             _fail(path, "decimal_to_int requires a Decimal with integral digits and a nullable integer result")
         return ValueType(expr.result_type, True)
+
+    if expr.kind == "wrap_integral":
+        argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
+        if (expr.result_type not in INTEGER_TYPES or argument.name not in INTEGER_TYPES
+                or expr.nullable != argument.nullable
+                or integer_arithmetic_type(argument.name, expr.result_type) != expr.result_type
+                or integer_comparison_compatible(argument.name, expr.result_type)):
+            _fail(path, "invalid signedness conversion for integer arithmetic")
+        return ValueType(expr.result_type, argument.nullable)
 
     if expr.kind in {"cast_integral", "widen_integral"}:
         assert expr.result_type is not None and expr.nullable is not None
@@ -4180,7 +4190,9 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs
         term = pending.pop()
         if term.kind not in {"column", "literal", "null", "parameter", "eq", "lt", "lte", "gt", "gte", "in",
                              "and", "or", "not", "exists", "if", "if_present", "bound"} and not (
-            term.kind in {"add", "sub", "mul", "cast_integral", "widen_integral"} and term.result_type in INTEGER_TYPES
+            # Integral / and % return NULL on a bad divisor. They cannot raise.
+            term.kind in {"add", "sub", "mul", "div", "rem", "cast_integral", "widen_integral", "wrap_integral"}
+            and term.result_type in INTEGER_TYPES
         ) and not (
             term.kind == "text_call" and term.fingerprint in {"ParseDate", "ParseTimestamp"}
         ) and not (

@@ -1496,6 +1496,34 @@ join admission still requires a nonnullable complete catalog key on the RHS.
 The concrete oracle covers all ten join kinds over 256 two-slot bag pairs each;
 native mutation checks remove the flag and must expose lost NULL matches.
 
+### Integer promotion, division and remainder
+
+The [native adapter](native_adapter/scalars.py) follows MiniKQL's
+[binary integral registrations](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_impl.h.txt).
+Both operands convert to the wider slot. At the same width, a signed
+slot takes precedence. A lossless conversion preserves the integer
+value. The other cases use `wrap_integral`, which takes the low bits of
+the result width and interprets them with the result signedness. The
+conversion preserves nullability. For example, the Uint8 value 249
+becomes −7 when paired with Int8, and the Int8 value −2 becomes 65534
+when paired with Uint16. Neither conversion is a nullable SafeCast.
+The [IR validator](rbo_verifier/ir.py) independently checks the
+conversion and requires matching operand and result types at the
+integer operation.
+
+MiniKQL [division](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_div.cpp)
+and [remainder](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_mod.cpp)
+return NULL for missing inputs, a converted divisor of zero or the signed
+minimum paired with −1. A narrower dividend can never convert to the
+minimum of a wider signed slot. The [encoder](rbo_verifier/scalar.py)
+forms magnitudes in unbounded integers, including for the signed minimum.
+It substitutes 1 for a zero denominator before emitting SMT `div` or
+`mod`. The quotient takes the sign of the product. A nonzero remainder
+takes the sign of the dividend. Thus every present pair satisfies
+`a = quotient * b + remainder` with `abs(remainder) < abs(b)`.
+The NULL guard hides the substituted result. Both operations are
+deterministic and total as nullable functions.
+
 ### Date fallback and complete integer constants
 
 Optional Date `Coalesce` with the audited Date-zero fallback uses the same exact

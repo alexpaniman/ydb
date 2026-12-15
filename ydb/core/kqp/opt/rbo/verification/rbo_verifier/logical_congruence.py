@@ -53,8 +53,8 @@ class _OutsideAlgebra(Exception):
 # the row evaluator. The pre-evaluation signature admits a narrower fragment.
 _PURE = frozenset({
     "literal", "null", "void", "parameter", "bound", "exists", "not", "and", "or", "eq",
-    "lt", "lte", "gt", "gte", "in", "add", "sub", "mul", "div", "if", "if_present",
-    "utf8_bytes", "widen_integral", "cast_integral", "decimal_to_int", "decimal_abs", "integer_abs",
+    "lt", "lte", "gt", "gte", "in", "add", "sub", "mul", "div", "rem", "if", "if_present",
+    "utf8_bytes", "widen_integral", "wrap_integral", "cast_integral", "decimal_to_int", "decimal_abs", "integer_abs",
     "cast_decimal", "utc_year", "to_timestamp", "stable_pickle", "cast_double", "sqrt_double", "is_nan_double", "opaque_double",
 })
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
@@ -733,7 +733,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             return args[0]
         if expr.kind == "exists" and args[0] in counts.required_values:
             return call(_TRUE, ())
-        if (expr.kind in {"add", "sub", "mul", "div", "widen_integral", "cast_integral", "cast_decimal"}
+        if (expr.kind in {"add", "sub", "mul", "div", "rem", "widen_integral", "wrap_integral",
+                          "cast_integral", "cast_decimal"}
                 and (expr.result_type in INTEGER_TYPES or expr.result_type in DATE_TIME_BOUNDS
                      or (expr.result_type is not None and decimal.is_type(expr.result_type)))
                 and all(a in conditions.literals for a in args)):
