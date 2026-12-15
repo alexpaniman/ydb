@@ -12,6 +12,7 @@ from dataclasses import replace
 
 from .analysis import ValidatedPlan
 from .ir import Expr, Filter, Join, Project, Scan, SnapshotError, _total_probe_expression
+from .scan_matching import filtered_scan, rename_predicate
 from .subquery_rules import bag_consumer
 from .types import INTEGER_TYPES
 
@@ -44,21 +45,6 @@ def _identity_link(scan, copy, links, catalog):
     return {name: aliases[source] for name, source in sources.items()}
 
 
-def _rename(expr, aliases):
-    if expr.kind == "column":
-        return replace(expr, column=aliases[expr.column])
-    return replace(expr, args=tuple(_rename(a, aliases) for a in expr.args)) if expr.args else expr
-
-
-def _matching_scan(node, nodes, conditions):
-    while isinstance(node, Filter):
-        if not _total_probe_expression(node.predicate):
-            return None
-        conditions.append(node.predicate)
-        node = nodes[node.input]
-    return node if isinstance(node, Scan) else None
-
-
 def restore_full_join(validated):
     """Return a validated bag with the pair lookup replaced by one FULL JOIN."""
     snapshot = validated.snapshot
@@ -85,8 +71,9 @@ def restore_full_join(validated):
             or any(k.equal_nulls for k in (*left.keys, *full.keys))):
         return None
     conditions = [] if pairs.predicate == _TRUE else [pairs.predicate]
-    first = _matching_scan(nodes[pairs.left], nodes, conditions)
-    second = _matching_scan(nodes[pairs.right], nodes, conditions)
+    first, first_filters = filtered_scan(nodes[pairs.left], nodes)
+    second, second_filters = filtered_scan(nodes[pairs.right], nodes)
+    conditions.extend(f.predicate for f in (*first_filters, *second_filters))
     if first is None or second is None:
         return None
     catalog = snapshot.table_map()
@@ -99,7 +86,7 @@ def restore_full_join(validated):
     # Pull its total filters into ON, including those applied before pairing.
     aliases = lhs | rhs
     keys = tuple(replace(k, left=lhs[k.left], right=rhs[k.right]) for k in pairs.keys)
-    terms = tuple(_rename(p, aliases) for p in conditions)
+    terms = tuple(rename_predicate(p, aliases) for p in conditions)
     predicate = _TRUE
     if terms:
         predicate = terms[0] if len(terms) == 1 else Expr("and", terms)

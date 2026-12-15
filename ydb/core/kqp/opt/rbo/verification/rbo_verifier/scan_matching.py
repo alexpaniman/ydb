@@ -6,8 +6,27 @@ rebuilds the signatures with exact interning before returning True.
 """
 
 from collections import Counter, defaultdict
+from dataclasses import replace
 
-from .ir import Scan
+from .ir import Expr, Filter, Scan, _total_probe_expression
+
+
+def rename_predicate(expr: Expr, aliases: dict[str, str]) -> Expr:
+    """Rebind only column leaves of an already checked predicate."""
+    if expr.kind == "column":
+        return replace(expr, column=aliases[expr.column])
+    return replace(expr, args=tuple(rename_predicate(a, aliases) for a in expr.args)) if expr.args else expr
+
+
+def filtered_scan(node, nodes):
+    """Collect total filters from consumer to scan. Callers must check the read itself."""
+    filters = []
+    while isinstance(node, Filter):
+        if not _total_probe_expression(node.predicate):
+            return None, ()
+        filters.append(node)
+        node = nodes[node.input]
+    return (node, tuple(filters)) if isinstance(node, Scan) else (None, ())
 
 
 def scan_labels_for_aliases(before, after):

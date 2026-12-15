@@ -6,8 +6,9 @@ from dataclasses import replace
 from .aggregate_inputs import fold_argument_deduplication
 from .aggregate_stability import AggregateFacts, stable_aggregate
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
-from .ir import Aggregate, Expr, Project, Projection, Scan, SnapshotError, UnionAll, plan_node_inputs
+from .ir import Aggregate, Expr, Filter, Project, Projection, Scan, SnapshotError, UnionAll, plan_node_inputs
 from .logical_congruence import _padded_column, proven_observation
+from .scan_matching import filtered_scan, rename_predicate
 from .types import DOUBLE, INTEGER_TYPES
 
 
@@ -159,32 +160,36 @@ def _collapse(validated):
     def arm_input(key):
         nonlocal primary
         # A redundant copy can disappear independently on any arm.
-        aliases = None if isinstance(nodes[key], Scan) else take(key, Project)
+        aliases = None if isinstance(nodes[key], (Scan, Filter)) else take(key, Project)
         if aliases is not None and (aliases.logical_window or any(
                 c.expression.kind not in {"column", "void"} or c.error_on_null or c.require_total
                 or c.require_at_most_one is not None for c in aliases.columns)):
             raise _OutsideSplit
-        scan = nodes[aliases.input] if aliases else nodes[key]
-        if (isinstance(scan, Scan) and scan.pushed_limit is None and scan.predicate is None
-                and len(parents[scan.id]) == 1 and scan.id not in protected):
-            # Expansion can replace a shared map with private full reads.
-            # Retain one map, including its Void marker, and translate each
-            # other branch through the stored fields of the same table.
+        source_node = nodes[aliases.input] if aliases else nodes[key]
+        scan, filters = filtered_scan(source_node, nodes)
+        if (scan is not None and scan.pushed_limit is None and scan.predicate is None
+                and (not filters or snapshot.stage_graph is None)
+                and all(len(parents[n.id]) == 1 and n.id not in protected for n in (scan, *filters))):
+            # Keep one read, its filters and its map, including the Void
+            # marker. Compare every copied predicate on the stored fields
+            # before using one arm's rows to stand for all the others.
             stored = {c.output: c.source for c in scan.columns}
+            signature = scan.table, scan.storage, tuple(rename_predicate(f.predicate, stored) for f in filters)
             fields = stored if aliases is None else {
                 c.output: None if c.expression.kind == "void" else stored[c.expression.column] for c in aliases.columns}
             if primary is None:
-                primary = scan, key, {v: k for k, v in fields.items()}
+                primary = signature, key, {v: k for k, v in fields.items()}
                 removed.discard(key)
             else:
+                for f in filters:
+                    take(f.id, Filter)
                 take(scan.id, Scan)
             first, source, names = primary
-            if (first.table != scan.table or first.storage != scan.storage
-                    or any(v not in names for v in fields.values())):
+            if first != signature or any(v not in names for v in fields.values()):
                 raise _OutsideSplit
             return source, {k: names[v] for k, v in fields.items()}
         if aliases is None:
-            if scan.pushed_limit is not None or scan.predicate is not None:
+            if not isinstance(source_node, Scan) or scan.pushed_limit is not None or scan.predicate is not None:
                 raise _OutsideSplit
             return key, {k: k for k in validated.schemas[key]}
         if any(c.expression.kind != "column" for c in aliases.columns):

@@ -432,6 +432,28 @@ class LogicalSumTest(unittest.TestCase):
 
 
 class AdapterTest(unittest.TestCase):
+    def test_logical_avg_converts_each_integer_once(self):
+        for nullable in (False, True):
+            f = Fixture(nullable=nullable)
+            f.raw = f.drop_filter()
+            f.expressions = f.raw["expressions"]
+            f.raw["registry"].append({"id": "3", "alias_hex": "", "column_hex": hx("mean")})
+            field_type = data_type("Double", nullable)
+            cast = f.lambda_(lambda row: f.call("Convert", [f.member(row, "1"), f.expr("Atom", "Double")],
+                                                field_type), field_type)
+            f.wrap("Map", f.scope | {"2": ("Double", nullable)}, {
+                "need_to_push": False, "definitions": [{"output": "2", "expression": cast}]})
+            trait = {"input": "2", "output": "3", "function": "avg", "distinct": False, "unwrap": False}
+            f.wrap("Aggregate", {"3": ("Double", True)}, {"phase": "Undefined", "keys": [],
+                   "pushed_to_olap": False, "distinct_all": False, "traits": [trait]})
+            f.raw["operators"][0]["fields"]["columns"] = [{"id": "3", "label_hex": hx("mean")}]
+            mapped = lower(f.raw)
+            trait["input"] = "1"
+            self.assertEqual(mapped, lower(f.raw))
+            trait.update(input="2", distinct=True)
+            with self.assertRaises(AdapterError):
+                lower(f.raw)
+
     def test_explicit_rows_cannot_erase_a_required_native_context(self):
         snapshot = parse_snapshot(lower(Fixture().raw))
         context = mock.Mock(return_value="native_archive_identity")

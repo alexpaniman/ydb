@@ -53,6 +53,32 @@ class LogicalReductionTest(unittest.TestCase):
         self.assertEqual(self.solve(left, right, 2), "unsat")
 
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_integer_companions_do_not_change_some_choices(self):
+        def mixed(companion, *, repeated=False):
+            raw = reduction("some", repeated=repeated)
+            group = raw["plan"]["nodes"][-1]
+            lane = dict(group["aggregates"][0], function=companion, output="m")
+            if companion == "count":
+                lane.update(type="Uint64", nullable=False)
+            group["aggregates"].append(lane)
+            raw["plan"]["output"].append("m")
+            return raw
+
+        for companion in ("count", "sum", "min", "max"):
+            left, right = mixed(companion, repeated=True), mixed(companion)
+            right["plan"]["nodes"].append(dict(id="copy", op="project", input="aggregate", ordered=False,
+                columns=[dict(output=name, expression=dict(kind="column", column=source))
+                         for name, source in (("v", "v"), ("w", "v"), ("m", "m"))]))
+            right["plan"].update(root="copy", output=["v", "w", "m"])
+            self.assertEqual(self.solve(left, right, 2), "unsat")
+            left["plan"]["nodes"][-1]["aggregates"][1]["function"] = "min"
+            self.assertEqual(self.solve(left, right, 2), "sat")
+        raw = mixed("count")
+        raw["plan"]["nodes"][-1]["aggregates"][-1]["distinct"] = True
+        with self.assertRaises(SnapshotError):
+            parse_snapshot(raw)
+
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
     def test_average_distinct_needs_three_rows_to_change_finite_average(self):
         left, right = reduction("avg"), reduction("avg", distinct=True)
         self.assertEqual(self.solve(left, right, 2), "unsat")

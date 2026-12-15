@@ -1423,6 +1423,33 @@ capture=("$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.s
 PYTHONPATH="$v" python3 -m native_adapter.tests.check_mixed_moments "$work/push" "$work/stages" --solver "$RBO_Z3"
 ```
 
+### Filtered aggregate rewrites
+
+The [filtered-aggregates generator](tools/regression_inputs.py) combines
+COUNT(*) with eight other reductions on a filtered column table. Each
+has a global version and a grouped version taking the five groups with
+lowest counts. Comparing Initial with `Inline duplicated definitions`
+gave the following results in each direction.
+
+| Rows | Proofs at `1607f7eefb2` | Proofs now | Open with a checked range |
+|---|---:|---:|---:|
+| 2 | 12 / 16 | 16 / 16 | 0 |
+| 10¹⁸ | 8 / 16 | 14 / 16 | 2 |
+
+The additional proofs cover SOME next to COUNT, AVG of an integer
+converted to Double and, at the larger bound, copied filters below
+SUM(DISTINCT a). The AVG(DISTINCT a) cases prove with
+`--integer-range=/Root/q.a=-134217727..134217727`. Without that range,
+the verifier proves the count and any group key together.
+
+Explicit SMT proved all 16 comparisons at one row and 12 at two rows.
+For the grouped AVG cases, SMT also proved the complete bags below the
+common sort and limit. For both STDDEV cases, SMT proved equality of
+group keys and argument bags with multiplicities. The structural check
+uses the [two-input variance bound](TRUSTED_CORE.md#three-contributors-with-a-repeated-value)
+and preserves the choices for ties. These extra checks ran in both
+directions.
+
 ### Aggregate presence after a many-to-many join
 
 The [queries](tools/regression_inputs.py) join two nullable keys and
