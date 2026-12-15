@@ -398,6 +398,26 @@ def nullable_scalar_cases():
                 yield query, required
 
 
+def scalar_predicate_cases():
+    """Vary the use of a checked scalar independently of its lookup keys."""
+    for keyed in (True, False):
+        body = " FROM `/Root/t2` AS t2 WHERE t2.b = t1.b" if keyed else " FROM `/Root/t1` AS t2"
+        for field in ("c", "e"):
+            scalar = f"(SELECT t2.{field}{body})"
+            # A global MIN can be empty. A keyed MIN over c is present on
+            # every match, so the join flag alone can answer a NULL test.
+            needs_payload = not keyed or field == "e"
+            for predicate, required in (
+                ("t1.c != {}", True), ("NOT (t1.c = {})", True),
+                ("{} != 0l", True), ("{} > 0l", True),
+                ("{} IS NULL", needs_payload), ("{} IS NOT NULL", needs_payload),
+                ("t1.e IS NOT DISTINCT FROM {}", needs_payload), ("t1.e IS DISTINCT FROM {}", needs_payload),
+                ("t1.e != {}", False), ("t1.e IS NOT NULL AND t1.e != {}", False),
+                ("IF(t1.a == t1.a, true, t1.c != {})", False),
+            ):
+                yield f"SELECT t1.a FROM `/Root/t1` AS t1 WHERE {predicate.format(scalar)};", required
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -418,8 +438,11 @@ def prepare(directory, suite="subqueries"):
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
-    if suite == "nullable-scalars":
-        add("GeneratedNullable", None, (sql for sql, _ in nullable_scalar_cases()))
+    if suite in ("nullable-scalars", "scalar-predicates"):
+        if suite == "nullable-scalars":
+            add("GeneratedNullable", None, (sql for sql, _ in nullable_scalar_cases()))
+        else:
+            add("GeneratedPredicate", None, (sql for sql, _ in scalar_predicate_cases()))
         return finish([f"CREATE TABLE `/Root/{table}` (a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, "
                        "e Int64, PRIMARY KEY (a)) WITH (STORE=COLUMN);" for table in ("t1", "t2")])
 
@@ -644,7 +667,7 @@ if __name__ == "__main__":
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
-                                            "repeated-triples", "decimal-averages", "nullable-scalars"),
+                                            "repeated-triples", "decimal-averages", "nullable-scalars", "scalar-predicates"),
                         default="subqueries")
     options = parser.parse_args()
     prepare(options.directory, options.suite)

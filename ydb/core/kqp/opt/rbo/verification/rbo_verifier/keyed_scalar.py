@@ -19,7 +19,7 @@ from .ir import (
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import (
-    _plain_projection, blocking_filter, comparison_input, comparison_probe, preserves_filter_demand, result_source,
+    _plain_projection, blocking_filter, comparison_input, filter_read, preserves_filter_demand, result_source,
     unordered_inputs,
 )
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
@@ -54,10 +54,11 @@ def grouped_probe(validated, checked, column):
         return None
     if test is None:
         return GroupedProbe(join, consumer or join.id, count) if column.output in visible else None
-    probe = comparison_probe(predicate, column.output, validated.schemas[join.left])
-    if probe is None:
+    read = filter_read(predicate, column.output, validated.schemas[join.left],
+                       nullable_value=validated.schemas[checked.id][column.output].nullable)
+    if read is None:
         return None
-    return GroupedProbe(join, test.id, count, probe.name if probe.nullable else None)
+    return GroupedProbe(join, test.id, count, read.nullable_operand)
 
 
 def _present_columns(predicate: Expr):

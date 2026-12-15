@@ -8,12 +8,13 @@ the modeled joined rows. It cannot infer demand from a producer alone.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import replace
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 
 from . import smt
 from .analysis import ValidatedPlan
 from .ir import (
-    Aggregate, Expr, Filter, Join, LateralApply, Limit, PlanNode, Project, Projection,
+    Aggregate, Column, Expr, Filter, Join, LateralApply, Limit, PlanNode, Project, Projection,
     ScalarSubplan, Snapshot, Sort, plan_node_inputs,
 )
 from .relation import Evaluator, MismatchBranch, Relation, RelationFamily, successful_family_reachable
@@ -142,30 +143,75 @@ def preserves_filter_demand(snapshot: Snapshot) -> bool:
     return _has_only_blocking_limits(snapshot) or blocking_filter(snapshot) is not None
 
 
+_COMPARISONS = {"eq", "lt", "lte", "gt", "gte"}
+
+
+def _without_negation(predicate: Expr) -> Expr:
+    # NOT must read its operand even when that operand is NULL. This
+    # simplification is for demand only, never for comparing result rows.
+    while predicate.kind == "not":
+        predicate, = predicate.args
+    return predicate
+
+
 def comparison_input(nodes, test: Filter):
-    """Trace both operands simultaneously, including swaps and repeated aliases."""
-    node = nodes[test.input]
-    predicate = test.predicate
+    """Trace direct filter operands for demand, including simultaneous aliases."""
+    node, predicate = nodes[test.input], _without_negation(test.predicate)
     while _plain_projection(node):
-        if len(predicate.args) != 2 or any(arg.kind != "column" for arg in predicate.args):
+        if predicate.kind != "exists" and predicate.kind not in _COMPARISONS:
             break
         aliases = {c.output: c.expression for c in node.columns}
-        if any(arg.column not in aliases for arg in predicate.args):
+        if any(arg.kind != "literal" and (arg.kind != "column" or arg.column not in aliases)
+               for arg in predicate.args):
             break
-        predicate = replace(predicate, args=tuple(aliases[arg.column] for arg in predicate.args))
+        predicate = replace(predicate, args=tuple(aliases.get(arg.column, arg) for arg in predicate.args))
         node = nodes[node.input]
     return node, predicate
 
 
-def comparison_probe(predicate, value, left):
-    """Return the probe column in a direct comparison with a checked field."""
-    if (predicate.kind not in {"eq", "lt", "lte", "gt", "gte"} or len(predicate.args) != 2
-            or any(a.kind != "column" for a in predicate.args)):
+def _other_operand(predicate: Expr, value: str) -> Expr | None:
+    if predicate.kind not in _COMPARISONS or len(predicate.args) != 2:
         return None
     probe, lookup = predicate.args
-    if probe.column == value:
+    if probe.kind == "column" and probe.column == value:
         probe, lookup = lookup, probe
-    return left.get(probe.column) if lookup.column == value else None
+    return probe if lookup.kind == "column" and lookup.column == value else None
+
+
+def comparison_probe(predicate, value, left):
+    """Return the probe column in a direct comparison with a checked field."""
+    other = _other_operand(predicate, value)
+    return left.get(other.column) if other is not None and other.kind == "column" else None
+
+
+@dataclass(frozen=True)
+class ScalarRead:
+    """Reading the scalar is mandatory when the indicated probe field is present."""
+    nullable_operand: str | None = None
+
+
+def filter_read(predicate: Expr, value: str, probe_columns: Mapping[str, Column],
+                *, nullable_value: bool) -> ScalarRead | None:
+    """Recognize a required read of one checked value in a row predicate.
+
+    Check nullability at the producer. A left join can tell that a
+    nonoptional payload is present just from the fact that it matched.
+    Inspecting the NULL flag of a genuinely optional payload needs the
+    checked value itself, including when both operands are NULL.
+    """
+    test = _without_negation(predicate)
+    if test.kind == "exists" and nullable_value and test.args == (Expr("column", column=value),):
+        return ScalarRead()
+    other = _other_operand(test, value)
+    if other is None:
+        return None
+    if other.kind == "literal" and other.value is not None:
+        return ScalarRead()
+    if other.kind != "column" or other.column not in probe_columns:
+        return None
+    if probe_columns[other.column].nullable and not (test.null_safe and nullable_value):
+        return ScalarRead(other.column)
+    return ScalarRead()
 
 
 def matched_failure(relation: Relation, count: str, *, nonnull_probe: str | None = None):
@@ -217,13 +263,11 @@ def _can_avoid_failure(evaluator, checked, side, complete_output):
         return None
     nonnull_probe = None
     if test is not None:
-        # A NULL operand can bypass the comparison. A nullable column
-        # can still be present on the particular row that reaches it.
-        probe = comparison_probe(predicate, value, evaluator.schemas[join.left])
-        if probe is None:
+        read = filter_read(predicate, value, evaluator.schemas[join.left],
+                           nullable_value=evaluator.schemas[checked.id][value].nullable)
+        if read is None:
             return None
-        if probe.nullable:
-            nonnull_probe = probe.name
+        nonnull_probe = read.nullable_operand
     elif not complete_output or value not in visible:
         # A returned value must be read even if its payload is NULL.
         # A terminal slice could keep only rows from other groups.

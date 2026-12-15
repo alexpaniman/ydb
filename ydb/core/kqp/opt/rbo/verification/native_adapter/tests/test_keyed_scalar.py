@@ -797,6 +797,57 @@ class KeyedScalarTests(unittest.TestCase):
         self.assertTrue(proves(*pair(nullable=True, gate=gate)))
         self.assertFalse(proves(*pair(nullable=True, gate=gate, null_safe=True)))
 
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_checked_scalar_reads_through_negation_literals_and_presence_tests(self):
+        zero = Expr("literal", result_type="Int64", value=0, nullable=False)
+        ne = Expr("not", (Expr("eq", (col("z"), col("s"))),))
+        present = Expr("exists", (col("s"),))
+        same = Expr("eq", (col("p"), col("s")), null_safe=True)
+        rows = {"P": [dict(p=None, z=1)], "T": [dict(k=None, v=None)] * 2}
+        swap = {"z": "s", "s": "z", "p": "p"}
+        aliases = Project("aliases", "attach", tuple(Projection(dst, col(src)) for src, dst in swap.items()), False)
+
+        def rename(e):
+            return col(swap[e.column]) if e.kind == "column" else replace(e, args=tuple(map(rename, e.args)))
+
+        for test in (ne, Expr("gt", (col("s"), zero)), Expr("not", (Expr("eq", (zero, col("s"))),)),
+                     present, Expr("not", (present,)), same, Expr("not", (same,))):
+            left, right = (change(s, "use", predicate=test) for s in pair(nullable=True, null_safe=True))
+            changed = deduplicate_lookup(right)
+            self.assertTrue(proves(left, right), test)
+            self.assertFalse(proves(left, changed), test)
+            for other, expected in ((right, "VERIFIED_BOUNDED"), (changed, "COUNTEREXAMPLE")):
+                other = change(other, "use", input=aliases.id, predicate=rename(test))
+                other = replace(other, plan=replace(other.plan, nodes=(*other.plan.nodes, aliases)))
+                p = verify.build_transformation_pair_problem(
+                    left, other, 2, 5000, observation_snapshot=left, explicit_rows=True)
+                if expected == "COUNTEREXAMPLE":
+                    bind_witness(p, rows)
+                result = verify.solve(p, SOLVER, 2, 5000)
+                self.assertEqual(result.status, expected, test)
+                if expected == "COUNTEREXAMPLE":
+                    self.assertEqual(result.witness_error_side, "before")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_checked_scalar_reads_through_join_padding_are_not_mandatory(self):
+        # A matched nonnullable MIN is always present. With a NULL probe,
+        # these tests only need the join match flag, even for a duplicate key.
+        _, checked = pair(nullable=True, null_safe=True)
+        probe, lookup = checked.tables
+        key, value = lookup.columns
+        lookup = replace(lookup, columns=(key, replace(value, nullable=False)))
+        count, minimum = checked.plan.node_map()["group"].aggregates
+        checked = change(replace(checked, tables=(probe, lookup)), "group",
+                         aggregates=(count, replace(minimum, output_nullable=False)))
+        rows = {"P": [dict(p=None, z=1)], "T": [dict(k=None, v=0)] * 2}
+        for test in (Expr("exists", (col("s"),)), Expr("eq", (col("p"), col("s")), null_safe=True)):
+            left = change(checked, "use", predicate=test)
+            right = deduplicate_lookup(left)
+            p = verify.build_transformation_pair_problem(
+                left, right, 2, 5000, observation_snapshot=left, explicit_rows=True)
+            bind_witness(p, rows)
+            self.assertEqual(verify.solve(p, SOLVER, 2, 5000).status, "UNKNOWN", test)
+
     def test_nullable_operand_is_required_on_every_failing_key(self):
         test = Expr("gt", (col("p"), col("s")))
         left, right = (change(s, "use", predicate=test) for s in pair(nullable=True))
