@@ -1413,6 +1413,44 @@ p="$work/stages/OlapFilterPeephole-01.sql"
   --observation "$p/native-structure-0.json" --solver "$RBO_Z3" --row-bounds 1 2 10 1000000000000000000
 ```
 
+### Regular expressions
+
+The [regexp suite](tools/regression_inputs.py) includes 12 valid queries
+and one invalid pattern from [PredicatePushdown_Regexp](../../../ut/rbo/olap/kqp_rbo_olap_ut.cpp).
+It also generates 68 queries from 17 patterns, two column types and
+two matching modes. These checks are outside the frozen benchmark totals.
+
+All 80 valid cases proved in both directions through `Physical rewrites I`.
+Each initial plan also proved against its final execution plan. The bounds
+were 1, 2, 10 and 10¹⁸ rows per table. Explicit SMT agreed at one and two
+rows. The [invalid pattern](FINDINGS.md#regexp-pushdown-can-hide-a-compilation-error)
+returned `UNSUPPORTED` throughout.
+
+Capture once, then run the verifier offline. For the endpoint check,
+replace `--rbo-stop-after-stage 'Physical rewrites I'` with `--rbo-final`,
+use a fresh output directory and pass `--native-endpoint` without
+`--observation`.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite regexp
+"$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \
+  --query-dir "$work/queries" --query-mode generic --native-structure \
+  --rbo-stop-after-stage 'Physical rewrites I' --rbo-transformation-prefix-output "$work/stages"
+p="$work/stages/PredicatePushdown_Regexp-01.sql"
+"$v/bin/kqp_rbo_verify" --native "$p/native-structure-0.json" "$p/native-structure-1.json" \
+  --observation "$p/native-structure-0.json" --solver "$RBO_Z3" --row-bounds 1 2 10 1000000000000000000
+```
+
+For negative controls, negate each valid filter or switch between
+substring search and full match on the generated cases. Check both
+directions with explicit SMT at one and two rows. Negation produced
+320 witnesses. Switching modes produced 120 witnesses and 16 proofs
+for patterns anchored at both ends. KQP on `262f96a9c21` reproduced all
+440 differences by executing both filters on the witness rows and
+comparing the returned IDs. See the [proof rules](TRUSTED_CORE.md#regular-expressions).
+
 ### Simple ASCII ILIKE
 
 Two [fixture suites](tools/regression_inputs.py) exercise 46 new RBO

@@ -384,6 +384,12 @@ results. The `String::Contains`, `String::StartsWith` and `String::EndsWith`
 UDFs return false on a NULL first argument. See the [proof rules](../TRUSTED_CORE.md#unicode-text)
 for the byte bounds and the limits of the abstraction.
 
+For [regular expressions](../BENCHMARK_COVERAGE.md#regular-expressions),
+the adapter checks the same [literal pattern and default options](../TRUSTED_CORE.md#regular-expressions)
+on logical calls and pushed filters. `REGEXP` searches for a substring.
+`Re2::Match` requires the entire input. Both return false on NULL.
+The adapter rejects unsupported syntax even when the pattern is unchanged.
+
 For [simple ILIKE](../BENCHMARK_COVERAGE.md#simple-ascii-ilike), the
 adapter accepts whole-string, prefix, suffix and substring matches on
 `String` and `Utf8`. The extracted needle must be a nonempty ASCII

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from itertools import islice
 from typing import Mapping
 
-from . import smt
+from . import regexp, smt
 from .types import ASCII_CASE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICROS_PER_UNIT, is_ascii_needle
 
 
@@ -175,9 +175,40 @@ def concat(script: smt.Script, functions: dict[str, smt.Function], left: smt.Ter
     return result
 
 
+def _regexp_facts(script, functions):
+    """Constrain only known byte pairs and cap the total matching work."""
+    calls = [(functions[name], name == "Re2.Match") for name in regexp.OPERATIONS if name in functions]
+    if not calls:
+        return
+    patterns = []
+    for text, term in islice(script.literal_atoms(), _MAX_ATOMS):
+        if (pattern := regexp.parse(text)) is not None:
+            patterns.append((pattern, term))
+    for pattern, _ in patterns[:4]:
+        # A newline outside the match distinguishes Grep from Match
+        # even if a leading or trailing .* could absorb other bytes.
+        example = pattern.example()
+        script.string_atom(example)
+        script.string_atom(example + "\n")
+        script.string_atom("\n" + example)
+    remaining = 1_000_000
+    for text, left in islice(script.literal_atoms(), _MAX_ATOMS):
+        if len(text) > _MAX_CHARS:
+            continue
+        data = text.encode("utf-8")
+        for pattern, right in patterns:
+            remaining -= (1 + len(data)) * (1 + len(pattern.atoms)) * len(calls)
+            if remaining < 0:
+                return
+            for fn, full in calls:
+                result = pattern.matches(data, full=full)
+                script.assert_global(smt.eq(fn(left, right), smt.bool_value(result)))
+
+
 def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]) -> None:
     """Constrain deterministic functions on a small set of exact byte arguments."""
     cases = [name for name in ASCII_CASE if name in functions]
+    _regexp_facts(script, functions)
     # Provide concrete witness candidates even for plans without literals.
     # Other byte values remain in the model as order representatives.
     if "Integer:value" in functions:

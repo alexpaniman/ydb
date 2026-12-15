@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from dataclasses import replace
 
-from rbo_verifier import decimal
+from rbo_verifier import decimal, regexp
 from rbo_verifier.ir import (
     BINARY64_SEMANTIC_MODE, Column, NativeContextBoundary, ResultObservation, ValueType, parse_catalog, parse_snapshot_with_schemas,
 )
@@ -305,6 +305,10 @@ class Lowerer:
                 annotated = self.descriptor(children[1], require_annotation=True)
             elif name == "Decimal" and len(children) == 3:
                 annotated = (f"Decimal({self.atom(children[1])},{self.atom(children[2])})", False)
+            elif name == "Apply" and column_arguments and self.udfs.name(node_id) in regexp.OPERATIONS:
+                # The outer Apply in a ColumnShard lambda may be untyped.
+                # The UDF and run configuration still carry their types.
+                annotated = ("Bool", False)
             else:
                 require(name in {"Member", "SqlIn", "IfPresent"} or name in self.handlers, f"untyped {name} has no independent inference rule")
         def operand(child):

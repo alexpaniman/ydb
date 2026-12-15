@@ -1,6 +1,6 @@
 """Exact scalar identities supported by semantic snapshot version one."""
 
-from . import decimal
+from . import decimal, regexp
 
 BOOL = "Bool"
 DATE = "Date"
@@ -107,6 +107,7 @@ STRING_TYPES = frozenset({"String", "Utf8"})
 MAX_FORMATTED_INTEGER_BYTES = 20
 ASCII_CASE = ("String.AsciiToLower", "String.AsciiToUpper", "String.AsciiToTitle")
 ASCII_PREDICATES = ("StringContainsIgnoreCase", "StartsWithIgnoreCase", "EndsWithIgnoreCase", "EqualsIgnoreCase")
+TOTAL_TEXT_PREDICATES = (*ASCII_PREDICATES, *regexp.OPERATIONS)
 UNICODE_CASE = ("Unicode.ToLower", "Unicode.ToUpper", "Unicode.ToTitle")
 # Each accepted operation is total on valid Utf8. ReplaceAll is limited
 # to non-growing replacements by the expression validator.

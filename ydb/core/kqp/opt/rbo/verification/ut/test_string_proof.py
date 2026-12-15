@@ -8,7 +8,7 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import regexp, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column, Expr, Filter, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, StageEdge,
     SnapshotError, Table, parse_snapshot,
@@ -110,6 +110,26 @@ def _text_call(name, *args, kind="Utf8", nullable=False):
     return Expr("text_call", args, result_type=kind, nullable=nullable, fingerprint=name)
 
 
+class RegexpTest(unittest.TestCase):
+    def test_default_encoding_newlines_and_nuls(self):
+        for pattern, text, search, full in (
+                ("foo", "afoo", True, False), ("^foo$", "foo\n", False, False),
+                ("x$", "x\n", False, False), (r"^x\$", "x$y", True, False),
+                ("^.$", "é", False, False), ("^..$", "é", True, True), ("^é.$", "é🙂", True, True),
+                ("a.b", "a\0b", True, True), ("a.b", "a\nb", False, False),
+                ("^foox?ar$", "fooar", True, True), ("^[a-z]+$", "aBc", False, False),
+                ("[^a]+", "a\n", True, False), ("a*a+a", "aa", True, True),
+                ("[ab]*", "c", True, False), ("", "x", True, False), ("^$", "", True, True)):
+            with self.subTest(pattern=pattern, text=text):
+                parsed = regexp.parse(pattern)
+                self.assertEqual(parsed.matches(text.encode(), full=False), search)
+                self.assertEqual(parsed.matches(text.encode(), full=True), full)
+
+    def test_no_proof_for_invalid_or_unchecked_syntax(self):
+        for pattern in ("(", "[", "[^]", "[]", "[z-a]", "a|b", "a$z", "a**", "x+?", r"\w", "\\", "a{2}", "(?i)x"):
+            self.assertIsNone(regexp.parse(pattern), pattern)
+
+
 @unittest.skipUnless(SOLVER, "requires Z3")
 class TextFunctionTest(unittest.TestCase):
     def compare(self, left, right, *, gate=None, x_type="Utf8"):
@@ -180,6 +200,25 @@ class TextFunctionTest(unittest.TestCase):
         parsed = _text_call("ParseInteger", y, kind="Int64", nullable=True)
         present = Expr("exists", (_text_call("FormatInteger", parsed, nullable=True),))
         self.assertEqual(self.compare(present, Expr("exists", (parsed,))).status, "VERIFIED_BOUNDED")
+
+    def test_regexp_distinguishes_full_match_and_unanchored_search(self):
+        x = Expr("column", column="x")
+        y = Expr("column", column="y")
+        arg = Expr("utf8_bytes", (y,), result_type="String", nullable=True)
+        pattern = _literal(".*foo.*", "String")
+        full = _text_call("Re2.Match", arg, pattern, kind="Bool")
+        grep = _text_call("Re2.Grep", arg, pattern, kind="Bool")
+        result = self.compare(full, grep)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        witness = result.witness["T"][0]["y"]
+        self.assertIn("foo", witness)
+        self.assertIn("\n", witness)
+        absent = Expr("not", (Expr("exists", (y,)),))
+        for test in (full, grep):
+            self.assertEqual(self.compare(test, _literal(False, "Bool"), gate=absent).status, "VERIFIED_BOUNDED")
+        for bad in (x, _literal("(", "String"), _literal("a|b", "String"), _literal("x" * 257, "String")):
+            with self.assertRaisesRegex(SnapshotError, "checked literal"):
+                self.compare(_text_call("Re2.Grep", arg, bad, kind="Bool"), grep, x_type="String")
 
     def test_simple_ilike_checks_bytes_and_returns_false_on_null(self):
         x, y = Expr("column", column="x"), Expr("column", column="y")

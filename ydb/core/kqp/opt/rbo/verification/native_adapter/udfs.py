@@ -4,6 +4,7 @@ from calendar import monthrange
 from datetime import date, timedelta
 import re
 
+from rbo_verifier import regexp
 from rbo_verifier.ir import DOUBLE_TESTS, NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import (
     ASCII_CASE, EPOCH_UNITS, FROM_UNITS, MAX_DATE, MICROS_PER_UNIT, TO_UNITS, TZ_TIMESTAMP, UNICODE_CASE, UNICODE_TEXT,
@@ -181,14 +182,36 @@ class UdfCalls:
             self.tree(actual, expected)
         return config, config_type
 
-    def compiled_like(self, node_id, operand):
-        # The optimizer normalizes LIKE to an instance of Re2.Match whose
-        # run configuration is itself a typed YQL expression DAG.
+    def re2_predicate(self, node_id, operand, name):
+        """Check the UDF signature and both copies of the RE2 configuration."""
         fn, data = self.children(node_id, "Callable", 2, "Apply")
-        match, = self.children(fn, "Callable", 1, "AssumeStrict")
         signature = "Callable<(String?)->Bool>"
-        _annotation(self.nodes[fn], 12, signature)
-        _value_type(self.nodes[node_id], "Bool")
+        if name == "Like":
+            _annotation(self.nodes[fn], 12, signature)
+            fn, = self.children(fn, "Callable", 1, "AssumeStrict")
+        if self.nodes[node_id]["type"] is not None or name == "Like":
+            _value_type(self.nodes[node_id], "Bool")
+        pattern = operand(self._re2_pattern(fn, name, signature))
+        require(pattern.signature == ("String", False) and pattern.expression["kind"] == "literal",
+                "expected literal RE2 pattern")
+        text = pattern.expression["value"]
+        if name == "Like":
+            require(re.fullmatch(r"[a-zA-Z0-9%_ ():-]{1,4096}", text), "unsupported compiled LIKE pattern")
+        else:
+            parsed = regexp.parse(text)
+            require(parsed is not None,
+                    "unsupported RE2 pattern: invalid expressions can fail differently after OLAP pushdown")
+            # With no alternation or mode flags, ^ and $ anchor the
+            # entire expression to the exact start and end of input.
+            if parsed.start and parsed.end:
+                name = "Re2.Match"
+        value = operand(data)
+        require(value.signature == ("String", True), f"{name} needs Optional<String>")
+        return Scalar({"kind": "text_call", "name": name, "args": [value.expression, pattern.expression],
+                       "type": "Bool", "nullable": False}, "Bool", False)
+
+    def _re2_pattern(self, fn, name, signature):
+        """Recover the literal only after checking the matching mode and options."""
 
         def desc(name):
             if name.endswith("?"):
@@ -197,7 +220,8 @@ class UdfCalls:
 
         empty = (None,)
         cached_match = ("CallableType", empty, (None, desc("Bool")), (None, desc("String?")))
-        config, config_type = self.configured_udf(match, "Re2.Match", signature, cached_match, empty)
+        operation = "Re2.Match" if name == "Like" else name
+        config, config_type = self.configured_udf(fn, operation, signature, cached_match, empty)
         fields = ("Utf8", "PosixSyntax", "LongestMatch", "LogErrors", "MaxMem", "Literal", "NeverNl", "DotNl",
                   "NeverCapture", "CaseSensitive", "PerlClasses", "WordBoundary", "OneLine")
         types = {f: "Uint64" if f == "MaxMem" else "Bool" for f in fields}
@@ -208,8 +232,27 @@ class UdfCalls:
         _annotation(self.nodes[config_type], 9, f"Type<{config_name}>")
         _annotation(self.nodes[config], 2, config_name)
         pattern_call, optional = self.children(config, "List", 2)
-        options_call, = self.children(optional, "Callable", 1, "Just")
         _annotation(self.nodes[optional], 8, f"Optional<{printed}>")
+        item = self.nodes[optional]["type"]["item"]
+        require(item["kind"] == 3 and item["text"] == printed and len(item["items"]) == len(types),
+                "RE2 options struct differs from the configuration type")
+        for field, key in zip(item["items"], sorted(types)):
+            require(unhex(field["name_hex"]) == key, "RE2 option name differs from the configuration type")
+            _value_type(field, types[key])
+        if name != "Like":
+            # ValidateRegexp can turn an invalid pattern into an error.
+            # ColumnShard can run a different language version. Share a
+            # total function only for default settings and checked syntax.
+            descriptor, = self.children(optional, "Callable", 1, "Nothing")
+            self.tree(descriptor, ("OptionalType", struct))
+            _annotation(self.nodes[descriptor], 9, f"Type<{printed}?>")
+            self.children(pattern_call, "Callable", 1, "String")
+            _value_type(self.nodes[pattern_call], "String")
+            return pattern_call
+
+        # Compiled LIKE instead supplies explicit CaseSensitive options
+        # and a Re2.PatternFromLike application as its pattern.
+        options_call, = self.children(optional, "Callable", 1, "Just")
         opt, positional, named = self.children(options_call, "Callable", 3, "NamedApply")
         _annotation(self.nodes[options_call], 3, printed)
         opt_signature = "Callable<([" + ",".join(f"'{f}':{types[f]}?" for f in fields) + "])->" + printed + ">"
@@ -227,13 +270,7 @@ class UdfCalls:
         void, void_type = self.configured_udf(pattern_fn, "Re2.PatternFromLike", "Callable<(String,[String?])->String>", pattern_cached, empty)
         self.tree(void, ("Void",))
         self.tree(void_type, ("VoidType",))
-        pattern = operand(literal)
-        require(pattern.signature == ("String", False) and pattern.expression["kind"] == "literal"
-                and re.fullmatch(r"[a-zA-Z0-9%_ ():-]{1,4096}", pattern.expression["value"]), "unsupported compiled LIKE pattern")
-        value = operand(data)
-        require(value.signature == ("String", True), "Re2.Match needs Optional<String>")
-        return Scalar({"kind": "text_call", "name": "Like", "args": [value.expression, pattern.expression],
-                       "type": "Bool", "nullable": False}, "Bool", False)
+        return literal
 
     def round_call(self, node_id, operand, *, named=False):
         """Check both copies of the optional, named Precision parameter."""
@@ -356,8 +393,10 @@ class UdfCalls:
     def scalar(self, node_id, operand):
         fn = self.nodes[self.nodes[node_id]["children"][0]] if self.nodes[node_id]["children"] else None
         if fn and fn["kind"] == "Callable" and unhex(fn["content_hex"]) == "AssumeStrict":
-            return self.compiled_like(node_id, operand)
+            return self.re2_predicate(node_id, operand, "Like")
         name = self.name(node_id)
+        if name in regexp.OPERATIONS:
+            return self.re2_predicate(node_id, operand, name)
         if name == "Math.Round":
             return self.round_call(node_id, operand)
         contract = REVIEWED.get(name) or self.lowerer.assumed_udfs.get(name)
