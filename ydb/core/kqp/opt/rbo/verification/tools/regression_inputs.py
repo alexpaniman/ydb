@@ -603,12 +603,19 @@ def prepare(directory, suite="subqueries"):
                                       for sql in queries_sql))
         return finish([table[:-1] + " WITH (Store = Column);"])
 
-    if suite == "filtered-windows":
-        calls = ("ROW_NUMBER()", "RANK()", "DENSE_RANK()", "SUM(a)", "AVG(a)", "MIN(b)", "MAX(a)", "COUNT(*)")
-        add("GeneratedWindow", None, (
-            f"PRAGMA YqlSelect='force';\nSELECT id, {call} OVER (PARTITION BY k{order}) AS m "
-            "FROM `/Root/q` WHERE b > 0 ORDER BY id LIMIT 10;"
-            for order in (" ORDER BY id", "") for call in calls))
+    if suite in {"filtered-aggregates", "filtered-windows"}:
+        if suite == "filtered-windows":
+            calls = ("ROW_NUMBER()", "RANK()", "DENSE_RANK()", "SUM(a)", "AVG(a)", "MIN(b)", "MAX(a)", "COUNT(*)")
+            add("GeneratedWindow", None, (
+                f"PRAGMA YqlSelect='force';\nSELECT id, {call} OVER (PARTITION BY k{order}) AS m "
+                "FROM `/Root/q` WHERE b > 0 ORDER BY id LIMIT 10;"
+                for order in (" ORDER BY id", "") for call in calls))
+        else:
+            calls = ("SUM(IF(a > 0, b, 0))", "COUNT(IF(a > 0, k))", "SOME(a)", "STDDEV(a)",
+                     "AVG(DISTINCT a)", "SUM(DISTINCT a)", "AVG(CAST(a AS Double))", "SUM(CAST(a AS Decimal(16, 0)))")
+            add("GeneratedAggregate", None, (
+                f"PRAGMA YqlSelect='force';\nSELECT {key}COUNT(*) AS n, {call} AS m FROM `/Root/q` WHERE b > 0{tail};"
+                for key, tail in (("", ""), ("k, ", " GROUP BY k ORDER BY n LIMIT 5")) for call in calls))
         return finish(["CREATE TABLE `/Root/q` (id Int64 NOT NULL, k Int64, a Int64, b Int64 NOT NULL, "
                        "c Int16 NOT NULL, PRIMARY KEY (id)) WITH (STORE=COLUMN);"])
 
@@ -707,6 +714,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "filtered-windows",
+                                            "filtered-aggregates",
                                             "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",

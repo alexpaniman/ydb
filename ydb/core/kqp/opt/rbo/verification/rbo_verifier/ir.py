@@ -4726,6 +4726,17 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                     "at most two direct distinct aggregate traits are modeled",
                 )
 
+            if any(t.function == "some" for t in node.aggregates):
+                # All SOME arguments share one visit order. These companions
+                # give the same result under every such order. Keep the staged
+                # path restricted to its separately checked serial gather.
+                for t in node.aggregates:
+                    if t.function == "some":
+                        continue
+                    if (snapshot.stage_graph is not None or t.distinct or t.unwrap
+                            or t.function not in {"count", "min", "max", "sum"} or t.output_type not in INTEGER_TYPES):
+                        _fail(f"node {node.id!r}.aggregates", "unsupported reduction alongside some")
+
             output_names = (() if node.distinct_all else node.keys) + tuple(
                 trait.output for trait in node.aggregates
             )
@@ -4856,8 +4867,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
                 elif trait.function in {"max", "min", "some"}:
                     function = trait.function
                     if function == "some" and ((node.phase != "undefined" and snapshot.stage_graph is None)
-                                               or input_column.type not in INTEGER_TYPES
-                                               or any(t.function != "some" for t in node.aggregates)):
+                                               or input_column.type not in INTEGER_TYPES):
                         _fail(trait_path, "some requires an integer reduction with shared visit order")
                     if not is_exact_group_type(input_column.type):
                         _fail(

@@ -1501,6 +1501,16 @@ Utf8; counterexamples involving unconstrained bytes require runtime replay.
 
 ### Required and nullable integer AVG
 
+For an ordinary logical AVG, the [adapter](native_adapter/lower.py) can
+recover the integer behind a direct conversion to Double. The original
+field must still be carried by the same map with unchanged type and
+nullability. The [AVG update](../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
+converts each present integer to Double before adding it. An explicit
+conversion followed by an identity conversion gives the same update,
+including on integers beyond the exact binary64 range. Retain the map
+for all other consumers. Exclude DISTINCT because two source integers
+may convert to the same Double and deduplication would change the count.
+
 The `integral_double_v1` state records the exact fixed-width integer source and
 its nullability. Intermediate logical carriers retain source nullability;
 completed scalar AVG becomes Optional even for required input, while a grouped
@@ -1852,6 +1862,10 @@ arguments in the group. Each argument takes the first non-null member
 and returns NULL if there is none, following the Coalesce reduction in
 `yql/essentials/mount/lib/yql/aggregate.yqls`. The evaluator enumerates
 small permutations and uses bounded symbolic ordinals for larger bags.
+An ordinary logical group can also contain COUNT and integer MIN, MAX
+and SUM without DISTINCT or checked unwrapping. These use every qualifying
+occurrence and give the same result under each shared order. In
+particular, adding a count cannot give two SOME calls independent choices.
 
 The [split SOME proof](rbo_verifier/some_reduction.py) covers a global
 integer reduction on an unfiltered scan, one intermediate stage and a
@@ -3519,9 +3533,12 @@ The arms must group the same input bag by the same fields. They can read
 a shared producer through direct aliases. They can also use private full
 scans of the same table and storage kind after shared subtree expansion.
 In that case the verifier keeps one scan and its optional projection,
-then traces each other arm back to stored column names. A Void marker for COUNT(*) must
-match a Void marker. A filter, a scan limit or a missing field prevents
-this substitution.
+then traces each other arm back to stored column names. A Void marker
+for COUNT(*) must match a Void marker. Private logical reads can carry
+the same chain of total filters. Rebind every column leaf to its storage
+name and compare the entire predicate trees, including NULL behavior.
+A changed filter, a scan limit or a missing field prevents substitution.
+The physical checker retains its original full-scan requirement.
 
 A single COUNT, integer SUM, MIN or MAX can follow a grouping by exactly
 the original keys and the argument. Each distinct non-NULL value then

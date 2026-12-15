@@ -623,6 +623,20 @@ class Lowerer:
         return {"op": "join", "left": node["children"][0], "right": node["children"][1],
                 "kind": kind, "keys": key_pairs, "predicate": predicate}
 
+    def integral_avg_argument(self, producer, field, schema):
+        """Recover the integer that ordinary AVG would itself convert to Double."""
+        node = self.nodes[producer]
+        require(node["op"] == "project" and self.execution is None, "expected a logical cast before AVG")
+        columns = {c["output"]: c["expression"] for c in node["columns"]}
+        cast = columns[field]
+        require(cast["kind"] == "cast_double" and cast["arg"]["kind"] == "column",
+                "expected a direct integer conversion before AVG")
+        name = cast["arg"]["column"]
+        require(columns.get(name) == {"kind": "column", "column": name}
+                and schema[name] == (cast["source_type"], cast["nullable"])
+                and schema[field] == ("Double", cast["nullable"]), "AVG must retain the original integer input")
+        return name
+
     def analytical(self, node, sources, schema):
         kind = node["kind"]
         fields = node["fields"]
@@ -734,6 +748,13 @@ class Lowerer:
                     source = sources[0].get(trait["input"])
                     final_source = self.avg_sources.get((node["id"], output))
                     require(source and phase in {"Undefined", "Intermediate", "Final"}, "expected a reviewed aggregate input")
+                    if (trait["function"] == "avg" and source[0] == "Double" and phase == "Undefined"
+                            and trait["distinct"] is False and trait["unwrap"] is False):
+                        # DISTINCT would discard equal rounded values before
+                        # averaging. Different source integers can round alike.
+                        name = self.integral_avg_argument(children[0], trait["input"], sources[0])
+                        semantic_trait["input"] = name
+                        source = sources[0][name]
                     if phase == "Final":
                         if trait["function"] == "variance_1_1":
                             producer = self.nodes[children[0]]

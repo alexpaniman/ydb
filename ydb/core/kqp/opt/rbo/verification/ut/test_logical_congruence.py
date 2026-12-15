@@ -203,6 +203,35 @@ class LogicalCongruenceTest(unittest.TestCase):
         nodes["b"] = replace(nodes["b"], input="copy")
         return replace(split, plan=replace(split.plan, nodes=tuple(nodes.values())))
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_split_copied_filters_use_source_fields_and_keep_nulls(self):
+        def filter_input(side, consumer, field="x", operation="gt"):
+            nodes = side.plan.node_map()
+            source = nodes[consumer].input
+            test = Expr(operation, (Expr("column", column=field),
+                                    Expr("literal", result_type="Int64", nullable=False, value=0)))
+            gate = Filter("selected_" + source, source, test)
+            nodes[gate.id] = gate
+            nodes[consumer] = replace(nodes[consumer], input=gate.id)
+            return replace(side, plan=replace(side.plan, nodes=tuple(nodes.values())))
+
+        for grouped in (False, True):
+            ordinary, split = split_distinct_pair(grouped, distinct="sum")
+            left = filter_input(ordinary, "group")
+            partial = filter_input(self._copy_second_scan(split), "a")
+            nodes = partial.plan.node_map()
+            scan = nodes["copy"]
+            nodes["copy"] = replace(scan, columns=tuple(
+                replace(c, output="new_x") if c.source == "x" else c for c in scan.columns))
+            partial = replace(partial, plan=replace(partial.plan, nodes=tuple(nodes.values())))
+            right = filter_input(partial, "b", "new_x")
+            for a, b in ((left, right), (right, left)):
+                self.assertEqual(split_aggregate_observation(ValidatedPlan(a), ValidatedPlan(b), 10**18), "bag")
+            direct = build_logical_kernel_problem_for_tests(left, right, 2, 10000)
+            self.assertEqual(solve(direct, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+            for other in (partial, filter_input(partial, "b", "k"), filter_input(partial, "b", "new_x", "gte")):
+                self.assertIsNone(split_aggregate_observation(ValidatedPlan(left), ValidatedPlan(other), 10**18))
+
     def test_shared_scan_keeps_the_only_rounded_arm(self):
         for grouped in (False, True):
             for distinct in ("count", "sum", "min", "max"):
