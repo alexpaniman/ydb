@@ -13,6 +13,7 @@ from unittest import mock
 from native_adapter.cli import main
 from native_adapter.scalar_demand import _search, find_demand_input
 from native_adapter.scalar_timing import verify_timing
+from offline.witness import bind_witness
 from rbo_verifier import guard_probe, smt, verify
 from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.ir import (
@@ -91,6 +92,15 @@ def deduplicate_lookup(before):
     dedup = Aggregate("dedup", group.input, (*group.keys, "v", "one"), (), "undefined", False)
     after = change(before, "group", input=dedup.id)
     return replace(after, plan=replace(after.plan, nodes=(*after.plan.nodes, dedup)))
+
+
+def sorted_prefix(snapshot, *, top, count=ONE):
+    plan = snapshot.plan
+    order = (SortOrder(plan.output[0], True, True),)
+    sort = Sort("sorted", plan.root, order, count if top else None, "undefined")
+    suffix = (sort,) if top else (sort, Limit("take", sort.id, count, None, "undefined"))
+    return replace(snapshot, unordered_result=False,
+                   plan=replace(plan, nodes=(*plan.nodes, *suffix), root=suffix[-1].id))
 
 
 def proves(left, right, bound=10**18, timing=None):
@@ -789,13 +799,77 @@ class KeyedScalarTests(unittest.TestCase):
 
     def test_returned_prefix_does_not_demand_every_output_value(self):
         left, right = pair(output=True)
-
-        def prefix(s):
-            sort = Sort("sorted", s.plan.root, (SortOrder("answer", True, True),), ONE, "undefined")
-            return replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, sort), root=sort.id))
-
-        originals = prefix(left), prefix(right)
+        originals = tuple(sorted_prefix(s, top=True) for s in (left, right))
         self.assertFalse(keyed_scalar_equivalent(ValidatedPlan(left), ValidatedPlan(right), 2, originals))
+
+    def test_positive_top_reads_every_keyed_filter_input(self):
+        def proof(a, b):
+            return verify.build_transformation_pair_problem(
+                a, b, 10**18, 5000, observation_snapshot=a, structural_only=True)
+
+        for nullable, null_safe in ((False, False), (True, False), (True, True)):
+            before, after = pair(nullable=nullable, null_safe=null_safe)
+            for top in (False, True):
+                a = sorted_prefix(before, top=top)
+                b = sorted_prefix(after, top=not top)
+                for left, right in ((a, b), (b, a)):
+                    result = proof(left, right)
+                    self.assertIsNotNone(result)
+                    self.assertEqual(result.proof_method, "logical_keyed_scalar_congruence")
+                    self.assertEqual(result.observation_kind, "sequence")
+                self.assertIsNone(proof(a, sorted_prefix(deduplicate_lookup(after), top=top)))
+        for options in ({"domain": False}, {"output": True}):
+            self.assertIsNone(proof(*(sorted_prefix(s, top=True) for s in pair(**options))))
+        self.assertIsNone(proof(*(sorted_prefix(s, top=True, count=replace(ONE, value=0)) for s in pair())))
+
+    def test_strict_demand_needs_a_blocking_sort_and_nonnull_comparison(self):
+        a, b = pair()
+        for left, right in ((a, b), (b, a)):
+            ordered = sorted_prefix(left, top=False)
+            take = replace(ordered.plan.nodes[-1], input=left.plan.root)
+            streaming = replace(left, plan=replace(left.plan, nodes=(*left.plan.nodes, take), root=take.id))
+            for original in (streaming, change(ordered, "take", offset=ONE),
+                             change(ordered, "take", ensure_at_most_one=True)):
+                self.assertFalse(keyed_scalar_equivalent(
+                    ValidatedPlan(left), ValidatedPlan(right), 2, (original, sorted_prefix(right, top=True))))
+        table, lookup = a.tables
+        nullable = replace(table, columns=(table.columns[0], replace(table.columns[1], nullable=True)))
+        a, b = (replace(s, tables=(nullable, lookup)) for s in (a, b))
+        originals = tuple(sorted_prefix(s, top=True) for s in (a, b))
+        self.assertFalse(keyed_scalar_equivalent(ValidatedPlan(a), ValidatedPlan(b), 2, originals))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_filter_must_check_a_key_outside_the_returned_prefix(self):
+        # Key 1 is the first result either way. Only key 2 has a bad scalar.
+        rows = {"P": [dict(p=1, z=1), dict(p=2, z=1)],
+                "T": [dict(k=1, v=0), dict(k=2, v=0), dict(k=2, v=0)]}
+        _, lookup = pair()
+        for top in (False, True):
+            left, right = (sorted_prefix(s, top=top) for s in (lookup, deduplicate_lookup(lookup)))
+            problem = verify.build_transformation_pair_problem(
+                left, right, 3, 5000, observation_snapshot=left, explicit_rows=True)
+            bind_witness(problem, rows)
+            result = verify.solve(problem, SOLVER, 3, 5000)
+            self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_explicit_keyed_filter_errors_below_top(self):
+        def check(a, b):
+            problem = verify.build_transformation_pair_problem(a, b, 2, 5000, observation_snapshot=a, explicit_rows=True)
+            return verify.solve(problem, SOLVER, 2, 5000)
+
+        for top in (False, True):
+            before, after = pair()
+            a, b = (sorted_prefix(s, top=top) for s in (before, after))
+            self.assertEqual(check(a, b).status, "VERIFIED_BOUNDED")
+            changed = sorted_prefix(deduplicate_lookup(after), top=top)
+            result = check(b, changed)
+            self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
+            self.assertEqual(len(result.witness["T"]), 2)
+            without_domain = sorted_prefix(pair(domain=False)[1], top=top)
+            self.assertEqual(check(a, without_domain).status, "UNKNOWN")
+            zero = replace(ONE, value=0)
+            self.assertEqual(check(*(sorted_prefix(s, top=top, count=zero) for s in (before, after))).status, "UNKNOWN")
 
     def test_independent_gate_requires_matching_key_and_threshold(self):
         three = Expr("literal", result_type="Int64", nullable=False, value=3)

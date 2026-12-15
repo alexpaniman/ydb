@@ -812,6 +812,33 @@ command from the repository root.
 PYTHONPATH="$v" python3 -m native_adapter.tests.check_joined_scalars "$work/inline" "$work/stages" --solver "$RBO_Z3"
 ```
 
+### Scalar filters below a sorted limit
+
+For Decorrelation 67, 68 and 69, append `ASC` or `DESC` and `LIMIT 1`,
+`LIMIT 5` or `LIMIT 0` to the outer `ORDER BY t1.a`. Compare the initial
+capture to `Inline scalar subplans` with the initial observation. These
+18 variants are separate from the benchmark counts. For example, case
+67 with an ascending prefix reads
+
+```sql
+SELECT t1.a FROM `/Root/t1` AS t1
+WHERE t1.c > (SELECT t2.c FROM `/Root/t2` AS t2 WHERE t2.b = t1.b)
+ORDER BY t1.a ASC LIMIT 1;
+```
+
+At `10cd5b74344`, explicit two-row SMT left all 18 comparisons unknown.
+The verifier now proves the 12 positive limits in both directions with
+explicit two-row SMT and with `logical_keyed_scalar_congruence` at 10¹⁸
+rows. This covers inlining while the lookup still uses the probe domain.
+Removing that domain later can introduce an error for an unrequested key.
+
+The six zero limits can skip the input. For each of the six `LIMIT 1`
+queries, three further controls add `OFFSET 1`, replace `t1.c` with
+nullable `t1.e`, or move the scalar to the SELECT list. All 24 controls
+remain `UNKNOWN` at two rows. At 10¹⁸ the nullable and projected cases
+remain `UNKNOWN`. Zero and offset limits return `UNSUPPORTED` because
+the proof declines them and explicit row construction exceeds its cap.
+
 ### Remaining logical inputs
 
 | Open logical inputs at 10¹⁸ rows | Event ordinals | What remains to check |
