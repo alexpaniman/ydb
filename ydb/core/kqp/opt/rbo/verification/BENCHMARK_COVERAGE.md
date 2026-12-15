@@ -839,6 +839,28 @@ remain `UNKNOWN` at two rows. At 10¹⁸ the nullable and projected cases
 remain `UNKNOWN`. Zero and offset limits return `UNSUPPORTED` because
 the proof declines them and explicit row construction exceeds its cap.
 
+### Nullable operands of scalar comparisons
+
+On Decorrelation 67, 68 and 69, use nullable `t1.e` as the left operand
+of the outer comparison. Keep the three original lookup shapes and
+compare the initial plans with `Inline scalar subplans`. Each variant
+was captured without ordering, with `ORDER BY t1.a`, and with that order
+and `LIMIT 1`.
+
+| Lookup filter | Proved at two rows with explicit SMT | Proved at 10¹⁸ rows |
+|---|---:|---:|
+| `t2.b = t1.e` | 9 / 9 | 9 / 9 |
+| `t2.b = t1.b AND t1.e IS NOT NULL` | 9 / 9 | 9 / 9 |
+| `t2.e IS NOT DISTINCT FROM t1.e` | 0 / 9 | 0 / 9 |
+| `t2.b = t1.b` | 0 / 9 | 0 / 9 |
+
+Both directions agreed. At `15f4c8587d0` the first 18 reached the
+construction limit at 10¹⁸ rows. Their filters imply that a nonempty
+lookup has a present operand. For case 68 the verifier also bounds the
+number of distinct payloads per parameter tuple by the number of lookup
+rows. In the last 18 cases NULL can hide a failing lookup, so the
+unconditional comparisons remain open.
+
 ### Remaining logical inputs
 
 | Open logical inputs at 10¹⁸ rows | Event ordinals | What remains to check |

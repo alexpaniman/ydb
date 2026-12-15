@@ -16,7 +16,7 @@ from math import prod
 from . import decimal, smt
 from .output_contract import without_optional_lift
 from .predicate_facts import PredicateFacts
-from .row_cardinality import RowCardinality, outer_join_bound
+from .row_cardinality import RowCardinality, grouping_subset, outer_join_bound
 from .aggregate_inputs import fold_argument_deduplication, moment_kind
 from .aggregate_stability import (
     AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, decimal_reduction, power_of_two_divisor, stable_aggregate,
@@ -370,6 +370,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     instances = Counter()
     running_windows = set()
     nodes = snapshot.plan.node_map()
+    bound_group, fixed_keys = grouping_subset(nodes, bound_root, group_columns) if group_columns else (None, ())
+    source_key_bound = None
     checked_counts = {(n.input, c.require_at_most_one) for n in nodes.values() if isinstance(n, Project)
                       for c in n.columns if c.require_at_most_one is not None}
     singleton_counts = set()
@@ -999,7 +1001,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         alias_chains[node.id] = (source, names)
 
     def visit(node_id, *, matched_only=False):
-        nonlocal remaining_visits
+        nonlocal remaining_visits, source_key_bound
         if node_id in alias_chains:
             source, names = alias_chains[node_id]
             # A non-topological snapshot can leave another alias at the end of
@@ -1689,17 +1691,14 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             if schemas is not None and all(schemas[node.input][k].type in _TRANSITIVE_TYPES for k in node.keys):
                 projected = {source.columns[k]: group_key(k) for k in node.keys}
                 counts.record_group(group, source, projected)
-                if (node.id == bound_root and group_columns and not node.distinct_all
-                        and set(group_columns) < set(node.keys)):
-                    # In this specific output bag, fixing part of the grouping
-                    # tuple may fix the rest even when a join repeats the row.
-                    # Use the actual input predicates only here. They need not
-                    # hold for another use of the same unfiltered group factor.
-                    fixed_inputs = {source.columns[name] for name in group_columns}
-                    _, fixed = counts.joined_row_facts(source, fixed_inputs, infer_constants=True)
-                    if keys <= fixed:
-                        fixed_outputs = frozenset(columns[name] for name in group_columns)
-                        counts.factor_key_limits[group].append((fixed_outputs, False, 1))
+                if node.id == bound_group:
+                    # Every emitted group needs a distinct contributing row
+                    # with this tuple. If it fixes all keys, there is at most
+                    # one group. Keep this bound local to the requested bag:
+                    # its input predicates may not hold at other uses.
+                    fixed_inputs = {source.columns[name] for name in fixed_keys}
+                    maximum, fixed = counts.joined_row_facts(source, fixed_inputs, infer_constants=True)
+                    source_key_bound = min(1, maximum) if keys <= fixed else maximum
         elif isinstance(node, Sort) and node.phase == "undefined":
             source = visit(node.input)
             source.bag()
@@ -1746,7 +1745,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         if summarize_moments:
             return rows if isinstance(rows, MomentSummary) else None
         if group_columns:
-            return counts.joined_row_bound(rows, {rows.columns[k] for k in group_columns})
+            maximum = counts.joined_row_bound(rows, {rows.columns[k] for k in group_columns})
+            return maximum if source_key_bound is None else min(maximum, source_key_bound)
         return counts.checked_demand(rows, checked_columns) if checked_columns else counts.product_bound(rows)
     root = visit(snapshot.plan.root)
     result = root.factors, root.predicates, tuple(root.columns[c] for c in snapshot.plan.output), frozenset(scalar_errors), root.order, root.limit

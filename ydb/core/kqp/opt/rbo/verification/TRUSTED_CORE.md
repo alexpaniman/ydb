@@ -2056,11 +2056,22 @@ For `logical_keyed_scalar_congruence`, review the two obligations in
    testing the value. Equal bags agree on the existence of a count above
    one. A strict proof also traces each attachment key through copies,
    filters and grouping keys to the same probe domain. It checks NULL
-   matching and requires a comparison with a nonnullable probe or a
-   value returned directly to the caller. This rules out a
+   matching and requires a comparison with a present probe operand or
+   a value returned directly to the caller. This rules out a
    failing producer with no consumer. An independent filter may move
    before the invocation only when any body row implies it. The skipped
    invocations are then empty.
+
+A nullable operand needs evidence only for groups that could fail.
+Each group has a contributing row from the parameter domain. Trace the
+domain fields through copies and grouping keys, retaining evidence from
+mandatory filter conjuncts. A successful ordinary comparison requires
+both direct operands to be present. An `IS NOT NULL` test also establishes
+presence. A null-safe equality or a test of another column cannot supply
+this evidence. The same probe occurrence must supply every attachment
+key and the operand. A nullable key can use ordinary equality when the
+corresponding produced field is always present. In that case switching
+to NULL-safe equality preserves all matches and nonmatches.
 
 For a sorted prefix, check both original roots before removing the
 common order and limit. A positive TopSort or a positive Take over a
@@ -3589,6 +3600,14 @@ domains, then fixes the fields of that row for subsequent inputs. The product
 bounds contributors to that group. A nullable catalog UNIQUE key with
 distinct NULLs requires evidence that every key field is present. The
 global bound on groups and output rows is computed separately.
+
+For a grouped lookup, fixing a subset of the grouping keys also bounds
+how many groups can be returned for that tuple. Each group needs a
+different contributing row with those fixed values. If the tuple fixes
+all grouping keys, at most one group survives. Trace requests back
+through filters and direct copies, collapsing repeated aliases of one
+key. Keep this bound local to the requested result since its predicates
+may differ from those of another use of the same input.
 
 The binary64 aggregate proof also records which fields have one value throughout
 each group. Ordinary join equalities, lookups with at most one matching row,

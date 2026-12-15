@@ -797,6 +797,38 @@ class KeyedScalarTests(unittest.TestCase):
         self.assertTrue(proves(*pair(nullable=True, gate=gate)))
         self.assertFalse(proves(*pair(nullable=True, gate=gate, null_safe=True)))
 
+    def test_nullable_operand_is_required_on_every_failing_key(self):
+        test = Expr("gt", (col("p"), col("s")))
+        left, right = (change(s, "use", predicate=test) for s in pair(nullable=True))
+        # A nonempty lookup implies arg = k was true, hence p is present.
+        # Swapping the two attachment policies makes no difference on those keys.
+        for checked in (right, change(right, "attach", keys=(JoinKey("p", "arg"),))):
+            self.assertTrue(proves(left, checked))
+            self.assertTrue(proves(checked, left))
+            self.assertFalse(proves(left, deduplicate_lookup(checked)))
+        self.assertFalse(proves(left, change(right, "attach", keys=(JoinKey("z", "arg"),))))
+
+    def test_presence_must_follow_the_domain_alias_not_the_payload(self):
+        test = Expr("gt", (col("p"), col("s")))
+        pair_with_nulls = [change(s, "use", predicate=test) for s in pair(nullable=True, null_safe=True)]
+        eq = pair_with_nulls[0].plan.node_map()["body"].predicate
+        present = Expr("exists", (col("arg"),))
+        double_not = Expr("not", (Expr("not", (present,)),))
+        for extra, expected in ((present, True), (double_not, True), (Expr("exists", (col("v"),)), False),
+                                (Expr("not", (present,)), False), (Expr("or", (present, TRUE)), False)):
+            body = Expr("and", (eq, extra))
+            before, after = (change(s, "body", predicate=body) for s in pair_with_nulls)
+            self.assertEqual(proves(before, after), expected, extra)
+        self.assertFalse(proves(*pair_with_nulls))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_missing_operand_can_still_hide_a_null_safe_failure(self):
+        test = Expr("gt", (col("p"), col("s")))
+        for safe, expected in ((False, "VERIFIED_BOUNDED"), (True, "UNKNOWN")):
+            a, b = (change(s, "use", predicate=test) for s in pair(nullable=True, null_safe=safe))
+            p = verify.build_transformation_pair_problem(a, b, 2, 5000, observation_snapshot=a, explicit_rows=True)
+            self.assertEqual(verify.solve(p, SOLVER, 2, 5000).status, expected)
+
     def test_returned_prefix_does_not_demand_every_output_value(self):
         left, right = pair(output=True)
         originals = tuple(sorted_prefix(s, top=True) for s in (left, right))
