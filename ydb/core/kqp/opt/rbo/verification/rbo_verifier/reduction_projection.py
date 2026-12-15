@@ -43,12 +43,18 @@ def _pure_consumer(expr: Expr) -> bool:
     return True
 
 
-def _value_columns(expr: Expr) -> frozenset[str]:
-    """Fields read for more than their presence in a supported Boolean tree."""
+def _value_columns(expr: Expr, extrema: frozenset[str] = frozenset()) -> frozenset[str]:
+    """Fields whose exact payload a supported Boolean tree can observe."""
     if expr.kind in {"and", "or", "not"}:
-        return frozenset().union(*map(_value_columns, expr.args))
+        return frozenset().union(*(_value_columns(arg, extrema) for arg in expr.args))
     if expr.kind == "exists" and expr.args[0].kind == "column":
         return frozenset()
+    if extrema and not expr.null_safe and expr.kind in {"eq", "lt", "lte", "gt", "gte", "is_nan_double"}:
+        # Ties in aggregate order differ only by zero sign or NaN bits.
+        # SQL comparisons and IsNaN cannot tell those apart. Require a
+        # direct operand since even 1.0 / x can expose a zero sign.
+        return frozenset().union(*(expression_columns(arg) for arg in expr.args
+                                   if arg.kind != "column" or arg.column not in extrema))
     return expression_columns(expr)
 
 
@@ -83,13 +89,15 @@ class _Private:
     # value cannot be read at all, even by a NULL test.
     markers: frozenset[str] = frozenset()
     discarded: frozenset[str] = frozenset()
+    # Subset of markers whose aggregate equivalence class is also known.
+    extrema: frozenset[str] = frozenset()
 
     def visible(self, name):
         return name not in self.markers and name not in self.discarded
 
     def safe_use(self, expr):
         return ((not self.discarded or self.discarded.isdisjoint(expression_columns(expr)))
-                and (not self.markers or self.markers.isdisjoint(_value_columns(expr))))
+                and (not self.markers or self.markers.isdisjoint(_value_columns(expr, self.extrema))))
 
 
 def _moment(trait: AggregateTrait) -> bool:
@@ -146,20 +154,22 @@ def _forward(node, private):
         return (node, private) if private.safe_use(node.predicate) else None
     if node.logical_window:
         return None
-    keep, aliases, dropped = [], set(), set()
+    keep, aliases, dropped, extrema = [], set(), set(), set()
     for column in node.columns:
         if column.error_on_null or column.require_total or column.require_at_most_one is not None:
             return None
         expr = column.expression
         if expr.kind == "column" and expr.column in private.markers:
             aliases.add(column.output)
+            if expr.column in private.extrema:
+                extrema.add(column.output)
         elif not private.safe_use(expr):
             if not _pure_consumer(expr):
                 return None
             dropped.add(column.output)
             continue
         keep.append(column)
-    return replace(node, columns=tuple(keep)), _Private(frozenset(aliases), frozenset(dropped))
+    return replace(node, columns=tuple(keep)), _Private(frozenset(aliases), frozenset(dropped), frozenset(extrema))
 
 
 def _erase(side: ValidatedPlan, bound: RowBound) -> _Projection | None:
@@ -225,8 +235,32 @@ def _erase(side: ValidatedPlan, bound: RowBound) -> _Projection | None:
 
 
 def _has_reduction(sides):
-    return any(_moment(t) or decimal_reduction(t)
+    return any(_moment(t) or decimal_reduction(t) or t.binary64_reduction or t.function == "stddev_samp"
                for s in sides for n in s.snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates)
+
+
+def _double_projection(groups, order, require_all):
+    """Unstable payloads may only affect positions excluded from the result."""
+    outputs = groups[0].direct.snapshot.plan.output
+    visible = set(range(len(outputs)))
+    for matched in groups:
+        # The checked reductions all ignore NULLs and are NULL precisely
+        # when no non-NULL input exists, even after deduplication.
+        extrema = frozenset(t.output for t in matched.group.aggregates
+                            if t.function in {"min", "max"} and t.output in matched.unstable)
+        private = _Private(markers=matched.unstable, extrema=extrema)
+        for node in matched.consumers:
+            step = _forward(node, private)
+            if step is None:
+                return None
+            _, private = step
+        visible.intersection_update(i for i, name in enumerate(matched.direct.snapshot.plan.output)
+                                    if private.visible(name))
+    if not visible or any(i not in visible for i, _, _ in order):
+        return None
+    if require_all and len(visible) != len(outputs):
+        return None
+    return sorted(visible)
 
 
 def independent_projection(sides: tuple[ValidatedPlan, ValidatedPlan], bound: RowBound,
@@ -238,6 +272,14 @@ def independent_projection(sides: tuple[ValidatedPlan, ValidatedPlan], bound: Ro
     """
     if not _has_reduction(sides):
         return None
+    from .double_reductions import match_double_groups
+    groups = match_double_groups(*sides, bound)
+    if groups is not None:
+        # Leave completely stable split plans to the split certificate.
+        if require_all and not any(g.unstable for g in groups) and any(
+                n.phase == "final" for s in sides for n in s.snapshot.plan.nodes if isinstance(n, Aggregate)):
+            return None
+        return _double_projection(groups, order, require_all)
     left, right = (_erase(s, bound) for s in sides)
     if left is None or right is None or not (left.has_reductions or right.has_reductions):
         return None

@@ -7,8 +7,13 @@ import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, floating, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_reduction_schedules
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import RelationError
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, SnapshotError, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    Expr, Filter, Project, Projection, SnapshotError, UniqueKey, parse_snapshot,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.reduction_projection import independent_projection
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Outcome, Relation, RelationFamily, Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split_aggregate_observation
@@ -35,7 +40,91 @@ def _change(plan, name, **changes):
     return replace(plan, plan=replace(plan.plan, nodes=nodes))
 
 
+def _append(snapshot, node, output):
+    plan = snapshot.plan
+    return replace(snapshot, plan=replace(plan, nodes=(*plan.nodes, node), root=node.id, output=output))
+
+
 class DoubleSplitTest(unittest.TestCase):
+    def test_partial_result_and_joint_schedules_are_separate_from_a_full_proof(self):
+        pair = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double")
+        for (a, b), expected in ((pair, ("group", "merged")), (pair[::-1], ("merged", "group"))):
+            sites, kind, _, visible = verify_logical_reduction_schedules(a, b, pair[0], 2)
+            self.assertEqual(kind, "bag")
+            self.assertEqual(visible["positions"], [0, 1])
+            self.assertEqual(visible["columns"], ["k", "n"])
+            site, = sites
+            self.assertEqual((site["before"], site["after"]), expected)
+            self.assertEqual([(t["function"], t["distinct"]) for t in site["double_group_traits"]],
+                             [("count", True), ("avg", False)])
+            self.assertIsNone(build_transformation_pair_problem(
+                a, b, 2, observation_snapshot=pair[0], structural_only=True))
+            sides = tuple(map(ValidatedPlan, (a, b)))
+            self.assertIsNone(independent_projection(sides, 2, ((2, True, False),), require_all=False))
+            self.assertEqual(independent_projection(sides, 2, ((1, True, False),), require_all=False), [0, 1])
+
+    def test_only_one_row_per_actual_group_eliminates_rounding_choices(self):
+        pair = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double", distinct="avg")
+        sides = tuple(map(ValidatedPlan, pair))
+        for column, maximum, expected in (("x", 1, None), ("k", 2, None), ("k", 1, "bag")):
+            bound = TableRowBounds(10**18, {}, key_row_bounds=(KeyRowBound("t", (column,), maximum),))
+            self.assertEqual(split_aggregate_observation(*sides, bound), expected)
+        for distinct_nulls in (True, False):
+            unique = UniqueKey(("k",), distinct_nulls)
+            table = replace(pair[0].tables[0], unique_keys=(unique,))
+            restricted = [ValidatedPlan(replace(s, tables=(table,))) for s in pair]
+            self.assertEqual(split_aggregate_observation(*restricted, 10**18), None if distinct_nulls else "bag")
+
+    def test_presence_through_aliases_but_no_filter_on_hidden_bits(self):
+        pair = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double", distinct="sum")
+        named = []
+        for s in pair:
+            columns = (Projection("key", Expr("column", column="k")), Projection("total", Expr("column", column="n")))
+            named.append(_append(s, Project("alias", s.plan.root, columns, False), ("key", "total")))
+        total = Expr("column", column="total")
+        absent = Expr("not", (Expr("exists", (total,)),))
+        zero = Expr("literal", result_type="Double", value=floating.exact_bits(0.).atom, nullable=False)
+        mask = Project("mask", "alias", (Projection("empty", absent),), False)
+        a, b = [_append(s, mask, ("empty",)) for s in named]
+        proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+        self.assertEqual(proof.proof_method, "logical_reduction_projection")
+        for predicate, expected in ((absent, True), (Expr("gt", (total, zero)), False)):
+            having = Filter("having", "alias", predicate)
+            a, b = [_append(s, having, ("key",)) for s in named]
+            proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+            self.assertEqual(proof is not None, expected)
+            sites, _, _, visible = verify_logical_reduction_schedules(a, b, a, 10**18)
+            self.assertTrue(sites)
+            self.assertEqual(visible is not None, expected)
+
+    def test_tied_extrema_support_direct_comparisons_but_arithmetic_can_reveal_zero_sign(self):
+        x = Expr("column", column="extreme")
+        one = Expr("literal", result_type="Double", value=floating.exact_bits(1.).atom, nullable=False)
+        inverse = Expr("div", (one, x), result_type="Double", nullable=True)
+        tests = [(Expr(op, (x, one)), True) for op in ("eq", "lt", "lte", "gt", "gte")]
+        tests.extend([(Expr("is_nan_double", (x,), result_type="Bool", nullable=True), True),
+                      (Expr("gt", (inverse, one)), False), (Expr("eq", (x, inverse)), False)])
+        for op in ("min", "max"):
+            pair = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double", distinct=op)
+            for predicate, expected in tests:
+                sides = []
+                for s in pair:
+                    columns = (Projection("k", Expr("column", column="k")),
+                               Projection("extreme", Expr("column", column="n")))
+                    alias = Project("alias", s.plan.root, columns, False)
+                    named = _append(s, alias, ("k", "extreme"))
+                    sides.append(ValidatedPlan(_append(named, Filter("test", alias.id, predicate), ("k",))))
+                actual = independent_projection(tuple(sides), 10**18, (), require_all=True)
+                self.assertEqual(actual, [0] if expected else None, (op, predicate.kind))
+
+    def test_schedule_matching_checks_the_input_and_the_distinct_key(self):
+        a, b = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double", distinct="min")
+        wrong_key = _change(b, "pairs", keys=("k", "x", "v"))
+        for left, right in ((a, wrong_key), (_restrict(a), _restrict(b, 4.))):
+            sites, _, _, visible = verify_logical_reduction_schedules(left, right, left, 2)
+            self.assertFalse(sites)
+            self.assertIsNone(visible)
+
     def test_partial_averages_add_sums_and_counts_before_division(self):
         mean, = parse_snapshot(double_average()).plan.nodes[-1].aggregates
         kernel = floating.Kernel(smt.Script())

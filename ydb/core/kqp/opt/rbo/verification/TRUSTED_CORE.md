@@ -2705,6 +2705,26 @@ traits at one site always agree. Binary64 plans can match integral AVG and
 sample deviation this way. In the default mode ordinary Decimal SUM
 and AVG can rely on the schedule. All other traits retain their usual checks.
 
+For logical Double DISTINCT expansion the [group matcher](rbo_verifier/double_reductions.py)
+uses a separate condition, `joint_double_reduction_schedules_v1`.
+It reconstructs one group using the [split checks](#logical-aggregates-split-across-union-all)
+or the [private DISTINCT keys](#logical-double-grouping-and-distinct).
+It matches the entire typed input, including group keys, filters, aggregate
+arguments, multiplicities and NULLs. It compares all traits in order,
+including repeated ones, and all their consumers. Two equal expressions
+in different arms could have independent visits.
+
+Expand each partial state into its contributing values. For each input,
+assume both plans admit the same nonempty set of joint choices of
+representatives, ordered arithmetic trees, operand orders, Welford updates
+and merges, and winners of tied extrema. The assumption covers correlations
+between all groups and traits and the sharing of each result. A schedule
+then supplies identical leaves to corresponding operations. Every internal
+node receives the same bits and uses the same operation. The final values
+and all their uses agree, including filters. Independent sets of choices
+for individual columns would be insufficient. The verifier does not
+establish that a particular executor offers these schedules.
+
 The complete input predicate can also establish that two integer arguments
 of the same type agree at every visit. For example, `WHERE v = w` requires
 both values to be present and equal. The checker follows chains of ordinary
@@ -2777,6 +2797,24 @@ Group membership and multiplicity are unchanged. Only direct aliases
 and presence tests can use the marker, including under Boolean operators
 and in HAVING. A computation that turns NaN into NULL ends this
 correspondence. Never expose the minimum as the original numeric value.
+
+For a matched [Double group](rbo_verifier/double_reductions.py) the
+unconditional proof uses only the input correspondence. It checks all
+uses of each unstable field on both sides. DISTINCT preserves the
+existence of a non-NULL input. So do partial reductions with NULL
+padding. SUM, AVG and the extrema therefore have a stable NULL flag
+when AVG counts cannot wrap. A single DISTINCT sample deviation also
+preserves presence. The checker conservatively requires fewer than
+2⁶⁴ inputs for either AVG or sample deviation here.
+
+The minimum and maximum each belong to a fixed aggregate class. A tie
+can change the zero sign or NaN bits. Ordinary equality, inequalities
+and IsNaN on a direct operand have the same truth value throughout the
+class. Aliases retain this property. An expression such as `1.0 / x`
+can observe the sign, so this exception stops at a computed operand.
+A value test on an unstable SUM or AVG still blocks a projection through
+that filter. The checker intersects the safe output positions and checks
+the requested order on that intersection.
 
 The [sample deviation](../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
 has a Double count. Even a singleton sample gives a present NaN.
@@ -3989,7 +4027,10 @@ partials and skips the padding separately for each result.
 The [Double split proof](rbo_verifier/split_aggregate.py) requires exact
 group keys. It reconstructs the direct reductions and checks each for
 stability before comparing the projected bags. With at most one source
-row no reduction can regroup values. At larger bounds COUNT ignores
+row per group no reduction can regroup values. The [group bound](rbo_verifier/aggregate_inputs.py)
+follows direct aliases through filters and projects to stored columns.
+This admits unique keys and explicit per-key limits. A nullable key with
+NULLS DISTINCT cannot bound the NULL group. At larger bounds COUNT ignores
 payload bits. MIN and MAX can use the [strict sign check](#logical-double-grouping-and-distinct).
 Equality to a fixed nonzero Double permits one DISTINCT contribution.
 For ordinary SUM or AVG it permits at most two input rows, since the only

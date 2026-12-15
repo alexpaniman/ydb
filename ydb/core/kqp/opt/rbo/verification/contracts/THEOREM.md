@@ -110,8 +110,11 @@ stays `UNKNOWN`. Omitting the mode preserves the default comparison and
 its existing admission rules.
 
 The separate logical command [verify-reduction-schedules](../native_adapter/README.md#comparing-possible-rounded-results)
-checks a conditional statement for integral moments in binary64 mode
-and for Decimal SUM in the default mode.
+checks a conditional statement for integral moments and logical Double
+DISTINCT expansions in binary64 mode and for Decimal SUM and AVG in the
+default mode. For Double expansions, `joint_double_reduction_schedules_v1`
+includes representative selection and tied extrema, the ordered operations
+inside partial states and correlations across groups and traits.
 For each bounded input, assume that the same joint schedules are possible
 under the correspondence of group inputs established by the verifier.
 Then every result of the before plan is also possible after the rewrite

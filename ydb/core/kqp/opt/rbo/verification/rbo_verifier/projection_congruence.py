@@ -154,7 +154,7 @@ def _selector_payloads_total(validated):
 
 
 def _signature(context, intern, *, abstract_body=None, abstract_input=None, expand_top_sort=False,
-               selector_payloads_total=False):
+               selector_payloads_total=False, preserve_traits=False):
     """Match operator occurrences by input port, resolving column names at each use.
 
     A shared producer has one site. Two equal-looking producers have two distinct
@@ -448,8 +448,8 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
                 # Ordinary logical accumulators in this group receive the same
                 # rows in the same order. Even a rounded AVG or Welford update
                 # therefore produces the same bits at both output aliases.
-                reusable = (node.phase == "undefined" and not node.distinct_all and not trait.distinct
-                            and not trait.unwrap and argument not in partial
+                reusable = (not preserve_traits and node.phase == "undefined" and not node.distinct_all
+                            and not trait.distinct and not trait.unwrap and argument not in partial
                             and not (trait.binary64_reduction and trait.function in {"min", "max"})
                             and trait.function in {"count", "min", "max", "sum", "avg", "stddev_samp"})
                 index = reductions.get(descriptor) if reusable else None
@@ -518,7 +518,7 @@ def same_enclosure(left, right, *, bodies=(None, None), inputs=(None, None)):
         return False
 
 
-def projected_observation(before, after, *, require_layout_change=True, expand_top_sort=False):
+def projected_observation(before, after, *, require_layout_change=True, expand_top_sort=False, preserve_traits=False):
     """Return the common observation when projected field computations match at their uses."""
     left, right = before.snapshot, after.snapshot
     if (left.stage_graph is not None or right.stage_graph is not None
@@ -540,8 +540,10 @@ def projected_observation(before, after, *, require_layout_change=True, expand_t
     try:
         context = analyze_validated(before)
         first, left_layout = _signature(context, intern, expand_top_sort=expand_top_sort,
+                                        preserve_traits=preserve_traits,
                                         selector_payloads_total=expand_top_sort and _selector_payloads_total(before))
         second, right_layout = _signature(analyze_validated(after), intern, expand_top_sort=expand_top_sort,
+                                          preserve_traits=preserve_traits,
                                           selector_payloads_total=expand_top_sort and _selector_payloads_total(after))
         if first == second and (not require_layout_change or left_layout != right_layout):
             return "sequence" if context.logical_result_ordered() else "bag"

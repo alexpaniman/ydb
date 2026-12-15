@@ -3476,6 +3476,60 @@ bin/kqp_rbo_verify --native "$before" "$pair/native-structure-1.json" \
   --observation "$before" --row-bounds 2 1000000000000000000 --solver "$z3"
 ```
 
+### Observing Double aggregate results
+
+The [mixed suite](#mixed-double-reductions) tests what can still be
+proved when a returned Double may round differently. At two rows the
+verifier proves at least one output position for 104 of the 152 open
+pairs. At 10¹⁸ rows the structural check proves a joint projection for
+144 of 192 pairs lacking a full stability proof. The remaining 48
+return only uncertain values. These counts keep the original input
+bounds. Column positions are zero-based.
+
+All 160 grouped pairs pass at 10¹⁸ rows with the additional restriction
+of one row per `k`, including NULL. This constraint does not limit a
+global aggregate to a single input. Separately, all 152 and 192 open
+pairs pass the [conditional schedule check](TRUSTED_CORE.md#matching-logical-reduction-schedules)
+at their respective bounds. Neither result upgrades the unrestricted
+verdict. We checked both directions.
+
+To see all three reports, repeat the preceding capture with
+`name=GeneratedMixedDouble-69.sql`. This query groups by `k` and returns
+the key, `SUM(DISTINCT v)` and `COUNT(required_v)`.
+
+```bash
+after="$pair/native-structure-1.json"
+bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" --rows 2 --solver "$z3"
+bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
+  --rows 1000000000000000000 --max-key-rows /Root/t:k=1 --solver "$z3"
+python3 -m native_adapter verify-reduction-schedules "$before" "$after" --observation "$before" --rows 2
+```
+
+The first command returns `UNKNOWN` with `schedule_independent_projection`
+covering positions 0 and 2. The second reports `VERIFIED_BOUNDED` and
+records the extra limit. The third reports `VERIFIED_BOUNDED_CONDITIONAL`
+with `joint_double_reduction_schedules_v1`.
+
+The `double-presence` suite uses the same capture command. It adds 88
+queries over nullable and required Double fields. Each row counts SQL
+inputs. Forward and reverse checks agreed.
+
+| Observation | Queries | Proved at 10¹⁸ rows |
+|---|---:|---:|
+| IS NULL or IS NOT NULL in the select list | 64 | 64 |
+| Payload grouped by primary key | 16 | 16 |
+| HAVING with IS NULL | 4 | 4 |
+| HAVING with MIN or MAX above zero | 2 | 2 |
+| HAVING with SUM or AVG above zero | 2 | 0 |
+
+The explicit SMT check proved all 88 at one row and the same 86 at
+two rows. SUM and AVG can depend on rounding order or on the chosen
+representative. Their two value filters return `UNKNOWN` at two rows.
+At 10¹⁸ the structural check declines and the CLI reports `UNSUPPORTED`
+because explicit enumeration exceeds the 4,096-row construction limit. The
+[projection checks](TRUSTED_CORE.md#outputs-independent-of-rounding)
+preserve the distinction between presence, a comparison and the raw bits.
+
 ### Logical Double grouping and DISTINCT
 
 Generate `double-distinct` with [the input generator](tools/regression_inputs.py)

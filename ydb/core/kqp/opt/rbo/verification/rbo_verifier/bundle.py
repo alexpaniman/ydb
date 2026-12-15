@@ -387,6 +387,7 @@ def logical_reduction_projection(before, after, observation, row_bound):
 
 def verify_logical_reduction_schedules(before, after, observation, row_bound):
     """Compare possible logical results under a common domain of joint schedules."""
+    from .double_reductions import match_double_groups
     from .logical_congruence import joint_reduction_observation
 
     _, left, right, ordered, order = _logical_aggregate_pair(
@@ -394,6 +395,11 @@ def verify_logical_reduction_schedules(before, after, observation, row_bound):
     kind = "sequence" if ordered else "bag"
     mode = left.snapshot.semantic_mode
     projection = _projection_report(left, right, ordered, order, row_bound)
+    if (order or not ordered) and (groups := match_double_groups(left, right, row_bound)) is not None:
+        a, b = (matched.group for matched in groups)
+        traits = [{"before": t.output, "after": u.output, "function": t.function, "distinct": t.distinct}
+                  for t, u in zip(a.aggregates, b.aggregates, strict=True)]
+        return [{"before": a.id, "after": b.id, "uses": 1, "double_group_traits": traits}], kind, mode, projection
     proof = joint_reduction_observation(left, right, row_bound)
     if proof is not None and (proof[0] == "sequence" or order or not ordered):
         return proof[1], kind, mode, projection

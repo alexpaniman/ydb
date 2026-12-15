@@ -3,10 +3,9 @@
 from collections import defaultdict
 from dataclasses import replace
 
-from .aggregate_inputs import fold_argument_deduplication, stable_double_reduction
+from .aggregate_inputs import fold_argument_deduplication, scan_group_bound, stable_double_reduction
 from .aggregate_stability import AggregateFacts, stable_aggregate
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
-from .bounds import table_rows
 from .ir import Aggregate, Expr, Filter, Project, Projection, Scan, SnapshotError, UnionAll, plan_node_inputs
 from .logical_congruence import _padded_column, proven_observation
 from .scan_matching import filtered_scan, rename_predicate
@@ -291,7 +290,6 @@ def _stable_split(original, collapsed, bound):
     if snapshot.plan.subplans:
         return False
     nodes = snapshot.plan.node_map()
-    tables = {t.name: t for t in snapshot.tables}
     for final in original.snapshot.plan.nodes:
         if not isinstance(final, Aggregate) or final.phase != "final":
             continue
@@ -299,14 +297,10 @@ def _stable_split(original, collapsed, bound):
         schema = collapsed.schemas[group.input]
         if any(not is_exact_group_type(schema[key].type) for key in group.keys):
             return False
-        source = scan = nodes[group.input]
-        while isinstance(scan, (Filter, Project)):
-            if isinstance(scan, Project) and scan.logical_window:
-                return False
-            scan = nodes[scan.input]
-        if not isinstance(scan, Scan):
+        rows = scan_group_bound(group, snapshot, nodes, bound)
+        if rows is None:
             return False
-        rows = table_rows(bound, tables[scan.table])
+        source = nodes[group.input]
         for trait in group.aggregates:
             if trait.function == "count" or trait.output_type in INTEGER_TYPES:
                 continue

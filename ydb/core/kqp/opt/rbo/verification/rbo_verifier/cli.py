@@ -1108,6 +1108,17 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         return 2, _scoped({"status": "SOLVER_ERROR", "reason": str(error)}, comparison_scope, observation_metadata if restricted else None)
 
     verdict = _scoped(result.to_json(), comparison_scope, observation_metadata)
+    if pair_diagnostics and not boundaries and result.status == "UNKNOWN":
+        # A row-model mismatch can leave the full result open while
+        # structural reasoning still proves a joint subset of fields.
+        remaining = options.construction_timeout_ms
+        if remaining is not None:
+            remaining = max(1, remaining - int(1000 * (time.monotonic() - started)))
+        try:
+            with _construction_deadline(remaining):
+                _explain_projection(verdict, inputs, observation_options["observation_snapshot"], bound)
+        except (_ConstructionDeadlineUnavailable, _ConstructionTimeout):
+            pass  # The solver verdict stands even if this optional check times out.
     if observer is not None:
         try:
             verdict["nonempty_output_diagnostic"] = diagnose_nonempty_outputs(

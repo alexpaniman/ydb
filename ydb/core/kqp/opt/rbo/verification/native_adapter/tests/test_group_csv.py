@@ -158,6 +158,40 @@ class LogicalAggregateInputsTest(unittest.TestCase):
             self.assertNotIn("proof_method", report)
         return report
 
+    def _double_sum_plans(self, function="sum"):
+        table = Table("sales", (Column("k", "Int64", True), Column("v", "Double", True)), ())
+        scan = self.scans[0]
+        trait = AggregateTrait("v", "sum", "total", "Double", True, True, False)
+        group = replace(self.group, input=scan.id, aggregates=(trait,))
+        unique = replace(group, id="unique", keys=("k", "v"), aggregates=())
+        outer = replace(group, input=unique.id, aggregates=(replace(trait, function=function, distinct=False),))
+
+        def plan(*nodes):
+            return Snapshot((table,), Plan((scan, *nodes), group.id, ("k", "total"), ()),
+                            semantic_mode=BINARY64_SEMANTIC_MODE)
+
+        self.plans = {"before": plan(group), "after": plan(unique, outer), "anchor": plan(group)}
+
+    def test_double_schedules_name_the_assumption_and_separate_the_key_projection(self):
+        self._double_sum_plans()
+        report = self.check("verify-reduction-schedules", *self.args, "--rows", "2")
+        self.assertEqual(report["schedule_condition"], "joint_double_reduction_schedules_v1")
+        self.assertIn("DISTINCT representatives", report["assumption"])
+        self.assertEqual(report["schedule_independent_projection"]["columns"], ["k"])
+        self._double_sum_plans("max")
+        failed = self.check("verify-reduction-schedules", *self.args, "--rows", "2", status="UNKNOWN")
+        self.assertNotIn("schedule_independent_projection", failed)
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
+    def test_unresolved_double_row_check_reports_only_the_proved_key(self):
+        self._double_sum_plans()
+        args = [*self.args, "--rows", "2", "--solver", os.environ["RBO_Z3"]]
+        report = self.check("verify", *args, status="UNKNOWN")
+        self.assertEqual(report["schedule_independent_projection"]["positions"], [0])
+        self.assertNotIn("schedule_condition", report)
+        explicit = self.check("verify", *args, "--explicit-rows", status="UNKNOWN")
+        self.assertNotIn("schedule_independent_projection", explicit)
+
     def test_physical_condition_reports_a_failed_slot_or_unstable_csv_group(self):
         slots = [{"result_ordinal": 0, "proved": True, "initial_average_inputs": []},
                  {"result_ordinal": 1, "proved": False, "initial_average_inputs": [

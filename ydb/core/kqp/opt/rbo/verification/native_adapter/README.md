@@ -1628,6 +1628,21 @@ result on either side also occurs on the other. Two runs can return
 different values. A physical plan can restrict the schedules through its
 partitioning or input order, so this check only accepts logical plans.
 
+For a Double DISTINCT expansion look for
+`joint_double_reduction_schedules_v1`. Here the condition also covers
+which payload represents a DISTINCT class, which tied minimum or maximum
+wins, and which arithmetic trees are possible across all the aggregates
+together. Read `matched_reductions[].double_group_traits` to see how
+the outputs correspond. This condition needs separate justification.
+
+For example, [generated pair 69](../BENCHMARK_COVERAGE.md#observing-double-aggregate-results)
+returns `k`, `SUM(DISTINCT v)` and `COUNT(required_v)`. Ordinary
+verification at two rows proves positions 0 and 2 together. The sum
+remains open. With the extra data constraint `--max-key-rows /Root/t:k=1`,
+each sum can have only one contributor. The ordinary proof then covers
+all three positions even at 10¹⁸ rows. Use that option only if the
+constraint holds for every group, including NULL.
+
 For Decimal SUM and AVG, a large positive partial sum can overflow before
 negative values cancel it. Run the same check on TPC-DS Q25 to compare
 the possible results without assuming a smaller table or smaller amounts.
