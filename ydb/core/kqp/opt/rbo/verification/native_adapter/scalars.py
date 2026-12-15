@@ -50,7 +50,7 @@ def _comparison(name, args):
     compatible = equality_comparison_compatible if equality else ordering_comparison_compatible
     require(len(args) == 2, "comparison needs two operands")
     if any(arg.type == "Double" for arg in args):
-        require(not null_safe and all(arg.type == "Double" or arg.type in INTEGER_TYPES for arg in args),
+        require(all(arg.type == "Double" or (not null_safe and arg.type in INTEGER_TYPES) for arg in args),
                 "unsupported binary64 comparison operands")
         args = [numeric_cast("Convert", arg, ("Double", arg.nullable)) for arg in args]
     else:
@@ -71,11 +71,24 @@ def _exists(name, args):
     return Scalar({"kind": "exists", "arg": args[0].expression}, "Bool", False)
 
 
-def _absolute(name, args):
-    require(len(args) == 1 and (args[0].type in INTEGER_TYPES or is_decimal_type(args[0].type)),
-            "Abs requires an integer or Decimal")
+def _unary_numeric(name, args):
+    require(len(args) == 1 and (args[0].type in INTEGER_TYPES or args[0].type == "Double"
+                                or is_decimal_type(args[0].type)),
+            f"{name} requires one numeric argument")
     arg = args[0]
-    kind = "integer_abs" if arg.type in INTEGER_TYPES else "decimal_abs"
+    if name == "Plus":
+        return arg
+    if arg.type == "Double":
+        # 0.0 - x would lose the sign of a negated positive zero.
+        kind = "negate_double" if name == "Minus" else "abs_double"
+    elif name == "Minus":
+        # SafeNeg wraps in the input width. Decimal subtraction from
+        # zero also preserves NaN and swaps the two infinities.
+        value = 0 if arg.type in INTEGER_TYPES else decimal_literal("0", arg.type)
+        zero = Scalar({"kind": "literal", "type": arg.type, "value": value}, arg.type, False)
+        return _arithmetic("-", (zero, arg))
+    else:
+        kind = "integer_abs" if arg.type in INTEGER_TYPES else "decimal_abs"
     return Scalar({"kind": kind, "arg": arg.expression, "type": arg.type, "nullable": arg.nullable}, *arg.signature)
 
 
@@ -375,15 +388,11 @@ def double_literal(text):
 
 
 def bool_xor(name, args):
-    """Example extension: native two-argument nonnullable Bool Xor.
-
-    Adding this Python handler needs no change to the structural exporter or
-    captured JSON. Optional Xor is deliberately excluded from this contract.
-    """
-    require(len(args) == 2 and all(arg.signature == ("Bool", False) for arg in args),
-            "Xor requires two nonnullable Bool operands")
+    """MiniKQL Xor returns NULL if either Boolean is missing."""
+    require(len(args) == 2 and all(arg.type == "Bool" for arg in args), "Xor requires two Bool operands")
     left, right = (arg.expression for arg in args)
-    return Scalar({"kind": "not", "arg": {"kind": "eq", "left": left, "right": right}}, "Bool", False)
+    return Scalar({"kind": "not", "arg": {"kind": "eq", "left": left, "right": right}},
+                  "Bool", any(arg.nullable for arg in args))
 
 
 DEFAULT_SCALAR_HANDLERS = {
@@ -394,7 +403,7 @@ DEFAULT_SCALAR_HANDLERS = {
     "StartsWith": _starts_with,
     "Size": _size,
     **{name: _text_call for name in ("Substring", "EndsWith", "StringContains", "Concat")},
-    "Abs": _absolute,
+    **{name: _unary_numeric for name in ("Plus", "Minus", "Abs")},
     "If": _conditional,
     "Just": _just,
     "Unwrap": _unwrap,

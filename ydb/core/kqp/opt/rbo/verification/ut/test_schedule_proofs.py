@@ -104,9 +104,15 @@ class ScheduleProofTest(unittest.TestCase):
         magnitude = smt.mod(bits, 1 << 63)
         signed = smt.ite(smt.lt(bits, smt.int_value(1 << 63)), magnitude, smt.sub(smt.ZERO, magnitude))
         nan = smt.lt(smt.int_value(0x7FF0000000000000), magnitude)
+        infinity = smt.eq(magnitude, smt.int_value(0x7FF0000000000000))
+        negated = smt.mod(smt.add(bits, smt.int_value(1 << 63)), 1 << 64)
         script.assert_term(floating.domain(value))
         script.assert_obligation(smt.or_(
             smt.not_(smt.eq(nan, floating.is_nan(value))),
+            smt.not_(smt.eq(infinity, floating.is_infinite(value))),
+            smt.eq(smt.or_(nan, infinity), floating.is_finite(value)),
+            smt.not_(smt.eq(magnitude, floating.absolute(value).bits)),
+            smt.not_(smt.eq(negated, floating.negate(value).bits)),
             smt.not_(smt.eq(signed, floating._order_key(value))),
         ))
         result = verify._run_solver(SOLVER, script.render(timeout_ms=5000), 10)
@@ -284,6 +290,11 @@ class ScheduleProofTest(unittest.TestCase):
                 check(kernel.div(a, b), x / y if y else (math.inf if x else math.nan))
                 check(kernel.rem(a, b), math.fmod(x, y) if y else math.nan)
 
+        for x in (-1.5, -0.5, -0.0, 0.0, 0.5, 1.0, 1.5, 2.0, 4.0):
+            for name in ("floor", "ceil", "trunc"):
+                rounded = getattr(math, name)(x)
+                expected_value = rounded or math.copysign(0.0, x)
+                check(kernel.round_to_integer(name, floating.literal_bits(bits(x))), expected_value)
         check(kernel.sqrt(kernel.div(floating.ZERO, floating.ZERO)), math.nan)
         facts = floating.replay_facts(kernel.primitives)
         script.assert_obligation(smt.TRUE)
@@ -291,6 +302,27 @@ class ScheduleProofTest(unittest.TestCase):
             result = verify._run_solver(SOLVER, script.render_branch(query, timeout_ms=5000), 10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), answer)
+
+    def test_fractional_replay_exposes_a_rounding_change(self):
+        for operation in ("ceil", "trunc"):
+            script = smt.Script()
+            encoder = Encoder(script, semantic_mode=floating.SEMANTIC_MODE)
+            kernel = encoder.binary64
+            bits = script.fresh_constant("bits", smt.INT)
+            number = kernel.from_bits(bits)
+            present = script.fresh_constant("present", smt.BOOL)
+            script.assert_global(present)
+            row = relation.WitnessRow(present, {"v": relation.WitnessCell("Double", smt.FALSE, bits)})
+            left = _family(kernel.round_to_integer("floor", number).bits)
+            right = _family(kernel.round_to_integer(operation, number).bits)
+            mismatch = relation.family_mismatch(left, right, encoder)
+            problem = verify._finish_problem(script, {"t": (row,)}, mismatch, [],
+                                             semantic_mode=floating.SEMANTIC_MODE,
+                                             binary64_primitives=kernel.primitives)
+            result = verify.solve(problem, SOLVER, 1, 5000)
+            self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "binary64_ground_replay"))
+            x, = struct.unpack(">d", bytes.fromhex(result.witness["t"][0]["v"]["bits"]))
+            self.assertNotEqual(math.floor(x), getattr(math, operation)(x))
 
     def test_ground_replay_checks_every_execution_and_guard(self):
         mode = floating.SEMANTIC_MODE

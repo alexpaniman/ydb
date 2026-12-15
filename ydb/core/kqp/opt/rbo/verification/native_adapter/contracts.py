@@ -39,8 +39,13 @@ REVIEWED = {
 }
 
 _TYPES = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool"}
+DOUBLE_FUNCTIONS = {
+    "Math.Abs": "abs_double", "Math.IsNaN": "is_nan_double", "Math.IsInf": "is_inf_double",
+    "Math.IsFinite": "is_finite_double", "Math.Sqrt": "sqrt_double", "Math.Floor": "floor_double",
+    "Math.Ceil": "ceil_double", "Math.Trunc": "trunc_double",
+}
 _SPECIAL = {"Unicode.ToUpper", "DateTime2.IntervalFromDays", "DateTime2.GetYear",
-            "DateTime2.Parse", "DateTime2.Split", "DateTime2.MakeDate", "Math.IsNaN", "Math.Sqrt"}
+            "DateTime2.Parse", "DateTime2.Split", "DateTime2.MakeDate", *DOUBLE_FUNCTIONS}
 
 
 def load_assumptions(path):

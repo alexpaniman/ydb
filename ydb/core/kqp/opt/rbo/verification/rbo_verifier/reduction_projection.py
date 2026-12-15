@@ -15,7 +15,7 @@ from .integral_average import integral_average_input
 from .integral_variance import integral_deviation_input
 from .ir import (
     Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Expr, Filter, LateralApply, Plan, Project, SnapshotError, UnionAll,
-    expression_columns, plan_node_inputs,
+    DOUBLE_TESTS, DOUBLE_UNARY, expression_columns, plan_node_inputs,
 )
 from .logical_congruence import moment_summary, proven_observation
 from .split_aggregate import collapse_for_bag_proof
@@ -31,12 +31,15 @@ class _Projection:
     has_reductions: bool
 
 
+_PURE_CONSUMERS = DOUBLE_UNARY | {"column", "bound", "null", "literal", "if", "if_present", "exists"}
+
+
 def _pure_consumer(expr: Expr) -> bool:
     """Only total operations may disappear, including IEEE division."""
     pending = [expr]
     while pending:
         term = pending.pop()
-        if term.kind not in {"column", "bound", "null", "literal", "if", "if_present", "is_nan_double", "exists"} and not (
+        if term.kind not in _PURE_CONSUMERS and not (
                 term.kind in {"add", "sub", "mul", "div", "rem"} and term.result_type == DOUBLE):
             return False
         pending.extend(term.args)
@@ -49,9 +52,9 @@ def _value_columns(expr: Expr, extrema: frozenset[str] = frozenset()) -> frozens
         return frozenset().union(*(_value_columns(arg, extrema) for arg in expr.args))
     if expr.kind == "exists" and expr.args[0].kind == "column":
         return frozenset()
-    if extrema and not expr.null_safe and expr.kind in {"eq", "lt", "lte", "gt", "gte", "is_nan_double"}:
+    if extrema and (expr.kind in DOUBLE_TESTS or expr.kind in {"eq", "lt", "lte", "gt", "gte"}):
         # Ties in aggregate order differ only by zero sign or NaN bits.
-        # SQL comparisons and IsNaN cannot tell those apart. Require a
+        # SQL comparisons and classifications cannot tell those apart. Require a
         # direct operand since even 1.0 / x can expose a zero sign.
         return frozenset().union(*(expression_columns(arg) for arg in expr.args
                                    if arg.kind != "column" or arg.column not in extrema))

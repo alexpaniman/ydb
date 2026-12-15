@@ -869,7 +869,10 @@ class SnapshotTest(unittest.TestCase):
             "kind": "gt", "left": expression, "right": one,
         }
         self.assertEqual(parse_snapshot(value).semantic_mode, BINARY64_SEMANTIC_MODE)
-        for mutation in ("mode", "source", "mixed", "nullability", "bits", "null_safe"):
+        equality = copy.deepcopy(value)
+        equality["plan"]["nodes"][1]["predicate"].update(kind="eq", null_safe=True)
+        self.assertEqual(parse_snapshot(equality).semantic_mode, BINARY64_SEMANTIC_MODE)
+        for mutation in ("mode", "source", "mixed", "nullability", "bits", "null_safe_order"):
             broken = copy.deepcopy(value)
             predicate = broken["plan"]["nodes"][1]["predicate"]
             if mutation == "mode":
@@ -883,7 +886,7 @@ class SnapshotTest(unittest.TestCase):
             elif mutation == "bits":
                 predicate["right"]["value"]["bits"] = "3FF0000000000000"
             else:
-                predicate.update(kind="eq", null_safe=True)
+                predicate["null_safe"] = True
             with self.subTest(mutation=mutation), self.assertRaises(SnapshotError):
                 parse_snapshot(broken)
 

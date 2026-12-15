@@ -198,6 +198,22 @@ def distinct_deviation_examples(kind):
                        f"SELECT {key}STDDEV_SAMPLE(DISTINCT {column}) AS sd FROM `/Root/t{kind}`{predicate}{group};")
 
 
+def unary_examples(columns):
+    """Exercise sign operations at each width, nullable predicates and Math AutoMap."""
+    numbers = [term for name in columns for term in (f"+{name}", f"-{name}", f"Abs({name})")]
+    tests = ["a XOR b", "a XOR (id > 3)", "a XOR b XOR a", "(id > 3) XOR (k > 5)"]
+    for arg in ("x", "y"):
+        numbers.extend(f"Math::{op}({arg})" for op in ("Abs", "Floor", "Ceil", "Trunc", "Sqrt"))
+        tests.extend(f"Math::{op}({arg})" for op in ("IsNaN", "IsFinite", "IsInf"))
+        tests.extend(f"{arg} IS {negation}DISTINCT FROM {other}" for negation in ("", "NOT ")
+                     for other in ("x", "y"))
+        tests.extend([f"{arg} IN (0.0, 1.5)", f"{arg} NOT IN (0.0, 1.5)"])
+    for term in numbers + tests:
+        yield f"PRAGMA YqlSelect='force';\nSELECT {term} AS result FROM `/Root/t` WHERE k > 0 AND id > 3;"
+    for term in [f"{number} > 0" for number in numbers] + tests:
+        yield f"PRAGMA YqlSelect='force';\nSELECT id FROM `/Root/t` WHERE k > 0 AND ({term});"
+
+
 def double_average_examples():
     """Keep stored and computed binary64 arguments separate from integer AVG."""
     for column in ("v", "required_v"):
@@ -765,6 +781,15 @@ def prepare(directory, suite="subqueries"):
             "CREATE TABLE `/Root/dims` (id Int64 NOT NULL, k Int64, PRIMARY KEY(id)) WITH (Store = COLUMN);",
         ])
 
+    if suite == "unary":
+        columns = {"id": "Int64 NOT NULL", "k": "Int64", "d": "Decimal(12,2)", "x": "Double", "y": "Double NOT NULL"}
+        for width in (8, 16, 32, 64):
+            columns[f"i{width}"] = f"Int{width}"
+            columns[f"u{width}"] = f"Uint{width}"
+        add("GeneratedUnary", None, unary_examples(columns))
+        fields = ", ".join(f"{name} {kind}" for name, kind in columns.items())
+        return finish([f"CREATE TABLE `/Root/t` ({fields}, a Bool, b Bool, PRIMARY KEY(id)) WITH (Store = COLUMN);"])
+
     if suite in ("double-averages", "double-reductions", "double-distinct", "mixed-double", "double-presence"):
         if suite == "double-averages":
             add("GeneratedDoubleAverage", None, double_average_examples())
@@ -972,7 +997,7 @@ if __name__ == "__main__":
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
-                                            "double-reductions", "double-distinct", "mixed-double", "double-presence",
+                                            "double-reductions", "double-distinct", "mixed-double", "double-presence", "unary",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()

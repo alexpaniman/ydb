@@ -71,6 +71,10 @@ HASH_FUNCTIONS = frozenset({"HashV1", "HashV2", "ColumnShardHashV1"})
 OPERATOR_PHASES = frozenset({"undefined", "intermediate", "final"})
 INTEGRAL_AVG_RANK_COMPARISON = "integral_avg_rank_v1"
 BINARY64_SEMANTIC_MODE = "binary64_uf_universal_v1"
+DOUBLE_TESTS = frozenset({"is_nan_double", "is_inf_double", "is_finite_double"})
+DOUBLE_UNARY = DOUBLE_TESTS | {
+    "negate_double", "abs_double", "sqrt_double", "floor_double", "ceil_double", "trunc_double",
+}
 BINARY64_ORDER_COMPARISON = "binary64_total_v1"
 WHOLE_PARTITION_DECIMAL_SUM_TYPE = "Decimal(35,2)"
 WINDOW_RANK_ORDER_TYPE = "Decimal(15,4)"
@@ -1231,7 +1235,7 @@ def _parse_expr(
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
 
-    if kind in {"sqrt_double", "is_nan_double", "utc_year", "to_timestamp", "utf8_bytes"}:
+    if kind in DOUBLE_UNARY or kind in {"utc_year", "to_timestamp", "utf8_bytes"}:
         _keys(obj, {"kind", "arg", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -2471,7 +2475,12 @@ def _infer_expr(
                 _fail(item_path, f"IN items must have one type, starting with {item_name!r}")
             if decimal.is_type(lookup.name) or decimal.is_type(item.name):
                 _fail(item_path, "Decimal IN is not supported")
-            if not static_in_comparison_compatible(lookup.name, item.name):
+            if lookup.name == item.name == DOUBLE and binary64_mode:
+                # Both the hash-set and SQL comparison implementations of
+                # IN agree for finite constants, including either sign of zero.
+                if item_expr.kind != "literal" or (item_expr.value >> 52) & 0x7FF == 0x7FF:
+                    _fail(item_path, "Double IN requires finite Double literals")
+            elif not static_in_comparison_compatible(lookup.name, item.name):
                 _fail(
                     item_path,
                     "IN item is not equality-compatible with its lookup: "
@@ -2483,9 +2492,9 @@ def _infer_expr(
         left = infer(expr.args[0], columns, f"{path}.left", bindings)
         right = infer(expr.args[1], columns, f"{path}.right", bindings)
         if DOUBLE in {left.name, right.name}:
-            if not binary64_mode or left.name != DOUBLE or right.name != DOUBLE or expr.null_safe:
-                _fail(path, "binary64 comparison requires two Double operands and ordinary SQL comparison")
-            return ValueType(BOOL, left.nullable or right.nullable)
+            if not binary64_mode or left.name != DOUBLE or right.name != DOUBLE:
+                _fail(path, "binary64 comparison requires two Double operands and explicit binary64 mode")
+            return ValueType(BOOL, False if expr.null_safe else left.nullable or right.nullable)
         if not equality_comparison_compatible(left.name, right.name):
             label = "equality" if expr.kind == "eq" else "comparison"
             _fail(path, f"{label} type mismatch: {left.name!r} and {right.name!r}")
@@ -2561,11 +2570,11 @@ def _infer_expr(
             _fail(path, f"invalid {expr.kind} input, result or nullability")
         return ValueType(result, argument.nullable)
 
-    if expr.kind in {"cast_double", "sqrt_double", "is_nan_double"}:
+    if expr.kind == "cast_double" or expr.kind in DOUBLE_UNARY:
         if not binary64_mode:
             _fail(path, "active Double expressions require explicit binary64 semantics")
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
-        expected_type = BOOL if expr.kind == "is_nan_double" else DOUBLE
+        expected_type = BOOL if expr.kind in DOUBLE_TESTS else DOUBLE
         if expr.result_type != expected_type or expr.nullable != argument.nullable:
             _fail(path, "binary64 unary result type and source nullability must match exactly")
         if expr.kind == "cast_double":

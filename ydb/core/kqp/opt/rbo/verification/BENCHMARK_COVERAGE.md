@@ -1315,6 +1315,38 @@ bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
   --row-bounds 1 2 --solver "$solver"
 ```
 
+### Unary arithmetic and nullable predicates
+
+Run `python3 tools/regression_inputs.py "$inputs" --suite unary` and
+capture through `Logical rewrites II` in generic mode. This adds 71
+projections and 71 filters outside the frozen corpus. They cover signed
+and unsigned integers at all four widths, Decimal, nullable Boolean XOR,
+[Double sign, classification, comparison and rounding](TRUSTED_CORE.md#binary64-scalar-expressions).
+
+All 142 queries produced two native snapshots. The standalone verifier
+proved all 284 directed comparisons at 1, 2, 3, 10 and 10¹⁸ rows per table.
+With `--explicit-rows` it also proved all 284 at one row and all 284 at two.
+Use snapshot 0 for `--observation` in both directions.
+
+At two explicit rows, 28 deliberately changed projections produced 56
+counterexamples in the two directions. The mutations exchanged minus
+for plus, XOR for OR, IsNaN for IsFinite, DISTINCT for NOT DISTINCT,
+one IN constant for another, floor for ceiling and truncation for floor.
+Of the 56 witnesses, 48 held for every allowed primitive implementation.
+The eight rounding witnesses used `binary64_ground_replay`. Evaluating
+both expressions on the relevant input values in local KQP confirmed
+one differing output row for each witness.
+
+For example, compare the two captures below. The filter can retain
+`id = 4, k = 4, x = 0.5`. Floor returns 0 and ceiling returns 1.
+
+```bash
+before="$captures/GeneratedUnary-41.sql/native-structure-0.json"
+after="$captures/GeneratedUnary-42.sql/native-structure-1.json"
+bin/kqp_rbo_verify --native "$before" "$after" --observation "$before" \
+  --rows 2 --explicit-rows --solver "$solver"
+```
+
 ### Integer remainder in projections, filters and grouping keys
 
 Run `python3 tools/regression_inputs.py "$inputs" --suite remainders`

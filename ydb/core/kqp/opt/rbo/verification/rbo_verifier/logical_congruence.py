@@ -36,6 +36,7 @@ from .types import (
     integer_bounds, is_exact_group_type, key_matches_itself, partition_reduction_type,
 )
 from .ir import (
+    DOUBLE_UNARY,
     Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, OuterBind, Project, Projection,
     ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS,
     WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS,
@@ -55,7 +56,7 @@ _PURE = frozenset({
     "literal", "null", "void", "parameter", "bound", "exists", "not", "and", "or", "eq",
     "lt", "lte", "gt", "gte", "in", "add", "sub", "mul", "div", "rem", "if", "if_present",
     "utf8_bytes", "widen_integral", "wrap_integral", "cast_integral", "decimal_to_int", "decimal_abs", "integer_abs",
-    "cast_decimal", "utc_year", "to_timestamp", "stable_pickle", "cast_double", "sqrt_double", "is_nan_double", "opaque_double",
+    "cast_decimal", "utc_year", "to_timestamp", "stable_pickle", "cast_double", *DOUBLE_UNARY, "opaque_double",
 })
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 _VOID = Expr("void", result_type=VOID, nullable=False)

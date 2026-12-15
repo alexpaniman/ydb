@@ -1192,7 +1192,7 @@ class AdapterTest(unittest.TestCase):
         from native_adapter.scalars import Scalar
 
         for name in ("IsDistinctFrom", "IsNotDistinctFrom"):
-            for types in (("Double", "Double"), ("Decimal(9,3)", "Decimal(10,2)")):
+            for types in (("Double", "Int64"), ("Int64", "Double"), ("Decimal(9,3)", "Decimal(10,2)")):
                 args = [Scalar({"kind": "column", "column": str(i)}, t, True) for i, t in enumerate(types)]
                 with self.assertRaises(AdapterError):
                     DEFAULT_SCALAR_HANDLERS[name](name, args)
@@ -1214,6 +1214,50 @@ class AdapterTest(unittest.TestCase):
                      [Scalar(source.expression, "Utf8", False)]):
             with self.assertRaises(AdapterError):
                 absolute("Abs", args)
+
+    def test_native_sign_operations_preserve_width_and_decimal_special_values(self):
+        from native_adapter.scalars import Scalar
+        from rbo_verifier import decimal, smt
+        from rbo_verifier.ir import Column, _infer_expr, _parse_expr
+        from rbo_verifier.scalar import Encoder, Value
+
+        kind = "Decimal(12,2)"
+        cases = [(kind, x, -x) for x in (123, -decimal.INF, decimal.INF)]
+        cases.append((kind, decimal.NAN, decimal.NAN))
+        for width in (8, 16, 32, 64):
+            low, high = -(1 << (width - 1)), (1 << width) - 1
+            cases.extend([(f"Int{width}", low, low), (f"Uint{width}", high, 1)])
+        for dtype, operand, expected in cases:
+            src = Scalar({"kind": "column", "column": "x"}, dtype, True)
+            self.assertEqual(DEFAULT_SCALAR_HANDLERS["Plus"]("Plus", [src]), src)
+            minus = DEFAULT_SCALAR_HANDLERS["Minus"]("Minus", [src])
+            self.assertEqual(minus.signature, src.signature)
+            expr = _parse_expr(minus.expression, "minus")
+            _infer_expr(expr, {"x": Column("x", dtype, True)}, "minus")
+            for missing in (smt.FALSE, smt.TRUE):
+                row = {"x": Value(dtype, missing, smt.int_value(operand))}
+                value = Encoder(smt.Script()).evaluate(expr, row)
+                self.assertEqual(value.is_null, missing)
+                if missing == smt.FALSE:
+                    self.assertEqual(value.value, smt.int_value(expected))
+
+    def test_nullable_xor_truth_table(self):
+        from native_adapter.scalars import Scalar
+        from rbo_verifier import smt
+        from rbo_verifier.ir import _parse_expr
+        from rbo_verifier.scalar import Encoder, Value
+
+        for left in (None, False, True):
+            for right in (None, False, True):
+                inputs = {"x": left, "y": right}
+                args = [Scalar({"kind": "column", "column": key}, "Bool", v is None) for key, v in inputs.items()]
+                xor = DEFAULT_SCALAR_HANDLERS["Xor"]("Xor", args)
+                self.assertEqual(xor.signature, ("Bool", None in inputs.values()))
+                row = {key: Value("Bool", smt.bool_value(v is None), smt.bool_value(bool(v))) for key, v in inputs.items()}
+                value = Encoder(smt.Script()).evaluate(_parse_expr(xor.expression, "xor"), row)
+                self.assertEqual(value.is_null, smt.bool_value(xor.nullable))
+                if not xor.nullable:
+                    self.assertEqual(value.value, smt.bool_value(left != right))
 
     def test_registered_integer_arithmetic_slots_and_wrap(self):
         from rbo_verifier import smt

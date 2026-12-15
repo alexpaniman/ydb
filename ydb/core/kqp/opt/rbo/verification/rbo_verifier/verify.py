@@ -1341,6 +1341,9 @@ def _small_numeric_candidate(problem: Problem, *, include_zero: bool) -> smt.Ter
     sample = tuple(x for x in floating.REPLAY_INTEGERS if include_zero or x > 0)
     numbers = tuple(map(smt.int_value, sample))
     bits = tuple(map(floating.exact_bits, sample))
+    # Floor, ceil and truncation agree on every integral sample.
+    if any(name in floating.ROUNDING_RESULTS for name, _ in problem.binary64_primitives):
+        bits += tuple(map(floating.exact_bits, floating.REPLAY_FRACTIONS))
 
     def small(cell):
         domain = bits if cell.type == "Double" else numbers if family(cell.type) == "int" else ()

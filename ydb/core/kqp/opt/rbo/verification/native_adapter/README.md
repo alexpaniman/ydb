@@ -264,7 +264,8 @@ whether the rewritten filter must read the value and trigger the same
 cardinality error. It follows aliases, negation, direct comparisons and
 NULL tests. `IS DISTINCT FROM` and `IS NOT DISTINCT FROM` return a
 nonnullable Boolean, including when both inputs are NULL. Both require
-matching Decimal types and exclude Double. A nullable operand in an
+matching Decimal types for Decimal inputs. Two Double operands use
+MiniKQL aggregate equality for present values in binary64 mode. A nullable operand in an
 ordinary comparison can still mask the error. See the
 [generated examples](../BENCHMARK_COVERAGE.md#predicates-on-checked-scalars).
 
@@ -349,6 +350,15 @@ date parsing use the kernel's abstractions. A proof must hold for every admitted
 interpretation. A mismatch that could depend on an abstract value needs
 [additional replay](#read-a-function-independent-witness). An unresolved
 mismatch or reachable string-length exclusion returns `UNKNOWN`.
+
+Unary `+`, `-` and `Abs` preserve the input type and nullability.
+Integer negation wraps at the input width. Double negation flips the sign
+bit even for zero. In binary64 mode the adapter also accepts `Math::Abs`,
+`Math::IsNaN`, `Math::IsInf`, `Math::IsFinite`, `Math::Sqrt`, `Math::Floor`,
+`Math::Ceil` and `Math::Trunc` with their checked AutoMap signatures.
+The [binary64 model](../TRUSTED_CORE.md#binary64-scalar-expressions)
+distinguishes numeric equality, null-safe equality and exact result bits.
+Static Double `IN` lists require finite Double literals.
 
 The integer handlers cover `+`, `-`, `*`, `/` and `%` across all pairs of
 signed and unsigned 8-, 16-, 32- and 64-bit types. For example, `-7 % 3`
@@ -1028,10 +1038,10 @@ The adapter checks its result against the captured native annotation, then the
 existing semantic IR validator checks the complete plan. Handlers are part of
 the trusted semantic implementation and require independent semantic tests.
 
-The `bool_xor` handler is a small example: two nonnullable Bool operands lower to
-existing Boolean operations. The fixture test first removes `Xor` from the
+The `bool_xor` handler lowers two Bool operands to negated equality.
+Either NULL makes the result NULL. The fixture test first removes `Xor` from the
 registry and observes rejection, then adds the handler and lowers the identical
-saved graph. Optional operands remain rejected. No native export rule changes.
+saved graph. No native export rule changes.
 The API accepts an explicit handler mapping for experiments; the CLI uses only
 the checked-in, source-pinned default mapping and never loads executable code
 from an archive.
