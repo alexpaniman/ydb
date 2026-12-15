@@ -86,8 +86,7 @@ def match_double_groups(left: ValidatedPlan, right: ValidatedPlan,
     """Check every argument, key, predicate, trait and consumer by input port."""
     for side in (left, right):
         if side.snapshot.semantic_mode != BINARY64_SEMANTIC_MODE or not any(
-                t.binary64_reduction or t.function == "stddev_samp"
-                for n in side.snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates):
+                n.uses_floating_schedule for n in side.snapshot.plan.nodes if isinstance(n, Aggregate)):
             return None
     try:
         a, b = (_direct_group(s, bound) for s in (left, right))

@@ -1061,7 +1061,7 @@ class Evaluator:
             return family
 
         if isinstance(node, Aggregate):
-            if any(trait.function == "stddev_samp" or trait.binary64_reduction for trait in node.aggregates):
+            if node.uses_floating_schedule:
                 return self._floating_aggregate_family(node, self._input(node.id, 0, node.input))
             source = self._input(node.id, 0, node.input)
             if any(trait.function == "some" for trait in node.aggregates):
@@ -1398,7 +1398,7 @@ class Evaluator:
         """Allocate shared reduction trees and independent tied-payload choices."""
         size = len(outcome.relation.rows)
         totals = [t for t in node.aggregates if t.binary64_reduction and t.function in {"sum", "avg"}]
-        groups = size if node.keys or node.phase == "intermediate" else 1
+        groups = 1 if node.at_most_one_row_per_task else size
         _require_relation_row_pairs(groups * len(totals) * _unordered_row_pairs(size), "Double reduction tree")
         script = self.scalar.script
         choices = []
@@ -1420,7 +1420,7 @@ class Evaluator:
         # Ordinary reductions share the input visit. Each separate DISTINCT
         # set can choose another representative and order. When there are
         # only DISTINCT reductions, the first one can use the main visit.
-        ordered = [t for t in node.aggregates if t.binary64_reduction or t.function == "stddev_samp"]
+        ordered = [t for t in node.aggregates if t.uses_floating_schedule]
         private = [t for t in ordered if t.distinct]
         if len(private) == len(ordered):
             private = private[1:]
@@ -1435,7 +1435,7 @@ class Evaluator:
             independent[trait.output] = _DistinctVisit(visit.relation, members[trait.input], lane)
         main = tree(size, [t for t in totals if t.output not in independent])
         schedule = replace(main, independent=independent)
-        if node.phase == "intermediate":
+        if node.may_flush:
             outcome = self._floating_partials(node, outcome, schedule)
         else:
             outcome = replace(outcome, relation=self._aggregate(node, outcome.relation, schedule))
@@ -1489,8 +1489,7 @@ class Evaluator:
         # A DISTINCT set has no input ordering. Visiting an arbitrary
         # permutation and keeping the first occurrence of each class can
         # realize every representative and every order of representatives.
-        if source.sequence and all(t.distinct for t in node.aggregates
-                                   if t.binary64_reduction or t.function == "stddev_samp"):
+        if source.sequence and all(t.distinct for t in node.aggregates if t.uses_floating_schedule):
             source = map_family(source, lambda r: Relation(r.columns, r.rows))
         original = source
         source = visitation_family(source, self.scalar.script, f"{self.choice_scope}:visit:{node.id}")
@@ -1859,7 +1858,7 @@ class Evaluator:
             non_null = aggregate_kernel.non_null_membership(
                 values, matches, distinct=trait.distinct, equal=self.scalar.aggregate_equal,
             )
-        if trait.function == "stddev_samp" or trait.binary64_reduction:
+        if trait.uses_floating_schedule:
             if self.scalar.binary64 is None:
                 raise RelationError("floating reductions require explicit binary64 problem semantics")
             if trait.function == "stddev_samp":

@@ -238,7 +238,7 @@ def _erase(side: ValidatedPlan, bound: RowBound) -> _Projection | None:
 
 
 def _has_reduction(sides):
-    return any(_moment(t) or decimal_reduction(t) or t.binary64_reduction or t.function == "stddev_samp"
+    return any(_moment(t) or decimal_reduction(t) or t.uses_floating_schedule
                for s in sides for n in s.snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates)
 
 

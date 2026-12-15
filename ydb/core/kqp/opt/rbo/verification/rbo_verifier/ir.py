@@ -434,6 +434,10 @@ class AggregateTrait:
         """A logical reduction of raw Double payloads, excluding Welford states."""
         return self.binary64_average or (self.function in {"sum", "min", "max"} and self.output_type == DOUBLE)
 
+    @property
+    def uses_floating_schedule(self) -> bool:
+        return self.binary64_reduction or self.function == "stddev_samp"
+
 
 @dataclass(frozen=True, slots=True)
 class Aggregate:
@@ -443,6 +447,19 @@ class Aggregate:
     aggregates: tuple[AggregateTrait, ...]
     phase: str
     distinct_all: bool
+
+    @property
+    def uses_floating_schedule(self) -> bool:
+        return any(t.uses_floating_schedule for t in self.aggregates)
+
+    @property
+    def may_flush(self) -> bool:
+        """One partial per nonempty (key, epoch), even with no visible keys."""
+        return self.phase == "intermediate" and self.uses_floating_schedule
+
+    @property
+    def at_most_one_row_per_task(self) -> bool:
+        return not self.keys and not self.distinct_all and not self.may_flush
 
 
 @dataclass(frozen=True, slots=True)
