@@ -3016,7 +3016,8 @@ The scan supplies both a distinct count and a rounded AVG. The count
 arm contributes NULL to the average, so it can read the same bag in a
 different order. Both plans allow the same possible results even when
 two executions can disagree. The separate aggregate expansion and
-whole logical result still require a restriction.
+whole logical result still require a restriction for the average.
+Both prove the other four columns together at the full bound.
 
 The shared scan proved in both directions at 0, 1, 2, 3, 10, 10⁶,
 2³⁸ + 1, 2³⁸ + 2 and 10¹⁸ rows. At two rows the explicit all-schedules
@@ -3057,36 +3058,60 @@ It proves the listed columns as a tuple with the original row multiplicities,
 ordering and limits. It uses the original row bound and needs no matching
 schedule premise. The full results remain open.
 
-At 10¹⁸ rows per table this covers 15 of the 27 open rewrites and nine
+At 10¹⁸ rows per table this covers 16 of the 27 open rewrites and 10
 of the 17 open whole logical results. Each row below gives the number
 of proved positions **per comparison**, including the whole result.
 
-| TPC-DS | Rewrites | Proved positions | Remaining outputs |
+| Query | Rewrites | Proved positions | Remaining outputs |
 |---|---:|---:|---|
-| Q7 | 1 | 4 / 5 | First average |
-| Q13 | 1 | 3 / 4 | Quantity average |
-| Q17 | 1 | 6 / 15 | Three averages, deviations and coefficients of variation |
-| Q25 | 1 | 4 / 7 | Three monetary totals |
-| Q26 | 1 | 4 / 5 | First average |
-| Q27 | 2 | 6 / 7 | First average |
-| Q35 | 4 | 15 / 18 | Three averages |
-| Q77 | 3 | 2 / 5 | Three monetary totals |
-| Q85 | 1 | 1 / 4 | Three averages used to break ties on reason |
+| TPC-DS Q7 | 1 | 4 / 5 | First average |
+| TPC-DS Q13 | 1 | 3 / 4 | Quantity average |
+| TPC-DS Q17 | 1 | 6 / 15 | Three averages, deviations and coefficients of variation |
+| TPC-DS Q25 | 1 | 4 / 7 | Three monetary totals |
+| TPC-DS Q26 | 1 | 4 / 5 | First average |
+| TPC-DS Q27 | 2 | 6 / 7 | First average |
+| TPC-DS Q35 | 4 | 15 / 18 | Three averages |
+| TPC-DS Q77 | 3 | 2 / 5 | Three monetary totals |
+| TPC-DS Q85 | 1 | 1 / 4 | Three averages used to break ties on reason |
+| ClickBench Q10 | 1 | 4 / 5 | Average resolution width |
 
 Q85 orders by reason first. The [leading key proof](TRUSTED_CORE.md#outputs-independent-of-rounding)
 establishes the complete sequence of reasons returned by `LIMIT 100`.
-It gives the only changes to the 13,302 prior reports. Four filter
+The original Q85 change affected five of 13,302 reports. Four filter
 pushdown reports at 3, 10, 10⁶ and 10¹⁸ rows gained this projection, as
 did the whole logical result at 10¹⁸. All five verdicts remain `UNKNOWN`.
-All 2,011 verifier tests and 61 inspector tests passed with Z3 4.16.0.
+The [Q10 check](native_adapter/README.md#comparing-possible-rounded-results)
+proves RegionID, SUM(AdvEngineID), COUNT(*) and COUNT(DISTINCT UserID)
+in their original top ten. The standalone rerun against `7153fb92d13`
+changed only two of 13,302 reports. The aggregation expansion and the
+whole query both gained this projection at 10¹⁸ rows. All full verdicts
+were unchanged. All 2,032 verifier tests and 61 inspector tests passed.
+
+An additional 36 native captures exercised the same expansion. Each
+selected COUNT(*) together with one of three pairs of aggregates.
+
+| First aggregate | Second aggregate |
+|---|---|
+| COUNT(DISTINCT id) | AVG(x) |
+| SUM(b) | AVG(DISTINCT x) |
+| AVG(DISTINCT a) | AVG(x) |
+
+Use an Int64 primary key `id`, a nullable Int64 group key and three
+choices for `x` on a column table. Column `a` is nullable Int64, `b`
+is required Int64 and `c` is required Int16. Compare a global group,
+groups by key, and the top ten groups ordered by either descending count
+or ascending second average. All 36 proved at two rows. At 10¹⁸ rows
+the four AVG(DISTINCT c) cases proved completely. Another 24 proved
+every output except the averages. The remaining eight ordered by an
+unstable average, so even the selected groups remained open.
 
 At two rows Q17 has the same six proved positions. Across the five
-rewrite bounds and the two whole-result bounds, 55 reports had a
+rewrite bounds and the two whole-result bounds, 57 reports had a
 projection. The [replay](native_adapter/tests/check_reduction_projections.py)
 selected those positions on the original plans and observation. All
-110 comparisons in both directions proved. Adding any one omitted
-position left all 318 attempts open. Inserting a false filter below
-the numeric groups on one side blocked all 110 projected proofs.
+114 comparisons in both directions proved. Adding any one omitted
+position left all 322 attempts open. Inserting a false filter before
+the raw group inputs on one side blocked all 114 projected proofs.
 These controls test the proof boundary. They do not establish that
 the mutated plans produce different results.
 

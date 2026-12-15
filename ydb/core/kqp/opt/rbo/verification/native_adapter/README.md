@@ -1556,6 +1556,21 @@ includes a separate proof with stricter limits. For example, the Q25
 report at 10¹⁸ proves the two item columns and two store columns
 together. The three monetary totals remain open.
 
+For ClickBench Q10 the optimizer separates the distinct count from
+the other aggregates. Check the expansion with the original sort and limit.
+
+```bash
+split="$corpus/cases/clickbench-q10-r0-s0-expand-aggregation"
+python3 -m native_adapter verify "$split/before.json" "$split/after.json" \
+  --observation "$split/observation.json" --rows 1000000000000000000 --solver "$z3"
+```
+
+The command returns `UNKNOWN` (exit code 2). The projection at zero-based
+positions `[0, 1, 2, 4]` proves RegionID, the sum, the count and the
+distinct user count together under `ORDER BY c DESC LIMIT 10`. Only
+`AVG(ResolutionWidth)` remains open. The smaller bounds in
+`restricted_proofs` apply to the **full** result.
+
 For Q17, run the ordinary check on the same pair.
 
 ```bash
