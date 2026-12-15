@@ -22,7 +22,10 @@ def empty_inputs(snapshot):
     """Keep the original output contract but discard every numeric group's input."""
     nodes = []
     for node in snapshot.plan.nodes:
-        if isinstance(node, Aggregate) and any(t.function in {"avg", "sum", "stddev_samp"} for t in node.aggregates):
+        # A final AVG must consume its partial states directly. Drop
+        # ordinary rows at their producer, keeping the state wiring intact.
+        if (isinstance(node, Aggregate) and node.phase != "final"
+                and any(t.function in {"avg", "sum", "stddev_samp"} for t in node.aggregates)):
             gate = Filter(node.id + "_empty", node.input, Expr("literal", result_type="Bool", nullable=False, value=False))
             nodes.append(gate)
             node = replace(node, input=gate.id)

@@ -7,7 +7,9 @@ from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_aggregate_inputs
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import (
+    logical_reduction_projection, verify_logical_aggregate_inputs,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import expand_lateral_joins
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
@@ -19,11 +21,12 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
     ResultObservation, Scan, ScanColumn, Snapshot, SnapshotError, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
-    BINARY64_SEMANTIC_MODE, ExistsSubplan, InSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
+    BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, ExistsSubplan, InSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, input_cardinality_bound, proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.shared_subtrees import shared_subtree_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split_aggregate_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import INTEGER_TYPES
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
@@ -140,7 +143,7 @@ def split_distinct_pair(grouped, average=False, required_value=False, source_typ
     counting = distinct == "count"
     first_type = "Uint64" if counting else argument_type
     state = None
-    integral_distinct = distinct == "avg" and argument_type == "Int64"
+    integral_distinct = distinct == "avg" and argument_type in INTEGER_TYPES
     if integral_distinct:
         first_type = "Double"
         state = AverageStateType("Double", "Uint64", True, "integral_double_v1", argument_type, 2)
@@ -429,6 +432,79 @@ class LogicalCongruenceTest(unittest.TestCase):
         left, right = map(ValidatedPlan, split_distinct_pair(True, average=True))
         self.assertEqual(split_aggregate_observation(left, right, 2), "bag")
         self.assertIsNone(split_aggregate_observation(left, right, 3))
+
+    def test_split_projection_retains_top_count_but_not_rounded_average(self):
+        bound = 10**18
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+
+        def top(s, ascending=False, *, by_mean=False):
+            key = (SortOrder("m", True, True, BINARY64_ORDER_COMPARISON) if by_mean
+                   else SortOrder("n", ascending, False))
+            root = Sort("sorted", s.plan.root, (key,), one, "undefined")
+            return replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, root), root=root.id))
+
+        def select(s):
+            return replace(s, plan=replace(s.plan, output=("k", "n")))
+
+        def proof(a, b):
+            return build_transformation_pair_problem(
+                a, b, bound, 5000, observation_snapshot=a, structural_only=True)
+
+        before, split = split_distinct_pair(True, average=True, source_type="Int16")
+        for after in (split, self._copy_second_scan(split)):
+            for a, b in ((top(before), top(after)), (top(after), top(before))):
+                report = logical_reduction_projection(a, b, a, bound)
+                self.assertIsNotNone(report)
+                self.assertEqual(report["positions"], [0, 1])
+                self.assertEqual(report["observation_kind"], "sequence")
+                self.assertIsNone(proof(a, b))
+                self.assertEqual(proof(select(a), select(b)).proof_method, "logical_reduction_projection")
+            self.assertIsNone(logical_reduction_projection(top(before), top(after, True), top(before), bound))
+            left, right = top(before, by_mean=True), top(after, by_mean=True)
+            self.assertIsNone(logical_reduction_projection(left, right, left, bound))
+            self.assertIsNone(proof(select(left), select(right)))
+
+        for node, name, source in (("a", "x", "k"), ("b", "key", "x")):
+            nodes = split.plan.node_map()
+            cols = tuple(replace(c, expression=Expr("column", column=source)) if c.output == name else c
+                         for c in nodes[node].columns)
+            nodes[node] = replace(nodes[node], columns=cols)
+            changed = replace(split, plan=replace(split.plan, nodes=tuple(nodes.values())))
+            self.assertIsNone(logical_reduction_projection(top(before), top(changed), top(before), bound))
+            self.assertIsNone(proof(select(top(before)), select(top(changed))))
+
+    def test_split_projection_preserves_a_small_distinct_mean(self):
+        # A DISTINCT Int16 sum stays exact at any cardinality. The
+        # adjacent Int64 mean can still change with visit order.
+        pair = split_distinct_pair(True, average=True, distinct="avg", argument_type="Int16")
+        for a, b in (pair, pair[::-1]):
+            report = logical_reduction_projection(a, b, a, 10**18)
+            self.assertEqual(report["columns"], ["k", "n"])
+            self.assertIsNone(build_transformation_pair_problem(
+                a, b, 10**18, 5000, observation_snapshot=a, structural_only=True))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_split_projection_hides_only_the_distinct_mean(self):
+        bound = 10**18
+        for grouped in (False, True):
+            before, after = split_distinct_pair(grouped, distinct="avg")
+            expected = ["k", "m"] if grouped else ["m"]
+
+            def hide(s):
+                return replace(s, plan=replace(s.plan, output=tuple(expected)))
+
+            for a, b in ((before, after), (after, before)):
+                result = logical_reduction_projection(a, b, before, bound)
+                self.assertIsNotNone(result)
+                self.assertEqual(result["columns"], expected)
+                self.assertIsNone(build_transformation_pair_problem(
+                    a, b, bound, 5000, observation_snapshot=a, structural_only=True))
+
+                proof = build_transformation_pair_problem(
+                    hide(a), hide(b), bound, 5000, observation_snapshot=hide(a), structural_only=True)
+                self.assertIsNotNone(proof)
+                direct = build_logical_kernel_problem_for_tests(hide(a), hide(b), 2, 5000)
+                self.assertEqual(solve(direct, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
 
     def test_split_aggregate_stability_condition_uses_original_group_leaves(self):
         before, after = split_distinct_pair(True, average=True)

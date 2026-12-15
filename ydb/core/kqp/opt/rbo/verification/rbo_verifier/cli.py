@@ -859,23 +859,26 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             except VerificationError:
                 example = None  # An unrepresentable model cannot serve as evidence.
             if example is not None:
-                if "guard_example" in example or "rounding_example" in example:
+                if {"guard_example", "rounding_example", "compact_rounding_example"}.intersection(example):
                     # Preserve the unconditional exclusion even when an optional
                     # structural recheck runs out of construction time.
                     try:
                         with _construction_deadline(remaining):
                             args = (*inputs, observation_options["observation_snapshot"], bound,
                                     solver_ms, options.solver, boundaries)
-                            if "guard_example" in example:
+                            if "compact_rounding_example" in example:
+                                # The compact probe already proved its row and group caps.
+                                proofs = None
+                            elif "guard_example" in example:
                                 proof = guard_probe.restricted_proof(*args)
                                 proofs = {"scalar_lookups": proof} if proof is not None else None
                             else:
                                 from . import average_limits
                                 proofs = average_limits.restricted_proof(*args)
-                                if pair_diagnostics and not boundaries:
-                                    _explain_projection(example, inputs, observation_options["observation_snapshot"], bound)
-                        if proofs:
-                            example["restricted_proofs"] = proofs
+                            if proofs:
+                                example["restricted_proofs"] = proofs
+                            if pair_diagnostics and not boundaries and "guard_example" not in example:
+                                _explain_projection(example, inputs, observation_options["observation_snapshot"], bound)
                     except (ValueError, SolverError, _ConstructionTimeout, MemoryError):
                         pass
                 if chain_failure is not None:

@@ -242,6 +242,20 @@ def _collapse(validated):
     return candidate
 
 
+def collapse_for_bag_proof(validated: ValidatedPlan) -> ValidatedPlan | None:
+    """Expose the input bag of each aggregate, never its visitation order.
+
+    Every retained reduction still needs a stability proof. Discarding an
+    unobserved one also requires checking its errors and NULL behavior.
+    """
+    if validated.snapshot.stage_graph is not None:
+        return None
+    try:
+        return _collapse(validated)
+    except (_OutsideSplit, SnapshotError, AnalysisError):
+        return None
+
+
 def split_unwraps_total(validated):
     """Certify only the unwraps removed by the grouped split recognizer.
 
@@ -259,11 +273,8 @@ def split_unwraps_total(validated):
 
 def split_aggregate_observation(before, after, row_bound, *, exact_avg_inputs=False):
     """Prove the normalized bags, including aggregate bounds on both sides."""
-    if any(v.snapshot.stage_graph is not None for v in (before, after)):
-        return None
-    try:
-        left, right = _collapse(before), _collapse(after)
-    except (_OutsideSplit, SnapshotError, AnalysisError):
+    left, right = collapse_for_bag_proof(before), collapse_for_bag_proof(after)
+    if left is None or right is None:
         return None
     if left is before and right is after:
         return None
