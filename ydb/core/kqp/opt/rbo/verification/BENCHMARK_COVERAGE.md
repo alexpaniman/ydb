@@ -1450,6 +1450,30 @@ uses the [two-input variance bound](TRUSTED_CORE.md#three-contributors-with-a-re
 and preserves the choices for ties. These extra checks ran in both
 directions.
 
+On the frozen corpus the verifier can now compare the initial and final
+logical plans of TPC-DS Q28 directly with
+`logical_split_aggregate_congruence`. Previously the proof used a chain
+of intermediate rewrites. Both methods prove the query at two and 10¹⁸
+rows.
+
+### Detecting a changed predicate
+
+For each of the 16 filtered aggregates and 16 [filtered windows](#window-rewrites),
+change the predicate `b > 0` to `b >= 0` in the second archive alone.
+Compare the two plans in each direction using the original observation.
+Each witness must contain a row with `b = 0`. That row changes the
+projected IDs for the windows or the count for the aggregates.
+
+| Rows | Counterexamples at `1607f7eefb2` | Counterexamples now |
+|---|---:|---:|
+| 1 | 34 / 64 | 64 / 64 |
+| 2 | 34 / 64 | 64 / 64 |
+| 10¹⁸ | 2 / 64 | 64 / 64 |
+
+These are deliberately altered plans. The 192 checks count directions
+and bounds separately. The standalone verifier found witnesses both
+with individual checks and with a single sweep per direction.
+
 ### Aggregate presence after a many-to-many join
 
 The [queries](tools/regression_inputs.py) join two nullable keys and

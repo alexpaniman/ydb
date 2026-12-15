@@ -1781,6 +1781,41 @@ class SolverTest(unittest.TestCase):
     def verdict(self, before, after):
         return solve_pair(before, after).status
 
+    def test_large_aggregate_can_use_a_small_witness_with_the_original_input_limits(self):
+        f = Fixture()
+        f.wrap("Aggregate", {"2": ("Uint64", False)}, {
+            "phase": "Undefined", "keys": [], "pushed_to_olap": False, "distinct_all": False,
+            "traits": [{"input": "0", "output": "2", "function": "count", "distinct": False, "unwrap": False}]})
+        f.raw["operators"][0]["fields"]["columns"] = [{"id": "2", "label_hex": hx("count")}]
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = (Path(tmp) / s for s in ("before", "after"))
+            left.write_text(json.dumps(f.raw))
+            predicate, = (e for e in f.expressions if e["content_hex"] == hx(">"))
+            predicate["content_hex"] = hx(">=")
+            right.write_text(json.dumps(f.raw))
+
+            def check(*limits):
+                buf = io.StringIO()
+                domain = [] if "--row-bounds" in limits else ["--rows", str(10**18)]
+                with redirect_stdout(buf), redirect_stderr(buf):
+                    code = main(["verify", str(left), str(right), "--observation", str(left),
+                                 "--solver", SOLVER, *domain, *limits])
+                return code, json.loads(buf.getvalue())
+
+            code, result = check()
+            self.assertEqual((code, result["status"]), (1, "COUNTEREXAMPLE"))
+            self.assertEqual((result["row_bound"], result["witness_row_bound"]), (10**18, 2))
+            self.assertIn(10, [row["x"] for row in result["witness"]["T"]])
+            with mock.patch("rbo_verifier.cli.solve", wraps=solve) as checked:
+                code, sweep = check("--row-bounds", "2", str(10**18))
+            self.assertEqual(code, 1)
+            self.assertEqual(checked.call_count, 1)
+            small, large = sweep["results"]
+            self.assertEqual((large["status"], large["witness_row_bound"]), ("COUNTEREXAMPLE", 2))
+            self.assertEqual(large["witness"], small["witness"])
+            self.assertNotEqual(check("--integer-range=T.x=11..16")[0], 1)
+            self.assertEqual(check("--explicit-rows")[1]["status"], "UNSUPPORTED")
+
     def test_is_distinct_from_is_a_total_comparison(self):
         def filtered(name, lhs, rhs, *, nullable=False, negate=False):
             f = Fixture(nullable=True)

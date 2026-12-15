@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Sequence
@@ -19,7 +20,7 @@ from .ir import (
     Aggregate, Join, NativeContextBoundary, NativeWindowProgram, Project, ResultObservation, ScalarSubplan, SnapshotError,
     Snapshot, load_snapshot, parse_snapshot, query_parameters,
 )
-from .bounds import bound_json, resolve_table_bounds
+from .bounds import bound_json, resolve_table_bounds, table_rows
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
 from .errors import DecimalAccumulatorLimit, RowConstructionLimit
@@ -523,6 +524,40 @@ def _replay_windows(options, native_loader, digests, observation, bound, solver_
     return build_transformation_pair_problem(left, right, bound, solver_ms, observation_snapshot=observation)
 
 
+def _explicit_pair(inputs, options, native_loader, digests, observation, bound, solver_ms, failure):
+    """Keep the original comparison. Only a witness can escape a reduced domain."""
+    snapshots = []
+    for role, snapshot in zip(("before", "after"), inputs, strict=True):
+        if isinstance(snapshot, NativeWindowProgram):
+            # A replay token has no row semantics. Reopen the exact bytes
+            # used for this side, never a reconstructed window expression.
+            try:
+                snapshot, digest = native_loader(getattr(options, role), explicit_rows=True)
+            except SnapshotError:
+                raise failure from None
+            if digest != digests[role]:
+                raise SnapshotError("native plan bytes changed while reading window rows")
+        if not isinstance(snapshot, Snapshot) or snapshot.stage_graph is not None:
+            raise failure
+        snapshots.append(snapshot)
+    sample = bound
+    if options.rows > 2 and any(table_rows(bound, t) > 2 for s in snapshots for t in s.tables):
+        # A sweep checks this pair at two rows separately and lifts witnesses
+        # after comparing the input digests and limits. A chain may check
+        # different intermediate pairs at each bound.
+        if not options.via and 2 in (options.row_bounds or ()):
+            raise failure
+        # Keep all value and per-table restrictions. TableRowBounds clips
+        # explicit table caps when the default is reduced.
+        sample = 2 if isinstance(bound, int) else replace(bound, default=2)
+    try:
+        problem = build_transformation_pair_problem(
+            *snapshots, sample, solver_ms, observation_snapshot=observation, explicit_rows=True)
+    except VerificationError:
+        raise failure from None
+    return problem, (sample, str(failure), None) if sample != bound else None
+
+
 def _replay_scalar_products(options, native_loader, digests, inputs, observation, bound, solver_ms):
     """Retry a row allocation failure after global windows have become joins."""
     for snapshot in inputs:
@@ -748,7 +783,19 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                             and options.emit_smt is None and options.solver is not None)
             pair_diagnostics = explain_pair and "required_native_context" not in observation_options
             problem = probe = window_error = None
-            endpoint_sample = None
+            witness_sample = None
+            if (options.diagnostic_transformation_pair and native_loader is not None
+                    and not options.explicit_rows and not boundaries and observer is None
+                    and options.emit_smt is None and options.solver is not None
+                    and all(isinstance(s, NativeWindowProgram) and not s.assigned_count_join for s in inputs)):
+                try:
+                    problem = builder(*inputs, bound, solver_ms, **observation_options)
+                except WindowBoundError:
+                    raise  # A bound diagnostic can recheck the complete programs.
+                except VerificationError as mismatch:
+                    problem, witness_sample = _explicit_pair(
+                        inputs, options, native_loader, digests, observation_options["observation_snapshot"],
+                        bound, solver_ms, mismatch)
             if (explain_pair and not pair_diagnostics and options.rows >= 2 and solver_ms >= 1000
                     and boundaries and all(b.only_scalar_guards for b in boundaries)):
                 # Preserve an exact native proof first. The fallback can
@@ -808,24 +855,33 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                         if sample is not None and options.solver is not None:
                             try:
                                 problem = builder(*inputs, sample, solver_ms, **observation_options)
-                                endpoint_sample = sample, str(error), report
+                                witness_sample = sample, str(error), report
                             except ValueError:
                                 pass  # Preserve the original construction limit.
                         if problem is None and report is not None:
                             return 2, _scoped(report, comparison_scope, observation_metadata)
                     if problem is None and not pair_diagnostics:
                         raise
-                    if window_error is not None:
+                    if isinstance(window_error, WindowBoundError):
                         raise window_error
                     if problem is None and native_loader is not None and not boundaries:
                         problem = _replay_scalar_products(options, native_loader, digests, inputs,
                                                           observation_options["observation_snapshot"], bound, solver_ms)
-                    if problem is None:
+                    if problem is None and window_error is None:
                         report = _pair_limit_diagnostic(error, inputs, observation_options["observation_snapshot"],
                                                         bound, solver_ms, options.solver, boundaries)
                         if report is not None:
                             return 2, _scoped(report, comparison_scope, observation_metadata)
-                        raise
+                    if problem is None:
+                        # The requested domain exceeded the explicit row budget.
+                        # A concrete smaller input can still refute equivalence.
+                        if (native_loader is None or boundaries or options.rows <= 2
+                                or not isinstance(error.__cause__, RowConstructionLimit)
+                                or any(s.stage_graph is not None for s in inputs)):
+                            raise window_error or error
+                        problem, witness_sample = _explicit_pair(
+                            inputs, options, native_loader, digests, observation_options["observation_snapshot"],
+                            bound, solver_ms, window_error or error)
             if try_example and options.rows == 2 and probe is None:
                 # The small model is also the full model. Reuse it if the
                 # diagnostic has no example and the normal solver must run.
@@ -900,16 +956,18 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                             if report is not None:
                                 return 2, _scoped(report, comparison_scope, observation_metadata)
                         raise
-        if endpoint_sample is not None:
+        if witness_sample is not None:
             # Never lift an UNSAT, exclusion or failed model extraction.
-            # The witness must distinguish the complete original endpoints.
-            sample, limit, report = endpoint_sample
+            # The witness must distinguish the complete original plans.
+            sample, limit, report = witness_sample
             result = solve(problem, options.solver, sample, solver_ms)
             if result.status != "COUNTEREXAMPLE" or result.witness is None:
                 if report is not None:
                     return 2, _scoped(report, comparison_scope, observation_metadata)
                 raise VerificationError(limit)
             verdict = {**result.to_json(), **bound_json(bound), "witness_row_bound": bound_json(sample)["row_bound"]}
+            if options.diagnostic_transformation_pair and problem.observation_kind is not None:
+                verdict["observation_kind"] = problem.observation_kind
             return 1, _scoped(verdict, comparison_scope, observation_metadata)
         if problem.observation_kind is not None:
             observation_metadata["observation_kind"] = problem.observation_kind

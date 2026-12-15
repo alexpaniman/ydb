@@ -2,6 +2,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -53,7 +54,8 @@ class LogicalConcatTest(unittest.TestCase):
         with patch("native_adapter.cli.load_for_verification", side_effect=load), output(io.StringIO()) as out:
             code = main([cmd, "before", after, "--observation", "before", "--rows", str(10**18), *args])
         report = json.loads(out.getvalue())
-        self.assertEqual((code, report["status"]), (2 if status in {"UNKNOWN", "UNSUPPORTED"} else 0, status), report)
+        expected = {"UNKNOWN": 2, "UNSUPPORTED": 2, "COUNTEREXAMPLE": 1}.get(status, 0)
+        self.assertEqual((code, report["status"]), (expected, status), report)
         return report
 
     def test_logical_byte_limit_and_row_budget_report_use_the_same_plan_and_premise(self):
@@ -84,8 +86,16 @@ class LogicalConcatTest(unittest.TestCase):
         self.assertEqual(replay["native_structure_sha256"], report["native_structure_sha256"])
         for key in ("proof_method", "observation_kind", "max_text_bytes", "integer_ranges"):
             self.assertEqual(proof[key], replay[key])
-        self.assertNotIn("restricted_proofs", verify(after="changed", status="UNSUPPORTED"))
         self.assertNotIn("restricted_proofs", verify("--explicit-rows", status="UNSUPPORTED"))
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires Z3")
+    def test_changed_separator_has_a_witness_even_at_a_large_bound(self):
+        report = self.run_pair("--solver", os.environ["RBO_Z3"], after="changed",
+                               status="COUNTEREXAMPLE", ordinary=True)
+        self.assertNotIn("restricted_proofs", report)
+        self.assertEqual((report["row_bound"], report["witness_row_bound"]), (10**18, 2))
+        self.assertEqual(report["witness_method"], "function_independent")
+        self.assertTrue(report["witness"]["customer"])
 
     def test_failed_byte_recheck_keeps_only_the_conditional_proof(self):
         with patch("rbo_verifier.restricted_proof.prove_restricted_pair", side_effect=ValueError("ineligible")):

@@ -125,6 +125,14 @@ one stage can disappear in a later rewrite. To check the whole logical
 result, pass the Initial archive as both the first input and the observation,
 and the last logical plan as the second input.
 
+When a logical pair outgrows the explicit row model, the verifier can
+still look for a witness on up to two rows per table. It also tries the
+row evaluator when two logical window programs fail to match. A report
+with `witness_row_bound: 2` and `row_bound: 1000000000000000000` means
+the reported database fits both bounds. Agreement on that smaller
+domain cannot prove the original comparison. If a direct pair sweep
+already includes two rows, the verifier reuses that check.
+
 For `UNKNOWN` on an aggregate rewrite, look for
 [`schedule_independent_projection`](native_adapter/README.md#comparing-possible-rounded-results).
 It lists columns proved equal **together at the requested bound**, including
