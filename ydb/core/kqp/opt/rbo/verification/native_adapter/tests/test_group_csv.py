@@ -189,8 +189,27 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         report = self.check("verify", *args, status="UNKNOWN")
         self.assertEqual(report["schedule_independent_projection"]["positions"], [0])
         self.assertNotIn("schedule_condition", report)
+        proof = report["restricted_proofs"]["key_rows"]
+        self.assertEqual(proof["replay_bounds"], ["--rows=2", "--max-key-rows=sales:k=1"])
+        self.check("verify", *self.args, *proof["replay_bounds"], "--solver", "unused", status="VERIFIED_BOUNDED")
         explicit = self.check("verify", *args, "--explicit-rows", status="UNKNOWN")
         self.assertNotIn("schedule_independent_projection", explicit)
+        self.assertNotIn("restricted_proofs", explicit)
+
+    def test_double_limit_recheck_preserves_existing_restrictions_and_original_verdict(self):
+        self._double_sum_plans()
+        args = [*self.args, "--rows", str(10**18), "--max-key-rows", "sales:k=5",
+                "--integer-range", "sales.k=-3..7", "--solver", "unused"]
+        report = self.check("verify", *args, status="UNKNOWN")
+        self.assertEqual(report["key_row_bounds"][0]["max"], 5)
+        self.assertIn("construction_limit", report)
+        proof = report["restricted_proofs"]["key_rows"]
+        self.assertEqual(proof["replay_bounds"], [f"--rows={10**18}", "--integer-range=sales.k=-3..7",
+                                                  "--max-key-rows=sales:k=1"])
+        result = self.check("verify", *self.args, *proof["replay_bounds"], "--solver", "unused",
+                            status="VERIFIED_BOUNDED")
+        self.assertEqual(result["proof_method"], proof["proof_method"])
+        self.assertEqual(result["native_structure_sha256"], report["native_structure_sha256"])
 
     def test_physical_condition_reports_a_failed_slot_or_unstable_csv_group(self):
         slots = [{"result_ordinal": 0, "proved": True, "initial_average_inputs": []},

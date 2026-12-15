@@ -3,7 +3,7 @@
 from collections import defaultdict
 from dataclasses import replace
 
-from .aggregate_inputs import fold_argument_deduplication, scan_group_bound, stable_double_reduction
+from .aggregate_inputs import direct_scan_group_bound, fold_argument_deduplication, stable_double_reduction
 from .aggregate_stability import AggregateFacts, stable_aggregate
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import Aggregate, Expr, Filter, Project, Projection, Scan, SnapshotError, UnionAll, plan_node_inputs
@@ -297,7 +297,7 @@ def _stable_split(original, collapsed, bound):
         schema = collapsed.schemas[group.input]
         if any(not is_exact_group_type(schema[key].type) for key in group.keys):
             return False
-        rows = scan_group_bound(group, snapshot, nodes, bound)
+        rows = direct_scan_group_bound(group, snapshot, nodes, bound)
         if rows is None:
             return False
         source = nodes[group.input]

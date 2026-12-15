@@ -1643,6 +1643,14 @@ each sum can have only one contributor. The ordinary proof then covers
 all three positions even at 10¹⁸ rows. Use that option only if the
 constraint holds for every group, including NULL.
 
+Ordinary `verify` reports a sufficient limit under `restricted_proofs.key_rows`
+or, for a global group, `restricted_proofs.table_rows`. Pass the entry's
+`replay_bounds` in place of the original bound arguments to repeat the
+check. The entry retains prior restrictions such as integer ranges.
+The [recheck](../BENCHMARK_COVERAGE.md#replaying-double-group-bounds)
+uses the original snapshots, observation and all output columns.
+The top-level verdict still applies to the requested domain.
+
 For Decimal SUM and AVG, a large positive partial sum can overflow before
 negative values cancel it. Run the same check on TPC-DS Q25 to compare
 the possible results without assuming a smaller table or smaller amounts.

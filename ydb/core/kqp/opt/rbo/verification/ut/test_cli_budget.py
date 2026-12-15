@@ -105,7 +105,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
             pair = names[id(before)] + names[id(after)]
             method = "logical_bag_congruence" if pair == "ab" else None
             return SimpleNamespace(pair=pair, observation_kind="bag", proof_method=method, semantic_mode=None,
-                                   abstract_udf=False, solver_row_bound=None)
+                                   abstract_udf=False, solver_row_bound=None, can_check_disjointness=False)
 
         for last_link, endpoint in (("VERIFIED_BOUNDED", None), ("COUNTEREXAMPLE", "VERIFIED_BOUNDED"),
                                     ("COUNTEREXAMPLE", "UNKNOWN"), ("UNKNOWN", "COUNTEREXAMPLE")):

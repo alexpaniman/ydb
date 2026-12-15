@@ -685,6 +685,8 @@ def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver
             if report is None and all(s.stage_graph is None and s.semantic_mode == BINARY64_SEMANTIC_MODE
                                       for s in inputs):
                 proofs = average_limits.restricted_proof(*inputs, observation, bound, timeout_ms, solver, boundaries)
+                if not proofs and not boundaries:
+                    proofs = average_limits.double_group_proof(*inputs, observation, bound, timeout_ms, solver)
                 if proofs:
                     reason = "comparison with rounded aggregates proved only under additional input restrictions"
                     report = restricted_report(bound, reason, proofs)
@@ -1116,9 +1118,15 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             remaining = max(1, remaining - int(1000 * (time.monotonic() - started)))
         try:
             with _construction_deadline(remaining):
-                _explain_projection(verdict, inputs, observation_options["observation_snapshot"], bound)
-        except (_ConstructionDeadlineUnavailable, _ConstructionTimeout):
-            pass  # The solver verdict stands even if this optional check times out.
+                observation = observation_options["observation_snapshot"]
+                _explain_projection(verdict, inputs, observation, bound)
+                if problem.can_check_disjointness:
+                    from .average_limits import double_group_proof
+                    proofs = double_group_proof(*inputs, observation, bound, solver_ms, options.solver)
+                    if proofs:
+                        verdict["restricted_proofs"] = proofs
+        except (ValueError, SolverError, _ConstructionDeadlineUnavailable, _ConstructionTimeout, MemoryError):
+            pass  # Optional restrictions cannot replace the original solver verdict.
     if observer is not None:
         try:
             verdict["nonempty_output_diagnostic"] = diagnose_nonempty_outputs(

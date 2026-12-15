@@ -133,8 +133,8 @@ def stable_double_reduction(source, trait, nodes, *, distinct, max_rows=None):
     return False
 
 
-def scan_group_bound(group, snapshot, nodes, bound):
-    """Bound each group using only stored fields fixed by transparent aliases."""
+def direct_group_columns(group, nodes):
+    """Stored fields fixed by a logical group through transparent aliases."""
     fixed = set(group.keys)
     source = nodes[group.input]
     while isinstance(source, (Filter, Project)):
@@ -146,8 +146,16 @@ def scan_group_bound(group, snapshot, nodes, bound):
         source = nodes[source.input]
     if not isinstance(source, Scan):
         return None
-    columns = {c.source for c in source.columns if c.output in fixed}
-    return rows_with_fixed_columns(bound, snapshot.table_map()[source.table], columns)
+    return source.table, {c.source for c in source.columns if c.output in fixed}
+
+
+def direct_scan_group_bound(group, snapshot, nodes, bound):
+    """Only direct scans and non-expanding filter/project paths qualify."""
+    location = direct_group_columns(group, nodes)
+    if location is None:
+        return None
+    table, columns = location
+    return rows_with_fixed_columns(bound, snapshot.table_map()[table], columns)
 
 
 def double_distinct_input(node: Aggregate, context) -> Aggregate:

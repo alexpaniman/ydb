@@ -7,7 +7,7 @@ same joint schedules, including representative and tie choices.
 
 from dataclasses import dataclass, replace
 
-from .aggregate_inputs import double_distinct_input, scan_group_bound, stable_double_reduction
+from .aggregate_inputs import direct_scan_group_bound, double_distinct_input, stable_double_reduction
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .bounds import RowBound
 from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Project, SnapshotError
@@ -52,7 +52,7 @@ def _direct_group(original: ValidatedPlan, bound: RowBound) -> DoubleGroup | Non
         nodes = side.snapshot.plan.node_map()
     if not _selector_payloads_total(side):
         return None
-    rows = scan_group_bound(group, side.snapshot, nodes, bound)
+    rows = direct_scan_group_bound(group, side.snapshot, nodes, bound)
     schema = side.schemas[group.input]
     if rows is None or any(not is_exact_group_type(schema[key].type) for key in group.keys):
         return None
