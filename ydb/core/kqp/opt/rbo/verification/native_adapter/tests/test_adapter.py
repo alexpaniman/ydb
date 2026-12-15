@@ -1189,10 +1189,29 @@ class AdapterTest(unittest.TestCase):
                 "x": Value(left, smt.FALSE, smt.int_value(x)), "y": Value(right, smt.FALSE, smt.int_value(y))})
             self.assertEqual(value.is_null, smt.bool_value(expected is None))
             self.assertEqual(value.value, smt.int_value(expected or 0))
-        for dtype in ("Double", "Decimal(12,2)", "Bool"):
+        for dtype in ("Decimal(12,2)", "Bool"):
             operand = Scalar({"kind": "column", "column": "a"}, dtype, False)
-            with self.assertRaisesRegex(AdapterError, "integer operands"):
+            with self.assertRaisesRegex(AdapterError, "unsupported arithmetic operand type"):
                 DEFAULT_SCALAR_HANDLERS["%"]("%", [operand, operand])
+
+    def test_native_remainder_uses_the_captured_overload(self):
+        from native_adapter.scalars import Scalar
+
+        def call(name, left, right):
+            operands = [Scalar({"kind": "column", "column": k}, t, nullable)
+                        for k, t, nullable in (("x", left, True), ("y", right, False))]
+            return DEFAULT_SCALAR_HANDLERS[name](name, operands)
+
+        for other in ("Decimal(12,2)", "Int32", "Uint64"):
+            result = call("DecimalMod", "Decimal(12,2)", other)
+            self.assertEqual(result.signature, ("Decimal(12,2)", True))
+            self.assertEqual(result.expression["kind"], "rem")
+        for other in ("Decimal(7,2)", "Double"):
+            with self.assertRaisesRegex(AdapterError, "invalid Decimal arithmetic"):
+                call("DecimalMod", "Decimal(12,2)", other)
+        result = call("%", "Int64", "Double")
+        self.assertEqual(result.signature, ("Double", True))
+        self.assertEqual(result.expression["left"]["kind"], "cast_double")
 
     def test_closed_scalar_arithmetic_keeps_date_domain_and_binary64_rounding(self):
         from native_adapter.scalars import Scalar, DEFAULT_SCALAR_HANDLERS, _normal_double_quotient

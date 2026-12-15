@@ -332,7 +332,14 @@ is −1 and `7 % -3` is 1. Both integer division and remainder return NULL
 for a zero divisor or signed minimum divided by −1. A mixed calculation
 can wrap an operand before this check. See the [integer arithmetic
 rules](../TRUSTED_CORE.md#integer-promotion-division-and-remainder).
-Floating-point and Decimal remainder remain unsupported.
+
+`DecimalMod` accepts a matching Decimal divisor or an integer. It preserves
+the dividend's scale and propagates NULL. A present zero divisor produces
+Decimal NaN. In binary64 mode, Double `%` uses a deterministic function of
+the input bits. This supports proofs that preserve the calculation.
+Changing it can yield `UNKNOWN` when the result depends on the numerical
+value of `fmod`. Ordinary `COUNT` can observe a Double's presence without
+comparing its bits. See the [remainder rules](../TRUSTED_CORE.md#decimal-and-double-remainder).
 
 At the logical pair boundary, catalog keys and grouping keys can establish that
 a join has at most one matching row on one side. The verifier then allocates

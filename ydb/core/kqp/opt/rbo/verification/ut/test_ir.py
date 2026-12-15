@@ -1258,6 +1258,12 @@ class SnapshotTest(unittest.TestCase):
                 with self.assertRaisesRegex(SnapshotError, message):
                     parse_snapshot(mutation)
 
+        aggregated["semantic_mode"] = BINARY64_SEMANTIC_MODE
+        parse_snapshot(aggregated)
+        aggregated["plan"]["nodes"][2]["aggregates"][0]["distinct"] = True
+        with self.assertRaisesRegex(SnapshotError, "aggregate inputs may not consume Double"):
+            parse_snapshot(aggregated)
+
     def test_double_outer_bind_and_subplan_transport_are_rejected(self):
         outer_bind = passive_double_snapshot()
         outer_bind["plan"]["nodes"].append(
@@ -2556,7 +2562,7 @@ class SnapshotTest(unittest.TestCase):
                 parse_snapshot(remainder(target, source=source, wrap=True))
         boolean = remainder("Bool", source="Bool")
         boolean["plan"]["nodes"][1]["predicate"]["right"]["value"] = False
-        with self.assertRaisesRegex(SnapshotError, "fixed-width integer"):
+        with self.assertRaisesRegex(SnapshotError, "rem requires an integer result"):
             parse_snapshot(boolean)
 
     def test_integral_division_requires_one_exact_fixed_width_type(self):

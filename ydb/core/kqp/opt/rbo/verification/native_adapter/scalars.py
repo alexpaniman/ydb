@@ -180,10 +180,8 @@ def _integer_operand(arg, target):
 
 def _arithmetic(name, args):
     require(len(args) == 2, "arithmetic needs two operands")
-    if name == "%":
-        require(all(a.type in INTEGER_TYPES for a in args), "remainder requires two integer operands")
     operation = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem",
-                 "DecimalMul": "mul", "DecimalDiv": "div"}[name]
+                 "DecimalMul": "mul", "DecimalDiv": "div", "DecimalMod": "rem"}[name]
     if name == "/" and all(arg.signature == ("Double", False) and arg.expression["kind"] == "literal" for arg in args):
         value = _normal_double_quotient(*(arg.expression["value"] for arg in args))
         if value is not None:
@@ -204,11 +202,11 @@ def _arithmetic(name, args):
                 return Scalar({"kind": "null", "type": "Date"}, "Date", True)
         return Scalar({"kind": operation, "type": result_type, "nullable": nullable,
                        "left": args[0].expression, "right": args[1].expression}, result_type, nullable)
-    if name in {"DecimalMul", "DecimalDiv"}:
+    if name in {"DecimalMul", "DecimalDiv", "DecimalMod"}:
         require(len(args) == 2 and is_decimal_type(args[0].type) and
                 (args[1].type == args[0].type or args[1].type in INTEGER_TYPES), "invalid Decimal arithmetic")
         nullable = any(arg.nullable for arg in args)
-        return Scalar({"kind": "mul" if name == "DecimalMul" else "div", "type": args[0].type,
+        return Scalar({"kind": operation, "type": args[0].type,
                        "nullable": nullable, "left": args[0].expression, "right": args[1].expression},
                       args[0].type, nullable)
     if args[0].type != args[1].type:
@@ -391,7 +389,7 @@ def bool_xor(name, args):
 DEFAULT_SCALAR_HANDLERS = {
     **{name: _boolean_call for name in ("And", "Or", "Not")},
     **{name: _comparison for name in COMPARISON_CALLS},
-    **{name: _arithmetic for name in ("+", "-", "*", "/", "%", "DecimalMul", "DecimalDiv")},
+    **{name: _arithmetic for name in ("+", "-", "*", "/", "%", "DecimalMul", "DecimalDiv", "DecimalMod")},
     "StablePickle": _stable_pickle,
     "StartsWith": _starts_with,
     "Size": _size,

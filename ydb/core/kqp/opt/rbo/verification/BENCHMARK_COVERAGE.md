@@ -1305,6 +1305,38 @@ work=$(mktemp -d)
 PYTHONPATH=. python3 runtime_ut/replay_integer_arithmetic.py --work "$work/integers"
 ```
 
+### Decimal and Double remainder
+
+Generate the two suites in separate directories. Capture through
+`Inline duplicated definitions` as above. The last command independently
+compares 980 Decimal results with a built `kqprun`, including NULLs,
+special values and both sides of the integer cutoff.
+
+```bash
+work=$(mktemp -d)
+python3 tools/regression_inputs.py "$work/numeric" --suite numeric-remainders
+python3 tools/regression_inputs.py "$work/wide" --suite decimal-reductions
+PYTHONPATH=. python3 runtime_ut/replay_decimal_remainder.py --work "$work/native"
+```
+
+The 66 projection, filter and count queries and 18 grouped SUM and AVG
+queries are separate from the frozen corpus. All 84 captured pairs
+proved in both directions at two and 10¹⁸ rows per table. For example,
+`Decimal(35,2)` modulo `10^15` has finite coefficient magnitude at most
+`10^17 - 1`. Even 10¹⁸ such contributions fit below `10^35`. Increasing
+the divisor by one loses that guarantee. For that divisor and the two
+variable divisors, the projection proof preserved the same reduction
+and its inputs without claiming that all reduction orders agree.
+
+At two explicit rows all 132 directed checks of the first suite proved.
+Replacing the Decimal and Double remainders with division on one side
+gave 62 counterexamples, 50 proofs and 20 inconclusive checks. Native
+execution confirmed the changed projections or filter decisions for
+all 62 witnesses. The 50 proofs cover 44 counts and six comparisons
+involving NaN or infinity. All 20 inconclusive checks depend on Double
+values under the [binary64 abstraction](TRUSTED_CORE.md#decimal-and-double-remainder).
+The replacements were deliberate tests of the verifier.
+
 ### Checking witnesses across function interpretations
 
 The [agreement check](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)

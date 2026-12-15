@@ -1500,9 +1500,47 @@ class DecimalKernelTest(unittest.TestCase):
             with self.subTest(nan_collision_left=left):
                 self.assertEqual(_ground(actual), expected)
 
+    def test_symbolic_decimal_remainder_sign_specials_and_integer_cutoff(self):
+        x, y = smt.symbol("left", smt.INT), smt.symbol("right", smt.INT)
+        special = (decimal.INF, -decimal.INF, decimal.NAN)
+        values = (*range(-99, 100), *special)
+        for scale in (0, 1, 2):
+            dtype = f"Decimal(2,{scale})"
+            for other in (dtype, "Int64", "Uint64"):
+                evaluate = _compile_ground(decimal.remainder(x, y, dtype, other))
+                divisors = (values if other == dtype else
+                            (-2**63, *range(-101, 102), 2**63 - 1) if other == "Int64" else
+                            (*range(102), 2**64 - 1))
+                for a, b in product(values, divisors):
+                    divisor = b if other == dtype else b * 10**scale
+                    if other != dtype and abs(divisor) >= 100:
+                        expected = a
+                    elif a in special or divisor in special or divisor == 0:
+                        expected = decimal.NAN
+                    else:
+                        expected = a - int(Fraction(a, divisor)) * divisor
+                    actual = evaluate(a, b)
+                    if actual != expected:
+                        self.fail((dtype, other, a, b, expected, actual))
+        with self.assertRaises(ValueError):
+            decimal.remainder(x, y, "Decimal(2,1)", "Decimal(3,1)")
+
+    def test_remainder_bounds_only_apply_to_finite_coefficients(self):
+        t = "Decimal(35,2)"
+        for divisor in (0, -3, 10**15, 10**15 + 1):
+            expr = _arithmetic("rem", t, _decimal_literal(t, decimal.INF - 1), _literal("Int64", divisor))
+            result = Encoder(smt.Script()).evaluate(expr, {})
+            self.assertEqual(result.decimal_finite_abs_bound, max(0, 100 * abs(divisor) - 1))
+            if divisor == 0:
+                self.assertEqual(result.value, smt.int_value(decimal.NAN))
+                self.assertEqual(result.is_null, smt.FALSE)
+        self.assertEqual(decimal.remainder_bound(t, 3, 11), 3)
+        self.assertEqual(decimal.remainder_bound(t, 120, 11), 10)
+        self.assertEqual(decimal.remainder_bound(t, None, None), decimal.INF - 1)
+
     def test_decimal_arithmetic_is_strictly_null_propagating(self):
         scalar_type = "Decimal(7,2)"
-        for kind in ("add", "sub", "mul", "div"):
+        for kind in ("add", "sub", "mul", "div", "rem"):
             expression = _arithmetic(
                 kind,
                 scalar_type,
@@ -1666,6 +1704,8 @@ class DecimalIrTest(unittest.TestCase):
             ("sub", "a.wide", "a.wide", "Decimal(12,2)", False),
             ("mul", "a.d", "a.d", "Decimal(7,2)", True),
             ("mul", "a.d", "a.i", "Decimal(7,2)", True),
+            ("rem", "a.d", "a.d", "Decimal(7,2)", True),
+            ("rem", "a.wide", "a.i", "Decimal(12,2)", False),
         )
         for kind, left, right, result_type, nullable in cases:
             arithmetic = {
@@ -2131,6 +2171,13 @@ class DecimalVerificationTest(unittest.TestCase):
             with self.subTest(before=before, after=after):
                 self.assertEqual(result.status, "COUNTEREXAMPLE")
                 self.assertEqual(len(result.witness["A"]), 1)
+
+    def test_decimal_remainder_and_division_have_a_concrete_difference(self):
+        problem = build_problem(_arithmetic_snapshot("rem", staged=False), _arithmetic_snapshot("div", staged=True),
+                                1, 10_000)
+        result = solve(problem, SOLVER, 1, 10_000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual(len(result.witness["A"]), 1)
 
     def test_division_is_not_multiplication(self):
         result = solve(

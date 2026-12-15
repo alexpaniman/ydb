@@ -15,7 +15,7 @@ from . import reannotation
 # where comparing the result of evaluating two data expressions is sufficient.
 _VALUE_CALLS = {
     "And", "Or", "Not", "If", "Coalesce", "Exists", "Just", *COMPARISON_CALLS,
-    "+", "-", "*", "/", "DecimalAdd", "DecimalSub", "DecimalMul", "DecimalDiv",
+    "+", "-", "*", "/", "%", "DecimalAdd", "DecimalSub", "DecimalMul", "DecimalDiv", "DecimalMod",
 }
 _CONSTANT_CALLS = _VALUE_CALLS | {
     "Bool", "Int8", "Int16", "Int32", "Int64", "Uint8", "Uint16", "Uint32", "Uint64",
@@ -70,7 +70,7 @@ def _closed_value(lowerer, root, encoder):
     pending = [expr]
     while pending:
         item = pending.pop()
-        if item.kind not in {"literal", "null", "if", "cast_decimal", "add", "sub", "mul", "div", "eq", "lt",
+        if item.kind not in {"literal", "null", "if", "cast_decimal", "add", "sub", "mul", "div", "rem", "eq", "lt",
                              "lte", "gt", "gte", "and", "or", "not", "exists", "coalesce"} or item.result_type == "Double":
             return None
         pending.extend(item.args)

@@ -480,6 +480,34 @@ def remainder_examples():
         yield prefix + f"$v=SELECT id, {expr} AS k FROM {table}; SELECT k, COUNT(*) AS n FROM $v GROUP BY k ORDER BY k;"
 
 
+def numeric_remainder_examples():
+    expressions = (
+        "x % y", "x % id", "x % 2", "x % 0", "x % -3", "x % 100000", "x % i", "x % u", "x % z", "z % x",
+        'x % CAST("1.11" AS Decimal(7,2))', "(x % 12) % y", "x % (y % 4)", "(x % 3) + y", "x % (id % 3)",
+        "f % g", "f % 2", "f % 0.0", "id % g", "u % f",
+        'x % CAST("inf" AS Decimal(7,2))', 'CAST("nan" AS Decimal(7,2)) % id',
+    )
+    table = "`/Root/rem`"
+    prefix = "PRAGMA YqlSelect='force';\n"
+    for expr in expressions:
+        yield prefix + f"SELECT id, {expr} AS r FROM {table} WHERE id >= 0 ORDER BY id LIMIT 7;"
+        yield prefix + f"SELECT id FROM {table} WHERE ({expr}) > 0 AND id <> 1 ORDER BY id;"
+        yield prefix + f"SELECT COUNT({expr}) AS n FROM {table} WHERE id<>1;"
+
+
+def decimal_reduction_examples():
+    # At 10^18 rows, 10^15 is the largest integer divisor whose strict
+    # remainder bound by itself guarantees a Decimal(35,2) sum fits.
+    expressions = (
+        "x % 3", "x % -12", 'x % CAST("5.51" AS Decimal(35,2))', "x % 0", "x % y", "x % id",
+        "x % 1000000000000000l", "x % 1000000000000001l", "x % 999999999999999l",
+    )
+    for expr in expressions:
+        for op in ("SUM", "AVG"):
+            yield ("PRAGMA YqlSelect='force';\n"
+                   f"SELECT k, {op}({expr}) AS v FROM `/Root/rem` WHERE id >= 0 GROUP BY k;")
+
+
 def prepare(directory, suite="subqueries"):
     queries = directory / "queries"
     queries.mkdir(parents=True, exist_ok=False)
@@ -499,6 +527,16 @@ def prepare(directory, suite="subqueries"):
             raise ValueError(f"no SQL fixtures for {suite}")
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if suite == "numeric-remainders":
+        add("GeneratedNumericRemainder", None, numeric_remainder_examples())
+        return finish(["CREATE TABLE `/Root/rem` (id Int64 NOT NULL, x Decimal(7,2), y Decimal(7,2), "
+                       "z Decimal(12,4), u Uint64, i Int32, f Double, g Double, PRIMARY KEY(id)) WITH (STORE=COLUMN);"])
+
+    if suite == "decimal-reductions":
+        add("GeneratedDecimalReduction", None, decimal_reduction_examples())
+        return finish(["CREATE TABLE `/Root/rem` (id Int64 NOT NULL, x Decimal(35,2), y Decimal(35,2), "
+                       "k Int32, PRIMARY KEY(id)) WITH (STORE=COLUMN);"])
 
     if suite == "remainders":
         path = RBO / "physical/kqp_rbo_yql_physical_ut.cpp"
@@ -762,6 +800,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "filtered-windows",
                                             "filtered-aggregates", "window-ranges", "remainders",
+                                            "numeric-remainders", "decimal-reductions",
                                             "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
