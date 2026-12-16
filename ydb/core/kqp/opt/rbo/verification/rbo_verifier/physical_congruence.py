@@ -1749,6 +1749,8 @@ def _concat_condition(before, checked):
 
 def logical_concat_observation(before, after, row_bound, *, allow_condition=False):
     """Compare original logical roots, keeping every selector on the checked result."""
+    from .product_reduction import checked_product_observation
+
     if before.snapshot.stage_graph is not None or after.snapshot.stage_graph is not None:
         return None
     left = _checked_text_endpoint(before)
@@ -1757,8 +1759,8 @@ def logical_concat_observation(before, after, row_bound, *, allow_condition=Fals
     right = _checked_text_endpoint(after)
     if right is None or left.fingerprint != right.fingerprint:
         return None
-    # Never peel the terminal sort or LIMIT here. Every eligible argument
-    # tuple must survive at least once unless the caller assumes totality.
+    # Never peel the terminal sort or LIMIT. A bag proof needs every
+    # argument tuple to survive at least once or a totality premise.
     for conditional in ((False, True) if allow_condition else (False,)):
         kind = proven_observation(left.plan.snapshot, right.plan.snapshot, before_evaluation=True,
                                   row_bound=row_bound, schemas=(left.plan.schemas, right.plan.schemas),
@@ -1767,6 +1769,11 @@ def logical_concat_observation(before, after, row_bound, *, allow_condition=Fals
             analyze_validated(left.plan)
             analyze_validated(right.plan)
             return kind, [_concat_condition(before, left)] if conditional else []
+        if not conditional:
+            # An unchanged computation on the same visits needs neither
+            # premise. Check this before proposing additional byte limits.
+            if kind := checked_product_observation(left.plan, right.plan, row_bound):
+                return kind, []
     return None
 
 

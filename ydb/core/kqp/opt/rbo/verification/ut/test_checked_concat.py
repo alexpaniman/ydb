@@ -345,6 +345,42 @@ def _six_scan_snapshot(*, split_name=False):
     }
 
 
+def _name_product(inner, *, top=False, unique=True, mutation=None):
+    """Match one key in the first join. The last scan can repeat that match."""
+    raw = _six_scan_snapshot()
+    tables = raw["schema"]["tables"][:3]
+    if unique:
+        tables[1]["unique_keys"] = [{"columns": ["id"], "nulls_distinct": True}]
+    raw["schema"]["tables"] = tables
+    plan = raw["plan"]
+    nodes = plan["nodes"]
+    first, second = nodes[6:8]
+    gate, project, sort, limit = nodes[-4:]
+    terms = []
+    for join, left, right in ((first, "t0.id", "t1.id"), (second, "t1.id", "t2.id")):
+        if inner:
+            join.update(kind="inner", keys=[{"left": left, "right": right, "equal_nulls": False}])
+        else:
+            terms.append({"kind": "eq", "left": _column(left), "right": _column(right)})
+    plan["nodes"] = [*nodes[:3], first, second]
+    if not inner:
+        gate.update(input=second["id"], predicate={"kind": "and", "args": terms})
+        plan["nodes"].append(gate)
+    if mutation == "join":
+        second["predicate"] = _literal("Bool", False)
+    plan["nodes"][-1]["id"] = project["input"] = "rows"
+    plan["nodes"].extend((project, sort))
+    sort["order"][0]["ascending"] = mutation != "order"
+    limit["count"] = _literal("Uint64", 2 if mutation == "limit" else 1)
+    if top:
+        sort["limit"] = limit["count"]
+        plan["root"] = sort["id"]
+    else:
+        plan["nodes"].append(limit)
+    return _native_concat(raw, delimiter="; " if mutation == "separator" else ", ",
+                          prefix="t0", reverse=mutation == "operands").snapshot
+
+
 class CheckedConcatIrTest(unittest.TestCase):
     def test_stored_text_types_are_admitted_without_erasing_type_identity(self):
         for types, result_type in ((("Utf8", "Utf8"), "Utf8"), (("Utf8", "Utf8"), "String"),
@@ -1163,6 +1199,32 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
 
 @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3 for solver tests")
 class CheckedConcatProofTest(unittest.TestCase):
+    def test_same_selector_sees_the_same_visits_even_when_a_name_can_be_discarded(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_concat_inputs
+
+        for top in (False, True):
+            before, after = (_name_product(inner, top=top) for inner in (False, True))
+            for a, b in ((before, after), (after, before)):
+                with self.subTest(top=top, forward=a is before):
+                    problem = verifier.build_transformation_pair_problem(
+                        a, b, 10**18, 5000, observation_snapshot=before, structural_only=True)
+                    self.assertEqual(problem.proof_method, "logical_checked_concat_congruence")
+                    self.assertEqual(problem.observation_kind, "sequence")
+                    proved, inputs, kind, _ = verify_logical_concat_inputs(a, b, before, 10**18)
+                    self.assertTrue(proved)
+                    self.assertEqual(inputs, [])
+                    self.assertEqual(kind, "sequence")
+
+    def test_same_visits_need_matching_driver_order_payload_and_selector(self):
+        for mutation in ("nonunique", "join", "separator", "operands", "order", "limit", "top"):
+            unique = mutation != "nonunique"
+            before = _name_product(False, unique=unique)
+            after = _name_product(True, unique=unique, top=mutation == "top", mutation=mutation)
+            for a, b in ((before, after), (after, before)):
+                with self.subTest(mutation=mutation, forward=a is before):
+                    self.assertIsNone(verifier.build_transformation_pair_problem(
+                        a, b, 10**18, 5000, observation_snapshot=before, structural_only=True))
+
     def test_lookup_determines_a_name_across_scans_before_fanout(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 
