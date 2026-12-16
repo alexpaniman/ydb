@@ -4352,8 +4352,11 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs
         if term.kind not in {"column", "literal", "null", "parameter", "eq", "lt", "lte", "gt", "gte", "in",
                              "and", "or", "not", "exists", "if", "if_present", "bound"} and not (
             # Integral / and % return NULL on a bad divisor. They cannot raise.
-            term.kind in {"add", "sub", "mul", "div", "rem", "cast_integral", "widen_integral", "wrap_integral"}
+            term.kind in {"add", "sub", "mul", "div", "rem", "cast_integral", "widen_integral", "wrap_integral",
+                          "temporal_to_int", "decimal_to_int"}
             and term.result_type in INTEGER_TYPES
+        ) and not (
+            term.kind == "int_to_utc" and term.result_type in UTC_TYPES
         ) and not (
             term.kind == "text_call" and term.fingerprint in {
                 "ParseDate", "ParseTimestamp", *TOTAL_TEXT_PREDICATES, *TEXT_CONVERSIONS, *UNICODE_TEXT}

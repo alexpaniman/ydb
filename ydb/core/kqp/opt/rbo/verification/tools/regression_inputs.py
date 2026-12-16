@@ -954,6 +954,31 @@ def scalar_integer_cases():
                     yield ScalarCase(sql, required)
 
 
+def scalar_cast_read_cases():
+    """Compare computed scalar results on two positive, distinct primary keys."""
+    predicates = {
+        "d": ('CAST({} AS Uint16) = 7us', 'CAST({} AS Int64) < 401l',
+              'CAST({} AS Utf8) = "1970-01-02"u', 'COALESCE({}, Date("2000-01-01")) = Date("2001-01-01")',
+              'IF({} = Date("2001-01-01"), s.a > 0l, CAST(NULL AS Bool?))'),
+        "f": ('CAST({} AS Int32) = 7', 'CAST({} AS Int64) > 5l',
+              'COALESCE({}, ""u) = "yes"u', '{} IN ("maybe"u, "yes"u)',
+              'IF({} = "key"u, s.a > 0l, CAST(NULL AS Bool?))'),
+        "j": ('CAST({} AS Int64) = 7l', 'CAST({} AS Int8) < 0t',
+              'COALESCE({}, Decimal("0",12,2)) = Decimal("1.23",12,2)',
+              'IF({} > Decimal("1",12,2), s.a > 0l, CAST(NULL AS Bool?))'),
+        "x": ('CAST({} AS Date) = Date("1970-01-02")', 'CAST({} AS Date) IS NULL'),
+    }
+    for key in ("", "r.b = s.b AND "):
+        for suffix in ("", "_req"):
+            for name, tests in predicates.items():
+                scalar = f"(SELECT r.{name}{suffix} FROM `/Root/t1` AS r WHERE {key}r.a > 0l)"
+                for predicate in tests:
+                    for gate, required in (("s.a != 1l", True), ("s.a < 3l", False)):
+                        sql = ("PRAGMA YqlSelect = 'force';\n"
+                               f"SELECT s.a AS k FROM `/Root/t1` AS s WHERE ({predicate.format(scalar)}) AND {gate};")
+                        yield ScalarCase(sql, required)
+
+
 def scalar_choice_cases():
     """Force or bypass a scalar check with IF, CASE, COALESCE and nullable arithmetic."""
     for key in ("", "r.b=s.b AND "):
@@ -1048,6 +1073,7 @@ SCALAR_SUITES = {
     "scalar-branches": ("GeneratedBranch", scalar_branch_cases),
     "scalar-booleans": ("GeneratedBoolean", scalar_boolean_cases),
     "scalar-integers": ("GeneratedIntegerRead", scalar_integer_cases),
+    "scalar-cast-reads": ("GeneratedCastRead", scalar_cast_read_cases),
     "scalar-choices": ("GeneratedChoice", scalar_choice_cases),
     "global-pages": ("GeneratedPage", global_page_cases),
     "nullable-scalars": ("GeneratedNullable", nullable_scalar_cases),
@@ -1305,6 +1331,10 @@ def prepare(directory, suite="subqueries"):
         if suite == "scalar-booleans":
             return finish(["CREATE TABLE `/Root/t1` (a Int64 NOT NULL, b Int64 NOT NULL, c Bool NOT NULL, "
                            "d Bool, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
+        if suite == "scalar-cast-reads":
+            return finish(["CREATE TABLE `/Root/t1` (a Int64 NOT NULL, b Int64 NOT NULL, d Date, d_req Date NOT NULL, "
+                           "f Utf8, f_req Utf8 NOT NULL, j Decimal(12,2), j_req Decimal(12,2) NOT NULL, "
+                           "x Int64, x_req Int64 NOT NULL, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
         fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, e Int64"
         if suite == "scalar-types":
             for name, dtype in SCALAR_FIELDS.items():

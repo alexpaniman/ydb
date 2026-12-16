@@ -646,6 +646,31 @@ class GlobalScalarTests(unittest.TestCase):
                     self.assertEqual(self.solve(a, b, 10**18).status, expected)
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_typed_candidates_respect_cast_ranges_and_date_formatting(self):
+        def cast(kind, dst, name=None):
+            return Expr(kind, (col("s"),), result_type=dst, nullable=True, fingerprint=name)
+
+        for src, term, target, required in (
+            ("Date", cast("temporal_to_int", "Int64"), 20000, True),
+            ("Date", cast("temporal_to_int", "Int64"), 60000, False),
+            ("Int64", cast("int_to_utc", "Date"), 20000, True),
+            ("Decimal(3,2)", cast("decimal_to_int", "Int64"), 7, True),
+            ("Decimal(3,2)", cast("decimal_to_int", "Int64"), 17, False),
+            ("Utf8", cast("text_call", "Int32", "ParseInteger"), -42, True),
+            ("String", cast("text_call", "Uint32", "ParseInteger"), 42, True),
+            ("Date", cast("text_call", "Utf8", "FormatDate"), "2024-02-29", True),
+            ("Date", cast("text_call", "Utf8", "FormatDate"), "2023-02-29", False),
+        ):
+            target_expr = Expr("literal", result_type=term.result_type, nullable=False, value=target)
+            predicate = Expr("eq", (term, target_expr))
+            for expr, needed in ((predicate, required), (Expr("and", (predicate, Expr("not", (predicate,)))), False)):
+                with self.subTest(src=src, target=target, expr=expr):
+                    a, b = (self.checked_filter(q, src, expr) for q in pair())
+                    expected = "VERIFIED_BOUNDED" if needed else "UNKNOWN"
+                    self.assertEqual(self.solve(a, b, 2, explicit=True).status, expected)
+                    self.assertEqual(self.solve(a, b, 10**18).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_global_boolean_filter_can_bypass_the_only_checked_value(self):
         scalar = col("s")
         fallback = Expr("if_present", (scalar, Expr("bound", depth=0), TRUE), result_type="Bool", nullable=False)

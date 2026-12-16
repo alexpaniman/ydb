@@ -22,7 +22,7 @@ from .ir import (
 from .relation import (
     Evaluator, MismatchBranch, Relation, RelationFamily, combine_families, slice_can_avoid, successful_family_reachable,
 )
-from .scalar_decision import ReadConditions, ScalarDecision
+from .scalar_decision import ReadConditions, ScalarDecision, supports_decision
 from .types import INTEGER_TYPES, family
 
 if TYPE_CHECKING:
@@ -404,12 +404,10 @@ def read_conditions(predicate: Expr, field: Column, probe_columns: Mapping[str, 
                              for term, port in path):
         # Leave dead branches and unrecognized lambda handlers at the producer.
         return None
-    if field.type == "Bool" and gates != ():
-        return ScalarDecision(predicate, field, gates, tuple(path))
-    # Preserve the inexpensive checks for a simple integer comparison.
+    # Preserve the inexpensive checks for a simple comparison.
     # A conditional can also distinguish TRUE from a missing result.
-    if field.type in INTEGER_TYPES and path and gates != () and (
-            gates is None or any(term.kind == "if" and port == 0 for term, port in path)):
+    if path and gates != () and supports_decision(field.type) and (
+            field.type == "Bool" or gates is None or any(term.kind == "if" and port == 0 for term, port in path)):
         return ScalarDecision(predicate, field, gates, tuple(path))
     return gates
 

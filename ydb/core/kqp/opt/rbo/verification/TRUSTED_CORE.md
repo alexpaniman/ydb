@@ -3167,6 +3167,17 @@ that filter. If no candidate changes acceptance, this test establishes
 nothing. Tracing through a projection substitutes aliases simultaneously
 and expands at most one layer of total integer operations on simple inputs.
 
+The same [filter test](rbo_verifier/scalar_decision.py) accepts ordinary
+UTC dates and times, Decimal, String and Utf8. It tries a bounded number
+of present inputs per filter. A nearby literal can suggest a date in
+the legal storage range, a scaled integer inside the declared precision,
+or a concrete text spelling. For a comparison with a formatted date,
+parsing an ISO string only proposes a day. The original formatter and
+the complete comparison must still show that acceptance changes. The
+test never uses an arbitrary SMT rank as a string or introduces a free
+variable to pick a value. Out-of-range casts can produce NULL, which
+may leave both choices rejected by WHERE.
+
 An optimizer can filter a checked lookup before an inner join, as in
 `WHERE scalar BETWEEN 8 AND 23`. A group with two zeros fails the
 cardinality check even though its minimum would fail the filter.

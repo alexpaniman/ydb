@@ -6,11 +6,12 @@ miss a distinction. Only evaluation of the full predicate can establish it.
 """
 
 from dataclasses import dataclass
+from datetime import date
 
-from . import smt
+from . import decimal, smt
 from .ir import Column, Expr
 from .scalar import Value, _wrap_integer
-from .types import integer_bounds
+from .types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, UTC_TYPES, integer_bounds
 
 
 def _integer_target(path, field, row, scalar):
@@ -19,20 +20,22 @@ def _integer_target(path, field, row, scalar):
     The other operands must be independent of the checked field. Stay
     outside lambda bodies by taking only columns, literals or parameters.
     """
-    def operand(expr):
+    def operand(expr, *, allow_utc=False):
         if expr.kind not in {"literal", "parameter", "column"} or expr.column == field.name:
             return None
         value = scalar.evaluate(expr, row.values)
-        return value.value if integer_bounds(value.type) else None
+        if value.type in INTEGER_TYPES or allow_utc and value.type in UTC_TYPES:
+            return value.value
+        return None
 
     for i, (test, index) in enumerate(path):
         if test.kind not in {"eq", "lt", "lte", "gt", "gte", "in"} or len(test.args) < 2:
             continue
-        target = operand(test.args[1 if index == 0 else 0])
+        target = operand(test.args[1 if index == 0 else 0], allow_utc=True)
         if target is None:
             return None
         for step, port in reversed(path[:i]):
-            if step.kind in {"cast_integral", "wrap_integral", "widen_integral"}:
+            if step.kind in {"cast_integral", "wrap_integral", "widen_integral", "int_to_utc"}:
                 continue
             if step.kind not in {"add", "sub", "mul", "div"}:
                 break
@@ -53,6 +56,63 @@ def _integer_target(path, field, row, scalar):
     return None
 
 
+def _comparison_literal(path):
+    """Use one constant near the read. Do not copy expressions out of bindings."""
+    for test, index in path:
+        if test.kind in {"eq", "lt", "lte", "gt", "gte", "in"}:
+            return next((arg for i, arg in enumerate(test.args) if i != index and arg.kind == "literal"), None)
+    return None
+
+
+def supports_decision(dtype):
+    return (dtype == "Bool" or dtype in INTEGER_TYPES or dtype in UTC_TYPES
+            or dtype in STRING_TYPES or decimal.is_type(dtype))
+
+
+def _typed_candidates(dtype, path, scalar):
+    """Small sets of present values in the checked field's own domain."""
+    literal = _comparison_literal(path)
+    number = literal.value if literal and literal.result_type in INTEGER_TYPES else None
+    if dtype in STRING_TYPES:
+        # Text is an interned byte sequence. Arbitrary integer codes need
+        # not designate valid strings, especially for Utf8.
+        yield scalar.script.string_atom("")
+        if literal and literal.result_type in STRING_TYPES:
+            yield scalar.script.string_atom(literal.value)
+        if number is not None:
+            for value in (number, number + 1, number - 1):
+                yield scalar.script.string_atom(str(value))
+        yield scalar.script.string_atom("1")
+        return
+
+    yield smt.ZERO
+    if literal and literal.result_type == dtype:
+        yield scalar.evaluate(literal, {}).value
+    if dtype in UTC_TYPES:
+        _, end = DATE_TIME_BOUNDS[dtype]
+        # A proposed day for a text comparison is only a search hint.
+        # The filter still runs the original formatter on this day.
+        if dtype == "Date" and literal and literal.result_type in STRING_TYPES and len(literal.value) == 10:
+            try:
+                number = (date.fromisoformat(literal.value) - date(1970, 1, 1)).days
+            except ValueError:
+                pass
+        if number is not None and 0 <= number < end:
+            yield smt.int_value(number)
+        yield smt.ONE
+        yield smt.int_value(end - 1)
+        return
+
+    spec = decimal.parse_type(dtype)
+    assert spec is not None
+    limit = 10**spec.precision
+    unit = 10**spec.scale
+    if number is not None and abs(number * unit) < limit:
+        yield smt.int_value(number * unit)
+    yield smt.int_value(-min(unit, limit - 1))
+    yield smt.int_value(limit - 1)
+
+
 @dataclass(frozen=True)
 class ScalarDecision:
     predicate: Expr
@@ -70,15 +130,19 @@ class ScalarDecision:
         if self.field.type == "Bool":
             return smt.not_(smt.eq(accepted(smt.TRUE), accepted(smt.FALSE)))
 
-        low, high = integer_bounds(self.field.type)
-        target = _integer_target(self.path, self.field, row, scalar)
         # No fresh free variable. Under a negated error obligation a
         # free witness could be chosen to avoid a necessary read.
-        candidates = (smt.ONE, target, smt.int_value(low), smt.int_value(high - 1))
-        baseline = accepted(smt.ZERO)
+        if self.field.type in INTEGER_TYPES:
+            low, high = integer_bounds(self.field.type)
+            target = _integer_target(self.path, self.field, row, scalar)
+            candidates = (smt.ZERO, smt.ONE, target, smt.int_value(low), smt.int_value(high - 1))
+        else:
+            candidates = _typed_candidates(self.field.type, self.path, scalar)
+        unique = iter(dict.fromkeys(candidates))
+        baseline = accepted(next(unique))
         changes = []
-        for value in dict.fromkeys(candidates):
-            if value is None or value == smt.ZERO:
+        for value in unique:
+            if value is None:
                 continue
             different = smt.not_(smt.eq(accepted(value), baseline))
             if different == smt.TRUE:
