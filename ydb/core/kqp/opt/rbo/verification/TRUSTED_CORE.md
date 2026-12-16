@@ -3356,6 +3356,50 @@ neighboring COUNT can prevent the same normalization on the other side.
 If the normalized signatures differ, the verifier can also compare the
 original grouping layers. Each attempt must match the complete result.
 
+#### Several scalars in one result row
+
+The [returned scalar proof](rbo_verifier/returned_scalars.py) compares a
+projection of scalar calls with a chain of COUNT/MIN lookups. Each call
+and each check must reach a visible column through direct copies. A
+global aggregate contributes one row under a cross join. A left join
+must cover the complete grouping key with exact comparisons. It then
+contributes one match or one padded row per probe. A terminal page
+could discard the only failing match, so check the original limits
+before stripping a common sort.
+
+On success, compare all ordinary output fields together with each scalar.
+Equal projections alone can lose correlations. For example, swapping
+two values between customers can preserve the bag of values. Require
+the ordinary fields in the original result to include either every
+correlation parameter or a complete unique key of the probe scan.
+Nullable keys with NULLs distinct do not establish uniqueness here.
+On each fixed database, the ordinary tuple now determines the original
+scalar result. Each projected equality fixes its value for every copy of
+that tuple on the other side. This proves the joint bag with multiplicity.
+
+To isolate a call, remove only other cardinality-preserving attachments
+and direct copies of their outputs. Track those missing fields through
+each operator. A DISTINCT domain may ignore a removed column but cannot
+use it as a key. Reject dependencies on a removed lookup and validate
+each new plan. The single-lookup proofs compare successful results and
+the existence of a cardinality failure at the full requested bound.
+
+The explicit evaluator separately tests every original join for an
+unavoidable failing count. Each joined probe must survive to the visible
+result. If any count failure is mandatory, the entire result fails,
+even if another check can be skipped. Otherwise retain all possible
+producer failures as exclusions.
+
+For a reduced proof require a deletion argument for **every** lookup.
+An exclusion has one failing producer and no mandatory failure.
+Keep two derivations from that producer. Deletion can only shrink
+the probe bag and the matching counts, so it cannot make a different
+check mandatory. The largest individual support bound suffices.
+Recheck the complete set of guard sites and their sides before using
+the reduction. The [tests](native_adapter/tests/test_returned_scalars.py)
+cover a hidden key, changed matches, swapped outputs, an unused failure
+beside a mandatory one, and count overflow.
+
 #### Matching visits after scalar inlining
 
 The [global scalar proof](rbo_verifier/global_scalar.py) can compare

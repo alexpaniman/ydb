@@ -711,6 +711,14 @@ and `c`. They form one group. For the ungrouped lookups in 67 and 69,
 two identical values still count twice. Those lookups need the stronger
 `--max-key-rows /Root/t2:b=1` condition.
 
+For a SELECT list with several scalar subqueries, `logical_returned_scalars`
+checks each scalar together with the output fields that determine its
+value. The [proof](../TRUSTED_CORE.md#several-scalars-in-one-result-row)
+requires every check to reach the result. A failure at any required
+lookup fails the entire result. When a producer might check an unused
+group, look for `guard_example.failed_guards`. The [generated examples](../BENCHMARK_COVERAGE.md#several-scalar-lookups-in-a-select-list)
+include cases where decorrelation changes which groups are computed.
+
 For logical pairs at two rows or more, `guard_example` can show an input on
 which a scalar cardinality check can fail. The search first tries at most
 two rows across all tables together. If those do not suffice, the

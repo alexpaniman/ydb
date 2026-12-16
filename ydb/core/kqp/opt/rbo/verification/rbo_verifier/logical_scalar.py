@@ -622,8 +622,22 @@ def demanded_error(
     """
     relevant = [(i, b) for i, b in enumerate(exclusions)
                 if b.scalar_guard_side == side and b.logical_guard_node is not None]
-    if len(relevant) != 1 or evaluator.snapshot.plan.subplans:
+    if not relevant or evaluator.snapshot.plan.subplans:
         return result
+    if len(relevant) > 1:
+        if not complete_output or page is not None or global_page is not None:
+            return result
+        from .returned_scalars import required_failures
+        demanded = required_failures(evaluator, side, {g.logical_guard_node: g for _, g in relevant})
+        if demanded is None:
+            return result
+        # A mandatory error already determines the complete result.
+        # Otherwise retain every possible failure at an unused producer.
+        for index, guard in relevant:
+            exclusions[index] = replace(
+                guard, predicate=smt.and_(guard.predicate, smt.not_(demanded)), logical_guard_node=None,
+                matched_guard_node=guard.logical_guard_node, domain_reason="an unprobed scalar group may fail cardinality")
+        return RelationFamily(tuple(replace(o, error=smt.or_(o.error, demanded)) for o in result.outcomes))
     index, guard = relevant[0]
     safe = _can_avoid_failure(evaluator, evaluator.nodes[guard.logical_guard_node], side,
                               complete_output, page, global_page)

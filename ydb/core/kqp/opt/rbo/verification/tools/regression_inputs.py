@@ -797,6 +797,7 @@ class ScalarCase:
     required: bool
     null_safe_key: str | None = None
     sample_value: int | None = None
+    required_after_decorrelation: bool | None = None
 
 
 def global_page_cases():
@@ -979,6 +980,21 @@ def scalar_cast_read_cases():
                         yield ScalarCase(sql, required)
 
 
+def returned_scalar_cases():
+    """Two sibling scalar projections, optionally repeating the first one."""
+    for first_key, second_key in (("", ""), ("r.b=s.b AND ",) * 2, ("", "r.b=s.b AND "), ("r.b=s.b AND ", "")):
+        for field in ("x", "y"):
+            first = f"(SELECT r.{field} FROM `/Root/t1` AS r WHERE {first_key}r.a > 0l)"
+            second = f"(SELECT r.b FROM `/Root/t1` AS r WHERE {second_key}r.a < 0l)"
+            for gate in ("", " WHERE s.a < 1l"):
+                # Only a global positive lookup can fail without a probe.
+                required = bool(first_key) or not gate
+                for extra in ("", f", {first} AS h"):
+                    sql = ("PRAGMA YqlSelect = 'force';\n"
+                           f"SELECT s.a, {first} AS f, {second} AS g{extra} FROM `/Root/t1` AS s{gate};")
+                    yield ScalarCase(sql, required, required_after_decorrelation=not gate)
+
+
 def scalar_choice_cases():
     """Force or bypass a scalar check with IF, CASE, COALESCE and nullable arithmetic."""
     for key in ("", "r.b=s.b AND "):
@@ -1074,6 +1090,7 @@ SCALAR_SUITES = {
     "scalar-booleans": ("GeneratedBoolean", scalar_boolean_cases),
     "scalar-integers": ("GeneratedIntegerRead", scalar_integer_cases),
     "scalar-cast-reads": ("GeneratedCastRead", scalar_cast_read_cases),
+    "returned-scalars": ("GeneratedReturned", returned_scalar_cases),
     "scalar-choices": ("GeneratedChoice", scalar_choice_cases),
     "global-pages": ("GeneratedPage", global_page_cases),
     "nullable-scalars": ("GeneratedNullable", nullable_scalar_cases),
@@ -1328,6 +1345,9 @@ def prepare(directory, suite="subqueries"):
             return finish(global_scalar_schema())
         if suite in ("keyed-gates", "scalar-branches", "scalar-choices", "scalar-integers"):
             return finish([f"CREATE TABLE `/Root/t1` ({keyed_fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
+        if suite == "returned-scalars":
+            return finish(["CREATE TABLE `/Root/t1` (a Int64 NOT NULL, b Int64 NOT NULL, x Int64, "
+                           "y Int64 NOT NULL, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
         if suite == "scalar-booleans":
             return finish(["CREATE TABLE `/Root/t1` (a Int64 NOT NULL, b Int64 NOT NULL, c Bool NOT NULL, "
                            "d Bool, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
