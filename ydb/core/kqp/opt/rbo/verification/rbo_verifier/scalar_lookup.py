@@ -62,10 +62,11 @@ def _grouped_dependencies(snapshot, group, table, names):
     return tuple(FunctionalDependency(table.name, names, c) for c in lookup.group_columns or () if c not in names)
 
 
-def propose_guard_limits(before, after, bound):
+def propose_guard_limits(snapshots, bound):
     """Try constraints on grouped values before restricting raw row counts.
 
-    Every suggestion covers the complete pair and needs a fresh proof.
+    Collect restrictions across all supplied plans. Every suggestion
+    still needs a fresh proof on the complete comparison.
     """
     limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
     caps = dict(limits.caps)
@@ -73,7 +74,7 @@ def propose_guard_limits(before, after, bound):
     dependencies = set(limits.dependencies)
     grouped = set()
     by_value = set()
-    for snapshot in (before, after):
+    for snapshot in snapshots:
         nodes = snapshot.plan.node_map()
         tables = snapshot.table_map()
         for node in snapshot.plan.nodes:

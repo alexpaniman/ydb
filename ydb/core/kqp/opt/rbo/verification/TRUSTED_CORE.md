@@ -3763,7 +3763,7 @@ A full sort in a lookup with at most one row has no effect on the
 returned scalar. A checked COUNT in the captured plan can use a bound
 on its own grouping input to discharge its cardinality check.
 
-For a positive limit on the **outer result**, the
+For a limit on the **outer result**, the
 [singleton lookup proof](rbo_verifier/subquery_congruence.py) starts with
 a scan and total row-wise operations. A single-valued lookup preserves
 one occurrence per probe before the scalar filter or projection. That
@@ -3775,6 +3775,15 @@ Each task can retain the qualifying occurrences needed by the global
 slice and fill its remaining prefix arbitrarily. No task needs more
 than the global count plus offset. This proof never assumes a
 multiple-row lookup succeeds because a limit might hide the error.
+At zero rows the same argument applies only when the lookup is total.
+There is no first-fetch guarantee. The CLI flags later MiniKQL iterator
+failures as a separate execution risk.
+
+On an unresolved physical check, the [endpoint diagnostic](rbo_verifier/endpoint_probe.py)
+can use the folded grouping keys to suggest functional dependencies or
+per-key row caps. It retains the user's other bounds and runs the
+structural proof again on every original routed result slot. A failure
+in any slot prevents reporting the restricted proof.
 
 An ordered LIMIT 1 with a literal offset also supplies at most one row.
 To share it across equal parameter tuples, the scalar can copy an

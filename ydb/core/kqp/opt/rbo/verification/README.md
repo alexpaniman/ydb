@@ -134,8 +134,13 @@ and the last logical plan as the second input.
 
 For scalar subqueries, the [native endpoint](TRUSTED_CORE.md#scalar-timing-and-complete-results)
 can show when a join must read a checked value even on an empty probe.
-The proof ends at the captured plan. Later MiniKQL execution can still
-fail, as in the [LIMIT 0 iterator failures](FINDINGS.md#a-single-empty-column-table-reproduces-the-limit-0-execution-errors).
+The proof ends at the captured plan. For a literal zero limit, native
+verdicts include a `LIMIT_ZERO_ITERATOR` entry in `runtime_warnings`.
+It identifies the result slot and affected sides. Later MiniKQL execution
+can still hit the [LIMIT 0 iterator failures](FINDINGS.md#a-single-empty-column-table-reproduces-the-limit-0-execution-errors).
+If a lookup might return several rows, check
+`restricted_proofs.scalar_lookups.replay_bounds` for a tested restriction.
+The original verdict stays open.
 
 When a logical pair outgrows the explicit row model, the verifier can
 still look for a witness on up to two rows per table. It also tries the

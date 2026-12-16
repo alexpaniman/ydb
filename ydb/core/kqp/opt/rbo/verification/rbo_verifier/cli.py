@@ -17,8 +17,8 @@ from typing import Sequence
 
 from .analysis import source_table_sets
 from .ir import (
-    Aggregate, Join, NativeContextBoundary, NativeWindowProgram, Project, ResultObservation, ScalarSubplan, SnapshotError,
-    Snapshot, load_snapshot, parse_snapshot, query_parameters,
+    Aggregate, Join, Limit, NativeContextBoundary, NativeWindowProgram, Project, ResultObservation, ScalarSubplan,
+    Scan, Snapshot, SnapshotError, Sort, load_snapshot, parse_snapshot, query_parameters,
 )
 from .bounds import bound_json, resolve_table_bounds, table_rows
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
@@ -351,7 +351,7 @@ def _chain_proof(options, original, load, direct):
     matched_choices = False
     observation = "bag_and_sequence"
     local_fields = {"status", "proof_method", "observation_kind", "observation_source",
-                    "native_structure_sha256", "solver_row_bound"}
+                    "native_structure_sha256", "solver_row_bound", "runtime_warnings"}
     restrictions = {"table_row_bounds", "integer_ranges", "max_text_bytes", "key_row_bounds",
                     "max_decimal_abs_sum", "functional_dependencies"}
 
@@ -413,6 +413,9 @@ def _chain_proof(options, original, load, direct):
         return stopped(len(steps), "UNKNOWN", "chain does not cover the original observation")
     if matched_choices:
         domain.update(outcome_equality_metadata(domain.pop("semantic_mode")))
+    # A runtime warning describes the compared plans, never a proof premise.
+    if "runtime_warnings" in original:
+        domain["runtime_warnings"] = original["runtime_warnings"]
     return 0, {**domain, "status": "VERIFIED_BOUNDED", "proof_method": "native_pair_chain",
                "observation_kind": observation, "native_structure_sha256": hashes, "proof_chain": steps}
 
@@ -714,6 +717,34 @@ def _lookup_witness(problem, solver, sample, bound, timeout_ms):
     return verdict
 
 
+def _runtime_warnings(pairs):
+    """Report execution hazards beyond the captured plans without changing the theorem."""
+    def zero_limit(snapshot):
+        if not isinstance(snapshot, Snapshot):
+            return False
+        for node in snapshot.plan.nodes:
+            if isinstance(node, Limit):
+                count = node.count
+            elif isinstance(node, Sort):
+                count = node.limit
+            elif isinstance(node, Scan):
+                count = node.pushed_limit
+            else:
+                continue
+            if count is not None and count.kind == "literal" and count.value == 0:
+                return True
+        return False
+
+    for ordinal, pair in enumerate(pairs):
+        sides = [side for side, plan in zip(("before", "after"), pair) if zero_limit(plan)]
+        if sides:
+            yield {
+                "code": "LIMIT_ZERO_ITERATOR", "result_ordinal": ordinal, "sides": sides,
+                "reason": "LIMIT 0 can trigger a MiniKQL WideFetch or NarrowMap failure after plan capture. "
+                          "The verdict covers only the captured plan semantics.",
+            }
+
+
 def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None,
            native_context_prover=None, check_link=None, native_function_example=None):
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
@@ -722,6 +753,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
     restricted = (options.table_rows or options.integer_range or options.determines or options.max_text_bytes
                   or options.max_key_rows or options.max_decimal_abs_sum)
     observation_metadata: dict[str, object] = {}
+    native = native_loader is not None or native_capture_loader is not None
     pair_diagnostics = False
     solver_ms = options.timeout_ms
     started = time.monotonic()
@@ -766,6 +798,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                     before = before.snapshot if isinstance(before, NativeContextBoundary) else before
                     after = after.snapshot if isinstance(after, NativeContextBoundary) else after
                 pairs = ((before, after),)
+            if native and (warnings := list(_runtime_warnings(pairs))):
+                observation_metadata["runtime_warnings"] = warnings
             if restricted:
                 try:
                     bound = resolve_table_bounds(bound, options.table_rows, _union_catalog(pairs),
@@ -794,8 +828,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             elif builder in (build_problem, build_bundle_problem) and observer is None and options.emit_smt is None:
                 observation_options["use_physical_congruence"] = True
             lookup_probe = None
-            if (observation_options.get("use_physical_congruence") and solver_ms >= 1000
-                    and (native_loader is not None or native_capture_loader is not None)):
+            if native and observation_options.get("use_physical_congruence") and solver_ms >= 1000:
                 from .physical_scalar import lookup_source_bound
                 sample = lookup_source_bound(pairs, bound)
                 if sample is not None:
@@ -877,8 +910,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 except VerificationError as error:
                     if not isinstance(error.__cause__, (RowConstructionLimit, DecimalAccumulatorLimit)):
                         raise
-                    if ((native_loader is not None or native_capture_loader is not None)
-                            and observation_options.get("use_physical_congruence")):
+                    if native and observation_options.get("use_physical_congruence"):
                         from . import endpoint_probe
                         try:
                             report = endpoint_probe.explain(pairs, bound)
@@ -1110,21 +1142,28 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         return 2, _scoped({"status": "SOLVER_ERROR", "reason": str(error)}, comparison_scope, observation_metadata if restricted else None)
 
     verdict = _scoped(result.to_json(), comparison_scope, observation_metadata)
-    if pair_diagnostics and not boundaries and result.status == "UNKNOWN":
-        # A row-model mismatch can leave the full result open while
-        # structural reasoning still proves a joint subset of fields.
+    lookup_diagnostic = (native and observation_options.get("use_physical_congruence")
+                         and any(site.scalar_guard_side == "after" for site in problem.soundness_exclusions))
+    if result.status == "UNKNOWN" and (lookup_diagnostic or (pair_diagnostics and not boundaries)):
+        # Structural reasoning can still prove a restricted input domain
+        # or a joint subset of fields after an inconclusive row check.
         remaining = options.construction_timeout_ms
         if remaining is not None:
             remaining = max(1, remaining - int(1000 * (time.monotonic() - started)))
         try:
             with _construction_deadline(remaining):
-                observation = observation_options["observation_snapshot"]
-                _explain_projection(verdict, inputs, observation, bound)
-                if problem.can_check_disjointness:
-                    from .average_limits import double_group_proof
-                    proofs = double_group_proof(*inputs, observation, bound, solver_ms, options.solver)
-                    if proofs:
-                        verdict["restricted_proofs"] = proofs
+                if lookup_diagnostic:
+                    from . import endpoint_probe
+                    if proof := endpoint_probe.restricted_lookup_proof(pairs, bound):
+                        verdict["restricted_proofs"] = {"scalar_lookups": proof}
+                else:
+                    observation = observation_options["observation_snapshot"]
+                    _explain_projection(verdict, inputs, observation, bound)
+                    if problem.can_check_disjointness:
+                        from .average_limits import double_group_proof
+                        proofs = double_group_proof(*inputs, observation, bound, solver_ms, options.solver)
+                        if proofs:
+                            verdict["restricted_proofs"] = proofs
         except (ValueError, SolverError, _ConstructionDeadlineUnavailable, _ConstructionTimeout, MemoryError):
             pass  # Optional restrictions cannot replace the original solver verdict.
     if observer is not None:
