@@ -3331,27 +3331,44 @@ of nullable keys and compare small plans with the SMT row evaluator.
 
 The [product proof](rbo_verifier/product_reduction.py) compares a filter
 on a left-deep cross product with filtered inner joins over the same
-scans. It compares the input bags with every column of the leftmost
-scan, even if the query only averages a right-hand value. Ordinarily
-the proof also retains every right-hand column. For a single unchanged
-aggregate it can omit unused lookup fields as described below.
+scans. A visit selects one occurrence from the leftmost scan and one
+from each later scan that exposes no complete stored key. These scans
+must agree in position and columns. For example, in TPC-DS Q17 a store
+sale can join several catalog purchases of the same item. Each pair of
+occurrences is a separate visit. The remaining scans are lookups.
 
-Fix a driving tuple that occurs `d` times. Each occurrence sees the same
-right inputs and predicates. On the inner side each probe covers a
-complete non-null integer key with identical types. The tuple therefore
-contributes either zero rows or `d` copies of one row. Because the bag
-proof retains the driving tuple, no other tuple can supply these copies.
-The product must make the same contribution per occurrence, including
-which payload survives. Predicates must be total wherever they can move.
+**Multiplicity.** Fix a tuple of driving values. If a sale occurs `d`
+times and a matching purchase occurs `r` times, there are `d × r`
+visits with those values. Each sees the same predicates and lookup
+inputs. Every lookup in the inner tree covers a complete non-null
+integer key with identical types, so at most one row survives per
+visit. The bag proof retains all driving columns. No other tuple can
+supply these copies. Hence the product must contribute the same row
+or the same absence per visit. Predicates must be total wherever they
+can move.
 
-The [reference join](rbo_verifier/join.py) visits the left input first.
-The compact lookup uses the right key even when both sides are unique.
-The delayed product planner can swap its first two scans, so the proof
-requires direct equalities on the first right key in the top-level
-filter. All right scans have exactly one declared key. Reordering later
-factors inside a visit cannot move the sole surviving row across visits.
-The [tests](ut/test_product_reduction.py) check present-row sequences
-with Z3 and exhibit opposite orders when a nullable key permits a swap.
+**Order.** The [reference join](rbo_verifier/join.py) visits the left
+input first. Two optimizations can change that order.
+
+* The delayed product planner can swap the first pair and promote
+  unique lookups. Require direct equalities in the top-level filter
+  on the first right key and on every lookup preceding a repeating
+  scan. This fixes at most one surviving prefix before each new
+  driving occurrence. Repeating scans cannot be promoted. A later
+  lookup can move ahead of them only when its key is already fixed.
+* The compact inner join prefers the right key when both sides are
+  unique. At the first repeating input it could instead probe the
+  left side. Reject a join covering the leftmost scan's key, since
+  every propagated prefix key includes that key. The first repeating
+  join clears uniqueness, ruling out subsequent reversals.
+
+Thus both trees enumerate surviving visits in the same order. The
+[tests](ut/test_product_reduction.py) compare live sequences with Z3
+and exhibit opposite orders after a seed swap or left lookup.
+
+Decimal AVG requires a separate count check on each group. Even with
+the same visits, two scans of 2³² rows can supply 2⁶⁴ contributions.
+Reject the proof unless each joined group fits the Uint64 counter.
 
 The joins are private and every consumer reaches a complete logical
 group through projections alone. This prevents a second join from
@@ -3367,8 +3384,8 @@ sample deviations in both join ports. When the enclosing operators
 change, require exactly one aggregate in each plan. Follow direct
 column aliases back to the product. Require identical grouping keys
 and traits, including the resolved argument of every trait. Every scan
-must belong to the product. The driving scan must match in full. Right
-scans may prune fields, but each must retain its complete unique key.
+must belong to the product. Each driving scan must match in full.
+Lookup scans may prune fields while retaining their complete unique key.
 The bag proof compares all driving columns, grouping keys and arguments
 together with their types, and checks all joins and filters. A lookup
 payload omitted from this tuple cannot reach another consumer.

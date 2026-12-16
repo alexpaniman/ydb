@@ -1610,23 +1610,21 @@ The `--explicit-rows` check reports the original limitation directly.
 | `key_rows` | Limit repetitions of a join key with `--max-key-rows`. |
 | `integer_ranges` | Limit the number of groups with the listed `--integer-range` options. |
 
-For example, the first command below reports four alternatives for the
-TPC-DS Q25 filter pushdown. The second verifies the limit on catalog
-sales per customer and item. Each table may still have 10¹⁸ rows.
-
-```bash
-pair="$corpus/cases/tpcds-q25-r0-s0-push-filters-before-inlining"
-plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
-python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000
-python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000 \
-  --max-key-rows /Root/test/ds/catalog_sales:cs_bill_customer_sk,cs_item_sk=10000001000
-```
-
-The first command exits with code 2 because the original bound remains
-open. For the Q54 scalar inlining and whole logical comparisons, repeat
+For the Q54 scalar inlining and whole logical comparisons, repeat
 the reported `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq`
 along with whichever bounds you choose. This assumes one month sequence
 for each year and month. Preserve any original input restrictions too.
+For example, the following command verifies the Q54 scalar rewrite
+with at most 10,000,001,000 store sales per customer. It leaves the
+overall limit on each table at 10¹⁸.
+
+```bash
+pair="$corpus/cases/tpcds-q54-r0-s0-inline-scalar-subplans"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
+python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000 \
+  --determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq \
+  --max-key-rows /Root/test/ds/store_sales:ss_customer_sk=10000001000
+```
 
 In Q77 a cross join repeats each subtotal once per group on the other
 side. Limiting both `catalog_sales.cs_call_center_sk` and
@@ -1669,9 +1667,9 @@ can multiply the subtotal by the number of matches.
 
 ### Diagnosing aggregates in a logical rewrite
 
-When an unrestricted `verify` run leaves a logical rewrite open, try a
-conditional check on the same pair. The following example uses the Q17
+The following diagnostics isolate arithmetic assumptions using the Q17
 filter pushdown from the [stage corpus](../BENCHMARK_COVERAGE.md).
+Ordinary `verify` proves this pair by matching visits directly.
 
 ```bash
 pair="$corpus/cases/tpcds-q17-r0-s0-push-filters-before-inlining"
@@ -1787,8 +1785,8 @@ python3 -m native_adapter verify-reduction-schedules "$sales/before.json" "$sale
 ```
 
 The report lists each pair of matched aggregates in `matched_reductions`.
-Q25 needs the scheduling premise because its sums consume a join. For a
-single unchanged scan, ordinary `verify` can match visits directly through
+For Q25, ordinary `verify` establishes this premise by matching the
+joined rows. For a single unchanged scan it can match visits through
 filters and ordered projections. A `logical_scan_reduction` proof covers
 every possible result, including overflow. Decimal AVG also requires
 that each group's count fits Uint64.
@@ -1804,7 +1802,7 @@ The proof covers every allowed logical result. It leaves physical
 partitioning and shuffle changes to the endpoint check.
 
 `logical_product_reduction` covers filter pushdown from a cross product
-to unique inner joins. In TPC-DS Q7 the sales scan drives both plans.
+to inner joins. In TPC-DS Q7 the sales scan drives both plans.
 Each sale can survive at most once, even if several sales have identical
 values. The verifier [checks the surviving rows and their order](../TRUSTED_CORE.md#filtered-products-feeding-logical-aggregates)
 before matching the inputs of the averages. No stable rounding assumption
@@ -1829,8 +1827,9 @@ Both the ordinary `verify` command and the schedule check can report
 `schedule_independent_projection`. Its positions refer to the original
 output. They share the original input limits, even when the report
 includes a separate proof with stricter limits. For example, the Q25
-report at 10¹⁸ proves the two item columns and two store columns
-together. The three monetary totals remain open.
+schedule check at 10¹⁸ isolates the two item columns and two store
+columns. Ordinary `verify` also proves the three monetary totals by
+matching the visits of every store sale and catalog purchase.
 
 For ClickBench Q10 the optimizer separates the distinct count from
 the other aggregates. Check the expansion with the original sort and limit.
@@ -1847,24 +1846,22 @@ distinct user count together under `ORDER BY c DESC LIMIT 10`. Only
 `AVG(ResolutionWidth)` remains open. The smaller bounds in
 `restricted_proofs` apply to the **full** result.
 
-For Q17, run the ordinary check on the same pair.
+For Q17, run the ordinary check on the captured filter pushdown.
 
 ```bash
+pair="$corpus/cases/tpcds-q17-r0-s0-push-filters-before-inlining"
 python3 -m native_adapter verify "$pair/before.json" "$pair/after.json" \
   --observation "$pair/observation.json" --rows 2 --solver "$z3"
 ```
 
-The full comparison returns `UNKNOWN` with exit code 2.
-Read `schedule_independent_projection` for the unconditional part.
-It proves that the item ID, description, state and three counts agree
-together, including which groups reach the output. The zero-based
-positions are `[0, 1, 2, 3, 7, 11]`. This claim holds at both two and
-10¹⁸ rows per table without the matching-schedule premise.
-The [projection check](../TRUSTED_CORE.md#outputs-independent-of-rounding)
-keeps those counts even when the join could supply 2⁶⁴ contributors to
-an average. The nine averages, sample deviations and
-coefficients of variation still need it. Always check the top-level
-verdict for the complete result.
+The full comparison returns `VERIFIED_BOUNDED` at both two and 10¹⁸
+rows per table. The `logical_product_reduction` proof covers all
+15 columns, including averages and sample deviations. Each sale can
+match multiple catalog purchases. Either logical plan can reproduce
+the other plan's rounding choices. Independent executions can still
+round differently. The separate `verify-reduction-schedules` diagnostic
+isolates the six fields independent of these choices at positions
+`[0, 1, 2, 3, 7, 11]`.
 
 TPC-DS Q85 orders by `reason` and then by three averages. Even at 10¹⁸
 rows per table the verifier proves position `[0]`, including the exact
@@ -1939,42 +1936,11 @@ Both bounds then prove, even if the group contains duplicates.
 
 ### Understanding an AVG rounding example
 
-The ordinary `verify` command can explain why a proof depends on how
-integral AVG combines partial sums. Try the Q17 rewrite above with a
-two-row cap per table. The expected exit code is 2 for `UNKNOWN`.
-
-```bash
-pair="$corpus/cases/tpcds-q17-r0-s0-push-filters-before-inlining"
-plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
-python3 -m native_adapter verify "${plans[@]}" --rows 2 --solver "$z3"
-```
-
-Check `restricted_proofs` for a sufficient condition. At two rows the
-Q17 rewrite proves if each catalog sales item and billing customer pair
-appears at most once. Repeating the check with the reported limit returns
-`VERIFIED_BOUNDED`.
-
-```bash
-python3 -m native_adapter verify "${plans[@]}" --rows 2 --solver "$z3" \
-  --max-key-rows=/Root/test/ds/catalog_sales:cs_bill_customer_sk,cs_item_sk=1
-```
-
-At 10¹⁸ rows the proof needs two more limits. Each description and item
-ID pair selects at most one item row, and each item key selects at most
-two store sales. The following command checks all three limits together.
-
-```bash
-python3 -m native_adapter verify "${plans[@]}" --rows 1000000000000000000 --solver "$z3" \
-  --max-key-rows=/Root/test/ds/catalog_sales:cs_bill_customer_sk,cs_item_sk=1 \
-  --max-key-rows=/Root/test/ds/item:i_item_desc,i_item_id=1 \
-  --max-key-rows=/Root/test/ds/store_sales:ss_item_sk=2
-```
-
-These are additional assumptions. Check whether they hold for the
-intended workload before using the result. The original comparison stays
-`UNKNOWN`. For other pairs, `integer_ranges` may limit both the values
-of an AVG argument and the rows of a contributing table. Replay the
-[complete set of arguments](#replaying-a-restricted-proof) in one entry.
+An integral AVG can depend on how partial sums combine. The Q17
+filter pushdown [preserves the possible outcomes](#comparing-possible-rounded-results)
+even when the answer can round in two ways. For a pair that remains
+open, check the `rounding_example` field of the ordinary `verify`
+report when present.
 
 In `rounding_example`, `witness` contains a small database and `group`
 identifies an aggregate in the before plan. The `counts` array lists each
@@ -2034,9 +2000,11 @@ use the full verification path.
 
 Restrict all three quantities to 1 through 100. At two rows per table
 the sums for AVG are exact. The sample deviation can still depend on
-the order of four joined rows. Use the same `plans` as above.
+the order of four joined rows. Use the captured filter pushdown.
 
 ```bash
+pair="$corpus/cases/tpcds-q17-r0-s0-push-filters-before-inlining"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
 quantities=(--integer-range=/Root/test/ds/store_sales.ss_quantity=1..100
             --integer-range=/Root/test/ds/store_returns.sr_return_quantity=1..100
             --integer-range=/Root/test/ds/catalog_sales.cs_quantity=1..100)
@@ -2044,10 +2012,9 @@ python3 -m native_adapter verify "${plans[@]}" --rows 2 --solver "$z3" "${quanti
 python3 -m native_adapter verify-group-bound "${plans[@]}" --rows 2 --max-group-rows 3 "${quantities[@]}"
 ```
 
-The first command returns `UNKNOWN`. Look for `stddev_samp` in
-`rounding_example.group.function`. The two entries in `reductions`
-give the visits in `values` and the deviation in `result` and
-`result_hex`. With two copies each of 7 and 9, visiting the sevens
+The first command returns `VERIFIED_BOUNDED` by matching visits.
+The arithmetic itself can still give two answers.
+With two copies each of 7 and 9, visiting the sevens
 first gives 1.1547005383792515. Visiting the nines first gives
 1.1547005383792517. These are arithmetic possibilities on one group.
 The example does not assign either order to a plan.
