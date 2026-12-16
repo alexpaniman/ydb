@@ -1313,11 +1313,48 @@ a page gave 384 counterexamples across both stages, both directions
 and ordinary and explicit evaluation. SQLite reproduced the differing
 rows in all 384 cases without encountering a multirow lookup.
 
+### Scalar comparisons inside conditional expressions
+
+The separate `scalar-choices` suite has 96 queries. It covers IF, CASE,
+COALESCE and nullable arithmetic with global and correlated lookups,
+with and without an ordered page. For example, take primary key `a`
+and required column `b`.
+
+```sql
+SELECT s.a AS k FROM `/Root/t1` AS s
+WHERE IF(s.a > 1l, s.a > (SELECT r.e FROM `/Root/t1` AS r
+                           WHERE r.b = s.b AND r.a > 0l), s.b = 2l);
+```
+
+If a lookup matches two positive keys, at least one key exceeds 1.
+That row must select the comparison and read the failing lookup.
+Changing the threshold to 2 lets keys 1 and 2 bypass it together.
+The [read test](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+requires both branch selection and operand presence on the same row.
+
+At `f062cd7ecff` all 192 comparisons with Initial were inconclusive.
+At each of `Inline scalar subplans` and `Inline duplicated definitions`,
+48 now prove and 48 remain open at 2, 3, 4 and 10¹⁸ rows per table.
+Each open report includes a sample input. These comparisons are
+outside the frozen benchmarks.
+
+Explicit two-row SMT agreed in both directions. Removing lookup inputs
+on the checked side gave 192 error witnesses and 192 inconclusive
+results where a branch or NULL could hide the error. Negating the final
+predicate on captures without a page gave 384 counterexamples across
+both stages, both directions and ordinary and explicit evaluation.
+SQLite reproduced all 384 row differences with single-row or empty
+lookups. A separate SQLite check varied the scalar between the two
+Int64 extremes on 2,519,040 small input and query combinations. It
+found examples where no failing probe changed its predicate for
+exactly the 48 open queries. This check tests predicate sensitivity.
+It makes no assumption about when YDB raises a cardinality error.
+
 ### Replaying the scalar suites
 
 From the repository root with `RBO_Z3` set, choose `nullable-scalars`,
-`scalar-predicates`, `scalar-types`, `global-pages`, `global-gates`, `keyed-gates`
-or `scalar-branches`.
+`scalar-predicates`, `scalar-types`, `global-pages`, `global-gates`, `keyed-gates`,
+`scalar-branches` or `scalar-choices`.
 For the later stage replace `Inline scalar subplans` with
 `Inline duplicated definitions` when capturing a filter suite.
 

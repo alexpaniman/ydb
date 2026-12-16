@@ -3048,10 +3048,12 @@ literal. A NULL test on a nullable checked value must read its NULL flag.
 So must a NULL-safe comparison with a NULL operand. Check nullability
 **before** the left join. If only join padding can introduce NULL, the
 match flag alone can answer those tests. A keyless MIN always has an
-optional result. The test stops at a conditional expression around the scalar.
+optional result. For a computed operand opposite the scalar, test the
+presence of the whole expression. A remainder can be NULL even with two
+present inputs.
 
 For a Boolean filter, [read_conditions](rbo_verifier/logical_scalar.py)
-follows one occurrence of the checked field through AND, OR and NOT.
+follows a single occurrence of the checked field through the expression.
 Each sibling must be a total expression of probe fields and fixed
 parameters. Direct aliases follow the same projections as the comparison.
 At AND, every sibling must be TRUE. At OR, every sibling must be FALSE.
@@ -3059,6 +3061,16 @@ These values leave the operator's result equal to its remaining operand
 for all three SQL truth values. NOT needs its operand as well. A NULL
 sibling fails the check even after negation. This is a sufficient test
 independent of the order of evaluation.
+
+For an IF arm, require the condition to select that arm. A NULL
+condition in a nullable MiniKQL If selects neither arm. For a checked
+comparison in the condition itself, require opposite, present Boolean
+results in the two arms. Then the filter needs the decision. For
+COALESCE, a read in the fallback requires the first argument to be
+absent. A read in the first argument requires an identity handler
+that returns the present payload unchanged. Never move a condition
+out of a lambda that binds the payload. A repeated use of the checked
+field or an unrecognized operator on the path stops the proof.
 
 All conditions must hold on the same row. With a grouped lookup, that
 very row must match a failing count. For example, the predicate

@@ -327,65 +327,104 @@ def comparison_probe(predicate, value, left):
     return left.get(other.column) if other is not None and other.kind == "column" else None
 
 
-def _read_path(predicate: Expr, value: str) -> tuple[Expr, list[Expr]] | None:
-    """Find the first scalar test and record what makes each sibling neutral.
+def _read_path(term: Expr, value: str) -> list[tuple[Expr, int]] | None:
+    """Find the first occurrence, recording the child port at each operation.
 
-    Search only the leaves for the checked column. Looking through the
-    entire remaining predicate at every level is quadratic in its depth.
-    The caller must reject any sibling containing another use.
+    The caller checks all siblings for other uses. The path and its
+    disjoint siblings together cover the expression in linear time.
     """
-    test = _without_negation(predicate)
-    if test.kind not in {"and", "or"}:
-        return (test, []) if value in expression_columns(test) else None
-    for index, branch in enumerate(test.args):
-        path = _read_path(branch, value)
-        if path is None:
-            continue
-        _, conditions = path
-        for i, term in enumerate(test.args):
-            if i == index:
-                continue
-            # AND requires TRUE, OR requires FALSE. SQL NOT preserves
-            # NULL, so a NULL sibling never proves a read.
-            gate = Expr("not", (term,)) if test.kind == "or" else term
-            while gate.kind == "not" and gate.args[0].kind == "not":
-                gate = gate.args[0].args[0]
-            conditions.extend(_conjuncts(gate))
-        return path
+    if term.kind == "column":
+        return [] if term.column == value else None
+    for index, child in enumerate(term.args):
+        path = _read_path(child, value)
+        if path is not None:
+            path.append((term, index))
+            return path
     return None
+
+
+def _gate(term: Expr, positive: bool) -> tuple[Expr, ...]:
+    """Require TRUE or FALSE. Neither condition accepts SQL NULL."""
+    if not positive:
+        term = Expr("not", (term,))
+    while term.kind == "not" and term.args[0].kind == "not":
+        term = term.args[0].args[0]
+    return _conjuncts(term)
+
+
+def _choice_gate(term: Expr, index: int) -> tuple[Expr, ...] | None:
+    """Require the selected arm or a test whose two alternatives disagree."""
+    condition, yes, no = term.args
+    if term.kind == "if_present":
+        if index == 2:
+            return _gate(Expr("exists", (condition,)), False)
+        # COALESCE returns the optional payload unchanged when present.
+        # Never extract a condition from a bound lambda body.
+        if index == 0 and yes == Expr("bound", depth=0):
+            return ()
+        return None
+    if index == 0:
+        # With opposite present Booleans the filter needs the decision.
+        if term.result_type != "Bool":
+            return None
+        return _gate(Expr("eq", (yes, no)), False)
+    if condition.kind == "literal":
+        return () if condition.value == (index == 1) else None
+    return _gate(condition, index == 1)
 
 
 def read_conditions(predicate: Expr, value: str, probe_columns: Mapping[str, Column],
                     *, nullable_value: bool) -> tuple[Expr, ...] | None:
-    """Return sufficient conditions on a single probe, or None without a read proof.
+    """Sufficient conditions on one probe for a checked comparison or NULL test.
 
-    Check nullability at the producer. A left join can tell that a
-    nonoptional payload is present just from the fact that it matched.
-    Inspecting the NULL flag of a genuinely optional payload needs the
-    checked value itself, including when both operands are NULL.
+    Follow the selected expression all the way to the checked field.
+    Every condition must be evaluable before attaching the lookup.
     """
+    if not _total_probe_expression(predicate):
+        return None
     path = _read_path(predicate, value)
-    if path is None:
+    if not path:
         return None
-    test, conditions = path
-    for gate in conditions:
-        fields = expression_columns(gate)
-        if value in fields or not fields <= probe_columns.keys() or not _total_probe_expression(gate):
+    conditions = []
+    tested = False
+    for term, index in reversed(path):
+        siblings = [arg for i, arg in enumerate(term.args) if i != index]
+        for arg in siblings:
+            fields = expression_columns(arg)
+            if value in fields or not fields <= probe_columns.keys():
+                return None
+        if term.kind == "not":
+            continue
+        if term.kind in {"and", "or"}:
+            for sibling in siblings:
+                conditions.extend(_gate(sibling, term.kind == "and"))
+        elif term.kind in {"if", "if_present"}:
+            gate = _choice_gate(term, index)
+            if gate is None:
+                return None
+            conditions.extend(gate)
+        elif term.kind == "exists":
+            # A left join can know a required payload is present from
+            # the match flag alone. Inspect nullability before padding.
+            if tested or not nullable_value or term.args[0].kind != "column":
+                return None
+            tested = True
+        elif term.kind in _COMPARISONS and not tested:
+            tested = True
+            other, = siblings
+            direct = term.args[index].kind == "column"
+            if term.null_safe and direct and nullable_value:
+                continue  # Even a NULL probe needs the checked NULL flag.
+            if other.kind == "literal" and other.value is not None:
+                continue
+            if other.kind == "column" and not probe_columns[other.column].nullable:
+                continue
+            present = Expr("exists", (other,))
+            if present not in conditions:
+                conditions.append(present)
+        else:
             return None
-    if test.kind == "exists" and nullable_value and test.args == (Expr("column", column=value),):
-        return tuple(conditions)
-    other = _other_operand(test, value)
-    if other is None:
-        return None
-    if other.kind == "literal" and other.value is not None:
-        return tuple(conditions)
-    if other.kind != "column" or other.column not in probe_columns:
-        return None
-    if probe_columns[other.column].nullable and not (test.null_safe and nullable_value):
-        present = Expr("exists", (other,))
-        if present not in conditions:
-            conditions.append(present)
-    return tuple(conditions)
+    return tuple(conditions) if tested else None
 
 
 def _requires_read(row, scalar, conditions):
