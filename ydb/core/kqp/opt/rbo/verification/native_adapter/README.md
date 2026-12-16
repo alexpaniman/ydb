@@ -1617,7 +1617,7 @@ The `--explicit-rows` check reports the original limitation directly.
 | `key_rows` | Limit repetitions of a join key with `--max-key-rows`. |
 | `integer_ranges` | Limit the number of groups with the listed `--integer-range` options. |
 
-For TPC-DS Q54 scalar inlining, the verifier can
+For TPC-DS Q54 scalar inlining and the whole logical result, the verifier can
 [match the visits to SUM](../TRUSTED_CORE.md#matching-visits-after-scalar-inlining).
 At 10¹⁸ rows per table it suffices to assume that each year and month
 determine one month sequence. The unrestricted check still reports a
@@ -1630,11 +1630,19 @@ python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 10000000000
   --determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq
 ```
 
-The whole Q54 logical comparison also changes joins below the filter.
-For that comparison use the reported calendar dependency together with
-one of the Decimal restrictions, such as
-`--max-key-rows /Root/test/ds/store_sales:ss_customer_sk=10000001000`.
-Preserve any original input restrictions too.
+Set `plans_root` to the extracted whole-plan directory containing
+`logical` and `physical`. To check the whole logical result, run
+
+```bash
+pair="$plans_root/logical/cases/tpcds-q54-s0"
+bin/kqp_rbo_verify --native "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/before.json" --solver "$z3" --rows 1000000000000000000 \
+  --determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq
+```
+
+The [join order check](../TRUSTED_CORE.md#checking-join-order-under-a-scalar-filter)
+covers the logical plans only. The physical endpoint has a separate
+arithmetic obligation after routing.
 
 In Q77 a cross join repeats each subtotal once per group on the other
 side. Limiting both `catalog_sales.cs_call_center_sk` and

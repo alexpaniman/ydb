@@ -3252,13 +3252,50 @@ one row. Crossing it into the filter's input therefore extends each
 probe exactly once, in place. Apply the original predicate and keep
 only the fields visible before adding the scalar bindings.
 
-Revalidate that plan and [compare the complete graphs](rbo_verifier/projection_congruence.py),
+Revalidate that plan, [check join order](rbo_verifier/ordered_joins.py)
+and [compare the complete graphs](rbo_verifier/projection_congruence.py),
 preserving every aggregate trait. This checks the lookup computations,
 the position of each scalar in the predicate and all downstream uses.
 The same input visits allow the same partial sums and merges even when
 different orders could overflow. A reachable unused count exclusion
 still leaves the verdict open. The [tests](ut/test_physical_congruence.py)
 cover a changed SUM argument, a missing guard and the COUNT limit.
+
+#### Checking join order under a scalar filter
+
+The proof compares each private chain of inner and cross joins as a
+product with the input ports in their original order. Collect ordinary
+same-type integer and string key equalities, residual predicates and
+adjacent filters. A tuple survives exactly when all these tests are
+TRUE. Match the total conjuncts after resolving aliases and port
+identities. Keep each UNION ALL arm and DISTINCT in its original
+position. No filter crosses a projection or a group in this construction.
+
+The representation is for comparison only. Two checks establish that
+the row evaluator enumerates the surviving tuples in that order.
+
+* **Delayed cross products.** A scalar call on a filter disables
+  factoring. Inlining can enable it. If the first factor is a scan
+  with a unique key, the evaluator could switch the first two factors.
+  Decline this case unless the second factor produces exactly one row.
+  Later promotions move a lookup only when a prefix already fixes
+  its complete key. At most one occurrence then survives for that
+  prefix. The proof excludes competing scan keys on those lookups.
+* **Compact inner joins.** Any surviving prefix key contains the
+  first input's key. Trace it through direct copies from a scan or
+  group. UNION ALL carries no key. When an inner join covers the
+  first key, a lookup into the left input could reverse traversal.
+  Require a covered scan key on the right, which takes precedence.
+
+For example, consider one positive and one negative amount in key
+order. A second table repeats the positive key eleven times after
+one negative key. The two traversals can add the negative amount last
+or first. For scaled coefficients ±(10³⁴ − 1), a sequential Decimal
+sum overflows in the first order and stays finite in the second.
+The [order tests](ut/test_scalar_visits.py) use Z3 to check the actual
+streams and require the structural proof to decline both kinds of
+reversal. A difference between two chosen traversals alone cannot
+establish that the native plans have different sets of results.
 
 #### Checking proposed scalar lookup restrictions
 

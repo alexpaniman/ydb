@@ -37,12 +37,13 @@ One comparison can require more than one condition.
 | Rewrite | 2 | 0 | 4 | 0 | 0 | 4 |
 | Rewrite | 10¹⁸ | 4 | 4 | 1 | 1 | 10 |
 | Whole logical result | 2 | 0 | 3 | 0 | 0 | 3 |
-| Whole logical result | 10¹⁸ | 4 | 2 | 2 | 1 | 9 |
+| Whole logical result | 10¹⁸ | 4 | 3 | 1 | 1 | 9 |
 
 Every unknown in this table also has at least one verified result under
 an additional input restriction. The unrestricted verdict stays unknown.
-At two rows, the four [scalar checks](#diagnosing-scalar-cardinality-gaps)
-prove under calendar dependencies. For Q6 and Q54 it suffices that
+At both bounds, the four [scalar checks](#diagnosing-scalar-cardinality-gaps)
+and three corresponding whole logical results prove under calendar
+dependencies. For Q6 and Q54 it suffices that
 the month and year determine the month sequence. For both Q14 checks
 it suffices that the day, month and year determine the date key.
 At 10¹⁸, Q22, Q27 and Q35 also have [per-key AVG proofs](#per-key-limits-for-joined-averages)
@@ -59,10 +60,10 @@ These counts describe individual rewrites.
 The [physical endpoint check](#physical-endpoint-results)
 compares the Initial and routed Final results directly.
 
-[Q54 scalar inlining](#q54-range-comparisons) now needs just the calendar
-dependency through 10¹⁸. The whole logical result still needs a bound
-on the Decimal sum as well. The remaining Decimal SUM rewrite gap is
-Q77 shared subtree expansion. It has a [conditional proof](native_adapter/README.md#bounding-decimal-sums-across-joins)
+[Q54 scalar inlining and the whole logical comparison](#q54-range-comparisons)
+now preserve the input to SUM through 10¹⁸. The remaining Decimal SUM
+rewrite gap is Q77 shared subtree expansion. It has a
+[conditional proof](native_adapter/README.md#bounding-decimal-sums-across-joins)
 with limits on the ranges of the two call center keys. The table of
 unrestricted results assumes none of these conditions.
 
@@ -3264,7 +3265,7 @@ unrestricted checks stayed `UNKNOWN`. Of these, 218 returned a
 Q54 scalar inlining and the whole Q54 plan each needed a calendar
 dependency together with one of three [Decimal restrictions](#earlier-stage-measurements)
 at 10¹⁸ rows. [Matching visits](#q54-range-comparisons) has since
-removed the Decimal restriction for scalar inlining.
+removed the Decimal restriction for both comparisons.
 All 224 alternatives verified when replayed with the standalone command.
 
 For each of the 218 lookup proofs we changed a one-row limit to two,
@@ -4141,7 +4142,7 @@ under `restricted_proofs` give sufficient options for each capture.
 | TPC-DS Q22 | 1 | `--table-rows /Root/test/ds/inventory=274877906945` <br> `--integer-range /Root/test/ds/inventory.inv_quantity_on_hand=-32768..32768` |
 | TPC-DS Q27 | 1 | `--table-rows /Root/test/ds/store_sales=274877906945` <br> `--integer-range /Root/test/ds/store_sales.ss_quantity=-32768..32768` |
 | TPC-DS Q35 | 1 | `--table-rows /Root/test/ds/customer=274877906945` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_college_count=-32768..32768` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_count=-32768..32768` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_employed_count=-32768..32768` |
-| TPC-DS Q54 | 1 | `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq` <br> For the whole logical result also add `--max-key-rows /Root/test/ds/store_sales:ss_customer_sk=10000001000` |
+| TPC-DS Q54 | 1 | `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq` |
 | TPC-DS Q77 | 1 | `--integer-range /Root/test/ds/catalog_sales.cs_call_center_sk=0..2500000248` <br> `--integer-range /Root/test/ds/catalog_returns.cr_call_center_sk=0..2500000248` |
 | TPC-DS Q84 | 1 | `--max-text-bytes /Root/test/ds/customer.c_first_name=2147483646` |
 
@@ -5176,6 +5177,39 @@ two-row time changed from 0.97 to 0.92 seconds for Q6 and from 1.93 to
 
 #### Q54 range comparisons
 
+For the [whole logical result](native_adapter/README.md#bounding-decimal-sums-across-joins),
+the verifier now follows both UNION ALL arms through customer
+deduplication and matches the repeated store sales and store lookups
+in order. The calendar dependency alone proved both directions at 2,
+3, 10, 10⁶ and 10¹⁸. Adding the day of the month to the determinant
+weakens the condition. Both directions then returned `UNKNOWN` at
+10¹⁸, with a pair of inputs that rules out every fixed placement of
+the checks. The unrestricted comparison still has that conflict.
+
+The [order check](TRUSTED_CORE.md#checking-join-order-under-a-scalar-filter)
+also corrects an overly broad admission in `3a0b4ef2af8`. A generated
+filter over a unique scan and a repeating scan could reverse the
+order of the amounts after scalar inlining. The verifier now declines
+that argument. Z3 reproduced both this reversal and a separate one
+caused by key compaction. These are checks on the verifier's reasoning.
+
+On the original two-row Q54 plans, there were 64 candidate positions
+before and 16 after. Z3 compared the live sequences of customer keys
+and amounts under both count guards, in eight consecutive blocks of
+eight and two positions respectively. Each block matched with and
+without key compaction. Both settings admitted multiple live rows
+and exposed a difference after changing the lower bound to a strict
+comparison. The structural proof declined 178 changed whole plans
+and 192 changed stage comparisons, including reversed union arms,
+missing predicates and changed NULL matching.
+
+Of 15,188 logical reports, only the 10¹⁸ whole Q54 report changed
+relative to `3a0b4ef2af8`. It includes a two-row guard example and
+the calendar proof. All 386 physical captures matched at three bounds.
+All 2,296 verifier and 61 inspector tests passed. Four alternating
+standalone runs per binary on one CPU averaged 2.46 CPU seconds
+before and 2.09 after for this whole-plan comparison.
+
 For scalar inlining, the [visit proof](TRUSTED_CORE.md#matching-visits-after-scalar-inlining)
 matches both global lookups at the same filter. It retains the full
 stream of customer keys and sales amounts reaching SUM. The
@@ -5386,10 +5420,9 @@ The count guard lets the verifier represent the calendar lookup by
 a global MIN. The price average uses the distinct outer category keys,
 including NULL, before either scalar comparison filters the rows.
 
-The verifier now reports a `guard_example` for all four stages through
-10¹⁸ rows. At that bound it also reports examples for the Q6 and Q14
-whole logical results. The whole Q54 result still needs a Decimal sum
-bound. An earlier replay fixed the original input rows in the evaluator
+The verifier now reports a `guard_example` for all four stages and all
+three corresponding whole logical results through 10¹⁸ rows.
+An earlier replay fixed the original input rows in the evaluator
 with structural proofs disabled. All 17 examples reached a scalar guard. Ten checks
 that previously exceeded construction limits now report this condition.
 The unrestricted proof and counterexample counts stayed the same.
