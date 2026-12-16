@@ -58,6 +58,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/row_cardinality.py
     rbo_verifier/row_lifting.py
     rbo_verifier/scalar.py
+    rbo_verifier/scalar_decision.py
     rbo_verifier/scalar_lookup.py
     rbo_verifier/scan_filters.py
     rbo_verifier/scan_matching.py

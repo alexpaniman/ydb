@@ -117,6 +117,17 @@ def self_lookup(*, cutoff=1, unique=True, output=True, nullable=False, joined=Fa
         yield replace(snapshot, tables=(table,), plan=replace(snapshot.plan, nodes=nodes))
 
 
+def filtered_pair(*, domain):
+    """Push a scalar BETWEEN into the lookup and replace its left join."""
+    low = Expr("literal", result_type="Int64", nullable=False, value=8)
+    high = replace(low, value=23)
+    test = Expr("and", (Expr("gte", (col("s"), low)), Expr("lte", (col("s"), high))))
+    a, b = (change(q, "use", predicate=test) for q in pair(domain=domain))
+    b = change(b, "attach", kind="inner", right="use")
+    b = change(b, "use", input="checked")
+    return a, replace(b, plan=replace(b.plan, root="attach"))
+
+
 def deduplicate_lookup(before):
     group = before.plan.node_map()["group"]
     dedup = Aggregate("dedup", group.input, (*group.keys, "v", "one"), (), "undefined", False)
@@ -1630,6 +1641,42 @@ class KeyedScalarTests(unittest.TestCase):
             report = verify_timing(left, right, left, 10**18, None, 5000, 5000, "consumer")
             self.assertEqual(report["status"], "VERIFIED_BOUNDED_CONDITIONAL")
             self.assertEqual(report["proof_method"], "keyed_scalar_demand_congruence")
+
+    def test_moving_a_lookup_filter_requires_a_private_strict_keyed_match(self):
+        from rbo_verifier.logical_scalar import filtered_lookup
+
+        _, lookup = filtered_pair(domain=False)
+        checked = lookup.plan.node_map()["checked"]
+        self.assertIsNotNone(filtered_lookup(lookup, checked, "s"))
+        missing = Expr("not", (Expr("exists", (col("s"),)),))
+        either = Expr("or", (missing, lookup.plan.node_map()["use"].predicate))
+        null_safe = Expr("eq", (col("s"), col("s")), null_safe=True)
+        for altered in (
+            change(lookup, "use", predicate=either),
+            change(lookup, "use", predicate=null_safe),
+            change(lookup, "attach", predicate=Expr("exists", (col("s"),))),
+            change(lookup, "attach", keys=(JoinKey("p", "s", False),)),
+            replace(lookup, plan=replace(lookup.plan, output=("p", "s"))),
+            replace(lookup, unordered_result=False),
+        ):
+            self.assertIsNone(filtered_lookup(altered, checked, "s"))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_duplicate_group_must_be_checked_before_filtering_the_minimum(self):
+        for domain, expected in ((True, "VERIFIED_BOUNDED"), (False, "UNKNOWN")):
+            a, b = filtered_pair(domain=domain)
+            for left, right in ((a, b), (b, a)):
+                problem = verify.build_transformation_pair_problem(left, right, 10**18, 5000, observation_snapshot=a)
+                self.assertEqual(problem.solver_row_bound, 2)
+                self.assertEqual(verify.solve(problem, SOLVER, 10**18, 5000).status, expected)
+
+            # MIN(0, 0) fails BETWEEN. Silently deduplicating the lookup
+            # changes the mandatory error into a successful empty result.
+            problem = verify.build_transformation_pair_problem(
+                b, deduplicate_lookup(b), 2, 5000, observation_snapshot=a, explicit_rows=True)
+            bind_witness(problem, {"P": [dict(p=1, z=0)], "T": [dict(k=1, v=0)] * 2})
+            result = verify.solve(problem, SOLVER, 2, 5000)
+            self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_masked_filter_only_proves_the_domain_without_producer_failures(self):

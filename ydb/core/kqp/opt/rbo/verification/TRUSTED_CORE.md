@@ -3092,6 +3092,35 @@ different read obligations. The [tests](native_adapter/tests/test_scalar_demand.
 exercise repeated uses, aliases and negation. A conditional read still
 requires the solver to rule out every unused failure.
 
+For a checked integer, [ScalarDecision](rbo_verifier/scalar_decision.py)
+can use the same test. Compare acceptance at zero with acceptance at one,
+the endpoints of the type and a candidate aimed at a comparison boundary.
+For example, for `x + p = q`, try `q - p` wrapped to the width of `x`.
+The candidate can depend on the probe and parameters. It introduces no
+free choice under a negated error condition. Arithmetic used to choose a
+candidate need only produce a legal value. The ordinary typed evaluator
+must establish a difference on the **complete** predicate. For example,
+halving 3 supplies a candidate for `2 * x = 3`, but no integer can pass
+that filter. If no candidate changes acceptance, this test establishes
+nothing. Tracing through a projection substitutes aliases simultaneously
+and expands at most one layer of total integer operations on simple inputs.
+
+An optimizer can filter a checked lookup before an inner join, as in
+`WHERE scalar BETWEEN 8 AND 23`. A group with two zeros fails the
+cardinality check even though its minimum would fail the filter.
+[filtered_lookup](rbo_verifier/logical_scalar.py) therefore tests demand
+on the original probes joined to the groups **before** filtering. It
+requires an unordered result containing only probe fields, a private
+lookup, copied group keys, a TRUE join residual and a total filter on
+the checked field alone. At least one strict comparison must reject
+a NULL-padded row. Under those conditions, attaching the groups by left
+join and then applying the filter preserves the successful bag. A match
+tests the same value and an unmatched probe contributes no row.
+[The guarded comparison](rbo_verifier/keyed_scalar.py) uses that form to
+compare attached counts and successful bags and bound the required rows.
+The ordinary evaluator still runs the original plan. A failing group
+with no mandatory read still requires an exclusion check.
+
 All conditions must hold on the same row. With a grouped lookup, that
 very row must match a failing count. For example, the predicate
 `a = 1 OR (a > 0 AND a > scalar)` forces a read on a row with `a = 2`.

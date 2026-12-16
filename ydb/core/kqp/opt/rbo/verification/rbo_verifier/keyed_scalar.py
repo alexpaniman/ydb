@@ -19,10 +19,12 @@ from .ir import (
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import (
-    BooleanDecision, GuardReduction, ReadConditions, ReturnedPage, _plain_projection, blocking_filter,
-    comparison_input, preserves_filter_demand, read_conditions, result_source, returned_page, unordered_inputs,
+    GuardReduction, ReturnedPage, _plain_projection, blocking_filter,
+    comparison_input, filtered_lookup, preserves_filter_demand, read_conditions, result_source, returned_page,
+    unordered_inputs,
 )
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
+from .scalar_decision import ReadConditions, ScalarDecision
 from .subquery_rules import bag_consumer, copy_column, counted_minimum, fresh_names, subquery_form
 from .types import is_exact_group_type, key_matches_itself
 
@@ -127,7 +129,7 @@ def _all_groups_probed(validated, site: GroupedProbe):
             return False
     # Domain membership can establish presence on this very probe.
     # Other conjuncts require the guarded row proof.
-    conditions = site.conditions.gates if isinstance(site.conditions, BooleanDecision) else site.conditions
+    conditions = site.conditions.gates if isinstance(site.conditions, ScalarDecision) else site.conditions
     if conditions is None:
         return False
     for term in conditions:
@@ -379,6 +381,31 @@ def guarded_keyed_scalar(left, right, bound, originals, exclusions):
     return _guarded_bags(left, right, bound, originals, sites, raw, pages)
 
 
+def _filter_after_attachment(validated: ValidatedPlan) -> ValidatedPlan:
+    """Expose the count on each probe for bag comparison and support bounds.
+
+    A missing match still fails the strict filter. On matches the same
+    predicate tests the same payload. Demand is checked separately on
+    the original plan, including groups rejected by this filter.
+    """
+    snapshot = validated.snapshot
+    guards = _guards(snapshot.plan)
+    if len(guards) != 1:
+        return validated
+    (checked, column), = guards
+    lookup = filtered_lookup(snapshot, checked, column.output)
+    if lookup is None:
+        return validated
+    join, test = lookup
+    nodes = snapshot.plan.node_map()
+    nodes[test.id] = replace(join, id=test.id, right=checked.id, kind="left")
+    nodes[join.id] = replace(test, id=join.id, input=test.id)
+    try:
+        return ValidatedPlan(replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes.values()))))
+    except SnapshotError:
+        return validated
+
+
 def _guarded_bags(left, right, bound, originals, sites, raw, pages):
     """Compare outputs and attached counts at the original bound, subject to the named exclusions."""
     if not sites or not sites.keys() <= {"before", "after"} or any(s.semantic_mode or s.stage_graph for s in originals):
@@ -390,6 +417,7 @@ def _guarded_bags(left, right, bound, originals, sites, raw, pages):
         return False
     try:
         obligations = []
+        left, right = map(_filter_after_attachment, (left, right))
         for side, validated, other in (("before", left, right), ("after", right, left)):
             plan = validated.snapshot.plan
             guards = [n.id for n, _ in _guards(plan)]
@@ -461,6 +489,7 @@ def unprobed_key_bound(validated: ValidatedPlan) -> tuple[str, int] | None:
     to establish totality, demand and equality at the original bound.
     """
     from .global_scalar import unprobed_bound
+    validated = _filter_after_attachment(validated)
     snapshot = validated.snapshot
     guards = _guards(snapshot.plan)
     if len(guards) != 1:

@@ -17,10 +17,11 @@ from .ir import (
     Snapshot, SnapshotError, Sort, UnionAll, _plan_descendants, _total_probe_expression,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import GuardReduction, ReadConditions, _plain_projection, bounded_page, comparison_input, read_conditions
+from .logical_scalar import GuardReduction, _plain_projection, bounded_page, comparison_input, read_conditions
 from .physical_congruence import (
     _closed_lookup, _counted_scalar, _has_only_blocking_limits, _lookup_survives_probe, guarded_logical_bags,
 )
+from .scalar_decision import ReadConditions
 from .subquery_rules import copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
 from .types import is_exact_group_type
 

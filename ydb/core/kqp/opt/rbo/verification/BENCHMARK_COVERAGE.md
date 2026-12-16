@@ -1414,11 +1414,54 @@ Compared with `62e9b640b03`, 15,188 logical reports and 386 physical
 captures at three bounds matched field for field. All 2,308 verifier
 tests and 61 inspector tests passed.
 
+### Integer scalar filters
+
+The `scalar-integers` suite has 112 queries outside the frozen
+benchmarks. It combines global and correlated lookups, required and
+nullable integers, 14 predicates and two probe filters. The predicates
+cover arithmetic, casts, IN, BETWEEN and IF. For example,
+
+```sql
+SELECT s.a AS k FROM `/Root/t1` AS s
+WHERE ((SELECT r.e FROM `/Root/t1` AS r
+        WHERE r.b = s.b AND r.a > 0l) BETWEEN 8l AND 23l)
+  AND s.a != 1l;
+```
+
+Two matches have distinct positive primary keys, so at least one of
+them passes `s.a != 1l` and must read the scalar. Replacing that filter
+with `s.a < 3l` lets keys 3 and 4 skip the read. The
+[read check](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+also handles a BETWEEN pushed into the lookup before a keyed inner join.
+
+At `c1477ddf65c` none of the 224 comparisons with Initial proved. Four
+were unsupported at 10¹⁸. At each of `Inline scalar subplans` and
+`Inline duplicated definitions`, 56 now prove and 56 remain open at
+2, 3, 4 and 10¹⁸ rows per table. At 10¹⁸ the two stages together have
+84 proofs using two SMT row slots per table and 28 using three.
+All 448 guard examples have failing groups whose probes can skip the read.
+
+Explicit two-row SMT agreed in both directions. Removing lookup inputs
+gave 224 error witnesses and 224 inconclusive checks. Negating the
+original predicate on a single row `(a,b,c,d,e) = (2,1,3,0,3)` gave
+896 counterexamples across both stages, directions and ordinary and
+explicit evaluation. SQLite confirmed the output differences. A separate
+SQLite check varied the integer payload on 36,720 small databases. Across
+4,112,640 query and database combinations it found examples where every
+failing group could go unread for exactly the 56 open queries.
+
+Checking queries 1, 6, 9, 12, 25, 26, 97 and 98 at both stages at 10¹⁸
+took a mean of 9.58 CPU seconds before and 10.10 after. Two runs per binary
+on one CPU reversed the order on the second run and included startup for
+each pair. All 15,188 existing logical reports and 386 physical captures
+at three bounds matched the previous commit field for field. All 2,311
+verifier tests and 61 inspector tests passed.
+
 ### Replaying the scalar suites
 
 From the repository root with `RBO_Z3` set, choose `nullable-scalars`,
 `scalar-predicates`, `scalar-types`, `global-pages`, `global-gates`, `keyed-gates`,
-`scalar-branches`, `scalar-booleans` or `scalar-choices`.
+`scalar-branches`, `scalar-booleans`, `scalar-integers` or `scalar-choices`.
 For the later stage replace `Inline scalar subplans` with
 `Inline duplicated definitions` when capturing a filter suite.
 
