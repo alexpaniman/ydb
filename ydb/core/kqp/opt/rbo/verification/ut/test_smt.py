@@ -667,6 +667,10 @@ class SmtTest(unittest.TestCase):
         self.assertEqual(script.alternate_literal_comparison(eq, inputs), smt.not_(eq))
         self.assertEqual(script.alternate_literal_comparison(lt, inputs), smt.not_(lt))
         self.assertEqual(script.alternate_literal_comparison(lt, {x.atom: 9}), lt)
+        self.assertEqual(script.alternate_literal_comparison(lt, inputs, visible={x: smt.FALSE}), smt.FALSE)
+        present = script.fresh_constant("present", smt.BOOL)
+        self.assertEqual(script.alternate_literal_comparison(eq, inputs, visible={key: present}),
+                         smt.and_(present, smt.not_(eq)))
         self.assertEqual(script.alternate_literal_comparison(lt, {}), smt.FALSE)
         self.assertEqual(script.alternate_literal_comparison(smt.exists((x,), lt), inputs), smt.FALSE)
         with mock.patch.object(smt, "_MAX_WITNESS_WALK_NODES", 2):

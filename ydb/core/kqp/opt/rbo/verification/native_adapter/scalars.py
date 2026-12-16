@@ -294,6 +294,25 @@ def _widen_float(arg):
     return Scalar(arg.expression, "Double", arg.nullable) if arg.type == "Float" else arg
 
 
+def _at_integer_zero(operation, args, otherwise):
+    """Adding or subtracting a normal Float at integer zero only selects its sign."""
+    if operation not in ("add", "sub") or all(a.type == "Float" for a in args):
+        return otherwise
+    index = 0 if args[0].type == "Float" else 1
+    literal, integer = args[index], args[1 - index]
+    bits = int(literal.expression["value"]["bits"], 16)
+    # The widened exponent uses binary64 bias. Leave signed zero and
+    # subnormals abstract so we need no assumption on flushing to zero.
+    if ((bits >> 52) & 0x7ff) < 1023 - 126:
+        return otherwise
+    if operation == "sub" and index == 1:
+        bits ^= 1 << 63
+    exact = Scalar({"kind": "literal", "type": "Double", "value": {"bits": f"{bits:016x}"}}, "Double", False)
+    zero = Scalar({"kind": "literal", "type": integer.type, "value": 0}, integer.type, False)
+    guard = _comparison("IsNotDistinctFrom", [integer, zero])
+    return _conditional("If", [guard, exact, otherwise])
+
+
 def _single_precision(operation, args):
     """A distinct total function for each binary32 operator and operand pair.
 
@@ -312,6 +331,7 @@ def _single_precision(operation, args):
     identity = f"builtin:Float.{operation}({args[0].type},{args[1].type})"
     value = Scalar({"kind": "opaque", "fingerprint": NATIVE_UDF_FINGERPRINT_PREFIX + identity,
                     "args": [arg.expression for arg in args], "type": "Double", "nullable": False}, "Double", False)
+    value = _at_integer_zero(operation, args, value)
     # Only the integer operand can be nullable. The arithmetic result
     # is unknown but its presence is determined by the inputs.
     for arg in args:

@@ -220,6 +220,20 @@ class TextFunctionTest(unittest.TestCase):
             with self.assertRaisesRegex(SnapshotError, "checked literal"):
                 self.compare(_text_call("Re2.Grep", arg, bad, kind="Bool"), grep, x_type="String")
 
+    def test_compiled_like_distinguishes_case_and_quotes_parentheses(self):
+        y = Expr("column", column="y")
+        arg = Expr("utf8_bytes", (y,), result_type="String", nullable=True)
+        for text, example in (("UID%002", "uid002"), ("A(_)%Z", "a(1)z")):
+            pattern = _literal(text, "String")
+            like = _text_call("Like", arg, pattern, kind="Bool")
+            ilike = _text_call("ILike", arg, pattern, kind="Bool")
+            self.assertEqual(self.compare(like, ilike).status, "COUNTEREXAMPLE")
+            gate = Expr("eq", (y, _literal(example)))
+            for call, expected in ((like, False), (ilike, True)):
+                self.assertEqual(self.compare(call, _literal(expected, "Bool"), gate=gate).status, "VERIFIED_BOUNDED")
+        for text in ("é", "A\\_", "x" * 129):
+            self.assertIsNone(regexp.parse_like(text))
+
     def test_simple_ilike_checks_bytes_and_returns_false_on_null(self):
         x, y = Expr("column", column="x"), Expr("column", column="y")
         needle = _literal("fOo", "String")

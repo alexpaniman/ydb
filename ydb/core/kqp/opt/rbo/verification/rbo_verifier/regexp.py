@@ -1,4 +1,4 @@
-"""Checked fragment of default Re2.Grep and Re2.Match for exact literal facts.
+"""Checked fragments of default RE2 and compiled LIKE for exact literal facts.
 
 Do not evaluate a captured pattern using Python's regex engine. Among other
 differences, RE2's default $ means end of input even after a final newline.
@@ -6,9 +6,11 @@ differences, RE2's default $ means end of input even after a final newline.
 
 from dataclasses import dataclass
 from functools import lru_cache
+import re
 
 
 OPERATIONS = ("Re2.Grep", "Re2.Match")
+LIKE_PATTERN = r"[a-zA-Z0-9%_ ():-]{1,4096}"
 _META = r"\.^$*+?()[]{}|"
 
 
@@ -96,3 +98,15 @@ def parse(pattern: str) -> Pattern | None:
             pos += 1
         atoms.append(_Atom(chars, exclude, repeat))
     return Pattern(start, end, pattern.isascii(), tuple(atoms))
+
+
+def parse_like(pattern: str) -> Pattern | None:
+    """Translate a short no-escape LIKE pattern for printable ASCII inputs.
+
+    PatternFromLike quotes metacharacters, expands % and _, and enables
+    dot-all. On this input domain no newline can distinguish the dot modes.
+    """
+    if len(pattern) > 128 or not re.fullmatch(LIKE_PATTERN, pattern):
+        return None
+    escaped = pattern.replace("(", r"\(").replace(")", r"\)")
+    return parse(escaped.replace("%", ".*").replace("_", "."))

@@ -293,10 +293,16 @@ checking operators. A mixed comparison with Double can use that widening
 directly. The same holds for arithmetic whose result is Double.
 
 For arithmetic producing Float, computing in binary64 could miss
-rounding. The adapter uses a distinct deterministic function of the
-original operands for each operation and pair of input types. Its result
-can be any binary64 payload, so it includes every widened Float result.
-NULL propagation is checked independently. This path accepts plain
+rounding. The adapter handles one exact case. For integer zero and a
+normal Float literal, addition in either order and subtracting zero
+preserve the literal. Subtracting the literal from zero flips its sign.
+All these results are representable without rounding. The rule excludes
+signed zero and subnormal literals.
+
+Otherwise a distinct deterministic function of the original operands
+for each operation and pair of input types can return any binary64
+payload. This includes every widened Float result. The adapter checks
+NULL propagation independently. This path accepts plain
 integer inputs and Float literals, with a nonzero constant divisor for
 division and remainder. It does not expose a Float column or a projected
 Float value. A proof must hold for all interpretations and a candidate
@@ -332,6 +338,22 @@ Omitting facts leaves more outcomes possible. A constructed example
 only helps the solver find an input. As with other abstract functions,
 a [witness check](#checking-a-witness-with-abstract-functions) must
 establish that the difference survives the remaining choices.
+
+### Compiled LIKE and ILIKE
+
+The [adapter](native_adapter/udfs.py) checks the `Re2.PatternFromLike`
+call, absence of an escape argument and explicit case sensitivity.
+The [literal matcher](rbo_verifier/regexp.py) handles patterns of up to
+128 characters from the checked alphabet and printable ASCII input.
+It quotes parentheses, translates `%` and `_` to arbitrary sequences and
+single characters respectively, and requires a full match. On this domain
+there is no newline to distinguish dot modes. ASCII lowercasing of both
+arguments suffices for case-insensitive matches.
+
+The [literal facts](rbo_verifier/text_facts.py) have a separate budget
+of one million input and pattern position pairs. Unchecked pairs keep
+the original deterministic functions. An example string and its
+case-swapped variant serve only as candidate inputs.
 
 ### Simple ASCII ILIKE
 
@@ -430,7 +452,9 @@ a failing group unprobed, that candidate cannot establish a difference.
   Other inputs can share this ranking, which can make confirmation harder.
 * For text calls, first try assigning one of the 16 shortest literals or NULL to
   string fields and parameters. If needed, try unrestricted inputs, then
-  change a direct input comparison with a literal. This last search skips
+  change a direct input comparison with a literal. The new value must be
+  non-NULL and its row must be present. Otherwise the solver could change
+  a hidden payload without changing the database. This last search skips
   quantifiers and limits its graph walk to 16,384 nodes. All attempts share
   the original solver deadline. Search constraints apply only to candidate
   queries. Failure to find a witness never proves equivalence.

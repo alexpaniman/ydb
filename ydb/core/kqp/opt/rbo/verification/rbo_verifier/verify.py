@@ -1524,7 +1524,13 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
         if candidate.status != "sat":
             return
         yield candidate, smt.TRUE
-        change = problem.script.alternate_literal_comparison(mismatch.predicate, candidate.values)
+        # A change in the payload of a NULL or an absent row does not
+        # change the database. Require the chosen payload to be observable
+        # in this search only. Replay still pins just the decoded input.
+        visible = {cell.value: smt.and_(row.present, smt.not_(cell.is_null))
+                   for rows in problem.witness.values() for row in rows for cell in row.cells.values()}
+        visible.update((cell.value, smt.not_(cell.is_null)) for cell in problem.parameters.values())
+        change = problem.script.alternate_literal_comparison(mismatch.predicate, candidate.values, visible=visible)
         if change != smt.FALSE:
             candidate = find_input(MismatchBranch("alternate_input", smt.and_(search.predicate, change)))
             if candidate.status == "sat":

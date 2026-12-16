@@ -205,10 +205,39 @@ def _regexp_facts(script, functions):
                 script.assert_global(smt.eq(fn(left, right), smt.bool_value(result)))
 
 
+def _like_facts(script, functions):
+    """Constrain compiled LIKE and ILIKE only on known printable ASCII pairs."""
+    calls = [(functions[name], name == "ILike") for name in ("Like", "ILike") if name in functions]
+    if not calls:
+        return
+    patterns = []
+    for text, term in islice(script.literal_atoms(), _MAX_ATOMS):
+        pattern = regexp.parse_like(text)
+        if pattern is not None:
+            patterns.append((term, pattern, regexp.parse_like(text.lower())))
+    for _, pattern, _ in patterns[:4]:
+        example = pattern.example()
+        script.string_atom(example)
+        script.string_atom(example.swapcase())
+    remaining = 1_000_000
+    for text, left in islice(script.literal_atoms(), _MAX_ATOMS):
+        if len(text) > _MAX_CHARS or not text.isascii() or not text.isprintable():
+            continue
+        data = text.encode("ascii")
+        for right, exact, folded in patterns:
+            remaining -= (1 + len(data)) * (1 + len(exact.atoms)) * len(calls)
+            if remaining < 0:
+                return
+            for fn, insensitive in calls:
+                result = folded.matches(data.lower(), full=True) if insensitive else exact.matches(data, full=True)
+                script.assert_global(smt.eq(fn(left, right), smt.bool_value(result)))
+
+
 def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]) -> None:
     """Constrain deterministic functions on a small set of exact byte arguments."""
     cases = [name for name in ASCII_CASE if name in functions]
     _regexp_facts(script, functions)
+    _like_facts(script, functions)
     # Provide concrete witness candidates even for plans without literals.
     # Other byte values remain in the model as order representatives.
     if "Integer:value" in functions:

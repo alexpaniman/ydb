@@ -2250,7 +2250,7 @@ def _infer_expr(
             expected = ValueType("Bool", False)
         elif expr.fingerprint in ("Like", "ILike"):
             if (args != [ValueType("String", True), ValueType("String", False)] or expr.args[1].kind != "literal"
-                    or not re.fullmatch(r"[a-zA-Z0-9%_ ():-]{1,4096}", expr.args[1].value)):
+                    or not re.fullmatch(regexp.LIKE_PATTERN, expr.args[1].value)):
                 _fail(path, "compiled LIKE requires Optional<String> and a supported literal pattern")
             expected = ValueType("Bool", False)
         elif expr.fingerprint == "ValidateUtf8":
