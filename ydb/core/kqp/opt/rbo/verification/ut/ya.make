@@ -17,6 +17,7 @@ TEST_SRCS(
     test_ir.py
     test_analysis.py
     test_join.py
+    test_key_average.py
     test_logical_congruence.py
     test_lookup_reduction.py
     test_row_cardinality.py

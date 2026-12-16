@@ -1883,6 +1883,13 @@ customer occurrences to the averages.
 The proof covers every allowed logical result. It leaves physical
 partitioning and shuffle changes to the endpoint check.
 
+`logical_key_average` covers an [AVG of a grouping key](../TRUSTED_CORE.md#averaging-a-grouping-key)
+even when the join changes visit order. In TPC-DS Q35 the verifier proves
+IN/EXISTS inlining at five rows per table. Either multiple groups share the
+five rows and each average is stable, or the entire input supplies at most
+one distinct tuple. See the [Q35 examples](../BENCHMARK_COVERAGE.md#five-identical-inputs-to-avg-in-tpc-ds-q35)
+for the six-row boundary and separate table limits.
+
 `logical_product_reduction` covers filter pushdown from a cross product
 to inner joins. In TPC-DS Q7 the sales scan drives both plans.
 Each sale can survive at most once, even if several sales have identical

@@ -3608,6 +3608,38 @@ This proof makes no claim about the order a physical join or shuffle
 provides. The [tests](ut/test_lookup_reduction.py) exercise permutations
 of nullable keys and compare small plans with the SMT row evaluator.
 
+### Averaging a grouping key
+
+The [key average proof](rbo_verifier/key_average.py) compares one
+single-phase logical GROUP BY on each side. Every integral AVG reads a
+grouping key. Other lanes can count rows or compute COUNT, MIN, MAX or
+integer SUM over keys. Group equality must imply identical argument
+values, including NULLs. The proof excludes floating keys, DISTINCT,
+unwrapping and other reduction sites. Key-only deduplication can still
+appear inside a lookup.
+
+Replace the group and its output aliases with a projection of the
+ordered key tuple. Validate both resulting plans and prove equality of
+the complete bags, including duplicates. Match key types, rounded lanes
+in order and every visible use of a key or typed accumulator. This
+allows two copies of COUNT(*) to share one result. Group multiplicities
+agree, so a bound below 2⁶⁴ on either side suffices for both AVG counts.
+
+* With no input rows, both grouped outputs are empty.
+* With one distinct tuple, every consumed row is the same. Replay all
+  visits, flushes and merges jointly, in either direction. A particular
+  mean can still depend on the merge tree.
+* With at least two tuples, one row must belong to another group.
+  Subtract one from the **total input bound** and check independent
+  stability of every unresolved lane. A per-key cap cannot be reduced
+  this way. When the input predicates and cardinalities already fix all
+  keys, this case is impossible.
+
+Only the complete result can use this argument. The ordinary arithmetic
+checks still report the original unstable lanes. A shared terminal sort
+and slice may lift the bag proof. The [tests](ut/test_key_average.py)
+cover reordered joins, duplicate counts, changed inputs and count overflow.
+
 ### Filtered products feeding logical aggregates
 
 The [product proof](rbo_verifier/product_reduction.py) compares a filter

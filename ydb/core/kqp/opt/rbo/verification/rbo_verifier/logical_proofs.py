@@ -217,6 +217,9 @@ class LogicalComparison:
             return self._input_proof("logical_lookup_reduction", "bag")
 
         if self.can_lift_bag_proof:
+            from .key_average import matching_key_averages
+            if matching_key_averages(*self.inputs, bound):
+                return self._input_proof("logical_key_average", "bag")
             from .product_reduction import product_reduction_observation
             result = product_reduction_observation(*self.inputs, bound)
             if result is not None:

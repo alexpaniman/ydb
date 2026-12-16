@@ -349,6 +349,22 @@ def _correlated_scalar_body(snapshot, nodes, subplan, sites, intern, bound, sche
 class MomentSummary:
     maximum: int
     unstable: frozenset[str]
+    stable_with_multiple_groups: bool
+
+
+def _stable_with_multiple_groups(counts, source, keys, unstable):
+    """Only for a comparison that separately proves the single-group case."""
+    if not unstable:
+        return True
+    # At least one row belongs to another group. Use the complete input
+    # bound here. Subtracting from a per-key bound would be unsound.
+    remaining = max(0, counts.product_bound(source) - 1)
+    if all(stable_aggregate(t, remaining, facts) for t, facts in unstable.values()):
+        return True
+    # A singleton dimension or a filter can fix every key even when
+    # the number of copies of that key is otherwise unrestricted.
+    _, fixed = counts.joined_row_facts(source, (), infer_constants=True)
+    return keys <= fixed
 
 
 def _scheduled_trait(t, decimal_only):
@@ -1505,7 +1521,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 group_constants = keys
                 # Only a request for facts about this exact group can keep
                 # going past an unstable lane. It cannot emit a bag signature.
-                unstable = set() if summarize_moments and node.id == bound_root else None
+                unstable = {} if summarize_moments and node.id == bound_root else None
                 for t in node.aggregates:
                     value = source.columns[t.input]
                     if scheduled and _scheduled_trait(t, joint_reductions.decimal_only):
@@ -1598,7 +1614,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     # input, including a DISTINCT value bound. It cannot
                     # assume a particular HAVING or downstream join.
                     if unstable is not None and (average or deviation or decimal_reduction(t)):
-                        unstable.add(t.output)
+                        unstable[t.output] = (t, facts)
                         continue
                     if (bound_root is not None or t.state is None or t.state.kind not in
                             {"binary64_variance_v1", "integral_double_v1"}):
@@ -1638,7 +1654,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     raise _OutsideAlgebra
                 if unstable is not None:
                     maximum = counts.joined_row_bound(source, keys) if keys else source.max_rows
-                    return MomentSummary(maximum, frozenset(unstable))
+                    return MomentSummary(maximum, frozenset(unstable),
+                                         _stable_with_multiple_groups(counts, source, keys, unstable))
             arguments = source.columns
             if scheduled:
                 # All lanes see the same row at each visit. Keep the complete
