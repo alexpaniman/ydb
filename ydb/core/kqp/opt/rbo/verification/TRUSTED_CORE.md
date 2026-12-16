@@ -3271,21 +3271,24 @@ TRUE. Match the total conjuncts after resolving aliases and port
 identities. Keep each UNION ALL arm and DISTINCT in its original
 position. No filter crosses a projection or a group in this construction.
 
-The representation is for comparison only. Two checks establish that
-the row evaluator enumerates the surviving tuples in that order.
+Check the [join traversal](rbo_verifier/join_traversal.py) on both
+original graphs before attaching scalar values or moving predicates.
+The product proof requires left-first enumeration of surviving tuples.
 
 * **Delayed cross products.** A scalar call on a filter disables
-  factoring. Inlining can enable it. If the first factor is a scan
-  with a unique key, the evaluator could switch the first two factors.
-  Decline this case unless the second factor produces exactly one row.
-  Later promotions move a lookup only when a prefix already fixes
-  its complete key. At most one occurrence then survives for that
-  prefix. The proof excludes competing scan keys on those lookups.
-* **Compact inner joins.** Any surviving prefix key contains the
-  first input's key. Trace it through direct copies from a scan or
-  group. UNION ALL carries no key. When an inner join covers the
-  first key, a lookup into the left input could reverse traversal.
-  Require a covered scan key on the right, which takes precedence.
+  factoring. Inlining can enable it. The [scheduler](rbo_verifier/cross_schedule.py)
+  checks the direct equalities of that filter in their original nesting.
+  A lookup on the right takes precedence. If the first two factors
+  switch places, require the second to emit at most one row. A later
+  lookup can move forward only when a prefix already fixes its entire
+  key. The evaluator verifies the actual scan rows and keeps that prefix
+  as the outer loop, even if a different propagated key would also allow
+  a lookup in reverse.
+* **Compact inner joins.** Trace the unique key of each input through
+  scans, groups, filters and projections. UNION ALL clears the key.
+  A compact lookup into the right input preserves the left key. A
+  lookup into the left input would instead visit right rows first.
+  Decline that case and any unresolved direction.
 
 For example, consider one positive and one negative amount in key
 order. A second table repeats the positive key eleven times after
@@ -3296,6 +3299,25 @@ The [order tests](ut/test_scalar_visits.py) use Z3 to check the actual
 streams and require the structural proof to decline both kinds of
 reversal. A difference between two chosen traversals alone cannot
 establish that the native plans have different sets of results.
+
+#### Comparing join visits across projections
+
+The [projection proof](rbo_verifier/projection_congruence.py) can erase a
+map that copies a column. That map can hide a direct scan from the row
+evaluator. For each join whose order can reach a consumer, compare the
+traversals at the same graph site with key propagation both off and on.
+A reference outer join emits matches before misses. A compact lookup
+can interleave the two. The proof retains this distinction even when
+both joins use the same driving side. It can ignore order if
+[every use observes only a bag](rbo_verifier/subquery_rules.py).
+
+For example, copying a unique key as both `x` and `y` can leave `y` as
+the recorded key while the join uses `x`. The [key check](rbo_verifier/keys.py)
+follows each missing component back through exact copies and requires
+the same producer, column and path through join ports. Two occurrences
+of a self-join stay distinct. The row evaluator additionally requires a
+fixed alias carrying the identical value object, including its NULL bit,
+on every input row. This inference is confined to logical joins.
 
 #### Checking proposed scalar lookup restrictions
 

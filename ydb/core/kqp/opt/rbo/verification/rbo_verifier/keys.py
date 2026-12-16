@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Iterable
 
-from .ir import Aggregate, Expr, Join, Project, Scan, SortOrder, Table
+from .errors import RelationError
+from .ir import Aggregate, Expr, Filter, Join, Project, Scan, SortOrder, Table
 from .types import DOUBLE, is_decimal_type
 
 if TYPE_CHECKING:
+    from .analysis import AnalyzedPlan
     from .relation import Relation
 
 
@@ -45,7 +47,52 @@ def scan_unique_key(scan: Scan, table: Table) -> Key | None:
     return None
 
 
-def unique_lookup_side(node: Join, left: Relation, right: Relation) -> str | None:
+def _copy_origin(context: AnalyzedPlan, source: str, name: str):
+    """Follow exact copies on one port. A self-join has two distinct occurrences."""
+    ports = []
+    while True:
+        node = context.nodes[source]
+        if isinstance(node, Project):
+            field = next((c for c in node.columns if c.output == name), None)
+            if (field is None or field.error_on_null or field.expression.kind != "column"
+                    or field.expression.column is None or field.expression.depth is not None):
+                break
+            name, source = field.expression.column, node.input
+        elif isinstance(node, Filter):
+            source = node.input
+        elif isinstance(node, Join):
+            left = name in context.schemas[node.left]
+            if left == (name in context.schemas[node.right]):
+                break
+            ports.append((source, left))
+            source = node.left if left else node.right
+        else:
+            break
+    return tuple(ports), source, name
+
+
+def _covered(context, source, key, compared, rows):
+    if key <= compared:
+        return True
+    if context is None or not compared:
+        return False
+    # Alias selection in projected_key may keep a different copy from
+    # the one used in the join. Require one origin for every component.
+    origins = {_copy_origin(context, source, name) for name in compared}
+    if not all(_copy_origin(context, source, name) in origins for name in key - compared):
+        return False
+    if rows is not None and not covers_unique_key(rows, compared):
+        raise RelationError("join key aliases do not carry the same input values")
+    return True
+
+
+def unique_lookup_side(node: Join, left: Relation, right: Relation, context: AnalyzedPlan | None = None) -> str | None:
+    return lookup_side(node, left.null_safe_unique_key, right.null_safe_unique_key, left.columns, right.columns,
+                       context=context, left=left, right=right)
+
+
+def lookup_side(node: Join, lhs: Key | None, rhs: Key | None, left_columns, right_columns,
+                *, context: AnalyzedPlan | None = None, left=None, right=None) -> str | None:
     """A probe fixes every component of one input's null-safe unique key.
 
     Ordinary equality can only remove NULL matches. A residual may only
@@ -53,17 +100,15 @@ def unique_lookup_side(node: Join, left: Relation, right: Relation) -> str | Non
     """
     if node.kind not in {"inner", "left", "right"}:
         return None
-    lhs = left.null_safe_unique_key
-    rhs = right.null_safe_unique_key
     if not (lhs or rhs):
         return None
-    ltypes = {c.name: c.type for c in left.columns}
-    rtypes = {c.name: c.type for c in right.columns}
+    ltypes = {c.name: c.type for c in left_columns}
+    rtypes = {c.name: c.type for c in right_columns}
     exact = [k for k in node.keys if ltypes[k.left] == rtypes[k.right]
              and ltypes[k.left] != DOUBLE and not is_decimal_type(ltypes[k.left])]
-    if node.kind in {"inner", "left"} and rhs and rhs <= {k.right for k in exact}:
+    if node.kind in {"inner", "left"} and rhs and _covered(context, node.right, rhs, {k.right for k in exact}, right):
         return "right"
-    if node.kind in {"inner", "right"} and lhs and lhs <= {k.left for k in exact}:
+    if node.kind in {"inner", "right"} and lhs and _covered(context, node.left, lhs, {k.left for k in exact}, left):
         return "left"
     return None
 

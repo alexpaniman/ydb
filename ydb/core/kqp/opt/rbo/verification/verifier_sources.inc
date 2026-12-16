@@ -12,6 +12,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/bundle.py
     rbo_verifier/cli.py
     rbo_verifier/comparison_proofs.py
+    rbo_verifier/cross_schedule.py
     rbo_verifier/decimal.py
     rbo_verifier/decimal_probe.py
     rbo_verifier/dependent_domain.py
@@ -30,6 +31,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/guard_probe.py
     rbo_verifier/ir.py
     rbo_verifier/join.py
+    rbo_verifier/join_traversal.py
     rbo_verifier/keyed_scalar.py
     rbo_verifier/keys.py
     rbo_verifier/lateral_expansion.py

@@ -8,10 +8,12 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, Column, Expr, Join, JoinKey, Scan, ScanColumn, Table, UnionAll, UnionInput, UniqueKey,
+    Aggregate, Column, Expr, Join, JoinKey, Project, Scan, ScanColumn, Table, UnionAll, UnionInput, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import guarded_logical_bags
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_rules import copy_column
 from .test_join import SOLVER
 from .test_lookup_reduction import boolean, change, col
 from .test_physical_congruence import checked_range_pair, range_subplans, sum_after_filter
@@ -75,6 +77,31 @@ def ordered_difference(pair, compact):
     return result.stdout.strip()
 
 
+def projected_product(kind, aliases=(), *, right_key=False, reduction=True):
+    """A SUM over a join with optional duplicate aliases of its left key."""
+    source, _ = products(unique=True, fused=False)
+    values, probe, many = source.tables
+    if right_key:
+        many = replace(many, unique_keys=(UniqueKey(("fk",), False),))
+    nodes = source.plan.node_map()
+    reads = (nodes["probe"], nodes["many"])
+    if aliases:
+        copies = tuple(copy_column(name, "p") for name in aliases)
+        reads += (Project("map", "probe", (*copies, copy_column("amount", "amount")), True),)
+    left = "map" if aliases else "probe"
+    if kind == "cross":
+        join = replace(nodes["pairs"], left=left)
+        predicate = Expr("eq", (col("p"), col("fk")))
+    else:
+        join = Join("pairs", left, "many", kind, (JoinKey("x", "fk"),), boolean(True))
+        predicate = boolean(True)
+    where = replace(nodes["range"], predicate=predicate)
+    plan = replace(source.plan, nodes=(*reads, join, where, nodes["sum_amount"]), subplans=())
+    if not reduction:
+        plan = replace(plan, nodes=plan.nodes[:-1], root=where.id, output=("amount",))
+    return replace(source, plan=plan, tables=(values, probe, many))
+
+
 @unittest.skipUnless(SOLVER, "requires Z3")
 class ScalarVisitsTest(unittest.TestCase):
     def check_guarded(self, pair, expected):
@@ -100,6 +127,95 @@ class ScalarVisitsTest(unittest.TestCase):
         self.check_guarded(pair, False)
         self.assertEqual(ordered_difference(pair, False), "unsat")
         self.assertEqual(ordered_difference(pair, True), "sat")
+
+    def test_scheduled_lookup_keeps_its_prefix_with_a_different_propagated_key(self):
+        # Decimal storage uniqueness allows a direct lookup. The general
+        # key propagation rule sees only the integer key on the left.
+        def by_fee(source):
+            values, probe, many = source.tables
+            many = replace(many, columns=(*many.columns, Column("fee", "Decimal(34,2)", False)),
+                           unique_keys=(UniqueKey(("fee",), False),))
+            nodes = source.plan.node_map()
+            scan = nodes["many"]
+            nodes["many"] = replace(scan, columns=(*scan.columns, ScanColumn("fee", "fee")))
+            copies = tuple(copy_column(k, k) for k in ("p", "other", "amount"))
+            nodes["base"] = Project("base", "probe", copies, True)
+            nodes["pairs"] = replace(nodes["pairs"], left="base")
+            pred = nodes["range"].predicate
+            test = Expr("eq", (col("other"), col("fee")))
+            nodes["range"] = replace(nodes["range"], predicate=replace(pred, args=(*pred.args, test)))
+            return replace(source, tables=(values, probe, many), plan=replace(source.plan, nodes=tuple(nodes.values())))
+
+        pair = tuple(map(by_fee, products(unique=True, fused=False)))
+        self.check_guarded(pair, True)
+        for compact in (False, True):
+            self.assertEqual(ordered_difference(pair, compact), "unsat")
+
+    def test_scalar_filter_retains_order_with_two_direct_unique_scans(self):
+        pair = []
+        for source in products(unique=True, fused=False):
+            values, probe, many = source.tables
+            many = replace(many, unique_keys=(UniqueKey(("fk",), False),))
+            pair.append(replace(source, tables=(values, probe, many)))
+        self.check_guarded(pair, True)
+        for compact in (False, True):
+            self.assertEqual(ordered_difference(pair, compact), "unsat")
+
+    def test_hiding_a_scan_preserves_the_bag_but_can_reorder_sum_inputs(self):
+        for reduction in (False, True):
+            pair = tuple(projected_product("cross", names, reduction=reduction) for names in ((), ("p",)))
+            for compact in (False, True):
+                self.assertEqual(ordered_difference(pair, compact), "sat")
+            expected = None if reduction else "bag"
+            self.assertEqual(projected_observation(*map(ValidatedPlan, pair)), expected)
+            if reduction:
+                for a, b in (pair, pair[::-1]):
+                    self.assertIsNone(verify.build_transformation_pair_problem(
+                        a, b, 10**18, observation_snapshot=a, structural_only=True))
+
+    def test_reordering_duplicate_aliases_preserves_the_compact_lookup_side(self):
+        for kind in ("inner", "right"):
+            for right_key in (False, True):
+                with self.subTest(kind=kind, right_key=right_key):
+                    pair = tuple(projected_product(kind, names, right_key=right_key)
+                                 for names in (("x", "y"), ("y", "x")))
+                    for compact in (False, True):
+                        self.assertEqual(ordered_difference(pair, compact), "unsat")
+                    self.assertEqual(projected_observation(*map(ValidatedPlan, pair)), "bag")
+
+    def test_outer_lookup_can_interleave_a_miss_before_a_match(self):
+        source = projected_product("left", ("x", "y"), right_key=True)
+        nodes = source.plan.node_map()
+        nodes["right_map"] = Project("right_map", "many", (copy_column("fk", "fk"),), True)
+        nodes["pairs"] = replace(nodes["pairs"], right="right_map")
+        mapped = replace(source, plan=replace(source.plan, nodes=tuple(nodes.values())))
+        pair = source, mapped
+        # A direct lookup visits the probes in order. With propagation
+        # disabled the map forces all matches to precede every miss.
+        self.assertEqual(ordered_difference(pair, False), "sat")
+        self.assertEqual(ordered_difference(pair, True), "unsat")
+        self.assertIsNone(projected_observation(*map(ValidatedPlan, pair)))
+
+    def test_another_integer_column_does_not_cover_the_key(self):
+        source = projected_product("inner", ("y", "x"))
+        values, probe, many = source.tables
+        probe = replace(probe, columns=(*probe.columns, Column("alt", "Int64", False)))
+        scan = source.plan.node_map()["probe"]
+        source = change(replace(source, tables=(values, probe, many)), "probe",
+                        columns=(*scan.columns, ScanColumn("alt", "alt")))
+        columns = source.plan.node_map()["map"].columns
+        wrong = change(source, "map", columns=(columns[0], copy_column("x", "alt"), columns[2]))
+        for compact in (False, True):
+            self.assertEqual(ordered_difference((source, wrong), compact), "sat")
+        self.assertIsNone(projected_observation(ValidatedPlan(source), ValidatedPlan(wrong)))
+
+        # Comparing the non-key can give four matches even though the
+        # projected key is unique. Only its exact copy can use two slots.
+        for plan, size in ((source, 2), (wrong, 4)):
+            script = smt.Script()
+            db = relation.Database(plan, 2, script, logical_key_compaction=True)
+            evaluator = relation.Evaluator(plan, db, Encoder(script))
+            self.assertEqual(len(evaluator.node("pairs").certain().rows), size)
 
     def test_repeated_matches_below_sum_preserve_the_amounts_in_order(self):
         for distinct in (False, True):

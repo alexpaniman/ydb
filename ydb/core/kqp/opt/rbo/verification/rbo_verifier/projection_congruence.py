@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from .aggregate_inputs import fold_double_deduplication
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
+from .join_traversal import traversal_changes
 from .ir import (
     Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
     ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
@@ -12,6 +13,7 @@ from .ir import (
 )
 from .logical_congruence import _PURE, input_cardinality_bound, proven_observation
 from .row_lifting import _pure_project
+from .subquery_rules import bag_observed_nodes
 from .types import STRING_TYPES, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES
 
 
@@ -173,6 +175,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
     binding_ids = {}
     window_names = {}
     composite_joins = {}
+    join_sites = {}
     private_prefixes = private_union_prefixes(context.snapshot.plan, context.nodes) if expand_top_sort else set()
     # A direct one-to-one copy of a live field forwards the original input
     # demand. Keep a map that can fan one partial input out to several lanes.
@@ -447,6 +450,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
                 return seen[key]
             spec, columns = (node.phase, node.limit, keys), inputs
         elif isinstance(node, Join):
+            join_sites[key] = site
             left, right = (c for _, c in children)
             # Even a shared scan supplies independent left and right row
             # occurrences. Outer joins can NULL-extend one of these copies.
@@ -519,7 +523,21 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
                 # Hashing the same conjunction in another key order can change
                 # the visitation. Only forget it behind the checked full sort.
                 records[site] = (op, ports, (kind, "unordered conjunction", tuple(sorted(keys)), predicate))
-    return (records, stream, outputs), layouts
+    # A pass-through map can hide a direct scan or change the projected
+    # key used to compact a later join. Match the orientation at every
+    # site where some consumer can observe it. Synthetic products have
+    # already checked both original orders.
+    visits = {}
+    if join_sites and not product_filters:
+        bags = {} if context.logical_result_ordered() else bag_observed_nodes(context, context.nodes)
+        relevant = {name: site for name, site in join_sites.items() if not bags.get(name)}
+        if relevant:
+            for name, change in traversal_changes(context).items():
+                if name in relevant:
+                    if change is None:
+                        raise _OutsideProjectionProof
+                    visits[relevant[name]] = change
+    return (records, stream, outputs, visits), layouts
 
 
 def same_boolean_enclosure(left, right, left_body, right_body):
