@@ -3464,7 +3464,7 @@ An optional grouped step records its keys and signed 64-bit sums. Equal
 sum inputs in a group give the same wrapped integer, including the same
 NULL result when all inputs are NULL.
 
-For [filter bounds](rbo_verifier/window_filters.py), follow the
+For [filter bounds](rbo_verifier/scan_filters.py), follow the
 truth value required by WHERE. A true conjunction requires every
 operand to be true. A false disjunction requires every operand to be
 false. Intersect the required integer ranges in those two cases. In
@@ -4655,6 +4655,21 @@ has at most 65,536 inputs even at a table bound of 10¹⁸. If one result
 can still round differently, the [projection check](rbo_verifier/reduction_projection.py)
 can retain the stable columns and NULL tests. It checks every filter and
 order key that can affect which rows survive.
+
+For a direct scan through filters and projections, [ScanGroup](rbo_verifier/aggregate_inputs.py)
+tracks direct aliases of stored columns. A computed field loses its link
+to storage, even if its output name is unchanged. The same [filter
+bounds](rbo_verifier/scan_filters.py) used for window inputs constrain
+only the rows reaching this aggregate. The two plans' original predicates
+must still match. No condition is added to the database being checked.
+
+Fixing the grouping keys bounds the number of rows per group. Fixing
+the argument as well bounds copies of one value in an ordinary AVG.
+For example, one copy of each integer from 0 to 100,000,000 contributes
+at most 5,000,000,050,000,000 to any partial sum. This fits in 53 bits.
+Two copies can exceed that limit. A cap on rows per (key, value) applies
+within a group by that key. It cannot give the same guarantee for a
+global average where several keys can supply copies of the same value.
 
 Internal nodes must have a single consumer and cannot be exposed through
 subplans. The verifier validates the reconstructed schema and compares

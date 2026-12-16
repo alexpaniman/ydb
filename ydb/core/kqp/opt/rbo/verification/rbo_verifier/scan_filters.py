@@ -1,10 +1,32 @@
-"""Local bounds for stored rows that survive the window pipeline's filters."""
+"""Local bounds for stored rows that survive filters before a reduction."""
 
 from dataclasses import replace
 
 from .bounds import TableRowBounds
 from .predicate_facts import integer_comparison_interval
 from .types import ordinary_integer_comparison_compatible
+
+
+def stored_filter(expr, aliases, columns):
+    """Translate only the logical atoms used by the window filter analysis.
+
+    An unrecognized expression is an unrestricted alternative, even when
+    negated. Only a direct alias can name the original stored integer.
+    """
+    op = expr.kind
+    if op == "column" and expr.column in aliases:
+        name = aliases[expr.column]
+        column = columns[name]
+        return "stored", name, (column.type, column.nullable)
+    if op == "literal":
+        return "literal", expr.result_type, expr.value
+    if op == "not":
+        return "not", stored_filter(expr.args[0], aliases, columns)
+    if op in {"and", "or"}:
+        return op, tuple(stored_filter(a, aliases, columns) for a in expr.args)
+    if op in {"eq", "lt", "lte", "gt", "gte"}:
+        return op, expr.null_safe, *(stored_filter(a, aliases, columns) for a in expr.args)
+    return ("unknown",)
 
 
 def _intersect(ranges, other):

@@ -27,10 +27,10 @@ from .test_integral_average import SOLVER
 from .test_logical_congruence import split_distinct_pair
 
 
-def _restrict(plan, value=2., columns=("x", "v")):
+def _restrict(plan, value=2., columns=("x", "v"), *, extra=()):
     scan, *tail = plan.plan.nodes
     literal = Expr("literal", result_type="Double", value=floating.exact_bits(value).atom, nullable=False)
-    comparisons = tuple(Expr("eq", (Expr("column", column=c), literal)) for c in columns)
+    comparisons = tuple(Expr("eq", (Expr("column", column=c), literal)) for c in columns) + extra
     test = comparisons[0] if len(comparisons) == 1 else Expr("and", comparisons)
     keep = Filter("keep", scan.id, test)
     nodes = tuple(replace(n, input=keep.id) if getattr(n, "input", None) == scan.id else n for n in tail)
@@ -48,6 +48,46 @@ def _append(snapshot, node, output):
 
 
 class DoubleSplitTest(unittest.TestCase):
+    def test_filtered_integer_average_separates_group_size_and_value_multiplicity(self):
+        pair = split_distinct_pair(True, average=True, required_value=False,
+                                   source_type="Int64", argument_type="Double", distinct="avg")
+
+        def between(column, lo, hi):
+            field = Expr("column", column=column)
+            lower = Expr("literal", result_type="Int64", value=lo, nullable=False)
+            return Expr("and", (Expr("lte", (lower, field)), Expr("lte", (field, replace(lower, value=hi)))))
+
+        narrow = between("v", 1, 100000000)
+        key = between("k", 1, 1)
+        escape = Expr("or", (narrow, key))
+        cap = KeyRowBound("t", ("k", "v"), 1)
+        limits = TableRowBounds(10**18, {}, key_row_bounds=(cap,))
+        for predicate, bound, expected in (
+                (narrow, 3, "bag"),
+                (escape, 3, None),
+                (key, 3, None),
+                (narrow, 10**18, None),
+                (narrow, limits, "bag"),
+                (narrow, replace(limits, key_row_bounds=(replace(cap, maximum=2),)), None),
+                (narrow, replace(limits, key_row_bounds=(replace(cap, columns=("k", "v", "x")),)), None),
+                (between("v", 0, 0), 10**18, "bag"),
+                (between("v", 1, 1), 10**18, None),
+                (between("v", 2**53 + 1, 2**53 + 1), 3, "bag")):
+            with self.subTest(predicate=predicate, bound=bound):
+                sides = [ValidatedPlan(_restrict(s, columns=("x",), extra=(predicate,))) for s in pair]
+                for a, b in (sides, sides[::-1]):
+                    self.assertEqual(split_aggregate_observation(a, b, bound), expected)
+
+    def test_distinct_uses_storage_range_on_the_aliased_argument_only(self):
+        pair = split_distinct_pair(True, average=True, required_value=False,
+                                   source_type="Double", argument_type="Int64", distinct="avg")
+        sides = tuple(map(ValidatedPlan, pair))
+        for column, maximum, expected in (("x", 100000000, [0, 1]), ("k", 100000000, [0]),
+                                         ("x", 1000000000, [0])):
+            limits = TableRowBounds(10**18, {}, integer_ranges={("t", column): (0, maximum)})
+            self.assertEqual(independent_projection(sides, limits, (), require_all=False), expected)
+            self.assertIsNone(independent_projection(sides, limits, (), require_all=True))
+
     def test_integer_average_padding_requires_definite_null(self):
         _, split = split_distinct_pair(True, average=True, source_type="Int16", argument_type="Double", distinct="avg")
         _, mean = split.plan.node_map()["merged"].aggregates

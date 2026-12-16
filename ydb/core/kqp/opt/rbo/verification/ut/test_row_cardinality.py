@@ -13,7 +13,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import input_cardinality_bound
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_cardinality import outer_join_bound
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.window_filters import filtered_domain
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scan_filters import filtered_domain, stored_filter
 
 
 def small_bags():
@@ -36,11 +36,12 @@ def maxima(left_bags, right_bags, equal_nulls, keep):
     return total, per_key, groups_per_key
 
 
-class WindowFilterTest(unittest.TestCase):
+class ScanFilterTest(unittest.TestCase):
     def test_integer_ranges_cover_all_selected_rows(self):
         x = ("stored", "x", ("Int8", True))
         y = ("stored", "y", ("Int8", True))
         table = Table("t", tuple(Column(c, "Int8", True) for c in ("x", "y")), ())
+        aliases = {"first": "x", "second": "y"}
         rows = list(product((None, -128, -1, 0, 1, 127), repeat=2))
         atoms = []
         for field, column in enumerate((x, y)):
@@ -51,15 +52,20 @@ class WindowFilterTest(unittest.TestCase):
                     args = (literal, column) if reverse else (column, literal)
                     outcomes = [None if v is None else compare(1, v) if reverse else compare(v, 1)
                                 for v in (row[field] for row in rows)]
-                    atoms.append(((name, False, *args), outcomes))
+                    field_expr = Expr("column", column=("first", "second")[field])
+                    value_expr = Expr("literal", result_type="Uint32", value=1, nullable=False)
+                    expr = Expr(name, (value_expr, field_expr) if reverse else (field_expr, value_expr))
+                    self.assertEqual(stored_filter(expr, aliases, table.column_map()), (name, False, *args))
+                    atoms.append((expr, outcomes))
         # A disjunction can be TRUE while one operand is NULL, and
         # negation of the same expression still preserves UNKNOWN.
         for (a, xs), (b, ys), op in product(atoms, atoms, ("and", "or")):
-            predicate = (op, (a, b))
+            predicate = Expr(op, (a, b))
             decisive = op == "or"
             outcomes = [decisive if decisive in (u, v) else None if None in (u, v) else not decisive
                         for u, v in zip(xs, ys)]
-            for term, want in ((predicate, True), (("not", predicate), False)):
+            for expr, want in ((predicate, True), (Expr("not", (predicate,)), False)):
+                term = stored_filter(expr, aliases, table.column_map())
                 domain = filtered_domain(table, 50, [term])
                 for row, outcome in zip(rows, outcomes):
                     if outcome is not want:
@@ -70,6 +76,18 @@ class WindowFilterTest(unittest.TestCase):
                         if limits is not None:
                             self.assertIsNotNone(value, term)
                             self.assertTrue(limits[0] <= value <= limits[1], (term, row, limits))
+
+    def test_computed_or_unrelated_columns_do_not_restrict_the_stored_field(self):
+        table = Table("t", (Column("x", "Int64", True),), ())
+        copied = Expr("column", column="copy")
+        zero = Expr("literal", result_type="Int64", value=0, nullable=False)
+        predicate = Expr("eq", (copied, zero))
+        for other in (Expr("column", column="x"), Expr("mul", (copied, zero))):
+            unbounded = Expr("eq", (other, zero))
+            for expr in (unbounded, Expr("or", (predicate, unbounded)),
+                         Expr("not", (Expr("and", (predicate, unbounded)),))):
+                term = stored_filter(expr, {"copy": "x"}, table.column_map())
+                self.assertEqual(filtered_domain(table, 1000, [term]), 1000)
 
     def test_filter_intersection_and_unrestricted_alternatives(self):
         table = Table("t", (Column("k", "Int64", False), Column("v", "Int64", True)),

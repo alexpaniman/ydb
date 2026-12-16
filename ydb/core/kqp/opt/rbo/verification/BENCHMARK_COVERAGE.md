@@ -4201,6 +4201,50 @@ structural and conditional schedule proofs at two and 10¹⁸ rows.
 At one row explicit SMT found witnesses in all 80 directions, 68 by
 disjoint outcomes and 12 by binary64 ground replay.
 
+### Filtered integer averages in mixed groups
+
+Generate `filtered-averages` with [the input generator](tools/regression_inputs.py)
+and capture through `Logical rewrites II` in generic mode. Use the first
+snapshot as the observation. Each of the 72 inputs combines an integer
+AVG with a Double MIN, SUM or AVG. The filters vary the integer argument
+and primary key bounds. An alternative such as `v BETWEEN 1 AND 3 OR k = 1`
+allows every integer when the key is 1.
+
+Each row counts both directions of every comparison. The previous binary
+used explicit SMT for the 55 three-row proofs. Both runs used a 12-second
+solver budget and a 20-second construction budget per bound.
+
+| Rows per table | Proved at `643cf9b2145` | Proved now | Unknown now |
+|---|---:|---:|---:|
+| 3 | 55 | 120 | 24 |
+| 10¹⁸ | 0 | 68 | 76 |
+
+All 188 current proofs use the [split aggregate certificate](TRUSTED_CORE.md#logical-aggregates-split-across-union-all).
+All 100 unknowns prove the Double column independently of rounding.
+Replaying the reported input restrictions proved the complete result in
+all 100 cases. The unrestricted checks at two rows with `--explicit-rows`
+proved all 144 comparisons. Changing only the expanded plan's Double
+filter from `x = 2.0` to `x = 4.0` or from `x > 0.0` to `x < 0.0` removed
+both the structural and matching schedule proofs. Explicit SMT found
+a one-row counterexample in every direction.
+
+For inputs 26, 38, 50 and 62, limit each integer value to one occurrence
+within its group with `--max-key-rows /Root/t:v=1` for global groups
+and `--max-key-rows /Root/t:k,v=1` for groups by k. All eight directions
+prove at 10¹⁸. Allowing two copies leaves all eight open. Using (k, v)
+for the global cases or (k, id) for the grouped cases also leaves them open.
+
+For a timing sample use forward cases 1, 13, 28, 40, 57 and 69. These
+cover the three aggregate combinations with and without grouping. Each
+run used six separate processes sequentially on one CPU, with a four-second
+solver budget and 20 seconds for construction per query. Running the
+previous binary first and then reversing the order gave 23.88 and
+24.30 seconds at three rows, versus 5.59 and 5.60 seconds now. The
+previous binary proved three and two cases respectively. The new one
+proved all six both times. At 10¹⁸ the two timings overlapped (4.77
+and 6.95 seconds previously, 5.02 and 5.64 now), with the number of
+proofs increasing from zero to six.
+
 ### Mixed Double reductions
 
 Generate `mixed-double` with [the input generator](tools/regression_inputs.py)

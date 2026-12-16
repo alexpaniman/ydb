@@ -8,7 +8,7 @@ shared scans, additional aggregates and the original terminal observation.
 from collections import defaultdict
 from dataclasses import replace
 
-from .aggregate_inputs import direct_group_columns, moment_requirements, stable_double_reduction
+from .aggregate_inputs import moment_requirements
 from .analysis import ValidatedPlan
 from .bounds import KeyRowBound, TableRowBounds, table_rows
 from .group_cardinality import scan_source
@@ -185,19 +185,13 @@ def double_group_proof(before, after, observation, bound, timeout_ms, solver):
     # Doubles. Otherwise try one row per group, including NULL keys.
     maximum = 2
     for matched in groups:
-        nodes = matched.direct.snapshot.plan.node_map()
-        source = nodes[matched.group.input]
-        if any(t.output in matched.unstable and not stable_double_reduction(
-                source, t, nodes, distinct=t.distinct, max_rows=2) for t in matched.group.aggregates):
+        trial = replace(matched.inputs, rows=min(2, matched.inputs.rows))
+        if any(t.output in matched.unstable and not trial.stable(t) for t in matched.group.aggregates):
             maximum = 1
             break
 
-    direct = groups[0].direct.snapshot
-    location = direct_group_columns(groups[0].group, direct.plan.node_map())
-    if location is None:
-        return None
-    name, fixed = location
-    table = direct.table_map()[name]
+    table, fixed = groups[0].inputs.table, groups[0].inputs.fixed
+    name = table.name
     if table.derived_from or table_rows(bound, table) <= maximum:
         return None
     limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound

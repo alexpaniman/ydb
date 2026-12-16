@@ -11,8 +11,8 @@ from .bounds import (
     rows_with_fixed_columns, table_rows,
 )
 from .ir import NativePartitionStep, NativeWindowProgram, Table
+from .scan_filters import filtered_domain
 from .types import INTEGER_TYPES, integer_bounds
-from .window_filters import filtered_domain
 
 
 class ReductionLimit(ValueError):
