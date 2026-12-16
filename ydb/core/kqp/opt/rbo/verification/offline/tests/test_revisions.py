@@ -110,3 +110,13 @@ class RevisionTest(unittest.TestCase):
         self.assertEqual(len({case["sha256"] for case in manifest.values()}), 2304)
         self.assertEqual({case["family"] for case in manifest.values()},
                          {"membership", "outer_join", "scalar", "top", "grouped", "correlated"})
+
+    def test_scalar_limits_slice_the_result_outside_the_correlated_lookup(self):
+        directory = self.root / "limits"
+        manifest = generate(directory, scalar_limits=True)
+        self.assertEqual(len({case["sha256"] for case in manifest.values()}), 102)
+        self.assertEqual(manifest["skip-16-13.sql"]["link"], "l.k = r.id")
+        query = (directory / "queries" / "skip-16-13.sql").read_text()
+        self.assertIn("r.v IS NOT NULL) AS x", query)
+        self.assertTrue(query.endswith("ORDER BY l.id DESC LIMIT 1 OFFSET 1;\n"))
+        self.assertNotIn("output-16-12.sql", manifest)
