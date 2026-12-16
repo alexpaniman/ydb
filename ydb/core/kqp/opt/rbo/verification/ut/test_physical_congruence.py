@@ -66,17 +66,20 @@ def checked_filter_pair(membership, *, nullable=False, explicit_error=False):
     return snapshot(join, both), snapshot(use, replace(join, left=use.id), replace(both, predicate=keep))
 
 
-def checked_range_pair(*, explicit_error=False, upper_op="add", upper_offset=3, upper_source="values"):
+def checked_range_pair(*, explicit_error=False, upper_op="add", upper_offset=3, upper_source="values", single=False):
     def col(name):
         return Expr("column", column=name)
 
     def lit(value, kind="Int64"):
         return Expr("literal", result_type=kind, nullable=False, value=value)
 
-    tables = tuple(Table(t, (Column("v", "Int64", True),), ()) for t in ("values", "probe"))
+    tables = (Table("values", (Column("v", "Int64", True),), ()),
+              Table("probe", (Column("v", "Int64", not single),), ()))
     probe = Scan("probe", "probe", (ScanColumn("v", "p"),), None, None)
     prefix = [probe]
     for name, table, op, offset in (("lo", "values", "add", 1), ("hi", upper_source, upper_op, upper_offset)):
+        if name == "hi" and single:
+            break
         scan = Scan(name + "_scan", table, (ScanColumn("v", "v"),), None, None)
         shift = Expr(op, (col("v"), lit(offset)), result_type="Int64", nullable=True)
         project = Project(name + "_shift", scan.id, (Projection("k", shift),), False)
@@ -101,8 +104,22 @@ def checked_range_pair(*, explicit_error=False, upper_op="add", upper_offset=3, 
     def snapshot(*suffix):
         return Snapshot(tables, Plan((*prefix, *suffix), suffix[-1].id, ("p",), ()), unordered_result=True)
 
-    return snapshot(low, high, where), snapshot(replace(low, kind="inner", predicate=first),
-                                                replace(high, kind="inner", predicate=second))
+    fused = replace(low, kind="inner", predicate=first)
+    if single:
+        return snapshot(low, replace(where, input=low.id, predicate=first)), snapshot(fused)
+    return snapshot(low, high, where), snapshot(fused, replace(high, kind="inner", predicate=second))
+
+
+def sum_after_filter(snapshot, field="amount"):
+    """Signed inputs can overflow a partial sum and then cancel in a different order."""
+    columns = tuple(Column(k, "Decimal(34,2)", True) for k in ("amount", "other"))
+    tables = tuple(replace(t, columns=(*t.columns, *columns)) if t.name == "probe" else t for t in snapshot.tables)
+    read = tuple(ScanColumn(c.name, c.name) for c in columns)
+    nodes = tuple(replace(n, columns=(*n.columns, *read)) if n.id == "probe" else n for n in snapshot.plan.nodes)
+    trait = AggregateTrait(field, "sum", "paid", "Decimal(35,2)", True, False, False)
+    group = Aggregate("sum_amount", snapshot.plan.root, (), (trait,), "undefined", False)
+    return replace(snapshot, tables=tables, plan=replace(snapshot.plan, nodes=(*nodes, group), root=group.id,
+                                                        output=("paid",)))
 
 
 def joined(kind, routes, hash_functions=("HashV1", "HashV1")):
@@ -250,6 +267,44 @@ def distinct_unwrap_pair(*, second=False, fallback=0, mapped=False):
 
 @unittest.skipUnless(SOLVER, "requires Z3")
 class EndpointCongruenceTest(unittest.TestCase):
+    def test_checked_singletons_preserve_decimal_visits(self):
+        for single in (True, False):
+            pair = tuple(map(sum_after_filter, checked_range_pair(single=single)))
+            for a, b in (pair, pair[::-1]):
+                problem = verify.build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+                self.assertEqual(problem.proof_method, "logical_checked_filter_congruence")
+                self.assertEqual(verify.solve(problem, "unused", 10**18, 1000).status, "VERIFIED_BOUNDED")
+            # The two original scalar checks can fail. The explicit-error
+            # variant lets the independent kernel compare both outcomes.
+            a, b = map(sum_after_filter, checked_range_pair(single=single, explicit_error=True))
+            raw = verify.build_logical_kernel_problem_for_tests(a, b, 2, 10000)
+            self.assertIsNone(raw.proof_method)
+            self.assertEqual(verify.solve(raw, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+
+    def test_singleton_proof_keeps_the_sum_input_and_guard_capacity(self):
+        def proof(a, b, rows):
+            return checked_filter_observation(ValidatedPlan(a), ValidatedPlan(b), rows, (a, b))
+
+        for single in (True, False):
+            left, right = checked_range_pair(single=single)
+            a, b = map(sum_after_filter, (left, right))
+            self.assertIsNone(proof(a, sum_after_filter(right, "other"), 10**18))
+            self.assertIsNone(proof(a, b, 1 << 64))
+            self.assertEqual(proof(a, b, TableRowBounds(1 << 64, {"values": 2})), "bag")
+            left, right = checked_range_pair(single=single, explicit_error=True)
+            raw = verify.build_logical_kernel_problem_for_tests(
+                sum_after_filter(left), sum_after_filter(right, "other"), 1, 10000)
+            self.assertEqual(verify.solve(raw, SOLVER, 1, 10000).status, "COUNTEREXAMPLE")
+
+    def test_only_keyless_singleton_joins_get_the_visit_proof(self):
+        # A leading comparison moved below a left join or a membership
+        # test can change the traversal. Bag equality alone is insufficient.
+        for membership in (False, True):
+            a, b = map(sum_after_filter, checked_filter_pair(membership))
+            self.assertIsNone(checked_filter_observation(ValidatedPlan(a), ValidatedPlan(b), 10**18, (a, b)))
+        a, b = map(sum_after_filter, checked_range_pair(upper_source="probe"))
+        self.assertIsNone(checked_filter_observation(ValidatedPlan(a), ValidatedPlan(b), 10**18, (a, b)))
+
     def test_checked_range_counts_null_groups_and_preserves_errors(self):
         for op in ("add", "sub"):
             before, after = checked_range_pair(upper_op=op)

@@ -311,7 +311,13 @@ def _checked_comparison(context, source, term, guards, *, needle=None):
     return None
 
 
-def _distinct_count_source(context, guard):
+def _scalar_count_fits(context, group, row_bound):
+    """Keep the COUNT guard meaningful even when the probe can be much larger."""
+    maximum = input_cardinality_bound(context.snapshot, group.input, row_bound, context.schemas)
+    return maximum is not None and maximum < 1 << 64
+
+
+def _distinct_count_source(context, guard, row_bound):
     """Find a bag whose distinct integer keys are counted by the scalar guard."""
     from .physical_congruence import _closed_lookup
     nodes = context.nodes
@@ -321,6 +327,8 @@ def _distinct_count_source(context, guard):
     _, unique = projection_chain(nodes, nodes[group.input])
     if (not isinstance(unique, Aggregate) or len(unique.keys) != 1
             or any(t.function != "distinct" for t in unique.aggregates)):
+        return None
+    if not _scalar_count_fits(context, group, row_bound):
         return None
     key, = unique.keys
     source = nodes[unique.input]
@@ -382,8 +390,7 @@ def _checked_join_form(context, guard, value, row_bound):
     # even on empty input. Each probe reaches the same comparison once.
     # With no probes the guarded right input remains in the same position.
     group = nodes[nodes[guard].input]
-    maximum = input_cardinality_bound(context.snapshot, group.input, row_bound, context.schemas)
-    if maximum is None or maximum >= 1 << 64:
+    if not _scalar_count_fits(context, group, row_bound):
         return None
     rewritten = dict(nodes)
     rewritten[site_id] = replace(cross, id=site_id, kind="inner", predicate=site.predicate)
@@ -425,7 +432,7 @@ def _checked_range_form(context, guards, row_bound):
         # reaches the first comparison. Splitting AND can skip the second
         # comparison on UNKNOWN, so require that its check cannot fail
         # independently of the first one.
-        a, b = (_distinct_count_source(context, k) for k in (low.right, high.right))
+        a, b = (_distinct_count_source(context, k, row_bound) for k in (low.right, high.right))
         if (a is None or b is None or proven_observation(
                 a, b, before_evaluation=True, row_bound=row_bound,
                 schemas=(context.schemas, context.schemas), preserve_scan_order=False) != "bag"):
@@ -438,19 +445,23 @@ def _checked_range_form(context, guards, row_bound):
     return None
 
 
-def _checked_filter_form(validated, guards, row_bound):
+def _fused_scalar_comparisons(context, guards, row_bound):
+    """Move predicates only onto private, keyless joins with singleton right inputs."""
+    if context.snapshot.plan.subplans:
+        return None
+    if len(guards) == 2:
+        return _checked_range_form(context, guards, row_bound)
+    if len(guards) == 1:
+        guard, = guards
+        return _checked_join_form(context, guard, guards[guard], row_bound)
+    return None
+
+
+def _split_checked_filter(context, guards):
     """Split only at a leading test, retaining the checked Project at its original site."""
     from .projection_congruence import _live_fields
-    context = analyze_validated(validated)
     nodes = context.nodes
-    plan = validated.snapshot.plan
-    if len(guards) == 2 and not plan.subplans:
-        return _checked_range_form(context, guards, row_bound)
-    if len(guards) == 1 and not plan.subplans:
-        guard, = guards
-        fused = _checked_join_form(context, guard, guards[guard], row_bound)
-        if fused is not None:
-            return fused
+    plan = context.snapshot.plan
     calls = {}
     for sub in plan.subplans:
         if (not isinstance(sub, InSubplan) or sub.dependencies or sub.predicate or sub.element or sub.bound_body
@@ -461,7 +472,7 @@ def _checked_filter_form(validated, guards, row_bound):
         if site in calls or not guards.keys().isdisjoint(_plan_descendants(nodes, sub.root)):
             return None
         calls[site] = sub
-    fresh = fresh_names(validated)
+    fresh = fresh_names(context)
     rewritten = dict(nodes)
     uses = {}
     for node in plan.nodes:
@@ -504,7 +515,7 @@ def _checked_filter_form(validated, guards, row_bound):
         uses[guard] = test
     if uses.keys() != guards.keys() or any(rewritten[k] is nodes[k] for k in calls):
         return None
-    form = ValidatedPlan(subquery_form(validated.snapshot, rewritten, rewritten, ()))
+    form = ValidatedPlan(subquery_form(context.snapshot, rewritten, rewritten, ()))
     # The equality must be the only use of this partial field. In
     # particular, no join key, residual or second consumer of a shared
     # producer may depend on it, even through a chain of aliases.
@@ -555,18 +566,28 @@ def checked_filter_observation(before, after, row_bound, originals):
                         nodes[node.id] = replace(node, columns=tuple(
                             replace(item, require_at_most_one=None) for item in node.columns))
             checks.append(guards)
-            forms.append(ValidatedPlan(subquery_form(snapshot, nodes, nodes, snapshot.plan.subplans)))
+            forms.append(subquery_form(snapshot, nodes, nodes, snapshot.plan.subplans))
         if len(checks[0]) != len(checks[1]) or len(checks[0]) > 16:
             return None
-        transformed = _checked_filter_form(before, checks[0], row_bound)
+        context = analyze_validated(before)
+        transformed = _fused_scalar_comparisons(context, checks[0], row_bound)
+        if transformed is not None:
+            # Each right side emits exactly one row even on empty input.
+            # The keyless join visits each left occurrence once. Applying
+            # the same comparisons there instead of in a following filter
+            # preserves the live stream, including duplicates. Replay the
+            # same reduction visits and merges through the unchanged DAG.
+            if projected_observation(transformed, after, require_layout_change=False, preserve_traits=True) == "bag":
+                return "bag"
+        else:
+            transformed = _split_checked_filter(context, checks[0])
         if transformed is None or projected_observation(transformed, after, require_layout_change=False) != "bag":
             return None
+        left, right = map(ValidatedPlan, forms)
     except (AnalysisError, SnapshotError):
         return None
-    # Reordering the rows of a join can affect reductions. Require a
-    # separate proof with no scan-order assumption for all ordinary
-    # expressions, sets, residuals and aggregates on both sides.
-    left, right = forms
+    # Other changes can reorder joined rows. Check ordinary values and
+    # reductions separately with no scan-order assumption.
     return proven_observation(left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
                               schemas=(left.schemas, right.schemas), preserve_scan_order=False)
 
