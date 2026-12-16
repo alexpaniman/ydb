@@ -58,6 +58,13 @@ with an open stage at two rows. These counts describe the individual
 rewrites. The [physical endpoint check](#physical-endpoint-results)
 compares the Initial and routed Final results directly.
 
+All six Decimal SUM rewrite gaps at 10¹⁸ have [conditional proofs](native_adapter/README.md#bounding-decimal-sums-across-joins)
+that retain the row limit on every table. Q25 limits sales per customer
+and item, two Q54 checks limit store sales per customer, and three Q77
+checks limit the ranges of the two call center keys. Q54 scalar inlining
+also needs the calendar dependency above. None of these conditions is
+assumed in the table of unrestricted results.
+
 With [shared type annotations](TRUSTED_CORE.md#reading-repeated-type-annotations),
 the [batch verifier](offline/README.md#quick-batch-check) averaged 20.26
 seconds for 886 rewrites at two rows, down from 25.19 seconds at
