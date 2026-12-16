@@ -905,10 +905,10 @@ for the other verified restrictions.
 
 For a logical transformation pair, the ordinary `verify` command can
 prove that every eligible name must be evaluated even if the result
-limit discards some rows. Try the Q84 filter rewrite.
+limit discards some rows. Try the Q84 rewrite from Sort and Limit to TopSort.
 
 ```bash
-pair="$corpus/cases/tpcds-q84-r0-s0-push-filters-before-inlining"
+pair="$corpus/cases/tpcds-q84-r0-s0-logical-rewrites-ii"
 plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
 python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000 \
   --table-rows /Root/test/ds/customer=10 --table-rows /Root/test/ds/store_returns=11
@@ -927,12 +927,14 @@ byte caps. In Q84 the `restricted_proofs.max_text_bytes` replay limits
 only `customer.c_first_name` to 2,147,483,646 bytes. One more byte leaves
 the comparison open.
 
-To check the change from Sort plus Limit to TopSort, use
-`tpcds-q84-r0-s0-logical-rewrites-ii` in the same command. Both rewrites
-need this check because the sort implementation can affect which names
-are evaluated. For names assembled from several scans, the verifier
-also checks whether a unique lookup fixes all components before other
-joins duplicate the row.
+For the earlier filter pushdown, set `pair` to
+`$corpus/cases/tpcds-q84-r0-s0-push-filters-before-inlining` and rerun
+the commands without the two `--table-rows` options. Both plans feed
+the same rows in the same order to the same name calculation, sort and
+limit. That proof needs no byte cap at 10¹⁸ rows per table. The later
+TopSort rewrite can change which discarded names are evaluated. For
+names assembled from several scans, the verifier also checks whether
+a unique lookup fixes all components before other joins duplicate the row.
 
 Use `verify-concat-inputs` to check a logical pair directly under this
 condition. The report lists the affected projections in

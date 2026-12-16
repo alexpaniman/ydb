@@ -366,6 +366,16 @@ class ProductReductionTest(unittest.TestCase):
                 self.assertEqual(self.stream_mismatch(products(), compact, mode), "unsat")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_repeated_matches_reach_checked_projection_in_order(self):
+        from .test_checked_concat import _name_product
+
+        pair = _name_product(False), _name_product(True)
+        for compact in (False, True):
+            for mode in ("baseline", "factored"):
+                with self.subTest(compact=compact, mode=mode):
+                    self.assertEqual(self.stream_mismatch(pair, compact, mode), "unsat")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_rebased_product_can_have_the_same_bag_in_a_different_order(self):
         # The delayed planner only admits non-null keys and swaps the
         # scans. The inner join can still compact on the nullable right

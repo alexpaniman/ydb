@@ -1713,7 +1713,22 @@ erase the demand obligation. It compares both complete result signatures,
 including order, limit, eligibility and the ordered typed operands of the
 concatenation. Only direct projections may forward the checked field,
 which must remain visible and cannot participate in the sort key.
-If coverage fails, the separate conditional proof can require a byte
+
+When a logical rewrite leaves the projection and selectors unchanged,
+the [filtered product proof](#filtered-products-feeding-logical-aggregates)
+can instead establish that the producer receives the same sequence of
+typed rows, including duplicates. This check compares every scan, the
+full input schema and all columns of the filtered bag. At least one side
+must be an inner join tree with at most one survivor per visit. From the
+producer to the root, compare the exact operators, ignoring only local
+node IDs. This preserves argument order, defaults, sort keys, limits and
+where each operation runs. A choice of order among ties and a choice to
+evaluate a discarded name can be replayed on either side. The same
+occurrences can therefore fail, even if some names never reach the
+result. Replacing Sort and Limit with TopSort fails the operator check.
+The argument applies only to logical plans without subplans.
+
+If neither check succeeds, the separate conditional proof can require a byte
 limit on every eligible before-side tuple. It transfers that premise only
 to the same expression on the same input bag. The ordinary verifier can
 report this condition when the row encoding exceeds its budget. The
@@ -3411,8 +3426,8 @@ Decimal AVG requires a separate count check on each group. Even with
 the same visits, two scans of 2³² rows can supply 2⁶⁴ contributions.
 Reject the proof unless each joined group fits the Uint64 counter.
 
-The joins are private and every consumer reaches a complete logical
-group through projections alone. This prevents a second join from
+For aggregate rewrites the joins are private. Every consumer reaches a complete
+logical group through projections alone. This prevents a second join from
 choosing a driving side using different key facts. The enclosure check
 matches those groups, shared inputs, argument expressions and output
 uses. Each schedule can be replayed on the same live rows in both

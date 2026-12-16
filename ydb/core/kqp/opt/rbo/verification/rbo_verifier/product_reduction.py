@@ -1,4 +1,4 @@
-"""Preserve logical aggregate visits when a filtered product becomes inner joins.
+"""Preserve logical row visits when a filtered product becomes inner joins.
 
 The leftmost scan and any repeating inputs drive both trees in the
 same order. All other inputs contribute at most one row per probe.
@@ -11,8 +11,9 @@ from dataclasses import dataclass, replace
 
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
-    Aggregate, ExistsSubplan, Expr, Filter, InSubplan, Join, Project, Scan, SnapshotError, _closed_probe_input,
-    _plan_descendants, _total_probe_expression, plan_node_inputs, snapshot_expressions,
+    Aggregate, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, Project, Scan, SnapshotError, Sort,
+    _closed_probe_input, _plan_descendants, _total_probe_expression, checked_concat_corridor, plan_node_inputs,
+    snapshot_expressions,
 )
 from .keys import direct_equalities, scan_unique_key
 from .logical_congruence import (
@@ -162,8 +163,8 @@ def _membership_bodies(context, product):
     return bodies
 
 
-def _product(context, root, row_bound):
-    """Require the same left-major enumeration in the reference and compact kernels."""
+def _product(context, root):
+    """Check left-major enumeration. The caller must validate all consumers."""
     nodes, snapshot = context.nodes, context.snapshot
 
     def unfiltered(key):
@@ -199,7 +200,7 @@ def _product(context, root, row_bound):
         return None
     reads = (node, *(right for _, right in joins))
     keep = _plan_descendants(nodes, root)
-    if any(len(context.parents[k]) != 1 for k in keep if k != root) or not _feeds_groups(context, root, row_bound):
+    if any(len(context.parents[k]) != 1 for k in keep if k != root):
         return None
     bodies = _membership_bodies(context, keep)
     if bodies is None:
@@ -264,6 +265,60 @@ def _same_visits(a, b, bound, site=None):
                               schemas=(a.bag.schemas, b.bag.schemas)) == "bag"
 
 
+def _checked_projection(context):
+    """Keep the exact evaluation sites from the checked expression to the root."""
+    snapshot = context.snapshot
+    corridor = checked_concat_corridor(snapshot)
+    if corridor is None or not corridor.selectors:
+        return None
+    node = context.nodes[snapshot.plan.root]
+    operators = []
+    while isinstance(node, (Project, Sort, Limit)):
+        if isinstance(node, Project) and (node.logical_window or any(
+                c.expression.kind not in {"column", "checked_concat"} or c.error_on_null
+                or c.require_total or c.require_at_most_one is not None for c in node.columns)):
+            return None
+        # Ignore only local node IDs. Keep all aliases, typed expressions,
+        # sort keys, selector positions and ordered map flags.
+        operators.append(replace(node, id="", input=""))
+        node = context.nodes[node.input]
+    if node.id != corridor.producer.input:
+        return None
+    return node, operators
+
+
+def checked_product_observation(before, after, row_bound):
+    """Replay the same partial result computation over identical live visits."""
+    if (any(s.stage_graph is not None or s.plan.subplans or s.semantic_mode is not None
+            for s in (before.snapshot, after.snapshot))
+            or before.snapshot.tables != after.snapshot.tables
+            or before.snapshot.unordered_result != after.snapshot.unordered_result
+            or before.snapshot.plan.output != after.snapshot.plan.output
+            or before.output_schema != after.output_schema):
+        return None
+    try:
+        left, right = analyze_validated(before), analyze_validated(after)
+        first, second = _checked_projection(left), _checked_projection(right)
+        if first is None or second is None or first[1] != second[1]:
+            return None
+        x, y = first[0], second[0]
+        # Require a full inner lookup tree on one side. This establishes
+        # at most one surviving row per driver tuple in the bag proof.
+        if (not any(isinstance(n, Join) and n.kind == "inner" for n in (x, y))
+                or tuple(left.schemas[x.id].items()) != tuple(right.schemas[y.id].items())):
+            return None
+        a, b = _product(left, x.id), _product(right, y.id)
+        if (a is None or b is None or a.reads != b.reads or a.drivers != b.drivers
+                or not _same_visits(a, b, row_bound)):
+            return None
+        # Unlike a bag-only proof, the identical suffix receives each row
+        # at the same visit. Every peer order and demand on a discarded
+        # payload has a matching execution in either direction.
+        return "sequence" if left.logical_result_ordered() else "bag"
+    except (AnalysisError, SnapshotError, RecursionError):
+        return None
+
+
 def product_reduction_observation(before, after, row_bound):
     if (before.output_schema != after.output_schema
             or before.snapshot.tables != after.snapshot.tables
@@ -279,7 +334,9 @@ def product_reduction_observation(before, after, row_bound):
         left, right = analyze_validated(before), analyze_validated(after)
         pairs = []
         for x, y in changed:
-            a, b = _product(left, x, row_bound), _product(right, y, row_bound)
+            if not _feeds_groups(left, x, row_bound) or not _feeds_groups(right, y, row_bound):
+                return None
+            a, b = _product(left, x), _product(right, y)
             if a is None or b is None or a.drivers != b.drivers:
                 return None
             pairs.append((a, b))

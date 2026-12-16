@@ -27,7 +27,7 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 All 160 frozen queries enter verification. The verifier decides 882 of
-886 rewrites at two rows and 875 at 10¹⁸ rows per table. Both totals
+886 rewrites at two rows and 876 at 10¹⁸ rows per table. Both totals
 include the same three counterexamples. These are the
 first unresolved obligations reported by the ordinary logical checks.
 One comparison can require more than one condition.
@@ -35,7 +35,7 @@ One comparison can require more than one condition.
 | Comparison | Rows per table | Integral AVG or deviation | Scalar error | Decimal SUM | Concat | Total unknown |
 |---|---:|---:|---:|---:|---:|---:|
 | Rewrite | 2 | 0 | 4 | 0 | 0 | 4 |
-| Rewrite | 10¹⁸ | 4 | 3 | 2 | 2 | 11 |
+| Rewrite | 10¹⁸ | 4 | 3 | 2 | 1 | 10 |
 | Whole logical result | 2 | 0 | 3 | 0 | 0 | 3 |
 | Whole logical result | 10¹⁸ | 4 | 2 | 2 | 1 | 9 |
 
@@ -82,8 +82,16 @@ The physical checks still need separate reasoning about shuffles.
 | 2 | 879 | 3 | 4 |
 | 3 | 877 | 3 | 6 |
 | 10 | 876 | 3 | 7 |
-| 1,000,000 | 874 | 3 | 9 |
-| 10¹⁸ | 872 | 3 | 11 |
+| 1,000,000 | 875 | 3 | 8 |
+| 10¹⁸ | 873 | 3 | 10 |
+
+[Q84 filter pushdown](#tpc-ds-q84-and-evaluation-of-discarded-names)
+now proves through 10¹⁸ rows without a byte cap. The later TopSort
+rewrite remains open at both large bounds. Compared with `a067ff5bedb`,
+six of 15,188 logical reports changed. The two large bounds gained a
+proof, three smaller bounds reused it and the whole Q84 comparison
+advanced from link 2 to link 5. All 386 physical reports matched at
+three bounds. All 2,285 verifier tests and 61 inspector tests passed.
 
 Compared with `805504d55a0`, Q77 now proves two rewrites at 10¹⁸
 without restricting call center keys. Filter pushdown preserves all
@@ -4058,7 +4066,7 @@ the three replayed counterexamples unchanged.
 
 At two rows, all four open rewrites and three open whole logical
 results need only the calendar dependencies for Q6, Q14 or Q54.
-At 10¹⁸ the following options cover the 11 open rewrites and one
+At 10¹⁸ the following options cover the 10 open rewrites and one
 open whole logical result per listed query. The extra constraints
 apply only to the corresponding query. The `replay_bounds` entries
 under `restricted_proofs` give sufficient options for each capture.
@@ -4073,13 +4081,13 @@ under `restricted_proofs` give sufficient options for each capture.
 | TPC-DS Q35 | 1 | `--table-rows /Root/test/ds/customer=274877906945` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_college_count=-32768..32768` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_count=-32768..32768` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_employed_count=-32768..32768` |
 | TPC-DS Q54 | 1 | `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq` <br> `--max-key-rows /Root/test/ds/store_sales:ss_customer_sk=10000001000` |
 | TPC-DS Q77 | 1 | `--integer-range /Root/test/ds/catalog_sales.cs_call_center_sk=0..2500000248` <br> `--integer-range /Root/test/ds/catalog_returns.cr_call_center_sk=0..2500000248` |
-| TPC-DS Q84 | 2 | `--max-text-bytes /Root/test/ds/customer.c_first_name=2147483646` |
+| TPC-DS Q84 | 1 | `--max-text-bytes /Root/test/ds/customer.c_first_name=2147483646` |
 
 Q6 scalar inlining and its whole logical result now prove through 10¹⁸
 with the calendar constraint. The independent two-row SMT model confirmed
 both comparisons with structural shortcuts disabled. If the month sequence
 may differ from day to day, both large-bound proofs decline. In Q84,
-increasing the byte cap by one leaves both rewrites and the whole logical result open.
+increasing the byte cap by one leaves Logical Rewrites II and the whole logical result open.
 
 ```bash
 pair="$corpus/cases/tpcds-q6-r0-s0-inline-scalar-subplans"
@@ -4152,9 +4160,14 @@ compares the two original roots, including their selectors. At two rows
 per table this replaces a chain of five rewrite proofs with one direct
 proof for the whole logical result. The whole result, filter pushdown
 and Logical Rewrites II all prove through ten rows per table.
-The last rewrite changes Sort plus Limit into TopSort. The earlier
-layout proof expanded TopSort even when the payload could fail.
-Both rewrites now report the same byte condition from eleven rows on.
+
+For filter pushdown the [product proof](TRUSTED_CORE.md#filtered-products-feeding-logical-aggregates)
+preserves each customer and store return occurrence in order through
+four unique lookups. The name projection, sort and limit are unchanged.
+The verifier can match any evaluation of a discarded name even when its
+length could exceed the limit. Logical Rewrites II replaces Sort and
+Limit with TopSort. That rewrite and the whole logical comparison still
+report a byte condition from eleven rows on.
 
 The same comparisons prove with at most ten customers, eleven store
 returns and 10¹⁸ rows in each of the other four tables. Even if the joins
@@ -4167,8 +4180,15 @@ caps 1, 5, 9, 10, 11, 12, 25, 50, 99 and 100. Across the three pairs,
 213 of 330 checks proved directly and 117 required the byte condition.
 Each matched the independent test `(customers − 1) × returns < 100`.
 
-At 10¹⁸ rows without table caps, the verifier reports `UNKNOWN` and the
-condition on the total byte length of each eligible name. A local
+Repeating that grid in each direction now gives 252 direct proofs and
+78 conditional results per direction. Filter pushdown proves in all
+110 cases. The other two comparisons each prove in the same 71 cases
+as before. On the captured filter rewrite the verifier declined all 50
+one-sided changes to predicates, concatenation, ordering or limit and
+proved all 14 matching changes, counting both directions.
+
+At 10¹⁸ rows without table caps, the whole result reports `UNKNOWN` and
+the condition on the total byte length of each eligible name. A local
 100,000-row TPC-DS customer export with the captured column header
 had a maximum of 24 bytes including the separator. The filter rewrite
 and whole result proved for this export with arbitrary data in the other five tables
@@ -4272,7 +4292,7 @@ It proves the listed columns as a tuple with the original row multiplicities,
 ordering and limits. It uses the original row bound and needs no matching
 schedule premise. The full results remain open.
 
-At 10¹⁸ rows per table this covers 4 of the 11 open rewrites and 4
+At 10¹⁸ rows per table this covers 4 of the 10 open rewrites and 4
 of the 9 open whole logical results. Each row below gives the number
 of proved positions **per comparison**, including the whole result.
 
@@ -4345,7 +4365,7 @@ and declined 2,176, agreeing with the reference throughout.
 
 At 10¹⁸ rows the ordinary logical command reports a
 [conditional proof](native_adapter/README.md#comparing-possible-rounded-results)
-under matching schedules for 5 of 11 open rewrites (four with rounding
+under matching schedules for 5 of 10 open rewrites (four with rounding
 and one with Decimal SUM) and 5 of 9 open whole logical results.
 These counts assume matching schedules. The top-level verdict stays
 `UNKNOWN`, even when the report also proves a subset of columns without
