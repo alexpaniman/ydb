@@ -481,8 +481,14 @@ a failing group unprobed, that candidate cannot establish a difference.
   its rank could leave no room for a valid result. The
   [order constraints](rbo_verifier/smt.py) equate ties and compare adjacent
   distinct values. Transitivity supplies every other comparison.
-* For `function_independent`, agreement is the negation of the original
-  full mismatch. Keep all interpretations consistent with the contracts
+* For `function_independent`, agreement means there is no unmatched
+  execution in either direction. The initial SAT search leaves the
+  source choices free. [Replay](rbo_verifier/verify.py) binds them
+  existentially inside the negation of the mismatch, retaining their
+  ranges, enabledness conditions and the response quantifiers. One
+  matching execution or a disabled choice cannot establish equality
+  of the outcome sets. Binary64 disjointness uses its own stronger
+  check for any shared outcome. Keep all interpretations consistent with the contracts
   and [byte facts](rbo_verifier/text_facts.py) below. Every actual execution on the decoded input
   admits such a ranking by the [string order argument](rbo_verifier/string_order.py).
   Other inputs can share this ranking, which can make confirmation harder.

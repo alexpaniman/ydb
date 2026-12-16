@@ -38,6 +38,7 @@ from .ir import (
 from .outcomes import ScheduleProof
 from .row_lifting import bag_shape, single_row_shape
 from .relation import (
+    BoundedChoice,
     Database,
     Evaluator,
     FamilyComparison,
@@ -1437,8 +1438,23 @@ def _disjoint_replay_impossible(problem: Problem, solver: str | Path, budget: _S
     return query.status == "unsat"
 
 
+def _language_agreement(script: smt.Script, mismatch: smt.Term) -> smt.Term:
+    """Negate the existence of an unmatched execution, not one assignment.
+
+    The ordinary mismatch leaves the source choices free for SAT and
+    binds the responding choices locally. On replay a function can make
+    the languages equal only if no source choices witness a mismatch.
+    Keep the response quantifiers and all enabledness conditions intact.
+    """
+    choices = script.quantified_choice_dependencies((mismatch,))
+    if not choices:
+        return smt.not_(mismatch)
+    ranges = (test for c in choices for test in BoundedChoice(c, script.quantified_choice_bound(c)).range_constraints())
+    return smt.not_(smt.exists(choices, smt.and_(mismatch, *ranges)))
+
+
 def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
-    """Prove that a concrete input distinguishes all admissible executions.
+    """Prove a concrete input distinguishes the plans for every interpretation.
 
     An abstract model only suggests the input. Leave every admissible
     function graph possible on the second check. Preserve comparisons
@@ -1477,7 +1493,7 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
     mismatch = problem.semantic_mismatch
     # In binary64 mode the negation of the universal difference is too
     # weak for replay. It can miss an agreeing pair among other outcomes.
-    blocker = problem.disjointness_blocker if binary64 else smt.not_(mismatch.predicate)
+    blocker = problem.disjointness_blocker if binary64 else _language_agreement(problem.script, mismatch.predicate)
     guard = problem.soundness_exclusion.predicate if problem.soundness_exclusion is not None else smt.FALSE
     search = MismatchBranch("candidate_input", smt.and_(mismatch.predicate, smt.not_(guard), *nulls))
     if search.predicate == smt.FALSE:
