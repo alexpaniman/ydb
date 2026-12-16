@@ -1785,6 +1785,14 @@ filters and ordered projections. A `logical_scan_reduction` proof covers
 every possible result, including overflow. Decimal AVG also requires
 that each group's count fits Uint64.
 
+For a changed lookup below a logical aggregate, `logical_lookup_reduction`
+can also [match visits directly](../TRUSTED_CORE.md#matching-visits-through-logical-lookups).
+For example, the first logical rewrite in TPC-DS Q35 changes how sales
+are joined to dates. The verifier checks the three purchase lookups
+and proves that they feed the same customer occurrences to the averages.
+The proof covers every allowed logical result. It leaves physical
+partitioning and shuffle changes to the endpoint check.
+
 Both the ordinary `verify` command and the schedule check can report
 `schedule_independent_projection`. Its positions refer to the original
 output. They share the original input limits, even when the report

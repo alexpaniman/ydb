@@ -3237,6 +3237,37 @@ For Decimal AVG the visit correspondence preserves both the sum state
 and the count. The proof bounds each group's row count below 2⁶⁴ and
 matches the argument type, accumulator type, scale and finalization.
 
+### Matching visits through logical lookups
+
+The [lookup proof](rbo_verifier/lookup_reduction.py) compares a single
+logical reduction above a tree of joins. Consider an AVG over customer
+rows that qualify through a purchase lookup. Replacing a filtered product
+inside that lookup with an equijoin can reorder purchases. The proof
+first checks the full typed purchase bag, including multiplicity and
+NULLs. It then checks why its order cannot affect the customer visits.
+
+* A left semi or anti join emits each left occurrence zero or one time.
+  The existence of a match determines which, regardless of the right
+  input order.
+* For a left outer join, a key-only group must supply a complete unique
+  key through any aliases. The join fixes every key component by exact
+  integer equality. Thus each left occurrence has at most one matching
+  right row, including when NULL matches NULL. The [reference join](rbo_verifier/join.py)
+  emits matches in left-major order and then unmatched rows in left order.
+  Both parts agree independently. Two matches with different payloads
+  would invalidate the argument.
+
+The proof checks each private lookup separately. It requires a total,
+closed input and a true residual. It matches the other input ports,
+scans, maps and filters exactly up to node IDs. This gives the same
+ordered list of live occurrences by induction. The enclosing projection
+check matches the typed group, accumulator arguments and output uses.
+Every logical visit, partition and merge can therefore be replayed in
+either direction even when different choices yield different averages.
+This proof makes no claim about the order a physical join or shuffle
+provides. The [tests](ut/test_lookup_reduction.py) exercise permutations
+of nullable keys and compare small plans with the SMT row evaluator.
+
 ### Matching logical reduction schedules
 
 `verify-reduction-schedules` makes the premise `joint_reduction_schedules_v1`

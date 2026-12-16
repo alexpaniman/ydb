@@ -212,6 +212,10 @@ class LogicalComparison:
         if result is not None:
             return self._root_proof("logical_sort_limit_congruence", result)
 
+        from .lookup_reduction import matching_lookup_reductions
+        if self.can_lift_bag_proof and matching_lookup_reductions(*self.inputs, bound):
+            return self._input_proof("logical_lookup_reduction", "bag")
+
         from .shared_subtrees import shared_subtree_observation
         result = shared_subtree_observation(*roots, bound)
         if result is not None:
