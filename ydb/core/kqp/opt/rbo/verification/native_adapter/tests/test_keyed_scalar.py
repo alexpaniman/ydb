@@ -327,6 +327,58 @@ def numbered_lookup(*, ascending=True, offset=False, reverse=False, route="k"):
 
 @unittest.skipUnless(SOLVER, "requires Z3")
 class BroadcastScalarTest(unittest.TestCase):
+    def test_zero_limit_reports_execution_risk_and_rechecks_only_the_restricted_domain(self):
+        def verify_pair(a, b, *args):
+            stream = io.StringIO()
+            with (mock.patch("native_adapter.cli.load_for_verification", side_effect=[(a, "a"), (b, "b")]),
+                  redirect_stdout(stream), redirect_stderr(stream)):
+                main(["verify-endpoint", "before", "after", "--solver", SOLVER, *args])
+            return json.loads(stream.getvalue())
+
+        for ordered, offset in product((False, True), repeat=2):
+            a, b = limited_lookup(ordered=ordered, output=True, offset=offset, count=0)
+            report = verify_pair(a, b, "--row-bounds", "1", "2", str(10**18), "--table-rows", "P=1")
+            one, small, large = report["results"]
+            self.assertEqual(one["status"], "VERIFIED_BOUNDED")
+            self.assertNotIn("restricted_proofs", one)
+            for result in report["results"]:
+                warning, = result["runtime_warnings"]
+                self.assertEqual(warning["code"], "LIMIT_ZERO_ITERATOR")
+                self.assertEqual(warning["sides"], ["before", "after"])
+            for result in (small, large):
+                self.assertEqual(result["status"], "UNKNOWN")
+                self.assertNotIn("key_row_bounds", result)
+                proof = result["restricted_proofs"]["scalar_lookups"]
+                self.assertEqual(proof["table_row_bounds"], {"P": 1})
+                self.assertEqual(proof["key_row_bounds"], [{"table": "T", "columns": ["k"], "max": 1}])
+                replay = verify_pair(a, b, *proof["replay_bounds"])
+                self.assertEqual(replay["status"], "VERIFIED_BOUNDED")
+                self.assertEqual(replay["runtime_warnings"], result["runtime_warnings"])
+            explicit = verify_pair(a, b, "--rows", "2", "--explicit-rows")
+            self.assertEqual(explicit["status"], "UNKNOWN")
+            self.assertNotIn("restricted_proofs", explicit)
+            self.assertIn("runtime_warnings", explicit)
+
+    def test_lookup_restriction_requires_every_original_result_slot(self):
+        from rbo_verifier.endpoint_probe import restricted_lookup_proof
+
+        a, b = limited_lookup(ordered=True, output=False, offset=False, count=0)
+        c, d = limited_lookup(ordered=False, output=False, offset=False)
+        proof = restricted_lookup_proof(((c, d), (a, b)), 10**18)
+        self.assertEqual(proof["results"], [{"result_ordinal": i, "proved": True} for i in range(2)])
+        different = change(c, "take", offset=ONE)
+        self.assertIsNone(restricted_lookup_proof(((different, d), (a, b)), 10**18))
+
+        stream = io.StringIO()
+        with (mock.patch("native_adapter.endpoints.load_capture", return_value=(((c, d), (a, b)), {})),
+              redirect_stdout(stream), redirect_stderr(stream)):
+            main(["verify-endpoint", "--capture", "attempt.json", "--rows", str(10**18),
+                  "--max-key-rows=T:k=1", "--solver", SOLVER])
+        report = json.loads(stream.getvalue())
+        self.assertEqual(report["status"], "VERIFIED_BOUNDED")
+        warning, = report["runtime_warnings"]
+        self.assertEqual(warning["result_ordinal"], 1)
+
     def test_sliced_singleton_lookup_requires_the_same_complete_slice(self):
         from rbo_verifier.physical_congruence import proves_endpoint
 

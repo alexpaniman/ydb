@@ -3062,7 +3062,7 @@ bin/kqp_rbo_verify --native-endpoint "$p/native-structure-0.json" "$p/native-str
 | Full sort or positive limit | 2 | 13 | 65 | 0 | 0 |
 | Full sort or positive limit | 10¹⁸ | 13 | 65 | 0 | 0 |
 | Zero limit | 2 | 4 | 0 | 20 | 0 |
-| Zero limit | 10¹⁸ | 0 | 0 | 0 | 24 |
+| Zero limit | 10¹⁸ | 4 | 0 | 20 | 0 |
 
 All 102 one-row checks proved. Explicit two-row SMT agreed with the
 ordinary two-row verdicts. For the 78 nonzero cases a lookup on the
@@ -3077,6 +3077,12 @@ and reversing the sort in nine gave 20 negative controls. The large
 proof declined each change. Ordinary and explicit two-row checks found
 a counterexample in every case. The standalone verifier also reproduced
 all 15,188 earlier verdicts field for field.
+
+The four zero-limit proofs use a lookup on the primary key. In each
+of the 20 other cases a separate check proved the full endpoint at
+both bounds with `--max-key-rows=/Root/rhs:k=1`. The unrestricted
+verdict remains open. All 24 report `LIMIT_ZERO_ITERATOR` even when
+the captured plans prove equivalent.
 
 The runtime controls used empty `lhs` and one or two `rhs` rows with
 distinct IDs starting at zero, `k = 0` and `v = 0` (NULL for case 01).

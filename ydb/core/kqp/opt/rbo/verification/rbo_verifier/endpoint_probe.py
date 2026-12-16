@@ -15,7 +15,7 @@ from .integral_variance import DEVIATION_INPUT_CONDITION
 from .ir import Filter, Project, ScalarSubplan, Scan
 from .moment_examples import compact_scan_example, initial_rounding_example
 from .restricted_proof import with_replay_bounds
-from .scalar_lookup import propose_dependencies
+from .scalar_lookup import propose_dependencies, propose_guard_limits
 from .types import INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds
 from .verify import Result
 
@@ -90,6 +90,44 @@ def _moment_candidates(snapshot, terms, limits):
             yield "key_rows", replace(limits, key_row_bounds=caps)
 
 
+def _folded_scalar_lookups(pairs, limits):
+    """Trace physical count guards back to their stored lookup keys.
+
+    Only the proposal uses folded groups. The caller must prove every
+    original routed result together under the same restriction.
+    """
+    from .analysis import ValidatedPlan
+    from .physical_congruence import _logical_endpoint
+
+    for before, after in pairs:
+        if not any(isinstance(sub, ScalarSubplan) for sub in before.plan.subplans):
+            continue
+        folded = _logical_endpoint(after, ValidatedPlan(after).schemas, row_bound=limits)
+        if folded is not None:
+            yield folded
+
+
+def _prove_restriction(pairs, limits, candidate):
+    if candidate is None or candidate == limits:
+        return None
+    slots = bundle.verify_endpoint_congruence(pairs, candidate)
+    if not all(slot["proved"] for slot in slots):
+        return None
+    mode = next((p.semantic_mode for pair in pairs for p in pair if p.semantic_mode), None)
+    proof = Result("VERIFIED_BOUNDED", candidate, input_semantic_mode=mode).to_json()
+    verdict = {**proof, "proof_method": "physical_plan_congruence", "results": slots}
+    return with_replay_bounds(verdict, candidate, bundle._union_catalog(pairs))
+
+
+def restricted_lookup_proof(pairs, bound):
+    """Recheck the whole endpoint under the proposed scalar cardinality limits."""
+    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    for candidate in propose_guard_limits(_folded_scalar_lookups(pairs, limits), limits):
+        if proof := _prove_restriction(pairs, limits, candidate):
+            return proof
+    return None
+
+
 def explain(pairs, bound):
     """Return only checked restrictions. Leave the original failure alone if none work."""
     limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
@@ -99,14 +137,7 @@ def explain(pairs, bound):
         return Result("UNKNOWN", bound, reason=reason, semantic_mode=mode).to_json()
 
     def prove(candidate):
-        if candidate is None or candidate == limits:
-            return None
-        slots = bundle.verify_endpoint_congruence(pairs, candidate)
-        if all(slot["proved"] for slot in slots):
-            proof = Result("VERIFIED_BOUNDED", candidate, input_semantic_mode=mode).to_json()
-            verdict = {**proof, "proof_method": "physical_plan_congruence", "results": slots}
-            return with_replay_bounds(verdict, candidate, bundle._union_catalog(pairs))
-        return None
+        return _prove_restriction(pairs, limits, candidate)
 
     def conditional(reason, slots, premise, command, **conditions):
         # A slot with no new premises must itself have proved unconditionally.
@@ -181,6 +212,11 @@ def explain(pairs, bound):
             "verify-scalar-lookups", max_initial_scalar_rows=1)
         if report:
             return report
+        if proof := restricted_lookup_proof(pairs, limits):
+            return {
+                **unknown("cannot rule out a scalar lookup returning multiple rows"),
+                "restricted_proofs": {"scalar_lookups": proof},
+            }
 
     if any(c.expression.kind == "text_call" and c.expression.fingerprint == "Concat"
            for snapshot in initial for node in snapshot.plan.nodes if isinstance(node, Project) for c in node.columns):
