@@ -1258,6 +1258,26 @@ order-sensitive reduction. A logical RANK counts strictly preceding
 occurrences and is independent of the order among peers. A ROW_NUMBER
 in the same window can distinguish them.
 
+When a reduction comparison stays open, `logical_shared_input_replay`
+can prove [one direction](native_adapter/README.md#comparing-possible-rounded-results).
+First align the two graphs by consumer port. Build an expanded version
+of the smaller graph by copying operators at exactly the aligned uses.
+Every copied input must itself be copied down to complete scans. Only
+column aliases, filters and inner joins with total predicates can
+intervene. In particular no reduction, sort or limit is duplicated.
+
+Fix an execution of the shared plan. Replay each scan at every copy
+in the same order. By induction on the copied operators, each copy
+delivers the original live rows to its consumer in the original order.
+The rest of the execution can keep all its choices. Finally, projection
+congruence must match the reconstructed graph against the actual expanded
+plan, retaining the aggregate traits. An ordered observation requires a
+sequence proof. This direction uses no rounding assumption. It cannot
+show that several independently selected orders admit a single shared
+execution. The report names the source and destination even when the
+shared plan is the second argument. The equivalence check still requires
+the independent reverse argument above.
+
 Two DISTINCTs can still preserve a shared visit order. Consider
 Aggregation 10 and 62 at event 8. Give both AVG arguments the same
 three values, 1, 5 and 2⁵³, in one group. Suppose each DISTINCT emits

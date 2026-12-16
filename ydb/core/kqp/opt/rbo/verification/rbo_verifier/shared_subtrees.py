@@ -1,7 +1,7 @@
 """Prove expansion of a shared logical producer against its actual consumer ports."""
 
-from collections import defaultdict
-from dataclasses import replace
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
 from functools import cache
 
 from . import decimal
@@ -9,7 +9,8 @@ from .aggregate_stability import AggregateFacts, aggregate_units, stable_aggrega
 from .analysis import AnalysisError, ValidatedPlan, _order_insensitive_limits, analyze_validated
 from .bounds import table_rows
 from .ir import (
-    Aggregate, EmptySource, Filter, Join, LateralApply, Limit, OuterBind, Project, Scan, SnapshotError, Sort, UnionAll, plan_node_inputs,
+    Aggregate, EmptySource, Filter, Join, LateralApply, Limit, OuterBind, Project, Scan, SnapshotError, Sort, UnionAll,
+    _total_probe_expression, plan_node_inputs,
 )
 from .logical_congruence import input_cardinality_bound
 from .projection_congruence import projected_observation
@@ -192,7 +193,17 @@ def _copyable_nodes(context, bound, families, work_limit):
     return True
 
 
-def _expanded(source, template, bound):
+@dataclass(frozen=True)
+class _Expansion:
+    """A proposed graph alignment. Neither direction has been proved yet."""
+    source: ValidatedPlan
+    template: ValidatedPlan
+    expanded: ValidatedPlan
+    copies: dict[str, list[str]]
+    work_limit: int
+
+
+def _expanded(source, template):
     """Copy source occurrences only where the other native graph has distinct uses."""
     nodes, targets = source.snapshot.plan.node_map(), template.snapshot.plan.node_map()
     copies, matched, rebuilt = defaultdict(list), {}, []
@@ -233,17 +244,14 @@ def _expanded(source, template, bound):
         return emit(node, tuple(align(a, b) for a, b in zip(left, right)))
 
     root = align(source.snapshot.plan.root, template.snapshot.plan.root)
-    families = [ids for ids in copies.values() if len(ids) > 1]
+    families = {key: ids for key, ids in copies.items() if len(ids) > 1}
     if not families:
         return None
     expanded = ValidatedPlan(replace(source.snapshot, plan=replace(source.snapshot.plan, nodes=tuple(rebuilt), root=root)))
-    if not _copyable_nodes(analyze_validated(expanded), bound, families, work_limit):
-        return None
-    return expanded
+    return _Expansion(source, template, expanded, families, work_limit)
 
 
-def shared_subtree_observation(left, right, bound):
-    """Match the completely checked expansion, keeping choices and errors at their sites."""
+def _match_expansion(left, right):
     if any(v.snapshot.stage_graph is not None or v.snapshot.plan.subplans
            or any(isinstance(n, LateralApply) for n in v.snapshot.plan.nodes) for v in (left, right)):
         return None
@@ -254,10 +262,60 @@ def shared_subtree_observation(left, right, bound):
     ports = [k for node in source.snapshot.plan.nodes for k in plan_node_inputs(node)]
     if len(ports) == len(set(ports)):
         return None
+    return _expanded(source, template)
+
+
+def shared_subtree_observation(left, right, bound):
+    """Match the completely checked expansion, keeping choices and errors at their sites."""
     try:
-        expanded = _expanded(source, template, bound)
-        if expanded is not None:
-            return projected_observation(expanded, template, require_layout_change=False)
+        match = _match_expansion(left, right)
+        if match is not None and _copyable_nodes(
+                analyze_validated(match.expanded), bound, match.copies.values(), match.work_limit):
+            return projected_observation(match.expanded, match.template, require_layout_change=False)
     except (_OutsideExpansion, AnalysisError, SnapshotError, RecursionError):
         pass
     return None
+
+
+def _replayable_input(node):
+    """Only copy complete reads and deterministic operations on the same rows."""
+    if isinstance(node, Scan):
+        return node.pushed_limit is None and node.predicate is None
+    if isinstance(node, Filter) or isinstance(node, Join) and node.kind == "inner":
+        return _total_probe_expression(node.predicate, decimal_arithmetic=True)
+    return _aliases(node)
+
+
+def shared_input_inclusion(before, after, ordered):
+    """Replay a shared scan order at every copy, without claiming the converse.
+
+    Copy only closed trees of row operations. All aggregate sites and
+    other choices stay outside the copied region. The reverse direction
+    would need one scan order that explains *all* independent copies.
+    """
+    try:
+        match = _match_expansion(before, after)
+        if match is None:
+            return None
+        nodes = match.source.snapshot.plan.node_map()
+        for key in match.copies:
+            if not _replayable_input(nodes[key]) or any(
+                    child not in match.copies for child in plan_node_inputs(nodes[key])):
+                return None
+        ports = Counter(k for n in nodes.values() for k in plan_node_inputs(n))
+        producers = [{"node": key, "copies": len(ids)} for key, ids in sorted(match.copies.items()) if ports[key] > 1]
+        if not producers:
+            return None
+        kind = projected_observation(match.expanded, match.template, require_layout_change=False, preserve_traits=True)
+        if kind is None or ordered and kind != "sequence":
+            return None
+        source, target = ("before", "after") if match.source is before else ("after", "before")
+        return {
+            "proof_method": "logical_shared_input_replay",
+            "observation_kind": "sequence" if ordered else "bag",
+            "from": source, "to": target, "shared_inputs": producers,
+            "claim": f"Every outcome possible {source} the rewrite is also possible {target} it. "
+                     "The reverse direction is unproved.",
+        }
+    except (_OutsideExpansion, AnalysisError, SnapshotError, RecursionError):
+        return None
