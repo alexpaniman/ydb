@@ -50,16 +50,43 @@ def examples(link, outer, inner):
             yield "top", f"SELECT l.id {source} {suffix}"
 
 
-def generate(directory):
+def _cases(index, link, outer, inner, scalar_limits):
+    if not scalar_limits:
+        for j, (family, text) in enumerate(examples(link, outer, inner)):
+            yield f"{index:02d}-{family}-{j:02d}.sql", family, text
+        return
+
+    # All four correlations, plus a NULL inner payload and a rejected
+    # outer row on the first link. Keep the original scalar case IDs.
+    predicates = {(OUTER[0], INNER[0])}
+    if link == LINKS[0]:
+        predicates.update(((OUTER[0], INNER[1]), (OUTER[1], INNER[0])))
+    if (outer, inner) not in predicates:
+        return
+    suffixes = {
+        "sort": "ORDER BY l.id", "top": "ORDER BY l.id LIMIT 1",
+        "skip": "ORDER BY l.id DESC LIMIT 1 OFFSET 1", "other": "ORDER BY l.v, l.id LIMIT 2",
+        "take": "LIMIT 1", "offset": "LIMIT 1 OFFSET 1",
+        "zero": "LIMIT 0", "sort0": "ORDER BY l.id LIMIT 0",
+    }
+    for j, (family, query) in enumerate(examples(link, outer, inner)):
+        if family != "scalar" or " LIMIT " in query:
+            continue
+        for tag, suffix in suffixes.items():
+            yield f"{tag}-{index:02d}-{j}.sql", "scalar_limits", f"{query} {suffix}"
+        if " AS x " in query:
+            yield f"output-{index:02d}-{j}.sql", "scalar_limits", f"{query} ORDER BY x LIMIT 1"
+
+
+def generate(directory, *, scalar_limits=False):
     queries = directory / "queries"
     queries.mkdir(parents=True)
     (directory / "schema.sql").write_text(SCHEMA)
     manifest = {}
     seen = set()
     for i, (link, outer, inner) in enumerate(product(LINKS, OUTER, INNER)):
-        for j, (family, text) in enumerate(examples(link, outer, inner)):
+        for name, family, text in _cases(i, link, outer, inner, scalar_limits):
             data = (text + ";\n").encode()
-            name = f"{i:02d}-{family}-{j:02d}.sql"
             digest = sha256(data).hexdigest()
             if digest in seen:
                 raise ValueError(f"duplicate SQL case {name}")
@@ -73,4 +100,6 @@ def generate(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    print(len(generate(parser.parse_args().directory)), "generated SQL queries")
+    parser.add_argument("--scalar-limits", action="store_true", help="generate the separate result-slice suite")
+    args = parser.parse_args()
+    print(len(generate(args.directory, scalar_limits=args.scalar_limits)), "generated SQL queries")

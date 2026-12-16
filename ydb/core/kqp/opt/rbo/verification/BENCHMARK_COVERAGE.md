@@ -3039,6 +3039,56 @@ give the same counts as the table above in ordinary and explicit mode.
 Each witness passes the independent SQL predicate check. These are
 deliberate edits to the same 128 inputs, outside the frozen results.
 
+### Scalar subqueries under outer limits
+
+The separate 102-query suite varies the correlation key, NULL tests,
+scalar projection or comparison, and result ordering and slicing. The
+default 2,304 generated inputs and the frozen benchmarks are unchanged.
+Run from the verification directory with a fresh work directory.
+
+```bash
+work=$(mktemp -d)
+python3 tools/generate_rules.py --scalar-limits "$work/inputs"
+prefix_capture/bin/kqp_rbo_prefix_capture --schema "$work/inputs/schema.sql" \
+  --query-dir "$work/inputs/queries" --query-mode generic --native-structure \
+  --rbo-final --rbo-transformation-prefix-output "$work/final"
+p="$work/final/skip-00-13.sql"
+bin/kqp_rbo_verify --native-endpoint "$p/native-structure-0.json" "$p/native-structure-1.json" \
+  --row-bounds 1 2 1000000000000000000 --solver "$RBO_Z3"
+```
+
+| Result shape | Rows per table | Proved | Counterexample | Unknown | Unsupported |
+|---|---:|---:|---:|---:|---:|
+| Full sort or positive limit | 2 | 13 | 65 | 0 | 0 |
+| Full sort or positive limit | 10¹⁸ | 13 | 65 | 0 | 0 |
+| Zero limit | 2 | 4 | 0 | 20 | 0 |
+| Zero limit | 10¹⁸ | 0 | 0 | 0 | 24 |
+
+All 102 one-row checks proved. Explicit two-row SMT agreed with the
+ordinary two-row verdicts. For the 78 nonzero cases a lookup on the
+right primary key proves even at the larger bound. The other 65 expose
+the same error timing issue. The [broadcast check](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+establishes that a join must read the duplicate group even with an empty
+probe. On all 65 decoded databases, legacy returned zero rows and new RBO
+raised a scalar cardinality error with status `PRECONDITION_FAILED`.
+
+At `d3720f22a70`, changing the offset in 11 of the primary-key cases
+and reversing the sort in nine gave 20 negative controls. The large
+proof declined each change. Ordinary and explicit two-row checks found
+a counterexample in every case. The standalone verifier also reproduced
+all 15,188 earlier verdicts field for field.
+
+The runtime controls used empty `lhs` and one or two `rhs` rows with
+distinct IDs starting at zero, `k = 0` and `v = 0` (NULL for case 01).
+All 312 nonzero runs matched the expected result or scalar error.
+For the 24 zero limits all legacy runs and all sorted new RBO runs
+returned zero rows. The 24 unsorted new RBO runs returned zero rows
+eight times, raised a scalar error once, and hit the known
+[WideFetch failure](FINDINGS.md#a-single-empty-column-table-reproduces-the-limit-0-execution-errors)
+15 times, including eight one-row controls. These are counts from one
+run. A zero limit does not require the join to fetch a row, and the
+captured plans do not model later MiniKQL iterator failures.
+
 ### Additional physical endpoints
 
 The Initial-to-Final audit at `63ea0bf277f` used the standalone verifier,
