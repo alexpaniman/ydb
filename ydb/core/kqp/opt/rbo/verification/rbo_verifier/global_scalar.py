@@ -13,11 +13,11 @@ from functools import cache
 
 from .analysis import ValidatedPlan
 from .ir import (
-    Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan,
+    Aggregate, Column, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan,
     Snapshot, SnapshotError, Sort, UnionAll, _plan_descendants, _total_probe_expression,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import GuardReduction, _plain_projection, bounded_page, comparison_input, read_conditions
+from .logical_scalar import GuardReduction, ReadConditions, _plain_projection, bounded_page, comparison_input, read_conditions
 from .physical_congruence import (
     _closed_lookup, _counted_scalar, _has_only_blocking_limits, _lookup_survives_probe, guarded_logical_bags,
 )
@@ -33,7 +33,7 @@ class GlobalUse:
     probe: Snapshot
     lookup: Snapshot
     guard: str | None
-    conditions: tuple[Expr, ...]
+    conditions: ReadConditions
     returned: bool
     skip: int = 0
 
@@ -41,13 +41,13 @@ class GlobalUse:
 @dataclass(frozen=True)
 class _Demand:
     probe: str
-    conditions: tuple[Expr, ...] = ()
+    conditions: ReadConditions = ()
     returned: bool = False
 
 
-def _comparison(predicate, value, probe, probe_columns):
+def _comparison(predicate, name, dtype, probe, probe_columns):
     # A global lookup is nullable even for a required payload.
-    conditions = read_conditions(predicate, value, probe_columns, nullable_value=True)
+    conditions = read_conditions(predicate, Column(name, dtype, True), probe_columns)
     return _Demand(probe, conditions) if conditions is not None else None
 
 
@@ -86,7 +86,8 @@ def _checked_use(nodes, schemas, site, visible, checked, column):
             if test is None and name in visible:
                 return _Demand(probe, returned=True)
             if test is not None:
-                use = _comparison(test, name, probe, schemas[probe] if predicate is not None else {})
+                dtype = schemas[checked.id][column.output].type
+                use = _comparison(test, name, dtype, probe, schemas[probe] if predicate is not None else {})
                 if use is not None:
                     return use
     return None
@@ -171,7 +172,7 @@ def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
         if not isinstance(sub, ScalarSubplan) or sub.dependencies or sub.consumers != (site.id,):
             return None
         if isinstance(site, Filter):
-            use = _comparison(site.predicate, sub.binding, site.input, schemas[site.input])
+            use = _comparison(site.predicate, sub.binding, sub.output.type, site.input, schemas[site.input])
         elif _plain_projection(site) and any(c.output in visible and c.expression == Expr("column", column=sub.binding)
                                              for c in site.columns):
             use = _Demand(site.input, returned=True)

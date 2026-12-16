@@ -19,8 +19,8 @@ from .ir import (
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import (
-    GuardReduction, ReturnedPage, _plain_projection, blocking_filter, comparison_input, preserves_filter_demand,
-    read_conditions, result_source, returned_page, unordered_inputs,
+    BooleanDecision, GuardReduction, ReadConditions, ReturnedPage, _plain_projection, blocking_filter,
+    comparison_input, preserves_filter_demand, read_conditions, result_source, returned_page, unordered_inputs,
 )
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
 from .subquery_rules import bag_consumer, copy_column, counted_minimum, fresh_names, subquery_form
@@ -35,7 +35,7 @@ class GroupedProbe:
     join: Join
     consumer: str
     count: str
-    conditions: tuple[Expr, ...] = ()
+    conditions: ReadConditions = ()
 
 
 def _attachment(validated, checked, column):
@@ -69,8 +69,8 @@ def grouped_probe(validated, checked, column):
         return None
     if test is None:
         return GroupedProbe(join, consumer or join.id, count) if column.output in visible else None
-    conditions = read_conditions(predicate, column.output, validated.schemas[join.left],
-                                 nullable_value=validated.schemas[checked.id][column.output].nullable)
+    field = validated.schemas[checked.id][column.output]
+    conditions = read_conditions(predicate, field, validated.schemas[join.left])
     if conditions is None:
         return None
     return GroupedProbe(join, test.id, count, conditions)
@@ -127,7 +127,10 @@ def _all_groups_probed(validated, site: GroupedProbe):
             return False
     # Domain membership can establish presence on this very probe.
     # Other conjuncts require the guarded row proof.
-    for term in site.conditions:
+    conditions = site.conditions.gates if isinstance(site.conditions, BooleanDecision) else site.conditions
+    if conditions is None:
+        return False
+    for term in conditions:
         if term.kind != "exists" or term.args[0].kind != "column":
             return False
         name = term.args[0].column

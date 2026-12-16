@@ -1368,11 +1368,57 @@ found examples where no failing probe changed its predicate for
 exactly the 48 open queries. This check tests predicate sensitivity.
 It makes no assumption about when YDB raises a cardinality error.
 
+### Boolean scalar filters
+
+The `scalar-booleans` suite has 80 queries with required and nullable
+Boolean payloads, global and correlated lookups, and filters using
+NOT, AND, OR, COALESCE and IF. For example, take primary key `a` and
+required grouping column `b`.
+
+```sql
+SELECT s.a AS k FROM `/Root/t1` AS s
+WHERE (SELECT r.d FROM `/Root/t1` AS r WHERE r.b = s.b AND r.a > 0l)
+   OR s.a = 1l;
+```
+
+If a group has two positive keys, at least one key differs from 1.
+The corresponding probe must read the checked Boolean. Replacing
+`s.a = 1l` with `s.a > 0l` lets both probes skip that read.
+The [read check](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+also distinguishes a branch returning NULL from one returning TRUE.
+
+At `62e9b640b03` all 160 comparisons with Initial were inconclusive.
+At each of `Inline scalar subplans` and `Inline duplicated definitions`,
+44 now prove and 36 remain open at 2, 3, 4 and 10¹⁸ rows per table.
+At 10¹⁸ the two stages together have 24 structural proofs and 64
+proofs using SMT with two or three row slots per table. These queries
+are separate from the frozen benchmark corpus.
+
+Explicit two-row SMT agreed in both directions. Removing lookup inputs
+on the checked side gave 176 error witnesses and 144 inconclusive results.
+Negating the original filter gave 640 counterexamples across both stages,
+directions and ordinary and explicit evaluation. SQLite reproduced all
+640 row differences. An independent check compared filter acceptance
+for TRUE and FALSE on 36,720 databases with two or three rows. Across
+2,937,600 database and query combinations it found inputs where every
+failing group could go unread for exactly the 36 open queries. The same
+check confirmed all 288 reported guard examples. This tests the filter
+decision without assuming when the engine enforces scalar cardinality.
+
+For queries 1, 6, 17, 18, 41, 46, 57 and 58 at both stages, checking
+all 16 pairs at 10¹⁸ took a mean of 10.65 CPU seconds before and 10.74
+after. Two runs per binary on one CPU reversed the binary order on
+the second run and included startup for each pair.
+
+Compared with `62e9b640b03`, 15,188 logical reports and 386 physical
+captures at three bounds matched field for field. All 2,308 verifier
+tests and 61 inspector tests passed.
+
 ### Replaying the scalar suites
 
 From the repository root with `RBO_Z3` set, choose `nullable-scalars`,
 `scalar-predicates`, `scalar-types`, `global-pages`, `global-gates`, `keyed-gates`,
-`scalar-branches` or `scalar-choices`.
+`scalar-branches`, `scalar-booleans` or `scalar-choices`.
 For the later stage replace `Inline scalar subplans` with
 `Inline duplicated definitions` when capturing a filter suite.
 

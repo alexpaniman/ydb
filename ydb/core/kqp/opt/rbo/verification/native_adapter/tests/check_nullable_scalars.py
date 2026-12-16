@@ -37,6 +37,8 @@ def duplicate_input(snapshot, suite, case):
         return {tables["/Root/rhs"]: [dict(id=i, x=case.sample_value) for i in (1, 2)]}
     if suite in ("keyed-gates", "scalar-branches", "scalar-choices"):
         return {tables["/Root/t1"]: [dict(a=i, b=1, c=0, d=0, e=case.sample_value) for i in (1, 2)]}
+    if suite == "scalar-booleans":
+        return {tables["/Root/t1"]: [dict(a=i, b=1, c=case.sample_value, d=False) for i in (3, 4)]}
     if suite == "global-pages":
         # A filter may discard key 3. Use distinct payloads when the
         # lookup itself removes duplicates, otherwise mask nullable reads.
@@ -95,7 +97,8 @@ def check(path, case, solver, suite):
         proof = problem(a, b)
         result = verify.solve(problem(a, b, explicit=True), solver, 2, TIMEOUT)
         expected = "VERIFIED_BOUNDED" if required else "UNKNOWN"
-        if suite in ("global-pages", "global-gates", "keyed-gates", "scalar-branches", "scalar-choices"):
+        if suite in ("global-pages", "global-gates", "keyed-gates", "scalar-branches", "scalar-choices",
+                     "scalar-booleans"):
             # A returned page or a filter can require a reduced guard proof with SMT.
             large = verify.build_transformation_pair_problem(a, b, BOUND, TIMEOUT, observation_snapshot=before)
             actual = verify.solve(large, solver, BOUND, TIMEOUT).status

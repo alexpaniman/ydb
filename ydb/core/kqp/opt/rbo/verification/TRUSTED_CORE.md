@@ -3041,8 +3041,8 @@ For `logical_keyed_scalar_congruence`, review the two obligations in
    invocations are then empty.
 
 Both proofs and the row evaluator use [the same read test](rbo_verifier/logical_scalar.py).
-Trace direct aliases simultaneously. For demand only, discard enclosing
-`NOT` operators because they need their operand. Ordinary comparisons
+Trace direct aliases simultaneously. Keep enclosing `NOT` operators
+when testing which rows a filter accepts. Ordinary comparisons
 require a present operand opposite the scalar, including a non-NULL
 literal. A NULL test on a nullable checked value must read its NULL flag.
 So must a NULL-safe comparison with a NULL operand. Check nullability
@@ -3053,7 +3053,9 @@ presence of the whole expression. A remainder can be NULL even with two
 present inputs.
 
 For a Boolean filter, [read_conditions](rbo_verifier/logical_scalar.py)
-follows a single occurrence of the checked field through the expression.
+first follows a single occurrence of the checked field through the
+expression. A checked Bool can be the predicate itself. In that case
+the decision already needs the value, even without a comparison.
 Each sibling must be a total expression of probe fields and fixed
 parameters. Direct aliases follow the same projections as the comparison.
 At AND, every sibling must be TRUE. At OR, every sibling must be FALSE.
@@ -3070,7 +3072,25 @@ COALESCE, a read in the fallback requires the first argument to be
 absent. A read in the first argument requires an identity handler
 that returns the present payload unchanged. Never move a condition
 out of a lambda that binds the payload. A repeated use of the checked
-field or an unrecognized operator on the path stops the proof.
+field or an unrecognized operator on the path stops this argument.
+
+For a checked Bool, the row evaluator has a second test. Hold the probe
+row and parameters fixed and evaluate the complete predicate with the
+checked field set to TRUE and then FALSE. Every occurrence uses the
+same value. All other columns must come from the probe, and the
+predicate must pass the total expression check. A computation that
+skips the checked field entirely has the same inputs in both evaluations,
+so it must make the same decision. If acceptance changes, the read is
+necessary. The two valuations test dependence on the field. They do
+not replace any value in the comparison of successful results.
+
+For example, `WHERE flag OR flag` must read the flag. In contrast,
+both present values satisfy `WHERE flag OR NOT flag`. That test alone
+cannot establish a required read. A filter accepts TRUE and rejects
+both FALSE and NULL, so `IF(flag, TRUE, NULL)` and its negation have
+different read obligations. The [tests](native_adapter/tests/test_scalar_demand.py)
+exercise repeated uses, aliases and negation. A conditional read still
+requires the solver to rule out every unused failure.
 
 All conditions must hold on the same row. With a grouped lookup, that
 very row must match a failing count. For example, the predicate
