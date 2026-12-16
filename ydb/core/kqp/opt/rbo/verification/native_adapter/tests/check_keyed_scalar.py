@@ -14,7 +14,7 @@ from pathlib import Path
 
 from native_adapter.cli import load_for_verification
 from offline.corpus import load_corpus, relative_file, validate_case_artifacts
-from rbo_verifier import verify
+from rbo_verifier import cli, verify
 from rbo_verifier.bounds import base_table_resolver
 from rbo_verifier.ir import (
     Aggregate, Expr, Limit, NATIVE_UDF_FINGERPRINT_PREFIX, Project, Projection, Sort, SortOrder,
@@ -93,7 +93,10 @@ def cases(root):
         validate_case_artifacts(root, entry)
         if files["schema.sql"]["sha256"] != sha256(SCHEMA.encode()).hexdigest():
             raise ValueError(f"{entry['id']} changed the generated table declarations")
-        yield relative_file(root, entry["inputs"]["after"]["path"]), case
+        inputs = entry["inputs"]
+        initial = (relative_file(root, inputs["before"]["path"])
+                   if inputs["before"]["sha256"] == inputs["observation"]["sha256"] else None)
+        yield initial, relative_file(root, inputs["after"]["path"]), case
     if remaining:
         raise ValueError(f"missing {len(remaining)} scalar queries")
 
@@ -134,6 +137,38 @@ def with_page(snapshot, page):
         suffix = (sort,) if first else (sort, Limit("page", sort.id, one, one, "undefined"))
     return replace(snapshot, unordered_result=page == "any",
                    plan=replace(plan, nodes=(*plan.nodes, *suffix), root=suffix[-1].id))
+
+
+def compare_pages(inputs):
+    """Keep the original lookup and compare two pages against the sliced Initial."""
+    before, path, case, solver = inputs
+    if before is None:
+        raise ValueError(f"{path} requires a separate Initial observation")
+    bounds = (2, 3, 10**18)
+    reports = []
+    for page in ("first", "second"):
+        def load(source):
+            snapshot, digest = load_for_verification(source, allow_native_context=True)
+            return with_page(snapshot, page), sha256((digest + page).encode()).hexdigest()
+
+        def run(*args):
+            return cli.run([str(before), str(path), "--diagnostic-transformation-pair", "--observation",
+                            str(before), "--solver", solver, *args], native_loader=load)[1]
+
+        sweep = run("--row-bounds", *map(str, bounds))
+        for bound, result in zip(bounds, sweep["results"], strict=True):
+            expected = "VERIFIED_BOUNDED" if case.key == "id" else "UNKNOWN"
+            if result["status"] != expected or result["row_bound"] != bound:
+                raise AssertionError((path, page, bound, result))
+            if expected == "UNKNOWN":
+                proof = result["restricted_proofs"]["scalar_lookups"]
+                if proof["replay_bounds"] != [f"--rows={bound}", "--max-key-rows=/Root/rhs:k=1"]:
+                    raise AssertionError((path, page, bound, proof))
+                replay = run(*proof["replay_bounds"])
+                if replay["status"] != "VERIFIED_BOUNDED" or replay["row_bound"] != bound:
+                    raise AssertionError((path, page, bound, replay))
+            reports.append(expected)
+    return reports
 
 
 def check(inputs):
@@ -180,9 +215,19 @@ if __name__ == "__main__":
     parser.add_argument("--projection", choices=("original", "opaque", "suffix"), default="original")
     parser.add_argument("--page", choices=("first", "second", "any"),
                         help="slice the 64 returned scalars by ascending ID, descending ID with OFFSET 1, or no order")
+    parser.add_argument("--compare-pages", action="store_true",
+                        help="check the original rewrite on both ordered pages and replay each lookup restriction")
     args = parser.parse_args()
+    if args.compare_pages and (args.page or args.projection != "original"):
+        parser.error("--compare-pages checks both ordered pages on the original projections")
     with ProcessPoolExecutor(args.workers) as pool:
-        inputs = ((path, case, args.solver, args.projection, args.page)
-                  for path, case in cases(args.corpus) if not args.page or case.returned)
-        results = Counter(pool.map(check, inputs))
-    print(f"{results.total()} pairs checked both ways, {dict(results)}")
+        if args.compare_pages:
+            inputs = ((before, path, case, args.solver)
+                      for before, path, case in cases(args.corpus) if case.returned)
+            results = Counter(status for reports in pool.map(compare_pages, inputs) for status in reports)
+            print(f"{results.total()} page comparisons, {dict(results)}, replayed every unknown under its restriction")
+        else:
+            inputs = ((path, case, args.solver, args.projection, args.page)
+                      for _, path, case in cases(args.corpus) if not args.page or case.returned)
+            results = Counter(pool.map(check, inputs))
+            print(f"{results.total()} pairs checked both ways, {dict(results)}")

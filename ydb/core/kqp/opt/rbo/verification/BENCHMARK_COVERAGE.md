@@ -3065,6 +3065,24 @@ an ordinary equality lookup. An unused group can still fail at its
 producer. The [page analysis](TRUSTED_CORE.md#scalar-timing-and-complete-results)
 keeps that uncertainty in the verdict.
 
+To keep both lookup implementations unchanged, add the same ordered
+page to the original Initial and last logical plans in memory. The
+command checks both positions above at 2, 3 and 10¹⁸ rows per table.
+
+```bash
+python3 -m native_adapter.tests.check_keyed_scalar "$corpus" --solver "$solver" \
+  --workers 12 --compare-pages
+```
+
+Of the 384 comparisons, 96 prove on the lookup table's primary key.
+All 288 others remain open. The command separately proves each of
+them with `--max-key-rows=/Root/rhs:k=1` at its requested bound.
+At `fc85b822087` the same inputs gave 96 proofs, 144 unknowns and
+144 unsupported comparisons. Of the latter, 96 tried to use a matched
+guard reduction for a returned prefix and 48 exceeded the explicit
+row budget after an offset. The [producer check](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+now handles both groups.
+
 ### Scalar subqueries under outer limits
 
 The separate 102-query suite varies the correlation key, NULL tests,

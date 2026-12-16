@@ -19,7 +19,8 @@ from .ir import (
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import (
-    _plain_projection, blocking_filter, comparison_input, filter_read, preserves_filter_demand, result_source,
+    GuardReduction, _plain_projection, blocking_filter, comparison_input, filter_read, preserves_filter_demand,
+    result_source, returned_page,
     unordered_inputs,
 )
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
@@ -308,7 +309,7 @@ def _same_bag(left, right, bound):
     return proves_domain_elimination(left, right, bound) or proves_domain_elimination(right, left, bound)
 
 
-def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None):
+def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None, prefix=None):
     """A timing hypothesis belongs exclusively to the conditional diagnostic."""
     if not any(_guards(s.plan) for s in originals):
         return False
@@ -316,6 +317,7 @@ def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None):
         return False
     # The compared input bags may already have lost the terminal sort
     # and slice. Check demand at the original filter on each side.
+    needs_complete_prefix = False
     for side in originals:
         if timing is not None:
             if not _has_only_blocking_limits(side):
@@ -323,13 +325,25 @@ def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None):
         elif any(isinstance(n, Limit) or (isinstance(n, Sort) and n.limit is not None) for n in side.plan.nodes):
             test = blocking_filter(side)
             if test is None or any(sub.consumers != (test.id,) for sub in side.plan.subplans):
-                return False
+                if not prefix or not _has_only_blocking_limits(side):
+                    return False
+                needs_complete_prefix = True
     try:
         a = _split(left, bound, timing)
         if a is None:
             return False
         b = _split(right, bound, timing)
-        return b is not None and _same_bag(a.counts, b.counts, bound) and _same_bag(a.values, b.values, bound)
+        if b is None:
+            return False
+        if needs_complete_prefix:
+            # Each attached count contributes at most one returned row.
+            # Check both bags before the test of the scalar value. Their
+            # sizes cannot depend on the result of a failing lookup.
+            for counts in (a.counts, b.counts):
+                maximum = input_cardinality_bound(counts.snapshot, counts.snapshot.plan.root, bound, counts.schemas)
+                if maximum is None or maximum > prefix:
+                    return False
+        return _same_bag(a.counts, b.counts, bound) and _same_bag(a.values, b.values, bound)
     except SnapshotError:
         return False
 
@@ -352,8 +366,12 @@ def guarded_keyed_scalar(left, right, bound, originals, exclusions):
 
 def _guarded_bags(left, right, bound, originals, sites, raw):
     """Compare outputs and attached counts at the original bound, subject to the named exclusions."""
-    if (not sites or not sites.keys() <= {"before", "after"}
-            or any(s.semantic_mode or s.stage_graph or not preserves_filter_demand(s) for s in originals)):
+    if not sites or not sites.keys() <= {"before", "after"} or any(s.semantic_mode or s.stage_graph for s in originals):
+        return False
+    # When all producer failures are excluded, equal attached counts
+    # also rule out a failing original invocation. No filter needs to
+    # consume a lookup on rows skipped by an offset in that case.
+    if sites.keys() != raw and not all(preserves_filter_demand(s) for s in originals):
         return False
     try:
         obligations = []
@@ -419,8 +437,8 @@ def unprobed_key_bound(validated: ValidatedPlan) -> tuple[str, int] | None:
     return (checked.id, width) if width is not None else None
 
 
-def guard_reduction(left, right, bound, originals) -> tuple[frozenset[tuple[str, str]], int] | None:
-    """Reduce only unused failures. The row evaluator must confirm the same matched sites."""
+def guard_reduction(left, right, bound, originals) -> GuardReduction | None:
+    """Keep two derivations of a failing group, never the positions of its probes."""
     sites = {}
     maximum = 0
     for side, validated in (("before", left), ("after", right)):
@@ -430,6 +448,12 @@ def guard_reduction(left, right, bound, originals) -> tuple[frozenset[tuple[str,
             continue
         sites[side], width = support
         maximum = max(maximum, width)
-    if not _guarded_bags(left, right, bound, originals, sites, raw=frozenset()):
+    # Deletion can change which rows reach a result page. For these
+    # sites exclude *every* producer failure, even a matched one.
+    # Its two derivations survive without retaining any other probes.
+    raw = frozenset(side for side, original in zip(("before", "after"), originals, strict=True)
+                    if side in sites and returned_page(original) is not None)
+    if not _guarded_bags(left, right, bound, originals, sites, raw=raw):
         return None
-    return frozenset(sites.items()), maximum
+    producers = frozenset((side, sites[side]) for side in raw)
+    return GuardReduction(maximum, frozenset(sites.items()) - producers, producers)

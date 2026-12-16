@@ -1249,6 +1249,73 @@ class KeyedScalarTests(unittest.TestCase):
         originals = tuple(sorted_prefix(s, top=True) for s in (left, right))
         self.assertFalse(keyed_scalar_equivalent(ValidatedPlan(left), ValidatedPlan(right), 2, originals))
 
+    def test_returned_prefix_covering_every_probe_preserves_demand(self):
+        from rbo_verifier.bounds import TableRowBounds
+
+        bound = TableRowBounds(10**18, {"P": 2})
+
+        def proof(a, b):
+            return verify.build_transformation_pair_problem(
+                a, b, bound, 5000, observation_snapshot=a, structural_only=True)
+
+        before, after = pair(output=True)
+        for size in (1, 2, 3):
+            count = replace(ONE, value=size)
+            a = sorted_prefix(before, top=True, count=count)
+            b = sorted_prefix(after, top=False, count=count)
+            if size == 1:
+                self.assertIsNone(proof(a, b))
+                continue
+            for left, right in ((a, b), (b, a)):
+                self.assertEqual(proof(left, right).proof_method, "logical_keyed_scalar_congruence")
+            self.assertIsNone(proof(a, sorted_prefix(pair(output=True, domain=False)[1], top=True, count=count)))
+            self.assertIsNone(proof(a, sorted_prefix(deduplicate_lookup(after), top=True, count=count)))
+            self.assertIsNone(proof(a, change(b, "take", offset=ONE)))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_reduced_page_requires_the_producer_exclusion(self):
+        from rbo_verifier.logical_proofs import LogicalComparison
+        a, b = (sorted_prefix(s, top=True) for s in pair(output=True))
+        for bound in (3, 10**18):
+            comparison = LogicalComparison((ValidatedPlan(a), ValidatedPlan(b)), bound, True)
+            reduction = comparison.guard_reduction()
+            self.assertEqual(reduction.rows, 2)
+            self.assertEqual(reduction.producers, {("after", "checked")})
+            self.assertFalse(reduction.matched)
+            p = verify.build_transformation_pair_problem(a, b, bound, 5000, observation_snapshot=a)
+            self.assertEqual(p.solver_row_bound, 2)
+            guard, = p.soundness_exclusions
+            self.assertTrue(reduction.covers([guard]))
+            self.assertFalse(reduction.covers([guard, guard]))
+            self.assertFalse(reduction.covers([replace(guard, logical_guard_node=None, matched_guard_node="checked")]))
+            # Even a matched duplicate that would force a read with one
+            # probe must stay excluded in a database shrunk for this proof.
+            bind_witness(p, {"P": [dict(p=1, z=0)], "T": [dict(k=1, v=0)] * 2})
+            self.assertEqual(verify.solve(p, SOLVER, bound, 5000).status, "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_returned_page_rechecks_the_restriction_at_the_requested_bound(self):
+        def run(a, b, *args):
+            stream = io.StringIO()
+            with (mock.patch("native_adapter.cli.load_for_verification", side_effect=[(a, "a"), (b, "b")]),
+                  redirect_stdout(stream), redirect_stderr(stream)):
+                main(["verify", "left", "right", "--observation", "left", "--solver", SOLVER, *args])
+            return json.loads(stream.getvalue())
+
+        for domain, offset in product((False, True), repeat=2):
+            a, b = (sorted_prefix(s, top=False) for s in pair(domain=domain, output=True))
+            if offset:
+                a, b = (change(s, "take", offset=ONE) for s in (a, b))
+            reports = run(a, b, "--row-bounds", "2", "3", str(10**18))["results"]
+            for bound, report in zip((2, 3, 10**18), reports, strict=True):
+                self.assertEqual((report["status"], report["row_bound"]), ("UNKNOWN", bound))
+                self.assertNotIn("witness", report)
+                proof = report["restricted_proofs"]["scalar_lookups"]
+                self.assertEqual(proof["replay_bounds"], [f"--rows={bound}", "--max-key-rows=T:k=1"])
+                self.assertEqual(run(a, b, *proof["replay_bounds"])["status"], "VERIFIED_BOUNDED")
+            other = change(b, "take", count=replace(ONE, value=2))
+            self.assertNotIn("restricted_proofs", run(a, other, "--rows", str(10**18)))
+
     def test_positive_top_reads_every_keyed_filter_input(self):
         def proof(a, b):
             return verify.build_transformation_pair_problem(

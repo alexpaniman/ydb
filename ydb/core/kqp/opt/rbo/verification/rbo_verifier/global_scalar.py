@@ -14,7 +14,7 @@ from .ir import (
     Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort, UnionAll,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import _plain_projection, comparison_input, filter_read
+from .logical_scalar import GuardReduction, _plain_projection, comparison_input, filter_read
 from .physical_congruence import (
     _closed_lookup, _counted_scalar, _has_only_blocking_limits, _lookup_survives_probe, guarded_logical_bags,
 )
@@ -265,7 +265,7 @@ def unread_bound(use: GlobalUse) -> int | None:
     return unprobed_bound(use.lookup, use.lookup.plan.root, use.probe, use.probe.plan.root)
 
 
-def guard_reduction(left, right, bound, originals) -> tuple[frozenset[tuple[str, str]], int] | None:
+def guard_reduction(left, right, bound, originals) -> GuardReduction | None:
     """Reduce only the unused-count exclusions.
 
     Keep the derivations of any two lookup occurrences, even if the
@@ -285,4 +285,4 @@ def guard_reduction(left, right, bound, originals) -> tuple[frozenset[tuple[str,
         if limit is None:
             return None
         maximum = max(maximum, limit)
-    return frozenset(checked), maximum
+    return GuardReduction(maximum, frozenset(checked))

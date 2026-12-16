@@ -2818,6 +2818,26 @@ This analysis never removes probe rows to shrink the solver bound.
 Deleting a safe row could force a failing row onto the page. A slice
 exclusion cannot discharge a raw producer or full-probe obligation.
 
+There are two alternatives for large bounds. For a common positive
+sorted prefix with no offset, a [keyed lookup proof](rbo_verifier/keyed_scalar.py)
+can show that both complete bags of attached counts fit in the prefix.
+It still has to prove that every failing group reaches a probe and that
+the counts and successful values agree. This checks the multiplicity
+of the probes at the requested bound, even for a much larger lookup table.
+
+Otherwise a [reduced guard check](rbo_verifier/logical_scalar.py)
+can exclude *all* multiple-row groups at a returned lookup. Two
+derivations in one group suffice to exhibit a producer failure.
+No inference about the result page depends on their positions.
+The verifier checks the exact side, node and kind of each exclusion
+before accepting this reduction. An unused-group check cannot stand
+in for the producer check. Every reduction retains the proofs of
+count headroom and equality on the admitted domain at the original bound.
+When the lookup joins a distinct invocation domain to a table, the
+[restriction search](rbo_verifier/scalar_lookup.py) may try uniqueness
+on the table's matching key. Only a fresh proof of the complete pair
+can report this restriction.
+
 If every successful join outcome requires a failing check, the query
 fails under both producer and consumer timing. Otherwise a possible
 producer failure still blocks a proof. A plain unlimited integer sort

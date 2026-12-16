@@ -1175,6 +1175,13 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 else:
                     observation = observation_options["observation_snapshot"]
                     _explain_projection(verdict, inputs, observation, bound)
+                    from . import guard_probe, logical_scalar
+                    if (guard_probe.applicable(*inputs) and any(logical_scalar.returned_page(s) for s in inputs)
+                            and any(site.scalar_guard_side for site in problem.soundness_exclusions)):
+                        proof = guard_probe.restricted_proof(*inputs, observation, bound, solver_ms,
+                                                             options.solver, boundaries)
+                        if proof is not None:
+                            verdict.setdefault("restricted_proofs", {})["scalar_lookups"] = proof
                     if problem.can_check_disjointness:
                         from .average_limits import double_group_proof
                         proofs = double_group_proof(*inputs, observation, bound, solver_ms, options.solver)

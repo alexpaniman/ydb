@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 
 from .bounds import FunctionalDependency, KeyRowBound, TableRowBounds, table_rows
 from .group_cardinality import _integer_constant, trace_group_input
-from .ir import Aggregate, Filter, Project, ScalarSubplan, Scan, _conjuncts
+from .ir import Aggregate, Filter, Join, Project, ScalarSubplan, Scan, _conjuncts
 from .types import INTEGER_TYPES, STRING_TYPES
 
 
@@ -62,6 +62,33 @@ def _grouped_dependencies(snapshot, group, table, names):
     return tuple(FunctionalDependency(table.name, names, c) for c in lookup.group_columns or () if c not in names)
 
 
+def _lookup_by_domain(nodes, group):
+    """Suggest the lookup key joined to distinct invocation keys.
+
+    The recheck must still prove the join, its multiplicity and all
+    other uses of the same table under the suggested restriction.
+    """
+    node, fixed = nodes[group.input], set(group.keys)
+    while isinstance(node, (Project, Filter)):
+        if isinstance(node, Project):
+            fixed = {c.expression.column for c in node.columns
+                     if c.output in fixed and c.expression.kind == "column"}
+        else:
+            for predicate in _conjuncts(node.predicate):
+                if predicate.kind == "eq" and all(c.kind == "column" for c in predicate.args):
+                    pair = {c.column for c in predicate.args}
+                    if pair & fixed:
+                        fixed.update(pair)
+        node = nodes[node.input]
+    if not isinstance(node, Join) or node.kind not in {"inner", "cross"}:
+        return None, set()
+    domain = nodes[node.left]
+    if not isinstance(domain, Aggregate) or domain.aggregates or not domain.keys:
+        return None, set()
+    fixed.update(k.right for k in node.keys if k.left in fixed)
+    return trace_group_input(nodes, node.right, fixed)
+
+
 def propose_guard_limits(snapshots, bound):
     """Try constraints on grouped values before restricting raw row counts.
 
@@ -84,6 +111,8 @@ def propose_guard_limits(snapshots, bound):
             if not isinstance(group, Aggregate) or group.phase != "undefined":
                 continue
             scan, fields = trace_group_input(nodes, group.input, group.keys)
+            if group.keys and isinstance(scan, Join):
+                scan, fields = _lookup_by_domain(nodes, group)
             if not isinstance(scan, Scan):
                 continue
             table = tables[scan.table]
