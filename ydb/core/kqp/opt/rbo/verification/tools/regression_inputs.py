@@ -354,6 +354,33 @@ def mixed_average_examples():
                            f"SELECT {key}{first} AS a, {second}{suffix} AS b FROM `/Root/t`{predicate}{group};")
 
 
+def filtered_average_examples():
+    """Exercise required ranges, multiplicities and escaping alternatives."""
+    for first, second, fixed in (
+        ("AVG(DISTINCT v)", "SUM(DISTINCT x)", "x = 2.0"),
+        ("AVG(v)", "MIN(DISTINCT x)", "x > 0.0"),
+        ("AVG(v)", "AVG(DISTINCT x)", "x = 2.0"),
+    ):
+        for key, group in (("", ""), ("k, ", " GROUP BY k")):
+            for predicate in (
+                "v BETWEEN -100 AND 100",
+                "v >= 0 AND 100000000 >= v",
+                "v BETWEEN 1 AND 1000000000",
+                "v = 0",
+                "v = 1",
+                "v = 7 OR v = 12",
+                "v BETWEEN 1 AND 3 OR k = 1",
+                "NOT (v < 1 OR v > 3)",
+                "id BETWEEN 1 AND 2",
+                "id BETWEEN 1 AND 3",
+                "id BETWEEN 1 AND 3 AND v BETWEEN -100 AND 100",
+                "id BETWEEN 1 AND 3 AND v = 9007199254740993",
+            ):
+                yield ("PRAGMA YqlSelect='force';\n"
+                       f"SELECT {key}{first} AS a, {second} AS b FROM `/Root/t` "
+                       f"WHERE {fixed} AND ({predicate}){group};")
+
+
 def mixed_double_examples():
     """Split one or two sets across nullable and required floating arguments."""
     for reduced in ("COUNT", "SUM", "AVG", "MIN", "MAX"):
@@ -1252,8 +1279,11 @@ def prepare(directory, suite="subqueries"):
         fields = ", ".join(f"{name} {kind}" for name, kind in columns.items())
         return finish([f"CREATE TABLE `/Root/t` ({fields}, a Bool, b Bool, PRIMARY KEY(id)) WITH (Store = COLUMN);"])
 
-    if suite == "mixed-averages":
-        add("GeneratedAverage", None, mixed_average_examples())
+    if suite in ("mixed-averages", "filtered-averages"):
+        if suite == "mixed-averages":
+            add("GeneratedAverage", None, mixed_average_examples())
+        else:
+            add("GeneratedFilteredAverage", None, filtered_average_examples())
         return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, w Int16, v Int64, x Double, "
                        "PRIMARY KEY(id)) WITH (Store = COLUMN);"])
 
@@ -1465,7 +1495,8 @@ if __name__ == "__main__":
                                             "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
-                                            "double-reductions", "double-distinct", "mixed-double", "mixed-averages", "double-presence",
+                                            "double-reductions", "double-distinct", "mixed-double", "mixed-averages",
+                                            "filtered-averages", "double-presence",
                                             "unary", "bitwise", "extrema", "integer-text", "some", "double-casts",
                                             "temporal", "temporal-periods", "unicode", "ilike", "ilike-indexed", "regexp",
                                             "olap-predicates", "olap-predicates-off", "olap-predicates-not",

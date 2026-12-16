@@ -7,7 +7,7 @@ same joint schedules, including representative and tie choices.
 
 from dataclasses import dataclass, replace
 
-from .aggregate_inputs import direct_scan_group_bound, double_distinct_input, stable_double_reduction
+from .aggregate_inputs import ScanGroup, direct_scan_group, double_distinct_input
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .bounds import RowBound
 from .integral_average import integral_average_input
@@ -21,6 +21,7 @@ from .types import DOUBLE, INTEGER_TYPES, is_exact_group_type
 class DoubleGroup:
     direct: ValidatedPlan
     group: Aggregate
+    inputs: ScanGroup
     consumers: tuple[Project | Filter, ...]
     unstable: frozenset[str]
 
@@ -53,9 +54,9 @@ def _direct_group(original: ValidatedPlan, bound: RowBound) -> DoubleGroup | Non
         nodes = side.snapshot.plan.node_map()
     if not _selector_payloads_total(side):
         return None
-    rows = direct_scan_group_bound(group, side.snapshot, nodes, bound)
+    inputs = direct_scan_group(group, side.snapshot, nodes, bound)
     schema = side.schemas[group.input]
-    if rows is None or any(not is_exact_group_type(schema[key].type) for key in group.keys):
+    if inputs is None or any(not is_exact_group_type(schema[key].type) for key in group.keys):
         return None
 
     unstable = set()
@@ -74,13 +75,13 @@ def _direct_group(original: ValidatedPlan, bound: RowBound) -> DoubleGroup | Non
         has_reduction = True
         # A wrapped count can change AVG presence. Do not silently use
         # the existence of a non-NULL input as a presence certificate.
-        if (integer_mean or t.binary64_average or deviation) and rows >= 1 << 64:
+        if (integer_mean or t.binary64_average or deviation) and inputs.rows >= 1 << 64:
             return None
-        if not stable_double_reduction(nodes[group.input], t, nodes, distinct=t.distinct, max_rows=rows):
+        if not inputs.stable(t):
             unstable.add(t.output)
     if not has_reduction:
         return None
-    return DoubleGroup(side, group, tuple(reversed(consumers)), frozenset(unstable))
+    return DoubleGroup(side, group, inputs, tuple(reversed(consumers)), frozenset(unstable))
 
 
 def match_double_groups(left: ValidatedPlan, right: ValidatedPlan,

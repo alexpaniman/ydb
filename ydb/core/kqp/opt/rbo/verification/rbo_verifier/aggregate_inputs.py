@@ -4,15 +4,16 @@ The same grouping keys and argument may feed both AVG(x) and AVG(DISTINCT x).
 A condition on the histogram of one gives no guarantee about the other.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from . import floating, smt
-from .aggregate_stability import bounded_average_sums
-from .bounds import rows_with_fixed_columns
+from .aggregate_stability import bounded_average_sums, common_rounded_integer, power_of_two_divisor, stable_integer_average
+from .bounds import RowBound, column_integer_range, rows_with_fixed_columns
 from .integral_average import integral_average_input
 from .integral_variance import integral_deviation_input
-from .ir import Aggregate, AggregateTrait, Filter, Project, Scan, Snapshot
+from .ir import Aggregate, AggregateTrait, Filter, PlanNode, Project, Scan, Snapshot, Table
 from .keys import scan_unique_key
+from .scan_filters import filtered_domain, stored_filter
 from .types import DOUBLE, INTEGER_TYPES, integer_bounds, is_exact_group_type
 
 
@@ -110,17 +111,10 @@ def _double_comparisons(source, name, nodes):
         source = nodes[source.input]
 
 
-def stable_double_reduction(source, trait, nodes, *, distinct, max_rows=None):
+def _stable_double_reduction(source, trait, nodes, *, max_rows=None):
     """Prove that representative and ordering choices preserve this binary64 result."""
     if trait.function == "count" or max_rows is not None and max_rows <= 1:
         return True
-    if integral_average_input(trait, allow_distinct=True):
-        if max_rows is None or max_rows >= 1 << 64:
-            return False
-        # DISTINCT groups the original integers before their conversion
-        # to Double. Each representable integer can contribute at most once.
-        low, high = integer_bounds(trait.state.source_type)
-        return bounded_average_sums(low, high - 1, max_rows, 1 if distinct else max_rows)
     for op, value in _double_comparisons(source, trait.input, nodes):
         # All these comparisons reject NULL and NaN. A nonzero
         # equality fixes one bit pattern. DISTINCT leaves at most one
@@ -129,7 +123,7 @@ def stable_double_reduction(source, trait, nodes, *, distinct, max_rows=None):
         negative = floating.less(value, floating.ZERO) == smt.TRUE
         extrema = trait.function in {"min", "max"}
         if (op == "eq" and (positive or negative)
-                and (distinct or extrema or max_rows is not None and max_rows <= 2)):
+                and (trait.distinct or extrema or max_rows is not None and max_rows <= 2)):
             return True
         # MIN and MAX can also consume many nonzero numbers. All
         # copies of the extreme then have exactly the same bits.
@@ -141,29 +135,74 @@ def stable_double_reduction(source, trait, nodes, *, distinct, max_rows=None):
     return False
 
 
-def direct_group_columns(group, nodes):
-    """Stored fields fixed by a logical group through transparent aliases."""
-    fixed = set(group.keys)
+@dataclass(frozen=True, slots=True)
+class ScanGroup:
+    """Bounds on one logical group's input, independent of its visit order."""
+    source: Scan | Filter | Project
+    nodes: dict[str, PlanNode]
+    table: Table
+    domain: RowBound
+    fixed: frozenset[str]
+    aliases: dict[str, str]
+    rows: int
+
+    def stable(self, trait: AggregateTrait) -> bool:
+        """Check each trait on the same bag of surviving rows."""
+        rows = self.rows
+        if not integral_average_input(trait, allow_distinct=True):
+            return _stable_double_reduction(self.source, trait, self.nodes, max_rows=rows)
+        if rows >= 1 << 64:
+            return False
+        if rows <= 2:
+            return True
+
+        # DISTINCT removes repeated integers before conversion. For ordinary
+        # AVG, fixing the argument as well as the group bounds its multiplicity.
+        low, end = integer_bounds(trait.state.source_type)
+        high = end - 1
+        copies = 1 if trait.distinct else rows
+        column = self.aliases.get(trait.input)
+        if column is not None and not self.table.derived_from:
+            low, high = column_integer_range(self.domain, self.table, column) or (low, high)
+            if not trait.distinct:
+                copies = min(rows, rows_with_fixed_columns(self.domain, self.table, self.fixed | {column}))
+            elif column in self.fixed:
+                return True
+        # A fixed field is constant within one group. An interval can
+        # also convert to a single binary64 value across every group.
+        converted = common_rounded_integer(low, high)
+        if converted is not None or column in self.fixed:
+            units = (abs(converted) // power_of_two_divisor(converted) if converted is not None
+                     else max(abs(low), abs(high)))
+            members = min(rows, high - low + 1) if trait.distinct else rows
+            return stable_integer_average(members, units, constant_input=True)
+        return bounded_average_sums(low, high, rows, copies)
+
+
+def direct_scan_group(group, snapshot, nodes, bound) -> ScanGroup | None:
+    """Follow direct aliases from a single scan to the reduction, without fanout."""
+    path = []
     source = nodes[group.input]
     while isinstance(source, (Filter, Project)):
-        if isinstance(source, Project):
-            if source.logical_window:
-                return None
-            fixed = {c.expression.column for c in source.columns
-                     if c.output in fixed and c.expression.kind == "column"}
+        if isinstance(source, Project) and source.logical_window:
+            return None
+        path.append(source)
         source = nodes[source.input]
     if not isinstance(source, Scan):
         return None
-    return source.table, {c.source for c in source.columns if c.output in fixed}
-
-
-def direct_scan_group_bound(group, snapshot, nodes, bound):
-    """Only direct scans and non-expanding filter/project paths qualify."""
-    location = direct_group_columns(group, nodes)
-    if location is None:
-        return None
-    table, columns = location
-    return rows_with_fixed_columns(bound, snapshot.table_map()[table], columns)
+    table = snapshot.table_map()[source.table]
+    columns = table.column_map()
+    aliases = {c.output: c.source for c in source.columns}
+    filters = []
+    for node in reversed(path):
+        if isinstance(node, Filter):
+            filters.append(stored_filter(node.predicate, aliases, columns))
+        else:
+            aliases = {c.output: aliases[c.expression.column] for c in node.columns
+                       if c.expression.kind == "column" and c.expression.column in aliases}
+    domain = filtered_domain(table, bound, filters)
+    fixed = frozenset(aliases[k] for k in group.keys if k in aliases)
+    return ScanGroup(nodes[group.input], nodes, table, domain, fixed, aliases, rows_with_fixed_columns(domain, table, fixed))
 
 
 def double_distinct_input(node: Aggregate, context) -> Aggregate:
@@ -186,8 +225,8 @@ def double_distinct_input(node: Aggregate, context) -> Aggregate:
 def fold_double_deduplication(node: Aggregate, context) -> Aggregate:
     """Fold a private key-only group only when its chosen payload and order are immaterial."""
     direct = double_distinct_input(node, context)
-    if direct is not node and stable_double_reduction(
-            context.nodes[direct.input], direct.aggregates[0], context.nodes, distinct=True):
+    if direct is not node and _stable_double_reduction(
+            context.nodes[direct.input], direct.aggregates[0], context.nodes):
         return direct
     return node
 
