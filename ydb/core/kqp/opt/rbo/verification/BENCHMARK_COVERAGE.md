@@ -27,7 +27,7 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 All 160 frozen queries enter verification. The verifier decides 881 of
-886 rewrites at two rows and 868 at 10¹⁸ rows per table. Both totals
+886 rewrites at two rows and 870 at 10¹⁸ rows per table. Both totals
 include the same three counterexamples. These are the
 first unresolved obligations reported by the ordinary logical checks.
 One comparison can require more than one condition.
@@ -35,9 +35,9 @@ One comparison can require more than one condition.
 | Comparison | Rows per table | Integral AVG or deviation | Scalar error | Decimal SUM | Concat | Total unknown |
 |---|---:|---:|---:|---:|---:|---:|
 | Rewrite | 2 | 1 | 4 | 0 | 0 | 5 |
-| Rewrite | 10¹⁸ | 8 | 3 | 5 | 2 | 18 |
+| Rewrite | 10¹⁸ | 6 | 3 | 5 | 2 | 16 |
 | Whole logical result | 2 | 1 | 3 | 0 | 0 | 4 |
-| Whole logical result | 10¹⁸ | 7 | 2 | 3 | 1 | 13 |
+| Whole logical result | 10¹⁸ | 5 | 2 | 3 | 1 | 11 |
 
 Every unknown in this table also has at least one verified result under
 an additional input restriction. The unrestricted verdict stays unknown.
@@ -53,7 +53,7 @@ answers for the same rewrite. Q17 proves with at most one
 That limit excludes valid repeat purchases.
 
 Counting by query, all captured stages prove for 156 of the 160
-benchmarks at two rows and 148 at 10¹⁸. The three queries with
+benchmarks at two rows and 149 at 10¹⁸. The three queries with
 counterexamples also have open stages. Q17 is the only other query
 with an open stage at two rows. These counts describe the individual
 rewrites. The [physical endpoint check](#physical-endpoint-results)
@@ -67,23 +67,40 @@ also needs the calendar dependency above. None of these conditions is
 assumed in the table of unrestricted results.
 
 The [filtered product proof](TRUSTED_CORE.md#filtered-products-feeding-logical-aggregates)
-closes filter pushdown in TPC-DS Q7, Q13, Q22, Q26, Q27 and Q85.
+closes filter pushdown in TPC-DS Q7, Q13, Q22, Q26, Q27, Q39 and Q85.
 It preserves visits to the logical averages even when changing the
 order of the same quantities could round differently. At 10¹⁸ the
-complete proof chains for Q7, Q13, Q26 and Q85 bring the whole logical
-total to 376 of 389 result slots. Q22 and Q27 advance to shared subtree
-expansion. The physical checks still need separate reasoning about
-shuffles.
+verifier proves 378 of 389 whole logical result slots. It follows
+proof chains for Q7, Q13, Q26 and Q85 and compares both Q39 results
+directly. Q22 and Q27 advance to [shared subtree expansion](#ordered-averages-in-tpc-ds-q22).
+The physical checks still need separate reasoning about shuffles.
 
 | Rows per table | Stage proofs | Counterexamples | Inconclusive |
 |---|---:|---:|---:|
 | 2 | 878 | 3 | 5 |
 | 3 | 876 | 3 | 7 |
-| 10 | 872 | 3 | 11 |
-| 1,000,000 | 870 | 3 | 13 |
-| 10¹⁸ | 865 | 3 | 18 |
+| 10 | 874 | 3 | 9 |
+| 1,000,000 | 872 | 3 | 11 |
+| 10¹⁸ | 867 | 3 | 16 |
 
-Compared with `09a3465fd62`, 40 of 15,188 logical reports changed from
+Both Q39 results use a self-join of one grouped input. Matching the
+input stream and every use of that group closes both stages at 10,
+10⁶ and 10¹⁸ rows. At 10¹⁸ the two stage checks together used 2.21 CPU
+seconds, down from 3.04 at `cc2e8c94cf2`. Each command ran twice per
+binary in opposite orders on one CPU. The explicit two-row model
+verified six small variants and found counterexamples to all six
+corresponding changes to the join predicate. The structural check
+declined 56 mutations of the Q39 stages and 60 of the whole plans.
+
+The rerun against `cc2e8c94cf2` covered 15,188 logical checks. Ten
+reports gained proofs, including two repeated checks at ten rows.
+Four earlier proofs now follow from the larger bound. Fourteen
+inconclusive reports gained a one-way proof, including event 8 of
+Aggregation 10 and 62. All other fields matched. All 386 physical
+reports matched at three bounds. All 2,257 verifier tests and 61
+inspector tests passed.
+
+Between `09a3465fd62` and `cc2e8c94cf2`, 40 of 15,188 logical reports changed from
 `UNKNOWN` to `VERIFIED_BOUNDED`. This includes the six rewrites at four
 bounds, the separate three- and ten-row replays, and four whole results.
 Six two-row results now reuse larger proofs and two whole results stop
@@ -3924,8 +3941,8 @@ the three replayed counterexamples unchanged.
 |---|---|---:|---:|
 | 2 | Stage | 4 | 1 |
 | 2 | Whole logical result slot | 3 | 1 |
-| 10¹⁸ | Stage | 11 | 7 |
-| 10¹⁸ | Whole logical result slot | 7 | 6 |
+| 10¹⁸ | Stage | 11 | 5 |
+| 10¹⁸ | Whole logical result slot | 7 | 4 |
 
 Use the following options with `verify` for the first group. Each listed
 query has one open logical result slot at 10¹⁸. The extra constraints
@@ -3956,7 +3973,7 @@ python3 -m native_adapter verify "$pair/before.json" "$pair/after.json" \
 
 For the second group, `verify-moment-inputs` reports which before-plan
 groups must have stable results across reduction orders. This covers
-TPC-DS Q17, Q22, Q27, Q35 and both Q39 results.
+TPC-DS Q17, Q22, Q27 and Q35.
 At two rows only Q17 needs this check. A `VERIFIED_BOUNDED_CONDITIONAL`
 verdict leaves the arithmetic premise to be established separately.
 
@@ -4093,8 +4110,8 @@ It proves the listed columns as a tuple with the original row multiplicities,
 ordering and limits. It uses the original row bound and needs no matching
 schedule premise. The full results remain open.
 
-At 10¹⁸ rows per table this covers 9 of the 18 open rewrites and 6
-of the 13 open whole logical results. Each row below gives the number
+At 10¹⁸ rows per table this covers 9 of the 16 open rewrites and 6
+of the 11 open whole logical results. Each row below gives the number
 of proved positions **per comparison**, including the whole result.
 
 | Query | Rewrites | Proved positions | Remaining outputs |
@@ -4167,8 +4184,8 @@ and declined 2,176, agreeing with the reference throughout.
 
 The ordinary logical command reports a [conditional proof](native_adapter/README.md#comparing-possible-rounded-results)
 at the original bound for Q17's open rewrite and whole logical result at
-two rows. At 10¹⁸ this covers 12 of 18 open rewrites (eight with rounding
-and four with Decimal SUM) and 9 of 13 open whole logical results.
+two rows. At 10¹⁸ this covers 10 of 16 open rewrites (six with rounding
+and four with Decimal SUM) and 7 of 11 open whole logical results.
 These counts assume matching schedules. The top-level verdict stays
 `UNKNOWN`, even when the report also proves a subset of columns without
 that assumption.
@@ -4795,6 +4812,23 @@ examples on both original plans reproduced the reported histograms and
 the two distinct means in every case.
 
 ### Ordered averages in TPC-DS Q22
+
+In both Q22 and Q27 the verifier now proves [one direction](native_adapter/README.md#comparing-possible-rounded-results)
+of shared subtree expansion without a schedule assumption. Every
+original outcome can be replayed after expansion. Q22 copies input
+`o22` five times and Q27 copies `o15` three times. Reversing the
+comparison also reverses the direction in the report. The verifier
+declined 164 comparisons with changed predicates, sort directions
+or DISTINCT settings.
+
+On the three-row examples from the reports, we placed the quantity
+2⁵³ at each position among two ones. Z3 confirmed the exact input
+sequence in every grouping set on both plans for each placement.
+A sequential binary64 fold gives a mean of 3002399751580331.5 with
+the large value last and 3002399751580330.5 otherwise. A single shared
+order would couple these folds across grouping sets. The example
+does not establish which combinations the executor actually permits.
+The reverse inclusion remains open.
 
 Verifier `1bac68be300` proves Initial against the last logical plan at
 two rows without intermediate captures. It compares all five UNION ALL

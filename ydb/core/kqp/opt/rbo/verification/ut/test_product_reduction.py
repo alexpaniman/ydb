@@ -93,6 +93,30 @@ class ProductReductionTest(unittest.TestCase):
             problem = build_logical_kernel_problem_for_tests(left, other, 1, 10000)
             self.assertEqual(solve(problem, SOLVER, 1, 10000).status, expected)
 
+    def test_pruning_below_shared_mean_keeps_the_driver_and_actual_measure(self):
+        left, right = shared_mean(False), shared_mean(True)
+        t, s = left.tables
+        tables = (replace(t, columns=(*t.columns, Column("extra", "Int64", True))),
+                  replace(s, columns=(*s.columns, Column("spare", "Int64", True))))
+        left, right = replace(left, tables=tables), replace(right, tables=tables)
+        read = left.plan.node_map()["s"]
+        left = change(left, "s", columns=(*read.columns, ScanColumn("spare", "spare")))
+        aliases = Project("aliases", "rows", tuple(Projection(k, col(k)) for k in ("i", "v")) +
+                          (Projection("measure", col("w")),), False)
+        group = left.plan.node_map()["avg"]
+        left = change(left, "avg", input=aliases.id, aggregates=(replace(group.aggregates[0], input="measure"),))
+        left = replace(left, plan=replace(left.plan, nodes=(*left.plan.nodes, aliases)))
+        for a, b in ((left, right), (right, left)):
+            self.assertEqual(product_reduction_observation(ValidatedPlan(a), ValidatedPlan(b), 10**18), "bag")
+
+        # A same-named output can still read a different stored column.
+        wrong = change(right, "s", columns=(read.columns[0], ScanColumn("spare", "w")))
+        self.assertRejected(left, wrong)
+        changed = (*aliases.columns[:2], Projection("measure", col("spare")))
+        self.assertRejected(change(left, "aliases", columns=changed), right)
+        driver = left.plan.node_map()["t"]
+        self.assertRejected(change(left, "t", columns=(*driver.columns, ScanColumn("extra", "extra"))), right)
+
     def test_shared_rows_must_feed_only_groups(self):
         def append(snapshot, *nodes):
             return replace(snapshot, plan=replace(snapshot.plan, nodes=(*snapshot.plan.nodes, *nodes), root=nodes[-1].id))

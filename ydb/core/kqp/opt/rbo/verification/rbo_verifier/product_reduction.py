@@ -156,14 +156,39 @@ def _single_reduction(context, product):
     inputs = product.bag.schemas
     if any(isinstance(n, Scan) and n.id not in inputs for n in context.nodes.values()):
         return None
-    path = [replace(group, id="", input="")]
+    # Resolve aliases down to the actual product columns. These maps
+    # forward values and cannot drop, duplicate or test a row.
+    keys, traits = group.keys, group.aggregates
     node = context.nodes[group.input]
     while isinstance(node, Project) and _pure_project(node, lambda e: e.kind == "column"):
-        path.append(replace(node, id="", input=""))
+        aliases = {c.output: c.expression.column for c in node.columns}
+        keys = tuple(aliases[k] for k in keys)
+        traits = tuple(replace(t, input=aliases[t.input]) for t in traits)
         node = context.nodes[node.input]
     if node.id == product.bag.snapshot.plan.root:
-        return path
+        return replace(group, id="", input="", keys=keys, aggregates=traits)
     return None
+
+
+def _same_visits(a, b, bound, site=None):
+    left, right = a.bag.snapshot, b.bag.snapshot
+    if site is not None:
+        # A pruned dimension can omit unused payloads. Its key and
+        # all predicates still participate in the ordinary bag proof.
+        # Never project away a driver column, even an unused one.
+        if (len(a.reads) != len(b.reads) or a.reads[0] != b.reads[0]
+                or any(replace(x, columns=y.columns) != y for x, y in zip(a.reads[1:], b.reads[1:]))):
+            return False
+        fields = {c.output for c in a.reads[0].columns}
+        fields.update(site.keys)
+        fields.update(t.input for t in site.aggregates)
+        output = tuple(sorted(fields))
+        if any(a.bag.schemas[left.plan.root][k] != b.bag.schemas[right.plan.root][k] for k in output):
+            return False
+        left = replace(left, plan=replace(left.plan, output=output))
+        right = replace(right, plan=replace(right.plan, output=output))
+    return proven_observation(left, right, before_evaluation=True, row_bound=bound,
+                              schemas=(a.bag.schemas, b.bag.schemas)) == "bag"
 
 
 def product_reduction_observation(before, after, row_bound):
@@ -175,12 +200,11 @@ def product_reduction_observation(before, after, row_bound):
     try:
         left, right = analyze_validated(before), analyze_validated(after)
         a, b = _product(left, roots[0]), _product(right, roots[1])
-        if a is None or b is None or a.kind == b.kind or a.reads != b.reads:
+        if a is None or b is None or a.kind == b.kind:
             return None
-        if proven_observation(a.bag.snapshot, b.bag.snapshot, before_evaluation=True, row_bound=row_bound,
-                              schemas=(a.bag.schemas, b.bag.schemas)) != "bag":
-            return None
-        if same_enclosure(left, right, inputs=((a.bag,), (b.bag,))):
+        if a.reads == b.reads and same_enclosure(left, right, inputs=((a.bag,), (b.bag,))):
+            if not _same_visits(a, b, row_bound):
+                return None
             return "sequence" if left.logical_result_ordered() else "bag"
 
         # A rewrite can also change the consumers, e.g. push predicates
@@ -188,7 +212,7 @@ def product_reduction_observation(before, after, row_bound):
         # above discharges the schedule premise for this one unchanged
         # site. The algebra must match every use under that single choice.
         site = _single_reduction(left, a)
-        if site is None or site != _single_reduction(right, b):
+        if site is None or site != _single_reduction(right, b) or not _same_visits(a, b, row_bound, site):
             return None
         match = joint_reduction_observation(before, after, row_bound)
         if match is not None and len(match[1]) == 1:

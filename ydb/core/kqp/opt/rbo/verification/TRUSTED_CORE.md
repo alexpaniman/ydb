@@ -3331,9 +3331,10 @@ of nullable keys and compare small plans with the SMT row evaluator.
 
 The [product proof](rbo_verifier/product_reduction.py) compares a filter
 on a left-deep cross product with filtered inner joins over the same
-scans. It proves equality of the complete typed rows as bags before
-projecting any aggregate inputs. This includes every column of the
-leftmost scan, even if the query only averages a right-hand value.
+scans. It compares the input bags with every column of the leftmost
+scan, even if the query only averages a right-hand value. Ordinarily
+the proof also retains every right-hand column. For a single unchanged
+aggregate it can omit unused lookup fields as described below.
 
 Fix a driving tuple that occurs `d` times. Each occurrence sees the same
 right inputs and predicates. On the inner side each probe covers a
@@ -3363,9 +3364,15 @@ endpoint check.
 Filter pushdown can change both the input of an aggregate and a
 self-join of its output. TPC-DS Q39 uses a single set of averages and
 sample deviations in both join ports. When the enclosing operators
-change, require exactly one aggregate in each plan, identical keys and
-traits, and the same column projections from the proved product. Every
-scan must belong to that product. This establishes matching visits,
+change, require exactly one aggregate in each plan. Follow direct
+column aliases back to the product. Require identical grouping keys
+and traits, including the resolved argument of every trait. Every scan
+must belong to the product. The driving scan must match in full. Right
+scans may prune fields, but each must retain its complete unique key.
+The bag proof compares all driving columns, grouping keys and arguments
+together with their types, and checks all joins and filters. A lookup
+payload omitted from this tuple cannot reach another consumer.
+This establishes matching visits,
 partitions and merges at the only reduction site. The
 [joint reduction check](#matching-logical-reduction-schedules) must
 then match every use of its result, including the predicates on both
