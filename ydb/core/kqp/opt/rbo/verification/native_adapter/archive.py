@@ -196,6 +196,46 @@ def load_archive(path, *, with_digest=False, share_types=False):
 _TYPE_FIELDS = frozenset({"kind", "text", "flags"})
 _TYPE_SHAPES = {3: _TYPE_FIELDS | {"items"}, 5: _TYPE_FIELDS | {"item"}, 8: _TYPE_FIELDS | {"item"}}
 _MEMBER_FIELDS = frozenset({"name_hex", "type"})
+_EXPRESSION_FIELDS = frozenset({
+    "id", "kind", "content_hex", "flags", "state", "type", "children", "has_result", "result",
+    "position_aware", "has_side_effects", "cse_safe", "unordered_children", "dependency_scope",
+    "constraints_available", "constraints_text_hex",
+})
+_ARGUMENT_FIELDS = _EXPRESSION_FIELDS | {"argument_index", "used_in_depends_on"}
+
+
+class _GraphCheck:
+    """Validate all components, including edges to already visited subgraphs."""
+
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self.heights = {}
+        self.references = 0
+
+    def run(self):
+        for root in self.nodes:
+            if root not in self.heights:
+                self._height(root, 0)
+
+    def _height(self, key, depth):
+        # Zero marks the active path. A completed leaf has height one.
+        height = self.heights.get(key)
+        if height is not None:
+            require(height != 0, "cyclic structural graph")
+            return height
+        # Bound recursion before descending. Check the full height on
+        # return as a cached child can extend a longer path to this node.
+        require(depth <= MAX_DEPTH, "structural graph depth budget exceeded")
+        self.heights[key] = 0
+        children = NativeArchive._edges(self.nodes[key])
+        self.references += len(children)
+        require(self.references <= MAX_REFERENCES, "structural reference budget exceeded")
+        height = 1
+        for child in children:
+            height = max(height, 1 + self._height(child, depth + 1))
+        require(height <= MAX_DEPTH + 1, "structural graph depth budget exceeded")
+        self.heights[key] = height
+        return height
 
 
 class NativeArchive:
@@ -257,10 +297,7 @@ class NativeArchive:
             require(any(n["kind"] == "Join" and "join_algo" in n.get("unstaged_properties", {})
                         for n in self.operators.values()), "join settings require an unstaged join algorithm")
         for node in self.expressions.values():
-            common = {"id", "kind", "content_hex", "flags", "state", "type", "children", "has_result",
-                      "result", "position_aware", "has_side_effects", "cse_safe", "unordered_children",
-                      "dependency_scope", "constraints_available", "constraints_text_hex"}
-            keys(node, common | ({"argument_index", "used_in_depends_on"} if node["kind"] == "Argument" else set()))
+            keys(node, _ARGUMENT_FIELDS if node.get("kind") == "Argument" else _EXPRESSION_FIELDS)
             require(node["kind"] in {"Atom", "Callable", "Lambda", "Argument", "Arguments", "List", "World"},
                     "unknown expression node kind")
             _check_hex(node["content_hex"])
@@ -287,8 +324,8 @@ class NativeArchive:
             if node["kind"] in {"Atom", "Argument", "World"}:
                 require(not node["children"], "leaf expression has children")
         del self._member_counts
-        self._acyclic(self.operators)
-        self._acyclic(self.expressions)
+        _GraphCheck(self.operators).run()
+        _GraphCheck(self.expressions).run()
         # Subplan bindings are validated against operator schemas during lowering.
         array(raw["subplans"])
         require(isinstance(raw["stage_graph"], dict), "stage_graph must be an object")
@@ -333,42 +370,12 @@ class NativeArchive:
 
     @staticmethod
     def _edges(node):
-        children = list(array(node["children"]))
+        children = array(node["children"])
         if node["kind"] == "CBOTree" and node["complete"]:
-            children.append(node["fields"].get("tree_root"))
-        elif node.get("result") is not None:
-            children.append(node["result"])
+            return [*children, node["fields"].get("tree_root")]
+        if node.get("result") is not None:
+            return [*children, node["result"]]
         return children
-
-    @classmethod
-    def _acyclic(cls, nodes):
-        done = set()
-        active = set()
-        heights = {}
-        references = 0
-        for root in nodes:
-            if root in done:
-                continue
-            stack = [(root, False, 0)]
-            while stack:
-                key, leaving, depth = stack.pop()
-                if leaving:
-                    active.remove(key)
-                    done.add(key)
-                    children = cls._edges(nodes[key])
-                    heights[key] = 1 + max((heights[child] for child in children), default=0)
-                    require(heights[key] <= MAX_DEPTH + 1, "structural graph depth budget exceeded")
-                    continue
-                if key in done:
-                    continue
-                require(key not in active, "cyclic structural graph")
-                require(depth <= MAX_DEPTH, "structural graph depth budget exceeded")
-                active.add(key)
-                stack.append((key, True, depth))
-                children = cls._edges(nodes[key])
-                references += len(children)
-                require(references <= MAX_REFERENCES, "structural reference budget exceeded")
-                stack.extend((child, False, depth + 1) for child in reversed(children))
 
     def inspect(self):
         return {"status": "DIAGNOSTIC_ONLY", "logical_complete": self.raw["logical_complete"],

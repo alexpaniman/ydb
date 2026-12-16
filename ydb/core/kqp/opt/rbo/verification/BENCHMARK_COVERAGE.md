@@ -85,6 +85,28 @@ The physical checks still need separate reasoning about shuffles.
 | 1,000,000 | 875 | 3 | 8 |
 | 10¹⁸ | 873 | 3 | 10 |
 
+Compared with `024ca5a0aaf`, the [native reader](TRUSTED_CORE.md#reading-repeated-type-annotations)
+and [batch verifier](offline/README.md#quick-batch-check) produced the
+same typed plans and digests for 7,782 distinct archives. All 15,188
+logical reports matched field for field, as did 386 physical captures
+at three bounds. All 2,289 verifier tests and 61 inspector tests passed.
+
+The standalone two-row checks used 60-second solver and construction
+limits. Each comparison used the same CPUs for both binaries, with
+the order reversed on the second run of each pair. The rewrite batch
+included `--search-scalar-witness`. Host load varied.
+
+| Batch | Workers | Runs per binary | Mean CPU seconds before / after | Median elapsed seconds before / after |
+|---|---:|---:|---:|---:|
+| 886 rewrites | 18 | 4 | 285.90 / 261.34 | 19.75 / 19.55 |
+| 389 whole logical results | 12 | 2 | 134.91 / 114.58 | 15.75 / 14.70 |
+
+The adapter releases the native archive when lowering finishes, without
+waiting for cyclic garbage collection. For the individual Q17, Q35 and
+Q66 filter pushdowns, mean peak resident memory fell from 54.7, 70.1
+and 91.2 MiB to 51.3, 66.4 and 84.1 MiB respectively. These measurements
+include startup in two fresh processes per binary on one CPU.
+
 [Q84 filter pushdown](#tpc-ds-q84-and-evaluation-of-discarded-names)
 now proves through 10¹⁸ rows without a byte cap. The later TopSort
 rewrite remains open at both large bounds. Compared with `a067ff5bedb`,

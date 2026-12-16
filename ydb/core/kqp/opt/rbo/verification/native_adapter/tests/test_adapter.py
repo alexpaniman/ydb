@@ -1924,6 +1924,60 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "depth budget"):
             NativeArchive(fixture.raw)
 
+    def test_graph_limits_count_shared_edges_and_longest_paths_in_any_order(self):
+        from native_adapter.archive import _GraphCheck
+
+        # A completed path can reappear under a deeper prefix. Its
+        # incoming references count separately, its outgoing ones once.
+        edges = {"leaf": [], "shared": ["leaf"], "left": ["shared", "shared"],
+                 "root": ["left", "shared"]}
+        for order in (list(edges), list(reversed(edges))):
+            nodes = {k: {"kind": "List", "children": edges[k]} for k in order}
+            with self.subTest(order=order), mock.patch("native_adapter.archive.MAX_DEPTH", 3), \
+                    mock.patch("native_adapter.archive.MAX_REFERENCES", 5):
+                _GraphCheck(nodes).run()
+                with mock.patch("native_adapter.archive.MAX_DEPTH", 2), self.assertRaisesRegex(AdapterError, "depth"):
+                    _GraphCheck(nodes).run()
+                with mock.patch("native_adapter.archive.MAX_REFERENCES", 4), self.assertRaisesRegex(AdapterError, "reference"):
+                    _GraphCheck(nodes).run()
+
+    def test_lowering_releases_archive_without_cyclic_collection(self):
+        import gc
+        import weakref
+
+        enabled = gc.isenabled()
+        try:
+            gc.disable()
+            reader = Lowerer(Fixture().raw)
+            archive = weakref.ref(reader.archive)
+            plan = reader.run(parsed=True)
+            del reader
+            self.assertIsNone(archive())
+            self.assertTrue(plan.plan.nodes)
+        finally:
+            if enabled:
+                gc.enable()
+
+    def test_shared_lambda_type_keeps_scope_and_duplicate_checks_local(self):
+        fixture = Fixture()
+        reader = Lowerer(fixture.raw)
+        argument = next(n for n in fixture.expressions if n["kind"] == "Argument")
+        annotation = argument["type"]
+        first = reader._argument_columns(annotation)
+        first.clear()
+        self.assertEqual(reader._argument_columns(dict(annotation)), fixture.scope)
+        reader.prepare()
+        predicate = fixture.raw["operators"][1]["expressions"][0]["root"]
+        with self.assertRaisesRegex(AdapterError, "referenced input"):
+            reader.expression(predicate, {"0": fixture.scope["0"]})
+        duplicate = copy.deepcopy(annotation)
+        duplicate["items"].append(duplicate["items"][0])
+        reader.repeated_keys = {"0"}
+        self.assertEqual(reader._argument_columns(duplicate), fixture.scope)
+        reader.repeated_keys.clear()
+        with self.assertRaisesRegex(AdapterError, "duplicate columns"):
+            reader._argument_columns(duplicate)
+
     def test_expression_scope_and_type_changes_rejected(self):
         for mutation in ("member_type", "predicate_type", "row_type", "foreign_row", "map_output_type"):
             raw = Fixture().raw

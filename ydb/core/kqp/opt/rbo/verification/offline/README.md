@@ -95,7 +95,10 @@ Cases sharing the original observation run together. Within each group,
 the worker follows matching plan digests so the output of one rewrite
 can serve as the next input. Each worker keeps at most four decoded
 plans for its current group. It rechecks each file digest on reuse and
-keeps different decoding modes separate. Branches, cycles and repeated
+keeps different decoding modes separate. When the original observation
+and before plan have identical bytes, the single-pair verifier uses
+the complete before plan as its observation. Batch replay checks both
+files and decodes that plan once. Branches, cycles and repeated
 cases each retain their own comparisons. Every comparison constructs
 its own proof. Solver and construction timeouts apply per check. For per-case
 memory limits, process isolation and persistent receipts, use

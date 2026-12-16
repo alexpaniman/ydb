@@ -97,6 +97,21 @@ charges all descendant nodes again for each occurrence. The
 node counts, malformed boundaries and distinctions such as `false`
 versus `0` that Python equality alone would miss.
 
+The [native adapter](native_adapter/lower.py) can reuse the last lambda
+argument schema when the exact same member array appears again. It
+bypasses reuse for Decimal state carriers and repeated grouping keys.
+Every lambda gets a fresh copy. Binding to the actual input, checking
+subplan references and rejecting reads of stale columns still happen
+for every use.
+
+The [graph validator](native_adapter/archive.py) checks every operator
+and expression, including unreachable components. An active node marks
+the current path, so encountering it again means a cycle. A completed
+node records the longest path below it. A new parent adds one to that
+height, even if the child was checked earlier as a root. The reference
+budget charges each outgoing edge once, including repeated edges to
+one child. Expression results and complete CBO tree roots count too.
+
 ### Following an explicit comparison
 
 Start at `compare_normalized` once the evaluator has checked the scope

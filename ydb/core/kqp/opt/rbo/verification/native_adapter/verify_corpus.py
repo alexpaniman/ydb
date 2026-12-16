@@ -74,7 +74,15 @@ def _check_group(job):
         inputs = case["inputs"]
         paths = {role: relative_file(root, item["path"]) for role, item in inputs.items()}
         expected = {paths[role]: item["sha256"] for role, item in inputs.items()}
-        args = [str(paths["before"]), str(paths["after"]), "--observation", str(paths["observation"]), *flags]
+        observation = paths["observation"]
+        if expected[observation] == expected[paths["before"]]:
+            # load_native_pair uses the complete before plan for this
+            # exact digest. Check the separate file even though its
+            # observation-only decoding would be discarded.
+            if archive_digest(observation) != expected[observation]:
+                raise OfflineError(f"archive changed before reuse: {observation}")
+            observation = paths["before"]
+        args = [str(paths["before"]), str(paths["after"]), "--observation", str(observation), *flags]
         if "--explicit-rows" not in flags:
             for role in via_roles(inputs):
                 args.extend(["--via", str(paths[role])])

@@ -79,6 +79,22 @@ class CorpusTest(unittest.TestCase):
                 self.assertEqual((code, result["status"]), (2, "INVALID_ARGUMENT"))
                 self.assertNotIn("results", result)
 
+    def test_initial_observation_reuses_before_but_checks_both_files(self):
+        case = self.add("same", self.original, self.original)
+        job = (self.corpus, [case], ["--rows", "2", "--solver", "unused"])
+        with patch.object(verify_corpus, "load_for_verification", wraps=load_for_verification) as decode:
+            (code, row), = verify_corpus._check_group(job)
+        self.assertEqual(code, 0)
+        hashes = row["verdict"]["native_structure_sha256"]
+        self.assertEqual(hashes["observation"], hashes["before"])
+        self.assertEqual(decode.call_count, 1)
+        self.assertFalse(decode.call_args.kwargs["observation"])
+        # Simulate replacement after manifest validation.
+        path = self.corpus / case["inputs"]["observation"]["path"]
+        path.write_bytes(self.changed.read_bytes())
+        with self.assertRaisesRegex(OfflineError, "changed before reuse"):
+            verify_corpus._check_group(job)
+
     def test_chain_order_keeps_branches_cycles_and_repeated_cases(self):
         edges = ["bc", "ab", "cd", "be", "ab", "ff", "xy", "yx", "hi", "gh"]
         cases = [{"id": i, "inputs": {"before": {"sha256": a}, "after": {"sha256": b}}}
