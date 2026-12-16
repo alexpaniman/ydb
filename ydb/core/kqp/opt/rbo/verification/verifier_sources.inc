@@ -32,6 +32,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/ir.py
     rbo_verifier/join.py
     rbo_verifier/join_traversal.py
+    rbo_verifier/key_average.py
     rbo_verifier/keyed_scalar.py
     rbo_verifier/keys.py
     rbo_verifier/lateral_expansion.py

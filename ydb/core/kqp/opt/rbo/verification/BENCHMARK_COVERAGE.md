@@ -5200,6 +5200,43 @@ unmatched customer, reversing their order. The compact lookup preserves
 it. Z3 confirmed both sequences on the captured inputs. This difference
 in visits alone establishes no difference in final averages.
 
+The [key average proof](TRUSTED_CORE.md#averaging-a-grouping-key)
+raises both comparisons from four to **five rows per table**. Each
+customer contributes at most one row. With multiple groups, each group
+has at most four rows. With one group, all six keys and every argument
+repeat unchanged. The two plans can replay the same merge trees even
+when those trees give different averages.
+
+At six rows, take five copies of 3,602,879,701,896,399 and one row
+from another group. Flush after two visits. Placing the other row last
+splits the copies into two and three. Placing it first splits them into
+one and four. The respective means are 3,602,879,701,896,398.5 and
+3,602,879,701,896,399. This example leaves equality of the full sets
+of outcomes open. Both comparisons prove at six rows when the three
+dependent counts have absolute value at most 3,602,879,701,896,398.
+Increasing that limit by one leaves both inconclusive.
+
+The second and third runs below give separate proofs with additional
+table limits. The last allows 10¹⁸ customers but fixes every grouping
+key through two singleton dimensions.
+
+```bash
+pair="$corpus/cases/tpcds-q35-r0-s0-inline-in-exists-subplans"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
+bin/kqp_rbo_verify --native "${plans[@]}" --solver "$solver" --rows 5
+bin/kqp_rbo_verify --native "${plans[@]}" --solver "$solver" --rows 1000000000000000000 \
+  --table-rows /Root/test/ds/customer=5
+bin/kqp_rbo_verify --native "${plans[@]}" --solver "$solver" --rows 1000000000000000000 \
+  --table-rows /Root/test/ds/customer_address=1 --table-rows /Root/test/ds/customer_demographics=1
+```
+
+Compared with `f2bfcc49bb8`, all three runs gained proofs for the
+rewrite and whole logical result. Both directions proved. Changing a
+scan, predicate, join or aggregate argument blocked the structural proof
+in both directions on all 152 altered pairs. The standard 15,188 logical
+reports and all 386 physical captures at three bounds were unchanged.
+All 2,324 verifier tests and 61 inspector tests passed.
+
 ```bash
 for stage in push-filters-before-inlining decorrelation logical-rewrites-i; do
   pair="$corpus/cases/tpcds-q35-r0-s0-$stage"
