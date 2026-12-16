@@ -1738,12 +1738,19 @@ result on either side also occurs on the other. Two runs can return
 different values. A physical plan can restrict the schedules through its
 partitioning or input order, so this check only accepts logical plans.
 
-For a Double DISTINCT expansion look for
+For DISTINCT expansion with Double arguments or an integer AVG look for
 `joint_double_reduction_schedules_v1`. Here the condition also covers
 which payload represents a DISTINCT class, which tied minimum or maximum
 wins, and which arithmetic trees are possible across all the aggregates
 together. Read `matched_reductions[].double_group_traits` to see how
 the outputs correspond. This condition needs separate justification.
+
+In [ClickBench Q10](../BENCHMARK_COVERAGE.md#clickbench-q10-at-the-rounding-boundary)
+the integer AVG is computed next to a distinct count. At 10¹⁸ rows the
+ordinary check proves four columns together. Matching the arithmetic
+trees of the partial sums would also cover the average. A key limit of
+2³⁸ + 1 rows per region is a separate way to prove all five columns
+without assuming a common reduction order.
 
 For example, [generated pair 69](../BENCHMARK_COVERAGE.md#observing-double-aggregate-results)
 returns `k`, `SUM(DISTINCT v)` and `COUNT(required_v)`. Ordinary

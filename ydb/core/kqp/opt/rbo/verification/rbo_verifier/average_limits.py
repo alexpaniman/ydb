@@ -181,8 +181,8 @@ def double_group_proof(before, after, observation, bound, timeout_ms, solver):
     if groups is None or not any(g.unstable for g in groups):
         return None
 
-    # Two equal nonzero contributions allow only one sum. Otherwise
-    # limit each group to one row, including the group with a NULL key.
+    # Two integers allow only one sum, as do two equal nonzero
+    # Doubles. Otherwise try one row per group, including NULL keys.
     maximum = 2
     for matched in groups:
         nodes = matched.direct.snapshot.plan.node_map()

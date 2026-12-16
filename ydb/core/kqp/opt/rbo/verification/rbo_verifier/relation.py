@@ -14,6 +14,7 @@ from . import window as window_kernel
 from .bounds import RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
 from .comparison_proofs import FamilyComparison, compare_normalized
 from .errors import RelationError, RowConstructionLimit
+from .integral_average import integral_average_input
 from .observation import (
     bag_equal as bag_equal,
     compressed_rank,
@@ -1456,18 +1457,28 @@ class Evaluator:
         return visit
 
     @staticmethod
-    def _pad_double_average(relation: Relation, columns: tuple[str, ...]) -> Relation:
-        """Supply inert tuple fields for literal NULL pads before permuting final inputs."""
-        empty = floating.AverageState(floating.ZERO, smt.ZERO)
+    def _pad_average_states(relation: Relation, traits: tuple[AggregateTrait, ...]) -> Relation:
+        """Give NULL pads the same tuple layout as real partials before permutation.
+
+        Permute the NULL flag with the tuple. The final reduction excludes
+        that row before reading any state, including the integer extrema.
+        """
+        empty_double = floating.AverageState(floating.ZERO, smt.ZERO)
+        empty_integer = IntegralAverageState(count=smt.ZERO, minimum=smt.ZERO, maximum=smt.ZERO,
+                                            count_bound=0, total=smt.ZERO, positive_total=smt.ZERO)
         rows = []
         for row in relation.rows:
             values = dict(row.values)
-            for name in columns:
-                v = values[name]
-                if v.is_null == smt.TRUE and v.binary64_state is None:
-                    values[name] = replace(v, binary64_state=empty)
-                elif not isinstance(v.binary64_state, floating.AverageState):
-                    raise RelationError("missing Double AVG state on a non-padding input")
+            for trait in traits:
+                v = values[trait.input]
+                if v.is_null == smt.TRUE and v.binary64_state is None and v.average_metadata is None:
+                    values[trait.input] = (replace(v, binary64_state=empty_double) if trait.binary64_average
+                                           else replace(v, average_metadata=empty_integer))
+                elif trait.binary64_average:
+                    if not isinstance(v.binary64_state, floating.AverageState):
+                        raise RelationError("missing Double AVG state on a non-padding input")
+                elif not isinstance(v.average_metadata, IntegralAverageState):
+                    raise RelationError("missing integral AVG state on a non-padding input")
             rows.append(replace(row, values=values))
         return replace(relation, rows=tuple(rows))
 
@@ -1483,9 +1494,9 @@ class Evaluator:
         if self.scalar.binary64 is None:
             raise RelationError("floating reductions require explicit binary64 problem semantics")
         if node.phase == "final":
-            padded = tuple(t.input for t in node.aggregates if t.binary64_average)
+            padded = tuple(t for t in node.aggregates if t.binary64_average or integral_average_input(t))
             if padded:
-                source = map_family(source, lambda r: self._pad_double_average(r, padded))
+                source = map_family(source, lambda r: self._pad_average_states(r, padded))
         # A DISTINCT set has no input ordering. Visiting an arbitrary
         # permutation and keeping the first occurrence of each class can
         # realize every representative and every order of representatives.

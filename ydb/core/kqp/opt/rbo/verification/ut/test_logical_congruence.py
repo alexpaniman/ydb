@@ -4,6 +4,7 @@ import subprocess
 import unittest
 from unittest import mock
 from dataclasses import replace
+from itertools import product
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
@@ -133,11 +134,11 @@ def distinct_count_pair(inner_keys=("k", "x"), after_limit=1, after_ascending=Fa
             Snapshot((table,), Plan((scan, dedup, expanded, top), top.id, ("k", "n"), ())))
 
 
-def split_distinct_pair(grouped, average=False, required_value=False, source_type="Int64", distinct="count",
+def split_distinct_pair(grouped, average=False, required_value=None, source_type="Int64", distinct="count",
                         argument_type="Int64"):
     """One DISTINCT lane and an ordinary reduction over a shared scan."""
     keys = ("k",) if grouped else ()
-    required = grouped or required_value
+    required = grouped if required_value is None else required_value
     table = Table("t", (Column("k", "Int64", True), Column("x", argument_type, True),
                         Column("v", source_type, not required)), ())
     scan = Scan("scan", "t", tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None)
@@ -153,10 +154,11 @@ def split_distinct_pair(grouped, average=False, required_value=False, source_typ
     elif distinct == "avg":
         state = AverageStateType(decimal.sum_type(argument_type), "Uint64", True)
     first = AggregateTrait("x", distinct, "n", first_type, not counting, True, False, state)
-    stat = AggregateTrait("v", "sum", "m", "Double" if source_type == "Double" else "Int64", not grouped, False, False)
+    stat = AggregateTrait("v", "sum", "m", "Double" if source_type == "Double" else "Int64",
+                          not (grouped and required), False, False)
     if average:
         state = (binary64_average_state(not required) if source_type == "Double" else
-                 AverageStateType("Double", "Uint64", False, "integral_double_v1", source_type, 2))
+                 AverageStateType("Double", "Uint64", not required, "integral_double_v1", source_type, 2))
         stat = replace(stat, function="avg", output_type="Double", state=state)
     group = Aggregate("group", scan.id, keys, (first, stat), "undefined", False)
     before = Snapshot((table,), Plan((scan, group), group.id, keys + ("n", "m"), ()),
@@ -194,8 +196,8 @@ def split_distinct_pair(grouped, average=False, required_value=False, source_typ
     nodes = (scan, a, b, pairs, left, right, x, y, union, final)
     if grouped:
         checked = Project("checked", final.id, (alias("k"),) + tuple(
-            replace(alias(c), error_on_null=True, require_total=True) if c == "m" or counting else alias(c)
-            for c in ("n", "m")), True)
+            replace(alias(c), error_on_null=True, require_total=True) if unwrap else alias(c)
+            for c, unwrap in (("n", counting), ("m", required))), True)
         nodes += (checked,)
     return before, replace(before, plan=replace(before.plan, nodes=nodes, root=nodes[-1].id))
 
@@ -435,7 +437,7 @@ class LogicalCongruenceTest(unittest.TestCase):
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_split_aggregate_matches_explicit_empty_nullable_and_duplicate_rows(self):
-        for grouped, required in ((False, False), (False, True), (True, True)):
+        for grouped, required in product((False, True), repeat=2):
             before, after = split_distinct_pair(grouped, required_value=required)
             for a, b in ((before, after), (after, before)):
                 with mock.patch.object(verify, "Database", side_effect=AssertionError("allocated input rows")):

@@ -15,7 +15,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr, Filter, Project, Projection, SnapshotError, UniqueKey, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.reduction_projection import independent_projection
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Outcome, Relation, RelationFamily, Row
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Evaluator, Outcome, Relation, RelationFamily, Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split_aggregate_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -27,10 +27,11 @@ from .test_integral_average import SOLVER
 from .test_logical_congruence import split_distinct_pair
 
 
-def _restrict(plan, value=2.):
+def _restrict(plan, value=2., columns=("x", "v")):
     scan, *tail = plan.plan.nodes
     literal = Expr("literal", result_type="Double", value=floating.exact_bits(value).atom, nullable=False)
-    test = Expr("and", tuple(Expr("eq", (Expr("column", column=c), literal)) for c in ("x", "v")))
+    comparisons = tuple(Expr("eq", (Expr("column", column=c), literal)) for c in columns)
+    test = comparisons[0] if len(comparisons) == 1 else Expr("and", comparisons)
     keep = Filter("keep", scan.id, test)
     nodes = tuple(replace(n, input=keep.id) if getattr(n, "input", None) == scan.id else n for n in tail)
     return replace(plan, plan=replace(plan.plan, nodes=(scan, keep, *nodes)))
@@ -47,6 +48,86 @@ def _append(snapshot, node, output):
 
 
 class DoubleSplitTest(unittest.TestCase):
+    def test_integer_average_padding_requires_definite_null(self):
+        _, split = split_distinct_pair(True, average=True, source_type="Int16", argument_type="Double", distinct="avg")
+        _, mean = split.plan.node_map()["merged"].aggregates
+
+        def pad(value):
+            relation = Relation((), (Row(smt.TRUE, {mean.input: value}),))
+            padded = Evaluator._pad_average_states(relation, (mean,))
+            return padded.rows[0].values[mean.input]
+
+        empty = pad(_value(None))
+        self.assertEqual(empty.is_null, smt.TRUE)
+        self.assertEqual(empty.average_metadata.count, smt.ZERO)
+        self.assertIsNone(empty.binary64_state)
+        for flag in (smt.FALSE, smt.symbol("maybe_null", smt.BOOL)):
+            with self.assertRaisesRegex(RelationError, "missing integral AVG state"):
+                pad(replace(_value(0), is_null=flag))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_explicit_mixed_partial_averages(self):
+        for grouped, raw in product((False, True), repeat=2):
+            pair = split_distinct_pair(grouped, average=True, required_value=False, distinct="avg",
+                                       source_type="Int16" if raw else "Double",
+                                       argument_type="Double" if raw else "Int16")
+            a, b = [_restrict(s, columns=("x" if raw else "v",)) for s in pair]
+            problem = build_transformation_pair_problem(a, b, 2, observation_snapshot=a, explicit_rows=True)
+            self.assertIsNone(problem.proof_method)
+            result = solve(problem, SOLVER, 2, 15000)
+            self.assertEqual(result.status, "VERIFIED_BOUNDED", result.reason)
+
+    def test_integer_average_rounding_boundary_keeps_the_count(self):
+        pair = split_distinct_pair(True, average=True, source_type="Int16")
+        exact = (1 << 38) + 1
+        for a, b in (pair, pair[::-1]):
+            sides = tuple(map(ValidatedPlan, (a, b)))
+            self.assertEqual(split_aggregate_observation(*sides, exact), "bag")
+            for rows in (exact + 1, 10**18):
+                self.assertIsNone(build_transformation_pair_problem(
+                    a, b, rows, observation_snapshot=pair[0], structural_only=True))
+                sites, _, _, visible = verify_logical_reduction_schedules(a, b, pair[0], rows)
+                self.assertEqual(visible["positions"], [0, 1])
+                self.assertEqual([(t["function"], t["distinct"]) for t in sites[0]["double_group_traits"]],
+                                 [("count", True), ("avg", False)])
+            self.assertFalse(verify_logical_reduction_schedules(a, b, pair[0], 1 << 64)[0])
+
+    def test_mixed_averages_require_stable_inputs_on_both_arms(self):
+        for grouped in (False, True):
+            pair = split_distinct_pair(grouped, average=True, required_value=False,
+                                       source_type="Int64", argument_type="Double", distinct="avg")
+            sides = [_restrict(s, columns=("x",)) for s in pair]
+            for a, b in (sides, sides[::-1]):
+                checked = tuple(map(ValidatedPlan, (a, b)))
+                self.assertEqual(split_aggregate_observation(*checked, 2), "bag")
+                self.assertIsNone(split_aggregate_observation(*checked, 3))
+                sites, _, _, visible = verify_logical_reduction_schedules(a, b, sides[0], 3)
+                self.assertTrue(sites)
+                self.assertEqual(visible["positions"], [0, 1] if grouped else [0])
+            self.assertIsNone(split_aggregate_observation(*map(ValidatedPlan, pair), 2))
+            changed = _restrict(pair[1], 4., columns=("x",))
+            self.assertFalse(verify_logical_reduction_schedules(sides[0], changed, sides[0], 3)[0])
+
+    def test_distinct_integer_width_and_group_result_aliases(self):
+        for kind, expected in (("Int16", [0, 1]), ("Int64", [0])):
+            a, b = split_distinct_pair(True, average=True, required_value=False,
+                                       source_type="Double", argument_type=kind, distinct="avg")
+            original = b.plan.node_map()["checked"].columns
+            names = ("key", "n1", "m1")
+            columns = tuple(replace(c, output=name) for c, name in zip(original, names, strict=True))
+            a = _append(a, Project("outputs", a.plan.root, columns, True), names)
+            b = _change(b, "checked", columns=columns)
+            b = replace(b, plan=replace(b.plan, output=names))
+            sites, _, _, visible = verify_logical_reduction_schedules(a, b, a, 10**18)
+            self.assertTrue(sites)
+            self.assertEqual(visible["positions"], expected)
+            key, n, m = columns
+            swapped = _change(b, "checked", columns=(key, replace(n, expression=m.expression),
+                                                       replace(m, expression=n.expression)))
+            wider = _change(b, "pairs", keys=("k", "x", "v"))
+            for changed in (swapped, wider):
+                self.assertFalse(verify_logical_reduction_schedules(a, changed, a, 10**18)[0])
+
     def test_partial_result_and_joint_schedules_are_separate_from_a_full_proof(self):
         pair = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double")
         for (a, b), expected in ((pair, ("group", "merged")), (pair[::-1], ("merged", "group"))):
