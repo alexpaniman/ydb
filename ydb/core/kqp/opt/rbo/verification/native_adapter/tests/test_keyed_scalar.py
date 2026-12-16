@@ -1051,17 +1051,25 @@ class KeyedScalarTests(unittest.TestCase):
             for nullable, null_safe in ((False, False), (True, False), (True, True)):
                 with self.subTest(domain=domain, optional=optional, swap=swap, nullable=nullable, null_safe=null_safe):
                     self._check_guard(domain, optional, True, False, nullable, null_safe,
-                                      copied=swap, swap=swap, inline=True)
+                                      copied=swap, swap=swap, inline="and")
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_disjunction_must_read_the_scalar_for_the_failing_key(self):
         for domain, optional, swap in product((False, True), repeat=3):
             with self.subTest(domain=domain, optional=optional, swap=swap):
                 self._check_guard(domain, optional, True, False, True, True,
-                                  copied=swap, swap=swap, inline=True, disjunction=True)
+                                  copied=swap, swap=swap, inline="or")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_selected_branch_and_failing_group_must_match_the_same_probe(self):
+        for port in ("then", "else", "condition"):
+            for domain, optional, swap in product((False, True), repeat=3):
+                with self.subTest(port=port, domain=domain, optional=optional, swap=swap):
+                    self._check_guard(domain, optional, True, False, True, True,
+                                      copied=swap, swap=swap, inline=port)
 
     def _check_guard(self, domain, optional, gated, output, nullable, null_safe, *, copied=False, swap=False,
-                     inline=False, disjunction=False):
+                     inline=None):
         three = Expr("literal", result_type="Int64", nullable=False, value=3)
         gate = Expr("lt", (col("z"), three))
         _, plan = pair(domain=domain, nullable=nullable, null_safe=null_safe,
@@ -1071,14 +1079,23 @@ class KeyedScalarTests(unittest.TestCase):
         if inline:
             comparison = plan.plan.node_map()["use"].predicate
             gate = Expr("lt", (col("s" if swap else "z"), three))
-            if disjunction:
+            if inline == "or":
                 # Only the bypass reads z. A NULL z must fail the read
                 # proof even though the comparison has a present operand.
                 bypass = replace(gate, kind="gte")
                 comparison = replace(comparison, args=(three, comparison.args[1]))
                 predicate = Expr("or", (bypass, Expr("not", (comparison,))))
-            else:
+            elif inline == "and":
                 predicate = Expr("and", (comparison, gate))
+            else:
+                # All three tests need the lookup exactly when z < 3.
+                # NULL z selects neither arm of a nullable MiniKQL If.
+                branches = {
+                    "then": (gate, comparison, TRUE),
+                    "else": (replace(gate, kind="gte"), TRUE, comparison),
+                    "condition": (comparison, gate, replace(TRUE, value=False)),
+                }
+                predicate = Expr("if", branches[inline], result_type="Bool", nullable=True)
             plan = change(plan, "use", predicate=predicate)
         if optional:
             probe, lookup = plan.tables
@@ -1096,7 +1113,7 @@ class KeyedScalarTests(unittest.TestCase):
         self.assertEqual(outcome.enabled, smt.TRUE)
         self.assertFalse(outcome.choices)
         error, excluded = expected_failures(
-            db.witness, domain=domain, null_safe=null_safe, gated=gated, output=output, inline=inline)
+            db.witness, domain=domain, null_safe=null_safe, gated=gated, output=output, inline=bool(inline))
         script.assert_obligation(smt.or_(
             smt.not_(smt.eq(outcome.error, error)),
             smt.not_(smt.eq(exclusion.predicate, excluded)),

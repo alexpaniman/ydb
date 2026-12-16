@@ -878,6 +878,40 @@ def scalar_branch_cases():
                     yield ScalarCase(sql, required, sample_value=1 if lookup == "r.e>0l" else None)
 
 
+def scalar_choice_cases():
+    """Force or bypass a scalar check with IF, CASE, COALESCE and nullable arithmetic."""
+    for key in ("", "r.b=s.b AND "):
+        for required in (True, False):
+            # Use two positive primary keys, 1 and 2, for mutation checks.
+            # At least one of any two positive keys is greater than 1.
+            limit = "1l" if required else "2l"
+            operand = "s.a" if required else "s.e"
+            positive = "r.e>0l" if required else "r.a>0l"
+            missing = "r.e IS NULL" if required else "r.a>0l"
+
+            def scalar(lookup="r.a>0l"):
+                return f"(SELECT r.e FROM `/Root/t1` AS r WHERE {key}{lookup})"
+
+            for condition, sample in (
+                (f"IF(s.a>{limit},s.a>{scalar()},s.b=2l)", None),
+                (f"CASE WHEN s.a<={limit} THEN s.b=2l ELSE s.a>{scalar()} END", None),
+                (f"IF(s.e>0l,s.a>{scalar(positive)},s.b=2l)", 1 if required else None),
+                (f"CASE WHEN s.e<=0l THEN s.b=2l ELSE s.a>{scalar(missing)} END", None if required else 0),
+                (f"s.a>IF(s.a>{limit},{scalar()},s.b)", None),
+                (f"IF(s.a<={limit},s.e,s.a)>{scalar()}", None),
+                (f"s.a+{operand}>{scalar()}", None),
+                (f"COALESCE(s.e>1l,s.a>{scalar(missing)})", None if required else 0),
+                (f"COALESCE({operand}>{scalar()},s.b=1l)", None),
+                (f"{operand}>COALESCE({scalar()},0l)", None),
+                (f"IF(s.a>{scalar()},s.a>{limit},s.a<0l)", None),
+                (f"s.a % s.e > {scalar(positive)}", 1 if required else 0),
+            ):
+                for suffix in ("", " ORDER BY k LIMIT 1 OFFSET 2"):
+                    sql = ("PRAGMA YqlSelect = 'force';\n"
+                           f"SELECT s.a AS k FROM `/Root/t1` AS s WHERE {condition}{suffix};")
+                    yield ScalarCase(sql, required, sample_value=sample)
+
+
 def nullable_scalar_cases():
     """Vary whether a nonempty scalar invocation requires a present operand."""
     for predicate, required in (
@@ -936,6 +970,7 @@ SCALAR_SUITES = {
     "global-gates": ("GeneratedGate", global_gate_cases),
     "keyed-gates": ("GeneratedGate", keyed_gate_cases),
     "scalar-branches": ("GeneratedBranch", scalar_branch_cases),
+    "scalar-choices": ("GeneratedChoice", scalar_choice_cases),
     "global-pages": ("GeneratedPage", global_page_cases),
     "nullable-scalars": ("GeneratedNullable", nullable_scalar_cases),
     "scalar-predicates": ("GeneratedPredicate", scalar_predicate_cases),
@@ -1187,7 +1222,7 @@ def prepare(directory, suite="subqueries"):
         add(family, None, (case.sql for case in cases()))
         if suite in ("global-pages", "global-gates"):
             return finish(global_scalar_schema())
-        if suite in ("keyed-gates", "scalar-branches"):
+        if suite in ("keyed-gates", "scalar-branches", "scalar-choices"):
             return finish([f"CREATE TABLE `/Root/t1` ({keyed_fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
         fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, e Int64"
         if suite == "scalar-types":

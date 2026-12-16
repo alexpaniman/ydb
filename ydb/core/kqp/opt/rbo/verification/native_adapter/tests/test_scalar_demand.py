@@ -607,6 +607,34 @@ class GlobalScalarTests(unittest.TestCase):
             predicate = Expr("or", (test, other))
             self.assertIsNone(read_conditions(predicate, "s", fields, nullable_value=True))
 
+    def test_optional_choices_cannot_leak_bound_values_or_skip_presence(self):
+        from rbo_verifier.ir import _infer_expr
+        from rbo_verifier.logical_scalar import read_conditions
+
+        fields = {"p": Column("p", "Int64", False), "q": Column("q", "Int64", True)}
+        bound = Expr("bound", depth=0)
+        test = Expr("eq", (col("p"), col("s")))
+        missing = Expr("null", result_type="Int64", nullable=True)
+        lifted = Expr("if", (TRUE, bound, missing), result_type="Int64", nullable=True)
+        fallback = Expr("if_present", (col("q"), lifted, col("s")), result_type="Int64", nullable=True)
+        other = Expr("rem", (col("p"), col("q")), result_type="Int64", nullable=True)
+
+        def needs(predicate):
+            _infer_expr(predicate, {**fields, "s": Column("s", "Int64", True)}, "predicate")
+            return read_conditions(predicate, "s", fields, nullable_value=True)
+
+        self.assertEqual(needs(Expr("eq", (other, fallback))), (
+            Expr("exists", (other,)), Expr("not", (Expr("exists", (col("q"),)),))))
+        coalesce = Expr("if_present", (test, bound, TRUE), result_type="Bool", nullable=False)
+        self.assertEqual(needs(coalesce), ())
+        self.assertIsNone(needs(replace(coalesce, args=(test, TRUE, TRUE))))
+        self.assertIsNone(needs(replace(coalesce, args=(test, bound, coalesce))))
+        inside = replace(test, args=(bound, col("s")))
+        self.assertIsNone(needs(replace(coalesce, args=(col("q"), inside, replace(missing, result_type="Bool")),
+                                       nullable=True)))
+        self.assertIsNone(needs(Expr("if", (test, test, TRUE), result_type="Bool", nullable=True)))
+        self.assertIsNone(needs(Expr("eq", (other, replace(other, args=(col("s"), col("p")))))))
+
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_returned_scalar_can_have_a_guaranteed_probe(self):
         for use in (self.same_table, self.singleton):

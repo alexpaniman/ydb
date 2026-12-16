@@ -35,7 +35,7 @@ def duplicate_input(snapshot, suite, case):
     required = case.required
     if suite == "global-gates":
         return {tables["/Root/rhs"]: [dict(id=i, x=case.sample_value) for i in (1, 2)]}
-    if suite in ("keyed-gates", "scalar-branches"):
+    if suite in ("keyed-gates", "scalar-branches", "scalar-choices"):
         return {tables["/Root/t1"]: [dict(a=i, b=1, c=0, d=0, e=case.sample_value) for i in (1, 2)]}
     if suite == "global-pages":
         # A filter may discard key 3. Use distinct payloads when the
@@ -95,7 +95,7 @@ def check(path, case, solver, suite):
         proof = problem(a, b)
         result = verify.solve(problem(a, b, explicit=True), solver, 2, TIMEOUT)
         expected = "VERIFIED_BOUNDED" if required else "UNKNOWN"
-        if suite in ("global-pages", "global-gates", "keyed-gates", "scalar-branches"):
+        if suite in ("global-pages", "global-gates", "keyed-gates", "scalar-branches", "scalar-choices"):
             # A returned page or a filter can require a reduced guard proof with SMT.
             large = verify.build_transformation_pair_problem(a, b, BOUND, TIMEOUT, observation_snapshot=before)
             actual = verify.solve(large, solver, BOUND, TIMEOUT).status
