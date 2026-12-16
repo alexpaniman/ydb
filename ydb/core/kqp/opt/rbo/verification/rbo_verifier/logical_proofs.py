@@ -22,6 +22,7 @@ from .ir import BINARY64_SEMANTIC_MODE
 from .terminal_order import LogicalTerminal, logical_terminal
 
 if TYPE_CHECKING:
+    from .logical_scalar import GuardReduction
     from .relation import MismatchBranch, RelationFamily
 
 
@@ -187,7 +188,9 @@ class LogicalComparison:
             return self._input_proof("logical_membership_scalar_congruence", result)
         if self.input_order is False:
             from .keyed_scalar import keyed_scalar_equivalent
-            if keyed_scalar_equivalent(left, right, bound, originals):
+            prefix = (self.terminals[0].limit if self.can_lift_bag_proof and self.terminals
+                      and not self.terminals[0].start else None)
+            if keyed_scalar_equivalent(left, right, bound, originals, prefix=prefix):
                 return self._input_proof("logical_keyed_scalar_congruence", "bag")
         if self.input_order is not True:
             from .global_scalar import global_scalar_equivalent
@@ -242,7 +245,7 @@ class LogicalComparison:
         # Defer the second orientation until the usual fast paths miss.
         return self._prove_directed_bags(reverse=True)
 
-    def guard_reduction(self) -> tuple[frozenset[tuple[str, str]], int] | None:
+    def guard_reduction(self) -> GuardReduction | None:
         """Check the original observation and any terminal before reducing a guard query."""
         if self.input_order is not False or self._input_proof("logical_guarded_congruence", "bag") is None:
             return None

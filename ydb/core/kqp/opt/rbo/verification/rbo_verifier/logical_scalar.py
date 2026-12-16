@@ -172,6 +172,22 @@ def _bounded_page(limit: Limit) -> bool:
 
 
 @dataclass(frozen=True)
+class GuardReduction:
+    """The small database is complete only for these exact exclusions."""
+    rows: int
+    matched: frozenset[tuple[str, str]]
+    producers: frozenset[tuple[str, str]] = frozenset()
+
+    def covers(self, exclusions: list[MismatchBranch]) -> bool:
+        # A matched site can exclude fewer failures than a raw producer.
+        # The two kinds must never be substituted for each other.
+        actual = {(e.scalar_guard_side, e.matched_guard_node, e.logical_guard_node) for e in exclusions}
+        expected = {(side, node, None) for side, node in self.matched}
+        expected.update((side, None, node) for side, node in self.producers)
+        return bool(expected) and len(exclusions) == len(expected) and actual == expected
+
+
+@dataclass(frozen=True)
 class ReturnedPage:
     """A literal slice of a left join with direct copies in the result."""
     join: str

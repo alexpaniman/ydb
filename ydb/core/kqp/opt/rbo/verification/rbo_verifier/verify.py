@@ -1040,7 +1040,7 @@ def _build_problem(
             return None
         database_bound = row_bound
         folded = None
-        guard_sites = frozenset()
+        guard_reduction = None
         solver_row_bound = None
         maximum = row_bound if isinstance(row_bound, int) else row_bound.default
         if maximum > 1:
@@ -1061,8 +1061,8 @@ def _build_problem(
                 solver_row_bound = 1
             elif logical is not None and maximum > 2:
                 reduction = logical.guard_reduction()
-                if reduction is not None and reduction[1] < maximum:
-                    guard_sites, solver_row_bound = reduction
+                if reduction is not None and reduction.rows < maximum:
+                    guard_reduction, solver_row_bound = reduction, reduction.rows
         if solver_row_bound is not None:
             database_bound = solver_row_bound if isinstance(row_bound, int) else replace(row_bound, default=solver_row_bound)
         database = Database(before, database_bound, script, logical_key_compaction=(
@@ -1111,12 +1111,9 @@ def _build_problem(
         else:
             mismatch = None
             if logical is not None and proof_method is None and observed_order is not None:
-                if guard_sites:
-                    # The reduced database is complete only for these exact
-                    # unused-count checks. Never compare general results on it.
-                    actual = {(e.scalar_guard_side, e.matched_guard_node) for e in soundness_exclusions}
-                    if (observed_order or text_size_exclusions or len(soundness_exclusions) != len(guard_sites)
-                            or actual != guard_sites):
+                if guard_reduction is not None:
+                    # Never compare general results on a reduced database.
+                    if observed_order or text_size_exclusions or not guard_reduction.covers(soundness_exclusions):
                         raise VerificationError("reduced scalar guard obligations differ from the proved sites")
                     proof_method = "logical_guarded_congruence"
                 else:
