@@ -16,7 +16,8 @@ from . import smt
 from .analysis import ValidatedPlan
 from .ir import (
     Aggregate, Column, Expr, Filter, Join, LateralApply, Limit, PlanNode, Project, Projection,
-    ScalarSubplan, Scan, Snapshot, Sort, SortOrder, plan_node_inputs,
+    ScalarSubplan, Scan, Snapshot, Sort, SortOrder, _conjuncts, _total_probe_expression, expression_columns,
+    plan_node_inputs,
 )
 from .relation import Evaluator, MismatchBranch, Relation, RelationFamily, slice_can_avoid, successful_family_reachable
 from .types import family
@@ -293,16 +294,20 @@ def _without_negation(predicate: Expr) -> Expr:
 
 
 def comparison_input(nodes, test: Filter):
-    """Trace direct filter operands for demand, including simultaneous aliases."""
+    """Trace all filter operands for demand, including simultaneous aliases."""
+    def substitute(term, copies):
+        if term.kind == "column":
+            return copies[term.column]
+        if not term.args:
+            return term
+        return replace(term, args=tuple(substitute(a, copies) for a in term.args))
+
     node, predicate = nodes[test.input], _without_negation(test.predicate)
     while _plain_projection(node):
-        if predicate.kind != "exists" and predicate.kind not in _COMPARISONS:
-            break
         aliases = {c.output: c.expression for c in node.columns}
-        if any(arg.kind != "literal" and (arg.kind != "column" or arg.column not in aliases)
-               for arg in predicate.args):
+        if not _total_probe_expression(predicate) or not expression_columns(predicate) <= aliases.keys():
             break
-        predicate = replace(predicate, args=tuple(aliases.get(arg.column, arg) for arg in predicate.args))
+        predicate = substitute(predicate, aliases)
         node = nodes[node.input]
     return node, predicate
 
@@ -322,41 +327,57 @@ def comparison_probe(predicate, value, left):
     return left.get(other.column) if other is not None and other.kind == "column" else None
 
 
-@dataclass(frozen=True)
-class ScalarRead:
-    """Reading the scalar is mandatory when the indicated probe field is present."""
-    nullable_operand: str | None = None
-
-
-def filter_read(predicate: Expr, value: str, probe_columns: Mapping[str, Column],
-                *, nullable_value: bool) -> ScalarRead | None:
-    """Recognize a required read of one checked value in a row predicate.
+def read_conditions(predicate: Expr, value: str, probe_columns: Mapping[str, Column],
+                    *, nullable_value: bool) -> tuple[Expr, ...] | None:
+    """Return sufficient conditions on a single probe, or None without a read proof.
 
     Check nullability at the producer. A left join can tell that a
     nonoptional payload is present just from the fact that it matched.
     Inspecting the NULL flag of a genuinely optional payload needs the
     checked value itself, including when both operands are NULL.
     """
-    test = _without_negation(predicate)
+    test = None
+    conditions = []
+    for term in _conjuncts(predicate):
+        fields = expression_columns(term)
+        if value in fields:
+            if test is not None:
+                return None
+            test = _without_negation(term)
+        elif fields <= probe_columns.keys() and _total_probe_expression(term):
+            # A false or NULL conjunct could reject this row without
+            # reading the scalar, irrespective of evaluation order.
+            while term.kind == "not" and term.args[0].kind == "not":
+                term = term.args[0].args[0]
+            conditions.append(term)
+        else:
+            return None
+    if test is None:
+        return None
     if test.kind == "exists" and nullable_value and test.args == (Expr("column", column=value),):
-        return ScalarRead()
+        return tuple(conditions)
     other = _other_operand(test, value)
     if other is None:
         return None
     if other.kind == "literal" and other.value is not None:
-        return ScalarRead()
+        return tuple(conditions)
     if other.kind != "column" or other.column not in probe_columns:
         return None
     if probe_columns[other.column].nullable and not (test.null_safe and nullable_value):
-        return ScalarRead(other.column)
-    return ScalarRead()
+        present = Expr("exists", (other,))
+        if present not in conditions:
+            conditions.append(present)
+    return tuple(conditions)
 
 
-def matched_failure(relation: Relation, count: str, *, nonnull_probe: str | None = None):
+def _requires_read(row, scalar, conditions):
+    return smt.and_(row.present, *(scalar.is_true(scalar.evaluate(term, row.values)) for term in conditions))
+
+
+def matched_failure(relation: Relation, count: str, scalar, conditions: tuple[Expr, ...] = ()):
     """Only a present probe row with a matching, failing group demands an error."""
     return smt.or_(*(smt.and_(
-        row.present,
-        smt.not_(row.values[nonnull_probe].is_null) if nonnull_probe is not None else smt.TRUE,
+        _requires_read(row, scalar, conditions),
         smt.not_(row.values[count].is_null),
         smt.lt(smt.ONE, row.values[count].value),
     ) for row in relation.rows))
@@ -382,11 +403,8 @@ def _can_avoid_failure(evaluator, checked, side, complete_output, page, global_p
                     # Tie order cannot change whether the page is empty.
                     size = smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in relation.rows))
                     return smt.not_(smt.lt(smt.int_value(use.skip), size))
-                return smt.not_(smt.or_(*(smt.and_(
-                    row.present,
-                    *(evaluator.scalar.is_true(evaluator.scalar.evaluate(term, row.values))
-                      for term in use.conditions),
-                ) for row in relation.rows)))
+                return smt.not_(smt.or_(*(_requires_read(row, evaluator.scalar, use.conditions)
+                                          for row in relation.rows)))
 
             return successful_family_reachable(
                 evaluator.node(probe), evaluator.scalar.script, f"{side}:empty_probe:{probe}",
@@ -419,20 +437,19 @@ def _can_avoid_failure(evaluator, checked, side, complete_output, page, global_p
     join, predicate = comparison_input(nodes, test) if test else (current, None)
     if not isinstance(join, Join) or join.kind != "left" or join.right != checked.id:
         return None
-    nonnull_probe = None
+    conditions = ()
     if test is not None:
-        read = filter_read(predicate, value, evaluator.schemas[join.left],
-                           nullable_value=evaluator.schemas[checked.id][value].nullable)
-        if read is None:
+        conditions = read_conditions(predicate, value, evaluator.schemas[join.left],
+                                     nullable_value=evaluator.schemas[checked.id][value].nullable)
+        if conditions is None:
             return None
-        nonnull_probe = read.nullable_operand
     elif not complete_output or value not in visible:
         # A returned value must be read even if its payload is NULL.
         # A terminal slice could keep only rows from other groups.
         return None
 
     def safe_probe(relation: Relation):
-        return smt.not_(matched_failure(relation, count, nonnull_probe=nonnull_probe))
+        return smt.not_(matched_failure(relation, count, evaluator.scalar, conditions))
 
     # A sort in the scalar input can introduce several possible visit orders.
     # Count the error as inevitable only if none can successfully avoid it.

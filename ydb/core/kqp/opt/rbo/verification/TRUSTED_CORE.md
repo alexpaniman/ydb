@@ -2958,8 +2958,16 @@ literal. A NULL test on a nullable checked value must read its NULL flag.
 So must a NULL-safe comparison with a NULL operand. Check nullability
 **before** the left join. If only join padding can introduce NULL, the
 match flag alone can answer those tests. A keyless MIN always has an
-optional result. The test stops at conditional branches and conjunctions.
-The successful-value proof still compares the complete predicates.
+optional result. The test stops at a conditional branch around the scalar.
+In a conjunction it accepts just one test using the scalar. All other
+conjuncts must be total functions of probe fields and fixed parameters.
+Trace their aliases through the same projections as the comparison.
+Only a probe making all these conjuncts TRUE can establish a mandatory
+read. With a grouped lookup, that very probe must match a failing count.
+The [symbolic tests](native_adapter/tests/test_keyed_scalar.py) compare
+the error and the unused-count exclusion separately with the conditions
+on the original base rows. The successful-value proof still compares
+the complete predicates.
 
 An ordinary comparison needs evidence of presence only for groups that could fail.
 Each group has a contributing row from the parameter domain. Trace the
@@ -3090,9 +3098,18 @@ derivations. The group still fails because COUNT includes every row.
 Other groups can disappear or shrink. The left join must match only
 on direct copies of group keys, with no residual predicate. Otherwise
 a changing MIN or COUNT could introduce a match. Every probe that
-survives deletion keeps its key and any operand required to read the
-scalar. Consequently every failing read in the smaller database would
-also have occurred in the original one.
+survives deletion keeps its key, operands and the truth value of each
+independent conjunct. Consequently every failing read in the smaller
+database would also have occurred in the original one.
+
+When a cross product takes its left input from a key-only group, trace
+the COUNT keys back through filters and direct copies. If they fix every
+left key, the two occurrences must use the same left tuple. One source
+derivation keeps that tuple. Both right derivations are still necessary.
+For a scan on each side of a self-join this needs at most three rows.
+Keeping just two could lose the only probe that supplied the key.
+With a partial key the two left tuples can differ, so the verifier
+keeps both derivations on each side.
 
 The evaluator must identify exactly the same checked sites as the
 proof and exclude all unread failures there. A satisfiable exclusion
