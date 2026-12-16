@@ -216,6 +216,12 @@ class LogicalComparison:
         if self.can_lift_bag_proof and matching_lookup_reductions(*self.inputs, bound):
             return self._input_proof("logical_lookup_reduction", "bag")
 
+        if self.can_lift_bag_proof:
+            from .product_reduction import product_reduction_observation
+            result = product_reduction_observation(*self.inputs, bound)
+            if result is not None:
+                return self._input_proof("logical_product_reduction", result)
+
         from .shared_subtrees import shared_subtree_observation
         result = shared_subtree_observation(*roots, bound)
         if result is not None:

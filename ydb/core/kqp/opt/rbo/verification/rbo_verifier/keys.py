@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Iterable
 
-from .ir import Aggregate, Join, Project, Scan, SortOrder, Table
+from .ir import Aggregate, Expr, Join, Project, Scan, SortOrder, Table
 from .types import DOUBLE, is_decimal_type
 
 if TYPE_CHECKING:
@@ -18,6 +18,19 @@ if TYPE_CHECKING:
 
 
 Key = frozenset[str]
+
+
+def direct_equalities(conjuncts: Iterable[Expr]) -> list[tuple[str, str]]:
+    """Local column comparisons eligible for the filtered cross join planner."""
+    pairs = []
+    for term in conjuncts:
+        if (term.kind != "eq" or term.null_safe or len(term.args) != 2
+                or any(c.kind != "column" or c.column is None or c.depth is not None for c in term.args)):
+            continue
+        left, right = term.args
+        assert left.column is not None and right.column is not None
+        pairs.append((left.column, right.column))
+    return pairs
 
 
 def scan_unique_key(scan: Scan, table: Table) -> Key | None:

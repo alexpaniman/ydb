@@ -45,6 +45,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/physical_congruence.py
     rbo_verifier/physical_scalar.py
     rbo_verifier/predicate_facts.py
+    rbo_verifier/product_reduction.py
     rbo_verifier/projection_congruence.py
     rbo_verifier/list_parameters.py
     rbo_verifier/reduction_projection.py
