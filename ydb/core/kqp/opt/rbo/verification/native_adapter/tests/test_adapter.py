@@ -1578,7 +1578,7 @@ class AdapterTest(unittest.TestCase):
     def test_capture_bound_sweep_reuses_only_universal_proofs(self):
         from rbo_verifier import cli
         loader = mock.Mock(return_value=(((object(), object()),), {"native_capture_sha256": "capture"}))
-        problem = mock.Mock(observation_kind=None, proof_method=None, solver_row_bound=None)
+        problem = mock.Mock(observation_kind=None, proof_method=None, solver_row_bound=None, soundness_exclusions=())
         def build(before, after, bound, timeout, **kwargs):
             if bound == 5:
                 raise VerificationError("model too large")
