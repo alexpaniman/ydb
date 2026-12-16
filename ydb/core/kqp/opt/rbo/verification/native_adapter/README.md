@@ -1803,6 +1803,19 @@ customer occurrences to the averages.
 The proof covers every allowed logical result. It leaves physical
 partitioning and shuffle changes to the endpoint check.
 
+`logical_product_reduction` covers filter pushdown from a cross product
+to unique inner joins. In TPC-DS Q7 the sales scan drives both plans.
+Each sale can survive at most once, even if several sales have identical
+values. The verifier [checks the surviving rows and their order](../TRUSTED_CORE.md#filtered-products-feeding-logical-aggregates)
+before matching the inputs of the averages. No stable rounding assumption
+is needed. To check the captured rewrite directly, run
+
+```bash
+pair="$corpus/cases/tpcds-q7-r0-s0-push-filters-before-inlining"
+python3 -m native_adapter verify "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --rows 1000000000000000000 --solver "$solver"
+```
+
 Both the ordinary `verify` command and the schedule check can report
 `schedule_independent_projection`. Its positions refer to the original
 output. They share the original input limits, even when the report

@@ -3307,6 +3307,39 @@ This proof makes no claim about the order a physical join or shuffle
 provides. The [tests](ut/test_lookup_reduction.py) exercise permutations
 of nullable keys and compare small plans with the SMT row evaluator.
 
+### Filtered products feeding logical aggregates
+
+The [product proof](rbo_verifier/product_reduction.py) compares a filter
+on a left-deep cross product with filtered inner joins over the same
+scans. It proves equality of the complete typed rows as bags before
+projecting any aggregate inputs. This includes every column of the
+leftmost scan, even if the query only averages a right-hand value.
+
+Fix a driving tuple that occurs `d` times. Each occurrence sees the same
+right inputs and predicates. On the inner side each probe covers a
+complete non-null integer key with identical types. The tuple therefore
+contributes either zero rows or `d` copies of one row. Because the bag
+proof retains the driving tuple, no other tuple can supply these copies.
+The product must make the same contribution per occurrence, including
+which payload survives. Predicates must be total wherever they can move.
+
+The [reference join](rbo_verifier/join.py) visits the left input first.
+The compact lookup uses the right key even when both sides are unique.
+The delayed product planner can swap its first two scans, so the proof
+requires direct equalities on the first right key in the top-level
+filter. All right scans have exactly one declared key. Reordering later
+factors inside a visit cannot move the sole surviving row across visits.
+The [tests](ut/test_product_reduction.py) check present-row sequences
+with Z3 and exhibit opposite orders when a nullable key permits a swap.
+
+The joins are private and every consumer reaches a complete logical
+group through projections alone. This prevents a second join from
+choosing a driving side using different key facts. The enclosure check
+matches those groups, shared inputs, argument expressions and output
+uses. Each schedule can be replayed on the same live rows in both
+directions. The proof leaves physical routing and shuffles to the
+endpoint check.
+
 ### Matching logical reduction schedules
 
 `verify-reduction-schedules` makes the premise `joint_reduction_schedules_v1`

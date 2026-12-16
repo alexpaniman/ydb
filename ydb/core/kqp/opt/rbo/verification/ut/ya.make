@@ -21,6 +21,7 @@ TEST_SRCS(
     test_row_cardinality.py
     test_row_lifting.py
     test_physical_congruence.py
+    test_product_reduction.py
     test_projection_congruence.py
     test_key_only_aggregate.py
     test_logical_reductions.py

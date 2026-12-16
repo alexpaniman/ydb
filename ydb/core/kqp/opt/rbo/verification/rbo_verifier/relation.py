@@ -1988,23 +1988,7 @@ class Evaluator:
             if node.predicate.kind == "and"
             else (node.predicate,)
         )
-        equalities: list[tuple[str, str]] = []
-        for conjunct in conjuncts:
-            if (
-                conjunct.kind != "eq"
-                or conjunct.null_safe
-                or len(conjunct.args) != 2
-                or any(
-                    argument.kind != "column"
-                    or argument.column is None
-                    or argument.depth is not None
-                    for argument in conjunct.args
-                )
-            ):
-                continue
-            left, right = conjunct.args
-            assert left.column is not None and right.column is not None
-            equalities.append((left.column, right.column))
+        equalities = key_facts.direct_equalities(conjuncts)
         spine: list[Join] = []
         current = node.input
         while True:
