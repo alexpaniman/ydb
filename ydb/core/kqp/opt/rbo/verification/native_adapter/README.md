@@ -1617,21 +1617,24 @@ The `--explicit-rows` check reports the original limitation directly.
 | `key_rows` | Limit repetitions of a join key with `--max-key-rows`. |
 | `integer_ranges` | Limit the number of groups with the listed `--integer-range` options. |
 
-For the Q54 scalar inlining and whole logical comparisons, repeat
-the reported `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq`
-along with whichever bounds you choose. This assumes one month sequence
-for each year and month. Preserve any original input restrictions too.
-For example, the following command verifies the Q54 scalar rewrite
-with at most 10,000,001,000 store sales per customer. It leaves the
-overall limit on each table at 10¹⁸.
+For TPC-DS Q54 scalar inlining, the verifier can
+[match the visits to SUM](../TRUSTED_CORE.md#matching-visits-after-scalar-inlining).
+At 10¹⁸ rows per table it suffices to assume that each year and month
+determine one month sequence. The unrestricted check still reports a
+possible cardinality error. To try the calendar assumption, run
 
 ```bash
 pair="$corpus/cases/tpcds-q54-r0-s0-inline-scalar-subplans"
 plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
 python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000 \
-  --determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq \
-  --max-key-rows /Root/test/ds/store_sales:ss_customer_sk=10000001000
+  --determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq
 ```
+
+The whole Q54 logical comparison also changes joins below the filter.
+For that comparison use the reported calendar dependency together with
+one of the Decimal restrictions, such as
+`--max-key-rows /Root/test/ds/store_sales:ss_customer_sk=10000001000`.
+Preserve any original input restrictions too.
 
 In Q77 a cross join repeats each subtotal once per group on the other
 side. Limiting both `catalog_sales.cs_call_center_sk` and

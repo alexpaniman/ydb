@@ -3234,6 +3234,34 @@ neighboring COUNT can prevent the same normalization on the other side.
 If the normalized signatures differ, the verifier can also compare the
 original grouping layers. Each attempt must match the complete result.
 
+#### Matching visits after scalar inlining
+
+The [global scalar proof](rbo_verifier/global_scalar.py) can compare
+the order of rows that reach a reduction when bag equality alone would
+require an arithmetic bound. First account for every cardinality error
+separately. On successful inputs the [guarded comparison](rbo_verifier/physical_congruence.py)
+can replace a scalar lookup by a global MIN over its zero or one row.
+The result is NULL on an empty lookup or a single NULL.
+
+Require all calls to be independent of the probe and used at one
+filter with a total predicate. For each MIN, check that its input is
+closed, total and deterministic as a bag and that the row count fits
+Uint64. Construct the same MIN with a COUNT of a required literal so
+that a NULL lookup row also counts. The keyless group always emits
+one row. Crossing it into the filter's input therefore extends each
+probe exactly once, in place. Apply the original predicate and keep
+only the fields visible before adding the scalar bindings.
+
+Revalidate that plan and [compare the complete graphs](rbo_verifier/projection_congruence.py),
+preserving every aggregate trait. This checks the lookup computations,
+the position of each scalar in the predicate and all downstream uses.
+The same input visits allow the same partial sums and merges even when
+different orders could overflow. A reachable unused count exclusion
+still leaves the verdict open. The [tests](ut/test_physical_congruence.py)
+cover a changed SUM argument, a missing guard and the COUNT limit.
+
+#### Checking proposed scalar lookup restrictions
+
 The [lookup analysis](rbo_verifier/scalar_lookup.py) proposes sufficient
 restrictions from checked groups on both sides. A witness can identify
 a failing group but cannot establish what happens on other inputs.

@@ -1,25 +1,28 @@
-"""Prove when a returned field or comparison must read a global scalar.
+"""Prove demand for a global scalar and compare successful filter visits.
 
 A global COUNT/MIN emits one row even for an empty lookup. Its checked
 field is shared by every row of the product. A single observed copy or
-required comparison against a present operand forces the check. Both
-inputs must be deterministic and total.
+required comparison against a present operand forces the check. The
+demand proof requires deterministic, total inputs. The separate visit
+proof preserves the probe stream even if a later SUM can overflow.
 """
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 
+from .analysis import ValidatedPlan
 from .ir import (
     Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan,
-    Snapshot, SnapshotError, Sort, UnionAll,
+    Snapshot, SnapshotError, Sort, UnionAll, _plan_descendants, _total_probe_expression,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import GuardReduction, _plain_projection, bounded_page, comparison_input, read_conditions
 from .physical_congruence import (
     _closed_lookup, _counted_scalar, _has_only_blocking_limits, _lookup_survives_probe, guarded_logical_bags,
 )
-from .subquery_rules import copy_origins
+from .subquery_rules import copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
+from .types import is_exact_group_type
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
@@ -229,6 +232,74 @@ def _covers_checked_probes(a, b, bound, schemas):
     if wider is None:
         return False
     return equal(wider, b.probe) if checked is a else equal(a.probe, wider)
+
+
+def _closed_minimum(before, nodes, sub, bound):
+    """Require one deterministic result and enough room for a COUNT of its input."""
+    group = nodes[sub.root]
+    if (not isinstance(group, Aggregate) or group.keys or group.distinct_all
+            or group.phase != "undefined" or len(group.aggregates) != 1):
+        return None
+    minimum, = group.aggregates
+    if (minimum.function != "min" or minimum.output != sub.output.column
+            or minimum.unwrap or minimum.distinct or minimum.state is not None
+            or not is_exact_group_type(minimum.output_type)):
+        return None
+    lookup = _closed_lookup(before.snapshot, nodes, group.input, minimum.input)
+    if lookup is None:
+        return None
+    maximum = input_cardinality_bound(lookup, group.input, bound, before.schemas)
+    if maximum is None or maximum >= 1 << 64:
+        return None
+    return group.input, replace(minimum, output=sub.binding)
+
+
+def matching_scalar_visits(before: ValidatedPlan, after: ValidatedPlan, bound) -> bool:
+    """Attach closed global minima at their filter, preserving each probe in order.
+
+    The caller has already accounted for cardinality errors. This proves
+    only the normalized plans, including any order-sensitive reductions.
+    """
+    from .projection_congruence import projected_observation
+
+    snapshot = before.snapshot
+    plan = snapshot.plan
+    if not plan.subplans or after.snapshot.plan.subplans:
+        return False
+    consumers = plan.subplans[0].consumers
+    if len(consumers) != 1 or any(not isinstance(s, ScalarSubplan) or s.dependencies or s.consumers != consumers
+                                  for s in plan.subplans):
+        return False
+    nodes = plan.node_map()
+    site = nodes[consumers[0]]
+    if not isinstance(site, Filter) or not _total_probe_expression(site.predicate):
+        return False
+
+    fresh = fresh_names(before)
+    probe = site.input
+    for sub in plan.subplans:
+        lookup = _closed_minimum(before, nodes, sub, bound)
+        if lookup is None:
+            return False
+        source, minimum = lookup
+        # A keyless group emits one row even on empty input. Each cross
+        # product appends its value without dropping or repeating a probe.
+        marked, scalar, _ = counted_minimum(fresh, source, (), minimum)
+        attached = Join(fresh("attach"), probe, scalar.id, "cross", (), _TRUE)
+        nodes.update((n.id, n) for n in (marked, scalar, attached))
+        probe = attached.id
+
+    # Virtual fields expire at the filter. Retain the original visible
+    # row and compare the entire graph, including every accumulator use.
+    filtered = replace(site, id=fresh("filter"), input=probe)
+    nodes[filtered.id] = filtered
+    copies = tuple(copy_column(k, k) for k in before.schemas[site.input])
+    nodes[site.id] = Project(site.id, filtered.id, copies, True)
+    try:
+        form = ValidatedPlan(subquery_form(snapshot, nodes, _plan_descendants(nodes, plan.root), ()))
+    except SnapshotError:
+        return False
+    return projected_observation(form, after, require_layout_change=False, preserve_traits=True) is not None
 
 
 def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tuple[str, str], GlobalUse]:

@@ -110,6 +110,19 @@ def checked_range_pair(*, explicit_error=False, upper_op="add", upper_offset=3, 
     return snapshot(low, high, where), snapshot(fused, replace(high, kind="inner", predicate=second))
 
 
+def range_subplans(snapshot, *filters):
+    """Use the original scalar invocations instead of the checked cross products."""
+    nodes = snapshot.plan.node_map()
+    sites = ("lo", "hi") if "hi" in nodes else ("lo",)
+    if not filters:
+        filters = (replace(nodes["range"], input="probe"),)
+    inputs = tuple(nodes[k + suffix] for k in sites for suffix in ("_scan", "_shift", "_distinct"))
+    key = SubplanOutput("k", "Int64", True)
+    calls = tuple(ScalarSubplan(k, k + "_distinct", key, (filters[0 if k == "lo" else -1].id,))
+                  for k in sites)
+    return replace(snapshot, plan=Plan((nodes["probe"], *inputs, *filters), filters[-1].id, ("p",), calls))
+
+
 def sum_after_filter(snapshot, field="amount"):
     """Signed inputs can overflow a partial sum and then cancel in a different order."""
     columns = tuple(Column(k, "Decimal(34,2)", True) for k in ("amount", "other"))
@@ -267,6 +280,56 @@ def distinct_unwrap_pair(*, second=False, fallback=0, mapped=False):
 
 @unittest.skipUnless(SOLVER, "requires Z3")
 class EndpointCongruenceTest(unittest.TestCase):
+    def test_inlining_global_scalars_keeps_decimal_visits_under_the_guards(self):
+        bound = 10**18
+        for single in (True, False):
+            attached, _ = checked_range_pair(single=single)
+            original = sum_after_filter(range_subplans(attached))
+            inlined = sum_after_filter(attached)
+            for a, b in ((original, inlined), (inlined, original)):
+                # The amounts need not fit a finite partial sum. Only the
+                # size of the lookup is restricted for this proof.
+                singleton = TableRowBounds(bound, {"values": 1})
+                proof = verify.build_transformation_pair_problem(
+                    a, b, singleton, observation_snapshot=original, structural_only=True)
+                self.assertEqual(proof.proof_method, "logical_bag_congruence")
+                # On unrestricted inputs, the empty probe can leave a
+                # failing lookup unread. The visit proof must retain this.
+                sample = guard_probe.prepare(a, b, original, bound, 10000)
+                report = guard_probe.check(sample, SOLVER, bound, 10000)
+                self.assertEqual(report["status"], "UNKNOWN")
+                self.assertEqual(report["in_domain_proof_method"], "logical_guarded_congruence")
+                self.assertEqual(len(report["guard_example"]["failed_guards"]), 1 if single else 2)
+
+            small = TableRowBounds(2, {"values": 1})
+            for target, expected in ((inlined, "VERIFIED_BOUNDED"),
+                                     (sum_after_filter(attached, "other"), "COUNTEREXAMPLE")):
+                raw = verify.build_logical_kernel_problem_for_tests(original, target, small, 10000)
+                self.assertIsNone(raw.proof_method)
+                self.assertEqual(verify.solve(raw, SOLVER, small, 10000).status, expected)
+
+    def test_scalar_visit_proof_checks_lookup_capacity_and_entire_filter(self):
+        attached, _ = checked_range_pair()
+        original = ValidatedPlan(sum_after_filter(range_subplans(attached)))
+
+        def guarded(changed, bound=10**18, sites=("lo", "hi")):
+            return physical_congruence.guarded_logical_bags(
+                original, ValidatedPlan(changed), bound, {("after", k) for k in sites})
+
+        inlined = sum_after_filter(attached)
+        self.assertTrue(guarded(inlined, 2**64 - 1))
+        self.assertFalse(guarded(inlined, 2**64))
+        self.assertFalse(guarded(inlined, sites=("lo",)))
+        self.assertFalse(guarded(sum_after_filter(attached, "other")))
+        for altered in (checked_range_pair(upper_offset=2), checked_range_pair(upper_source="probe")):
+            self.assertFalse(guarded(sum_after_filter(altered[0])))
+        site = attached.plan.node_map()["range"]
+        lower, upper = site.predicate.args
+        for change in (replace(upper, kind="lt"), replace(upper, args=lower.args)):
+            test = replace(site, predicate=replace(site.predicate, args=(lower, change)))
+            nodes = tuple(test if n.id == site.id else n for n in inlined.plan.nodes)
+            self.assertFalse(guarded(replace(inlined, plan=replace(inlined.plan, nodes=nodes))))
+
     def test_checked_singletons_preserve_decimal_visits(self):
         for single in (True, False):
             pair = tuple(map(sum_after_filter, checked_range_pair(single=single)))
@@ -368,20 +431,13 @@ class EndpointCongruenceTest(unittest.TestCase):
         for source, expected in (("values", "VERIFIED_BOUNDED"), ("probe", "COUNTEREXAMPLE")):
             plan, _ = checked_range_pair(upper_source=source)
             nodes = plan.plan.node_map()
-            inputs = tuple(nodes[k] for k in ("probe", "lo_scan", "lo_shift", "lo_distinct",
-                                              "hi_scan", "hi_shift", "hi_distinct"))
             both = replace(nodes["range"], input="probe")
             first, second = both.predicate.args
             lower = Filter("lower", "probe", first)
             upper = Filter("upper", lower.id, second)
 
-            def at(*filters):
-                key = SubplanOutput("k", "Int64", True)
-                lo = ScalarSubplan("lo", "lo_distinct", key, (filters[0].id,))
-                hi = ScalarSubplan("hi", "hi_distinct", key, (filters[-1].id,))
-                return replace(plan, plan=Plan((*inputs, *filters), filters[-1].id, ("p",), (lo, hi)))
-
-            raw = verify.build_logical_kernel_problem_for_tests(at(both), at(lower, upper), 2, 10000)
+            raw = verify.build_logical_kernel_problem_for_tests(
+                range_subplans(plan, both), range_subplans(plan, lower, upper), 2, 10000)
             self.assertIsNone(raw.proof_method)
             result = verify.solve(raw, SOLVER, 2, 10000)
             self.assertEqual(result.status, expected)
