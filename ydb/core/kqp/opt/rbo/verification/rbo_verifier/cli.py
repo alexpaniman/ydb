@@ -650,7 +650,7 @@ def _optional_output_comparison(options, pair, observation, bound, started):
 
 
 def _explain_reductions(report, inputs, observation, bound):
-    """Neither a projection nor a schedule premise decides the original pair."""
+    """Keep projections, one-way proofs and schedule assumptions separate from the verdict."""
     from .bundle import explain_logical_reductions
 
     if report.get("status") != "UNKNOWN":

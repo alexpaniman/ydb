@@ -450,10 +450,13 @@ def reduction_schedule_condition(sites=()):
 def explain_logical_reductions(report, before, after, observation, row_bound):
     """Save independent fields first, even if the optional schedule check times out."""
     from .reduction_projection import has_reduction
+    from .shared_subtrees import shared_input_inclusion
 
     left, right, ordered = _validated_logical_pair(before, after, observation, row_bound)
     if not has_reduction((left, right)):
         return
+    if inclusion := shared_input_inclusion(left, right, ordered):
+        report["outcome_inclusion"] = inclusion
     left, right, order = _aggregate_bags(left, right, stable_avg_union=False)
     if projection := _projection_report(left, right, ordered, order, row_bound):
         report["schedule_independent_projection"] = projection

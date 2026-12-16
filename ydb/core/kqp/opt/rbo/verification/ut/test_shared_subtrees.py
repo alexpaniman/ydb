@@ -6,13 +6,14 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, decimal_probe, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.cli import _explain_reductions
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, Limit, NativeContextBoundary,
     Plan, Project, Projection, Scan,
     ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType, BINARY64_SEMANTIC_MODE,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import input_cardinality_bound
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.shared_subtrees import shared_subtree_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.shared_subtrees import shared_input_inclusion, shared_subtree_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
@@ -97,6 +98,7 @@ class SharedSubtreeTests(unittest.TestCase):
         take2 = replace(take, id="take twice", input=order2.id)
         independent = snapshot((t,), s, order, take, f, again, order2, take2, replace(f2, input=take2.id), both)
         self.assertProof(before, independent, False)
+        self.assertIsNone(shared_input_inclusion(ValidatedPlan(before), ValidatedPlan(independent), False))
         self.assertKernel(before, independent, "COUNTEREXAMPLE")
 
     def test_copying_decimal_sum_at_the_saturation_boundary(self):
@@ -301,6 +303,41 @@ class SharedSubtreeTests(unittest.TestCase):
         self.assertProof(coupled, independent, True, 11)
         self.assertProof(coupled, independent, False, 12)
 
+    def test_one_way_replay_keeps_the_original_observation_and_direction(self):
+        t = table("t", ("x", "Decimal(34,2)", True), ("y", "Decimal(34,2)", True))
+        shared, copy = scan(t, "s", ""), scan(t, "copy", "")
+        total = AggregateTrait("x", "sum", "v", "Decimal(35,2)", True, False, False)
+        a = Aggregate("a", shared.id, (), (total,), "undefined", False)
+        b = replace(a, id="b")
+        both = union("a", "b", "v", "v")
+        ordered = Sort("sorted", both.id, (SortOrder("out", True, False),), None, "undefined")
+        for suffix, kind in (((), "bag"), ((ordered,), "sequence")):
+            original = snapshot((t,), shared, a, b, both, *suffix)
+
+            def expanded(trait):
+                second = replace(b, input=copy.id, aggregates=(trait,))
+                return snapshot((t,), shared, copy, a, second, both, *suffix)
+
+            # Two independent scans can replay a common input order.
+            # Twelve rows suffice for different orders to saturate differently.
+            separate = expanded(total)
+            self.assertProof(original, separate, False, 12)
+            for left, right, source, target in ((original, separate, "before", "after"),
+                                                (separate, original, "after", "before")):
+                report = {"status": "UNKNOWN"}
+                _explain_reductions(report, (left, right), original, 12)
+                self.assertEqual(report["status"], "UNKNOWN")
+                inclusion = report["outcome_inclusion"]
+                self.assertEqual((inclusion["from"], inclusion["to"]), (source, target))
+                self.assertEqual(inclusion["observation_kind"], kind)
+                self.assertEqual(inclusion["shared_inputs"], [{"node": "s", "copies": 2}])
+                self.assertEqual(inclusion["proof_method"], "logical_shared_input_replay")
+            wrong = expanded(replace(total, input="y"))
+            self.assertIsNone(shared_input_inclusion(ValidatedPlan(original), ValidatedPlan(wrong), bool(suffix)))
+            if not suffix:
+                self.assertIsNone(shared_input_inclusion(ValidatedPlan(original), ValidatedPlan(separate), True))
+                self.assertKernel(original, wrong, "COUNTEREXAMPLE")
+
     def test_one_sensitive_copy_cannot_hide_a_second_ordered_dependency(self):
         t = table("t", ("v", "Uint64", False))
         s = scan(t, "s", "")
@@ -335,8 +372,9 @@ class SharedSubtreeTests(unittest.TestCase):
         other = replace(group, id="independent")
         before = snapshot((t,), s, group, union(group.id, group.id, "y", "y"))
         after = snapshot((t,), s, group, other, union(group.id, other.id, "y", "y"))
-        self.assertProof(replace(before, semantic_mode=BINARY64_SEMANTIC_MODE),
-                         replace(after, semantic_mode=BINARY64_SEMANTIC_MODE), False, 10**18)
+        before, after = (replace(s, semantic_mode=BINARY64_SEMANTIC_MODE) for s in (before, after))
+        self.assertProof(before, after, False, 10**18)
+        self.assertIsNone(shared_input_inclusion(ValidatedPlan(before), ValidatedPlan(after), False))
 
     def test_deeply_shared_union_uses_the_captured_ports(self):
         t = table("t", ("v", "Uint64", False))

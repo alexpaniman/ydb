@@ -1816,6 +1816,15 @@ python3 -m native_adapter verify "$pair/before.json" "$pair/after.json" \
   --observation "$pair/observation.json" --rows 1000000000000000000 --solver "$solver"
 ```
 
+The ordinary `verify` command can report `outcome_inclusion` for a
+shared input that becomes several copies. Run the same command with
+`pair="$corpus/cases/tpcds-q22-r0-s0-expand-shared-subtrees"`. The
+report shows `from: before`, `to: after` and five copies of input
+`o22`. Every result possible before the rewrite is still possible
+afterwards. The expanded plan might also allow new results. Swapping
+the arguments swaps the direction in the report. The top-level verdict
+remains `UNKNOWN` until both directions are proved.
+
 Both the ordinary `verify` command and the schedule check can report
 `schedule_independent_projection`. Its positions refer to the original
 output. They share the original input limits, even when the report
