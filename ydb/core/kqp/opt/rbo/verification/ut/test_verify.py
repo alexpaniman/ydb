@@ -4910,6 +4910,37 @@ class BundleContractTest(unittest.TestCase):
         self.assertEqual(result.to_json()["witness_method"], "function_independent")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_function_independent_replay_binds_unmatched_source_choices(self):
+        # Both plans can succeed. Only the left can fail, and the choice
+        # exposing that failure depends on the function interpretation.
+        for bound in (2, 3):
+            for mode, expected in (("always", "COUNTEREXAMPLE"), ("sometimes", "UNKNOWN"),
+                                   ("disabled", "UNKNOWN"), ("same", "VERIFIED_BOUNDED")):
+                script = smt.Script()
+                answer = script.fresh_function("opaque", (smt.INT,), smt.BOOL)(smt.ZERO)
+                base = self._family([1]).outcomes[0]
+
+                def plan(name, fail, conditional=False):
+                    local = script.fresh_constant(name, smt.INT)
+                    choice = relation_model.BoundedChoice(local, bound)
+                    at_zero, at_one = smt.eq(local, smt.ZERO), smt.eq(local, smt.ONE)
+                    error = smt.ite(answer, at_zero, at_one) if fail else smt.FALSE
+                    if conditional:
+                        error = smt.and_(answer, error)
+                    enabled = smt.or_(answer, smt.not_(at_one)) if mode == "disabled" else smt.TRUE
+                    return relation_model.RelationFamily((replace(base, enabled=enabled,
+                                                                  choices=(choice,), error=error),))
+
+                left, right = plan("a", True, mode == "sometimes"), plan("b", mode == "same")
+                mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
+                problem = verifier._finish_problem(script, {}, mismatch, [], abstract_udf=True)
+                result = solve(problem, SOLVER, 2, 5000)
+                self.assertEqual(result.status, expected, (bound, mode, result))
+                if mode == "always":
+                    self.assertEqual(result.witness_method, "function_independent")
+                    self.assertIsNone(result.witness_error_side)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_replay_rejects_exclusion_possible_under_another_function(self):
         script = smt.Script()
         excluded = script.fresh_function("opaque", (smt.INT,), smt.BOOL)(smt.ZERO)
