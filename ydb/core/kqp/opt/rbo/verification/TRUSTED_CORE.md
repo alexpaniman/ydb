@@ -171,9 +171,23 @@ An empty result bag counts as success.
 the [witness request](rbo_verifier/verify.py). Z3 returns them alongside
 the input values in one `get-value` response. They add no assertions.
 The verifier skips both flags if their shared graph exceeds 16,384
-nodes or retains a quantifier. A function-independent mismatch can
-still change direction with the function interpretation, so that replay
-supplies no direction.
+nodes or retains a quantifier.
+
+An abstract model can suggest a real mismatch and still get the
+direction wrong. After confirming the mismatch, [witness replay](rbo_verifier/verify.py)
+tries to refute each direction on the same input. It retains only the
+decoded rows, scalar parameters and any independently established
+arithmetic facts. The direction is reported only if its negation is
+unsatisfiable. Each extra check has at most 250 ms within the original
+deadline. An inconclusive check leaves the confirmed mismatch intact
+and supplies no label.
+
+When a [scalar guard example](rbo_verifier/guard_probe.py) depends on
+abstract text operations, replay checks the conjunction of all reported
+failures. A disjunction can hold for every interpretation even if no
+single guard always fails. The verifier omits the example if it cannot
+confirm those specific failures on the decoded input. A guard example
+explains an inconclusive verdict and cannot establish a counterexample.
 
 The [observation tests](ut/test_observation.py) enumerate concrete
 execution sets. The [bundle tests](ut/test_verify.py) compare the

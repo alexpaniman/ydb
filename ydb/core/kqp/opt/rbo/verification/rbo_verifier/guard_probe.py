@@ -27,7 +27,11 @@ class GuardProbe:
 
 
 def _scalar_sites_only(problem):
-    return (not problem.requires_replay
+    # Text conversions can participate in a read decision. Recheck all
+    # reported failures on the same input without fixing any call result.
+    replayable = (problem.abstract_text and not problem.list_parameters
+                  and not replace(problem, abstract_text=False).requires_replay)
+    return ((not problem.requires_replay or replayable)
             and problem.soundness_exclusion is not None
             and any(b.predicate != smt.FALSE for b in problem.soundness_exclusions)
             and all(b.scalar_guard_side in {"before", "after"}
@@ -159,19 +163,28 @@ def check(probe, solver, bound, timeout_ms):
         size = smt.add(*(smt.ite(r.present, smt.ONE, smt.ZERO) for r in rows))
         small = smt.and_(guard.predicate, smt.lt(size, smt.int_value(3)))
         branches.insert(0, replace(guard, predicate=small))
-    answers = verify.query_diagnostic_obligations(problem, branches, solver, timeout_ms,
-                                                  include_inputs=True, extra_values=flags)
+
+    def selected_sites(model):
+        if not flags:
+            return sites
+        values = [verify.term_value(flag, model) for flag in flags]
+        if not all(type(value) is bool for value in values) or not any(values):
+            raise verify.SolverError("inconsistent scalar guard example")
+        return tuple(site for site, failed in zip(sites, values, strict=True) if failed)
+
+    def confirm(model):
+        return smt.and_(*(site.predicate for site in selected_sites(model)))
+
+    answers = verify.query_diagnostic_obligations(
+        problem, branches, solver, timeout_ms, include_inputs=True, extra_values=flags,
+        confirm_input=confirm if problem.abstract_text else None)
     answer = next((q for q in answers if q.status == "sat"), None)
     if answer is None:
         return None
     inputs = verify.decode_model_inputs(problem, answer.values)
-    if flags:
-        values = [verify.term_value(flag, answer.values) for flag in flags]
-        if not all(type(value) is bool for value in values) or not any(values):
-            raise verify.SolverError("inconsistent scalar guard example")
-        sites = tuple(site for site, failed in zip(sites, values, strict=True) if failed)
+    failures = selected_sites(answer.values)
     failed_guards = []
-    for site in sites:
+    for site in failures:
         if site.page_guard_node is not None:
             node, condition = site.page_guard_node, "unread_page"
         elif site.matched_guard_node is not None:
@@ -179,7 +192,7 @@ def check(probe, solver, bound, timeout_ms):
         else:
             node, condition = site.logical_guard_node, "producer_count"
         failed_guards.append({"side": site.scalar_guard_side, "node": node, "condition": condition})
-    reasons = {site.domain_reason for site in sites}
+    reasons = {site.domain_reason for site in failures}
     reason = "a model-domain exclusion is reachable within the bound"
     if len(reasons) == 1 and None not in reasons:
         reason += " (" + reasons.pop() + ")"

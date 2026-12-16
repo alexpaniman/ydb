@@ -1475,6 +1475,32 @@ def _language_agreement(script: smt.Script, mismatch: smt.Term) -> smt.Term:
     return smt.not_(smt.exists(choices, smt.and_(mismatch, *ranges)))
 
 
+def _forced_on_input(problem, solver, budget, fixed_input, claim, limit_ms=None):
+    """Require UNSAT for every way to refute the claim on this input."""
+    alternative = MismatchBranch("refute_on_input", smt.and_(fixed_input, smt.not_(claim)))
+    check = _query_obligation(replace(problem, semantic_mismatch=alternative), solver, (), budget,
+                              alternative, check_limit_ms=limit_ms)
+    return check.status == "unsat"
+
+
+def _replayed_error_side(problem, solver, budget, fixed_input):
+    """Classify an established mismatch only if its direction is forced.
+
+    The candidate model can pick a favorable function interpretation.
+    Try to refute each error-only versus success-only claim afresh,
+    retaining just the same input and independently established facts.
+    """
+    flags = problem.witness_errors
+    if not flags or not smt.model_flags(flags):
+        return None
+    for side, status in zip(("before", "after"), flags, strict=True):
+        if status == smt.FALSE:
+            continue
+        if _forced_on_input(problem, solver, budget, fixed_input, status, limit_ms=250):
+            return side
+    return None
+
+
 def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
     """Prove a concrete input distinguishes the plans for every interpretation.
 
@@ -1605,14 +1631,15 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
             continue
         # Retain only the input and independently established primitive
         # facts. Never copy a function result or schedule from the model.
-        agreement = MismatchBranch("agreement_on_candidate", smt.and_(
-            facts, _input_constraints(problem, candidate.values), smt.or_(guard, blocker),
-        ))
+        fixed_input = smt.and_(facts, _input_constraints(problem, candidate.values))
+        agreement = MismatchBranch("agreement_on_candidate", smt.and_(fixed_input, smt.or_(guard, blocker)))
         check = _query_obligation(replace(problem, semantic_mismatch=agreement), solver, (), budget, agreement)
         if check.status == "unsat":
+            side = _replayed_error_side(problem, solver, budget, fixed_input)
+            phase = "disjoint_outcomes" if binary64 else "function_independent"
             if facts != smt.TRUE:
-                return replace(candidate, phase="binary64_ground_replay")
-            return replace(candidate, phase="disjoint_outcomes" if binary64 else "function_independent")
+                phase = "binary64_ground_replay"
+            return replace(candidate, phase=phase, witness_error_side=side)
         if check.status != "sat":
             break
     return None
@@ -1752,9 +1779,8 @@ def query_solver(
         exact_requested = values_with_text_inputs
 
     def check_mismatch(candidate: Problem, branch: MismatchBranch | None, limit: int | None = None) -> SolverQuery:
-        # Only exact witnesses can describe which side fails. A replay
-        # independent of an abstract function can prove a mismatch even
-        # when its direction still depends on that function.
+        # A model's error side is meaningful for exact witnesses.
+        # Abstract replay checks the direction independently.
         return _query_obligation(candidate, solver, exact_requested, budget, branch, limit,
                                  witness_errors=problem.witness_errors)
 
@@ -1938,6 +1964,7 @@ def query_diagnostic_obligations(
     *,
     include_inputs: bool = False,
     extra_values: tuple[smt.Term, ...] = (),
+    confirm_input: Callable[[Mapping[str, bool | int | str]], smt.Term] | None = None,
 ) -> Iterator[SolverQuery]:
     """Raw predicate checks under a separate deadline, without proof classification.
 
@@ -1945,14 +1972,26 @@ def query_diagnostic_obligations(
     obligation preserves the database/model constraints, not the mismatch.
     Request diagnostic symbols alongside the inputs to observe the same
     satisfying assignment. Neither the problem nor its verdict is modified.
+    For a text abstraction the caller can require a second, universal
+    check of a predicate on the proposed input under the same deadline.
     """
+    if confirm_input is not None and (not include_inputs or problem.list_parameters
+                                      or replace(problem, abstract_text=False).requires_replay):
+        raise VerificationError("expected a replayable diagnostic with scalar inputs")
+
     def requested(remaining):
         return (problem.witness_values(remaining) if include_inputs else ()) + extra_values
 
     budget = _SolverBudget.start(timeout_ms)
     for branch in branches:
         diagnostic = replace(problem, semantic_mismatch=branch)
-        yield _query_obligation(diagnostic, solver, requested if include_inputs or extra_values else (), budget, branch)
+        answer = _query_obligation(diagnostic, solver, requested if include_inputs or extra_values else (), budget, branch)
+        if confirm_input is not None and answer.status == "sat":
+            values = answer.values
+            if _text_witness_error(problem, values) or not _forced_on_input(
+                    problem, solver, budget, _input_constraints(problem, values), confirm_input(values)):
+                answer = SolverQuery("unknown", {}, "diagnostic is not established on the decoded input")
+        yield answer
 
 
 def _query_obligation(
@@ -2132,7 +2171,7 @@ def solve(
         return Result("UNKNOWN", row_bound, reason=str(error), semantic_mode=problem.semantic_mode)
     if disjoint:
         return Result("COUNTEREXAMPLE", row_bound, witness_method=query.phase,
-                      input_semantic_mode=problem.semantic_mode, **inputs)
+                      witness_error_side=query.witness_error_side, input_semantic_mode=problem.semantic_mode, **inputs)
     method = "function_independent" if query.phase == "function_independent" else None
     return Result("COUNTEREXAMPLE", row_bound, witness_error_side=query.witness_error_side,
                   witness_method=method, **inputs)
