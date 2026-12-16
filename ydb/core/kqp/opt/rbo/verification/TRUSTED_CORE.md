@@ -5350,6 +5350,23 @@ functional dependency on fixed source columns. That dependency is an
 explicit premise of the reported alternative. No estimate or dependency
 discharges the original comparison.
 
+For a cross join of two grouped inputs, the [search](rbo_verifier/decimal_probe.py)
+first tries the full allowance for independent sums. If that fails, it
+estimates one contribution per source table using the largest declared
+amount magnitude on that table. Let D be the sum of those magnitudes
+for tables supplying the crossed grouping keys, L the sum for other
+tables and C the smallest available accumulator capacity. Integer square
+root gives the largest candidate n satisfying `D*n² + L*n ≤ C`. For a
+fixed row bound N, the search reserves `L*N` first. It divides the
+remainder by `D*N` to propose a group count, or by N times the number
+of repeated tables to propose an absolute total for each repeated column.
+
+An expression can use multiple amounts from the same table. The
+[regression tests](ut/test_decimal_probe.py) repeat a term to make the
+estimate too optimistic and check that the verifier falls back to a
+smaller domain. Changing subtraction to addition in just one plan
+prevents the search from reporting any proof for that pair.
+
 For Decimal SUM, disjoint groups partition the input's absolute finite
 contributions. In a one-to-one outer lookup, each matched subtotal can
 occur once and a missing match supplies NULL. The proof checks uniqueness

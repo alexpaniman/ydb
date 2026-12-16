@@ -5,7 +5,7 @@ Every reported result must prove the original pair at its stated limits.
 """
 
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from math import isqrt
 
 from . import decimal
@@ -107,6 +107,59 @@ def _join_keys(plan, nodes, selected):
     return sorted(keys, key=lambda key: (key[0] not in selected, -len(key[1]), key))
 
 
+def _group_source(plan, nodes, key):
+    group = nodes[key]
+    while isinstance(group, (Project, Filter)):
+        group = nodes[group.input]
+    if isinstance(group, Aggregate) and len(group.keys) == 1:
+        return scan_source(plan, nodes, group.input, group.keys[0])
+    return None
+
+
+@dataclass(frozen=True)
+class _SubtotalBudget:
+    """Candidates only. Each restriction must pass the complete pair check."""
+    tables: frozenset[str]
+    absolute: int
+    uniform: int
+    fanout: int
+
+
+def _subtotal_budget(plan, amounts, rows):
+    """Estimate a product of grouped amounts plus non-repeated contributions.
+
+    Try one amount per source table per SUM. An expression can combine
+    several columns or repeat a value, so this is not a safety certificate.
+    """
+    nodes = plan.snapshot.plan.node_map()
+    magnitude = {}
+    for (table, _), (size, _) in amounts.items():
+        magnitude[table] = max(size, magnitude.get(table, 0))
+    repeated = set()
+    for join in nodes.values():
+        if not isinstance(join, Join) or join.kind != "cross":
+            continue
+        left, right = (_group_source(plan, nodes, key) for key in (join.left, join.right))
+        if left and right and left[0] in magnitude and right[0] in magnitude:
+            repeated.update((left[0], right[0]))
+    if len(repeated) < 2:
+        return None
+
+    # At n rows per table, try quadratic*n² + linear*n <= capacity.
+    # For a fixed row count, reserve the linear terms first and divide
+    # the remaining room among the repeated amounts or their copies.
+    quadratic = sum(magnitude[t] for t in repeated)
+    linear = sum(magnitude.values()) - quadratic
+    capacity = min(maximum for _, maximum in amounts.values())
+    remaining = capacity - linear * rows
+    if remaining < quadratic * rows:
+        return None
+    uniform = (isqrt(linear**2 + 4 * quadratic * capacity) - linear) // (2 * quadratic)
+    absolute = remaining // (rows * len(repeated))
+    fanout = remaining // (rows * quadratic)
+    return _SubtotalBudget(frozenset(repeated), absolute, uniform, fanout)
+
+
 def _group_ranges(plan, nodes, selected, limits, maximum):
     """A cross product repeats each subtotal once per group on the other side."""
     tables = plan.snapshot.table_map()
@@ -114,12 +167,8 @@ def _group_ranges(plan, nodes, selected, limits, maximum):
     for join in nodes.values():
         if not isinstance(join, Join) or join.kind != "cross":
             continue
-        for group in (nodes[join.left], nodes[join.right]):
-            while isinstance(group, (Project, Filter)):
-                group = nodes[group.input]
-            if not isinstance(group, Aggregate) or len(group.keys) != 1:
-                continue
-            source = scan_source(plan, nodes, group.input, group.keys[0])
+        for key in (join.left, join.right):
+            source = _group_source(plan, nodes, key)
             if not source or source[0] not in selected:
                 continue
             column = tables[source[0]].column_map()[source[1]]
@@ -218,24 +267,32 @@ def restricted_sums(before, bound, prove):
         return None
 
     joined = any(isinstance(n, Join) for n in before.plan.nodes)
+    subtotal = _subtotal_budget(plan, amounts, limits.default) if joined else None
 
-    def absolute_sums(domain, divisor, selected):
+    def absolute_sums(domain, selected, divisor, budget):
         caps = dict(domain.decimal_abs_sums)
         repeats = domain.default if joined else 1
         for key, (_, maximum) in amounts.items():
             if key[0] in selected:
-                proposed = maximum // (repeats * divisor)
+                proposed = budget.absolute if budget else maximum // (repeats * divisor)
                 if proposed:
                     caps[key] = min(proposed, caps.get(key, proposed))
         return replace(domain, decimal_abs_sums=caps)
 
-    # Allow one copy per row of a joined table. Leave extra room
-    # for combined subtotals if that estimate does not suffice.
+    # Separate SUMs can each use the entire accumulator. Try that
+    # domain before sharing capacity across several subtotals. Keep
+    # the conservative fallback for other shapes and combined terms.
     def find_domain(domain):
         for divisor in (1, 4):
-            candidate = absolute_sums(domain, divisor, names)
+            if divisor > 1 and subtotal:
+                # Keep the more conservative divisor for fallback row
+                # limits if any product-specific candidate fails.
+                candidate = absolute_sums(domain, subtotal.tables, divisor, subtotal)
+                if candidate != domain and (proof := prove(candidate)):
+                    return subtotal, divisor, proof
+            candidate = absolute_sums(domain, names, divisor, None)
             if candidate != domain and (proof := prove(candidate)):
-                return divisor, proof
+                return None, divisor, proof
         return None
 
     domain = limits
@@ -246,15 +303,15 @@ def restricted_sums(before, bound, prove):
             found = find_domain(domain)
         if not found:
             return _row_limit_only(bound, limits, group_size, prove, label)
-    divisor, proof = found
+    budget, divisor, proof = found
 
     # Drop unnecessary tables from the absolute-sum premise. Always
     # rebuild from the user's domain so existing restrictions survive.
-    selected = set(names)
-    for name in names:
+    selected = set(budget.tables if budget else names)
+    for name in sorted(selected):
         if len(selected) == 1:
             break
-        reduced = prove(absolute_sums(domain, divisor, selected - {name}))
+        reduced = prove(absolute_sums(domain, selected - {name}, divisor, budget))
         if reduced:
             selected.remove(name)
             proof = reduced
@@ -265,27 +322,33 @@ def restricted_sums(before, bound, prove):
     # Recheck each candidate, since extra terms or groups can invalidate it.
     capacity = min(maximum // (divisor * magnitude) for (table, _), (magnitude, maximum) in amounts.items()
                    if table in selected)
-    # A nested SUM has a wide input type even when the contributing
-    # source amounts are small. Try the largest candidate first so an
-    # easy two-row proof cannot hide a much stronger bound.
-    candidates = {group_size, capacity + 1, capacity, isqrt(capacity + 1), isqrt(capacity)}
-    for uniform in sorted(candidates, reverse=True):
+    # A nested SUM can have a wide input type even when the contributing
+    # amounts are small. Try the product estimate before generic candidates.
+    candidates = sorted({group_size, capacity + 1, capacity, isqrt(capacity + 1), isqrt(capacity)}, reverse=True)
+    if budget:
+        candidates.insert(0, budget.uniform)
+    for uniform in candidates:
         if 0 < uniform < domain.default:
             smaller = prove(replace(domain, default=uniform))
             if smaller:
                 proofs["uniform_rows"] = smaller
                 break
-    individual = capacity // domain.default
-    if individual:
-        tables = before.table_map()
-        for name in sorted(selected):
-            if individual >= table_rows(domain, tables[name]):
-                continue
-            capped = prove(replace(domain, caps={**domain.caps, name: individual}))
-            if capped:
-                proofs["table_rows"] = capped
-                break
-        if joined and individual < domain.default:
+
+    tables = before.table_map()
+    fallback = capacity // domain.default
+    fanouts = (budget.fanout, fallback) if budget and budget.fanout != fallback else (fallback,)
+    for individual in fanouts:
+        if not 0 < individual < domain.default:
+            continue
+        if "table_rows" not in proofs:
+            for name in sorted(selected):
+                if individual >= table_rows(domain, tables[name]):
+                    continue
+                capped = prove(replace(domain, caps={**domain.caps, name: individual}))
+                if capped:
+                    proofs["table_rows"] = capped
+                    break
+        if joined and not ("key_rows" in proofs or "integer_ranges" in proofs):
             proofs.update(_fanout_proof(plan, selected, domain, individual, prove))
 
     reason = f"cannot prove order independence of {label} at the requested input bounds"
