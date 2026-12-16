@@ -2362,7 +2362,8 @@ class LimitOutcomeTest(unittest.TestCase):
 
 
 class StageLimitOutcomeTest(unittest.TestCase):
-    def test_merge_ordered_singleton_uses_one_present_prefix_slot(self):
+    @staticmethod
+    def _merged_sort(local_count=None):
         order = [
             {
                 "column": "a.value",
@@ -2370,7 +2371,7 @@ class StageLimitOutcomeTest(unittest.TestCase):
                 "nulls_first": True,
             }
         ]
-        parsed = parse_snapshot(
+        return parse_snapshot(
             snapshot(
                 [
                     scan(),
@@ -2379,7 +2380,7 @@ class StageLimitOutcomeTest(unittest.TestCase):
                         "op": "sort",
                         "input": "scan",
                         "order": copy.deepcopy(order),
-                        "limit": None,
+                        "limit": None if local_count is None else uint64(local_count),
                         "phase": "intermediate",
                     },
                     limit(
@@ -2428,6 +2429,20 @@ class StageLimitOutcomeTest(unittest.TestCase):
                 },
             )
         )
+
+    def test_empty_local_top_preserves_the_order_needed_by_merge(self):
+        parsed = self._merged_sort(local_count=0)
+        script = smt.Script()
+        family = StageEvaluator(
+            parsed, Database(parsed, 2, script), ScalarEncoder(script), Router(script)
+        ).root()
+        self.assertTrue(family.outcomes)
+        for outcome in family.outcomes:
+            self.assertTrue(outcome.relation.sequence)
+            self.assertFalse(outcome.relation.rows)
+
+    def test_merge_ordered_singleton_uses_one_present_prefix_slot(self):
+        parsed = self._merged_sort()
         script = smt.Script()
         database = Database(parsed, 1, script)
         router = Router(script)
