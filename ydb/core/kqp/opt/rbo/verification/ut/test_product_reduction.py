@@ -8,7 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
-    Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UnionAll, UnionInput, UniqueKey,
+    Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table, UnionAll, UnionInput, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.product_reduction import product_reduction_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
@@ -37,6 +37,25 @@ def products(*, key=("k",), nullable=False, unique_driver=False):
                           semantic_mode=BINARY64_SEMANTIC_MODE) for body in ((cross, condition), (lookup,)))
 
 
+def shared_mean(rewrite, *, copy=False):
+    """Push filter equalities below and above the same grouped AVG."""
+    snapshot = products()[rewrite]
+    group = replace(snapshot.plan.nodes[-1], keys=("i", "v"))
+    nodes = [*snapshot.plan.nodes[:-1], group]
+    if copy:
+        nodes.append(replace(group, id="copy"))
+    for arm in ("l", "r"):
+        source = "copy" if copy and arm == "r" else group.id
+        columns = tuple(Projection(arm + k, col(k)) for k in ("i", "v", "mean"))
+        nodes.append(Project(arm, source, columns, True))
+    if rewrite:
+        nodes.append(Join("result", "l", "r", "inner", (JoinKey("lv", "rv"),), boolean(True)))
+    else:
+        nodes.append(Join("pairs", "l", "r", "cross", (), boolean(True)))
+        nodes.append(Filter("result", "pairs", Expr("eq", (col("lv"), col("rv")))))
+    return replace(snapshot, plan=Plan(tuple(nodes), "result", ("li", "ri", "lmean", "rmean"), ()))
+
+
 class ProductReductionTest(unittest.TestCase):
     def assertRejected(self, left, right):
         for a, b in ((left, right), (right, left)):
@@ -53,6 +72,26 @@ class ProductReductionTest(unittest.TestCase):
     def test_missing_or_incomplete_key(self):
         for key in ((), ("k", "w"), ("w",)):
             self.assertRejected(*products(key=key))
+
+    def test_self_join_of_one_shared_mean(self):
+        left, right = shared_mean(False), shared_mean(True)
+        for a, b in ((left, right), (right, left)):
+            proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+            self.assertEqual(proof.proof_method, "logical_product_reduction")
+        self.assertRejected(left, shared_mean(True, copy=True))
+        self.assertRejected(left, change(right, "result", keys=(JoinKey("li", "ri"),)))
+        self.assertRejected(left, change(right, "result", keys=(JoinKey("lv", "rv", True),)))
+        self.assertRejected(left, change(right, "rows", predicate=boolean(False)))
+        mean = right.plan.node_map()["avg"].aggregates[0]
+        self.assertRejected(left, change(right, "avg", aggregates=(replace(mean, input="v"),)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_shared_mean_against_explicit_rows(self):
+        left, right = shared_mean(False), shared_mean(True)
+        wrong = change(right, "result", keys=(JoinKey("lv", "rv", True),))
+        for other, expected in ((right, "VERIFIED_BOUNDED"), (wrong, "COUNTEREXAMPLE")):
+            problem = build_logical_kernel_problem_for_tests(left, other, 1, 10000)
+            self.assertEqual(solve(problem, SOLVER, 1, 10000).status, expected)
 
     def test_shared_rows_must_feed_only_groups(self):
         def append(snapshot, *nodes):

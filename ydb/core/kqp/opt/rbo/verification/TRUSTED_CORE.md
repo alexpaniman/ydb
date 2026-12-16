@@ -3340,6 +3340,18 @@ uses. Each schedule can be replayed on the same live rows in both
 directions. The proof leaves physical routing and shuffles to the
 endpoint check.
 
+Filter pushdown can change both the input of an aggregate and a
+self-join of its output. TPC-DS Q39 uses a single set of averages and
+sample deviations in both join ports. When the enclosing operators
+change, require exactly one aggregate in each plan, identical keys and
+traits, and the same column projections from the proved product. Every
+scan must belong to that product. This establishes matching visits,
+partitions and merges at the only reduction site. The
+[joint reduction check](#matching-logical-reduction-schedules) must
+then match every use of its result, including the predicates on both
+join ports. A second evaluation of that aggregate would require
+separate reasoning about whether its choices could differ.
+
 ### Matching logical reduction schedules
 
 `verify-reduction-schedules` makes the premise `joint_reduction_schedules_v1`

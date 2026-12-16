@@ -14,8 +14,9 @@ from .ir import (
     snapshot_expressions,
 )
 from .keys import direct_equalities, scan_unique_key
-from .logical_congruence import _scheduled_trait, proven_observation
+from .logical_congruence import _scheduled_trait, joint_reduction_observation, proven_observation
 from .projection_congruence import same_enclosure
+from .row_lifting import _pure_project
 from .types import INTEGER_TYPES
 
 
@@ -144,20 +145,54 @@ def _product(context, root):
     return _Product(ValidatedPlan(bag), tuple(reversed(reads)), kind)
 
 
+def _single_reduction(context, product):
+    """Identify the exact accumulator site whose result can be read multiple times."""
+    groups = [n for n in context.nodes.values() if isinstance(n, Aggregate)]
+    if len(groups) != 1:
+        return None
+    group, = groups
+    # Keep every scan inside the proved input. In particular a use of
+    # the group cannot be replaced with a fresh read of a base table.
+    inputs = product.bag.schemas
+    if any(isinstance(n, Scan) and n.id not in inputs for n in context.nodes.values()):
+        return None
+    path = [replace(group, id="", input="")]
+    node = context.nodes[group.input]
+    while isinstance(node, Project) and _pure_project(node, lambda e: e.kind == "column"):
+        path.append(replace(node, id="", input=""))
+        node = context.nodes[node.input]
+    if node.id == product.bag.snapshot.plan.root:
+        return path
+    return None
+
+
 def product_reduction_observation(before, after, row_bound):
     roots = _reduction_source(before), _reduction_source(after)
-    if None in roots or before.output_schema != after.output_schema:
+    if (None in roots or before.output_schema != after.output_schema
+            or before.snapshot.tables != after.snapshot.tables
+            or before.snapshot.unordered_result != after.snapshot.unordered_result):
         return None
     try:
         left, right = analyze_validated(before), analyze_validated(after)
         a, b = _product(left, roots[0]), _product(right, roots[1])
         if a is None or b is None or a.kind == b.kind or a.reads != b.reads:
             return None
-        if not same_enclosure(left, right, inputs=((a.bag,), (b.bag,))):
-            return None
         if proven_observation(a.bag.snapshot, b.bag.snapshot, before_evaluation=True, row_bound=row_bound,
                               schemas=(a.bag.schemas, b.bag.schemas)) != "bag":
             return None
-        return "sequence" if left.logical_result_ordered() else "bag"
+        if same_enclosure(left, right, inputs=((a.bag,), (b.bag,))):
+            return "sequence" if left.logical_result_ordered() else "bag"
+
+        # A rewrite can also change the consumers, e.g. push predicates
+        # across a self-join of the shared result. The ordered input proof
+        # above discharges the schedule premise for this one unchanged
+        # site. The algebra must match every use under that single choice.
+        site = _single_reduction(left, a)
+        if site is None or site != _single_reduction(right, b):
+            return None
+        match = joint_reduction_observation(before, after, row_bound)
+        if match is not None and len(match[1]) == 1:
+            return match[0]
+        return None
     except (AnalysisError, SnapshotError, RecursionError):
         return None
