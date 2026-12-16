@@ -2137,6 +2137,78 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "type depth/node budget"):
             NativeArchive(raw)
 
+    @mock.patch("native_adapter.archive._SHARE_TYPES_FROM", 0)
+    def test_member_checks_share_only_identical_bytes_across_files(self):
+        from native_adapter.archive import MemberChecks
+
+        raw = Fixture(nullable=True).raw
+        checks = MemberChecks()
+
+        def encode():
+            return json.dumps(raw, sort_keys=True, separators=(",", ":")).encode()
+
+        def members(archive):
+            return archive.raw["operators"][1]["type"]["item"]["items"]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "native.json"
+            path.write_bytes(encode())
+            first = load_archive(path, share_types=True, checks=checks)
+            members(first)[0]["type"]["flags"] = False
+            with self.assertRaisesRegex(AdapterError, "nonnegative integer"):
+                NativeArchive(first.raw)
+            # A different document reuses the type check but owns every
+            # decoded object. Still validate its own fields and digest.
+            raw["unordered_result"] = True
+            path.write_bytes(encode())
+            second, digest = load_archive(path, share_types=True, checks=checks, with_digest=True)
+            self.assertIsNot(members(first), members(second))
+            self.assertEqual(second.raw, raw)
+            self.assertEqual(digest, hashlib.sha256(encode()).hexdigest())
+            self.assertEqual(second._type_nodes, first._type_nodes)
+            raw["unordered_result"] = 1
+            path.write_bytes(encode())
+            with self.assertRaisesRegex(AdapterError, "expected Boolean"):
+                load_archive(path, share_types=True, checks=checks)
+            del raw["unordered_result"]
+            unchanged = encode()
+            payload = json.dumps(members(second), sort_keys=True, separators=(",", ":")).encode()
+            for bad in (b'"flags":false', b'"flags":0,"flags":0', b'"flags":NaN'):
+                modified = payload.replace(b'"flags":0', bad, 1)
+                self.assertNotEqual(modified, payload)
+                path.write_bytes(unchanged.replace(payload, modified, 1))
+                for _ in range(2):
+                    with self.assertRaises(AdapterError):
+                        load_archive(path, share_types=True, checks=checks)
+
+    @mock.patch("native_adapter.archive._SHARE_TYPES_FROM", 0)
+    def test_cached_types_still_consume_every_node_and_check_enclosing_depth(self):
+        from native_adapter.archive import MemberChecks
+
+        raw = Fixture().raw
+        for node in raw["operators"] + raw["expressions"]:
+            node["type"] = None
+        row = struct_type({str(i): ("Int32", False) for i in range(20)})
+        first, second = raw["operators"][:2]
+        first["type"] = second["type"] = row
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "native.json"
+            checks = MemberChecks()
+
+            def read():
+                path.write_text(json.dumps(raw, sort_keys=True, separators=(",", ":")))
+                return load_archive(path, share_types=True, checks=checks)
+
+            self.assertEqual(read()._type_nodes, 42)
+            self.assertEqual(read()._type_nodes, 42)
+            with mock.patch("native_adapter.archive.MAX_REFERENCES", 41), self.assertRaisesRegex(
+                    AdapterError, "type depth/node budget"):
+                read()
+            for _ in range(64):
+                second["type"] = {"kind": 5, "text": "List", "flags": 0, "item": second["type"]}
+            with self.assertRaisesRegex(AdapterError, "type depth/node budget"):
+                read()
+
     def test_member_array_decoding_matches_json_at_token_boundaries(self):
         from native_adapter.archive import _decode, _decode_readonly
 

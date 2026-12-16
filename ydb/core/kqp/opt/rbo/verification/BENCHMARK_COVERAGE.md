@@ -103,6 +103,22 @@ runs per binary on one CPU at 10¹⁸ rows took a mean of 3.87 seconds
 before and 3.30 after for the rewrite, and 4.62 and 3.79 for the whole
 logical result. These are CPU times including startup.
 
+With [struct validation shared across captures](TRUSTED_CORE.md#reading-repeated-type-annotations),
+the standalone two-row batch of 886 rewrites used 220.30 CPU seconds
+on average, down from 244.60 at `670e1ccf838`. Median elapsed time went
+from 19.90 to 17.59 seconds. Four runs per binary used the same 18 CPUs,
+18 workers, `--search-scalar-witness` and 60-second solver and construction
+limits. The older binary ran first in two pairs and second in two.
+Concurrent work varied. For individual Q17, Q35 and Q66 filter pushdowns
+the mean CPU times went from 1.06, 1.26 and 2.39 seconds to 1.05, 1.25
+and 2.20 seconds. Mean peak resident memory on Q66 rose from 83.6 to
+86.9 MiB. The individual timings include startup on one CPU per query.
+
+Cached and ordinary decoding agreed on all 8,399 distinct native archives
+in the logical and physical replays, including 13,196,294 type visits.
+All 15,188 logical reports and 386 physical captures at three bounds
+matched field for field. All 2,313 verifier and 61 inspector tests passed.
+
 Compared with `024ca5a0aaf`, the [native reader](TRUSTED_CORE.md#reading-repeated-type-annotations)
 and [batch verifier](offline/README.md#quick-batch-check) produced the
 same typed plans and digests for 7,782 distinct archives. All 15,188

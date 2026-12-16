@@ -97,6 +97,22 @@ charges all descendant nodes again for each occurrence. The
 node counts, malformed boundaries and distinctions such as `false`
 versus `0` that Python equality alone would miss.
 
+Between archives in the same comparison or batch group, `MemberChecks`
+identifies an array by its complete JSON bytes. On first use the strict
+decoder checks duplicate keys and invalid constants. A later byte match
+can therefore use the standard decoder to build a fresh list. The cache
+holds only the bytes and a map from depth to node count. A depth enters
+that map only after every member and descendant has passed validation.
+A failed type check supplies no count at that depth.
+
+The decoder associates these counts with local list identities only
+after successfully parsing the containing document with substitutions.
+On fallback it discards all such associations. Each archive still checks
+its own enclosing types, references and total node budget, and each file
+is hashed separately. Revalidating an editable object starts with empty
+counts. The cache stops admitting entries at 1,024 arrays or 2 MiB of
+array bytes. Further arrays still undergo ordinary validation.
+
 The [native adapter](native_adapter/lower.py) can reuse the last lambda
 argument schema when the exact same member array appears again. It
 bypasses reuse for Decimal state carriers and repeated grouping keys.

@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 from offline.corpus import OfflineError, load_corpus, relative_file, via_roles
-from .archive import archive_digest
+from .archive import MemberChecks, archive_digest
 from .cli import check_pair, load_for_verification
 
 
@@ -19,6 +19,7 @@ class PlanCache:
 
     def __init__(self):
         self.plans = OrderedDict()
+        self.checks = MemberChecks()
 
     def load(self, path, *, expected, allow_native_context=False, observation=False,
              window_program=False, explicit_rows=False):
@@ -32,7 +33,7 @@ class PlanCache:
             return self.plans[key]
         plan, digest = load_for_verification(
             path, allow_native_context=allow_native_context, observation=observation,
-            window_program=window_program, explicit_rows=explicit_rows)
+            window_program=window_program, explicit_rows=explicit_rows, checks=self.checks)
         if digest != expected[path]:
             raise OfflineError(f"archive changed during decoding: {path}")
         # Allow room for the original result, adjacent plans and one
