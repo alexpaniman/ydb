@@ -4956,6 +4956,8 @@ def limit_family(
                 relation.columns,
                 (),
                 sequence=relation.sequence,
+                # Even an empty local TopSort feeds a Merge with this order.
+                order=relation.order,
                 null_safe_unique_key=relation.null_safe_unique_key,
                 task_partition_key=relation.task_partition_key,
             ),
