@@ -350,18 +350,21 @@ def concat_limit_diagnostic(before, after, observation, row_bound):
 
 
 def _logical_aggregate_pair(before, after, observation, row_bound, *, stable_avg_union):
+    left, right, ordered = _validated_logical_pair(before, after, observation, row_bound)
+    a, b, order = _aggregate_bags(left, right, stable_avg_union=stable_avg_union)
+    return left.snapshot, a, b, ordered, order
+
+
+def _aggregate_bags(left, right, *, stable_avg_union):
     from .terminal_order import logical_terminal
 
-    left, right, ordered = _validated_logical_pair(before, after, observation, row_bound)
-    before = left.snapshot
-
-    # Equal input bags suffice below a shared terminal order and top K.
-    # Otherwise an ordered anchor requires a sequence proof for the pair.
-    a, b = (logical_terminal(side, stable_avg_union=stable_avg_union) for side in (left, right))
-    terminal = a is not None and b is not None and a.order == b.order and a.limit == b.limit
-    if terminal:
-        left, right = a.bag, b.bag
-    return before, left, right, ordered, a.order if terminal else ()
+    # Equal bags admit the same tie-respecting sequences. Slice each
+    # matched sequence at the same two positions, even within a tie.
+    a, b = (logical_terminal(side, stable_avg_union=stable_avg_union, allow_offset=True)
+            for side in (left, right))
+    if a and b and (a.order, a.start, a.limit) == (b.order, b.start, b.limit):
+        return a.bag, b.bag, a.order
+    return left, right, ()
 
 
 def _projection_report(left, right, ordered, order, row_bound):
@@ -388,35 +391,87 @@ def logical_reduction_projection(before, after, observation, row_bound):
 
 def verify_logical_reduction_schedules(before, after, observation, row_bound):
     """Compare possible logical results under a common domain of joint schedules."""
+    _, left, right, ordered, order = _logical_aggregate_pair(
+        before, after, observation, row_bound, stable_avg_union=True)
+    projection = _projection_report(left, right, ordered, order, row_bound)
+    sites = _matched_reductions(left, right, ordered, order, row_bound)
+    return sites, "sequence" if ordered else "bag", left.snapshot.semantic_mode, projection
+
+
+def _matched_reductions(left, right, ordered, order, row_bound):
     from .double_reductions import match_double_groups
     from .logical_congruence import joint_reduction_observation
 
-    _, left, right, ordered, order = _logical_aggregate_pair(
-        before, after, observation, row_bound, stable_avg_union=True)
-    kind = "sequence" if ordered else "bag"
-    mode = left.snapshot.semantic_mode
-    projection = _projection_report(left, right, ordered, order, row_bound)
     if (order or not ordered) and (groups := match_double_groups(left, right, row_bound)) is not None:
         a, b = (matched.group for matched in groups)
         traits = [{"before": t.output, "after": u.output, "function": t.function, "distinct": t.distinct}
                   for t, u in zip(a.aggregates, b.aggregates, strict=True)]
-        return [{"before": a.id, "after": b.id, "uses": 1, "double_group_traits": traits}], kind, mode, projection
+        return [{"before": a.id, "after": b.id, "uses": 1, "double_group_traits": traits}]
     proof = joint_reduction_observation(left, right, row_bound)
     if proof is not None and (proof[0] == "sequence" or order or not ordered):
-        return proof[1], kind, mode, projection
+        return proof[1]
     # A final, fully visible group can instead expose all its arguments
     # together as one projected relation. This also covers EXISTS rewrites.
-    if mode is not None and (order or not ordered):
+    if left.snapshot.semantic_mode is not None and (order or not ordered):
         sites = []
         for side in (left, right):
             inputs = moment_requirements(side.snapshot, True)
             ids = {i["node"] for i in inputs}
             if len(ids) != 1 or any(i["argument"] not in i["keys"] for i in inputs):
-                return [], kind, mode, projection
+                return []
             sites.append(ids.pop())
         if _same_visible_group_inputs(left, right, row_bound):
-            return [{"before": sites[0], "after": sites[1], "uses": 1}], kind, mode, projection
-    return [], kind, mode, projection
+            return [{"before": sites[0], "after": sites[1], "uses": 1}]
+    return []
+
+
+def reduction_schedule_condition(sites=()):
+    """Keep the premise identical in the standalone and nested reports."""
+    scope = "logical_pair_with_matching_reduction_schedules"
+    if sites and "double_group_traits" in sites[0]:
+        return {
+            "scope": scope, "schedule_condition": "joint_double_reduction_schedules_v1",
+            "assumption": "For each input the plans admit the same nonempty set of joint choices "
+                          "across all groups and traits. Match DISTINCT representatives, ordered "
+                          "reduction trees over contributing values after expanding partial states, "
+                          "operand order, Welford updates and merges, and winners of tied extrema. "
+                          "Preserve correlations between choices and all uses of each result.",
+            "claim": "Equality of possible results under this assumption. Independent runs can differ.",
+        }
+    return {
+        "scope": scope, "schedule_condition": "joint_reduction_schedules_v1",
+        "assumption": "Both plans allow the same joint visits, flushes and merges on matched input tuples. "
+                      "All traits share each visit and use deterministic state transitions. "
+                      "All consumers share a site's result.",
+        "claim": "Equality of possible results. Independent runs can round or overflow differently.",
+    }
+
+
+def explain_logical_reductions(report, before, after, observation, row_bound):
+    """Save independent fields first, even if the optional schedule check times out."""
+    from .reduction_projection import has_reduction
+
+    left, right, ordered = _validated_logical_pair(before, after, observation, row_bound)
+    if not has_reduction((left, right)):
+        return
+    left, right, order = _aggregate_bags(left, right, stable_avg_union=False)
+    if projection := _projection_report(left, right, ordered, order, row_bound):
+        report["schedule_independent_projection"] = projection
+    if "conditional_proof" in report:
+        return
+    # A matched schedule fixes the means used to order a UNION ALL.
+    # The independent projection above cannot assume matching means.
+    if not order and left.snapshot.semantic_mode is not None:
+        left, right, order = _aggregate_bags(left, right, stable_avg_union=True)
+    if sites := _matched_reductions(left, right, ordered, order, row_bound):
+        proof = {
+            **reduction_schedule_condition(sites), "matched_reductions": sites,
+            "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "joint_reduction_congruence",
+            "observation_kind": "sequence" if ordered else "bag",
+        }
+        if left.snapshot.semantic_mode is not None:
+            proof["input_semantic_mode"] = left.snapshot.semantic_mode
+        report["conditional_proof"] = proof
 
 
 def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, group_limit=None, include_deviation=False):

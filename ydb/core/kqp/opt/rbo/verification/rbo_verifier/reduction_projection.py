@@ -237,7 +237,7 @@ def _erase(side: ValidatedPlan, bound: RowBound) -> _Projection | None:
     return _Projection(replace(plan, nodes=tuple(nodes.values())), visible, has_reductions)
 
 
-def _has_reduction(sides):
+def has_reduction(sides):
     return any(_moment(t) or decimal_reduction(t) or t.uses_floating_schedule
                for s in sides for n in s.snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates)
 
@@ -273,7 +273,7 @@ def independent_projection(sides: tuple[ValidatedPlan, ValidatedPlan], bound: Ro
     The caller validates the original output contract, removes a common
     terminal sort and slice, and supplies its visible sort positions.
     """
-    if not _has_reduction(sides):
+    if not has_reduction(sides):
         return None
     from .double_reductions import match_double_groups
     groups = match_double_groups(*sides, bound)
@@ -328,7 +328,7 @@ def leading_key_projection(sides: tuple[ValidatedPlan, ValidatedPlan], bound: Ro
     that prefix contributes the same projected tuple, including where a
     LIMIT or OFFSET cuts a tie. Never retain a payload or skip over a key.
     """
-    if not _has_reduction(sides):
+    if not has_reduction(sides):
         return None
     prefix = common_leading_keys(sides)
     if prefix is None:

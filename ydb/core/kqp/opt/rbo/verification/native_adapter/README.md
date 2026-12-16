@@ -1707,9 +1707,17 @@ printf '%s\n' '[4,2]' '[5,2]' | python3 -m native_adapter check-stddev-group --t
 
 ### Comparing possible rounded results
 
-When the same group can round several ways, an optimizer author can ask
-whether the rewrite preserves the **set of possible results** under the
-same scheduling choices. For the Q17 pair above, run
+When a logical rewrite leaves a rounded aggregate unresolved, look for
+two separate fields in the ordinary `verify` report.
+
+* `schedule_independent_projection` lists columns proved together without
+  any extra scheduling assumption.
+* `conditional_proof` with `proof_method: "joint_reduction_congruence"`
+  compares the **set of possible results** for the full output under the
+  stated `assumption`. It uses the original row bounds. The overall verdict
+  remains `UNKNOWN` and the command still exits with code 2.
+
+To run just the schedule check for the Q17 pair above, use
 
 ```bash
 pair="$corpus/cases/tpcds-q17-r0-s0-push-filters-before-inlining"

@@ -3197,6 +3197,15 @@ typed states and values have deterministic updates, merges and finalization.
 For example, admitting all permutations and all partial trees of each
 input bag satisfies the premise. Physical routing can invalidate it.
 
+The [ordinary logical check](rbo_verifier/cli.py) can attach this argument
+as a nested `conditional_proof` to an `UNKNOWN` result. It checks the
+original pair at the requested bound, separately from any tighter input
+limits. The projection is checked first without the premise. Neither
+argument changes the overall verdict. For a terminal ordered page, the
+[matcher](rbo_verifier/bundle.py) compares the visible order and both
+endpoints of the slice after composing literal limits and offsets. Matching
+sequences then yield matching slices even when a boundary cuts a tie.
+
 [Logical congruence](rbo_verifier/logical_congruence.py) binds every key
 and typed aggregate argument to the **same input tuple**. It compares all
 input factors and predicates before moving any key predicates above the

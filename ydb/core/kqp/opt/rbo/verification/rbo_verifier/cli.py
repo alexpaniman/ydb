@@ -649,18 +649,16 @@ def _optional_output_comparison(options, pair, observation, bound, started):
     return details
 
 
-def _explain_projection(report, inputs, observation, bound):
-    """Keep the original UNKNOWN even if a subset of columns can be proved."""
-    from .bundle import logical_reduction_projection
+def _explain_reductions(report, inputs, observation, bound):
+    """Neither a projection nor a schedule premise decides the original pair."""
+    from .bundle import explain_logical_reductions
 
     if report.get("status") != "UNKNOWN":
         return
     try:
-        projection = logical_reduction_projection(*inputs, observation, bound)
+        explain_logical_reductions(report, *inputs, observation, bound)
     except (ValueError, RecursionError, _ConstructionTimeout, MemoryError):
         return
-    if projection:
-        report["schedule_independent_projection"] = projection
 
 
 def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver, boundaries):
@@ -698,7 +696,7 @@ def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver
     if report is not None:
         report["construction_limit"] = str(error)
         if not boundaries and "restricted_proofs" in report and "conditional_proof" not in report:
-            _explain_projection(report, inputs, observation, bound)
+            _explain_reductions(report, inputs, observation, bound)
     return report
 
 
@@ -1024,7 +1022,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                             if proofs:
                                 example["restricted_proofs"] = proofs
                             if pair_diagnostics and not boundaries and "guard_example" not in example:
-                                _explain_projection(example, inputs, observation_options["observation_snapshot"], bound)
+                                _explain_reductions(example, inputs, observation_options["observation_snapshot"], bound)
                     except (ValueError, SolverError, _ConstructionTimeout, MemoryError):
                         pass
                 if chain_failure is not None:
@@ -1174,7 +1172,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                         verdict["restricted_proofs"] = {"scalar_lookups": proof}
                 else:
                     observation = observation_options["observation_snapshot"]
-                    _explain_projection(verdict, inputs, observation, bound)
+                    _explain_reductions(verdict, inputs, observation, bound)
                     from . import guard_probe, logical_scalar
                     if (guard_probe.applicable(*inputs) and any(logical_scalar.returned_page(s) for s in inputs)
                             and any(site.scalar_guard_side for site in problem.soundness_exclusions)):
