@@ -26,18 +26,18 @@ this directory; use `--check` to check this document without writing it.
 
 ## Current offline results
 
-All 160 frozen queries enter verification. The verifier decides 881 of
-886 rewrites at two rows and 870 at 10¹⁸ rows per table. Both totals
+All 160 frozen queries enter verification. The verifier decides 882 of
+886 rewrites at two rows and 872 at 10¹⁸ rows per table. Both totals
 include the same three counterexamples. These are the
 first unresolved obligations reported by the ordinary logical checks.
 One comparison can require more than one condition.
 
 | Comparison | Rows per table | Integral AVG or deviation | Scalar error | Decimal SUM | Concat | Total unknown |
 |---|---:|---:|---:|---:|---:|---:|
-| Rewrite | 2 | 1 | 4 | 0 | 0 | 5 |
-| Rewrite | 10¹⁸ | 6 | 3 | 5 | 2 | 16 |
-| Whole logical result | 2 | 1 | 3 | 0 | 0 | 4 |
-| Whole logical result | 10¹⁸ | 5 | 2 | 3 | 1 | 11 |
+| Rewrite | 2 | 0 | 4 | 0 | 0 | 4 |
+| Rewrite | 10¹⁸ | 5 | 3 | 4 | 2 | 14 |
+| Whole logical result | 2 | 0 | 3 | 0 | 0 | 3 |
+| Whole logical result | 10¹⁸ | 4 | 2 | 2 | 1 | 9 |
 
 Every unknown in this table also has at least one verified result under
 an additional input restriction. The unrestricted verdict stays unknown.
@@ -48,40 +48,66 @@ it suffices that the day, month and year determine the date key.
 The [timing experiment](#scalar-timing-comparisons) shows why the
 unrestricted question is harder. When the scalar returns multiple
 rows, checking it at the producer or at the consumer can give different
-answers for the same rewrite. Q17 proves with at most one
-`catalog_sales` row per `(cs_bill_customer_sk, cs_item_sk)` pair.
-That limit excludes valid repeat purchases.
+answers for the same rewrite.
 
-Counting by query, all captured stages prove for 156 of the 160
-benchmarks at two rows and 149 at 10¹⁸. The three queries with
-counterexamples also have open stages. Q17 is the only other query
-with an open stage at two rows. These counts describe the individual
-rewrites. The [physical endpoint check](#physical-endpoint-results)
+Counting by query, all captured stages prove for 157 of the 160
+benchmarks at two rows and 151 at 10¹⁸. The only queries with open
+stages at two rows are the three with confirmed counterexamples.
+These counts describe individual rewrites.
+The [physical endpoint check](#physical-endpoint-results)
 compares the Initial and routed Final results directly.
 
-All five Decimal SUM rewrite gaps at 10¹⁸ have [conditional proofs](native_adapter/README.md#bounding-decimal-sums-across-joins)
-that retain the row limit on every table. Q25 limits sales per customer
-and item, Q54 scalar inlining limits store sales per customer, and three Q77
-checks limit the ranges of the two call center keys. Q54 scalar inlining
+All four Decimal SUM rewrite gaps at 10¹⁸ have [conditional proofs](native_adapter/README.md#bounding-decimal-sums-across-joins)
+that retain the row limit on every table. Q54 scalar inlining limits
+store sales per customer. Three Q77 checks limit the ranges of the two
+call center keys. Q54 scalar inlining
 also needs the calendar dependency above. None of these conditions is
 assumed in the table of unrestricted results.
 
 The [filtered product proof](TRUSTED_CORE.md#filtered-products-feeding-logical-aggregates)
-closes filter pushdown in TPC-DS Q7, Q13, Q22, Q26, Q27, Q39 and Q85.
-It preserves visits to the logical averages even when changing the
-order of the same quantities could round differently. At 10¹⁸ the
-verifier proves 378 of 389 whole logical result slots. It follows
-proof chains for Q7, Q13, Q26 and Q85 and compares both Q39 results
-directly. Q22 and Q27 advance to [shared subtree expansion](#ordered-averages-in-tpc-ds-q22).
+closes filter pushdown in TPC-DS Q7, Q13, Q17, Q22, Q25, Q26, Q27,
+Q39 and Q85. Q17 and Q25 allow repeated catalog purchases by the
+same customer for the same item. Both plans feed the same sequence
+of matching rows to the aggregates. No restriction on quantities,
+order counts or monetary totals is required. At two rows the verifier
+proves 386 of 389 whole logical result slots and at 10¹⁸ it proves
+380. It follows proof chains for Q7, Q13, Q17, Q25, Q26 and Q85 and
+compares both Q39 results directly. Q22 and Q27 advance to
+[shared subtree expansion](#ordered-averages-in-tpc-ds-q22).
 The physical checks still need separate reasoning about shuffles.
 
 | Rows per table | Stage proofs | Counterexamples | Inconclusive |
 |---|---:|---:|---:|
-| 2 | 878 | 3 | 5 |
-| 3 | 876 | 3 | 7 |
-| 10 | 874 | 3 | 9 |
-| 1,000,000 | 872 | 3 | 11 |
-| 10¹⁸ | 867 | 3 | 16 |
+| 2 | 879 | 3 | 4 |
+| 3 | 877 | 3 | 6 |
+| 10 | 875 | 3 | 8 |
+| 1,000,000 | 873 | 3 | 10 |
+| 10¹⁸ | 869 | 3 | 14 |
+
+Compared with `ceed1379dff`, the repeated-match proof covers Q17 at
+all five bounds and Q25 at 10¹⁸. The [offline example](native_adapter/README.md#comparing-possible-rounded-results)
+checks Q17 directly. The proof covers all 15 result columns. Matching
+logical outcomes allows two independent executions to round differently.
+The [physical endpoint](#physical-endpoint-results) for Q17 remains
+open even at two rows.
+
+On one CPU the Q17 rewrite took 1.68 seconds at two rows and 1.57
+at 10¹⁸, down from 3.12 and 3.54 on `ceed1379dff`. Q25 at 10¹⁸ took
+1.33 seconds, down from 1.76. Each figure is the mean CPU time of
+two standalone runs in opposite binary orders, including startup.
+
+Z3 compared live sequences for 32 generated joins under four
+combinations of factoring and key compaction. All 14 admitted pairs
+matched in all four settings. Changing the predicate exposed a
+difference in all 64 negative checks. Two more pairs with a possible
+left lookup differed when compaction was enabled. The proof rejected
+both, along with 68 mutations of Q17 and Q25.
+
+Of 15,188 logical reports, 12 gained proofs, including repeated checks
+of the same rewrites. Four smaller Q25 results now reuse the 10¹⁸ proof.
+All other reports matched, including the three counterexamples and
+386 physical plans at three bounds. All 2,262 verifier tests and
+61 inspector tests passed.
 
 Both Q39 results use a self-join of one grouped input. Matching the
 input stream and every use of that group closes both stages at 10,
@@ -3096,7 +3122,7 @@ and three whole logical plans. They overlap the totals above. All 220
 unrestricted checks stayed `UNKNOWN`. Of these, 218 returned a
 `restricted_proofs.scalar_lookups` proof. At 10¹⁸ rows Q54 scalar inlining
 and the whole Q54 plan each needed a calendar dependency together with one
-of three [Decimal restrictions](#current-results).
+of three [Decimal restrictions](#earlier-stage-measurements).
 All 224 alternatives verified when replayed with the standalone command.
 
 For each of the 218 lookup proofs we changed a one-row limit to two,
@@ -3561,8 +3587,8 @@ The v1 audit reproduced all 4,302 current reference records. At two rows,
 the 886 intermediate comparisons gave 878 proofs, five unknowns and the
 three known success-versus-error witnesses for TPC-DS Q6, Q14 result 2
 and Q54. All three witnesses replayed. Of 389 whole logical results,
-385 proved. Q6, Q14 result 2 with spilling, Q17 and Q54 remain unknown
-at the whole-plan boundary.
+385 proved. Q6, Q14 result 2 with spilling, Q17 and Q54 were unknown
+at the whole-plan boundary in that audit.
 
 ### Generated query checks
 
@@ -3711,7 +3737,7 @@ is reachable on those inputs. The report includes all solver answers under
 `error_replays` and identifies the verifier used for replay. This works
 with either baseline and needs no running YDB.
 
-### Current results
+### Earlier stage measurements
 
 The two-row replay on the same 886 captures decided 881 cases. It retained
 all three counterexamples. All 878 proofs used structural methods. Since
@@ -3720,8 +3746,8 @@ TPC-DS Q6, Q14 and Q54, and three membership proofs closed stages in Q58.
 Q58's scalar lookups are demanded inside the IN sets even on empty sales
 tables. The [membership proof](TRUSTED_CORE.md) compares when both plans
 fail and separately checks successful results. The four remaining scalar
-obligations are in Q6, Q14's second result and Q54. Q17 still needs a
-proof that accounts for integral AVG and sample deviation rounding.
+obligations are in Q6, Q14's second result and Q54. The later
+[repeated-match proof](#current-offline-results) closes Q17.
 
 | Per-table bound | Stage proofs | Counterexamples | Inconclusive |
 |---|---:|---:|---:|
@@ -3974,7 +4000,8 @@ python3 -m native_adapter verify "$pair/before.json" "$pair/after.json" \
 For the second group, `verify-moment-inputs` reports which before-plan
 groups must have stable results across reduction orders. This covers
 TPC-DS Q17, Q22, Q27 and Q35.
-At two rows only Q17 needs this check. A `VERIFIED_BOUNDED_CONDITIONAL`
+Q17 now proves directly at all five bounds. The diagnostic below
+isolates the arithmetic. A `VERIFIED_BOUNDED_CONDITIONAL`
 verdict leaves the arithmetic premise to be established separately.
 
 ```bash
@@ -4110,14 +4137,12 @@ It proves the listed columns as a tuple with the original row multiplicities,
 ordering and limits. It uses the original row bound and needs no matching
 schedule premise. The full results remain open.
 
-At 10¹⁸ rows per table this covers 9 of the 16 open rewrites and 6
-of the 11 open whole logical results. Each row below gives the number
+At 10¹⁸ rows per table this covers 7 of the 14 open rewrites and 4
+of the 9 open whole logical results. Each row below gives the number
 of proved positions **per comparison**, including the whole result.
 
 | Query | Rewrites | Proved positions | Remaining outputs |
 |---|---:|---:|---|
-| TPC-DS Q17 | 1 | 6 / 15 | Three averages, deviations and coefficients of variation |
-| TPC-DS Q25 | 1 | 4 / 7 | Three monetary totals |
 | TPC-DS Q27 | 1 | 6 / 7 | First average |
 | TPC-DS Q35 | 2 | 15 / 18 | Three averages |
 | TPC-DS Q77 | 3 | 2 / 5 | Three monetary totals |
@@ -4154,9 +4179,10 @@ the four AVG(DISTINCT c) cases proved completely. Another 24 proved
 every output except the averages. The remaining eight ordered by an
 unstable average, so even the selected groups remained open.
 
-At two rows Q17 has the same six proved positions. Across the five
-rewrite bounds and the two whole-result bounds, 57 reports had a
-projection. The [replay](native_adapter/tests/check_reduction_projections.py)
+Before the repeated-match proof, Q17 had six proved positions at two
+rows. Across the five rewrite bounds and the two whole-result bounds,
+57 reports had a projection.
+The [replay](native_adapter/tests/check_reduction_projections.py)
 selected those positions on the original plans and observation. All
 114 comparisons in both directions proved. Adding any one omitted
 position left all 322 attempts open. Inserting a false filter before
@@ -4182,10 +4208,10 @@ and declined 2,176, agreeing with the reference throughout.
 
 ### Possible results under matching reduction schedules
 
-The ordinary logical command reports a [conditional proof](native_adapter/README.md#comparing-possible-rounded-results)
-at the original bound for Q17's open rewrite and whole logical result at
-two rows. At 10¹⁸ this covers 10 of 16 open rewrites (six with rounding
-and four with Decimal SUM) and 7 of 11 open whole logical results.
+At 10¹⁸ rows the ordinary logical command reports a
+[conditional proof](native_adapter/README.md#comparing-possible-rounded-results)
+under matching schedules for 8 of 14 open rewrites (five with rounding
+and three with Decimal SUM) and 5 of 9 open whole logical results.
 These counts assume matching schedules. The top-level verdict stays
 `UNKNOWN`, even when the report also proves a subset of columns without
 that assumption.
@@ -4625,7 +4651,8 @@ join of the decoded rows confirmed the four store quantities in each
 case. At two rows the previous standalone checks timed out in the solver
 and took 13.92 and 14.00 seconds overall. The new diagnostics took 3.47
 and 2.56 seconds on the same CPU with a 12-second solver budget. These
-are single measurements. The unrestricted Q17 verdicts stay unknown.
+are single measurements. The unrestricted Q17 verdicts were unknown
+in this earlier run.
 
 To reproduce the generated cases, run from the repository root with
 `RBO_Z3` set to the solver path.
@@ -5343,8 +5370,8 @@ also prove with a two-row group cap. The [four-row group](runtime_ut/tpcds_q17_s
 from the Q17 seed violates that cap. Checking the exported seed histograms
 finds stable averages and two sample deviations one binary64 step apart.
 Removing one catalog sale leaves two joined rows and both source checks
-succeed. These diagnostics isolate a numerical obligation. The ordinary
-Q17 comparison remains open.
+succeed. These diagnostics isolate a numerical obligation. The
+[current proof](#current-offline-results) matches visits directly.
 
 The two-row replay also applied all three conditions to the seven open
 scalar comparisons, the three known counterexamples and the other three
@@ -5410,7 +5437,7 @@ when the endpoints themselves differ.
 In v1, six logical slots in five TPC-DS queries were inconclusive at two rows.
 Q6, Q54, Q58 and the second result of Q14 with spilling reach a scalar
 cardinality guard. The first result of that Q14 capture reached the solver
-deadline. Q17 still needs an argument about integral AVG rounding.
+deadline. Q17 reached an integral AVG rounding exclusion in v1.
 
 To replay Q20 through the captured intermediates, extract the companion
 archive and use the same environment as above.

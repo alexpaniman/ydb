@@ -1,9 +1,10 @@
-"""Preserve logical aggregate visits when a filtered product becomes unique lookups.
+"""Preserve logical aggregate visits when a filtered product becomes inner joins.
 
-The leftmost scan drives both trees. Every right input in the keyed tree
-can contribute at most one row per probe. Bag equality including *all*
-driver columns then fixes the result of each driver occurrence, including
-duplicates. This argument does not apply to a physical join or shuffle.
+The leftmost scan and any repeating inputs drive both trees in the
+same order. All other inputs contribute at most one row per probe.
+Bag equality including *all* driving columns fixes the result of each
+combination of occurrences, even with duplicates. This argument does
+not apply to a physical join or shuffle.
 """
 
 from dataclasses import dataclass, replace
@@ -14,7 +15,9 @@ from .ir import (
     snapshot_expressions,
 )
 from .keys import direct_equalities, scan_unique_key
-from .logical_congruence import _scheduled_trait, joint_reduction_observation, proven_observation
+from .logical_congruence import (
+    _scheduled_trait, input_cardinality_bound, joint_reduction_observation, proven_observation,
+)
 from .projection_congruence import same_enclosure
 from .row_lifting import _pure_project
 from .types import INTEGER_TYPES
@@ -24,6 +27,7 @@ from .types import INTEGER_TYPES
 class _Product:
     bag: ValidatedPlan
     reads: tuple[Scan, ...]
+    drivers: tuple[int, ...]
     kind: str
 
 
@@ -47,14 +51,9 @@ def _reduction_source(validated):
     return None
 
 
-def _keeps_driver(context, first, predicate, key):
-    """The delayed cross planner can swap its first two scans.
-
-    It never swaps when the first right scan is directly probeable.
-    Later factors may move within a driver visit, where at most one
-    complete tuple survives. Do not flatten nested ANDs here.
-    """
-    left, right = context.schemas[first.left], context.schemas[first.right]
+def _direct_lookup(context, join, predicate, key):
+    """Match the delayed cross planner's equalities, without flattening nested ANDs."""
+    left, right = context.schemas[join.left], context.schemas[join.right]
     terms = predicate.args if predicate.kind == "and" else (predicate,)
     covered = set()
     for a, b in direct_equalities(terms):
@@ -65,7 +64,7 @@ def _keeps_driver(context, first, predicate, key):
     return key <= covered
 
 
-def _feeds_groups(context, root):
+def _feeds_groups(context, root, row_bound):
     """Keep the input private to reductions, including shared grouping sets.
 
     The compact input can carry different unique-key metadata. A later
@@ -79,13 +78,64 @@ def _feeds_groups(context, root):
             pending.extend(context.parents[node.id])
         elif not isinstance(node, Aggregate) or node.phase != "undefined":
             return False
+        elif any(t.function == "avg" and t.state is not None and t.state.kind == "decimal"
+                 for t in node.aggregates):
+            # Matching visits preserves saturated sums. Decimal division
+            # separately requires a non-wrapping Uint64 contributor count.
+            maximum = input_cardinality_bound(context.snapshot, node.input, row_bound, context.schemas,
+                                              group_columns=node.keys)
+            if maximum is None or maximum >= 1 << 64:
+                return False
     return True
 
 
-def _product(context, root):
+def _driving_reads(context, root, seed, joins):
+    """Return scan positions whose occurrence order determines every live visit."""
+    tables = context.snapshot.table_map()
+    seed_key = scan_unique_key(seed, tables[seed.table])
+    drivers = [0]
+    direct_prefix = True
+    for i, (join, right) in enumerate(joins, 1):
+        table = tables[right.table]
+        sources = {c.source for c in right.columns}
+        if not any(set(k.columns) <= sources for k in table.unique_keys):
+            # Neither kernel can promote this scan to a unique lookup.
+            # Earlier lookups must leave at most one surviving prefix
+            # per visit. Never allow the planner to swap its first pair.
+            if i == 1 or not direct_prefix:
+                return None
+            # A unique left input could reverse traversal. Every propagated
+            # prefix key contains the seed key. The first unkeyed input
+            # then clears uniqueness for all subsequent joins.
+            if (join.kind == "inner" and len(drivers) == 1 and seed_key
+                    and seed_key <= {k.left for k in join.keys}):
+                return None
+            drivers.append(i)
+            continue
+
+        # A single non-null integer key makes the direct-scan and
+        # propagated-key kernels agree about which side is unique.
+        key = scan_unique_key(right, table)
+        schema = context.schemas[right.id]
+        if (len(table.unique_keys) != 1 or not key
+                or any(schema[c].nullable or schema[c].type not in INTEGER_TYPES for c in key)):
+            return None
+        if join.kind == "inner":
+            left = context.schemas[join.left]
+            if not key <= {k.right for k in join.keys if left[k.left].type == schema[k.right].type}:
+                return None
+        elif not _direct_lookup(context, join, context.nodes[root].predicate, key):
+            if i == 1:
+                return None
+            # A trailing factor need not be directly probeable if bag
+            # equality fixes its only survivor after the last driver.
+            direct_prefix = False
+    return tuple(drivers)
+
+
+def _product(context, root, row_bound):
     """Require the same left-major enumeration in the reference and compact kernels."""
     nodes, snapshot = context.nodes, context.snapshot
-    tables = snapshot.table_map()
 
     def unfiltered(key):
         node = nodes[key]
@@ -99,38 +149,28 @@ def _product(context, root):
     kind = node.kind
     if kind == "cross" and (not isinstance(nodes[root], Filter) or nodes[root].input != node.id):
         return None
-    reads = []
+    joins = []
     while isinstance(node, Join):
         right = nodes[node.right] if kind == "cross" else unfiltered(node.right)
         if (node.kind != kind or not isinstance(right, Scan) or right.pushed_limit is not None
                 or right.predicate is not None or node.left == node.right):
             return None
-        # A single non-null integer key makes the direct-scan and
-        # propagated-key kernels agree about which side is unique.
-        table = tables[right.table]
-        key = scan_unique_key(right, table)
-        schema = context.schemas[right.id]
-        if (len(table.unique_keys) != 1 or not key
-                or any(schema[c].nullable or schema[c].type not in INTEGER_TYPES for c in key)):
-            return None
-        if kind == "inner":
-            exact = {k.right for k in node.keys if context.schemas[node.left][k.left].type == schema[k.right].type}
-            if not key <= exact:
-                return None
-            left = unfiltered(node.left)
-        else:
+        joins.append((node, right))
+        if kind == "cross":
             if node.keys or node.predicate != Expr("literal", result_type="Bool", nullable=False, value=True):
                 return None
-            left = nodes[node.left]
-            if isinstance(left, Scan) and not _keeps_driver(context, node, nodes[root].predicate, key):
-                return None
-        reads.append(replace(right, id=""))
-        node = left
+            node = nodes[node.left]
+        else:
+            node = unfiltered(node.left)
     if not isinstance(node, Scan) or node.pushed_limit is not None:
         return None
-    reads.append(replace(node, id=""))
+    joins.reverse()
+    drivers = _driving_reads(context, root, node, joins)
+    if drivers is None:
+        return None
+    reads = (node, *(right for _, right in joins))
     keep = _plan_descendants(nodes, root)
-    if any(len(context.parents[k]) != 1 for k in keep if k != root) or not _feeds_groups(context, root):
+    if any(len(context.parents[k]) != 1 for k in keep if k != root) or not _feeds_groups(context, root, row_bound):
         return None
     # No projections inside the product. In particular retain all driver
     # columns even when the final group observes only a measure.
@@ -142,7 +182,7 @@ def _product(context, root):
     if any(e.kind != "cast_decimal" and not _total_probe_expression(replace(e, args=()), decimal_arithmetic=True)
            for e in snapshot_expressions(bag)):
         return None
-    return _Product(ValidatedPlan(bag), tuple(reversed(reads)), kind)
+    return _Product(ValidatedPlan(bag), tuple(replace(r, id="") for r in reads), drivers, kind)
 
 
 def _single_reduction(context, product):
@@ -176,10 +216,10 @@ def _same_visits(a, b, bound, site=None):
         # A pruned dimension can omit unused payloads. Its key and
         # all predicates still participate in the ordinary bag proof.
         # Never project away a driver column, even an unused one.
-        if (len(a.reads) != len(b.reads) or a.reads[0] != b.reads[0]
-                or any(replace(x, columns=y.columns) != y for x, y in zip(a.reads[1:], b.reads[1:]))):
+        if (len(a.reads) != len(b.reads) or any(a.reads[i] != b.reads[i] for i in a.drivers)
+                or any(replace(x, columns=y.columns) != y for x, y in zip(a.reads, b.reads))):
             return False
-        fields = {c.output for c in a.reads[0].columns}
+        fields = {c.output for i in a.drivers for c in a.reads[i].columns}
         fields.update(site.keys)
         fields.update(t.input for t in site.aggregates)
         output = tuple(sorted(fields))
@@ -199,8 +239,8 @@ def product_reduction_observation(before, after, row_bound):
         return None
     try:
         left, right = analyze_validated(before), analyze_validated(after)
-        a, b = _product(left, roots[0]), _product(right, roots[1])
-        if a is None or b is None or a.kind == b.kind:
+        a, b = _product(left, roots[0], row_bound), _product(right, roots[1], row_bound)
+        if a is None or b is None or a.kind == b.kind or a.drivers != b.drivers:
             return None
         if a.reads == b.reads and same_enclosure(left, right, inputs=((a.bag,), (b.bag,))):
             if not _same_visits(a, b, row_bound):

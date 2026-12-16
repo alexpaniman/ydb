@@ -7,8 +7,9 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
-    Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table, UnionAll, UnionInput, UniqueKey,
+    Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, Expr, Filter,
+    INTEGRAL_DOUBLE_AVERAGE_STATE, Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table,
+    UnionAll, UnionInput, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.product_reduction import product_reduction_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
@@ -35,6 +36,42 @@ def products(*, key=("k",), nullable=False, unique_driver=False):
     group = Aggregate("avg", "rows", (), (mean,), "undefined", False)
     return tuple(Snapshot(tables, Plan((*scans, *body, group), "avg", ("mean",), ()),
                           semantic_mode=BINARY64_SEMANTIC_MODE) for body in ((cross, condition), (lookup,)))
+
+
+def repeated_products(*, probe="k", unique_driver=False):
+    """Multiple orders can match a single lookup. The order number is pruned."""
+    left, right = products(unique_driver=unique_driver)
+    orders = Table("orders", (Column("a", "Int64", False), Column("number", "Int64", False),
+                              Column("amount", "Int64", True)), (UniqueKey(("a", "number"), False),))
+    scan = Scan("orders", "orders", tuple(ScanColumn(c, c) for c in ("a", "amount")), None, None)
+    cross = Join("pairs", "cross", scan.id, "cross", (), boolean(True))
+    match = Expr("eq", (col(probe), col("a")))
+    rows = Filter("rows", "pairs", Expr("and", (left.plan.node_map()["rows"].predicate, match)))
+    lookup = replace(right.plan.node_map()["rows"], id="lookup")
+    join = Join("rows", lookup.id, scan.id, "inner", (JoinKey(probe, "a"),), boolean(True))
+    group = left.plan.node_map()["avg"]
+    group = replace(group, aggregates=(replace(group.aggregates[0], input="amount"),))
+    reads = (*left.plan.nodes[:2], scan)
+    return tuple(replace(left, tables=(*left.tables, orders),
+                         plan=replace(left.plan, nodes=(*reads, *body, group)))
+                 for body in ((left.plan.node_map()["cross"], cross, rows), (lookup, join)))
+
+
+def add_matches(pair, *, unique):
+    """Append a fourth scan to exercise the order of multiple matches."""
+    extra = Table("items", (Column("item", "Int64", False), Column("price", "Int64", True)),
+                  (UniqueKey(("item",), False),) if unique else ())
+    scan = Scan("items", "items", tuple(ScanColumn(c, c) for c in ("item", "price")), None, None)
+    left, right = pair
+    cross = Join("all", "pairs", scan.id, "cross", (), boolean(True))
+    rows = left.plan.node_map()["rows"]
+    match = Expr("eq", (col("k"), col("item")))
+    rows = replace(rows, input=cross.id, predicate=Expr("and", (*rows.predicate.args, match)))
+    first = replace(right.plan.node_map()["rows"], id="matches")
+    join = Join("rows", first.id, scan.id, "inner", (JoinKey("k", "item"),), boolean(True))
+    return tuple(replace(side, tables=(*side.tables, extra),
+                         plan=replace(side.plan, nodes=(*side.plan.nodes[:-2], scan, *body, side.plan.nodes[-1])))
+                 for side, body in ((left, (cross, rows)), (right, (first, join))))
 
 
 def shared_mean(rewrite, *, copy=False):
@@ -72,6 +109,64 @@ class ProductReductionTest(unittest.TestCase):
     def test_missing_or_incomplete_key(self):
         for key in ((), ("k", "w"), ("w",)):
             self.assertRejected(*products(key=key))
+
+    def test_repeat_visits_include_all_order_columns(self):
+        left, right = repeated_products(unique_driver=True)
+        for a, b in ((left, right), (right, left)):
+            proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+            self.assertEqual(proof.proof_method, "logical_product_reduction")
+        self.assertRejected(left, change(right, "rows", keys=(JoinKey("v", "a"),)))
+        self.assertRejected(left, change(right, "rows", predicate=boolean(False)))
+        read = right.plan.node_map()["orders"]
+        self.assertRejected(left, change(right, "orders", columns=(*read.columns, ScanColumn("number", "number"))))
+        mean = right.plan.node_map()["avg"].aggregates[0]
+        self.assertRejected(left, change(right, "avg", aggregates=(replace(mean, input="w"),)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_repeated_matches_keep_their_order(self):
+        # A later unique factor can move before the orders. A second
+        # repeating input must stay after them.
+        base = repeated_products()
+        for pair in (base, repeated_products(unique_driver=True),
+                     add_matches(base, unique=True), add_matches(base, unique=False)):
+            self.assertEqual(product_reduction_observation(*map(ValidatedPlan, pair), 10**18), "bag")
+            for compact in (False, True):
+                for mode in ("baseline", "factored"):
+                    self.assertEqual(self.stream_mismatch(pair, compact, mode), "unsat")
+
+    def test_require_direct_lookups_before_later_repeats(self):
+        left, right = repeated_products()
+        # Turn the middle scan into a lookup but bury its equality.
+        tables = (*left.tables[:2], replace(left.tables[2], unique_keys=(UniqueKey(("a",), False),)))
+        pair = add_matches((replace(left, tables=tables), replace(right, tables=tables)), unique=False)
+        self.assertEqual(product_reduction_observation(*map(ValidatedPlan, pair), 10**18), "bag")
+        first, middle, last = pair[0].plan.node_map()["rows"].predicate.args
+        nested = Expr("and", (first, Expr("and", (middle, boolean(True))), last))
+        self.assertRejected(change(pair[0], "rows", predicate=nested), pair[1])
+
+    def test_decimal_avg_must_bound_the_joined_count(self):
+        def decimal_mean(side):
+            kind = "Decimal(35,2)"
+            t, s, orders = side.tables
+            orders = replace(orders, columns=(*orders.columns[:-1], Column("amount", kind, True)))
+            mean = replace(side.plan.node_map()["avg"].aggregates[0], output_type=kind,
+                           state=AverageStateType(kind, "Uint64", True))
+            return change(replace(side, tables=(t, s, orders), semantic_mode=None), "avg", aggregates=(mean,))
+
+        left, right = map(decimal_mean, repeated_products())
+        # A single lookup row can link every driving row to every order.
+        for a, b in ((left, right), (right, left)):
+            for bound, expected in (((1 << 32) - 1, "bag"), (1 << 32, None)):
+                self.assertEqual(product_reduction_observation(ValidatedPlan(a), ValidatedPlan(b), bound), expected)
+            self.assertIsNone(build_transformation_pair_problem(a, b, 1 << 32, observation_snapshot=a,
+                                                               structural_only=True))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_left_lookup_can_reverse_the_order_of_matches(self):
+        pair = repeated_products(probe="i", unique_driver=True)
+        self.assertRejected(*pair)
+        self.assertEqual(self.stream_mismatch(pair, False, "factored"), "unsat")
+        self.assertEqual(self.stream_mismatch(pair, True, "factored"), "sat")
 
     def test_self_join_of_one_shared_mean(self):
         left, right = shared_mean(False), shared_mean(True)
