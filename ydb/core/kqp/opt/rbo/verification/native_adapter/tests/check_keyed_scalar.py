@@ -16,7 +16,9 @@ from native_adapter.cli import load_for_verification
 from offline.corpus import load_corpus, relative_file, validate_case_artifacts
 from rbo_verifier import verify
 from rbo_verifier.bounds import base_table_resolver
-from rbo_verifier.ir import Aggregate, Expr, NATIVE_UDF_FINGERPRINT_PREFIX, Project, Projection
+from rbo_verifier.ir import (
+    Aggregate, Expr, Limit, NATIVE_UDF_FINGERPRINT_PREFIX, Project, Projection, Sort, SortOrder,
+)
 from tools.generate_rules import INNER, LINKS, OUTER, SCHEMA, examples
 
 
@@ -55,14 +57,22 @@ class Case:
         }
         return passes[self.inner]
 
-    def separates(self, left, right):
+    def separates(self, left, right, page=None):
         # Two distinct stored rows must supply the same matching key and
         # payload. The changed lookup then has exactly one row for that key.
         if len(right) != 2 or right[0]["id"] == right[1]["id"] or not all(map(self.eligible, right)):
             return False
         key = right[0][self.key]
-        return (key is not None and key == right[1][self.key] and right[0]["v"] == right[1]["v"]
-                and any(self.required(row) and row[self.probe] == key for row in left))
+        if key is None or key != right[1][self.key] or right[0]["v"] != right[1]["v"]:
+            return False
+        probes = [row for row in left if self.required(row)]
+        if page is None:
+            return any(row[self.probe] == key for row in probes)
+        if page == "any":
+            return bool(probes) and all(row[self.probe] == key for row in probes)
+        probes.sort(key=lambda row: row["id"], reverse=page == "second")
+        index = 1 if page == "second" else 0
+        return index < len(probes) and probes[index][self.probe] == key
 
 
 def cases(root):
@@ -109,11 +119,30 @@ def with_projection(snapshot, kind):
     return replace(snapshot, plan=replace(plan, nodes=nodes, output=(*plan.output, extra.output)))
 
 
+def with_page(snapshot, page):
+    """Slice the returned lookup without using the checked value as a sort key."""
+    plan = snapshot.plan
+    one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+    if page == "any":
+        suffix = (Limit("page", plan.root, one, None, "undefined"),)
+    else:
+        if plan.output[0] != "result[0]:id":
+            raise ValueError("expected the probe id in the first position")
+        first = page == "first"
+        order = (SortOrder(plan.output[0], first, first),)
+        sort = Sort("sorted", plan.root, order, one if first else None, "undefined")
+        suffix = (sort,) if first else (sort, Limit("page", sort.id, one, one, "undefined"))
+    return replace(snapshot, unordered_result=page == "any",
+                   plan=replace(plan, nodes=(*plan.nodes, *suffix), root=suffix[-1].id))
+
+
 def check(inputs):
-    path, case, solver, projection = inputs
+    path, case, solver, projection, page = inputs
     original, _ = load_for_verification(path, allow_native_context=True)
     if projection != "original":
         original = with_projection(original, projection)
+    if page:
+        original = with_page(original, page)
     plan = original.plan
     group, = (n for n in plan.nodes if isinstance(n, Aggregate))
     count, minimum = group.aggregates
@@ -138,7 +167,7 @@ def check(inputs):
                 # The solver leaves the direction open during universal
                 # replay. The SQL reference checks that direction below.
                 confirmed = result.to_json().get("witness_method") == "function_independent"
-            if not confirmed or not case.separates(left, right):
+            if not confirmed or not case.separates(left, right, page):
                 raise AssertionError((path, case, explicit, result.to_json()))
     return case.expected()
 
@@ -149,8 +178,11 @@ if __name__ == "__main__":
     parser.add_argument("--solver", required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--projection", choices=("original", "opaque", "suffix"), default="original")
+    parser.add_argument("--page", choices=("first", "second", "any"),
+                        help="slice the 64 returned scalars by ascending ID, descending ID with OFFSET 1, or no order")
     args = parser.parse_args()
     with ProcessPoolExecutor(args.workers) as pool:
-        inputs = ((path, case, args.solver, args.projection) for path, case in cases(args.corpus))
+        inputs = ((path, case, args.solver, args.projection, args.page)
+                  for path, case in cases(args.corpus) if not args.page or case.returned)
         results = Counter(pool.map(check, inputs))
     print(f"{results.total()} pairs checked both ways, {dict(results)}")

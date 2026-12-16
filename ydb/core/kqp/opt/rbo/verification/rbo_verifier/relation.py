@@ -5009,6 +5009,47 @@ def _ensure_at_most_one(source: RelationFamily) -> RelationFamily:
     )
 
 
+def slice_can_avoid(relation: Relation, order: tuple[SortOrder, ...], start: int, count: int,
+                    marked: Callable[[Row], smt.Term]) -> smt.Term:
+    """Could a page omit every marked row, allowing all permutations within ties?
+
+    An equal-key group occupies [lo, hi). All its marked rows have to fit
+    before the page or after it. Groups can be permuted independently.
+    Ignoring an unknown or expensive order merges all rows into one group
+    and only enlarges the set of possible escapes.
+    """
+    rows = [r for r in relation.rows if r.present != smt.FALSE]
+    if start >= len(rows) or not count:
+        return smt.TRUE
+
+    def size(flags):
+        return smt.add(*(smt.ite(flag, smt.ONE, smt.ZERO) for flag in flags))
+
+    failures = [smt.and_(r.present, marked(r)) for r in rows]
+    skip, stop = smt.int_value(start), smt.int_value(start + count)
+    if not order or len(rows) ** 2 > MAX_RELATION_ROW_PAIRS:
+        # Either all marked rows can be skipped, or the page can be
+        # filled with other rows while keeping marked rows outside it.
+        safe = size(smt.and_(r.present, smt.not_(f)) for r, f in zip(rows, failures))
+        return smt.or_(smt.not_(smt.lt(skip, size(failures))), smt.not_(smt.lt(safe, smt.int_value(count))))
+
+    def excess(a, b):
+        return smt.ite(smt.lt(b, a), smt.sub(a, b), smt.ZERO)
+
+    forced = []
+    for row, fails in zip(rows, failures):
+        if fails == smt.FALSE:
+            continue
+        earlier = [_row_less(other, row, order) for other in rows]
+        later = [_row_less(row, other, order) for other in rows]
+        lo = size(smt.and_(r.present, p) for r, p in zip(rows, earlier))
+        hi = size(smt.and_(r.present, smt.not_(p)) for r, p in zip(rows, later))
+        bad = size(smt.and_(f, smt.not_(a), smt.not_(b)) for f, a, b in zip(failures, earlier, later))
+        outside = smt.add(excess(skip, lo), excess(hi, stop))
+        forced.append(smt.and_(fails, smt.lt(outside, bad)))
+    return smt.not_(smt.or_(*forced))
+
+
 def ordered_slice_bag(source: RelationFamily, order: tuple[SortOrder, ...],
                       start: int, stop: int | None) -> RelationFamily:
     """Select by predecessor count when tied rows are observationally identical.

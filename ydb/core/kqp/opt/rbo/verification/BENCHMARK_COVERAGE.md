@@ -3039,6 +3039,32 @@ give the same counts as the table above in ordinary and explicit mode.
 Each witness passes the independent SQL predicate check. These are
 deliberate edits to the same 128 inputs, outside the frozen results.
 
+For the 64 queries returning a scalar, repeat the duplicate elimination
+test with a result limit. The script checks the selected probe ID in
+each decoded witness. An unordered limit must fail for every eligible
+choice of probe.
+
+```bash
+for page in first second any; do
+  python3 -m native_adapter.tests.check_keyed_scalar "$corpus" --solver "$solver" \
+    --workers 12 --page "$page"
+done
+```
+
+| Page | Proved | Error removed by the mutation | Unknown |
+|---|---:|---:|---:|
+| First by ascending ID | 16 | 44 | 4 |
+| Second by descending ID | 16 | 44 | 4 |
+| Any one row | 16 | 44 | 4 |
+
+At `8dd1cbbd386` the same pages gave 16 proofs and 48 unknowns each.
+Both ordinary and explicit two-row checks now reproduce the table,
+including with `--projection opaque` and `--projection suffix`.
+The four remaining cases filter for NULL on the probe key before
+an ordinary equality lookup. An unused group can still fail at its
+producer. The [page analysis](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+keeps that uncertainty in the verdict.
+
 ### Scalar subqueries under outer limits
 
 The separate 102-query suite varies the correlation key, NULL tests,
