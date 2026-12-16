@@ -7,9 +7,9 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, Expr, Filter,
-    INTEGRAL_DOUBLE_AVERAGE_STATE, Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table,
-    UnionAll, UnionInput, UniqueKey,
+    Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter,
+    INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection, ScalarSubplan,
+    Scan, ScanColumn, Snapshot, SubplanOutput, Table, UnionAll, UnionInput, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.product_reduction import product_reduction_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
@@ -74,6 +74,34 @@ def add_matches(pair, *, unique):
                  for side, body in ((left, (cross, rows)), (right, (first, join))))
 
 
+def member_products(kind, *, negate=False):
+    """Filter the joined rows by a nullable membership or correlated test."""
+    left, right = products()
+    table = Table("values", (Column("x", "Int64", True),), ())
+    scan = Scan("values", "values", (ScanColumn("x", "x"),), None, None)
+    value = SubplanOutput("x", "Int64", True)
+    test = col("hit")
+    if kind == "exists":
+        predicate = Expr("eq", (col("i"), col("x")))
+        sub = ExistsSubplan("hit", scan.id, predicate, ("i",), ("rows",))
+    elif kind == "in":
+        sub = InSubplan("hit", scan.id, SubplanOutput("i", "Int64", True), value, ("rows",), True)
+    elif kind == "scalar":
+        sub = ScalarSubplan("hit", scan.id, value, ("rows",))
+        test = Expr("eq", (test, col("i")))
+    else:
+        raise ValueError(kind)
+    if negate:
+        test = Expr("not", (test,))
+    a = left.plan.node_map()["rows"]
+    left = change(left, "rows", predicate=Expr("and", (a.predicate, test)))
+    right = change(right, "rows", id="lookup")
+    rows = Filter("rows", "lookup", test)
+    return tuple(replace(side, tables=(*side.tables, table),
+                         plan=replace(side.plan, nodes=(*side.plan.nodes, scan, *extra), subplans=(sub,)))
+                 for side, extra in ((left, ()), (right, (rows,))))
+
+
 def shared_mean(rewrite, *, copy=False):
     """Push filter equalities below and above the same grouped AVG."""
     snapshot = products()[rewrite]
@@ -109,6 +137,43 @@ class ProductReductionTest(unittest.TestCase):
     def test_missing_or_incomplete_key(self):
         for key in ((), ("k", "w"), ("w",)):
             self.assertRejected(*products(key=key))
+
+    def test_membership_filters_keep_their_complete_inputs(self):
+        for kind in ("exists", "in"):
+            for negate in (False, True):
+                left, right = member_products(kind, negate=negate)
+                for a, b in ((left, right), (right, left)):
+                    proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+                    self.assertEqual(proof.proof_method, "logical_product_reduction")
+                self.assertRejected(left, change(right, "values", predicate=boolean(False)))
+        # A scalar check can fail on a rejected pair. LIMIT can change
+        # which inner value is visible to an IN predicate.
+        self.assertRejected(*member_products("scalar"))
+
+        def limited(side):
+            one = Expr("literal", value=1, result_type="Uint64", nullable=False)
+            take = Limit("take", "values", one, None, "undefined")
+            sub, = side.plan.subplans
+            return replace(side, plan=replace(side.plan, nodes=(*side.plan.nodes, take),
+                                              subplans=(replace(sub, root=take.id),)))
+
+        self.assertRejected(*map(limited, member_products("in")))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_membership_and_nullable_negation_against_explicit_rows(self):
+        for kind in ("exists", "in"):
+            for negate in (False, True):
+                pair = member_products(kind, negate=negate)
+                for compact in (False, True):
+                    self.assertEqual(self.stream_mismatch(pair, compact, "baseline"), "unsat")
+        # A NULL inner value can suppress a row under NOT IN while
+        # NOT EXISTS still retains it. Make the actual AVG observe it.
+        left, right = member_products("in", negate=True)
+        _, wrong = member_products("exists", negate=True)
+        self.assertRejected(left, wrong)
+        for other, expected in ((right, "VERIFIED_BOUNDED"), (wrong, "COUNTEREXAMPLE")):
+            problem = build_logical_kernel_problem_for_tests(left, other, 1, 10000)
+            self.assertEqual(solve(problem, SOLVER, 1, 10000).status, expected)
 
     def test_repeat_visits_include_all_order_columns(self):
         left, right = repeated_products(unique_driver=True)

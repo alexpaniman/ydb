@@ -1806,10 +1806,13 @@ to inner joins. In TPC-DS Q7 the sales scan drives both plans.
 Each sale can survive at most once, even if several sales have identical
 values. The verifier [checks the surviving rows and their order](../TRUSTED_CORE.md#filtered-products-feeding-logical-aggregates)
 before matching the inputs of the averages. No stable rounding assumption
-is needed. To check the captured rewrite directly, run
+is needed. The same proof covers TPC-DS Q35 with three correlated
+EXISTS tests. Each customer must have a qualifying store sale and
+either a web or a catalog sale. The verifier compares all three tests
+on the joined customer rows. To check either captured rewrite, run
 
 ```bash
-pair="$corpus/cases/tpcds-q7-r0-s0-push-filters-before-inlining"
+pair="$corpus/cases/tpcds-q35-r0-s0-push-filters-before-inlining"  # or q7
 python3 -m native_adapter verify "$pair/before.json" "$pair/after.json" \
   --observation "$pair/observation.json" --rows 1000000000000000000 --solver "$solver"
 ```

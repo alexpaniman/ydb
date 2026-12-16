@@ -3366,6 +3366,17 @@ Thus both trees enumerate surviving visits in the same order. The
 [tests](ut/test_product_reduction.py) compare live sequences with Z3
 and exhibit opposite orders after a seed swap or left lookup.
 
+**Membership.** An IN or EXISTS test can keep or reject a visit.
+Require a closed, deterministic inner bag with no choice of rows or
+observable failure. Its nodes must be private to the membership tests,
+and each use must be a filter inside the product. A lifted comparison
+can refer to the current outer tuple. Comparing the complete filtered
+bags includes the inner plans, correlations and SQL NULL behavior.
+For example, a NULL inner value can suppress a row under NOT IN
+that NOT EXISTS would retain. A failing scalar call would also make
+the number of evaluations observable. The proof declines scalar calls,
+parameterized bodies and inner limits.
+
 Decimal AVG requires a separate count check on each group. Even with
 the same visits, two scans of 2³² rows can supply 2⁶⁴ contributions.
 Reject the proof unless each joined group fits the Uint64 counter.
