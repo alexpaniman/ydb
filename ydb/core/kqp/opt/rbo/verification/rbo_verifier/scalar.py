@@ -13,6 +13,7 @@ from .types import (
     ASCII_CASE,
     TOTAL_TEXT_PREDICATES,
     BIT_OPERATIONS,
+    EXTENDED_TIME,
     FROM_UNITS,
     TEMPORAL_LAYOUTS,
     TEMPORAL_UNARY,
@@ -20,6 +21,8 @@ from .types import (
     UNIT_MICROS,
     UTC_FORMAT_BYTES,
     UTC_START,
+    microsecond_type,
+    narrows_time,
     temporal_int_fits,
     MAX_FORMATTED_INTEGER_BYTES,
     SCALAR_EXTREMA,
@@ -402,15 +405,16 @@ class Encoder:
             operand_is_null = smt.or_(left.is_null, right.is_null)
             if expression.result_type in MICROS_PER_UNIT:
                 # MiniKQL computes in microseconds, checks the scaled result,
-                # then truncates to the declared unit. Negative dates fail
-                # before truncation even if they are less than one day early.
+                # then truncates to the declared unit. A wrapped instant
+                # cannot reenter the domain even at the Interval64 limits.
                 output_type = expression.result_type
                 lhs = smt.mul(left.value, smt.int_value(MICROS_PER_UNIT[left.type]))
                 rhs = smt.mul(right.value, smt.int_value(MICROS_PER_UNIT[right.type]))
                 micros = smt.add(lhs, rhs) if expression.kind == "add" else smt.sub(lhs, rhs)
-                scaled_domain = "Interval" if output_type == "Interval" else "Timestamp"
+                scaled_domain = microsecond_type(output_type)
                 is_null = smt.or_(operand_is_null, smt.not_(date_domain(micros, scaled_domain)))
-                return Value(output_type, is_null, smt.div(micros, MICROS_PER_UNIT[output_type]))
+                divide = temporal.truncate if output_type in EXTENDED_TIME else smt.div
+                return Value(output_type, is_null, divide(micros, MICROS_PER_UNIT[output_type]))
             if expression.result_type == DOUBLE:
                 if self.binary64 is None:
                     raise smt.SmtError("floating arithmetic requires explicit binary64 semantic mode")
@@ -597,6 +601,12 @@ class Encoder:
                 missing = smt.or_(argument.is_null, smt.not_(date_domain(value, result)))
                 return Value(result, missing, smt.ite(missing, smt.ZERO, value))
             value = temporal.convert(expression.kind, argument.type, argument.value)
+            if narrows_time(argument.type, expression.result_type):
+                # Check the input instant before truncation. For example
+                # Timestamp64(-1) cannot become the first ordinary Date.
+                scaled = smt.mul(argument.value, smt.int_value(MICROS_PER_UNIT[argument.type]))
+                valid = date_domain(scaled, microsecond_type(expression.result_type))
+                return Value(expression.result_type, smt.or_(argument.is_null, smt.not_(valid)), value)
             return Value(expression.result_type, argument.is_null, value)
 
         if expression.kind == "wrap_integral":

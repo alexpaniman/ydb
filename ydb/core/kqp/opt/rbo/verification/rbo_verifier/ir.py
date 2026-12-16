@@ -27,6 +27,7 @@ from .types import (
     TEMPORAL_UNARY,
     TZ_TIMESTAMP,
     UTC_START,
+    narrows_time,
     temporal_int_fits,
     temporal_result,
     DOUBLE,
@@ -2672,7 +2673,8 @@ def _infer_expr(
             result = "String" if argument.name == "Utf8" else None
         else:
             result = temporal_result(expr.kind, argument.name)
-        nullable = argument.nullable or expr.kind in FROM_UNITS or expr.kind in UTC_START
+        nullable = (argument.nullable or expr.kind in FROM_UNITS or expr.kind in UTC_START
+                    or narrows_time(argument.name, result))
         if result is None or expr.result_type != result or expr.nullable != nullable:
             _fail(path, f"invalid {expr.kind} input, result or nullability")
         return ValueType(result, nullable)

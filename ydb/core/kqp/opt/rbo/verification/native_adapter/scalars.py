@@ -13,7 +13,7 @@ from rbo_verifier.types import (
     ASCII_PREDICATES,
     DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, bit_result, equality_comparison_compatible, integer_bounds,
     integer_arithmetic_type, is_ascii_needle, is_decimal_type, ordering_comparison_compatible, supports_scalar_extrema,
-    TEMPORAL_LAYOUTS, UTC_TYPES, supports_stable_pickle, temporal_arithmetic,
+    INTERVALS, TEMPORAL_LAYOUTS, UTC_TYPES, narrows_time, supports_stable_pickle, temporal_arithmetic, temporal_peers,
 )
 
 from .archive import AdapterError, require
@@ -53,6 +53,11 @@ def _comparison(name, args):
     null_safe = name in NULL_SAFE_EQUALITY
     compatible = equality_comparison_compatible if equality else ordering_comparison_compatible
     require(len(args) == 2, "comparison needs two operands")
+    if args[0].type != args[1].type and temporal_peers(args[0].type, args[1].type):
+        # Compare exact signed microseconds. The core deliberately rejects
+        # raw comparisons between different temporal slots.
+        common = "Interval64" if args[0].type in INTERVALS else "Timestamp64"
+        args = [numeric_cast("SafeCast", arg, (common, arg.nullable)) for arg in args]
     if any(arg.type == "Float" for arg in args):
         require(not null_safe and all(arg.type in ("Float", "Double") for arg in args),
                 "expected floating operands for a Float comparison")
@@ -341,6 +346,24 @@ def _single_precision(operation, args):
     return Scalar(value.expression, "Float", value.nullable)
 
 
+def _literal_shift(operation, args, result_type):
+    """Fold a constant duration in whole result units, with no rounding."""
+    if args[1].type not in INTERVALS:
+        return None
+    value, interval = (arg.guaranteed_value or arg.expression for arg in args)
+    if value["kind"] != "literal" or interval["kind"] != "literal":
+        return None
+    offset, remainder = divmod(interval["value"], MICROS_PER_UNIT[result_type])
+    if remainder:
+        return None
+    shifted = value["value"] + (offset if operation == "add" else -offset)
+    low, high = DATE_TIME_BOUNDS[result_type]
+    if not low <= shifted < high:
+        return Scalar({"kind": "null", "type": result_type}, result_type, True)
+    result = Scalar({"kind": "literal", "type": result_type, "value": shifted}, result_type, False)
+    return _just("Just", [result])
+
+
 def _arithmetic(name, args):
     require(len(args) == 2, "arithmetic needs two operands")
     operation = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem",
@@ -358,16 +381,8 @@ def _arithmetic(name, args):
     if temporal is not None:
         result_type, can_overflow = temporal
         nullable = can_overflow or any(arg.nullable for arg in args)
-        if (args[0].type, args[1].type) == ("Date", "Interval"):
-            day, interval = (arg.guaranteed_value or arg.expression for arg in args)
-            if day["kind"] == interval["kind"] == "literal" and interval["value"] % MICROS_PER_UNIT["Date"] == 0:
-                offset = interval["value"] // MICROS_PER_UNIT["Date"]
-                value = day["value"] + (offset if operation == "add" else -offset)
-                low, high = DATE_TIME_BOUNDS["Date"]
-                if low <= value < high:
-                    result = Scalar({"kind": "literal", "type": "Date", "value": value}, "Date", False)
-                    return _just("Just", [result])
-                return Scalar({"kind": "null", "type": "Date"}, "Date", True)
+        if (shifted := _literal_shift(operation, args, result_type)) is not None:
+            return shifted
         return Scalar({"kind": operation, "type": result_type, "nullable": nullable,
                        "left": args[0].expression, "right": args[1].expression}, result_type, nullable)
     if name in {"DecimalMul", "DecimalDiv", "DecimalMod"}:
@@ -459,11 +474,18 @@ def numeric_cast(callable_name, source, target):
         result = Scalar({"kind": "utf8_bytes", "arg": source.expression, "type": name,
                          "nullable": source.nullable}, name, source.nullable)
         return _just("Just", [result]) if nullable and not result.nullable else result
-    if source.type in UTC_TYPES and name in UTC_TYPES:
-        require(callable_name == "SafeCast" or callable_name == "Convert" and name == "Timestamp",
+    if temporal_peers(source.type, name):
+        require(callable_name == "SafeCast" or callable_name == "Convert" and source.type in UTC_TYPES and name == "Timestamp",
                 "unsupported temporal conversion")
+        optional = source.nullable or narrows_time(source.type, name)
+        require(nullable or not optional, "temporal conversion requires optional output")
+        if source.guaranteed_value is not None and not narrows_time(source.type, name):
+            # Keep Just outside an exact conversion. Direct storage
+            # comparisons can omit Just on a present constant.
+            value = _unwrap("Unwrap", [source])
+            return _just("Just", [numeric_cast(callable_name, value, (name, False))])
         result = Scalar({"kind": "to_" + name.lower(), "arg": source.expression, "type": name,
-                         "nullable": source.nullable}, name, source.nullable)
+                         "nullable": optional}, name, optional)
         return _just("Just", [result]) if nullable and not result.nullable else result
     if callable_name in {"SafeCast", "ToString"} and source.type in UTC_TYPES and name == "String":
         require(nullable == source.nullable, "UTC formatting must preserve nullability")
@@ -480,17 +502,21 @@ def numeric_cast(callable_name, source, target):
                        "type": name, "nullable": nullable}, *target)
     if callable_name == "SafeCast" and source.type in {"String", "Utf8"} and nullable and source.expression["kind"] == "literal":
         text = source.expression["value"]
-        if name == "Date":
+        if name in ("Datetime", "Datetime64") and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+            # ParseDatetime and ParseDatetime64 require a time component.
+            return Scalar({"kind": "null", "type": name}, *target)
+        day_fields = re.fullmatch(r"([0-9]{1,4})-([0-9]{1,2})-([0-9]{1,2})", text)
+        if name == "Date" or (name == "Date32" and day_fields):
             # MiniKQL ParseDate uses ParseNumber with a maximum field width.
             # Both hyphens and the end of the last numeric field are required.
-            match = re.fullmatch(r"([0-9]{1,4})-([0-9]{1,2})-([0-9]{1,2})", text)
-            days = -1
-            if match:
+            days = None
+            if day_fields:
                 try:
-                    days = (date(*(int(part) for part in match.groups())) - date(1970, 1, 1)).days
+                    days = (date(*(int(part) for part in day_fields.groups())) - date(1970, 1, 1)).days
                 except ValueError:
                     pass
-            if not 0 <= days < DATE_TIME_BOUNDS[name][1]:
+            low, high = DATE_TIME_BOUNDS[name]
+            if days is None or not low <= days < high:
                 return Scalar({"kind": "null", "type": name}, *target)
             return _just("Just", [Scalar({"kind": "literal", "type": name, "value": days}, name, False)])
         if is_decimal_type(name):

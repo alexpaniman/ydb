@@ -569,6 +569,49 @@ def olap_predicates(source, suite):
                f"SELECT `timestamp` FROM `/Root/olapStore/olapTable` WHERE {predicate} ORDER BY `timestamp`;")
 
 
+def mixed_datetime_predicates():
+    instants = {"dt": "Date", "dt32": "Date32", "dtm": "Datetime", "dtm64": "Datetime64",
+                "ts": "Timestamp", "ts64": "Timestamp64"}
+    intervals = ("inter64", "CAST(inter64 AS Interval)")
+    for column in instants:
+        for other, target in instants.items():
+            if column != other:
+                yield f"CAST({column} AS {target}) = {other}"
+            yield f"{column} > {other}"
+            yield f"inter64 < {column} - {other}"
+        for interval in intervals:
+            yield f"{column} <= {column} + {interval}"
+            yield f"{column} <= {interval} + {column}"
+            yield f"{column} <= {column} - {interval}"
+    for left in intervals:
+        for right in intervals:
+            for op in ("+", "-"):
+                yield f"inter64 = {left} {op} {right}"
+
+
+def olap_datetime(source, suite):
+    """Keep the original numbers, including three predicates repeated in the block group."""
+    block = section(source, "Y_UNIT_TEST(PredicatePushdown_Datetime_QS)", "Y_UNIT_TEST(")
+    schema = re.sub(r"(?m)^\s*--.*$", "", literals(block)[0])
+    predicates = []
+    for name, count in (("testData", 28), ("testDataBlocks", 36)):
+        data = section(block, name + " = {", "};")
+        group = literals(re.sub(r"(?m)^\s*//.*$", "", data))
+        if len(group) != count:
+            raise ValueError(f"unexpected PredicatePushdown_Datetime_QS {name} fixture")
+        predicates.extend(group)
+    prefix, = literals(section(block, "auto queryPrefix =", "for (const auto& predicate"))
+    if suite.endswith("-generated"):
+        predicates = mixed_datetime_predicates()
+    push = "false" if suite.endswith("-off") else "true"
+    queries = []
+    for predicate in predicates:
+        if suite.endswith("-not"):
+            predicate = f"NOT ({predicate})"
+        queries.append(f"PRAGMA Kikimr.OptEnableOlapPushdown = '{push}';\n{' '.join(prefix.split())} {predicate};")
+    return schema, queries
+
+
 def regexp_examples():
     patterns = (".*foo.*", "foo.ar", "nomatch", "foo", "^foo$", "^.$", "foo..ar", ".*", "a.*b",
                 "a$", "foo.+ar", "foox?ar", "[a-z]", "f[Oo]o", "[^a]", r"foo\.foo", "é")
@@ -842,8 +885,8 @@ def prepare(directory, suite="subqueries"):
     queries.mkdir(parents=True, exist_ok=False)
     manifest = {}
 
-    def add(family, path, texts):
-        for i, sql in enumerate(dict.fromkeys(texts), 1):
+    def add(family, path, texts, *, keep_repeats=False):
+        for i, sql in enumerate(texts if keep_repeats else dict.fromkeys(texts), 1):
             name = f"{family}-{i:02}.sql"
             data = (sql + "\n").encode()
             (queries / name).write_bytes(data)
@@ -903,6 +946,15 @@ def prepare(directory, suite="subqueries"):
             "    PRIMARY KEY (`timestamp`)",
             ") PARTITION BY HASH(`timestamp`) WITH (STORE = COLUMN);",
         ])
+
+    if suite in ("olap-datetime", "olap-datetime-off", "olap-datetime-not", "olap-datetime-generated"):
+        path = RBO / "olap/kqp_rbo_olap_ut.cpp"
+        schema, queries_sql = olap_datetime(path.read_text(), suite)
+        if suite.endswith("-generated"):
+            add("GeneratedDatetime", None, queries_sql)
+        else:
+            add("PredicatePushdown_Datetime_QS", path, queries_sql, keep_repeats=True)
+        return finish([schema])
 
     if suite == "regexp":
         path = RBO / "olap/kqp_rbo_olap_ut.cpp"
@@ -1289,6 +1341,7 @@ if __name__ == "__main__":
                                             "unary", "bitwise", "extrema", "integer-text", "some", "double-casts",
                                             "temporal", "temporal-periods", "unicode", "ilike", "ilike-indexed", "regexp",
                                             "olap-predicates", "olap-predicates-off", "olap-predicates-not",
+                                            "olap-datetime", "olap-datetime-off", "olap-datetime-not", "olap-datetime-generated",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()

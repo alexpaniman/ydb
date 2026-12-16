@@ -4,7 +4,9 @@ List operations follow kqp_olap_compiler.cpp. KqpOlapApply instead carries
 a YQL lambda. Both paths check types before admitting a predicate.
 """
 
-from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, TOTAL_TEXT_PREDICATES
+from rbo_verifier.types import (
+    DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, TEMPORAL_CASTS, TOTAL_TEXT_PREDICATES, temporal_peers,
+)
 
 from .archive import require, unhex
 from .contracts import ASCII_STRING_PREDICATES
@@ -23,7 +25,7 @@ _LITERAL_TYPES = _TYPES | _FLOATS
 _COMPARISONS = {"eq": "==", "neq": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
 _TEXT = {"string_contains": "StringContains", "starts_with": "StartsWith", "ends_with": "EndsWith"}
 _UNARY = {"minus": "Minus", "abs": "Abs", "just": "Just", "size": "Size"}
-_INTEGRAL = {"add", "sub", "mul", "div", "rem", "integer_abs", "cast_integral", "widen_integral", "wrap_integral"}
+_ARITHMETIC = {"add", "sub", "mul", "div", "rem", "integer_abs", "cast_integral", "widen_integral", "wrap_integral"}
 
 
 def _call(name, *args):
@@ -35,7 +37,7 @@ def _binary(name, left, right):
     if name in _COMPARISONS:
         # The YQL kernels compare String and Utf8 by bytes. Integer
         # comparisons here require both operands to have the same sign.
-        require(len(types) == 1 or types <= STRING_TYPES or types <= _FLOATS or
+        require(len(types) == 1 or types <= STRING_TYPES or types <= _FLOATS or temporal_peers(left.type, right.type) or
                 (types <= INTEGER_TYPES and left.type.startswith("Uint") == right.type.startswith("Uint")),
                 "unsupported OLAP comparison types")
         return _call(_COMPARISONS[name], left, right)
@@ -48,6 +50,8 @@ def _binary(name, left, right):
         return _call("Coalesce", left, right)
     integral = len(types) == 1 and types <= INTEGER_TYPES
     floating = types <= INTEGER_TYPES | _FLOATS and not types.isdisjoint(_FLOATS)
+    if name in {"+", "-"} and types <= DATE_TIME_BOUNDS.keys():
+        return _call(name, left, right)  # The scalar handler checks the temporal overload.
     require(name in {"+", "-", "*", "/", "%"} and (integral or floating), "unsupported OLAP binary predicate")
     return _call(name, left, right)
 
@@ -60,11 +64,12 @@ def _total(expr):
     if kind == "text_call":
         return expr["name"] in ("Size", "StartsWith", "EndsWith", "StringContains", *TOTAL_TEXT_PREDICATES) and all(
             _total(a) for a in expr["args"])
-    if kind in _INTEGRAL:
-        # Integer division and remainder return NULL on a bad divisor.
-        if expr["type"] not in INTEGER_TYPES:
+    if kind in _ARITHMETIC:
+        # A bad integer divisor and out-of-domain time arithmetic yield NULL.
+        temporal = kind in {"add", "sub"} and expr["type"] in DATE_TIME_BOUNDS
+        if not temporal and expr["type"] not in INTEGER_TYPES:
             return False
-    elif kind not in {"null", "column", "bound", "utf8_bytes", "if_present", "if",
+    elif kind not in {"null", "column", "bound", "utf8_bytes", "if_present", "if", *TEMPORAL_CASTS,
                       "eq", "lt", "gt", "lte", "gte", "and", "or", "not", "exists"}:
         return False
     return all(_total(value) for value in expr.values() if isinstance(value, dict)) and all(

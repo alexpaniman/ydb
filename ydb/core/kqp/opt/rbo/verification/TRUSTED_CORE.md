@@ -217,6 +217,42 @@ format adds a dot and six digits for a nonzero fraction, giving 27 bytes.
 The symbolic model constrains length and injectivity. A difference that
 depends on the other bytes still needs witness validation.
 
+### Extended dates and durations
+
+The [slot bounds](rbo_verifier/types.py) come from
+[udf_data_type.h](../../../../../../yql/essentials/public/udf/udf_data_type.h).
+`Date32`, `Datetime64` and `Timestamp64` store signed epoch days, seconds
+and microseconds. The largest `Interval64` is the difference between the
+last and first `Timestamp64` instants. The ordinary calendar UDFs above
+retain their original input domains.
+
+The [adapter](native_adapter/scalars.py) normalizes mixed comparisons
+to signed microseconds. Both operands must be instants or both must be
+durations. The [direct storage form](native_adapter/storage.py) uses the
+captured column types and literal slots. A mapped cast can collapse to
+one optional cast only when the present branch converts the bound item
+and the missing branch preserves NULL. The core still rejects raw
+comparisons of different slots.
+
+[MiniKQL casts](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_convert.cpp)
+check the nonnegative input range before narrowing an instant.
+Signed [unit conversion](rbo_verifier/temporal.py) truncates toward zero.
+Consequently one microsecond before the epoch casts to day zero as
+`Date32` and to NULL as `Date`. Duration narrowing uses the signed
+`Interval` bounds instead.
+
+[Addition](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_add.cpp)
+and [subtraction](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_sub.cpp)
+operate in microseconds, check the domain and only then return to the
+result unit. A shifted instant retains the instant slot. Subtracting two
+instants gives a duration. For a duration result either extended operand
+selects `Interval64`. The duration kernels check overflow. For instant
+shifts, wrapping a signed 64-bit intermediate cannot turn an invalid sum
+into a valid instant. The widest instant range spans `MAX_INTERVAL64`
+microseconds and twice that span is less than 2⁶⁴. Thus the SMT model
+can use unbounded integers and the scaled domain check. Constant folding
+accepts only whole-unit shifts.
+
 ### Unicode text
 
 The [adapter](native_adapter/udfs.py) checks the function name, both

@@ -7,7 +7,7 @@ from rbo_verifier.ir import (
     NATIVE_UDF_FINGERPRINT_PREFIX, Project, Sort, _parse_expr, _total_probe_expression,
     expression_columns, plan_node_inputs,
 )
-from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type
+from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type, temporal_peers
 from .archive import keys, require, uint, unhex
 from .olap_predicates import olap_predicates
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
@@ -552,8 +552,31 @@ def _parse_date(value, columns):
     return {"kind": "text_call", "name": "ParseDate", "args": [source], "type": "Date", "nullable": True}
 
 
+def _time_comparison(value, columns):
+    """Direct storage exports can omit the common temporal comparison type."""
+    operators = {"eq": "==", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
+    if (set(value) != {"kind", "left", "right"} or not isinstance(value["kind"], str)
+            or value["kind"] not in operators):
+        return None
+    args = []
+    for arg in (value["left"], value["right"]):
+        if not isinstance(arg, dict):
+            return None
+        if (set(arg) == {"kind", "column"} and arg["kind"] == "column"
+                and isinstance(arg["column"], str) and arg["column"] in columns):
+            args.append(Scalar(arg, *columns[arg["column"]]))
+        elif set(arg) == {"kind", "type", "value"} and arg["kind"] == "literal" and isinstance(arg["type"], str):
+            args.append(Scalar(arg, arg["type"], False))
+        else:
+            return None
+    if args[0].type == args[1].type or not temporal_peers(args[0].type, args[1].type):
+        return None
+    name = operators[value["kind"]]
+    return DEFAULT_SCALAR_HANDLERS[name](name, args).expression
+
+
 def storage_predicate(value, columns=None):
-    """Use the same strict text operation for its reviewed OLAP and YQL spellings."""
+    """Normalize reviewed operations in the direct storage export."""
     if isinstance(value, list):
         return [storage_predicate(item, columns) for item in value]
     if not isinstance(value, dict):
@@ -562,6 +585,8 @@ def storage_predicate(value, columns=None):
         return like
     if columns and (cast := _parse_date(value, columns)) is not None:
         return cast
+    if columns and (comparison := _time_comparison(value, columns)) is not None:
+        return comparison
     fingerprints = {"yql-string-predicate-v1:string_contains": "StringContains",
                     "yql-string-predicate-v1:ends_with": "EndsWith"}
     args = value.get("args")

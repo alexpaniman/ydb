@@ -10,7 +10,7 @@ from rbo_verifier.ir import (
 )
 from rbo_verifier.types import (
     ASCII_PREDICATES, DATE_TIME_BOUNDS, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TZ_TIMESTAMP, UTC_TYPES,
-    integer_bounds, is_decimal_type, is_ordered_type,
+    integer_bounds, is_decimal_type, is_ordered_type, temporal_peers,
 )
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
@@ -301,7 +301,7 @@ class Lowerer:
                 item = operand(child)
                 # The expansion may skip later comparisons or repeat an
                 # earlier expression. Accept only total, stable inputs.
-                require(item.expression["kind"] in {"column", "bound", "parameter", "literal", "null"}
+                require((item.guaranteed_value or item.expression)["kind"] in {"column", "bound", "parameter", "literal", "null"}
                         and item.type in INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool"},
                         "unsupported comparison tuple item")
                 items.append(item)
@@ -471,6 +471,14 @@ class Lowerer:
                     and present.guaranteed_value == {"kind": "utf8_bytes", "arg": {"kind": "bound", "depth": 0},
                                                      "type": "String", "nullable": False}):
                 result = numeric_cast("Convert", optional, annotated)
+            elif (temporal_peers(optional.type, present.type)
+                  and missing.expression == {"kind": "null", "type": present.type}
+                  and present.guaranteed_value == {"kind": "to_" + present.type.lower(),
+                                                   "arg": {"kind": "bound", "depth": 0},
+                                                   "type": present.type, "nullable": False}):
+                # The pushed lambda maps an exact conversion over a present
+                # item and preserves NULL. Keep both checks before folding.
+                result = numeric_cast("SafeCast", optional, annotated)
             else:
                 result = Scalar({"kind": "if_present", "optional": optional.expression, "present": present.expression,
                                  "missing": missing.expression, "type": annotated[0], "nullable": annotated[1]}, *annotated)
