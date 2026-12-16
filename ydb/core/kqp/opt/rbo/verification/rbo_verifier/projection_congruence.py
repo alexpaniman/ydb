@@ -154,7 +154,7 @@ def _selector_payloads_total(validated):
     return True
 
 
-def _signature(context, intern, *, abstract_body=None, abstract_input=None, expand_top_sort=False,
+def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expand_top_sort=False,
                selector_payloads_total=False, preserve_traits=False):
     """Match operator occurrences by input port, resolving column names at each use.
 
@@ -162,6 +162,11 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
     sites, with independent choices of order, peers and aggregate visitation.
     """
     records = []
+    # Each input is a proved bag in a caller-specified column order. Keep
+    # the proof's pair index distinct from traversal order and field names.
+    inputs_by_site = {v.snapshot.plan.root: (i, v.snapshot.plan.output) for i, v in enumerate(abstract_inputs)}
+    if len(inputs_by_site) != len(abstract_inputs):
+        raise _OutsideProjectionProof
     layouts = []
     seen = {}
     binding_ids = {}
@@ -295,21 +300,26 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
     def visit(key):
         if key in seen:
             return seen[key]
-        if abstract_input == key:
-            # The caller proves this entire typed bag equal and checks every
-            # path on which a change of its visitation order could be seen.
+        if key in inputs_by_site:
+            # The caller checks every path on which a change of visitation
+            # order could be seen. Bind every use to the same proved lane.
+            index, names = inputs_by_site[key]
             site = len(records)
             schema = context.schemas[key]
-            records.append(("equivalent input", (), frozenset(schema.values())))
-            seen[key] = site, {k: field(("input field", site, c)) for k, c in schema.items()}
+            if (len(names) != len(schema) or set(names) != schema.keys()
+                    or tuple(schema[k] for k in names) != abstract_inputs[index].output_schema):
+                raise _OutsideProjectionProof
+            types = tuple(replace(schema[k], name="") for k in names)
+            records.append(("equivalent input", index, types))
+            seen[key] = site, {k: field(("input field", index, i)) for i, k in enumerate(names)}
             return seen[key]
         node = context.nodes[key]
-        if isinstance(node, Aggregate) and abstract_input is None and abstract_body is None:
+        if isinstance(node, Aggregate) and not abstract_inputs and abstract_body is None:
             folded = fold_double_deduplication(node, context)
             if folded is not node:
                 layouts.append((Aggregate, node.keys, node.aggregates))
                 node = folded
-        if (abstract_body is None and abstract_input is None and _plain_global_count(node)
+        if (abstract_body is None and not abstract_inputs and _plain_global_count(node)
                 and not live_fields(key)
                 and _closed_probe_input(node.input, context.nodes, context.subplans_by_consumer)):
             # No consumer uses a count, and evaluating its closed input cannot
@@ -477,8 +487,8 @@ def _signature(context, intern, *, abstract_body=None, abstract_input=None, expa
 
     stream, columns = visit(context.snapshot.plan.root)
     expected = {abstract_body.binding} if abstract_body is not None else {s.binding for s in context.snapshot.plan.subplans}
-    if abstract_input is not None:
-        if abstract_input not in seen:
+    if abstract_inputs:
+        if not inputs_by_site.keys() <= seen.keys():
             raise _OutsideProjectionProof
         expected = set()  # All subquery invocations must be inside the proved input.
     if binding_ids.keys() != expected:
@@ -500,8 +510,12 @@ def same_boolean_enclosure(left, right, left_body, right_body):
     return same_enclosure(left, right, bodies=(left_body, right_body))
 
 
-def same_enclosure(left, right, *, bodies=(None, None), inputs=(None, None)):
-    """Compare the enclosing streams under the premise of equivalent bodies or typed inputs."""
+def same_enclosure(left, right, *, bodies=(None, None), inputs=((), ())):
+    """Compare the streams assuming equivalent bodies or paired, validated input plans.
+
+    The caller must prove equality in each pair's output order and justify
+    any change of visitation. Each input must expose its entire typed row.
+    """
     if (left.snapshot.tables != right.snapshot.tables or left.snapshot.semantic_mode != right.snapshot.semantic_mode
             or left.snapshot.unordered_result != right.snapshot.unordered_result
             or left.snapshot.plan.output != right.snapshot.plan.output):
@@ -512,8 +526,8 @@ def same_enclosure(left, right, *, bodies=(None, None), inputs=(None, None)):
         return identifiers.setdefault(key, len(identifiers))
 
     try:
-        first, _ = _signature(left, intern, abstract_body=bodies[0], abstract_input=inputs[0])
-        second, _ = _signature(right, intern, abstract_body=bodies[1], abstract_input=inputs[1])
+        first, _ = _signature(left, intern, abstract_body=bodies[0], abstract_inputs=inputs[0])
+        second, _ = _signature(right, intern, abstract_body=bodies[1], abstract_inputs=inputs[1])
         return first == second
     except (_OutsideProjectionProof, KeyError, RecursionError):
         return False

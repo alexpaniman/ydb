@@ -27,7 +27,7 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 All 160 frozen queries enter verification. The verifier decides 881 of
-886 rewrites at two rows and 860 at 10¹⁸ rows per table. Both totals
+886 rewrites at two rows and 861 at 10¹⁸ rows per table. Both totals
 include the same three counterexamples. These are the
 first unresolved obligations reported by the ordinary logical checks.
 One comparison can require more than one condition.
@@ -35,7 +35,7 @@ One comparison can require more than one condition.
 | Comparison | Rows per table | Integral AVG or deviation | Scalar error | Decimal SUM | Concat | Total unknown |
 |---|---:|---:|---:|---:|---:|---:|
 | Rewrite | 2 | 1 | 4 | 0 | 0 | 5 |
-| Rewrite | 10¹⁸ | 15 | 3 | 6 | 2 | 26 |
+| Rewrite | 10¹⁸ | 14 | 3 | 6 | 2 | 25 |
 | Whole logical result | 2 | 1 | 3 | 0 | 0 | 4 |
 | Whole logical result | 10¹⁸ | 11 | 2 | 3 | 1 | 17 |
 
@@ -4062,7 +4062,7 @@ It proves the listed columns as a tuple with the original row multiplicities,
 ordering and limits. It uses the original row bound and needs no matching
 schedule premise. The full results remain open.
 
-At 10¹⁸ rows per table this covers 15 of the 26 open rewrites and 10
+At 10¹⁸ rows per table this covers 14 of the 25 open rewrites and 10
 of the 17 open whole logical results. Each row below gives the number
 of proved positions **per comparison**, including the whole result.
 
@@ -4074,7 +4074,7 @@ of proved positions **per comparison**, including the whole result.
 | TPC-DS Q25 | 1 | 4 / 7 | Three monetary totals |
 | TPC-DS Q26 | 1 | 4 / 5 | First average |
 | TPC-DS Q27 | 2 | 6 / 7 | First average |
-| TPC-DS Q35 | 3 | 15 / 18 | Three averages |
+| TPC-DS Q35 | 2 | 15 / 18 | Three averages |
 | TPC-DS Q77 | 3 | 2 / 5 | Three monetary totals |
 | TPC-DS Q85 | 1 | 1 / 4 | Three averages used to break ties on reason |
 | ClickBench Q10 | 1 | 4 / 5 | Average resolution width |
@@ -4139,7 +4139,7 @@ and declined 2,176, agreeing with the reference throughout.
 
 The ordinary logical command reports a [conditional proof](native_adapter/README.md#comparing-possible-rounded-results)
 at the original bound for Q17's open rewrite and whole logical result at
-two rows. At 10¹⁸ this covers 19 of 26 open rewrites (15 with rounding
+two rows. At 10¹⁸ this covers 18 of 25 open rewrites (14 with rounding
 and four with Decimal SUM) and 13 of 17 open whole logical results.
 These counts assume matching schedules. The top-level verdict stays
 `UNKNOWN`, even when the report also proves a subset of columns without
@@ -4700,29 +4700,38 @@ differ by one. The plans' actual reduction schedules remain unresolved.
 
 ### Five identical inputs to AVG in TPC-DS Q35
 
-The first logical rewrite now proves at 10¹⁸ rows per table without an
-AVG stability condition. The [lookup proof](TRUSTED_CORE.md#matching-visits-through-logical-lookups)
+Decorrelation and the first logical rewrite prove at 10¹⁸ rows per table
+without an AVG stability condition. The [lookup proof](TRUSTED_CORE.md#matching-visits-through-logical-lookups)
 checks that the store, web and catalog lookups preserve the input visits.
-Filter pushdown, IN/EXISTS inlining, decorrelation and the whole logical
-result still have open rounding obligations at that bound.
+Filter pushdown, IN/EXISTS inlining and the whole logical result still
+have open rounding obligations at that bound.
 
 ```bash
-pair="$corpus/cases/tpcds-q35-r0-s0-logical-rewrites-i"
-bin/kqp_rbo_verify --native "$pair/before.json" "$pair/after.json" \
-  --observation "$pair/observation.json" --rows 1000000000000000000 --solver "$solver"
+for stage in decorrelation logical-rewrites-i; do
+  pair="$corpus/cases/tpcds-q35-r0-s0-$stage"
+  bin/kqp_rbo_verify --native "$pair/before.json" "$pair/after.json" \
+    --observation "$pair/observation.json" --rows 1000000000000000000 --solver "$solver"
+done
 ```
 
-Median elapsed time for this command fell from 1.60 seconds at
-`24dda9bc0f5` to 0.98 seconds over four fresh processes per version
-on the same CPU. In a separate check, setting the predicate of each
-of the five inner joins to FALSE in turn prevented structural proof
-in both directions. The original pair proved in both directions.
+Median elapsed times include startup in four fresh processes per binary,
+alternating versions on one CPU. Each row measures the change that first
+proved that stage. The last column counts individual filter or join
+predicates forced to FALSE in separate copies of the captured plans.
+Both original pairs proved in both directions. Every altered pair lost
+the structural proof in both directions.
 
-Of 15,188 logical reports, only this rewrite changed. Bounds of 10,
-10⁶ and 10¹⁸ gained a proof, including a separate ten-row replay.
-The sweep reused the 10¹⁸ proof at two and three rows. The standalone
-two-row results and all 386 physical captures at three bounds matched
-the previous reports. All 2,239 verifier and 61 inspector tests passed.
+| Stage | Previous version | Previous median | New median | Predicates changed |
+|---|---|---:|---:|---:|
+| Decorrelation | `c9dad40b601` | 2.58 s | 1.20 s | 18 |
+| Logical rewrites I | `24dda9bc0f5` | 1.60 s | 0.98 s | 5 |
+
+Against `c9dad40b601`, only decorrelation changed across 15,188 logical
+reports. Bounds of 10, 10⁶ and 10¹⁸ gained a proof, including a separate
+ten-row replay. The sweep reused the 10¹⁸ proof at two and three rows.
+The standalone two-row results and all 386 physical captures at three
+bounds matched the previous reports. All 2,243 verifier and 61 inspector
+tests passed.
 
 Verifier `d319cf6b473` checks filter pushdown, IN/EXISTS inlining,
 decorrelation, logical rewrites I and the whole logical result. All five

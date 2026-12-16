@@ -15,6 +15,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
 from .test_join import SOLVER
+from .test_logical_congruence import lateral_exists_pair
 
 
 def col(name):
@@ -52,6 +53,21 @@ def change(snapshot, key, **fields):
     return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes))
 
 
+def decorrelated_average():
+    """Compare distinct probes of their own domain with all inner keys, including NULL."""
+    _, lateral = lateral_exists_pair()
+    nodes = lateral.plan.node_map()
+    mean = AggregateTrait("outer.z", "avg", "mean", "Double", True, False, False, INTEGRAL_DOUBLE_AVERAGE_STATE)
+    group = Aggregate("avg", lateral.plan.root, ("outer.x",), (mean,), "undefined", False)
+    plan = replace(lateral.plan, nodes=(*lateral.plan.nodes, group), root=group.id, output=("outer.x", "mean"))
+    before = replace(lateral, plan=plan, semantic_mode=BINARY64_SEMANTIC_MODE)
+    hits = replace(nodes["hits"], input="inner_scan", keys=("inner.x",))
+    marker = Project("flags", hits.id, (Projection("seen", boolean(True)), Projection("alias", col("inner.x"))), False)
+    probe = replace(nodes["lookup"], right=marker.id, keys=(JoinKey("outer.x", "alias"),))
+    after = (nodes["outer_scan"], nodes["inner_scan"], hits, marker, probe, nodes["main_filter"], group)
+    return before, replace(before, plan=replace(plan, nodes=after))
+
+
 class LookupReductionTest(unittest.TestCase):
     def test_logical_proof_both_directions(self):
         for kind, equal_nulls in product(("left", "left_semi", "left_anti"), (False, True)):
@@ -66,6 +82,61 @@ class LookupReductionTest(unittest.TestCase):
         for keys in ((), ("k", "d")):
             a, b = [ValidatedPlan(lookup_plan("left", rewrite=r, keys=keys)) for r in (False, True)]
             self.assertFalse(matching_lookup_reductions(a, b, 10**18))
+
+    def test_domain_expansion_preserves_only_the_requested_keys(self):
+        before, after = decorrelated_average()
+        for a, b in ((before, after), (after, before)):
+            proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+            self.assertEqual(proof.proof_method, "logical_lookup_reduction")
+        # A domain built from a different column or a filtered copy can
+        # omit a key reached by the original left input.
+        empty = Filter("empty", "outer_scan", boolean(False))
+        filtered = change(before, "names", input=empty.id)
+        filtered = replace(filtered, plan=replace(filtered.plan, nodes=(*filtered.plan.nodes, empty)))
+        where = before.plan.node_map()["where"].predicate
+        for altered in (
+            filtered,
+            change(before, "names", columns=(Projection("d", col("outer.z")),)),
+            change(before, "where", predicate=replace(where, null_safe=True)),
+            change(before, "where", predicate=Expr("and", (where, boolean(False)))),
+            change(before, "lookup", keys=(JoinKey("outer.x", "key", True),)),
+        ):
+            for a, b in ((altered, after), (after, altered)):
+                self.assertFalse(matching_lookup_reductions(ValidatedPlan(a), ValidatedPlan(b), 10**18))
+
+    def test_null_safe_probe_can_observe_a_null_key(self):
+        _, after = decorrelated_average()
+        filtered = change(after, "inner_scan", predicate=Expr("eq", (col("inner.x"), col("inner.x"))))
+        self.assertTrue(matching_lookup_reductions(ValidatedPlan(after), ValidatedPlan(filtered), 10**18))
+        keys = (JoinKey("outer.x", "alias", True),)
+        a, b = [change(s, "lookup", keys=keys) for s in (after, filtered)]
+        self.assertFalse(matching_lookup_reductions(ValidatedPlan(a), ValidatedPlan(b), 10**18))
+        if SOLVER:
+            raw = build_logical_kernel_problem_for_tests(a, b, 1, 10000)
+            self.assertEqual(solve(raw, SOLVER, 1, 10000).status, "COUNTEREXAMPLE")
+
+    def test_renamed_marker_must_reach_the_same_consumer(self):
+        _, after = decorrelated_average()
+        flags = after.plan.node_map()["flags"]
+        # Two Bool payloads of exactly the same type. A copy of the
+        # other field must not stand in for the one used by the filter.
+        pair = change(after, "flags", columns=(*flags.columns, Projection("unused", boolean(False))))
+        renamed = change(pair, "flags", columns=(
+            Projection("hit", boolean(True)), flags.columns[1], Projection("unused", boolean(False))))
+        condition = after.plan.node_map()["main_filter"].predicate
+        for field in ("hit", "unused"):
+            expr = replace(condition, args=(col(field), *condition.args[1:]))
+            other = change(renamed, "main_filter", predicate=expr)
+            self.assertEqual(matching_lookup_reductions(ValidatedPlan(pair), ValidatedPlan(other), 10**18),
+                             field == "hit")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_domain_expansion_against_independent_rows(self):
+        before, after = decorrelated_average()
+        wrong_key = change(before, "names", columns=(Projection("d", col("outer.z")),))
+        for source, expected in ((before, "VERIFIED_BOUNDED"), (wrong_key, "COUNTEREXAMPLE")):
+            raw = build_logical_kernel_problem_for_tests(source, after, 1, 10000)
+            self.assertEqual(solve(raw, SOLVER, 1, 10000).status, expected)
 
     def test_two_lookups_require_separate_bag_proofs_and_private_inputs(self):
         def chain(rewrite, *, shared=False, changed=False):
