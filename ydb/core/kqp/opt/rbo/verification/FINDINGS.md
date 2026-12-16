@@ -3644,3 +3644,10 @@ gave empty results in both modes for every query. These are variants of
 one failure. The logical verdict remains `UNKNOWN` because these
 executions compare optimizer modes and leave the timing of the
 individual intermediate checks open.
+
+For the same 16 queries the [physical endpoint check](TRUSTED_CORE.md#multiple-returned-scalars-in-a-physical-plan)
+now produces a two-row `COUNTEREXAMPLE` from the saved Initial and
+Final plans. Each witness permits only success before and only an
+error after. Replaying these witnesses with both optimizer modes
+reproduced the empty result and cardinality error in all 16 cases.
+The one-row controls again returned empty results in both modes.

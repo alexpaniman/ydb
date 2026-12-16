@@ -25,7 +25,7 @@ from .logical_scalar import (
 )
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
 from .scalar_decision import ReadConditions, ScalarDecision
-from .subquery_rules import bag_consumer, copy_column, counted_minimum, fresh_names, subquery_form
+from .subquery_rules import bag_consumer, copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
 from .types import is_exact_group_type, key_matches_itself
 
 
@@ -87,6 +87,18 @@ def _present_columns(predicate: Expr):
             yield from (arg.column for arg in term.args if arg.kind == "column")
 
 
+def _scan_keys(join, lookup, nodes, schemas):
+    """Every contributor is itself a probe when the probe scans the full table."""
+    root, aliases = copy_origins(nodes[join.left], nodes, schemas)
+    probe = nodes[root]
+    if (not isinstance(probe, Scan) or probe.table != lookup.table
+            or probe.predicate is not None or probe.pushed_limit is not None):
+        return None
+    fields = {c.output: c.source for c in probe.columns}
+    return ({c.output: c.source for c in lookup.columns},
+            {name: fields[source] for name, source in aliases.items()})
+
+
 def _all_groups_probed(validated, site: GroupedProbe):
     """Trace each produced key to a probe that must consume its count.
 
@@ -103,9 +115,12 @@ def _all_groups_probed(validated, site: GroupedProbe):
     while isinstance(node, (Project, Filter, Aggregate)):
         path.append(node)
         node = nodes[node.input]
-    if not isinstance(node, Join) or node.kind != "cross":
+    if isinstance(node, Scan):
+        matched = _scan_keys(join, node, nodes, schemas)
+    elif isinstance(node, Join) and node.kind == "cross":
+        matched = _domain_keys(join, node, nodes, schemas)
+    else:
         return False
-    matched = _domain_keys(join, node, nodes, schemas)
     if matched is None:
         return False
     origins, probe = matched

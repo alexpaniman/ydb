@@ -1552,6 +1552,25 @@ the 16 pairs at two rows took a mean of 11.14 CPU seconds before and
 10.95 after. Two runs per binary on one CPU reversed the order and
 included startup for each pair.
 
+#### Initial to routed Final
+
+The [physical check](TRUSTED_CORE.md#multiple-returned-scalars-in-a-physical-plan)
+decided all 32 queries at 2, 3 and 10¹⁸ rows per table. All 16 queries
+without an outer filter proved. The other 16 gave counterexamples on
+the Final side. Each large-bound witness used two rows and reproduced
+the [same scalar cardinality error](FINDINGS.md#multiple-scalar-lookups-on-the-probe-table)
+in local execution. These are additional generated cases, outside the
+386 frozen physical captures.
+
+Explicit two-row SMT agreed with all 16 structural proofs. Changing
+40 predicates, 20 join keys and 16 output expressions produced 76
+counterexamples. Removing evidence for one block join in each of 40
+controls gave `UNKNOWN`. Eight cases require a fresh capture because
+the earlier exporter stopped at a projection above a partitioned group.
+All 15,188 logical reports and 386 physical captures at three bounds
+matched `a7a2ef5d7f1`. All 2,333 verifier tests and 61 inspector tests
+passed.
+
 ### Replaying the scalar suites
 
 From the repository root with `RBO_Z3` set, choose `nullable-scalars`,
@@ -1571,6 +1590,19 @@ python3 "$v/tools/regression_inputs.py" "$work" --suite "$suite"
   --query-dir "$work/queries" --query-mode generic --native-structure \
   --rbo-stop-after-stage 'Inline scalar subplans' --rbo-transformation-prefix-output "$work/inline"
 PYTHONPATH="$v" python3 -m native_adapter.tests.check_nullable_scalars "$work/inline" --solver "$RBO_Z3" --suite "$suite"
+```
+
+For `suite=returned-scalars`, capture the routed results and check
+query 11 offline with the standalone verifier.
+
+```bash
+balance ./ya make --build relwithdebinfo "$v/bin"
+"$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \
+  --query-dir "$work/queries" --query-mode generic --native-structure \
+  --rbo-final --rbo-transformation-prefix-output "$work/final"
+"$v/bin/kqp_rbo_verify" --native-endpoint \
+  --capture "$work/final/GeneratedReturned-11.sql/attempt.json" \
+  --row-bounds 2 3 1000000000000000000 --solver "$RBO_Z3"
 ```
 
 ### Remaining logical inputs

@@ -7,7 +7,7 @@ from .aggregate_inputs import fold_argument_deduplication
 from .analysis import ValidatedPlan, _order_insensitive_limits, _project_effects, analyze_validated
 from .bounds import table_rows
 from .subquery_congruence import subquery_observation
-from .subquery_rules import is_key_only_group, simplify_probe_inputs
+from .subquery_rules import copy_column, is_key_only_group, simplify_probe_inputs
 from .distinct_unwrap import common_success
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
@@ -198,10 +198,19 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
             source, keys = shard_routes[other.id]
             if source == edge.producer:
                 return replace(other, keys=keys)
+        # A local projection can add a scalar check between a final group
+        # and a Map edge. Require an unchanged copy of every routing key.
+        projection = None
+        if (edge.kind == "map" and isinstance(child, Project) and not child.logical_window
+                and locations[child.input] == locations[child.id]):
+            projection = child
+            child = nodes[child.input]
         if edge.kind == "map" and isinstance(child, Aggregate) and child.phase == "final" and not child.distinct_all:
             incoming = routes.get((child.id, 0))
             if (incoming and incoming.kind == "hash_shuffle" and incoming.hash_function != "ColumnShardHashV1"
                     and set(incoming.keys).issubset(child.keys)):
+                if projection is not None and any(copy_column(k, k) not in projection.columns for k in incoming.keys):
+                    return None
                 return incoming
         return None
 
@@ -1699,6 +1708,10 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact
                                 initial_group_limit=initial_group_limit, exact_avg_inputs=exact_avg_inputs, exact_moment_inputs=exact_moment_inputs)
     if proved is None and _returned_scalar(before, candidate, schemas, row_bound):
         proved = "bag"
+    if proved is None and len(before.snapshot.plan.subplans) >= 2:
+        from .returned_scalars import returned_endpoint
+        if returned_endpoint(before, after, candidate, row_bound):
+            proved = "bag"
     if proved is None and (success := common_success(before.snapshot, after.snapshot, candidate)):
         try:
             success_schemas = tuple(ValidatedPlan(s).schemas for s in success)
