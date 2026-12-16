@@ -1787,9 +1787,11 @@ that each group's count fits Uint64.
 
 For a changed lookup below a logical aggregate, `logical_lookup_reduction`
 can also [match visits directly](../TRUSTED_CORE.md#matching-visits-through-logical-lookups).
-For example, the first logical rewrite in TPC-DS Q35 changes how sales
-are joined to dates. The verifier checks the three purchase lookups
-and proves that they feed the same customer occurrences to the averages.
+For example, decorrelation in TPC-DS Q35 replaces lookups over requested
+customer keys with lookups over all qualifying keys. The first logical
+rewrite then changes how sales are joined to dates. The verifier checks
+the three purchase lookups and proves that each stage feeds the same
+customer occurrences to the averages.
 The proof covers every allowed logical result. It leaves physical
 partitioning and shuffle changes to the endpoint check.
 

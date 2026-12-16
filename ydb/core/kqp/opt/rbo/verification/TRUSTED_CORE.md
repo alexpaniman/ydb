@@ -3243,8 +3243,9 @@ The [lookup proof](rbo_verifier/lookup_reduction.py) compares a single
 logical reduction above a tree of joins. Consider an AVG over customer
 rows that qualify through a purchase lookup. Replacing a filtered product
 inside that lookup with an equijoin can reorder purchases. The proof
-first checks the full typed purchase bag, including multiplicity and
-NULLs. It then checks why its order cannot affect the customer visits.
+compares the typed bags of eligible lookup rows, including multiplicity
+and NULLs. It also checks why changing the order of those rows cannot
+affect the customer visits.
 
 * A left semi or anti join emits each left occurrence zero or one time.
   The existence of a match determines which, regardless of the right
@@ -3257,11 +3258,29 @@ NULLs. It then checks why its order cannot affect the customer visits.
   Both parts agree independently. Two matches with different payloads
   would invalidate the argument.
 
-The proof checks each private lookup separately. It requires a total,
-closed input and a true residual. It matches the other input ports,
-scans, maps and filters exactly up to node IDs. This gives the same
-ordered list of live occurrences by induction. The enclosing projection
-check matches the typed group, accumulator arguments and output uses.
+For a correlated EXISTS, one plan can compute TRUE markers only for
+the distinct keys requested by the customer rows. The [domain check](rbo_verifier/subquery_congruence.py)
+traces every key component back to the same producer and source column
+as the customer probe. Each successful invocation must equate every
+parameter with the same inner field in every disjunct. Substituting
+those fields into the entire predicate yields all qualifying keys.
+The extra keys cannot match any customer. The join still has at most
+one match and its marker agrees on every customer, including misses.
+The proof checks each changed join individually before using this form.
+
+When every key comparison uses ordinary equality, no group with a NULL
+key component can match. The verifier applies `k = k` on each integer key
+before comparing the two key-only groups. A null-safe comparison disables
+this step. Each right input must be total and private, with a true join
+residual. The [enclosure check](rbo_verifier/projection_congruence.py)
+assigns each lookup a separate position and binds every field use to
+its typed column in the corresponding bag proof. This allows aliases
+to differ while keeping two same-typed markers distinct.
+
+The proof matches the remaining input ports, scans, map ordering,
+predicates and field computations. This gives the same ordered list of
+live occurrences by induction. The enclosing projection check also
+matches the typed group, accumulator arguments and output uses.
 Every logical visit, partition and merge can therefore be replayed in
 either direction even when different choices yield different averages.
 This proof makes no claim about the order a physical join or shuffle

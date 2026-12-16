@@ -919,8 +919,8 @@ def _distinct_lateral_probe(join, nodes, schemas, fresh):
     return matches, values, distinct, flags, replace(join, right=flags.id)
 
 
-def _distinct_lateral_probes(validated, row_bound):
-    from .projection_congruence import _total_at_site
+def distinct_lateral_form(validated):
+    """Return a candidate and the left joins whose consumers still need checking."""
     snapshot = validated.snapshot
     plan = snapshot.plan
     if snapshot.stage_graph or plan.subplans or not any(isinstance(n, LateralApply) for n in plan.nodes):
@@ -942,10 +942,24 @@ def _distinct_lateral_probes(validated, row_bound):
         return None
     try:
         form = ValidatedPlan(subquery_form(snapshot, rewritten, keep, ()))
+        if all(key in form.schemas and form.schemas[key] == validated.schemas[key] for key in changed):
+            return form, changed
+    except SnapshotError:
+        pass
+    return None
+
+
+def _distinct_lateral_probes(validated, row_bound):
+    from .projection_congruence import _total_at_site
+    candidate = distinct_lateral_form(validated)
+    if candidate is None:
+        return None
+    form, changed = candidate
+    try:
         context = analyze_validated(form)
-        stable = order_independent_groups(context, row_bound, 4 * len(keep))
+        stable = order_independent_groups(context, row_bound, 4 * len(form.schemas))
         safe = bag_observed_nodes(form, context.nodes, stable_group=stable, total=_total_at_site)
-        if all(safe.get(key) and form.schemas[key] == validated.schemas[key] for key in changed):
+        if all(safe.get(key) for key in changed):
             return form
     except (AnalysisError, SnapshotError):
         pass
@@ -1074,10 +1088,11 @@ def grouped_boolean_observation(before, after, row_bound):
         first = ValidatedPlan(_boolean_input_plan(a, site, columns))
         for candidate in candidates:
             target = candidate.id
-            if (not _closed_boolean_input(after, target, b.nodes, ()) or not _scalar_groups_hide_order(b, target, stable)
-                    or not same_enclosure(a, b, inputs=(site, target))):
+            if not _closed_boolean_input(after, target, b.nodes, ()) or not _scalar_groups_hide_order(b, target, stable):
                 continue
             second = ValidatedPlan(_boolean_input_plan(b, target, columns))
+            if not same_enclosure(a, b, inputs=((first,), (second,))):
+                continue
             if proven_observation(first.snapshot, second.snapshot, before_evaluation=True, row_bound=row_bound,
                                   schemas=(first.schemas, second.schemas), preserve_scan_order=False) == "bag":
                 return "sequence" if a.logical_result_ordered() else "bag"
