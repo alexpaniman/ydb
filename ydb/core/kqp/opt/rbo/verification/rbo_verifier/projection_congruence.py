@@ -4,13 +4,14 @@ from collections import Counter
 from dataclasses import replace
 
 from .aggregate_inputs import fold_double_deduplication
-from .analysis import AnalysisError, analyze_validated
+from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
     Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
-    ScalarSubplan, Scan, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
+    ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
     _total_probe_expression, expression_columns, plan_node_inputs, snapshot_expressions,
 )
 from .logical_congruence import _PURE, input_cardinality_bound, proven_observation
+from .row_lifting import _pure_project
 from .types import STRING_TYPES, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES
 
 
@@ -565,6 +566,66 @@ def projected_observation(before, after, *, require_layout_change=True, expand_t
     except (_OutsideProjectionProof, AnalysisError, KeyError, RecursionError):
         pass
     return None
+
+
+def _flatten_private_unions(validated):
+    """Compose the column maps of single-use, unordered logical UNION ALL ports."""
+    snapshot, plan = validated.snapshot, validated.snapshot.plan
+    unions = {n.id: n for n in plan.nodes if isinstance(n, UnionAll) and not n.ordered}
+    if len(unions) < 2 or snapshot.stage_graph is not None or plan.subplans:
+        return validated
+    uses = Counter(child for n in plan.nodes for child in plan_node_inputs(n))
+    # Count edges, including two ports of the same parent. Never clone a
+    # shared choice. Require a permutation to preserve every demand lane.
+    private = {a.node for n in unions.values() for a in n.inputs
+               if a.node in unions and uses[a.node] == 1
+               and Counter(a.columns) == Counter(unions[a.node].output)}
+    if not private:
+        return validated
+    for node in plan.nodes:
+        if isinstance(node, Project):
+            if not _pure_project(node, _total_at_site):
+                return validated
+        elif isinstance(node, Aggregate):
+            if node.phase != "undefined" or any(t.unwrap for t in node.aggregates):
+                return validated
+        elif not isinstance(node, (EmptySource, Scan, Filter, Join, UnionAll)):
+            return validated
+    if any(not _total_at_site(replace(e, args=())) for e in snapshot_expressions(snapshot)):
+        return validated
+
+    def flatten(node):
+        if node.id not in unions:
+            return node
+        # The logical row kernel appends unordered arms in port order.
+        # Ordered unions can choose a fresh permutation at a bag input.
+        pending = list(reversed(node.inputs))
+        arms = []
+        while pending:
+            arm = pending.pop()
+            if arm.node not in private:
+                arms.append(arm)
+                continue
+            child = unions[arm.node]
+            positions = {name: i for i, name in enumerate(child.output)}
+            for source in reversed(child.inputs):
+                columns = tuple(source.columns[positions[k]] for k in arm.columns)
+                pending.append(replace(source, columns=columns))
+        return replace(node, inputs=tuple(arms))
+
+    nodes = tuple(flatten(n) for n in plan.nodes if n.id not in private)
+    return ValidatedPlan(replace(snapshot, plan=replace(plan, nodes=nodes)))
+
+
+def reassociated_union_observation(before, after):
+    """Compare every use of the same concatenated visits, including rounded reductions."""
+    try:
+        left, right = _flatten_private_unions(before), _flatten_private_unions(after)
+        if left is before and right is after:
+            return None
+        return projected_observation(left, right, require_layout_change=False, preserve_traits=True)
+    except (AnalysisError, SnapshotError, RecursionError):
+        return None
 
 
 def common_result_maps(before, after, row_bound, limit):

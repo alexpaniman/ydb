@@ -1,8 +1,10 @@
 """Cross-check projection forwarding and exercise its order and demand boundaries."""
 
+import subprocess
 import unittest
 from dataclasses import replace
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds, resolve_table_bounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_aggregate_inputs
@@ -11,7 +13,10 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     EmptySource, OuterBind, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table,
     UnionAll, UnionInput, VarianceStateType, parse_snapshot,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import common_result_maps, projected_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import (
+    common_result_maps, projected_observation, reassociated_union_observation,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order import logical_terminal
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
@@ -485,6 +490,57 @@ class ProjectionCongruenceTest(unittest.TestCase):
         self.assertEqual(proof(left, modified()), "bag")
         for mutant in (modified(partition=("id",)), modified(ascending=False), modified(key="key_b"), modified(split=True)):
             self.assertIsNone(proof(left, mutant))
+
+    def _union_sum(self, *, nested=False, ordered=False, swapped=False, wrong=False, repeat=False):
+        kind = "Decimal(35,2)"
+        t = Table("amounts", tuple(Column(k, kind, True) for k in ("a", "b", "c")), ())
+        nodes = [Scan(k, t.name, tuple(ScanColumn(v, v) for v in ("a", "b", "c")), None, None)
+                 for k in ("a", "b", "c")]
+        if nested:
+            inputs = (UnionInput("a", ("c", "a")), UnionInput("b", ("a", "b")))
+            nodes.append(UnionAll("inner", inputs, ("x", "y"), ordered))
+            arms = (UnionInput("inner", ("y", "x")),)
+        else:
+            arms = (UnionInput("a", ("a", "c")), UnionInput("b", ("a", "b") if wrong else ("b", "a")))
+        if repeat:
+            arms = arms + arms
+        arms += (UnionInput("c", ("c", "b")),)
+        if swapped:
+            arms = (*arms[:-2], arms[-1], arms[-2])
+        outer = UnionAll("outer", arms, ("amount", "other"), False)
+        total = AggregateTrait("amount", "sum", "s", kind, True, False, False)
+        group = Aggregate("total", outer.id, (), (total,), "undefined", False)
+        return Snapshot((t,), Plan((*nodes, outer, group), group.id, ("s",), ()))
+
+    def test_private_union_preserves_input_order_and_composes_field_maps(self):
+        left, right = self._union_sum(nested=True), self._union_sum()
+        for a, b in ((left, right), (right, left)):
+            proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+            self.assertEqual(proof.proof_method, "logical_union_reassociation")
+        for a, b in ((left, self._union_sum(swapped=True)), (left, self._union_sum(wrong=True)),
+                     (self._union_sum(nested=True, ordered=True), right),
+                     (self._union_sum(nested=True, repeat=True), self._union_sum(repeat=True))):
+            self.assertIsNone(reassociated_union_observation(ValidatedPlan(a), ValidatedPlan(b)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_union_sum_visits_against_explicit_rows(self):
+        # Compare visits directly. The row kernel declines arithmetic
+        # when even one stored row can saturate the three-arm SUM.
+        left = self._union_sum(nested=True)
+        for options in ({}, {"swapped": True}, {"wrong": True}):
+            script = smt.Script()
+            db = relation.Database(left, 1, script)
+            scalar = Encoder(script)
+
+            def visits(snapshot):
+                rows = relation.Evaluator(snapshot, db, scalar).node("outer").certain()
+                return replace(rows, sequence=True)
+
+            same = relation.sequence_equal(visits(left), visits(self._union_sum(**options)), scalar)
+            script.assert_term(smt.not_(same))
+            result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
+                                    timeout=30, check=True)
+            self.assertEqual(result.stdout.strip(), "sat" if options else "unsat")
 
     def test_choice_sites_and_union_field_ports(self):
         s = self.scan

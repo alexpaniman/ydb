@@ -203,7 +203,7 @@ class LogicalComparison:
 
     def prove_layout(self) -> Proof | None:
         """Check whole-plan transformations, then try independent aggregate arms."""
-        from .projection_congruence import projected_observation
+        from .projection_congruence import projected_observation, reassociated_union_observation
         roots, bound = self.roots, self.row_bound
         result = projected_observation(*roots)
         if result is not None:
@@ -221,6 +221,9 @@ class LogicalComparison:
             result = product_reduction_observation(*self.inputs, bound)
             if result is not None:
                 return self._input_proof("logical_product_reduction", result)
+            result = reassociated_union_observation(*self.inputs)
+            if result is not None:
+                return self._input_proof("logical_union_reassociation", result)
 
         from .shared_subtrees import shared_subtree_observation
         result = shared_subtree_observation(*roots, bound)

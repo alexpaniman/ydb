@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
     Aggregate, ExistsSubplan, Expr, Filter, InSubplan, Join, Project, Scan, SnapshotError, _closed_probe_input,
-    _plan_descendants, _total_probe_expression, snapshot_expressions,
+    _plan_descendants, _total_probe_expression, plan_node_inputs, snapshot_expressions,
 )
 from .keys import direct_equalities, scan_unique_key
 from .logical_congruence import (
@@ -28,27 +28,36 @@ class _Product:
     bag: ValidatedPlan
     reads: tuple[Scan, ...]
     drivers: tuple[int, ...]
-    kind: str
 
 
-def _reduction_source(validated):
-    """Find a common input, possibly feeding several grouping sets."""
+def _reduction_sources(validated):
+    """Propose inputs in consumer port order, keeping a shared input just once."""
     snapshot, plan = validated.snapshot, validated.snapshot.plan
     if snapshot.stage_graph is not None:
-        return None
+        return ()
     nodes = plan.node_map()
-    roots = set()
-    for group in plan.nodes:
+    roots = {}
+    seen = set()
+    pending = [plan.root]
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        group = nodes[key]
+        pending.extend(reversed(plan_node_inputs(group)))
         if (not isinstance(group, Aggregate) or group.phase != "undefined" or group.distinct_all
                 or not any(_scheduled_trait(t, snapshot.semantic_mode is None) for t in group.aggregates)):
             continue
         node = nodes[group.input]
         while isinstance(node, Project):
             node = nodes[node.input]
-        roots.add(node.id)
-    if len(roots) == 1:
-        return roots.pop()
-    return None
+        root = node.id
+        while isinstance(node, Filter):
+            node = nodes[node.input]
+        if isinstance(node, Join) and node.kind in {"cross", "inner"}:
+            roots[root] = node.kind
+    return tuple(roots.items())
 
 
 def _direct_lookup(context, join, predicate, key):
@@ -206,7 +215,7 @@ def _product(context, root, row_bound):
     if any(e.kind != "cast_decimal" and not _total_probe_expression(replace(e, args=()), decimal_arithmetic=True)
            for e in snapshot_expressions(bag)):
         return None
-    return _Product(ValidatedPlan(bag), tuple(replace(r, id="") for r in reads), drivers, kind)
+    return _Product(ValidatedPlan(bag), tuple(replace(r, id="") for r in reads), drivers)
 
 
 def _single_reduction(context, product):
@@ -256,18 +265,31 @@ def _same_visits(a, b, bound, site=None):
 
 
 def product_reduction_observation(before, after, row_bound):
-    roots = _reduction_source(before), _reduction_source(after)
-    if (None in roots or before.output_schema != after.output_schema
+    if (before.output_schema != after.output_schema
             or before.snapshot.tables != after.snapshot.tables
             or before.snapshot.unordered_result != after.snapshot.unordered_result):
         return None
+    first, second = _reduction_sources(before), _reduction_sources(after)
+    if not first or len(first) != len(second):
+        return None
+    changed = [(x, y) for (x, lhs), (y, rhs) in zip(first, second) if lhs != rhs]
+    if not changed:
+        return None
     try:
         left, right = analyze_validated(before), analyze_validated(after)
-        a, b = _product(left, roots[0], row_bound), _product(right, roots[1], row_bound)
-        if a is None or b is None or a.kind == b.kind or a.drivers != b.drivers:
-            return None
-        if a.reads == b.reads and same_enclosure(left, right, inputs=((a.bag,), (b.bag,))):
-            if not _same_visits(a, b, row_bound):
+        pairs = []
+        for x, y in changed:
+            a, b = _product(left, x, row_bound), _product(right, y, row_bound)
+            if a is None or b is None or a.drivers != b.drivers:
+                return None
+            pairs.append((a, b))
+
+        # Each private product has its own typed input port. Compare
+        # the entire enclosing DAG once, including how subtotals are
+        # shared by later groups. Then discharge every input premise.
+        inputs = tuple(a.bag for a, _ in pairs), tuple(b.bag for _, b in pairs)
+        if all(a.reads == b.reads for a, b in pairs) and same_enclosure(left, right, inputs=inputs):
+            if not all(_same_visits(a, b, row_bound) for a, b in pairs):
                 return None
             return "sequence" if left.logical_result_ordered() else "bag"
 
@@ -275,6 +297,9 @@ def product_reduction_observation(before, after, row_bound):
         # across a self-join of the shared result. The ordered input proof
         # above discharges the schedule premise for this one unchanged
         # site. The algebra must match every use under that single choice.
+        if len(pairs) != 1:
+            return None
+        (a, b), = pairs
         site = _single_reduction(left, a)
         if site is None or site != _single_reduction(right, b) or not _same_visits(a, b, row_bound, site):
             return None
