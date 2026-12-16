@@ -421,6 +421,12 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
                 source = nodes[node.input]
                 while isinstance(source, Limit) and source.offset is None and not source.ensure_at_most_one:
                     source = nodes[source.input]
+                # The local cap applies to qualifying join occurrences. A
+                # total filter leaves the input unordered. It stays below
+                # both prefixes when the local cap is removed.
+                if (isinstance(source, Filter) and _total_probe_expression(source.predicate)
+                        and isinstance(nodes[source.input], Join)):
+                    source = nodes[source.input]
                 local_prefix = (node.offset is None and isinstance(source, (Scan, Aggregate, Join))
                                 and unordered_local_limit(node, node.count))
                 if schemas is None or not ((node.count.value != 0 and node.id in inert_limits) or local_prefix):

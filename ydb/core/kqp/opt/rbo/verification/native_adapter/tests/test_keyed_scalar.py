@@ -202,6 +202,44 @@ def physical_lookup(*, output=False, block=True, broadcast=True):
     return initial, replace(final, plan=plan, stage_graph=graph)
 
 
+def limited_lookup(*, ordered, output, offset, count=1, **options):
+    """Local Take or TopSort, then a single result task with the final slice."""
+    initial, final = physical_lookup(output=output, **options)
+    *inputs, out = final.plan.nodes
+    *sources, join = final.stage_graph.stages
+    skip = ONE if offset else None
+    prefix = replace(ONE, value=count + int(offset))
+    take = Limit("take", initial.plan.root, replace(ONE, value=count), skip, "undefined")
+    before = initial.plan
+    extra = []
+    if ordered:
+        key = "answer" if output else "p"
+        sort = Sort("sorted", before.root, (SortOrder(key, True, True),), None, "undefined")
+        before = replace(before, nodes=(*before.nodes, sort))
+        take = replace(take, input=sort.id)
+        order = (SortOrder("s" if output else "p", True, True),)
+        local = Sort("local", out.input, order, prefix, "intermediate")
+        edge = StageEdge("gather", join.id, "result", 0, 0, 0, "merge", order=order)
+        copy = Project("copy", local.id, (Projection("alias", col(order[0].column)),), True)
+        extra.append(copy)
+        out = replace(out, columns=(Projection(out.columns[0].output, col("alias")),), ordered=True)
+        if offset:
+            extra.append(Limit("prefix", copy.id, prefix, None, "final"))
+    else:
+        local = Limit("local", out.input, prefix, None, "intermediate")
+        edge = StageEdge("gather", join.id, "result", 0, 0, 0, "union_all", parallel=False)
+    before = replace(before, nodes=(*before.nodes, take), root=take.id)
+    result = (*extra, replace(take, input=extra[-1].id if extra else local.id, phase="final"),
+              replace(out, input=take.id))
+    join = replace(join, nodes=(*join.nodes[:-1], local.id), outputs=(StageOutput(0, local.id),))
+    root = Stage("result", tuple(n.id for n in result), (local.id,), (StageOutput(0, out.id),), None)
+    graph = replace(final.stage_graph, root_stage=root.id, stages=(*sources, join, root),
+                    edges=(*final.stage_graph.edges, edge))
+    after = replace(final.plan, nodes=(*inputs, local, *result))
+    return (replace(initial, plan=before, unordered_result=not ordered),
+            replace(final, plan=after, stage_graph=graph, unordered_result=not ordered))
+
+
 def global_scalar_lookup(*, block=True):
     """Compare the uncorrelated scalar with a keyless block join filter."""
     initial, final = physical_lookup(block=block)
@@ -289,6 +327,76 @@ def numbered_lookup(*, ascending=True, offset=False, reverse=False, route="k"):
 
 @unittest.skipUnless(SOLVER, "requires Z3")
 class BroadcastScalarTest(unittest.TestCase):
+    def test_sliced_singleton_lookup_requires_the_same_complete_slice(self):
+        from rbo_verifier.physical_congruence import proves_endpoint
+
+        for ordered, output, offset in product((False, True), repeat=3):
+            with self.subTest(ordered=ordered, output=output, offset=offset):
+                a, b = limited_lookup(ordered=ordered, output=output, offset=offset)
+                self.assertFalse(proves_endpoint(ValidatedPlan(a), ValidatedPlan(b), 10**18))
+                p, t = a.tables
+                tables = p, replace(t, unique_keys=(UniqueKey(("k",), False),))
+                a, b = (replace(s, tables=tables) for s in (a, b))
+                self.assertTrue(proves_endpoint(ValidatedPlan(a), ValidatedPlan(b), 10**18))
+                self.assertEqual(verify.solve(verify.build_problem(a, b, 2, 5000, explicit_rows=True),
+                                              SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+                changed = change(a, "take", offset=None if offset else ONE)
+                self.assertFalse(proves_endpoint(ValidatedPlan(changed), ValidatedPlan(b), 10**18))
+                if ordered:
+                    key, = a.plan.node_map()["sorted"].order
+                    changed = change(a, "sorted", order=(replace(key, ascending=False),))
+                    self.assertFalse(proves_endpoint(ValidatedPlan(changed), ValidatedPlan(b), 10**18))
+
+    def test_one_fetch_of_a_positive_slice_needs_the_entire_broadcast_build(self):
+        from rbo_verifier.bounds import TableRowBounds
+        from rbo_verifier.physical_scalar import broadcast_guard, drained_join_guards, lookup_source_bound, witness_bound
+
+        empty = TableRowBounds(2, {"P": 0})
+        for ordered, output, offset in product((False, True), repeat=3):
+            with self.subTest(ordered=ordered, output=output, offset=offset):
+                a, b = limited_lookup(ordered=ordered, output=output, offset=offset)
+                self.assertEqual(broadcast_guard(b, b.plan.node_map()), "checked")
+                # The check is not a join key or a join predicate.
+                self.assertFalse(drained_join_guards(b, b.plan.node_map()))
+                self.assertEqual(lookup_source_bound(((a, b),), 10**18), empty)
+                self.assertEqual(witness_bound(((a, b),), TableRowBounds(10**18, {"P": 0})), empty)
+                hit = verify.solve(verify.build_problem(a, b, empty, 5000), SOLVER, empty, 5000)
+                self.assertEqual((hit.status, hit.witness_error_side), ("COUNTEREXAMPLE", "after"))
+                self.assertFalse(hit.witness["P"])
+                self.assertEqual(len(hit.witness["T"]), 2)
+
+    def test_cancelled_or_unmatched_prefix_cannot_certify_a_broadcast_error(self):
+        from rbo_verifier.bounds import TableRowBounds
+        from rbo_verifier.physical_scalar import broadcast_guard, witness_bound
+
+        for ordered, offset in product((False, True), repeat=2):
+            def lookup(**options):
+                return limited_lookup(ordered=ordered, output=True, offset=offset, **options)
+
+            a, b = lookup()
+            z, zero = lookup(count=0)
+            empty = TableRowBounds(2, {"P": 0})
+            check = verify.solve(verify.build_problem(z, zero, empty, 5000), SOLVER, empty, 5000)
+            self.assertEqual(check.status, "UNKNOWN")
+            _, shuffled = lookup(broadcast=False)
+            _, missing = lookup(block=False)
+            mismatch = {"limit" if ordered else "count": replace(ONE, value=3)}
+            cases = [zero, shuffled, missing, change(b, "local", **mismatch),
+                     change(b, "take", ensure_at_most_one=True),
+                     change(b, "take", offset=ONE, count=replace(ONE, value=2**64 - 1))]
+            if ordered:
+                cases.append(change(b, "copy", columns=(Projection("alias", col("p")),)))
+                if offset:
+                    cases.append(change(b, "prefix", count=ONE))
+            else:
+                cases.append(change(b, "local", offset=ONE))
+                *edges, gather = b.stage_graph.edges
+                graph = replace(b.stage_graph, edges=(*edges, replace(gather, parallel=True)))
+                cases.append(replace(b, stage_graph=graph))
+            for other in cases:
+                self.assertIsNone(broadcast_guard(other, other.plan.node_map()))
+                self.assertIsNone(witness_bound(((a, other),), 10**18))
+
     def test_merge_needs_both_join_inputs_even_when_the_other_is_empty(self):
         from rbo_verifier.bounds import TableRowBounds
         from rbo_verifier.physical_scalar import drained_join_guards, lookup_source_bound

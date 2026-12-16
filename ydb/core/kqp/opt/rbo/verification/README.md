@@ -132,6 +132,11 @@ one stage can disappear in a later rewrite. To check the whole logical
 result, pass the Initial archive as both the first input and the observation,
 and the last logical plan as the second input.
 
+For scalar subqueries, the [native endpoint](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+can show when a join must read a checked value even on an empty probe.
+The proof ends at the captured plan. Later MiniKQL execution can still
+fail, as in the [LIMIT 0 iterator failures](FINDINGS.md#a-single-empty-column-table-reproduces-the-limit-0-execution-errors).
+
 When a logical pair outgrows the explicit row model, the verifier can
 still look for a witness on up to two rows per table. It also tries the
 row evaluator when two logical window programs fail to match. A report

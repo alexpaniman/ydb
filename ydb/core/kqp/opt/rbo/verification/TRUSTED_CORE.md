@@ -2685,10 +2685,10 @@ evidence. The proof checks a keyed left join or a keyless block Cross
 at a buffered result. Both require a Map input on the left and a
 Broadcast on the right. A Cross with a residual filter lowers to a
 keyless inner join. Here the residual must directly compare a probe
-column with the checked value from the build. Direct copies,
-an optional column comparison and a complete sort followed by Merge
-may follow the join. Merge consumes all the sorted streams. A limit,
-a dead checked column or a different route prevents this inference.
+column with the checked value from the build. The result can use direct
+copies, a column comparison and a complete sort followed by Merge.
+The verifier traces live output columns through each copy. A dead
+checked column or a different join route prevents this inference.
 
 1. [Stage assignment](../rules/assign_stages.cpp) gives this keyed
    Map/Broadcast pair to MapJoin and uses the same route for Cross.
@@ -2708,6 +2708,19 @@ a dead checked column or a different route prevents this inference.
    totality obligation. The buffered comparison includes errors from all
    result slots. The diagnostic search can still inspect the guard itself.
 
+A result `LIMIT K OFFSET S` with positive K must request at least one
+row or end of stream. Both [Take](../../../../../../yql/essentials/minikql/comp_nodes/mkql_take.cpp)
+and [block Take](../../../../../../yql/essentials/minikql/comp_nodes/mkql_block_skiptake.cpp)
+fetch upstream on that request. Skip can only increase the demand.
+The verifier requires a local cap of K + S within Uint64, with no
+local offset. It recognizes a matching TopSort and Merge or a local
+Take and serial UnionAll. An additional global Take below Skip must
+match the same cap. Even if UnionAll reads just one join task, the
+[broadcast producer](../../../../../library/yql/dq/runtime/dq_output_consumer.cpp)
+sends every build row to that task. Its first fetch therefore requires
+the entire checked build. This argument says nothing about the unused
+probe rows. A zero limit can finish without requesting any input.
+
 If a full endpoint exceeds the explicit row budget and has this build
 shape, the [CLI](rbo_verifier/cli.py) can retry the **complete** comparison
 with at most two rows per table. All narrower table caps and input
@@ -2721,8 +2734,9 @@ OFFSET 2, which first changes a scalar result at three rows.
 
 There is a second way to prove demand on a native block join. The
 [physical scalar check](rbo_verifier/physical_scalar.py) starts at a
-positive final LIMIT over Merge. The local TopSorts must have the same
-positive count and order. The proof follows the data needed for a
+positive final LIMIT over Merge. The local TopSorts must match the
+requested prefix including any offset, and the Merge order.
+The proof follows the data needed for a
 successful result.
 
 1. The first request to [Merge](../../../../../library/yql/dq/runtime/dq_input_producer.cpp)
@@ -3748,6 +3762,19 @@ missing tuples. The bound counts input rows before Uint64 arithmetic.
 A full sort in a lookup with at most one row has no effect on the
 returned scalar. A checked COUNT in the captured plan can use a bound
 on its own grouping input to discharge its cardinality check.
+
+For a positive limit on the **outer result**, the
+[singleton lookup proof](rbo_verifier/subquery_congruence.py) starts with
+a scan and total row-wise operations. A single-valued lookup preserves
+one occurrence per probe before the scalar filter or projection. That
+gives the same bag of qualifying rows. The final comparison retains
+the slice and compares its optional order, count, offset and payload,
+including all legal tie choices. For an unordered local limit on a
+filtered join, the filter must be total and stay below the limit.
+Each task can retain the qualifying occurrences needed by the global
+slice and fill its remaining prefix arbitrarily. No task needs more
+than the global count plus offset. This proof never assumes a
+multiple-row lookup succeeds because a limit might hide the error.
 
 An ordered LIMIT 1 with a literal offset also supplies at most one row.
 To share it across equal parameter tuples, the scalar can copy an
