@@ -2366,6 +2366,24 @@ derived index, can use the maximum absolute endpoint when checking aggregate
 headroom. The verdict carries the range with the catalog identity. Uniform
 corpus and bisection runs reject verdicts containing these extra assumptions.
 
+When a range proof needs a smaller table, the [AVG diagnostic](rbo_verifier/average_limits.py)
+can try a second proof using key multiplicities. It restores the caller's
+table limits and keeps the proposed value ranges. A grouping field on
+the driving scan suggests a direct per-key cap. For a lookup, a group
+or a filter can bound how many dimension rows contribute. A second cap
+limits how many driving rows can join to each one. The caps include NULLs.
+
+The search estimates the group size with both multiplicities set to one.
+For example, a filter spanning twelve months can still admit twelve
+dates. The estimate guides how to divide the available rows between
+the two caps. The search can guess one when a correlated lookup hides
+the estimate. **No estimate is a proof.** The checker repeats the entire
+comparison at the proposed limits, including every other grouping set,
+observation and error. The [tests](ut/test_average_limits.py) cover
+renamed fields, a private pushed predicate, tighter caller limits and a
+failed second proof. A successful restriction leaves the original
+verdict unchanged.
+
 The [integral AVG search](rbo_verifier/average_probe.py) can return early
 only with `UNKNOWN` in binary64 mode. It first requires a structural
 comparison conditional on stable integral AVG and sample deviation.

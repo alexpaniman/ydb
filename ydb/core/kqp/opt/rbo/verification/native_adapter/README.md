@@ -1716,6 +1716,38 @@ multiplicity. Expect exit code 2 with `admitted: false` and extrema
 printf '%s\n' '[4,2]' '[5,2]' | python3 -m native_adapter check-stddev-group --type Int64
 ```
 
+### Using per-key limits for a rounded AVG
+
+When an AVG proof requires fewer contributing rows, check
+`restricted_proofs.key_rows.replay_bounds`. These arguments can leave
+the original table limits intact. Use the complete list, including any
+integer ranges. Each entry under `restricted_proofs` describes a separate
+sufficient domain. The original comparison stays `UNKNOWN`.
+
+For TPC-DS Q27, suppose the date dimension has at most 366 rows for
+any year. Bound the sales quantities and run the rewrite check from the verifier directory.
+
+```bash
+pair="$corpus/cases/tpcds-q27-r0-s0-expand-shared-subtrees"
+plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
+limits=(--rows=1000000000000000000
+        --integer-range=/Root/test/ds/store_sales.ss_quantity=-32768..32768
+        --max-key-rows=/Root/test/ds/date_dim:d_year=366)
+bin/kqp_rbo_verify --native "${plans[@]}" --solver "$solver" "${limits[@]}"
+```
+
+The first command exits with code 2. Its per-key proof also needs at
+most 751,032,532 sales per date key. Run the reported domain directly.
+
+```bash
+bin/kqp_rbo_verify --native "${plans[@]}" --solver "$solver" "${limits[@]}" \
+  --max-key-rows=/Root/test/ds/store_sales:ss_sold_date_sk=751032532
+```
+
+This returns `VERIFIED_BOUNDED` for the supplied restrictions. Check
+that your data satisfies them before applying the result. The verifier
+uses only the archives and the declared bounds.
+
 ### Comparing possible rounded results
 
 When a logical rewrite leaves a rounded aggregate unresolved, look for

@@ -3,6 +3,7 @@ PY3TEST()
 SIZE(MEDIUM)
 
 TEST_SRCS(
+    test_average_limits.py
     test_cardinality_projection.py
     test_checked_concat.py
     test_cli_budget.py
