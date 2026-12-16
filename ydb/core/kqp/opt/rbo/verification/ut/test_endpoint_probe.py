@@ -7,14 +7,14 @@ import json
 import math
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, endpoint_probe, moment_examples, restricted_proof
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, endpoint_probe, moment_examples, restricted_proof, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_inputs import moment_requirements
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds, resolve_table_bounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, BINARY64_SEMANTIC_MODE, Column, Expr, Table, UniqueKey,
+    Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Table, UniqueKey,
 )
 from .test_checked_concat import _logical_snapshot, _native_concat, _staged_top_snapshot
-from .test_verify import aggregate_stage_snapshot
+from .test_verify import SOLVER, aggregate_stage_snapshot
 
 BOUND = 10**18
 
@@ -35,7 +35,62 @@ def average(staged, *, grouped=False, duplicate=False, kind="Int16"):
                    plan=replace(plan.plan, nodes=tuple(nodes)))
 
 
+def counted_mean(staged, *, count="a.x"):
+    snapshot = average(staged, grouped=True, kind="Int64")
+    nodes = []
+    for node in snapshot.plan.nodes:
+        if isinstance(node, Aggregate):
+            if node.phase == "final":
+                trait = AggregateTrait("partial_n", "sum", "n", "Uint64", False, False, False)
+            else:
+                name = "partial_n" if node.phase == "intermediate" else "n"
+                trait = AggregateTrait(count, "count", name, "Uint64", False, False, False)
+            node = replace(node, aggregates=(*node.aggregates, trait))
+        nodes.append(node)
+    return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes), output=(*snapshot.plan.output, "n")))
+
+
 class EndpointProbeTest(unittest.TestCase):
+    def test_projected_counts_use_the_original_bound_and_routing(self):
+        left, right = counted_mean(False), counted_mean(True)
+        pair = left, right
+        report = endpoint_probe.explain((pair,), BOUND)
+        self.assertEqual(report["status"], "UNKNOWN")
+        self.assertIn("conditional_proof", report)
+        self.assertEqual(report["schedule_independent_projection"], {
+            "positions": [0, 2], "columns": ["a.k", "n"], "observation_kind": "bag",
+            "proof_method": "physical_reduction_projection",
+        })
+        self.assertNotIn("schedule_independent_projection", endpoint_probe.explain((pair, pair), BOUND))
+        edge, = right.stage_graph.edges
+        local = replace(edge, kind="map", keys=(), hash_function=None, use_spilling=None)
+        misrouted = replace(right, stage_graph=replace(right.stage_graph, edges=(local,)))
+        for changed in (misrouted, counted_mean(True, count="a.k")):
+            self.assertIsNone(bundle.endpoint_reduction_projection(((left, changed),), BOUND))
+
+    @unittest.skipUnless(SOLVER, "needs Z3")
+    def test_projected_counts_against_explicit_task_rows(self):
+        def select(snapshot):
+            return replace(snapshot, plan=replace(snapshot.plan, output=("a.k", "n")))
+
+        # Leave AVG live and compare the selected outputs without any stage fold.
+        left = select(counted_mean(False))
+        for column, expected in (("a.x", "VERIFIED_BOUNDED"), ("a.k", "COUNTEREXAMPLE")):
+            right = select(counted_mean(True, count=column))
+            problem = verify.build_problem(left, right, 2, 10000)
+            self.assertEqual(verify.solve(problem, SOLVER, 2, 10000).status, expected)
+
+    def test_decimal_projection_requires_a_visible_result(self):
+        for grouped in (False, True):
+            pair = tuple(aggregate_stage_snapshot("sum", grouped, side, input_type="Decimal(35,0)",
+                                                  nullable_input=True) for side in (False, True))
+            report = endpoint_probe.explain((pair,), BOUND)
+            self.assertEqual(report["status"], "UNKNOWN")
+            if grouped:
+                self.assertEqual(report["schedule_independent_projection"]["positions"], [0])
+            else:
+                self.assertNotIn("schedule_independent_projection", report)
+
     def test_replay_arguments_round_trip_all_limits_and_ambiguous_names(self):
         path = "/Root/a b"
         name = f"cluster:1:a;path:9:{path};path_id:3:1:2;sys_view:0:;version:1:1;"
@@ -68,6 +123,7 @@ class EndpointProbeTest(unittest.TestCase):
                 )
                 report = endpoint_probe.explain((pair,), BOUND)
                 self.assertEqual(report["status"], "UNKNOWN")
+                self.assertEqual(report["schedule_independent_projection"]["columns"], ["a.k"])
                 self.assertNotIn("witness", report)
                 example = report["initial_rounding_example"]
                 self.assertEqual(example["scope"], "initial_group_arithmetic")

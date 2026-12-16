@@ -3888,6 +3888,25 @@ open result at two rows per table. At one million the counts are
 138, three and 19 respectively. The TPC-DS counts include the seven
 queries captured with spilling enabled.
 
+For a single result, `schedule_independent_projection` can prove some
+columns together at the original bounds. Compared with `4ae7be9637a`,
+only this field changed in 21 physical reports. All 15,188 logical reports
+matched. The [projection check](TRUSTED_CORE.md#outputs-independent-of-rounding)
+keeps the original order and slice. Each complete result remains `UNKNOWN`.
+
+| Rows per base table | Open results with a projection | Newly covered at this bound |
+|---|---:|---|
+| 2 | 1 of 1 | TPC-DS Q17 |
+| 1,000,000 | 7 of 11 | TPC-DS Q7, Q13, Q26, Q27, Q35, Q85 |
+| 10¹⁸ | 13 of 19 | TPC-DS Q25, Q77 and ClickBench Q3, Q31, Q32, Q33 |
+
+In Q17, positions 0, 1, 2, 3, 7 and 11 agree as one ordered result.
+These are the three keys and all three counts. The check declined all
+135 Q17 variants across the three bounds with an empty scan, changed
+count input or output, reversed leading sort key or changed limit.
+Two alternating runs per binary at two rows averaged 2.59 seconds of
+CPU time before and 2.64 seconds after, including process startup.
+
 Q17 is the only open endpoint at two rows. Replaying the query's joins
 on the reported database gives a group of four store quantities
 `[2, 2, 9007199254740992, 9007199254740992]`. Adding them in ascending

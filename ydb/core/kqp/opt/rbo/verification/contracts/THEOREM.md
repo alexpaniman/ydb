@@ -134,11 +134,13 @@ possible outcomes even where different visit orders can cause overflow.
 For Decimal AVG each group must have fewer than 2⁶⁴ contributors.
 
 An optional [`schedule_independent_projection`](../TRUSTED_CORE.md#outputs-independent-of-rounding)
-in a logical rewrite or schedule report establishes equality of possible results projected
-to the listed positions without the joint schedule premise. This preserves
+in a logical rewrite, schedule or single-result physical endpoint report
+establishes equality of possible results projected to the listed positions
+under the original bounds without the joint schedule premise. This preserves
 row multiplicities and the original bag or sequence observation. It says
 nothing about values in omitted positions. A full
 `logical_reduction_projection` proof requires every position to survive.
+The physical diagnostic leaves the complete endpoint verdict unchanged.
 
 After ruling out model-domain exclusions, the ordinary row model may
 first try a sufficient proof for one symbolic outcome on each side.

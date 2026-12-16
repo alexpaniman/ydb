@@ -3655,6 +3655,21 @@ a full proof. The [tests](native_adapter/tests/test_group_csv.py) cover
 one-sided pruning, scalar errors, changed counts, aliases, HAVING,
 ordering, union port alignment and the Uint64 boundary.
 
+For a single physical result, [endpoint_reduction_projection](rbo_verifier/bundle.py)
+starts again from the original Initial and Final plans and the requested
+bounds. The [stage check](rbo_verifier/physical_congruence.py) must account
+for every partial state, prove that groups meet at one task, and match
+local sorted prefixes to the merge and global limit. The resulting logical
+plan must preserve the output schema and agree with Initial on whether
+order is observed. These checks alone say nothing about rounding.
+
+The projection proof above then compares the surviving tuples without
+assuming the same visit order or using any proposed input restriction.
+The diagnostic skips buffered queries with multiple results because an
+error in another result can suppress all rows. The [endpoint tests](ut/test_endpoint_probe.py)
+check a changed COUNT argument and a missing shuffle, and compare the
+projected outputs with explicitly routed rows in Z3.
+
 ### Identical logical window operations
 
 The native adapter tries the row interpreter first. If it cannot lower a
