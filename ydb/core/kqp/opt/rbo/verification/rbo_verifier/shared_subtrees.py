@@ -13,8 +13,9 @@ from .ir import (
     _total_probe_expression, plan_node_inputs,
 )
 from .logical_congruence import input_cardinality_bound
-from .projection_congruence import projected_observation
+from .projection_congruence import _total_at_site, projected_observation
 from .row_cardinality import outer_join_bound
+from .row_lifting import _pure_project
 from .split_aggregate import order_insensitive_split_arms
 from .types import DOUBLE
 
@@ -277,29 +278,40 @@ def shared_subtree_observation(left, right, bound):
     return None
 
 
-def _replayable_input(node):
+def _replayable_input(node, stable_group):
     """Only copy complete reads and deterministic operations on the same rows."""
     if isinstance(node, Scan):
         return node.pushed_limit is None and node.predicate is None
-    if isinstance(node, Filter) or isinstance(node, Join) and node.kind == "inner":
+    if isinstance(node, Filter) or isinstance(node, Join) and node.kind in {"inner", "left", "cross"}:
         return _total_probe_expression(node.predicate, decimal_arithmetic=True)
-    return _aliases(node)
+    if isinstance(node, Project):
+        return _pure_project(node, _total_at_site)
+    if isinstance(node, UnionAll):
+        return not node.ordered
+    if isinstance(node, Aggregate):
+        return (node.phase == "undefined" and not node.distinct_all
+                and all(not t.unwrap and not t.distinct for t in node.aggregates)
+                and stable_group(node.id))
+    return False
 
 
-def shared_input_inclusion(before, after, ordered):
+def shared_input_inclusion(before, after, ordered, row_bound):
     """Replay a shared scan order at every copy, without claiming the converse.
 
-    Copy only closed trees of row operations. All aggregate sites and
-    other choices stay outside the copied region. The reverse direction
-    would need one scan order that explains *all* independent copies.
+    Replay each closed producer with the same input visits and group
+    enumeration. Its subtotals must be stable at the requested bound.
+    The reverse direction would need a single execution explaining
+    *all* independent copies seen by the downstream reductions.
     """
     try:
         match = _match_expansion(before, after)
         if match is None:
             return None
-        nodes = match.source.snapshot.plan.node_map()
+        context = analyze_validated(match.source)
+        nodes = context.nodes
+        stable_group = order_independent_groups(context, row_bound, match.work_limit)
         for key in match.copies:
-            if not _replayable_input(nodes[key]) or any(
+            if not _replayable_input(nodes[key], stable_group) or any(
                     child not in match.copies for child in plan_node_inputs(nodes[key])):
                 return None
         ports = Counter(k for n in nodes.values() for k in plan_node_inputs(n))

@@ -98,7 +98,7 @@ class SharedSubtreeTests(unittest.TestCase):
         take2 = replace(take, id="take twice", input=order2.id)
         independent = snapshot((t,), s, order, take, f, again, order2, take2, replace(f2, input=take2.id), both)
         self.assertProof(before, independent, False)
-        self.assertIsNone(shared_input_inclusion(ValidatedPlan(before), ValidatedPlan(independent), False))
+        self.assertIsNone(shared_input_inclusion(ValidatedPlan(before), ValidatedPlan(independent), False, 2))
         self.assertKernel(before, independent, "COUNTEREXAMPLE")
 
     def test_copying_decimal_sum_at_the_saturation_boundary(self):
@@ -333,10 +333,42 @@ class SharedSubtreeTests(unittest.TestCase):
                 self.assertEqual(inclusion["shared_inputs"], [{"node": "s", "copies": 2}])
                 self.assertEqual(inclusion["proof_method"], "logical_shared_input_replay")
             wrong = expanded(replace(total, input="y"))
-            self.assertIsNone(shared_input_inclusion(ValidatedPlan(original), ValidatedPlan(wrong), bool(suffix)))
+            self.assertIsNone(shared_input_inclusion(ValidatedPlan(original), ValidatedPlan(wrong), bool(suffix), 12))
             if not suffix:
-                self.assertIsNone(shared_input_inclusion(ValidatedPlan(original), ValidatedPlan(separate), True))
+                self.assertIsNone(shared_input_inclusion(ValidatedPlan(original), ValidatedPlan(separate), True, 12))
                 self.assertKernel(original, wrong, "COUNTEREXAMPLE")
+
+    def test_replay_closed_subtotals_under_independent_rollups(self):
+        bound = 10**18
+
+        def plan(copied, *, precision=16, wrong=False):
+            kind = f"Decimal({precision},2)"
+            t = table("t", ("k", "Uint64", False), ("x", kind, True), ("y", kind, True))
+            nodes = []
+            total = AggregateTrait("x", "sum", "v", "Decimal(35,2)", True, False, False)
+            for suffix in ("1", "2") if copied else ("1",):
+                read, factor = scan(t, "s" + suffix, ""), scan(t, "r" + suffix, "r")
+                measure = "y" if wrong and suffix == "2" else "x"
+                group = Aggregate("g" + suffix, read.id, ("k",), (replace(total, input=measure),), "undefined", False)
+                pairs = Join("pairs" + suffix, group.id, factor.id, "cross", (),
+                             Expr("literal", result_type="Bool", nullable=False, value=True))
+                nodes.extend((read, group, factor, pairs))
+            a = Aggregate("a", "pairs1", (), (replace(total, input="v"),), "undefined", False)
+            b = replace(a, id="b", input="pairs2" if copied else "pairs1")
+            return snapshot((t,), *nodes, a, b, union("a", "b", "v", "v"))
+
+        original, separate = plan(False), plan(True)
+        # A subtotal fits. Repeating it for every row can saturate the
+        # outer sum. Independent rollups can replay a common visitation.
+        self.assertProof(original, separate, False, bound)
+        for a, b, direction in ((original, separate, "before"), (separate, original, "after")):
+            report = {"status": "UNKNOWN"}
+            _explain_reductions(report, (a, b), original, bound)
+            self.assertEqual(report["status"], "UNKNOWN")
+            self.assertEqual(report["outcome_inclusion"]["from"], direction)
+            self.assertEqual(report["outcome_inclusion"]["shared_inputs"], [{"node": "pairs1", "copies": 2}])
+        for a, b in ((original, plan(True, wrong=True)), (plan(False, precision=35), plan(True, precision=35))):
+            self.assertIsNone(shared_input_inclusion(ValidatedPlan(a), ValidatedPlan(b), False, bound))
 
     def test_one_sensitive_copy_cannot_hide_a_second_ordered_dependency(self):
         t = table("t", ("v", "Uint64", False))
@@ -374,7 +406,7 @@ class SharedSubtreeTests(unittest.TestCase):
         after = snapshot((t,), s, group, other, union(group.id, other.id, "y", "y"))
         before, after = (replace(s, semantic_mode=BINARY64_SEMANTIC_MODE) for s in (before, after))
         self.assertProof(before, after, False, 10**18)
-        self.assertIsNone(shared_input_inclusion(ValidatedPlan(before), ValidatedPlan(after), False))
+        self.assertIsNone(shared_input_inclusion(ValidatedPlan(before), ValidatedPlan(after), False, 10**18))
 
     def test_deeply_shared_union_uses_the_captured_ports(self):
         t = table("t", ("v", "Uint64", False))

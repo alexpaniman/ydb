@@ -38,6 +38,26 @@ def products(*, key=("k",), nullable=False, unique_driver=False):
                           semantic_mode=BINARY64_SEMANTIC_MODE) for body in ((cross, condition), (lookup,)))
 
 
+def subtotal_products():
+    """Two private joins feed different means. One mean has two consumers."""
+    def combine(snapshot):
+        copies = []
+        for node in snapshot.plan.nodes:
+            copy = replace(node, id=node.id + "2")
+            if isinstance(node, Join):
+                copy = replace(copy, left=node.left + "2", right=node.right + "2")
+            elif isinstance(node, (Filter, Aggregate)):
+                copy = replace(copy, input=node.input + "2")
+            if isinstance(node, Aggregate):
+                copy = replace(copy, aggregates=(replace(node.aggregates[0], input="v"),))
+            copies.append(copy)
+        arms = tuple(UnionInput(k, ("mean",)) for k in ("avg", "avg2", "avg"))
+        union = UnionAll("both", arms, ("mean",), False)
+        return replace(snapshot, plan=Plan((*snapshot.plan.nodes, *reversed(copies), union), "both", ("mean",), ()))
+
+    return tuple(map(combine, products()))
+
+
 def repeated_products(*, probe="k", unique_driver=False):
     """Multiple orders can match a single lookup. The order number is pruned."""
     left, right = products(unique_driver=unique_driver)
@@ -276,6 +296,26 @@ class ProductReductionTest(unittest.TestCase):
         self.assertRejected(change(left, "aliases", columns=changed), right)
         driver = left.plan.node_map()["t"]
         self.assertRejected(change(left, "t", columns=(*driver.columns, ScanColumn("extra", "extra"))), right)
+
+    def test_all_subtotal_inputs_and_shared_consumers_must_match(self):
+        left, right = subtotal_products()
+        for a, b in ((left, right), (right, left)):
+            proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+            self.assertEqual(proof.proof_method, "logical_product_reduction")
+        for key in ("rows", "rows2"):
+            self.assertRejected(left, change(right, key, predicate=boolean(False)))
+        first, second, _ = right.plan.node_map()["both"].inputs
+        self.assertRejected(left, change(right, "both", inputs=(first, second, second)))
+        mean = right.plan.node_map()["avg"].aggregates[0]
+        self.assertRejected(left, change(right, "avg2", aggregates=(mean,)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_subtotal_inputs_against_explicit_rows(self):
+        left, right = subtotal_products()
+        wrong = change(right, "rows2", predicate=boolean(False))
+        for other, expected in ((right, "VERIFIED_BOUNDED"), (wrong, "COUNTEREXAMPLE")):
+            problem = build_logical_kernel_problem_for_tests(left, other, 1, 10000)
+            self.assertEqual(solve(problem, SOLVER, 1, 10000).status, expected)
 
     def test_shared_rows_must_feed_only_groups(self):
         def append(snapshot, *nodes):

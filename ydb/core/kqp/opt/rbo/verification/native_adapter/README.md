@@ -1817,6 +1817,16 @@ python3 -m native_adapter verify "$pair/before.json" "$pair/after.json" \
   --observation "$pair/observation.json" --rows 1000000000000000000 --solver "$solver"
 ```
 
+TPC-DS Q77 illustrates three different results at this bound. Set
+`pair="$corpus/cases/tpcds-q77-r0-s0-$stage"` and run the same command
+for each stage.
+
+| Stage | Result | What the verifier checked |
+|---|---|---|
+| `push-filters-before-inlining` | `VERIFIED_BOUNDED` | All six rewritten joins deliver the same rows in the same order to the subtotals. |
+| `logical-rewrites-i` | `VERIFIED_BOUNDED` | [Flattening UNION ALL](../TRUSTED_CORE.md#reassociating-logical-union-all) preserves the column maps and the order of the three channels. |
+| `expand-shared-subtrees` | `UNKNOWN` | Three copies can reproduce each execution of the shared input `o15`. They may also allow new combinations of results. |
+
 The ordinary `verify` command can report `outcome_inclusion` for a
 shared input that becomes several copies. Run the same command with
 `pair="$corpus/cases/tpcds-q22-r0-s0-expand-shared-subtrees"`. The

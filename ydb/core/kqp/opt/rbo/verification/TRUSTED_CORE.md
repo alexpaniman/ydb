@@ -1262,13 +1262,17 @@ When a reduction comparison stays open, `logical_shared_input_replay`
 can prove [one direction](native_adapter/README.md#comparing-possible-rounded-results).
 First align the two graphs by consumer port. Build an expanded version
 of the smaller graph by copying operators at exactly the aligned uses.
-Every copied input must itself be copied down to complete scans. Only
-column aliases, filters and inner joins with total predicates can
-intervene. In particular no reduction, sort or limit is duplicated.
+Every copied input must itself be copied down to complete scans.
+The copied region admits total projections, filters, inner joins,
+left joins, cross joins and unordered UNION ALL. A complete logical
+group must pass the order independence check at the requested bound.
+The proof excludes DISTINCT, unwraps, windows, sorts and limits in
+that region.
 
 Fix an execution of the shared plan. Replay each scan at every copy
-in the same order. By induction on the copied operators, each copy
-delivers the original live rows to its consumer in the original order.
+in the same order. Choose the same group enumeration at every copy.
+By induction on the copied operators, each copy delivers the original
+live rows to its consumer in the original order.
 The rest of the execution can keep all its choices. Finally, projection
 congruence must match the reconstructed graph against the actual expanded
 plan, retaining the aggregate traits. An ordered observation requires a
@@ -3389,6 +3393,15 @@ uses. Each schedule can be replayed on the same live rows in both
 directions. The proof leaves physical routing and shuffles to the
 endpoint check.
 
+Several private products can change at once. Traverse the graph in
+consumer port order to propose a pairing, counting a shared input once.
+Give each pair its own input number. The enclosing operators must agree
+with those numbers in place, including every use of a shared subtotal.
+Then prove matching reads and visits for **each** numbered pair. In
+TPC-DS Q77 this checks six products, one each for sales and returns
+in three channels. A change to even the last product invalidates the
+proof. The single-site fallback below cannot combine several pairs.
+
 Filter pushdown can change both the input of an aggregate and a
 self-join of its output. TPC-DS Q39 uses a single set of averages and
 sample deviations in both join ports. When the enclosing operators
@@ -3406,6 +3419,28 @@ partitions and merges at the only reduction site. The
 then match every use of its result, including the predicates on both
 join ports. A second evaluation of that aggregate would require
 separate reasoning about whether its choices could differ.
+
+### Reassociating logical UNION ALL
+
+The [logical evaluator](rbo_verifier/relation.py) concatenates the
+live rows of an unordered UNION ALL in input port order. Each arm
+maps columns by position. Its output carries no ordered observation,
+but a downstream sum can still depend on that traversal. Flattening
+`(A UNION ALL B) UNION ALL C` keeps the same visits if the outer
+column mapping is composed with each inner mapping. Exchanging B
+and C could change a saturated Decimal SUM.
+
+[`logical_union_reassociation`](rbo_verifier/projection_congruence.py)
+requires the removed union to have a single consumer port and to
+forward every column once, allowing permutations. Two ports of the
+same parent count twice. Ordered unions can choose fresh permutations
+and stay in place. The proof excludes subplans, dependent inputs,
+partial row expressions, windows, selectors and split aggregates from
+the graph being flattened. It revalidates the resulting plan and
+compares both complete graphs by projection congruence, preserving all
+aggregate traits. The [tests](ut/test_projection_congruence.py)
+use Z3 to compare the actual live input sequences to SUM, including
+cases where the arithmetic encoder lacks sufficient headroom.
 
 ### Matching logical reduction schedules
 
