@@ -62,10 +62,11 @@ compares the Initial and routed Final results directly.
 
 [Q54 scalar inlining and the whole logical comparison](#q54-range-comparisons)
 now preserve the input to SUM through 10¹⁸. The remaining Decimal SUM
-rewrite gap is Q77 shared subtree expansion. It has a
-[conditional proof](native_adapter/README.md#bounding-decimal-sums-across-joins)
-with limits on the ranges of the two call center keys. The table of
-unrestricted results assumes none of these conditions.
+rewrite gap is Q77 shared subtree expansion. It proves up to
+70,710,681,654,187 rows per table. At 10¹⁸, [alternative proofs](native_adapter/README.md#bounding-decimal-sums-across-joins)
+limit the catalog sales table, the two call center keys or four absolute
+monetary totals. The table of unrestricted results assumes none of these
+conditions.
 
 The [filtered product proof](TRUSTED_CORE.md#filtered-products-feeding-logical-aggregates)
 closes filter pushdown in TPC-DS Q7, Q13, Q17, Q22, Q25, Q26, Q27,
@@ -86,6 +87,21 @@ The physical checks still need separate reasoning about shuffles.
 | 10 | 876 | 3 | 7 |
 | 1,000,000 | 875 | 3 | 8 |
 | 10¹⁸ | 873 | 3 | 10 |
+
+Compared with `755ea8ec76a`, the Q77 search raised the uniform bound
+from 50,000,002,500,000 to 70,710,681,654,187 rows and the call center
+limit from 2,500,000,250 to 5,000,000,498 groups per side.
+All four alternatives replayed as
+bounded proofs in both directions for the rewrite and whole logical pair
+and in the original direction for the physical endpoint. Only these
+three sets of restrictions changed across 15,188 logical reports and
+386 physical captures at three bounds. All 2,305 verifier tests and
+61 inspector tests passed.
+
+The Q77 search tried seven domains instead of eleven. Four alternating
+runs per binary on one CPU at 10¹⁸ rows took a mean of 3.87 seconds
+before and 3.30 after for the rewrite, and 4.62 and 3.79 for the whole
+logical result. These are CPU times including startup.
 
 Compared with `024ca5a0aaf`, the [native reader](TRUSTED_CORE.md#reading-repeated-type-annotations)
 and [batch verifier](offline/README.md#quick-batch-check) produced the
@@ -4143,7 +4159,7 @@ under `restricted_proofs` give sufficient options for each capture.
 | TPC-DS Q27 | 1 | `--table-rows /Root/test/ds/store_sales=274877906945` <br> `--integer-range /Root/test/ds/store_sales.ss_quantity=-32768..32768` |
 | TPC-DS Q35 | 1 | `--table-rows /Root/test/ds/customer=274877906945` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_college_count=-32768..32768` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_count=-32768..32768` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_employed_count=-32768..32768` |
 | TPC-DS Q54 | 1 | `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq` |
-| TPC-DS Q77 | 1 | `--integer-range /Root/test/ds/catalog_sales.cs_call_center_sk=0..2500000248` <br> `--integer-range /Root/test/ds/catalog_returns.cr_call_center_sk=0..2500000248` |
+| TPC-DS Q77 | 1 | `--integer-range /Root/test/ds/catalog_sales.cs_call_center_sk=0..5000000496` <br> `--integer-range /Root/test/ds/catalog_returns.cr_call_center_sk=0..5000000496` |
 | TPC-DS Q84 | 1 | `--max-text-bytes /Root/test/ds/customer.c_first_name=2147483646` |
 
 Q6 scalar inlining and its whole logical result now prove through 10¹⁸

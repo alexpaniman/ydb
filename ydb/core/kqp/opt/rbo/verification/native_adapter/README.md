@@ -1644,12 +1644,17 @@ The [join order check](../TRUSTED_CORE.md#checking-join-order-under-a-scalar-fil
 covers the logical plans only. The physical endpoint has a separate
 arithmetic obligation after routing.
 
-In Q77 a cross join repeats each subtotal once per group on the other
-side. Limiting both `catalog_sales.cs_call_center_sk` and
-`catalog_returns.cr_call_center_sk` to `0..2500000248` allows up to
-2,500,000,250 groups per side including NULL. Both ranges must hold
-for this proof. Use the entry's `replay_bounds` to repeat the whole set
-of conditions.
+In Q77 a cross join repeats each catalog subtotal once per group on
+the other side. The verifier proves shared subtree expansion, the whole
+logical comparison and the physical endpoint up to 70,710,681,654,187
+rows per table. At 10¹⁸ rows per table, any one of these alternatives
+suffices. Use the corresponding `replay_bounds` to reproduce it.
+
+* Cap just `catalog_sales` at 5,000,000,498 rows.
+* Limit both `catalog_sales.cs_call_center_sk` and
+  `catalog_returns.cr_call_center_sk` to `0..5000000496`. Each side
+  then has at most 5,000,000,498 groups including NULL.
+* Limit the absolute totals of the four catalog amounts below.
 
 `--max-decimal-abs-sum TABLE.COLUMN=N` requires each non-NULL input in
 that base column to be finite and the sum of its absolute scaled integers
@@ -1671,9 +1676,12 @@ python3 -m native_adapter verify-endpoint --capture "$q25" --solver "$z3" \
   --max-decimal-abs-sum /Root/test/ds/catalog_sales.cs_net_profit=100000000000000000
 ```
 
-In Q77 the four relevant columns are catalog sales' extended price and net
-profit and catalog returns' return amount and net loss. A bound of
-10,000,000,000,000,000 cents on each suffices at the same table size.
+For the third Q77 alternative, cap each of `catalog_sales.cs_ext_sales_price`,
+`catalog_sales.cs_net_profit`, `catalog_returns.cr_return_amount` and
+`catalog_returns.cr_net_loss` at 49,999,999,980,000,001 cents in absolute
+total. This leaves table sizes and call center keys unrestricted within
+the requested row bound.
+
 In Q54 a bound of 100,000,000,000,000,000 cents on
 `store_sales.ss_ext_sales_price` suffices together with the previously
 described March month-sequence lookup condition.
