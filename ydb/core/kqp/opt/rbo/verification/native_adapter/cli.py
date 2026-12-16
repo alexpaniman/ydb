@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from .archive import AdapterError, archive_digest, load_archive, require
+from .archive import AdapterError, MemberChecks, archive_digest, load_archive, require
 from .lower import Lowerer, SCOPE, lower
 
 
@@ -17,10 +17,10 @@ INPUT_CHECKS = (
 
 
 def load_for_verification(path, *, endpoint=False, observation=False, allow_native_context=False, assumed_udfs=None,
-                          window_program=False, explicit_rows=False, expected_hashes=None):
+                          window_program=False, explicit_rows=False, expected_hashes=None, checks=None):
     from rbo_verifier.ir import SnapshotError
     try:
-        archive, digest = load_archive(path, with_digest=True, share_types=True)
+        archive, digest = load_archive(path, with_digest=True, share_types=True, checks=checks)
         if expected_hashes is not None and path in expected_hashes:
             require(digest == expected_hashes[path], "native archive changed after resolving the rewrite")
         if window_program:
@@ -99,8 +99,9 @@ def main(arguments=None):
         return find(arguments[1:], partial(load_for_verification, endpoint=True),
                     logical, compare=compare)
     if arguments[:1] == ["verify"]:
+        from functools import partial
         from rbo_verifier.cli import report
-        return report(*check_pair(arguments[1:], load_for_verification))
+        return report(*check_pair(arguments[1:], partial(load_for_verification, checks=MemberChecks())))
     if arguments[:1] == ["verify-corpus"]:
         from .verify_corpus import main as check
         return check(arguments[1:])
@@ -109,7 +110,7 @@ def main(arguments=None):
         from rbo_verifier.cli import main as verify
         from .endpoints import load_capture
         from .json_example import subcolumn_example
-        endpoint = partial(load_for_verification, endpoint=True)
+        endpoint = partial(load_for_verification, endpoint=True, checks=MemberChecks())
         return verify(arguments[1:], native_loader=endpoint, native_capture_loader=partial(load_capture, load_endpoint=endpoint),
                       native_function_example=subcolumn_example)
     parser = argparse.ArgumentParser(description=__doc__)

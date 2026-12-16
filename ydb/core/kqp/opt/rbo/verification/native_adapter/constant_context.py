@@ -4,7 +4,7 @@ from rbo_verifier import smt
 from rbo_verifier.ir import _infer_expr, _parse_expr
 from rbo_verifier.scalar import Encoder
 
-from .archive import load_archive, unhex
+from .archive import MemberChecks, load_archive, unhex
 from .lower import Lowerer
 from .scalars import COMPARISON_CALLS
 from . import reannotation
@@ -238,7 +238,8 @@ def check_files(left, right, digests):
     if digests["before"] == digests["after"]:
         return "native_archive_identity"
     try:
-        archives = [load_archive(path, with_digest=True) for path in (left, right)]
+        checks = MemberChecks()
+        archives = [load_archive(path, with_digest=True, share_types=True, checks=checks) for path in (left, right)]
         if ([digest for _, digest in archives] == [digests["before"], digests["after"]]
                 and proves_constant_context(archives[0][0], archives[1][0])):
             return "native_expression_congruence"

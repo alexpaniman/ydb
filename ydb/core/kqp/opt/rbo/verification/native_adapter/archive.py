@@ -129,7 +129,36 @@ def _decode(data, *, parse_float=float):
     return json.loads(data, object_pairs_hook=_json_object, parse_constant=_invalid_constant, parse_float=parse_float)
 
 
-def _decode_readonly(data):
+class MemberChecks:
+    """Reuse checks on identical struct members within a native comparison.
+
+    Keys are complete JSON bytes. Values record the number of type nodes
+    validated at each enclosing depth. Never keep a decoded plan or an
+    object that a caller could mutate between reads.
+    """
+
+    MAX_ARRAYS = 1024
+    MAX_BYTES = 2 << 20
+
+    def __init__(self):
+        self._counts: dict[bytes, dict[int, int]] = {}
+        self._bytes = 0
+
+    def _decode(self, payload):
+        counts = self._counts.get(payload)
+        if counts is not None:
+            # The strict decoder already checked these exact bytes for
+            # duplicate keys and invalid constants. Make a fresh list.
+            return json.loads(payload), counts
+        values = _decode(payload)
+        counts = {}
+        if len(self._counts) < self.MAX_ARRAYS and self._bytes + len(payload) <= self.MAX_BYTES:
+            self._counts[payload] = counts
+            self._bytes += len(payload)
+        return values, counts
+
+
+def _decode_readonly(data, checks=None, member_counts=None):
     """Share identical struct member arrays within one read-only native plan."""
     # The exporter repeats entire input schemas at many expression nodes.
     # Match only its compact UTF-8 spelling. Neither an existing number
@@ -141,6 +170,7 @@ def _decode_readonly(data):
 
     tokens = {}
     members = {}
+    charges = {}
     chunks = []
     cursor = 0
     while (pos := data.find(start, cursor)) >= 0:
@@ -154,7 +184,11 @@ def _decode_readonly(data):
             # array will fail standalone decoding. Use the original reader
             # in that case, also preserving its diagnostics on invalid JSON.
             try:
-                values = _decode(payload)
+                if checks is None:
+                    values = _decode(payload)
+                else:
+                    values, counts = checks._decode(payload)
+                    charges[id(values)] = counts
             except (ValueError, RecursionError):
                 return _decode(data)
             token = f"0e+{len(tokens)}"
@@ -171,23 +205,34 @@ def _decode_readonly(data):
         return members[token] if token in members else float(token)
 
     try:
-        return _decode(b"".join(chunks), parse_float=restore)
+        raw = _decode(b"".join(chunks), parse_float=restore)
     except (ValueError, RecursionError):
         return _decode(data)
+    # Only the successful compressed parse contains these exact lists.
+    # A fallback must validate all lists from its own independent parse.
+    if member_counts is not None:
+        member_counts.update(charges)
+    return raw
 
 
-def load_json_artifact(path, *, share_types=False):
+def _read_document(path, share_types, checks, member_counts):
     data = _read_bytes(path)
     try:
-        raw = _decode_readonly(data) if share_types and len(data) >= _SHARE_TYPES_FROM else _decode(data)
+        raw = (_decode_readonly(data, checks, member_counts)
+               if share_types and len(data) >= _SHARE_TYPES_FROM else _decode(data))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise AdapterError(f"invalid archive JSON: {error}") from error
     return raw, hashlib.sha256(data).hexdigest()
 
 
-def load_archive(path, *, with_digest=False, share_types=False):
-    raw, digest = load_json_artifact(path, share_types=share_types)
-    archive = NativeArchive(raw)
+def load_json_artifact(path, *, share_types=False):
+    return _read_document(path, share_types, None, None)
+
+
+def load_archive(path, *, with_digest=False, share_types=False, checks=None):
+    counts = {}
+    raw, digest = _read_document(path, share_types, checks, counts)
+    archive = NativeArchive(raw, _member_counts=counts)
     return (archive, digest) if with_digest else archive
 
 
@@ -239,7 +284,7 @@ class _GraphCheck:
 
 
 class NativeArchive:
-    def __init__(self, raw):
+    def __init__(self, raw, *, _member_counts=None):
         keys(raw, {"format", "version", "observation", "root", "catalog", "catalog_complete",
                    "logical_complete", "operators", "expressions", "registry", "subplans",
                    "stage_graph_present", "stage_graph", "pg_syntax", "with_effects", "with_returning"},
@@ -261,7 +306,7 @@ class NativeArchive:
         self.registry = unique_map(raw["registry"])
         require(string(raw["root"]) in self.operators, "missing root operator")
         self._type_nodes = 0
-        self._member_counts = {}
+        self._member_counts = {} if _member_counts is None else _member_counts
         for item in self.registry.values():
             keys(item, {"id", "alias_hex", "column_hex"})
             require(re.fullmatch(r"0|[1-9][0-9]*", item["id"]) is not None, "IU ID must be canonical decimal")
@@ -353,9 +398,9 @@ class NativeArchive:
     def _members(self, items, depth):
         # All lists stay live in self.raw throughout validation. Reuse
         # only an identical list at the same depth and charge every visit.
-        key = id(items), depth
-        if key in self._member_counts:
-            self._type_nodes += self._member_counts[key]
+        counts = self._member_counts.setdefault(id(items), {})
+        if depth in counts:
+            self._type_nodes += counts[depth]
             require(self._type_nodes <= MAX_REFERENCES, "type depth/node budget exceeded")
             return
         initial = self._type_nodes
@@ -366,7 +411,7 @@ class NativeArchive:
             _check_hex(item["name_hex"])
             require(item["type"] is not None, "untyped struct member")
             self._type(item["type"], depth + 1)
-        self._member_counts[key] = self._type_nodes - initial
+        counts[depth] = self._type_nodes - initial
 
     @staticmethod
     def _edges(node):
