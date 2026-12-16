@@ -333,6 +333,27 @@ def double_average_examples():
                                f"SELECT {key}AVG({argument}) AS mean{extra} FROM `/Root/t`{predicate}{group};")
 
 
+def mixed_average_examples():
+    """Split integer averages with and without a second binary64 reduction."""
+    for first, second in (
+        ("COUNT(DISTINCT id)", "AVG(w)"),
+        ("AVG(DISTINCT w)", "AVG(v)"),
+        ("AVG(DISTINCT v)", "AVG(w)"),
+        ("AVG(DISTINCT v)", "AVG(DISTINCT w)"),
+        ("AVG(DISTINCT x)", "AVG(w)"),
+        ("SUM(DISTINCT x)", "AVG(v)"),
+        ("MIN(DISTINCT x)", "AVG(DISTINCT w)"),
+        ("AVG(DISTINCT w)", "AVG(x)"),
+        ("AVG(DISTINCT v)", "SUM(DISTINCT x)"),
+        ("AVG(DISTINCT v)", "MIN(x)"),
+    ):
+        for key, group in (("", ""), ("k, ", " GROUP BY k")):
+            for predicate in ("", " WHERE x = 2.0"):
+                for suffix in ("", " IS NULL"):
+                    yield ("PRAGMA YqlSelect='force';\n"
+                           f"SELECT {key}{first} AS a, {second}{suffix} AS b FROM `/Root/t`{predicate}{group};")
+
+
 def mixed_double_examples():
     """Split one or two sets across nullable and required floating arguments."""
     for reduced in ("COUNT", "SUM", "AVG", "MIN", "MAX"):
@@ -1231,6 +1252,11 @@ def prepare(directory, suite="subqueries"):
         fields = ", ".join(f"{name} {kind}" for name, kind in columns.items())
         return finish([f"CREATE TABLE `/Root/t` ({fields}, a Bool, b Bool, PRIMARY KEY(id)) WITH (Store = COLUMN);"])
 
+    if suite == "mixed-averages":
+        add("GeneratedAverage", None, mixed_average_examples())
+        return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, w Int16, v Int64, x Double, "
+                       "PRIMARY KEY(id)) WITH (Store = COLUMN);"])
+
     if suite in ("double-averages", "double-reductions", "double-distinct", "mixed-double", "double-presence"):
         if suite == "double-averages":
             add("GeneratedDoubleAverage", None, double_average_examples())
@@ -1439,7 +1465,7 @@ if __name__ == "__main__":
                                             "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
-                                            "double-reductions", "double-distinct", "mixed-double", "double-presence",
+                                            "double-reductions", "double-distinct", "mixed-double", "mixed-averages", "double-presence",
                                             "unary", "bitwise", "extrema", "integer-text", "some", "double-casts",
                                             "temporal", "temporal-periods", "unicode", "ilike", "ilike-indexed", "regexp",
                                             "olap-predicates", "olap-predicates-off", "olap-predicates-not",

@@ -7,12 +7,13 @@ A condition on the histogram of one gives no guarantee about the other.
 from dataclasses import replace
 
 from . import floating, smt
+from .aggregate_stability import bounded_average_sums
 from .bounds import rows_with_fixed_columns
 from .integral_average import integral_average_input
 from .integral_variance import integral_deviation_input
 from .ir import Aggregate, AggregateTrait, Filter, Project, Scan, Snapshot
 from .keys import scan_unique_key
-from .types import DOUBLE, INTEGER_TYPES, is_exact_group_type
+from .types import DOUBLE, INTEGER_TYPES, integer_bounds, is_exact_group_type
 
 
 def _contains_scan_key(source, columns, nodes, catalog):
@@ -110,9 +111,16 @@ def _double_comparisons(source, name, nodes):
 
 
 def stable_double_reduction(source, trait, nodes, *, distinct, max_rows=None):
-    """Prove that choosing representatives and reordering this set cannot affect the result."""
+    """Prove that representative and ordering choices preserve this binary64 result."""
     if trait.function == "count" or max_rows is not None and max_rows <= 1:
         return True
+    if integral_average_input(trait, allow_distinct=True):
+        if max_rows is None or max_rows >= 1 << 64:
+            return False
+        # DISTINCT groups the original integers before their conversion
+        # to Double. Each representable integer can contribute at most once.
+        low, high = integer_bounds(trait.state.source_type)
+        return bounded_average_sums(low, high - 1, max_rows, 1 if distinct else max_rows)
     for op, value in _double_comparisons(source, trait.input, nodes):
         # All these comparisons reject NULL and NaN. A nonzero
         # equality fixes one bit pattern. DISTINCT leaves at most one

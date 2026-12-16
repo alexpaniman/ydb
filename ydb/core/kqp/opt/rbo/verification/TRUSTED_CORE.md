@@ -3270,7 +3270,8 @@ traits at one site always agree. Binary64 plans can match integral AVG and
 sample deviation this way. In the default mode ordinary Decimal SUM
 and AVG can rely on the schedule. All other traits retain their usual checks.
 
-For logical Double DISTINCT expansion the [group matcher](rbo_verifier/double_reductions.py)
+For DISTINCT expansion with a Double input or an integer AVG,
+the [group matcher](rbo_verifier/double_reductions.py)
 uses a separate condition, `joint_double_reduction_schedules_v1`.
 It reconstructs one group using the [split checks](#logical-aggregates-split-across-union-all)
 or the [private DISTINCT keys](#logical-double-grouping-and-distinct).
@@ -4604,6 +4605,10 @@ input, all partials are absent. The final row must restore zero for COUNT
 and NULL for the other aggregates. With keys, every arm covers all groups.
 The certificate only removes a checked unwrap when each contributing
 partial is required and the projection preserves the keys and outputs.
+When all results are nullable, the next projection can already rename
+the results or test them for NULL. Rebind the group keys inside each
+total expression, preserve its output name and compare all consumers.
+An error check on a nullable result cannot disappear in this step.
 
 For unstaged Double reductions, each intermediate arm can flush its
 group map between any two visited rows. The [row evaluator](rbo_verifier/relation.py)
@@ -4621,7 +4626,14 @@ for a later AVG. Separate flushes of MIN(Double) can pass `2^53`, `1`
 and `-2^53` through an Int64 cast to AVG. Adding the first two in
 binary64 loses the unit. Cancelling the large values first preserves it.
 
-The [Double split proof](rbo_verifier/split_aggregate.py) requires exact
+In a mixed group the explicit model permutes complete states. A branch
+that does not produce an AVG carries a literal NULL in that position.
+Before permutation, the [row evaluator](rbo_verifier/relation.py)
+supplies inert fields matching the producer's Double or integer AVG state.
+The NULL flag travels with those fields and excludes them from the final
+reduction. A missing state on a possibly present value is an error.
+
+The [binary64 split proof](rbo_verifier/split_aggregate.py) requires exact
 group keys. It reconstructs the direct reductions and checks each for
 stability before comparing the projected bags. With at most one source
 row per group no reduction can regroup values. The [group bound](rbo_verifier/aggregate_inputs.py)
@@ -4634,6 +4646,15 @@ For ordinary SUM or AVG it permits at most two input rows, since the only
 possible addition then combines two identical values. Larger sums could
 round differently. The [tests](ut/test_double_split.py) cover changed
 filters, extra deduplication keys, incorrect state sources and empty groups.
+
+An integer AVG can occur with any of these reductions. Bound its count
+below 2⁶⁴ and check [both signs of each proper subtotal](rbo_verifier/aggregate_stability.py).
+An ordinary argument can repeat up to the group bound. A DISTINCT argument
+can contribute only once per source integer. For example, AVG(DISTINCT Int16)
+has at most 65,536 inputs even at a table bound of 10¹⁸. If one result
+can still round differently, the [projection check](rbo_verifier/reduction_projection.py)
+can retain the stable columns and NULL tests. It checks every filter and
+order key that can affect which rows survive.
 
 Internal nodes must have a single consumer and cannot be exposed through
 subplans. The verifier validates the reconstructed schema and compares

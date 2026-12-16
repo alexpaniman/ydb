@@ -1,4 +1,4 @@
-"""Match the inputs of a logical Double group before and after DISTINCT expansion.
+"""Match the inputs of a logical binary64 group before and after DISTINCT expansion.
 
 The match alone does not establish equivalence. A caller either checks
 which payloads can affect the observation or explicitly requires the
@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from .aggregate_inputs import direct_scan_group_bound, double_distinct_input, stable_double_reduction
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .bounds import RowBound
+from .integral_average import integral_average_input
 from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Project, SnapshotError
 from .projection_congruence import _selector_payloads_total, projected_observation
 from .split_aggregate import collapse_for_bag_proof
@@ -58,7 +59,7 @@ def _direct_group(original: ValidatedPlan, bound: RowBound) -> DoubleGroup | Non
         return None
 
     unstable = set()
-    has_double = False
+    has_reduction = False
     for t in group.aggregates:
         if t.unwrap:
             return None
@@ -67,16 +68,17 @@ def _direct_group(original: ValidatedPlan, bound: RowBound) -> DoubleGroup | Non
         # A Welford state is only supported for the single, unsplit
         # DISTINCT expansion. No claim about merging partial states.
         deviation = t.function == "stddev_samp" and t.distinct and len(group.aggregates) == 1
-        if schema[t.input].type != DOUBLE or not (t.binary64_reduction or deviation):
+        integer_mean = integral_average_input(t, allow_distinct=True)
+        if not integer_mean and (schema[t.input].type != DOUBLE or not (t.binary64_reduction or deviation)):
             return None
-        has_double = True
+        has_reduction = True
         # A wrapped count can change AVG presence. Do not silently use
         # the existence of a non-NULL input as a presence certificate.
-        if (t.binary64_average or deviation) and rows >= 1 << 64:
+        if (integer_mean or t.binary64_average or deviation) and rows >= 1 << 64:
             return None
         if not stable_double_reduction(nodes[group.input], t, nodes, distinct=t.distinct, max_rows=rows):
             unstable.add(t.output)
-    if not has_double:
+    if not has_reduction:
         return None
     return DoubleGroup(side, group, tuple(reversed(consumers)), frozenset(unstable))
 
@@ -85,9 +87,13 @@ def match_double_groups(left: ValidatedPlan, right: ValidatedPlan,
                         bound: RowBound) -> tuple[DoubleGroup, DoubleGroup] | None:
     """Check every argument, key, predicate, trait and consumer by input port."""
     for side in (left, right):
-        if side.snapshot.semantic_mode != BINARY64_SEMANTIC_MODE or not any(
-                n.uses_floating_schedule for n in side.snapshot.plan.nodes if isinstance(n, Aggregate)):
+        if side.snapshot.semantic_mode != BINARY64_SEMANTIC_MODE:
             return None
+    # Integral AVG also has a Double state, but it does not use the raw
+    # Double visitation model. Only splits need a new match in that case.
+    if not any(n.phase == "final" or n.uses_floating_schedule
+               for s in (left, right) for n in s.snapshot.plan.nodes if isinstance(n, Aggregate)):
+        return None
     try:
         a, b = (_direct_group(s, bound) for s in (left, right))
     except (AnalysisError, SnapshotError):

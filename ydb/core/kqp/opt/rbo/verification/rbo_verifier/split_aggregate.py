@@ -6,7 +6,8 @@ from dataclasses import replace
 from .aggregate_inputs import direct_scan_group_bound, fold_argument_deduplication, stable_double_reduction
 from .aggregate_stability import AggregateFacts, stable_aggregate
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
-from .ir import Aggregate, Expr, Filter, Project, Projection, Scan, SnapshotError, UnionAll, plan_node_inputs
+from .integral_average import integral_average_input
+from .ir import Aggregate, Expr, Filter, Project, Projection, Scan, SnapshotError, UnionAll, _total_probe_expression, plan_node_inputs
 from .logical_congruence import _padded_column, proven_observation
 from .scan_matching import filtered_scan, rename_predicate
 from .types import DOUBLE, INTEGER_TYPES, is_exact_group_type
@@ -131,6 +132,33 @@ def _merge_arm(arm, union, final, nodes, take, merged, arm_input):
     return domain
 
 
+def _group_consumer(project, final, keys, merged):
+    """Rebind the private group's keys, preserving every observed expression."""
+    names = dict(zip(final.keys, keys, strict=True))
+    if all(t.output_nullable for t in merged.values()):
+        # No required result needs an unwrap. The first consumer can
+        # already be the result projection or compute a NULL test.
+        if any(c.error_on_null or c.require_total or c.require_at_most_one is not None
+               or not _total_probe_expression(c.expression) for c in project.columns):
+            raise _OutsideSplit
+        names.update({k: k for k in merged})
+        return replace(project, columns=tuple(
+            replace(c, expression=rename_predicate(c.expression, names)) for c in project.columns))
+
+    # A required lane has a non-NULL producer in every group. Only
+    # remove the generated unwraps for exactly those lanes.
+    expected = {
+        name: Projection(name, Expr("column", column=name),
+                         error_on_null=not trait.output_nullable, require_total=not trait.output_nullable)
+        for name, trait in merged.items()
+    }
+    expected.update({k: Projection(k, Expr("column", column=k)) for k in final.keys})
+    if {c.output: c for c in project.columns} != expected:
+        raise _OutsideSplit
+    return replace(project, columns=tuple(
+        Projection(c.output, Expr("column", column=names.get(c.output, c.output))) for c in project.columns))
+
+
 def _collapse(validated):
     snapshot = validated.snapshot
     plan = snapshot.plan
@@ -215,26 +243,13 @@ def _collapse(validated):
         changed[final.id] = replace(final, input=source, keys=keys, phase="undefined",
                                     aggregates=tuple(merged[t.output] for t in final.aggregates))
         if grouped:
-            # Every arm emits the same groups. A required lane has exactly
-            # one non-NULL producer per group, so its checked unwrap is total.
-            # An optional lane may be NULL for the whole group. Leave it alone.
             if final.id in protected or len(parents[final.id]) != 1:
                 raise _OutsideSplit
             project, = parents[final.id]
             if (not isinstance(project, Project) or project.logical_window or project.id in removed
                     or project.id in changed or any(project.id in sub.consumers for sub in plan.subplans)):
                 raise _OutsideSplit
-            expected = {
-                name: Projection(name, Expr("column", column=name),
-                                 error_on_null=not trait.output_nullable, require_total=not trait.output_nullable)
-                for name, trait in merged.items()
-            }
-            expected.update({k: Projection(k, Expr("column", column=k)) for k in final.keys})
-            if {c.output: c for c in project.columns} != expected:
-                raise _OutsideSplit
-            names = dict(zip(final.keys, keys))
-            changed[project.id] = replace(project, columns=tuple(
-                Projection(c.output, Expr("column", column=names.get(c.output, c.output))) for c in project.columns))
+            changed[project.id] = _group_consumer(project, final, keys, merged)
 
     candidate = ValidatedPlan(replace(snapshot, plan=replace(
         plan, nodes=tuple(changed.get(n.id, n) for n in plan.nodes if n.id not in removed))))
@@ -276,9 +291,10 @@ def split_unwraps_total(validated):
         for node in candidate.snapshot.plan.nodes if isinstance(node, Project) for p in node.columns)
 
 
-def _has_double_partials(plan):
+def _has_binary64_partials(plan):
     return any(isinstance(n, Aggregate) and n.phase == "intermediate"
-               and any(plan.schemas[n.input][t.input].type == DOUBLE for t in n.aggregates)
+               and any(plan.schemas[n.input][t.input].type == DOUBLE or integral_average_input(t)
+                       for t in n.aggregates)
                for n in plan.snapshot.plan.nodes)
 
 
@@ -304,8 +320,9 @@ def _stable_split(original, collapsed, bound):
         for trait in group.aggregates:
             if trait.function == "count" or trait.output_type in INTEGER_TYPES:
                 continue
-            if (not trait.binary64_reduction or not stable_double_reduction(
-                    source, trait, nodes, distinct=trait.distinct, max_rows=rows)):
+            if not (trait.binary64_reduction or integral_average_input(trait, allow_distinct=True)):
+                return False
+            if not stable_double_reduction(source, trait, nodes, distinct=trait.distinct, max_rows=rows):
                 return False
     return True
 
@@ -317,7 +334,7 @@ def split_aggregate_observation(before, after, row_bound, *, exact_avg_inputs=Fa
         return None
     if left is before and right is after:
         return None
-    if ((_has_double_partials(before) or _has_double_partials(after))
+    if ((_has_binary64_partials(before) or _has_binary64_partials(after))
             and _stable_split(before, left, row_bound) and _stable_split(after, right, row_bound)):
         from .projection_congruence import projected_observation
         result = projected_observation(left, right, require_layout_change=False)

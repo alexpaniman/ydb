@@ -4016,9 +4016,11 @@ At 10¹⁸ rows, expanding the shared scan now proves by
 The scan supplies both a distinct count and a rounded AVG. The count
 arm contributes NULL to the average, so it can read the same bag in a
 different order. Both plans allow the same possible results even when
-two executions can disagree. The separate aggregate expansion and
-whole logical result still require a restriction for the average.
-Both prove the other four columns together at the full bound.
+two executions can disagree. For the separate aggregate expansion and
+whole logical result, both checks prove four columns together at the
+full bound. The fifth column, AVG(ResolutionWidth), also matches under
+the [joint schedule condition](#possible-results-under-matching-reduction-schedules).
+The ordinary verdict remains `UNKNOWN` for both comparisons.
 
 The shared scan proved in both directions at 0, 1, 2, 3, 10, 10⁶,
 2³⁸ + 1, 2³⁸ + 2 and 10¹⁸ rows. At two rows the explicit all-schedules
@@ -4136,11 +4138,17 @@ and declined 2,176, agreeing with the reference throughout.
 
 The ordinary logical command reports a [conditional proof](native_adapter/README.md#comparing-possible-rounded-results)
 at the original bound for Q17's open rewrite and whole logical result at
-two rows. At 10¹⁸ this covers 19 of 27 open rewrites (15 with rounding
-and four with Decimal SUM) and 12 of 17 open whole logical results.
+two rows. At 10¹⁸ this covers 20 of 27 open rewrites (16 with rounding
+and four with Decimal SUM) and 13 of 17 open whole logical results.
 These counts assume matching schedules. The top-level verdict stays
 `UNKNOWN`, even when the report also proves a subset of columns without
 that assumption.
+
+Compared with `6f8f22f8686`, four reports gained this condition at 10¹⁸.
+They cover ClickBench Q10's aggregate expansion and whole logical result,
+and two generated stages of `Aggregation-10.sql`. The standalone schedule
+command reproduced all four. All previous fields matched across 15,188
+reports. All 386 physical captures matched at all three bounds.
 
 Compared with `3151f6b0f42`, 97 reports gained a nested schedule proof.
 All previous fields matched across 15,188 reports. The dedicated command
@@ -4164,6 +4172,34 @@ a row update. Of these 528 choices, 96 gave the lower sample deviation
 on all three fields and 432 gave the higher value on all three.
 These counts describe the enumerated trees. They give no probabilities
 or evidence that a specific executable plan admits each tree.
+
+### Integer averages alongside DISTINCT reductions
+
+Generate `mixed-averages` with [the input generator](tools/regression_inputs.py)
+and capture through `Logical rewrites II` in generic mode. Use the first
+snapshot as the observation for both directions. The 80 inputs cover
+Int16 and Int64 averages, raw Double aggregates, grouped and global
+results, filters and NULL tests.
+
+| Rows per table | Proved at `6f8f22f8686` | Proved now | Unknown now | Unsupported now |
+|---|---:|---:|---:|---:|
+| 2 | 32 | 62 | 18 | 0 |
+| 3 | 8 | 26 | 54 | 0 |
+| 10¹⁸ | 0 | 20 | 60 | 0 |
+
+Both directions agreed on every input. Each open comparison supplied
+a joint schedule condition and a separate proof with a tighter input
+bound. All 266 rechecks of the reported bounds proved. Of these open
+comparisons, 246 also proved a subset of columns at the original bound.
+
+At two rows, `--explicit-rows` with Z3 reproduced all 124 proofs and
+36 unknowns. The structural checks used the split proof in 84 cases
+and the projection proof in 40. For negative controls, replace
+`IS NULL` by `IS NOT NULL` on the second result in just the expanded
+plan of each of the 40 applicable inputs. Both directions lost the
+structural and conditional schedule proofs at two and 10¹⁸ rows.
+At one row explicit SMT found witnesses in all 80 directions, 68 by
+disjoint outcomes and 12 by binary64 ground replay.
 
 ### Mixed Double reductions
 
