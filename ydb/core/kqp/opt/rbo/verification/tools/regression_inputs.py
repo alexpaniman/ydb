@@ -723,6 +723,7 @@ class ScalarCase:
     sql: str
     required: bool
     null_safe_key: str | None = None
+    sample_x: int | None = None
 
 
 def global_page_cases():
@@ -749,6 +750,32 @@ def global_page_cases():
                 }[probe]
                 yield ScalarCase(f"PRAGMA YqlSelect = 'force';\nSELECT {select} FROM `/Root/{table}`"
                                  f"{condition} ORDER BY k LIMIT 1 OFFSET {skip};", required)
+
+
+def global_gate_cases():
+    """Conjuncts that retain at least one failing probe, or can hide them all."""
+    # The sample uses keys 1 and 2. Positive keys are distinct, but
+    # two different keys can have the same x, including NULL.
+    for lookup, operand, gate, required, x in (
+        ("id>0l", "id", "id>1l", True, None),
+        ("id>0l", "id", "id>2l", False, None),
+        ("id>0l", "id", "id!=2l AND id>0l", True, None),
+        ("id>0l", "id", "id!=2l AND id>1l", False, None),
+        ("id>0l", "id", "x>0l", False, None),
+        ("x>0l", "id", "x>0l", True, 1),
+        ("x>0l", "id", "x>1l", False, 1),
+        ("x>0l", "x", "id!=2l", True, 1),
+        ("id>0l", "x", "id!=2l", False, None),
+        ("id>0l", "id", "x IS NULL OR x>0l", False, 0),
+        ("x>0l", "id", "x IS NULL OR x>0l", True, 1),
+        ("x>0l", "x", "x>0l", True, 1),
+    ):
+        test = f"{operand} > (SELECT x FROM `/Root/rhs` WHERE {lookup})"
+        for condition in (f"{test} AND ({gate})", f"({gate}) AND {test}"):
+            for skip in (0, 2):
+                sql = ("PRAGMA YqlSelect = 'force';\n"
+                       f"SELECT id AS k FROM `/Root/rhs` WHERE {condition} ORDER BY k LIMIT 1 OFFSET {skip};")
+                yield ScalarCase(sql, required, sample_x=x)
 
 
 def nullable_scalar_cases():
@@ -806,6 +833,7 @@ def scalar_type_cases():
 
 
 SCALAR_SUITES = {
+    "global-gates": ("GeneratedGate", global_gate_cases),
     "global-pages": ("GeneratedPage", global_page_cases),
     "nullable-scalars": ("GeneratedNullable", nullable_scalar_cases),
     "scalar-predicates": ("GeneratedPredicate", scalar_predicate_cases),
@@ -1055,7 +1083,7 @@ def prepare(directory, suite="subqueries"):
     if suite in SCALAR_SUITES:
         family, cases = SCALAR_SUITES[suite]
         add(family, None, (case.sql for case in cases()))
-        if suite == "global-pages":
+        if suite in ("global-pages", "global-gates"):
             return finish(global_scalar_schema())
         fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, e Int64"
         if suite == "scalar-types":

@@ -1073,10 +1073,40 @@ To reproduce either suite, use the [correlated lookup commands](#correlated-scal
 with `--suite keyed-pages` or `--suite global-pages` and
 `p="$work/stages/GeneratedPage-06.sql"`.
 
+### Global scalar comparisons under filters
+
+The `global-gates` suite has 48 queries. Compare Initial with each of
+`Inline scalar subplans` and `Inline duplicated definitions`. For example,
+
+```sql
+SELECT id AS k FROM `/Root/rhs`
+WHERE id > (SELECT x FROM `/Root/rhs` WHERE id > 0l) AND id > 1l
+ORDER BY k LIMIT 1 OFFSET 2;
+```
+
+Two positive integer primary keys force at least one key above 1.
+The sort consumes every qualifying row even when the offset skips them
+all. Raising the threshold to 2 lets keys 1 and 2 hide the failure.
+Other cases use nullable operands, multiple conditions and reversed
+conjuncts.
+
+At each stage, 24 queries prove and 24 stay open at both 2 and 10¹⁸
+rows per table. Explicit two-row SMT agrees in both directions. At
+`313e512f0c7`, all 48 inline comparisons were unknown at both bounds.
+For the later stage, 24 proved at two rows and all 48 exceeded the
+construction limit at 10¹⁸.
+
+The [mutation check](native_adapter/tests/check_nullable_scalars.py)
+empties the lookup feeding COUNT/MIN. At each stage it detects the lost
+error on every required read and leaves all potentially masked reads
+open, in both comparison directions.
+
 ### Replaying the scalar suites
 
 From the repository root with `RBO_Z3` set, choose `nullable-scalars`,
-`scalar-predicates`, `scalar-types` or `global-pages`.
+`scalar-predicates`, `scalar-types`, `global-pages` or `global-gates`.
+For the later stage replace `Inline scalar subplans` with
+`Inline duplicated definitions` when capturing `global-gates`.
 
 ```bash
 v=ydb/core/kqp/opt/rbo/verification

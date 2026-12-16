@@ -530,7 +530,7 @@ class GlobalScalarTests(unittest.TestCase):
                 for left, right in ((a, b), (b, a)):
                     self.assertEqual(self.solve(left, right, rows, explicit=explicit).status, expected)
 
-    def test_global_conjunct_requires_one_present_field_to_force_the_read(self):
+    def test_global_conjunct_requires_every_gate_and_a_present_operand(self):
         from rbo_verifier.global_scalar import global_use
 
         _, s = pair()
@@ -546,9 +546,32 @@ class GlobalScalarTests(unittest.TestCase):
             return global_use(snap, ValidatedPlan(snap).schemas)
 
         present = Expr("exists", (col("p"),))
-        self.assertEqual(use(present, test.predicate).nullable_operand, "p")
-        self.assertIsNone(use(Expr("not", (present,)), test.predicate))
-        self.assertIsNone(use(present, Expr("eq", (col("q"), col("s")))))
+        self.assertEqual(use(present, test.predicate).conditions, (present,))
+        absent = Expr("not", (present,))
+        self.assertEqual(use(absent, test.predicate).conditions, (absent, present))
+        other = Expr("eq", (col("q"), col("s")))
+        self.assertEqual(use(present, other).conditions, (present, Expr("exists", (col("q"),))))
+        self.assertIsNone(use(other, test.predicate))
+        self.assertIsNone(use(present, Expr("or", (test.predicate, other))))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_global_comparison_needs_a_row_passing_all_conjuncts(self):
+        def form(s, excluded):
+            filtered = self.filtered(s, *excluded)
+            lookup, probe, *middle, test = filtered.plan.nodes
+            test = replace(test, predicate=Expr("and", (probe.predicate, test.predicate)))
+            nodes = (lookup, replace(probe, predicate=None), *middle, test)
+            return replace(filtered, plan=replace(filtered.plan, nodes=nodes))
+
+        # With keys 7 and 8 each conjunct is true on some row, but
+        # neither row needs the scalar if both gates are present.
+        for excluded, expected in (((7,), "VERIFIED_BOUNDED"), ((7, 8), "UNKNOWN")):
+            a, b = (form(s, excluded) for s in pair())
+            for left, right in ((a, b), (b, a)):
+                self.assertIsNone(verify.build_transformation_pair_problem(
+                    left, right, 10**18, observation_snapshot=left, structural_only=True))
+                self.assertEqual(self.solve(left, right, 2, explicit=True).status, expected)
+                self.assertEqual(self.solve(left, right, 10**18).status, expected)
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_returned_scalar_can_have_a_guaranteed_probe(self):
