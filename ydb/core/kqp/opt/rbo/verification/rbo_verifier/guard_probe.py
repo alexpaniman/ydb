@@ -31,7 +31,8 @@ def _scalar_sites_only(problem):
             and problem.soundness_exclusion is not None
             and any(b.predicate != smt.FALSE for b in problem.soundness_exclusions)
             and all(b.scalar_guard_side in {"before", "after"}
-                    and (b.logical_guard_node is not None or b.matched_guard_node is not None)
+                    and (b.logical_guard_node is not None or b.matched_guard_node is not None
+                         or b.page_guard_node is not None)
                     for b in problem.soundness_exclusions))
 
 
@@ -87,7 +88,8 @@ def prepare(before, after, observation, bound, timeout_ms):
     # A self-join can need several base rows to produce each of the
     # two scalar values. Size the diagnostic for the checked side only.
     from .global_scalar import global_use, unread_bound
-    from .keyed_scalar import unprobed_key_bound
+    from .keyed_scalar import page_support, unprobed_key_bound
+    from .logical_scalar import returned_page
     width = 2
     for snapshot in (before, after):
         if not snapshot.plan.subplans:
@@ -96,7 +98,10 @@ def prepare(before, after, observation, bound, timeout_ms):
             if use is not None and use.guard is not None:
                 width = max(width, unread_bound(use) or 2)
             elif (support := unprobed_key_bound(validated)) is not None:
-                width = max(width, support[1])
+                rows = support[1]
+                if page := returned_page(snapshot):
+                    rows = page_support(validated, page, rows) or rows
+                width = max(width, rows)
     width = min(size, width)
     sample = width if isinstance(bound, int) else replace(bound, default=width)
     problem = verify.build_transformation_pair_problem(before, after, sample, timeout_ms,
@@ -165,11 +170,15 @@ def check(probe, solver, bound, timeout_ms):
         if not all(type(value) is bool for value in values) or not any(values):
             raise verify.SolverError("inconsistent scalar guard example")
         sites = tuple(site for site, failed in zip(sites, values, strict=True) if failed)
-    failed_guards = [
-        {"side": site.scalar_guard_side, "node": site.logical_guard_node or site.matched_guard_node,
-         "condition": "unprobed_group" if site.matched_guard_node is not None else "producer_count"}
-        for site in sites
-    ]
+    failed_guards = []
+    for site in sites:
+        if site.page_guard_node is not None:
+            node, condition = site.page_guard_node, "unread_page"
+        elif site.matched_guard_node is not None:
+            node, condition = site.matched_guard_node, "unprobed_group"
+        else:
+            node, condition = site.logical_guard_node, "producer_count"
+        failed_guards.append({"side": site.scalar_guard_side, "node": node, "condition": condition})
     reasons = {site.domain_reason for site in sites}
     reason = "a model-domain exclusion is reachable within the bound"
     if len(reasons) == 1 and None not in reasons:

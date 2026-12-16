@@ -451,9 +451,10 @@ class GlobalScalarTests(unittest.TestCase):
             yield replace(snapshot, plan=replace(snapshot.plan, nodes=(*prefix, result), output=("p", "result")))
 
     @staticmethod
-    def page(snapshot, skip):
-        order = Sort("sorted", snapshot.plan.root, (SortOrder("p", True, True),), None, "undefined")
+    def page(snapshot, skip, *, cap=None):
         one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        top = None if cap is None else replace(one, value=cap)
+        order = Sort("sorted", snapshot.plan.root, (SortOrder("p", True, True),), top, "undefined")
         limit = Limit("page", order.id, one, replace(one, value=skip), "undefined")
         return replace(snapshot, unordered_result=False,
                        plan=replace(snapshot.plan, nodes=(*snapshot.plan.nodes, order, limit), root=limit.id))
@@ -488,6 +489,46 @@ class GlobalScalarTests(unittest.TestCase):
             self.assertEqual(self.solve(third, self.dedup(third), explicit=explicit).status, "UNKNOWN")
         self.assertIsNone(verify.build_transformation_pair_problem(
             self.page(raw, 1), second, 1 << 64, observation_snapshot=second, structural_only=True))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_global_sort_cap_must_reach_the_first_requested_position(self):
+        from rbo_verifier.global_scalar import offset_use
+
+        raw, checked = map(self.same_table, self.returned_pair())
+        self.assertIsNone(offset_use(self.page(checked, 1, cap=1)))
+        for skip in (0, 1, 2):
+            left = self.page(raw, skip)
+            right = self.page(checked, skip, cap=skip + 1)
+            self.assertEqual(offset_use(right).skip, skip)
+            expected = "VERIFIED_BOUNDED" if skip < 2 else "UNKNOWN"
+            for rows, explicit in ((2, True), (10**18, False)):
+                self.assertEqual(self.solve(left, right, rows, explicit=explicit).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_gate_pushed_below_checked_comparison_keeps_unused_failures(self):
+        def form(s, unique):
+            table, *rest = s.tables
+            keys = (UniqueKey(("q",), False),) if unique else ()
+            table = replace(table, columns=(*table.columns, Column("q", "Int64", True)), unique_keys=keys)
+            lookup, probe, *middle, test = self.same_table(s).plan.nodes
+            probe = replace(probe, columns=(*probe.columns, ScanColumn("q", "q")))
+            present = Expr("exists", (col("q"),))
+            if s.plan.subplans:
+                test = replace(test, predicate=Expr("and", (test.predicate, present)))
+            else:
+                gate = Filter("gate", probe.id, present)
+                middle = [*middle[:-1], gate, replace(middle[-1], left=gate.id)]
+            snap = replace(s, tables=(table, *rest), plan=replace(s.plan, nodes=(lookup, probe, *middle, test)))
+            return self.page(snap, 2, cap=3 if not s.plan.subplans else None)
+
+        # A unique key counting NULL permits at most one row to fail
+        # the gate. Without it both lookup rows may be filtered away.
+        for unique in (False, True):
+            a, b = (form(s, unique) for s in pair())
+            expected = "VERIFIED_BOUNDED" if unique else "UNKNOWN"
+            for rows, explicit in ((2, True), (10**18, False)):
+                for left, right in ((a, b), (b, a)):
+                    self.assertEqual(self.solve(left, right, rows, explicit=explicit).status, expected)
 
     def test_global_conjunct_requires_one_present_field_to_force_the_read(self):
         from rbo_verifier.global_scalar import global_use

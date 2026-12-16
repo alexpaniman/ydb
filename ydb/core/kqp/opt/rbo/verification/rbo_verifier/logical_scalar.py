@@ -154,7 +154,7 @@ def blocking_filter(snapshot: Snapshot) -> Filter | None:
             if site.ensure_at_most_one:
                 return None
             if site.offset is not None:
-                if offset is not None or not _bounded_page(site):
+                if offset is not None:
                     return None
                 offset = site.id
         if isinstance(site, Sort):
@@ -167,12 +167,14 @@ def blocking_filter(snapshot: Snapshot) -> Filter | None:
     return site
 
 
-def _bounded_page(limit: Limit) -> bool:
-    """Keep both ends of a literal Skip/Take interval representable in Uint64."""
+def bounded_page(limit: Limit, top: Expr | None = None) -> bool:
+    """A positive Uint64 interval with at least one position below the sort cap."""
     skip, count = limit.offset, limit.count
     return (skip is not None and all(x.kind == "literal" and x.result_type == "Uint64"
                                      and type(x.value) is int for x in (skip, count))
-            and 0 <= skip.value < skip.value + count.value < 2**64)
+            and 0 <= skip.value < skip.value + count.value < 2**64
+            and (top is None or (top.kind == "literal" and top.result_type == "Uint64"
+                                 and type(top.value) is int and top.value > skip.value)))
 
 
 @dataclass(frozen=True)
@@ -181,13 +183,16 @@ class GuardReduction:
     rows: int
     matched: frozenset[tuple[str, str]]
     producers: frozenset[tuple[str, str]] = frozenset()
+    pages: frozenset[tuple[str, str]] = frozenset()
 
     def covers(self, exclusions: list[MismatchBranch]) -> bool:
-        # A matched site can exclude fewer failures than a raw producer.
-        # The two kinds must never be substituted for each other.
-        actual = {(e.scalar_guard_side, e.matched_guard_node, e.logical_guard_node) for e in exclusions}
-        expected = {(side, node, None) for side, node in self.matched}
-        expected.update((side, None, node) for side, node in self.producers)
+        # A matched group can be absent from a page. A producer can
+        # also fail without a match. Keep all three obligations distinct.
+        actual = {(e.scalar_guard_side, e.matched_guard_node, e.logical_guard_node, e.page_guard_node)
+                  for e in exclusions}
+        expected = {(side, node, None, None) for side, node in self.matched}
+        expected.update((side, None, node, None) for side, node in self.producers)
+        expected.update((side, None, None, node) for side, node in self.pages)
         return bool(expected) and len(exclusions) == len(expected) and actual == expected
 
 
@@ -199,6 +204,13 @@ class ReturnedPage:
     skip: int
     count: int
     order: tuple[SortOrder, ...]
+
+    def probe_order(self, probe: Mapping[str, Column]) -> tuple[SortOrder, ...]:
+        """A failing lookup has no defined payload to order by."""
+        if all(k.column in probe and family(probe[k.column].type) == "int" and k.comparison is None
+               for k in self.order):
+            return self.order
+        return ()
 
 
 def _page_order(nodes, source) -> tuple[SortOrder, ...]:
@@ -224,6 +236,7 @@ def returned_page(original: Snapshot) -> ReturnedPage | None:
     node, visible = nodes[original.plan.root], set(original.plan.output)
     skip, count = 0, None
     order = ()
+    page_input = None
     while (isinstance(node, Project) and not node.logical_window) or isinstance(node, (Sort, Limit)):
         if isinstance(node, Project):
             visible = _visible_inputs(node, visible)
@@ -234,18 +247,27 @@ def returned_page(original: Snapshot) -> ReturnedPage | None:
                 if node.ensure_at_most_one:
                     return None
                 if node.offset is not None:
-                    if not _bounded_page(node):
+                    if not bounded_page(node):
                         return None
                     skip = node.offset.value
                 cap = node.count
+                page_input = node.input
             else:
                 cap = node.limit
             if cap is not None:
-                if (count is not None or cap.kind != "literal" or cap.result_type != "Uint64"
+                if (cap.kind != "literal" or cap.result_type != "Uint64"
                         or type(cap.value) is not int or cap.value <= 0):
                     return None
-                count = cap.value
-                order = _page_order(nodes, node if isinstance(node, Sort) else nodes[node.input])
+                if count is not None:
+                    # TopSort(K) directly below Skip/Take selects the same
+                    # ordered prefix, including all permitted choices at ties.
+                    # Another sort or slice in between needs its own proof.
+                    if not isinstance(node, Sort) or node.id != page_input or cap.value <= skip:
+                        return None
+                    count = min(count, cap.value - skip)
+                else:
+                    count = cap.value
+                    order = _page_order(nodes, node if isinstance(node, Sort) else nodes[node.input])
         node = nodes[node.input]
     if count is None or not visible or not isinstance(node, Join) or node.kind != "left":
         return None
@@ -378,11 +400,7 @@ def _can_avoid_failure(evaluator, checked, side, complete_output, page, global_p
         if (not isinstance(join, Join) or join.kind != "left"
                 or join.right != checked.id or value not in page.visible):
             return None
-        # A checked payload has no defined value when its guard fails.
-        # Only independent probe columns can establish its position.
-        probe = evaluator.schemas[join.left]
-        order = page.order if all(k.column in probe and family(probe[k.column].type) == "int"
-                                  and k.comparison is None for k in page.order) else ()
+        order = page.probe_order(evaluator.schemas[join.left])
 
         def fails(row):
             cell = row.values[count]
@@ -448,11 +466,13 @@ def demanded_error(
     demanded = smt.and_(guard.predicate, smt.not_(safe))
     # Do not let a conditional congruence assume a total producer from
     # discharging just the unused-key exclusion.
-    # A keyed page may hide even a matched group. It has no reduction.
+    # A keyed page may hide even a matched group. Its own reduction
+    # must preserve the prefix through the last requested position.
     # A global page can miss the shared value only if it is empty.
     exclusions[index] = replace(
         guard, predicate=smt.and_(guard.predicate, smt.not_(demanded)), logical_guard_node=None,
         matched_guard_node=guard.logical_guard_node if page is None else None,
+        page_guard_node=guard.logical_guard_node if page is not None else None,
         domain_reason=("an unprobed scalar group may fail cardinality" if page is None else
                        "the result slice may omit a failing scalar group"))
     return RelationFamily(tuple(replace(o, error=smt.or_(o.error, demanded)) for o in result.outcomes))

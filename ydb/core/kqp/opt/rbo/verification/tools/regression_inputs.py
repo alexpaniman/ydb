@@ -674,6 +674,17 @@ def keyed_self_scalar_examples():
         yield f"{prefix}s.a, {scalar} AS v FROM `/Root/t1` AS s{where} ORDER BY s.a;"
 
 
+def keyed_page_examples():
+    """Only keys 1 and 2 can cause an error. Earlier rows can hide them."""
+    for group in ("r.b=s.b", "r.d=s.d", "r.b=s.b AND r.c=s.c"):
+        for op, end, direction, sign in ((">", "<", "ASC", 1), ("<", ">", "DESC", -1)):
+            for outer, offset in ((0, 0), (0, 1), (0, 2), (-1, 0), (-1, 1), (-2, 1), (1, 0), (1, 1)):
+                yield f"""PRAGMA YqlSelect='force';
+SELECT s.a, (SELECT r.e FROM `/Root/t1` AS r
+             WHERE {group} AND r.a {op} 0l AND r.a {end} {3 * sign}l) AS v
+FROM `/Root/t1` AS s WHERE s.a {op} {outer * sign}l ORDER BY s.a {direction} LIMIT 1 OFFSET {offset};"""
+
+
 def text_size_cases():
     """Vary the byte check independently of the two-byte separator in the output."""
     for coalesce in (False, True):
@@ -1032,9 +1043,12 @@ def prepare(directory, suite="subqueries"):
         add("GeneratedUnicode", None, unicode_examples())
         return finish([ddl])
 
-    if suite == "keyed-self-scalars":
-        add("GeneratedKeyed", None, keyed_self_scalar_examples())
+    if suite in ("keyed-self-scalars", "keyed-pages"):
         fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, d Int64, e Int64"
+        if suite == "keyed-pages":
+            add("GeneratedPage", None, keyed_page_examples())
+            return finish([f"CREATE TABLE `/Root/t1` ({fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
+        add("GeneratedKeyed", None, keyed_self_scalar_examples())
         return finish([f"CREATE TABLE `/Root/{table}` ({fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"
                        for table in ("t1", "t2")])
 
@@ -1366,7 +1380,7 @@ if __name__ == "__main__":
                                             "joins", "functions",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
-                                            "filtered-scalars", "distinct-scalars", "joined-scalars", "keyed-self-scalars",
+                                            "filtered-scalars", "distinct-scalars", "joined-scalars", "keyed-self-scalars", "keyed-pages",
                                             "mixed-moments",
                                             "decimal-boundaries", "integer-averages", "text-sizes", "joined-moments",
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",

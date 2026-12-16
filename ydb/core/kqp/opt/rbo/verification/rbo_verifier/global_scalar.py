@@ -14,7 +14,7 @@ from .ir import (
     Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort, UnionAll,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import GuardReduction, _bounded_page, _plain_projection, comparison_input, filter_read
+from .logical_scalar import GuardReduction, _plain_projection, bounded_page, comparison_input, filter_read
 from .physical_congruence import (
     _closed_lookup, _counted_scalar, _has_only_blocking_limits, _lookup_survives_probe, guarded_logical_bags,
 )
@@ -114,20 +114,21 @@ def _deduplicates(node: PlanNode) -> bool:
 
 
 def _sorted_offset(snapshot: Snapshot) -> int | None:
-    """One positive, literal page over a full sort, with no other slices."""
+    """One positive literal page over a sort which can reach the first requested row."""
     nodes = snapshot.plan.node_map()
     site = nodes[snapshot.plan.root]
     while _plain_projection(site):
         site = nodes[site.input]
-    if (not isinstance(site, Limit) or site.phase != "undefined" or site.ensure_at_most_one
-            or not _bounded_page(site)):
+    if not isinstance(site, Limit) or site.phase != "undefined" or site.ensure_at_most_one:
         return None
     source = nodes[site.input]
     while _plain_projection(source):
         source = nodes[source.input]
-    if not isinstance(source, Sort) or source.phase != "undefined" or not source.order:
+    if (not isinstance(source, Sort) or source.phase != "undefined" or not source.order
+            or not bounded_page(site, source.limit)):
         return None
-    if any((isinstance(n, Limit) and n is not site) or (isinstance(n, Sort) and n.limit is not None)
+    if any((isinstance(n, Limit) and n is not site)
+           or (isinstance(n, Sort) and n is not source and n.limit is not None)
            for n in nodes.values()):
         return None
     return site.offset.value
@@ -220,6 +221,30 @@ def _must_probe(comparison: GlobalUse, schemas, bound) -> bool:
         isinstance(probe, Scan) and _lookup_survives_probe(comparison.lookup, probe, (), schemas, bound))
 
 
+def _covers_checked_probes(a, b, bound, schemas):
+    """Every mandatory read on the checked side must invoke the original scalar."""
+    def equal(x, y):
+        return proven_observation(x, y, before_evaluation=True, row_bound=bound,
+                                  schemas=schemas, preserve_scan_order=False) == "bag"
+
+    if equal(a.probe, b.probe):
+        return True
+    if a.returned or b.returned or (a.guard is None) == (b.guard is None):
+        return False
+    # A conjunct such as x IS NOT NULL can move below the checked
+    # comparison. A surviving probe still occurs at the raw call. When
+    # no probe survives, the unused producer exclusion stays in force.
+    checked = a if a.guard is not None else b
+    nodes = checked.probe.plan.node_map()
+    gate = nodes[checked.probe.plan.root]
+    if not isinstance(gate, Filter):
+        return False
+    wider = _closed_lookup(checked.probe, nodes, gate.input, allow_branches=True)
+    if wider is None:
+        return False
+    return equal(wider, b.probe) if checked is a else equal(a.probe, wider)
+
+
 def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tuple[str, str], GlobalUse]:
     """Prove equality at the requested bound, subject to the returned guard sites."""
     if not any(isinstance(n, Project) and any(c.require_at_most_one is not None for c in n.columns)
@@ -250,15 +275,14 @@ def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tupl
             if require_probe and (comp.skip or comp.nullable_operand is not None
                                   or not _must_probe(comp, plan.schemas, bound)):
                 return {}
-        # A raw call checks every probe. In the admitted domain, a
-        # failing checked count with no required read is excluded.
-        # Compare probe multiplicities and the actual lookup values.
-        for x, y in ((a.probe, b.probe), (a.lookup, b.lookup)):
-            if proven_observation(x, y, before_evaluation=True, row_bound=bound,
-                                  schemas=(left.schemas, right.schemas), preserve_scan_order=False) != "bag":
-                return {}
-        # On success with any probes the lookup is empty or singleton.
-        # Without probes the comparison returns no rows on either side.
+        schemas = (left.schemas, right.schemas)
+        if not _covers_checked_probes(a, b, bound, schemas):
+            return {}
+        if proven_observation(a.lookup, b.lookup, before_evaluation=True, row_bound=bound,
+                              schemas=schemas, preserve_scan_order=False) != "bag":
+            return {}
+        # On admitted inputs a failing lookup forces both errors. On
+        # success compare the full bags with all original filters intact.
         return checked if guarded_logical_bags(left, right, bound, checked.keys(), allow_branches=True) else {}
     except SnapshotError:
         return {}
@@ -272,7 +296,7 @@ def global_scalar_equivalent(left, right, bound, originals, *, exclusions=()):
     })
 
 
-def _row_support(fragment: Snapshot, root: str) -> Counter[str] | None:
+def row_support(fragment: Snapshot, root: str) -> Counter[str] | None:
     """Bound the base rows needed to preserve one occurrence in a closed lookup.
 
     Every accepted node is monotone under deletion. Keep a derivation of
@@ -312,8 +336,8 @@ def _row_support(fragment: Snapshot, root: str) -> Counter[str] | None:
 
 def unprobed_bound(lookup: Snapshot, source: str, probe: Snapshot, consumer: str) -> int | None:
     """Keep two derivations per failing lookup. Probe rows need no witnesses."""
-    rows = _row_support(lookup, source)
-    if rows is None or _row_support(probe, consumer) is None:
+    rows = row_support(lookup, source)
+    if rows is None or row_support(probe, consumer) is None:
         return None
     return 2 * max(rows.values(), default=1)
 

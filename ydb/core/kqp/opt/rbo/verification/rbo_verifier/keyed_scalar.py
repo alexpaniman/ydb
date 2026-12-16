@@ -19,7 +19,7 @@ from .ir import (
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import (
-    GuardReduction, _plain_projection, blocking_filter, comparison_input, filter_read, preserves_filter_demand,
+    GuardReduction, ReturnedPage, _plain_projection, blocking_filter, comparison_input, filter_read, preserves_filter_demand,
     result_source, returned_page,
     unordered_inputs,
 )
@@ -352,26 +352,27 @@ def guarded_keyed_scalar(left, right, bound, originals, exclusions):
     """Prove only the semantic obligation on inputs admitted by the evaluator.
 
     A raw exclusion rules out every failing group. A matched exclusion
-    instead turns a consumed failure into a query error and rules out any
-    failure with no failing probe. Thus on admitted inputs, for both kinds
-    of site, any error is exactly a count above one at a probe. No timing
-    assumption is needed. The solver must still check the exclusions.
+    or page exclusion turns a mandatory read of a failure into an error
+    and rules out producer failures with no such read. In all three
+    cases, on admitted inputs, an error is equivalent to a count above
+    one at some probe. The solver must still check the exclusions.
     """
-    sites = {b.scalar_guard_side: b.logical_guard_node or b.matched_guard_node for b in exclusions}
+    sites = {b.scalar_guard_side: b.logical_guard_node or b.matched_guard_node or b.page_guard_node for b in exclusions}
     if len(sites) != len(exclusions):
         return False
     raw = {b.scalar_guard_side for b in exclusions if b.logical_guard_node is not None}
-    return _guarded_bags(left, right, bound, originals, sites, raw)
+    pages = {b.scalar_guard_side for b in exclusions if b.page_guard_node is not None}
+    return _guarded_bags(left, right, bound, originals, sites, raw, pages)
 
 
-def _guarded_bags(left, right, bound, originals, sites, raw):
+def _guarded_bags(left, right, bound, originals, sites, raw, pages):
     """Compare outputs and attached counts at the original bound, subject to the named exclusions."""
     if not sites or not sites.keys() <= {"before", "after"} or any(s.semantic_mode or s.stage_graph for s in originals):
         return False
-    # When all producer failures are excluded, equal attached counts
-    # also rule out a failing original invocation. No filter needs to
-    # consume a lookup on rows skipped by an offset in that case.
-    if sites.keys() != raw and not all(preserves_filter_demand(s) for s in originals):
+    # On a page, the evaluator excludes every producer failure unless
+    # the returned rows must read a failing match. Only a separate
+    # matched-filter exclusion needs a proof of pre-sort filter demand.
+    if sites.keys() - raw - pages and not all(preserves_filter_demand(s) for s in originals):
         return False
     try:
         obligations = []
@@ -437,23 +438,70 @@ def unprobed_key_bound(validated: ValidatedPlan) -> tuple[str, int] | None:
     return (checked.id, width) if width is not None else None
 
 
+def page_support(validated: ValidatedPlan, page: ReturnedPage, width: int) -> int | None:
+    """Keep two lookup derivations and the entire prefix through the page.
+
+    Start from a guard recognized by unprobed_key_bound. The complete
+    group key makes the left join emit one row per probe.
+    Deleting lookup rows can change its payload or remove its match, but
+    never its position among the surviving probes or create a failure.
+    Retain one derivation of each probe in the chosen prefix, including
+    skipped rows. The same tie order still witnesses an unread failure.
+    """
+    from .global_scalar import row_support
+
+    snapshot = validated.snapshot
+    (checked, column), = _guards(snapshot.plan)
+    nodes = snapshot.plan.node_map()
+    join = nodes.get(page.join)
+    if (not isinstance(join, Join) or join.right != checked.id or column.output not in page.visible
+            or copy_column(column.require_at_most_one, column.require_at_most_one) not in checked.columns):
+        return None
+    probe = validated.schemas[join.left]
+    if not page.probe_order(probe):
+        return None
+    group = nodes[checked.input]
+    copies = {c.output: c.expression.column for c in checked.columns if c.expression.kind == "column"}
+    if {copies.get(k.right) for k in join.keys} != set(group.keys):
+        return None
+    for key in join.keys:
+        dtype = probe[key.left].type
+        if dtype != validated.schemas[checked.id][key.right].type or not is_exact_group_type(dtype):
+            return None
+    probes = row_support(snapshot, join.left)
+    lookup = row_support(snapshot, group.input)
+    if probes is None or lookup is None or not probes.keys() & lookup.keys():
+        # Reserve the larger search for sources shared with the probe.
+        # A separate probe table can be empty on a failing lookup.
+        return None
+    stop = page.skip + page.count
+    slots = max(2 * lookup[name] + stop * probes[name] for name in probes)
+    # Keep large LIMITs on the cheap producer check. This is a cost
+    # threshold only, never a truncation of the prefix to be preserved.
+    return max(width, slots) if slots <= 6 else None
+
+
 def guard_reduction(left, right, bound, originals) -> GuardReduction | None:
-    """Keep two derivations of a failing group, never the positions of its probes."""
+    """Keep the rows needed to preserve each possible unused failure."""
     sites = {}
     maximum = 0
-    for side, validated in (("before", left), ("after", right)):
+    raw, pages = set(), set()
+    for side, validated, original in zip(("before", "after"), (left, right), originals, strict=True):
         support = unprobed_key_bound(validated)
         if support is None:
             # _guarded_bags rejects any guard absent from sites.
             continue
         sites[side], width = support
+        if page := returned_page(original):
+            page_width = page_support(validated, page, width)
+            if page_width is None:
+                raw.add(side)
+            else:
+                width = page_width
+                pages.add(side)
         maximum = max(maximum, width)
-    # Deletion can change which rows reach a result page. For these
-    # sites exclude *every* producer failure, even a matched one.
-    # Its two derivations survive without retaining any other probes.
-    raw = frozenset(side for side, original in zip(("before", "after"), originals, strict=True)
-                    if side in sites and returned_page(original) is not None)
-    if not _guarded_bags(left, right, bound, originals, sites, raw=raw):
+    if not _guarded_bags(left, right, bound, originals, sites, raw, pages):
         return None
     producers = frozenset((side, sites[side]) for side in raw)
-    return GuardReduction(maximum, frozenset(sites.items()) - producers, producers)
+    sliced = frozenset((side, sites[side]) for side in pages)
+    return GuardReduction(maximum, frozenset(sites.items()) - producers - sliced, producers=producers, pages=sliced)

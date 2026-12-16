@@ -1074,10 +1074,16 @@ def _build_problem(
         router = Router(script)
         soundness_exclusions: list[MismatchBranch] = []
         model_demand = separate_stage_choices and before.stage_graph is None and after.stage_graph is None
-        # A keyed page can force a read even when the slice does not
-        # drain its input. Count rows only on the unreduced database:
-        # deleting a safe row could force a failure onto the page.
-        check_pages = model_demand and solver_row_bound is None
+        # Deleting a safe probe can force a failure onto the page. Only
+        # a reduction that preserves its prefix may check the slice.
+        def page_source(side, original):
+            if model_demand and (solver_row_bound is None or (
+                    guard_reduction and any(s == side for s, _ in guard_reduction.pages))):
+                return original
+            return None
+
+        before_page = page_source("before", originals[0])
+        after_page = page_source("after", originals[1])
         # A positive TopSort still reads every filter input. Its output can
         # omit a failing projected scalar, even after stripping the terminal.
         complete_output = terminals is None or all(not t.start and t.limit is None for t in terminals)
@@ -1096,7 +1102,7 @@ def _build_problem(
             choice_scope="before" if separate_stage_choices else None,
             model_scalar_demand=model_demand,
             complete_output=complete_output,
-            page_source=originals[0] if check_pages else None,
+            page_source=before_page,
             global_page_source=originals[0] if check_global_page else None,
         )
         if separate_stage_choices and observed_order is None:
@@ -1107,7 +1113,7 @@ def _build_problem(
             choice_scope="after" if separate_stage_choices else None,
             model_scalar_demand=model_demand,
             complete_output=complete_output,
-            page_source=originals[1] if check_pages else None,
+            page_source=after_page,
             global_page_source=originals[1] if check_global_page else None,
         )
         if boundary_observer is not None:
