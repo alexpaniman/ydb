@@ -723,7 +723,7 @@ class ScalarCase:
     sql: str
     required: bool
     null_safe_key: str | None = None
-    sample_x: int | None = None
+    sample_value: int | None = None
 
 
 def global_page_cases():
@@ -775,7 +775,31 @@ def global_gate_cases():
             for skip in (0, 2):
                 sql = ("PRAGMA YqlSelect = 'force';\n"
                        f"SELECT id AS k FROM `/Root/rhs` WHERE {condition} ORDER BY k LIMIT 1 OFFSET {skip};")
-                yield ScalarCase(sql, required, sample_x=x)
+                yield ScalarCase(sql, required, sample_value=x)
+
+
+def keyed_gate_cases():
+    """Keep the filter with the scalar or push it down before the reattachment."""
+    for key, lookup, operand, gate, required in (
+        ("b", "r.a>0l", "s.a", "s.a>1l", True),
+        ("b", "r.a>0l", "s.a", "s.a>2l", False),
+        ("b", "r.a>0l", "s.a", "s.a!=2l AND s.a>0l", True),
+        ("b", "r.a>0l", "s.a", "s.a!=2l AND s.a>1l", False),
+        ("b", "r.e>0l", "s.e", "s.a!=2l", True),
+        ("b", "r.a>0l", "s.e", "s.a!=2l", False),
+        ("b", "r.e>0l", "s.a", "s.e>0l", True),
+        ("b", "r.a>0l", "s.a", "s.e>0l", False),
+        ("d", "r.a>0l", "s.a", "s.d IS NOT NULL", True),
+        ("d", "r.a>0l", "s.a", "s.d>0l", False),
+        ("d", "r.a>0l", "s.d", "s.a>1l", True),
+        ("d", "r.a>0l", "s.d", "s.a>2l", False),
+    ):
+        test = f"{operand} > (SELECT r.e FROM `/Root/t1` AS r WHERE r.{key}=s.{key} AND {lookup})"
+        for condition in (f"{test} AND ({gate})", f"({gate}) AND {test}"):
+            for suffix in ("", " ORDER BY k LIMIT 1 OFFSET 2"):
+                sql = ("PRAGMA YqlSelect = 'force';\n"
+                       f"SELECT s.a AS k FROM `/Root/t1` AS s WHERE {condition}{suffix};")
+                yield ScalarCase(sql, required, sample_value=1 if lookup == "r.e>0l" else None)
 
 
 def nullable_scalar_cases():
@@ -834,6 +858,7 @@ def scalar_type_cases():
 
 SCALAR_SUITES = {
     "global-gates": ("GeneratedGate", global_gate_cases),
+    "keyed-gates": ("GeneratedGate", keyed_gate_cases),
     "global-pages": ("GeneratedPage", global_page_cases),
     "nullable-scalars": ("GeneratedNullable", nullable_scalar_cases),
     "scalar-predicates": ("GeneratedPredicate", scalar_predicate_cases),
@@ -1071,13 +1096,13 @@ def prepare(directory, suite="subqueries"):
         add("GeneratedUnicode", None, unicode_examples())
         return finish([ddl])
 
-    if suite in ("keyed-self-scalars", "keyed-pages"):
-        fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, d Int64, e Int64"
-        if suite == "keyed-pages":
-            add("GeneratedPage", None, keyed_page_examples())
-            return finish([f"CREATE TABLE `/Root/t1` ({fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
+    keyed_fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, d Int64, e Int64"
+    if suite == "keyed-pages":
+        add("GeneratedPage", None, keyed_page_examples())
+        return finish([f"CREATE TABLE `/Root/t1` ({keyed_fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
+    if suite == "keyed-self-scalars":
         add("GeneratedKeyed", None, keyed_self_scalar_examples())
-        return finish([f"CREATE TABLE `/Root/{table}` ({fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"
+        return finish([f"CREATE TABLE `/Root/{table}` ({keyed_fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"
                        for table in ("t1", "t2")])
 
     if suite in SCALAR_SUITES:
@@ -1085,6 +1110,8 @@ def prepare(directory, suite="subqueries"):
         add(family, None, (case.sql for case in cases()))
         if suite in ("global-pages", "global-gates"):
             return finish(global_scalar_schema())
+        if suite == "keyed-gates":
+            return finish([f"CREATE TABLE `/Root/t1` ({keyed_fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
         fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, e Int64"
         if suite == "scalar-types":
             for name, dtype in SCALAR_FIELDS.items():

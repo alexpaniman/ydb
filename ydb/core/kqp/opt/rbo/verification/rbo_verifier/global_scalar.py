@@ -12,10 +12,10 @@ from functools import cache
 
 from .ir import (
     Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan,
-    Snapshot, SnapshotError, Sort, UnionAll, _conjuncts, _total_probe_expression, expression_columns,
+    Snapshot, SnapshotError, Sort, UnionAll,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import GuardReduction, _plain_projection, bounded_page, comparison_input, filter_read
+from .logical_scalar import GuardReduction, _plain_projection, bounded_page, comparison_input, read_conditions
 from .physical_congruence import (
     _closed_lookup, _counted_scalar, _has_only_blocking_limits, _lookup_survives_probe, guarded_logical_bags,
 )
@@ -43,31 +43,9 @@ class _Demand:
 
 
 def _comparison(predicate, value, probe, probe_columns):
-    """Find a single required comparison and sufficient conditions for reading it."""
-    read = None
-    conditions = []
-    for term in _conjuncts(predicate):
-        fields = expression_columns(term)
-        if value in fields:
-            if read is not None:
-                return None
-            # A global lookup is nullable even for a required payload.
-            read = filter_read(term, value, probe_columns, nullable_value=True)
-            if read is None:
-                return None
-        elif fields <= probe_columns.keys() and _total_probe_expression(term):
-            # A false or NULL conjunct could filter this row without
-            # reading the scalar, irrespective of evaluation order.
-            conditions.append(term)
-        else:
-            return None
-    if read is None:
-        return None
-    if read.nullable_operand is not None:
-        present = Expr("exists", (Expr("column", column=read.nullable_operand),))
-        if present not in conditions:
-            conditions.append(present)
-    return _Demand(probe, tuple(conditions))
+    # A global lookup is nullable even for a required payload.
+    conditions = read_conditions(predicate, value, probe_columns, nullable_value=True)
+    return _Demand(probe, conditions) if conditions is not None else None
 
 
 def _checked_use(nodes, schemas, site, visible, checked, column):

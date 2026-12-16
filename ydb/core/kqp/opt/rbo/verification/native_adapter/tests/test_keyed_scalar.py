@@ -151,27 +151,30 @@ def proves(left, right, bound=10**18, timing=None):
     return keyed_scalar_equivalent(ValidatedPlan(left), ValidatedPlan(right), bound, (left, right), timing=timing)
 
 
-def expected_failures(tables, *, domain, null_safe, gated, output):
+def expected_failures(tables, *, domain, null_safe, gated, output, inline=False):
     """Count matching pairs of base rows directly, without joins or aggregates."""
     def equal(a, b):
         present_equal = smt.and_(smt.not_(a.is_null), smt.not_(b.is_null), smt.eq(a.value, b.value))
         return smt.or_(present_equal, smt.and_(a.is_null, b.is_null)) if null_safe else present_equal
 
-    def probes(key, row):
+    def passes(row):
         z = row.cells["z"]
-        passes = smt.and_(smt.not_(z.is_null), smt.lt(z.value, smt.int_value(3))) if gated else smt.TRUE
-        return smt.and_(row.present, equal(key, row.cells["p"]), passes)
+        return smt.and_(smt.not_(z.is_null), smt.lt(z.value, smt.int_value(3)))
 
     produced, demanded = [], []
     for first, second in combinations(tables["T"], 2):
         key = first.cells["k"]
         duplicate = smt.and_(first.present, second.present, equal(key, second.cells["k"]))
-        matches = [probes(key, row) for row in tables["P"]]
-        produced.append(smt.and_(duplicate, smt.or_(*matches)) if domain else duplicate)
-        # A returned payload is needed even on a row with z = NULL.
-        for match, row in zip(matches, tables["P"]):
+        requests = []
+        for row in tables["P"]:
+            match = smt.and_(row.present, equal(key, row.cells["p"]))
+            # A gate still inside the comparison cannot restrict the
+            # domain which has already supplied the lookup's keys.
+            eligible = smt.and_(match, passes(row)) if gated else match
+            requests.append(match if inline else eligible)
             use = smt.TRUE if output else smt.not_(row.cells["z"].is_null)
-            demanded.append(smt.and_(duplicate, match, use))
+            demanded.append(smt.and_(duplicate, eligible, use))
+        produced.append(smt.and_(duplicate, smt.or_(*requests)) if domain else duplicate)
 
     error = smt.or_(*demanded)
     return error, smt.and_(smt.or_(*produced), smt.not_(error))
@@ -925,6 +928,37 @@ class KeyedScalarTests(unittest.TestCase):
                     self.assertEqual(verify.solve(explicit, SOLVER, 2, 5000).status, status)
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_one_parameter_row_can_supply_two_lookup_matches(self):
+        def form(s):
+            # The positive row supplies the domain, two negative rows
+            # supply the duplicate match. A gate can hide the only probe.
+            table, lookup = s.tables
+            table = replace(table, columns=(*table.columns, lookup.columns[1]))
+            probe, source, *middle, test = s.plan.nodes
+            zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+            probe = replace(probe, predicate=Expr("gt", (col("z"), zero)))
+            source = replace(source, table="P", predicate=Expr("lt", (col("w"), zero)),
+                             columns=(ScanColumn("p", "k"), ScanColumn("z", "w"), ScanColumn("v", "v")))
+            gate = Expr("lt", (col("z"), replace(zero, value=3)))
+            test = replace(test, predicate=Expr("and", (test.predicate, gate)))
+            return replace(s, tables=(table,), plan=replace(s.plan, nodes=(probe, source, *middle, test)))
+
+        a, b = map(form, pair())
+        self.assertEqual(unprobed_key_bound(ValidatedPlan(b)), ("checked", 3))
+        for bound, status in ((2, "VERIFIED_BOUNDED"), (3, "UNKNOWN"), (10**18, "UNKNOWN")):
+            problem = verify.build_transformation_pair_problem(
+                a, b, bound, 5000, observation_snapshot=a, explicit_rows=bound <= 3)
+            self.assertEqual(problem.solver_row_bound, 3 if bound > 3 else None)
+            self.assertEqual(verify.solve(problem, SOLVER, bound, 5000).status, status)
+
+        # A partial key allows two different parameter tuples to
+        # contribute to the same group. Keep both derivations.
+        params = b.plan.node_map()["params"]
+        wider = change(b, "params", columns=(*params.columns, Projection("extra", col("z"))))
+        wider = change(wider, "keys", keys=("arg", "extra"))
+        self.assertEqual(unprobed_key_bound(ValidatedPlan(wider)), ("checked", 4))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_unprobed_self_join_needs_two_complete_derivations(self):
         a, b = self_lookup(joined=True)
         for bound, status in ((3, "VERIFIED_BOUNDED"), (4, "UNKNOWN"), (10**18, "UNKNOWN")):
@@ -1011,12 +1045,26 @@ class KeyedScalarTests(unittest.TestCase):
                 with self.subTest(optional=optional, gated=gated, nullable=nullable, null_safe=null_safe, swap=swap):
                     self._check_guard(False, optional, gated, False, nullable, null_safe, copied=True, swap=swap)
 
-    def _check_guard(self, domain, optional, gated, output, nullable, null_safe, *, copied=False, swap=False):
-        gate = Expr("lt", (col("z"), Expr("literal", result_type="Int64", nullable=False, value=3)))
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_inline_gate_and_failing_group_must_match_the_same_probe(self):
+        for domain, optional, swap in product((False, True), repeat=3):
+            for nullable, null_safe in ((False, False), (True, False), (True, True)):
+                with self.subTest(domain=domain, optional=optional, swap=swap, nullable=nullable, null_safe=null_safe):
+                    self._check_guard(domain, optional, True, False, nullable, null_safe,
+                                      copied=swap, swap=swap, inline=True)
+
+    def _check_guard(self, domain, optional, gated, output, nullable, null_safe, *, copied=False, swap=False,
+                     inline=False):
+        three = Expr("literal", result_type="Int64", nullable=False, value=3)
+        gate = Expr("lt", (col("z"), three))
         _, plan = pair(domain=domain, nullable=nullable, null_safe=null_safe,
-                       gate=gate if gated else None, output=output)
+                       gate=gate if gated and not inline else None, output=output)
         if copied:
             plan = copy_before_filter(plan, swap=swap)
+        if inline:
+            comparison = plan.plan.node_map()["use"].predicate
+            gate = Expr("lt", (col("s" if swap else "z"), three))
+            plan = change(plan, "use", predicate=Expr("and", (comparison, gate)))
         if optional:
             probe, lookup = plan.tables
             p, z = probe.columns
@@ -1033,7 +1081,7 @@ class KeyedScalarTests(unittest.TestCase):
         self.assertEqual(outcome.enabled, smt.TRUE)
         self.assertFalse(outcome.choices)
         error, excluded = expected_failures(
-            db.witness, domain=domain, null_safe=null_safe, gated=gated, output=output)
+            db.witness, domain=domain, null_safe=null_safe, gated=gated, output=output, inline=inline)
         script.assert_obligation(smt.or_(
             smt.not_(smt.eq(outcome.error, error)),
             smt.not_(smt.eq(exclusion.predicate, excluded)),
@@ -1223,6 +1271,18 @@ class KeyedScalarTests(unittest.TestCase):
         gate = Expr("exists", (col("p"),))
         self.assertTrue(proves(*pair(nullable=True, gate=gate)))
         self.assertFalse(proves(*pair(nullable=True, gate=gate, null_safe=True)))
+
+    def test_presence_filter_can_stay_beside_the_scalar_or_move_to_the_probe(self):
+        present = Expr("exists", (col("p"),))
+        gate = Expr("not", (Expr("not", (present,)),))
+        for safe in (False, True):
+            before, pushed = pair(nullable=True, null_safe=safe, gate=gate)
+            _, checked = pair(nullable=True, null_safe=safe)
+            inline = change(checked, "use", predicate=before.plan.node_map()["use"].predicate)
+            # Only ordinary equality rules out a failing group on NULL.
+            for other in (inline, pushed):
+                self.assertEqual(proves(before, other), not safe)
+                self.assertEqual(proves(other, before), not safe)
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_checked_scalar_reads_through_negation_literals_and_presence_tests(self):

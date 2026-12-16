@@ -1101,12 +1101,48 @@ empties the lookup feeding COUNT/MIN. At each stage it detects the lost
 error on every required read and leaves all potentially masked reads
 open, in both comparison directions.
 
+### Correlated scalar comparisons under filters
+
+The `keyed-gates` suite repeats the check with correlated lookups.
+For example, the following filter requires a comparison for at least
+one probe in each failing group. The two positive primary keys with
+the same `b` cannot both equal 1.
+
+```sql
+SELECT s.a AS k FROM `/Root/t1` AS s
+WHERE s.a > (SELECT r.e FROM `/Root/t1` AS r
+             WHERE r.b = s.b AND r.a > 0l)
+  AND s.a > 1l ORDER BY k LIMIT 1 OFFSET 2;
+```
+
+Changing the threshold to 2 can hide a failure for keys 1 and 2 even
+when another group has a probe above 2. At `90d9142a97d` none of the
+48 inline comparisons proved at two or 10¹⁸ rows per table. At both
+bounds, 24 now prove and 24 retain an unused-count exclusion. These
+results match the later stage after filter pushdown. The
+[three-row check](TRUSTED_CORE.md#unread-groups-in-a-correlated-scalar)
+shares the parameter tuple between two lookup matches. Four of the
+48 inline comparisons use a direct structural proof. The other 44
+use at most three rows per table in SMT at the large bound.
+
+For the inline stage, explicit three-row SMT agreed on all 48 queries.
+Across both stages and comparison directions, removing the lookup rows
+feeding COUNT/MIN gave 96 error witnesses on the required reads and
+96 inconclusive results on potentially masked reads. The two-row
+checks used keys 1 and 2, both in the same group.
+
+Six paired runs compared the three-row check with keeping both complete
+derivations at 10¹⁸. All 48 verdicts agreed in every run. The median
+total of Python CPU time and solver user time fell from 6.48 to 4.35
+seconds. The five workers alternated the order of the checks by query
+and trial. The measurement excludes loading the archives.
+
 ### Replaying the scalar suites
 
 From the repository root with `RBO_Z3` set, choose `nullable-scalars`,
-`scalar-predicates`, `scalar-types`, `global-pages` or `global-gates`.
+`scalar-predicates`, `scalar-types`, `global-pages`, `global-gates` or `keyed-gates`.
 For the later stage replace `Inline scalar subplans` with
-`Inline duplicated definitions` when capturing `global-gates`.
+`Inline duplicated definitions` when capturing either filter suite.
 
 ```bash
 v=ydb/core/kqp/opt/rbo/verification

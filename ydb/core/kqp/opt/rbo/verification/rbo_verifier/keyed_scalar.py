@@ -19,9 +19,8 @@ from .ir import (
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import (
-    GuardReduction, ReturnedPage, _plain_projection, blocking_filter, comparison_input, filter_read, preserves_filter_demand,
-    result_source, returned_page,
-    unordered_inputs,
+    GuardReduction, ReturnedPage, _plain_projection, blocking_filter, comparison_input, preserves_filter_demand,
+    read_conditions, result_source, returned_page, unordered_inputs,
 )
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
 from .subquery_rules import bag_consumer, copy_column, fresh_names, subquery_form
@@ -36,7 +35,7 @@ class GroupedProbe:
     join: Join
     consumer: str
     count: str
-    nullable_operand: str | None = None
+    conditions: tuple[Expr, ...] = ()
 
 
 def _attachment(validated, checked, column):
@@ -70,11 +69,11 @@ def grouped_probe(validated, checked, column):
         return None
     if test is None:
         return GroupedProbe(join, consumer or join.id, count) if column.output in visible else None
-    read = filter_read(predicate, column.output, validated.schemas[join.left],
-                       nullable_value=validated.schemas[checked.id][column.output].nullable)
-    if read is None:
+    conditions = read_conditions(predicate, column.output, validated.schemas[join.left],
+                                 nullable_value=validated.schemas[checked.id][column.output].nullable)
+    if conditions is None:
         return None
-    return GroupedProbe(join, test.id, count, read.nullable_operand)
+    return GroupedProbe(join, test.id, count, conditions)
 
 
 def _present_columns(predicate: Expr):
@@ -126,7 +125,15 @@ def _all_groups_probed(validated, site: GroupedProbe):
         if not key_matches_itself(field.type, field.nullable and origin not in present,
                                   equal_nulls=key.equal_nulls):
             return False
-    return site.nullable_operand is None or probe[site.nullable_operand] in present
+    # Domain membership can establish presence on this very probe.
+    # Other conjuncts require the guarded row proof.
+    for term in site.conditions:
+        if term.kind != "exists" or term.args[0].kind != "column":
+            return False
+        name = term.args[0].column
+        if schemas[join.left][name].nullable and probe[name] not in present:
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -209,7 +216,7 @@ def _implied_gate(validated, nodes, sub, consumer):
     return False
 
 
-def _correlated(validated, sub, bound):
+def _correlated(validated, sub, bound, other):
     """Scalar subplans check exactly the invocations at the consumer input."""
     if (not isinstance(sub, ScalarSubplan) or len(sub.consumers) != 1 or not sub.dependencies
             or not is_exact_group_type(sub.output.type)):
@@ -223,12 +230,21 @@ def _correlated(validated, sub, bound):
     if (current != consumer or not isinstance(consumer, (Filter, Project)) or not bag_consumer(consumer)
             or any(not is_exact_group_type(validated.schemas[consumer.input][k].type) for k in sub.dependencies)):
         return None
-    implied_gate = _implied_gate(validated, nodes, sub, consumer)
+    # Keep a conjunction intact when comparing against the inline
+    # form. Try moving its leading filter only to match a later plan
+    # that has already separated the tests. The other plan selects a
+    # normal form, but cannot justify moving the filter.
+    peer = other.snapshot.plan
+    test, _, _ = result_source(peer.node_map(), peer)
+    # Check the original field names before parameter_invocations
+    # replaces the OuterBind dependencies in nodes.
+    move_gate = (isinstance(test, Filter) and test.predicate.kind != "and"
+                 and _implied_gate(validated, nodes, sub, consumer))
     invocation = parameter_invocations(validated, sub, consumer, nodes, fresh)
     if invocation is None:
         return None
     params, domain, apply, match = invocation
-    if implied_gate:
+    if move_gate:
         gate, remaining = consumer.predicate.args
         restricted = Filter(fresh("eligible"), consumer.input, gate)
         nodes[restricted.id] = restricted
@@ -290,12 +306,12 @@ def _guards(plan):
             for c in n.columns if c.require_at_most_one is not None]
 
 
-def _split(validated, bound, timing, *, raw_guard=None):
+def _split(validated, other, bound, timing, *, raw_guard=None):
     validated = unordered_inputs(validated)
     plan = validated.snapshot.plan
     guards = _guards(plan)
     if len(plan.subplans) == 1 and not guards:
-        return _correlated(validated, plan.subplans[0], bound)
+        return _correlated(validated, plan.subplans[0], bound, other)
     if len(guards) == 1 and not plan.subplans:
         return _lookup(validated, *guards[0], bound, timing, raw_guard)
     return None
@@ -329,10 +345,10 @@ def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None, prefi
                     return False
                 needs_complete_prefix = True
     try:
-        a = _split(left, bound, timing)
+        a = _split(left, right, bound, timing)
         if a is None:
             return False
-        b = _split(right, bound, timing)
+        b = _split(right, left, bound, timing)
         if b is None:
             return False
         if needs_complete_prefix:
@@ -376,13 +392,13 @@ def _guarded_bags(left, right, bound, originals, sites, raw, pages):
         return False
     try:
         obligations = []
-        for side, validated in (("before", left), ("after", right)):
+        for side, validated, other in (("before", left, right), ("after", right, left)):
             plan = validated.snapshot.plan
             guards = [n.id for n, _ in _guards(plan)]
             if guards != ([sites[side]] if side in sites else []):
                 return False
             # Compare attached counts, as justified by the exclusions above.
-            split = _split(validated, bound, "consumer", raw_guard=sites[side] if side in raw else None)
+            split = _split(validated, other, bound, "consumer", raw_guard=sites[side] if side in raw else None)
             if split is None:
                 return False
             obligations.append(split)
@@ -407,6 +423,32 @@ def _guarded_bags(left, right, bound, originals, sites, raw, pages):
         return False
 
 
+def _shared_domain_width(snapshot, nodes, group):
+    """Two rows of one group can share a single distinct parameter tuple."""
+    from .global_scalar import row_support
+
+    fixed = set(group.keys)
+    node = nodes[group.input]
+    while isinstance(node, (Project, Filter)):
+        if isinstance(node, Project):
+            fixed = {c.expression.column for c in node.columns
+                     if c.output in fixed and c.expression.kind == "column"}
+        node = nodes[node.input]
+    if not isinstance(node, Join) or node.kind != "cross":
+        return None
+    domain = nodes[node.left]
+    if (not isinstance(domain, Aggregate) or domain.phase != "undefined" or not domain.keys
+            or domain.aggregates or domain.distinct_all or not fixed.issuperset(domain.keys)):
+        return None
+    # One representative keeps the entire left tuple. Keep both
+    # derivations on the right, even when their values coincide.
+    left = row_support(snapshot, domain.input)
+    right = row_support(snapshot, node.right)
+    if left is None or right is None:
+        return None
+    return max((left + right + right).values(), default=1)
+
+
 def unprobed_key_bound(validated: ValidatedPlan) -> tuple[str, int] | None:
     """Return the guard site and the row support for two occurrences of one key.
 
@@ -414,7 +456,9 @@ def unprobed_key_bound(validated: ValidatedPlan) -> tuple[str, int] | None:
     lose rows under deletion, so the probe can only shrink. Every surviving
     group retains its key and its count cannot increase, with Uint64 headroom
     checked separately at the full bound. Hence no new failing match can
-    appear. A match on MIN, the count or a computed output lacks this property.
+    appear. Probe-only conditions keep their truth values on every
+    remaining row. A match on MIN, the count or a computed output
+    lacks this property.
     This also sizes diagnostics. A proof additionally needs _guarded_bags
     to establish totality, demand and equality at the original bound.
     """
@@ -435,7 +479,13 @@ def unprobed_key_bound(validated: ValidatedPlan) -> tuple[str, int] | None:
     if any(key.right not in keys for key in join.keys):
         return None
     width = unprobed_bound(snapshot, group.input, snapshot, join.left)
-    return (checked.id, width) if width is not None else None
+    if width is None:
+        return None
+    if width > 2:
+        shared = _shared_domain_width(snapshot, nodes, group)
+        if shared is not None:
+            width = min(width, shared)
+    return checked.id, width
 
 
 def page_support(validated: ValidatedPlan, page: ReturnedPage, width: int) -> int | None:

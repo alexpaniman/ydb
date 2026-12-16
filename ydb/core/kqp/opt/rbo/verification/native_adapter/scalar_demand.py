@@ -219,7 +219,9 @@ def _evaluate(plans, sites, database, scalar):
                 joined = inputs[side, site.grouped.join.id]
                 count = site.grouped.count
                 reached = smt.or_(*(smt.and_(r.present, smt.not_(r.values[count].is_null)) for r in joined.rows))
-                consumed = report((side, node, "matched_failure"), matched_failure(joined, count))
+                # The consumer hypothesis checks every matched input,
+                # even if another conjunct could reject the row first.
+                consumed = report((side, node, "matched_failure"), matched_failure(joined, count, scalar))
             else:
                 # The consuming filter, join or direct result has input.
                 def populated(i):
