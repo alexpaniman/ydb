@@ -44,6 +44,11 @@ def guarded_inputs(left, right, bound, originals, exclusions):
         if guarded_keyed_scalar(left, right, bound, originals, exclusions):
             return True
         from .global_scalar import global_scalar_equivalent
+        if len(exclusions) > 1:
+            from .returned_scalars import guard_reduction
+            reduction = guard_reduction(left, right, bound, originals)
+            if reduction is not None and reduction.covers(exclusions):
+                return True
         return global_scalar_equivalent(left, right, bound, originals, exclusions=exclusions)
     return False
 
@@ -196,6 +201,9 @@ class LogicalComparison:
             from .global_scalar import global_scalar_equivalent
             if global_scalar_equivalent(left, right, bound, originals):
                 return self._input_proof("logical_global_scalar_congruence", "bag")
+            from .returned_scalars import returned_scalars
+            if returned_scalars(left, right, bound, originals):
+                return self._input_proof("logical_returned_scalars", "bag")
         if (self.input_order is not True and before.semantic_mode is None
                 and guarded_logical_bags(left, right, bound)):
             return self._input_proof("logical_bag_congruence", "bag")
@@ -265,10 +273,11 @@ class LogicalComparison:
         """Check the original observation and any terminal before reducing a guard query."""
         if self.input_order is not False or self._input_proof("logical_guarded_congruence", "bag") is None:
             return None
-        from . import global_scalar, keyed_scalar
+        from . import global_scalar, keyed_scalar, returned_scalars
         originals = tuple(root.snapshot for root in self.roots)
         return (global_scalar.guard_reduction(*self.inputs, self.row_bound, originals)
-                or keyed_scalar.guard_reduction(*self.inputs, self.row_bound, originals))
+                or keyed_scalar.guard_reduction(*self.inputs, self.row_bound, originals)
+                or returned_scalars.guard_reduction(*self.inputs, self.row_bound, originals))
 
     def in_domain_method(
         self,

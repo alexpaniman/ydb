@@ -3596,3 +3596,51 @@ after it. All 43 native replays gave the opposite direction. These
 results compare whole optimizer modes, so they cannot settle the timing
 of each intermediate plan. The [small replays](runtime_ut/README.md#correlated-lookup-for-a-discarded-key)
 include both input shapes and one-row controls.
+
+### Multiple scalar lookups on the probe table
+
+The [returned scalar suite](BENCHMARK_COVERAGE.md#several-scalar-lookups-in-a-select-list)
+reproduces the same unused-key failure with a single table. Query 11
+returns two correlated scalars. Neither lookup is requested when every
+outer row fails the WHERE clause.
+
+```sql
+CREATE TABLE `/Root/t1` (
+    a Int64 NOT NULL, b Int64 NOT NULL, x Int64, y Int64 NOT NULL,
+    PRIMARY KEY (a)
+) WITH (STORE=COLUMN);
+```
+
+```sql
+UPSERT INTO `/Root/t1` (a, b, x, y)
+VALUES (3l, 1l, 11l, 7l), (4l, 1l, 11l, 8l);
+```
+
+```sql
+PRAGMA YqlSelect = 'force';
+SELECT s.a,
+       (SELECT r.x FROM `/Root/t1` AS r WHERE r.b = s.b AND r.a > 0l) AS f,
+       (SELECT r.b FROM `/Root/t1` AS r WHERE r.b = s.b AND r.a < 0l) AS g
+FROM `/Root/t1` AS s
+WHERE s.a < 1l;
+```
+
+| Input | Legacy | New RBO | Expected for the requested keys |
+|---|---|---|---|
+| Both rows | Empty | Error | Empty |
+| Both plus `(0, 2, 0, 4)` | `(0, NULL, NULL)` | Error | `(0, NULL, NULL)` |
+| Both plus `(0, 1, 0, 4)` | Error | Error | Error |
+| First row only | Empty | Empty | Empty |
+
+The error reports multiple rows from a scalar subquery. The equal
+values of `x` still count as two rows.
+
+Separately, the offline verifier produced a two-row `guard_example` for
+each of the 16 filtered queries at Inline duplicated definitions.
+Replaying the exact decoded inputs with local `kqprun`, one node,
+fallback disabled and spilling off gave an empty legacy result and
+a new RBO cardinality error in all 16 cases. Keeping just the first row
+gave empty results in both modes for every query. These are variants of
+one failure. The logical verdict remains `UNKNOWN` because these
+executions compare optimizer modes and leave the timing of the
+individual intermediate checks open.

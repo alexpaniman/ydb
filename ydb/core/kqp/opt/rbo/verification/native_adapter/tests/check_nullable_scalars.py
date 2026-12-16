@@ -1,6 +1,7 @@
 """Replay nullable scalar captures and check that suppressing a required error is observable."""
 
 import argparse
+import json
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
@@ -20,13 +21,18 @@ TIMEOUT = 10000
 def empty_lookup(snapshot):
     """Drop the input to COUNT/MIN without changing any shared probe scan."""
     plan = snapshot.plan
-    checked, = [n for n in plan.nodes if isinstance(n, Project) and any(c.require_at_most_one for c in n.columns)]
-    group = plan.node_map()[checked.input]
-    if not isinstance(group, Aggregate):
-        raise AssertionError("expected a grouped scalar check")
-    empty = Filter("empty_lookup", group.input, Expr("literal", result_type="Bool", nullable=False, value=False))
-    nodes = tuple(replace(n, input=empty.id) if n is group else n for n in plan.nodes)
-    return replace(snapshot, plan=replace(plan, nodes=(*nodes, empty)))
+    nodes = plan.node_map()
+    groups = {n.input for n in plan.nodes if isinstance(n, Project) and any(c.require_at_most_one for c in n.columns)}
+    if not groups:
+        raise AssertionError("expected at least one scalar check")
+    for i, key in enumerate(sorted(groups)):
+        group = nodes[key]
+        if not isinstance(group, Aggregate):
+            raise AssertionError("expected a grouped scalar check")
+        empty = Filter(f"empty_lookup_{i}", group.input, Expr("literal", result_type="Bool", nullable=False, value=False))
+        nodes[empty.id] = empty
+        nodes[key] = replace(group, input=empty.id)
+    return replace(snapshot, plan=replace(plan, nodes=tuple(nodes.values())))
 
 
 def duplicate_input(snapshot, suite, case):
@@ -41,6 +47,9 @@ def duplicate_input(snapshot, suite, case):
         return {tables["/Root/t1"]: [dict(a=i, b=1, c=case.sample_value, d=False) for i in (3, 4)]}
     if suite == "scalar-integers":
         return {tables["/Root/t1"]: [dict(a=i, b=1, c=0, d=0, e=None) for i in (3, 4)]}
+    if suite == "returned-scalars":
+        keys = (-3, -4) if required else (3, 4)
+        return {tables["/Root/t1"]: [dict(a=i, b=1, x=None, y=0) for i in keys]}
     if suite == "scalar-cast-reads":
         return {tables["/Root/t1"]: [dict(a=i, b=1, d=None, d_req=0, f=None, f_req="",
                                          j=None, j_req=0, x=None, x_req=0) for i in (3, 4)]}
@@ -95,6 +104,12 @@ def check(path, case, solver, suite):
             structural_only=not explicit, explicit_rows=explicit)
 
     outcomes = Counter()
+    if case.required_after_decorrelation is not None:
+        stage = json.loads((path / "attempt.json").read_text())["requested_stage"]
+        if stage == "Inline duplicated definitions":
+            case = replace(case, required=case.required_after_decorrelation)
+        elif stage != "Inline scalar subplans":
+            raise AssertionError((path, "no scalar demand expectation for this stage", stage))
     required = case.required
     rows = duplicate_input(before, suite, case)
     for reverse in (False, True):
@@ -103,7 +118,7 @@ def check(path, case, solver, suite):
         result = verify.solve(problem(a, b, explicit=True), solver, 2, TIMEOUT)
         expected = "VERIFIED_BOUNDED" if required else "UNKNOWN"
         if suite in ("global-pages", "global-gates", "keyed-gates", "scalar-branches", "scalar-choices",
-                     "scalar-booleans", "scalar-integers", "scalar-cast-reads"):
+                     "scalar-booleans", "scalar-integers", "scalar-cast-reads", "returned-scalars"):
             # A returned page or a filter can require a reduced guard proof with SMT.
             large = verify.build_transformation_pair_problem(a, b, BOUND, TIMEOUT, observation_snapshot=before)
             actual = verify.solve(large, solver, BOUND, TIMEOUT).status

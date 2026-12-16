@@ -1514,14 +1514,52 @@ each pair. All 15,188 earlier logical reports and 386 physical captures
 at three bounds matched `c1f337e902d` field for field. All 2,320 verifier
 tests and 61 inspector tests passed.
 
+### Several scalar lookups in a SELECT list
+
+The `returned-scalars` suite combines two global or correlated lookups,
+an optional repeated call, nullable and required payloads, and an outer
+filter. The [proof](TRUSTED_CORE.md#several-scalars-in-one-result-row)
+keeps the probe key in each comparison. These 32 generated queries
+are separate from the 886 frozen comparisons.
+
+| Initial against captured stage | Proved | Unknown |
+|---|---:|---:|
+| Inline scalar subplans | 24 | 8 |
+| Inline duplicated definitions | 16 | 16 |
+
+Both directions gave these counts at 2, 3, 4 and 10¹⁸ rows per table.
+At `875913c0e3f`, all 64 comparisons were inconclusive at two rows.
+At 10¹⁸, 48 exceeded the construction limit and 16 were inconclusive.
+The new standalone check at 10¹⁸ used structural proofs on 24 pairs,
+two SMT slots per table on 12 and three slots on four. Each unresolved
+comparison included two rows and the exact unused checks.
+
+In query 11, only rows with `a < 1` request either scalar. The first
+lookup reads positive keys with the same `b`. At inlining the lookup
+groups come from the surviving outer keys. At the later stage, the
+lookup groups all matching inner rows. The [native replay](FINDINGS.md#multiple-scalar-lookups-on-the-probe-table)
+checks what happens when two inner rows share a key absent from the probe.
+
+Explicit two-row SMT agreed in both directions. Emptying the checked
+lookups gave 80 counterexamples with the expected error side and 48
+inconclusive comparisons where the failure could be hidden. All 15,188
+previous logical reports and 386 physical captures at three bounds
+matched the earlier executable. All 2,329 verifier tests and 61 inspector
+tests passed.
+
+For queries 1, 4, 9, 12, 17, 20, 25 and 28 at both stages, checking
+the 16 pairs at two rows took a mean of 11.14 CPU seconds before and
+10.95 after. Two runs per binary on one CPU reversed the order and
+included startup for each pair.
+
 ### Replaying the scalar suites
 
 From the repository root with `RBO_Z3` set, choose `nullable-scalars`,
 `scalar-predicates`, `scalar-types`, `global-pages`, `global-gates`, `keyed-gates`,
-`scalar-branches`, `scalar-booleans`, `scalar-integers`, `scalar-cast-reads`
+`scalar-branches`, `scalar-booleans`, `scalar-integers`, `scalar-cast-reads`, `returned-scalars`
 or `scalar-choices`.
 For the later stage replace `Inline scalar subplans` with
-`Inline duplicated definitions` when capturing a filter suite.
+`Inline duplicated definitions` when capturing a filter suite or `returned-scalars`.
 
 ```bash
 v=ydb/core/kqp/opt/rbo/verification

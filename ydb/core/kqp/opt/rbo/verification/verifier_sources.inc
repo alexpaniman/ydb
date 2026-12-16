@@ -55,6 +55,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/reduction_projection.py
     rbo_verifier/regexp.py
     rbo_verifier/relation.py
+    rbo_verifier/returned_scalars.py
     rbo_verifier/restricted_proof.py
     rbo_verifier/row_cardinality.py
     rbo_verifier/row_lifting.py
