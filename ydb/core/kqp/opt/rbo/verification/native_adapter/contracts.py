@@ -69,7 +69,14 @@ BUILD_TIME = {
     for kind, (unit, _, result) in FROM_UNITS.items()
 }
 STRING_PREDICATES = {"String.Contains": "StringContains", "String.StartsWith": "StartsWith", "String.EndsWith": "EndsWith"}
+ASCII_STRING_PREDICATES = {
+    "String._yql_AsciiEqualsIgnoreCase": "EqualsIgnoreCase",
+    "String._yql_AsciiStartsWithIgnoreCase": "StartsWithIgnoreCase",
+    "String._yql_AsciiEndsWithIgnoreCase": "EndsWithIgnoreCase",
+    "String._yql_AsciiContainsIgnoreCase": "StringContainsIgnoreCase",
+}
 _SPECIAL = {*ASCII_CASE, *UNICODE_CASE, *UNICODE_TEXT, *STRING_PREDICATES,
+            *ASCII_STRING_PREDICATES,
             "Math.Round", "DateTime2.Parse", "DateTime2.Split", *DOUBLE_FUNCTIONS,
             *CALENDAR_FIELDS, *MAKE_UTC, *CLOCK_FIELDS, *READ_UNITS, *BUILD_TIME,
             "DateTime2.MakeTzTimestamp", *START_PERIOD}

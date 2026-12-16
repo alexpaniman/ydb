@@ -554,6 +554,21 @@ def joined_scalar_examples():
             yield f"{prefix}id AS k, ({union}) AS v FROM {rhs} WHERE {gate};"
 
 
+def olap_predicates(source, suite):
+    """Keep the original order and skip commented C++ fixture lines."""
+    block = section(source, "Y_UNIT_TEST(PredicatePushdown)", "Y_UNIT_TEST(PredicatePushdown_Datetime_QS)")
+    data = section(block, "testData = {", "};")
+    predicates = literals(re.sub(r"(?m)^\s*//.*$", "", data))
+    if len(predicates) != 93 or len(set(predicates)) != 93:
+        raise ValueError("unexpected PredicatePushdown fixture")
+    push = "false" if suite.endswith("-off") else "true"
+    for predicate in predicates:
+        if suite.endswith("-not"):
+            predicate = f"NOT ({predicate})"
+        yield (f"PRAGMA Kikimr.OptEnableOlapPushdown = '{push}';\n"
+               f"SELECT `timestamp` FROM `/Root/olapStore/olapTable` WHERE {predicate} ORDER BY `timestamp`;")
+
+
 def regexp_examples():
     patterns = (".*foo.*", "foo.ar", "nomatch", "foo", "^foo$", "^.$", "foo..ar", ".*", "a.*b",
                 "a$", "foo.+ar", "foox?ar", "[a-z]", "f[Oo]o", "[^a]", r"foo\.foo", "é")
@@ -875,6 +890,18 @@ def prepare(directory, suite="subqueries"):
             "CREATE TABLE `/Root/replicate` (a Int64 NOT NULL, b Int64 NOT NULL, PRIMARY KEY(a)) WITH (Store = Column);",
             "CREATE TABLE `/Root/ints` (id Int64 NOT NULL, x Int64, y Int64, z Int32, p Uint64, q Uint32, "
             "PRIMARY KEY(id)) WITH (Store = Column);",
+        ])
+
+    if suite in ("olap-predicates", "olap-predicates-off", "olap-predicates-not"):
+        path = RBO / "olap/kqp_rbo_olap_ut.cpp"
+        add("PredicatePushdown", path, olap_predicates(path.read_text(), suite))
+        # THelper::PROTO_SCHEMA from ydb/core/testlib/cs_helper.h, with
+        # ordinary column storage and sharding by the required key.
+        return finish([
+            "CREATE TABLE `/Root/olapStore/olapTable` (",
+            "    `timestamp` Timestamp NOT NULL, resource_id Utf8, uid Utf8, level Int32, message Utf8,",
+            "    PRIMARY KEY (`timestamp`)",
+            ") PARTITION BY HASH(`timestamp`) WITH (STORE = COLUMN);",
         ])
 
     if suite == "regexp":
@@ -1261,6 +1288,7 @@ if __name__ == "__main__":
                                             "double-reductions", "double-distinct", "mixed-double", "double-presence",
                                             "unary", "bitwise", "extrema", "integer-text", "some", "double-casts",
                                             "temporal", "temporal-periods", "unicode", "ilike", "ilike-indexed", "regexp",
+                                            "olap-predicates", "olap-predicates-off", "olap-predicates-not",
                                             *SCALAR_SUITES),
                         default="subqueries")
     options = parser.parse_args()

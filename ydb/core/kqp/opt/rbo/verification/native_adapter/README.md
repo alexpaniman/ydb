@@ -94,7 +94,9 @@ both captured endpoints span every remaining column in catalog key order.
 The adapter also recognizes a total Boolean test that chooses between
 the full first-key range and an empty range. It validates both branches
 even when the test has folded to a constant.
-It combines the resulting predicate with any pushed OLAP filter.
+For a single required Date, Datetime or Timestamp key, the column range
+can also compare a literal of the identical type. The reader rejects unit
+changes. It combines the range predicate with any pushed OLAP filter.
 
 On both stores a computed range can compare a required Decimal key
 with a literal or external parameter of the same precision and scale.
@@ -383,6 +385,11 @@ literal replacement. The eight `Unicode::Is*` character predicates in
 results. The `String::Contains`, `String::StartsWith` and `String::EndsWith`
 UDFs return false on a NULL first argument. See the [proof rules](../TRUSTED_CORE.md#unicode-text)
 for the byte bounds and the limits of the abstraction.
+
+The [OLAP predicate suite](../BENCHMARK_COVERAGE.md#olap-predicate-pushdown)
+checks logical tuple comparisons, nested conditionals, integer arithmetic,
+mixed floating comparisons and named text UDFs. The [storage reader](olap_predicates.py)
+checks the actual filter program. See the [NULL and rounding rules](../TRUSTED_CORE.md#tuple-comparisons-and-columnshard-filters).
 
 For [regular expressions](../BENCHMARK_COVERAGE.md#regular-expressions),
 the adapter checks the same [literal pattern and default options](../TRUSTED_CORE.md#regular-expressions)

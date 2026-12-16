@@ -252,6 +252,56 @@ each reviewed Unicode UDF. The verifier never infers platform-specific
 character classifications from Python. A candidate counterexample
 must survive the [independent check](#checking-a-witness-with-abstract-functions).
 
+### Tuple comparisons and ColumnShard filters
+
+The [logical reader](native_adapter/lower.py) checks each tuple annotation
+against its fields. It accepts equal nonempty widths up to 32 and only
+stable inputs whose evaluation can be skipped or repeated safely.
+The [expansion](native_adapter/scalars.py) follows
+[SqlEqualTuples and SqlCompareTuplesImpl](../../../../../../yql/essentials/core/peephole_opt/yql_opt_peephole_physical.cpp).
+Equality combines field comparisons with AND. Inequality uses OR.
+Either can be decided by a definite difference beside a NULL.
+Ordering advances to the next field only on a definite tie. With a
+NULL at the first undecided field, the result stays NULL. Only the
+last comparison can use the inclusive part of `<=` or `>=`.
+
+The [ColumnShard reader](native_adapter/olap_predicates.py) decodes
+the storage program independently from the logical predicate. It
+follows the [compiler](../../../query_compiler/kqp_olap_compiler.cpp)
+for typed arithmetic, comparisons, byte predicates, explicit defaults
+and conditionals. For example, an equality feeding a conditional can
+have a false default while a comparison under NOT has a true default.
+Reading that bit from the program preserves the difference. Negation
+requires a non-nullable Boolean. Column bindings and result descriptors
+are checked against inferred types. A budget limits the size and depth
+of each program, including repeated uses of a shared subtree.
+
+The adapter checks `KqpOlapApply` through the YQL scalar reader with
+its own positional bindings. The final result must be a required Bool.
+A separate check limits the lambda to total operations so combining
+filters cannot hide an error on a rejected row. Named string calls
+require an empty options struct, the positional pair and the checked
+UDF signature. Compiled LIKE and ILIKE have different function identities
+selected by the captured `CaseSensitive` option.
+
+### Mixed floating predicates
+
+The [scalar adapter](native_adapter/scalars.py) admits a Float literal
+only when its decimal spelling is exactly representable in binary32.
+It stores the exact binary64 widening and retains the Float slot while
+checking operators. A mixed comparison with Double can use that widening
+directly. The same holds for arithmetic whose result is Double.
+
+For arithmetic producing Float, computing in binary64 could miss
+rounding. The adapter uses a distinct deterministic function of the
+original operands for each operation and pair of input types. Its result
+can be any binary64 payload, so it includes every widened Float result.
+NULL propagation is checked independently. This path accepts plain
+integer inputs and Float literals, with a nonzero constant divisor for
+division and remainder. It does not expose a Float column or a projected
+Float value. A proof must hold for all interpretations and a candidate
+difference still needs [witness replay](#checking-a-witness-with-abstract-functions).
+
 ### Regular expressions
 
 The [adapter](native_adapter/udfs.py) checks the callable signature, run
@@ -993,12 +1043,14 @@ String/Utf8 member cast; the parser's NULL wrapper and existing opaque Date
 operation identity remain explicit. Point read ranges may use catalog Int32 or
 Int64 keys, with every boundary/descriptor checked against that same type and
 only the existing Int32 literal point grammar admitted.
-The pushed OLAP Apply extension admits only
+The C++ pushed OLAP Apply extension admits only
 `Coalesce(SafeCast(column, Optional<Date>) comparison Date-literal, false)`,
 including a typed `Just` around the literal. Its single String/Utf8 column,
 binding, descriptors, annotations, comparison and false fallback are checked.
 It shares the logical parser abstraction and preserves NULL behavior; an
 abstract parser counterexample still requires concrete replay.
+The separate [native archive reader](#tuple-comparisons-and-columnshard-filters)
+also checks other pushed predicates offline.
 The SafeCast membership spelling, pushed Date comparison and native Int32
 fixture corrections pass the R4 native and focused SQL gates.
 Required `SafeCast(Int32(0), Decimal(p,s))` may feed the reviewed Decimal `Just`

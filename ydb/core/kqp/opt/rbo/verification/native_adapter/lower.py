@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from dataclasses import replace
 
-from rbo_verifier import decimal, regexp
+from rbo_verifier import decimal
 from rbo_verifier.ir import (
     BINARY64_SEMANTIC_MODE, Column, NativeContextBoundary, ResultObservation, ValueType, parse_catalog, parse_snapshot_with_schemas,
 )
@@ -16,7 +16,10 @@ from rbo_verifier.types import (
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
 from . import cbo, decimal_states, relational, table_parameters
 from .contracts import dynumber_equal, json_member, total_call
-from .scalars import DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, bool_xor, decimal_literal, double_literal, numeric_cast
+from .scalars import (
+    COMPARISON_CALLS, DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, bool_xor, decimal_literal, double_literal,
+    float_literal, numeric_cast, tuple_comparison,
+)
 from .storage import check_ordered_reads, storage_range, olap_filter, olap_json_projection, storage_predicate
 from .subplans import Subplans
 from .udfs import UdfCalls
@@ -137,7 +140,7 @@ class Lowerer:
         require(node["kind"] == "Atom" and not node["children"], "expected direct Atom")
         return unhex(node["content_hex"])
 
-    def descriptor(self, node_id, *, allow_optional=True, require_annotation=False):
+    def descriptor(self, node_id, *, allow_optional=True, require_annotation=False, allow_float=False):
         node = self.archive.expressions[node_id]
         self.safe(node)
         require(node["kind"] == "Callable", "expected a type descriptor")
@@ -145,7 +148,8 @@ class Lowerer:
         children = node["children"]
         if name == "OptionalType":
             require(allow_optional and len(children) == 1, "invalid OptionalType descriptor")
-            type_name, _ = self.descriptor(children[0], allow_optional=False, require_annotation=require_annotation)
+            type_name, _ = self.descriptor(children[0], allow_optional=False, require_annotation=require_annotation,
+                                           allow_float=allow_float)
             nullable = True
         else:
             require(name == "DataType" and len(children) in (1, 3), "invalid DataType descriptor")
@@ -156,7 +160,7 @@ class Lowerer:
                 require(is_decimal_type(type_name), "invalid Decimal descriptor")
             else:
                 type_name = atoms[0]
-                require(type_name in SCALARS, "unsupported DataType descriptor")
+                require(type_name in SCALARS or allow_float and type_name == "Float", "unsupported DataType descriptor")
             nullable = False
         annotation = node["type"]
         if require_annotation or annotation is not None:
@@ -278,7 +282,36 @@ class Lowerer:
             return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [result])
         return result
 
-    def scalar(self, node_id, row_argument, scope, depth=0, bindings=(), column_arguments=None):
+    def comparison_tuple(self, node_id, operand):
+        node = self.archive.expressions[node_id]
+        self.safe(node)
+        require(node["kind"] == "List" and 1 <= len(node["children"]) <= 32, "invalid comparison tuple")
+        items = []
+        types = []
+        for child in node["children"]:
+            value = self.archive.expressions[child]
+            if value["kind"] == "Callable" and unhex(value["content_hex"]) == "Null":
+                self.safe(value)
+                annotation = value["type"]
+                require(not value["children"] and annotation and annotation["kind"] == 19 and annotation["text"] == "Null",
+                        "invalid tuple Null")
+                items.append(None)
+                types.append("Null")
+            else:
+                item = operand(child)
+                # The expansion may skip later comparisons or repeat an
+                # earlier expression. Accept only total, stable inputs.
+                require(item.expression["kind"] in {"column", "bound", "parameter", "literal", "null"}
+                        and item.type in INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool"},
+                        "unsupported comparison tuple item")
+                items.append(item)
+                types.append(item.type + ("?" if item.nullable else ""))
+        annotation = node["type"]
+        require(annotation and annotation["kind"] == 2 and annotation["text"] == f"Tuple<{','.join(types)}>",
+                "comparison tuple annotation differs from its items")
+        return items
+
+    def scalar(self, node_id, row_argument, scope, depth=0, bindings=(), column_arguments=None, *, allow_float=False):
         self.scalar_budget += 1
         require(depth <= 64 and self.scalar_budget <= 4096, "scalar lowering budget exceeded")
         node = self.archive.expressions[node_id]
@@ -295,7 +328,18 @@ class Lowerer:
         self.safe(node, unordered=name in EQUALITY_CALLS or name in {"And", "Or", "Min", "Max"})
         children = node["children"]
         member = self.atom(children[1]) if name == "Member" and len(children) == 2 else None
-        annotated = column_type(node["type"], member, self.carriers) if node["type"] is not None else None
+        # Binary32 is an intermediate numeric operand only. It cannot
+        # escape as a column, parameter, projected value or UDF argument.
+        raw = node["type"]
+        arithmetic = name in {"+", "-", "*", "/", "%"}
+        if allow_float and (arithmetic or name == "Float") and raw and raw["text"] in ("Float", "Float?", "Optional<Float>"):
+            optional = raw["text"] != "Float"
+            require(not optional or raw["kind"] == 8, "invalid optional Float annotation")
+            slot = raw["item"] if optional else raw
+            require(slot["kind"] == 6 and slot["text"] == "Float", "invalid Float annotation")
+            annotated = ("Float", optional)
+        else:
+            annotated = column_type(raw, member, self.carriers) if raw is not None else None
         if annotated is None:
             if name in SCALARS or name == "Void":
                 annotated = (name, False)
@@ -305,14 +349,15 @@ class Lowerer:
                 annotated = self.descriptor(children[1], require_annotation=True)
             elif name == "Decimal" and len(children) == 3:
                 annotated = (f"Decimal({self.atom(children[1])},{self.atom(children[2])})", False)
-            elif name == "Apply" and column_arguments and self.udfs.name(node_id) in regexp.OPERATIONS:
-                # The outer Apply in a ColumnShard lambda may be untyped.
-                # The UDF and run configuration still carry their types.
+            elif name in {"Apply", "NamedApply"} and column_arguments and self.udfs.is_string_predicate(node_id):
+                # Only the application in the ColumnShard lambda may lose
+                # its annotation. The callable still has to check below.
                 annotated = ("Bool", False)
             else:
                 require(name in {"Member", "SqlIn", "IfPresent"} or name in self.handlers, f"untyped {name} has no independent inference rule")
         def operand(child):
-            return self.scalar(child, row_argument, scope, depth + 1, bindings, column_arguments)
+            return self.scalar(child, row_argument, scope, depth + 1, bindings, column_arguments,
+                               allow_float=arithmetic or name in COMPARISON_CALLS)
 
         if name == "Member":
             require(len(children) == 2 and children[0] == row_argument,
@@ -320,6 +365,9 @@ class Lowerer:
             column = self.atom(children[1])
             require(column in scope, "Member references an absent input IU")
             result = Scalar({"kind": "column", "column": column}, *scope[column])
+        elif name in COMPARISON_CALLS and len(children) == 2 and all(
+                self.archive.expressions[child]["kind"] == "List" for child in children):
+            result = tuple_comparison(name, *(self.comparison_tuple(child, operand) for child in children))
         elif name == "Nth":
             # NamedApply AutoMap can bind the argument through Nth((x,), 0).
             # A larger tuple could hide evaluation of a discarded expression.
@@ -384,7 +432,7 @@ class Lowerer:
         elif name == "Apply":
             result = self.udfs.scalar(node_id, operand)
         elif name == "NamedApply":
-            result = self.udfs.round_call(node_id, operand, named=True)
+            result = self.udfs.named(node_id, operand)
         elif name == "ToString":
             require(len(children) == 1, "ToString needs one argument")
             value = operand(children[0])
@@ -426,6 +474,9 @@ class Lowerer:
             else:
                 result = Scalar({"kind": "if_present", "optional": optional.expression, "present": present.expression,
                                  "missing": missing.expression, "type": annotated[0], "nullable": annotated[1]}, *annotated)
+        elif name == "Float" and allow_float:
+            require(len(children) == 1 and annotated == ("Float", False), "invalid Float literal")
+            result = float_literal(self.atom(children[0]))
         elif name == "Decimal":
             require(len(children) == 3 and not annotated[1], "invalid Decimal literal")
             text, precision, scale = (self.atom(child) for child in children)
@@ -464,7 +515,7 @@ class Lowerer:
                 result = self.handlers[name](name, args)
             require(isinstance(result, Scalar), "scalar handler must return a typed Scalar")
         require(annotated is None or result.signature == annotated, f"{name} result annotation disagrees with its semantics")
-        if result.type == "Double":
+        if result.type in ("Double", "Float"):
             self.uses_binary64 = True
         return result
 

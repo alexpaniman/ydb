@@ -13,7 +13,7 @@ from rbo_verifier.types import (
 from .archive import require, unhex
 from .contracts import (
     BUILD_TIME, CALENDAR_FIELDS, CLOCK_FIELDS, DOUBLE_FUNCTIONS, MAKE_UTC, READ_UNITS, REVIEWED, START_PERIOD,
-    STRING_PREDICATES, total_call,
+    ASCII_STRING_PREDICATES, STRING_PREDICATES, total_call,
 )
 from .scalars import Scalar, DEFAULT_SCALAR_HANDLERS
 
@@ -157,12 +157,25 @@ class UdfCalls:
             _value_type(self.nodes[child], expected)
         return operands
 
-    def name(self, node_id):
+    def name(self, node_id, *, application="Apply"):
         node = self.nodes[node_id]
-        require(node["kind"] == "Callable" and unhex(node["content_hex"]) == "Apply" and node["children"],
+        require(node["kind"] == "Callable" and unhex(node["content_hex"]) == application and node["children"],
                 "expected Udf application")
         udf = self.children(node["children"][0], "Callable", 8, "Udf")
         return self.lowerer.atom(udf[0])
+
+    def is_string_predicate(self, node_id):
+        """Select candidates for independent Bool inference in an OLAP lambda."""
+        node = self.nodes[node_id]
+        if unhex(node["content_hex"]) == "NamedApply":
+            name = self.name(node_id, application="NamedApply")
+            return name in STRING_PREDICATES or name in ASCII_STRING_PREDICATES
+        if not node["children"]:
+            return False
+        fn = self.nodes[node["children"][0]]
+        if fn["kind"] == "Callable" and unhex(fn["content_hex"]) == "AssumeStrict":
+            return True
+        return self.name(node_id) in regexp.OPERATIONS
 
     def tree(self, node, shape):
         if isinstance(shape, str):
@@ -189,13 +202,14 @@ class UdfCalls:
         if name == "Like":
             _annotation(self.nodes[fn], 12, signature)
             fn, = self.children(fn, "Callable", 1, "AssumeStrict")
-        if self.nodes[node_id]["type"] is not None or name == "Like":
+        if self.nodes[node_id]["type"] is not None:
             _value_type(self.nodes[node_id], "Bool")
-        pattern = operand(self._re2_pattern(fn, name, signature))
+        literal, name = self._re2_pattern(fn, name, signature)
+        pattern = operand(literal)
         require(pattern.signature == ("String", False) and pattern.expression["kind"] == "literal",
                 "expected literal RE2 pattern")
         text = pattern.expression["value"]
-        if name == "Like":
+        if name in {"Like", "ILike"}:
             require(re.fullmatch(r"[a-zA-Z0-9%_ ():-]{1,4096}", text), "unsupported compiled LIKE pattern")
         else:
             parsed = regexp.parse(text)
@@ -248,7 +262,7 @@ class UdfCalls:
             _annotation(self.nodes[descriptor], 9, f"Type<{printed}?>")
             self.children(pattern_call, "Callable", 1, "String")
             _value_type(self.nodes[pattern_call], "String")
-            return pattern_call
+            return pattern_call, name
 
         # Compiled LIKE instead supplies explicit CaseSensitive options
         # and a Re2.PatternFromLike application as its pattern.
@@ -259,9 +273,15 @@ class UdfCalls:
         opt_cached = ("CallableType", (None, str(len(fields))), (None, struct),
                       *((None, desc(types[f] + "?"), f) for f in fields))
         void, void_type = self.configured_udf(opt, "Re2.Options", opt_signature, opt_cached, (None, (None, "strict")))
-        for actual, expected in ((void, ("Void",)), (void_type, ("VoidType",)), (positional, empty),
-                                 (named, ("AsStruct", (None, "CaseSensitive", ("Just", ("Bool", "true")))))):
+        for actual, expected in ((void, ("Void",)), (void_type, ("VoidType",)), (positional, empty)):
             self.tree(actual, expected)
+        field, = self.children(named, "Callable", 1, "AsStruct")
+        key, option = self.children(field, "List", 2)
+        require(self.lowerer.atom(key) == "CaseSensitive", "unexpected RE2 option")
+        flag, = self.children(option, "Callable", 1, "Just")
+        value, = self.children(flag, "Callable", 1, "Bool")
+        sensitive = self.lowerer.atom(value)
+        require(sensitive in ("true", "false"), "invalid RE2 CaseSensitive value")
 
         pattern_fn, literal = self.children(pattern_call, "Callable", 2, "Apply")
         _value_type(self.nodes[pattern_call], "String")
@@ -270,7 +290,7 @@ class UdfCalls:
         void, void_type = self.configured_udf(pattern_fn, "Re2.PatternFromLike", "Callable<(String,[String?])->String>", pattern_cached, empty)
         self.tree(void, ("Void",))
         self.tree(void_type, ("VoidType",))
-        return literal
+        return literal, "Like" if sensitive == "true" else "ILike"
 
     def round_call(self, node_id, operand, *, named=False):
         """Check both copies of the optional, named Precision parameter."""
@@ -376,10 +396,34 @@ class UdfCalls:
         return Scalar({"kind": "text_call", "name": "Unicode.Substring", "args": args,
                        "type": "Utf8", "nullable": False}, "Utf8", False)
 
-    def string_predicate(self, node_id, name, operand):
-        src, pattern = self.application(node_id, name, ("String?", "String"), "Bool",
-                                        automap=False, blocks=name == "String.Contains")
+    def named(self, node_id, operand):
+        name = self.name(node_id, application="NamedApply")
+        if name == "Math.Round":
+            return self.round_call(node_id, operand, named=True)
+        require(name in STRING_PREDICATES or name in ASCII_STRING_PREDICATES, "unsupported named Udf")
+        return self.string_predicate(node_id, name, operand, named=True)
+
+    def string_predicate(self, node_id, name, operand, *, named=False):
+        signature = ("String?", "String")
+        blocks = name == "String.Contains" or name in ASCII_STRING_PREDICATES
+        if named:
+            fn, positional, options = self.children(node_id, "Callable", 3, "NamedApply")
+            self.check(fn, name, signature, "Bool", automap=False, blocks=blocks)
+            self.children(options, "Callable", 0, "AsStruct")
+            _annotation(self.nodes[options], 3, "Struct<>")
+            src, pattern = self.children(positional, "List", 2)
+            if self.nodes[node_id]["type"] is not None:
+                _value_type(self.nodes[node_id], "Bool")
+            if self.nodes[node_id]["type"] is not None or self.nodes[positional]["type"] is not None:
+                _annotation(self.nodes[positional], 2, "Tuple<String?,String>")
+        else:
+            src, pattern = self.application(node_id, name, signature, "Bool", automap=False, blocks=blocks)
         text, needle = operand(src), operand(pattern)
+        require(text.signature == ("String", True) and needle.signature == ("String", False),
+                "string predicate operands disagree with the callable signature")
+        if name in ASCII_STRING_PREDICATES:
+            op = ASCII_STRING_PREDICATES[name]
+            return DEFAULT_SCALAR_HANDLERS[op](op, [text, needle])
         if text.guaranteed_value is not None:
             text = Scalar(text.guaranteed_value, "String", False)
         op = STRING_PREDICATES[name]

@@ -2,23 +2,14 @@
 
 import re
 
-from rbo_verifier import regexp
 from rbo_verifier.ir import (
     NATIVE_UDF_FINGERPRINT_PREFIX, Project, Sort, _parse_expr, _total_probe_expression,
     expression_columns, plan_node_inputs,
 )
 from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type
 from .archive import keys, require, uint, unhex
-from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, ascii_predicate, numeric_cast
-
-
-_ASCII_KERNELS = {
-    "String._yql_AsciiEqualsIgnoreCase": "EqualsIgnoreCase",
-    "String._yql_AsciiStartsWithIgnoreCase": "StartsWithIgnoreCase",
-    "String._yql_AsciiEndsWithIgnoreCase": "EndsWithIgnoreCase",
-    "String._yql_AsciiContainsIgnoreCase": "StringContainsIgnoreCase",
-    "OlapKernels._yql_AsciiContainsIgnoreCase": "StringContainsIgnoreCase",
-}
+from .olap_predicates import olap_predicates
+from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
 
 
 def check_ordered_reads(snapshot, directions):
@@ -234,7 +225,8 @@ def storage_range(reader, node, scan, table):
             and [unhex(k) for k in fields["range_key_columns_hex"]] == key, "unexpected physical range key")
     catalog = {c["name"]: c for c in table["columns"]}
     require(len(catalog) == len(table["columns"]), "ambiguous catalog column")
-    types = INTEGER_TYPES if used == 1 else INTEGER_TYPES | {"Date", "Datetime", "Timestamp"}
+    time_keys = {"Date", "Datetime", "Timestamp"}
+    types = INTEGER_TYPES | time_keys if used > 1 or storage == 2 and len(key) == 1 else INTEGER_TYPES
     decimal_key = len(key) == 1 and key[0] in catalog and is_decimal_type(catalog[key[0]]["type"])
     require(all(k in catalog and (decimal_key or catalog[k]["type"] in types) and catalog[k]["nullable"] is False for k in key),
             "range key must have a supported required type")
@@ -284,6 +276,16 @@ def storage_range(reader, node, scan, table):
                 "unsupported column range comparison or key descriptor")
         literal = nodes[operand]
         source_type = unhex(literal["content_hex"])
+        if column["type"] in time_keys:
+            # The key and the bound must have identical units and domains.
+            # A temporal StrictCast between different slots may lose precision.
+            require(literal["kind"] == "Callable" and source_type == column["type"],
+                    "column range needs a literal of the same temporal type")
+            value = reader.scalar(operand, None, {})
+            require(value.signature == (source_type, False) and value.expression["kind"] == "literal",
+                    "invalid temporal range literal")
+            return {"kind": operators[op], "left": {"kind": "column", "column": bindings[0]},
+                    "right": value.expression}
         require(literal["kind"] == "Callable" and source_type in INTEGER_TYPES,
                 "column range operand must be a typed integer literal")
         value = reader.scalar(operand, None, {}).expression
@@ -412,6 +414,7 @@ def storage_range(reader, node, scan, table):
             args(empty, "RangeEmpty", 0)
             return _range_guard(reader, guard)
         if name == "IfPresent":
+            require(column["type"] in INTEGER_TYPES, "point collections require integer keys")
             return literal_points(root)
         require(name in {"RangeUnion", "RangeIntersect"}, "unsupported column range set operation")
         terms = [predicate(k, depth + 1) for k in wrapper(root, name, 1, 64)]
@@ -480,7 +483,7 @@ def olap_json_projection(reader, node, root, schema, outputs):
     output_type = flow({k: v.signature for k, v in values.items()})
     check(root, "Lambda", 2, None, output_type)
     check(body, "Callable", 2, "KqpOlapProjections", output_type)
-    predicate = None if source == row["id"] else _olap_predicates(reader, node, schema, row, source, input_type)
+    predicate = None if source == row["id"] else olap_predicates(reader, node, schema, row, source, input_type)
     return values, predicate
 
 
@@ -489,163 +492,7 @@ def olap_filter(reader, node, schema):
     roles = reader.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
     process, row, body = reader.lambda_body(roles["olap_filter"])
     require(process["type"] is None and row["type"] is None, "unexpected OLAP flow signature")
-    return _olap_predicates(reader, node, schema, row, body, None)
-
-
-def _olap_predicates(reader, node, schema, row, body, flow_type):
-    nodes = reader.archive.expressions
-
-    def children(root, kind, name=None, arity=None, untyped=True):
-        term = nodes[root]
-        reader.safe(term)
-        if untyped:
-            expected = flow_type if name == "KqpOlapFilter" else (1, "Unit")
-            annotation = term["type"]
-            require((annotation is None if flow_type is None else
-                     annotation and (annotation["kind"], annotation["text"]) == expected),
-                    f"unexpected OLAP kernel annotation for {name or kind}")
-        require(term["kind"] == kind and (name is None or unhex(term["content_hex"]) == name)
-                and (arity is None or len(term["children"]) == arity),
-                f"unexpected OLAP kernel {name or kind}")
-        return term["children"]
-
-    structs = set()
-    kernel_types = STRING_TYPES | INTEGER_TYPES | {"Bool", *DATE_TIME_BOUNDS}
-
-    def column_argument(arg):
-        struct, column_name = children(arg, "Callable", "KqpOlapApplyColumnArg", 2)
-        if struct not in structs:
-            members = children(struct, "Callable", "StructType", untyped=False)
-            annotation = nodes[struct]["type"]
-            declared = {}
-            for member in members:
-                field, descriptor = children(member, "List", arity=2, untyped=False)
-                field = reader.atom(field)
-                require(field not in declared, "duplicate OLAP kernel field")
-                declared[field] = reader.descriptor(descriptor, require_annotation=True)
-            require(declared == schema, "OLAP kernel struct differs from the read schema")
-            if node["type"] is not None:
-                row_name = node["type"]["item"]["text"]
-            else:
-                require(all(field.isascii() and field.isdecimal() for field in declared), "invalid untyped read IU")
-                fields = ",".join(f"'{field}':{name}{'?' if nullable else ''}" for field, (name, nullable) in declared.items())
-                row_name = f"Struct<{fields}>"
-            require(annotation and annotation["kind"] == 9 and annotation["text"] == f"Type<{row_name}>",
-                    "OLAP kernel struct differs from the read type")
-            structs.add(struct)
-        column = reader.atom(column_name)
-        require(column in schema and schema[column][0] in kernel_types, "unsupported OLAP kernel column")
-        return Scalar({"kind": "column", "column": column}, *schema[column])
-
-    operators = {"eq": "==", "neq": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
-
-    def operand(root):
-        term = nodes[root]
-        if term["kind"] == "Atom":
-            column = reader.atom(root)
-            require(column in schema, "unknown OLAP predicate column")
-            return Scalar({"kind": "column", "column": column}, *schema[column])
-        allowed = INTEGER_TYPES | STRING_TYPES | {"Bool", *DATE_TIME_BOUNDS}
-        require(term["kind"] == "Callable" and unhex(term["content_hex"]) in allowed, "expected OLAP scalar literal")
-        scalar = reader.scalar(root, None, {})
-        require(scalar.expression["kind"] == "literal" and not scalar.nullable, "expected OLAP scalar literal")
-        return scalar
-
-    def ascii_kernel(root):
-        args, kernel_name, descriptor = children(root, "Callable", "KqpOlapUdf", 3)
-        name = reader.atom(kernel_name)
-        require(name in _ASCII_KERNELS, "unsupported OLAP UDF")
-        require(reader.descriptor(descriptor, require_annotation=True) == ("Bool", False),
-                "OLAP ASCII kernel must return a required Boolean")
-        column, literal = children(args, "List", arity=2)
-        children(literal, "Callable", "String", 1, untyped=False)
-        return ascii_predicate(_ASCII_KERNELS[name], [column_argument(column), operand(literal)]).expression
-
-    def binary(root, *, comparison_only=False):
-        op, lhs, rhs, descriptor = children(root, "List", arity=4)
-        name = reader.atom(op)
-        if name == "??" and not comparison_only:
-            left, right = binary(lhs, comparison_only=True), operand(rhs)
-            require(left.signature == ("Bool", True) and right.signature == ("Bool", False)
-                    and right.expression["kind"] == "literal", "invalid OLAP Boolean coalesce")
-            result = DEFAULT_SCALAR_HANDLERS["Coalesce"]("Coalesce", [left, right])
-        else:
-            require(name in operators, "unsupported OLAP binary predicate")
-            left, right = operand(lhs), operand(rhs)
-            require((left.type == right.type and left.type in kernel_types)
-                    or (left.type in INTEGER_TYPES and right.type in INTEGER_TYPES
-                        and left.type.startswith("Uint") == right.type.startswith("Uint")), "unsupported OLAP comparison types")
-            call = operators[name]
-            result = DEFAULT_SCALAR_HANDLERS[call](call, [left, right])
-        require(reader.descriptor(descriptor) == result.signature, "OLAP predicate result descriptor disagrees")
-        return result
-
-    remaining = 128
-
-    def kernel(root, depth=0):
-        nonlocal remaining
-        remaining -= 1
-        require(remaining >= 0 and depth <= 16, "OLAP kernel exceeds the condition budget")
-        if nodes[root]["kind"] == "List":
-            if len(nodes[root]["children"]) == 2:
-                # CompileExists emits IS_NULL for "empty" and inverts it
-                # for "exists". The operand must name a real read column.
-                op, ref = children(root, "List", arity=2)
-                name, column = reader.atom(op), reader.atom(ref)
-                require(name in {"exists", "empty"} and column in schema and schema[column][0] in kernel_types,
-                        "unsupported OLAP unary predicate or column")
-                present = {"kind": "exists", "arg": {"kind": "column", "column": column}}
-                return present if name == "exists" else {"kind": "not", "arg": present}
-            return binary(root).expression
-        name = unhex(nodes[root]["content_hex"])
-        if name == "KqpOlapUdf":
-            return ascii_kernel(root)
-        if name == "KqpOlapNot":
-            inner, = children(root, "Callable", name, 1)
-            # Negate a required Boolean only. A nullable comparison can
-            # have different NULL semantics when inverted by the compiler.
-            return {"kind": "not", "arg": ascii_kernel(inner)}
-        if name in {"KqpOlapAnd", "KqpOlapOr"}:
-            args = children(root, "Callable", name)
-            require(2 <= len(args) <= 64, "invalid OLAP connective arity")
-            return {"kind": "and" if name == "KqpOlapAnd" else "or", "args": [kernel(a, depth + 1) for a in args]}
-        body, args, kernel_name = children(root, "Callable", "KqpOlapApply", 3)
-        require(reader.atom(kernel_name) == "", "named OLAP kernels require their own contract")
-        formals, result = children(body, "Lambda", arity=2)
-        params, operands = children(formals, "Arguments"), children(args, "List")
-        require(0 < len(params) == len(operands) <= 64 and len(set(params)) == len(params)
-                and row["id"] not in params, "invalid OLAP kernel parameters")
-        bindings = {}
-        for index, (parameter, operand) in enumerate(zip(params, operands)):
-            children(parameter, "Argument", arity=0)
-            require(nodes[parameter]["argument_index"] in (index, 65535), "invalid OLAP kernel argument index")
-            bindings[parameter] = column_argument(operand)
-        predicate = reader.scalar(result, None, {}, column_arguments=bindings)
-        require(predicate.signature == ("Bool", False), "OLAP kernel must return a required Boolean")
-
-        # Combining filters is safe only when each kernel is total. Audit the
-        # lowered operations so an error on a rejected row cannot disappear.
-        def total(expr):
-            if expr["kind"] == "literal":
-                return expr["type"] in kernel_types
-            if expr["kind"] == "text_call":
-                return expr["name"] in ("Size", *regexp.OPERATIONS) and all(total(a) for a in expr["args"])
-            if expr["kind"] not in {"null", "column", "bound", "utf8_bytes", "if_present", "if",
-                                    "eq", "lt", "gt", "lte", "gte", "and", "or", "not", "exists"}:
-                return False
-            return all(total(value) for value in expr.values() if isinstance(value, dict)) and all(
-                total(arg) for arg in expr.get("args", []))
-
-        require(total(predicate.expression), "unsupported scalar in OLAP filter kernel")
-        return predicate.expression
-
-    predicates = []
-    while body != row["id"]:
-        require(len(predicates) < 64, "OLAP filter exceeds the kernel budget")
-        body, condition = children(body, "Callable", "KqpOlapFilter", 2)
-        predicates.append(kernel(condition))
-    require(predicates, "empty OLAP filter")
-    return predicates[0] if len(predicates) == 1 else {"kind": "and", "args": predicates[::-1]}
+    return olap_predicates(reader, node, schema, row, body, None)
 
 
 def _like(value, columns):

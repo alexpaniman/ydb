@@ -716,7 +716,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         if expr.kind == "column":
             return columns[expr.column]
         pure_text = expr.kind == "text_call" and expr.fingerprint in {
-            "StartsWith", "EndsWith", "StringContains", "Substring", "Size", "Like", "ValidateUtf8",
+            "StartsWith", "EndsWith", "StringContains", "Substring", "Size", "ValidateUtf8",
             "ParseDate", "ParseTimestamp", *TOTAL_TEXT_PREDICATES, *TEXT_CONVERSIONS, *UNICODE_TEXT}
         if expr.kind == "text_call" and expr.fingerprint in UNICODE_CASE:
             # A stored string is at most 2**31-1 bytes. Changing the case of a valid

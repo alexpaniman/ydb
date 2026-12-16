@@ -1413,6 +1413,43 @@ p="$work/stages/OlapFilterPeephole-01.sql"
   --observation "$p/native-structure-0.json" --solver "$RBO_Z3" --row-bounds 1 2 10 1000000000000000000
 ```
 
+### OLAP predicate pushdown
+
+The [fixture generator](tools/regression_inputs.py) takes all 93 active
+predicates from the new RBO [PredicatePushdown test](../../../ut/rbo/olap/kqp_rbo_olap_ut.cpp).
+It uses the column types and primary key from [THelper](../../../../testlib/cs_helper.h)
+on an ordinary column table partitioned by timestamp. The original C++
+fixture uses a table store, sparse columns and custom sharding. This run
+uses generic query capture and the default optimizer settings apart from
+the pushdown pragma. It is separate from the 160 frozen queries.
+
+Before the [adapter changes](TRUSTED_CORE.md#tuple-comparisons-and-columnshard-filters)
+62 initial plans and 31 pushed plans loaded. All 93 now prove at 1, 2,
+10 and 10¹⁸ rows per table. Checks cover Initial through Physical rewrites I,
+the same stage with pushdown disabled versus enabled, and Initial through
+Final. Explicit SMT agreed at one and two rows.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+work=$(mktemp -d)
+python3 "$v/tools/regression_inputs.py" "$work" --suite olap-predicates
+"$v/prefix_capture/bin/kqp_rbo_prefix_capture" --schema "$work/schema.sql" \
+  --query-dir "$work/queries" --query-mode generic --native-structure \
+  --rbo-stop-after-stage 'Physical rewrites I' --rbo-transformation-prefix-output "$work/stages"
+p="$work/stages/PredicatePushdown-19.sql"
+"$v/bin/kqp_rbo_verify" --native "$p/native-structure-0.json" "$p/native-structure-1.json" \
+  --observation "$p/native-structure-0.json" --solver "$RBO_Z3" --row-bounds 1 2 10 1000000000000000000
+```
+
+For controls use `olap-predicates-off` and `olap-predicates-not` in fresh
+directories. The latter negates each predicate. Comparing the original
+and negated initial plans in both directions at one and two rows gave
+372 witnesses. KQP reproduced all 372 differences. The replay combined
+witness rows using distinct timestamps while preserving the timestamp
+comparison. It also tried NULLs, embedded NULs, Unicode, Int32 extremes
+and 16,777,217, the first positive integer beyond the consecutive
+binary32 range. Pushdown on and off agreed on 33,168 row checks.
+
 ### Regular expressions
 
 The [regexp suite](tools/regression_inputs.py) includes 12 valid queries
