@@ -376,8 +376,9 @@ def build_problem(
     comparison_observer: ComparisonObserver | None = None,
     use_physical_congruence: bool = False,
     explicit_rows: bool = False,
-) -> Problem:
-    """Build the canonical row encoding, or opt into the solver-only structural proof."""
+    structural_only: bool = False,
+) -> Problem | None:
+    """Return None on a structural miss only if the caller deferred the row encoding."""
     _check_boundary_roles(before, after)
     return _build_problem(
         before,
@@ -392,6 +393,7 @@ def build_problem(
         allow_physical_congruence=use_physical_congruence and not explicit_rows,
         allow_terminal_order_certificate=not explicit_rows,
         allow_endpoint_bag_probe=not explicit_rows,
+        structural_only=structural_only,
     )
 
 

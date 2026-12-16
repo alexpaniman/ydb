@@ -2329,6 +2329,17 @@ in the projected input plans. Equal input bags give identical member
 histograms, so stability of the reported means on the before side
 suffices for both plans. Any terminal order and limit must match.
 
+For a single Initial-to-Final comparison with a join, the ordinary
+endpoint command tries unconditional structural proofs first. If those
+fail and all base tables fit the row cap, it can check the complete
+endpoint under stability assumptions before expanding both row models.
+Only Initial inputs named in that conditional proof are eligible for
+the SMT search. A reachable group with two different reductions gives
+a `rounding_example` alongside `UNKNOWN`. It does not show that the
+two plans realize different reductions. A missing proof or unsuccessful
+search leaves the normal row check in place. Explicit row checks and
+SMT export bypass this search.
+
 After a rounding example or a row construction limit,
 [the input limit search](rbo_verifier/average_limits.py) can use either
 plan to suggest a smaller domain. It follows aliases to

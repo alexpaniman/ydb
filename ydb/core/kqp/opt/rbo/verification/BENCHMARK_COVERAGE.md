@@ -3571,22 +3571,34 @@ with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
 ### Physical endpoint results
 
 The [ordinary endpoint command](native_adapter/README.md#checking-a-large-physical-plan)
-checked 386 Initial-to-Final captures at two bounds. Three TPC-DS
-queries have success-versus-error witnesses at both bounds.
+checked 386 Initial-to-Final captures at three bounds. Three TPC-DS
+queries have success-versus-error witnesses at every bound.
 The [diagnostic](TRUSTED_CORE.md#checked-restrictions-on-a-large-physical-endpoint)
 supplies checked restrictions for the remaining open comparisons.
 
 | Rows per base table | Proved as requested | Counterexamples | UNKNOWN with a verified condition | Unsupported |
 |---|---:|---:|---:|---:|
+| 2 | 382 | 3 | 1 | 0 |
 | 1,000,000 | 372 | 3 | 11 | 0 |
 | 10¹⁸ | 364 | 3 | 19 | 0 |
 
-The 386 captures include 113 IMDB and 113 JOB cases, all proved at both
+The 386 captures include 113 IMDB and 113 JOB cases, all proved at all three
 bounds. Restricting this table to the 160 frozen TPC-H, TPC-DS and
-ClickBench queries gives 146 proofs, three counterexamples and 11
-open results at one million rows per table. At 10¹⁸ the counts are
+ClickBench queries gives 156 proofs, three counterexamples and one
+open result at two rows per table. At one million the counts are
+146, three and 11. At 10¹⁸ the counts are
 138, three and 19 respectively. The TPC-DS counts include the seven
 queries captured with spilling enabled.
+
+Q17 is the only open endpoint at two rows. Replaying the query's joins
+on the reported database gives a group of four store quantities
+`[2, 2, 9007199254740992, 9007199254740992]`. Adding them in ascending
+and descending order in binary64 gives means of 4503599627370497
+and 4503599627370496. Even if all three quantity columns are limited
+to 1 through 100, a group of `[7, 7, 9, 9]` gives sample deviations
+of 1.1547005383792515 and 1.1547005383792517 in opposite orders.
+These examples challenge assumptions of the conditional proof. They
+leave the endpoint comparison open.
 
 Q6, Q14 result 2 and Q54 return an error on Final and succeed on Initial.
 The [physical check](TRUSTED_CORE.md#scalar-timing-and-complete-results)

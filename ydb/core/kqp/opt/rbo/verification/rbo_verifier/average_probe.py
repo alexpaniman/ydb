@@ -34,7 +34,7 @@ from .types import INTEGER_TYPES, STRING_TYPES
 _REPEATED_VALUE = (1 << 54) // 5 + 3
 
 
-def applicable(before, after, bound):
+def _candidate(before, bound):
     rows = bound if isinstance(bound, int) else bound.default
 
     def candidate(group, trait):
@@ -49,13 +49,27 @@ def applicable(before, after, bound):
             return fold_argument_deduplication(group, before.plan.node_map()) is not group
         return rows >= block + 2
 
-    return (isinstance(before, Snapshot) and isinstance(after, Snapshot)
-            and before.semantic_mode == BINARY64_SEMANTIC_MODE and before.stage_graph is None
-            and after.stage_graph is None
+    return (isinstance(before, Snapshot) and before.semantic_mode == BINARY64_SEMANTIC_MODE
+            and before.stage_graph is None
             and all(isinstance(s, ExistsSubplan) and not s.bound_body for s in before.plan.subplans)
             and any(candidate(g, t)
                     for g in before.plan.nodes if isinstance(g, Aggregate) and g.phase in {"undefined", "intermediate"}
                     for t in g.aggregates))
+
+
+def applicable(before, after, bound):
+    return isinstance(after, Snapshot) and after.stage_graph is None and _candidate(before, bound)
+
+
+def endpoint_candidate(before, after, bound):
+    """Avoid expanding joined inputs into both routed and logical row models."""
+    from .relation import MAX_RELATION_ROWS
+
+    return (isinstance(after, Snapshot) and after.stage_graph is not None and _candidate(before, bound)
+            and any(isinstance(n, Join) for n in before.plan.nodes)
+            # Above the row cap the normal construction limit already
+            # triggers a fast explanation without enumerating the join.
+            and all(table_rows(bound, t) <= MAX_RELATION_ROWS for t in before.tables))
 
 
 @dataclass(frozen=True)
@@ -178,7 +192,7 @@ class MomentProbe:
     problem: verify.Problem
     four: smt.Term | None
     group: dict
-    observation: str
+    observation: str | None
     sample_bounds: dict
 
 
@@ -248,6 +262,27 @@ def prepare(before, after, observation, bound, timeout_ms):
         before, after, observation, bound, include_deviation=True)
     if not proved or mode != BINARY64_SEMANTIC_MODE:
         return None
+    return _prepare_inputs(before, inputs, order, bound, timeout_ms)
+
+
+def prepare_endpoint(before, after, bound, timeout_ms):
+    """Only sample the Initial arguments covered by a checked endpoint premise."""
+    from .endpoint_probe import explain
+
+    report = explain(((before, after),), bound)
+    if not report or "conditional_proof" not in report:
+        return None, None
+    slot, = report["conditional_proof"]["results"]
+    inputs = slot.get("initial_moment_inputs") or slot.get("initial_average_inputs")
+    if not inputs:
+        return None, None
+    # The complete endpoint observation is in report. The example
+    # describes a group on the initial side alone.
+    probe = _prepare_inputs(before, inputs, None, bound, timeout_ms)
+    return probe, report
+
+
+def _prepare_inputs(before, inputs, order, bound, timeout_ms):
     nodes = before.plan.node_map()
     target = _example_target(before, nodes, _unresolved_moments(before, nodes, inputs, bound), bound)
     if target is None or any(not _simple_input(nodes, sub.root) for sub in before.plan.subplans):

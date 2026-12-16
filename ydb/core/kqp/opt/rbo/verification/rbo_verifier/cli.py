@@ -854,7 +854,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                             and "observation_snapshot" in observation_options and observer is None
                             and options.emit_smt is None and options.solver is not None)
             pair_diagnostics = explain_pair and "required_native_context" not in observation_options
-            problem = probe = window_error = None
+            problem = probe = window_error = endpoint_report = None
             witness_sample = None
             if (options.diagnostic_transformation_pair and native_loader is not None
                     and not options.explicit_rows and not boundaries and observer is None
@@ -890,6 +890,17 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                                               bound, solver_ms)
                 except VerificationError as error:
                     window_error = error
+            if (native and builder is build_problem and observation_options.get("use_physical_congruence")
+                    and options.rows >= 2 and solver_ms >= 1000 and options.solver is not None):
+                from . import average_probe
+                if average_probe.endpoint_candidate(*inputs, bound):
+                    problem = builder(*inputs, bound, solver_ms, structural_only=True, **observation_options)
+                    if problem is None:
+                        search = average_probe
+                        try:
+                            probe, endpoint_report = search.prepare_endpoint(*inputs, bound, solver_ms)
+                        except ValueError:
+                            pass  # The complete endpoint evaluator can still run.
             try_example = problem is None and pair_diagnostics and options.rows >= 2 and solver_ms >= 1000
             if try_example:
                 from . import average_probe, guard_probe
@@ -989,6 +1000,11 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             except VerificationError:
                 example = None  # An unrepresentable model cannot serve as evidence.
             if example is not None:
+                if endpoint_report is not None:
+                    # Different reductions of an Initial group refute a
+                    # stability premise, never equivalence of the two plans.
+                    endpoint_report["rounding_example"] = example["rounding_example"]
+                    return 2, _scoped(endpoint_report, comparison_scope, observation_metadata)
                 if {"guard_example", "rounding_example", "compact_rounding_example"}.intersection(example):
                     # Preserve the unconditional exclusion even when an optional
                     # structural recheck runs out of construction time.
