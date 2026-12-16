@@ -16,7 +16,7 @@ from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
     Join, JoinKey, Plan, Project, Projection, ResultObservation, Scan, ScanColumn, Snapshot, Sort, SortOrder,
-    StageGraph, Table, UnionAll, UnionInput, VarianceStateType,
+    Stage, StageEdge, StageGraph, StageOutput, Table, UnionAll, UnionInput, VarianceStateType,
 )
 
 
@@ -171,6 +171,63 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                             semantic_mode=BINARY64_SEMANTIC_MODE)
 
         self.plans = {"before": plan(group), "after": plan(unique, outer), "anchor": plan(group)}
+
+    def _routed_moments(self):
+        before = replace(self.before, unordered_result=True,
+                         plan=replace(self.before.plan, nodes=self.before.plan.nodes[:-1], root=self.group.id))
+        partial = replace(self.group, id="partial", phase="intermediate",
+                          aggregates=tuple(replace(t, output=t.output + "1") for t in self.group.aggregates))
+        final = replace(self.group, input=partial.id, phase="final",
+                        aggregates=tuple(replace(t, input=t.output + "1") for t in self.group.aggregates))
+        scans = tuple(Stage(n.id, (n.id,), (), (StageOutput(0, n.id),), "column") for n in self.scans)
+        joined = Stage("joined", ("j", partial.id), ("s", "i"), (StageOutput(0, partial.id),), None)
+        root = Stage("root", ("g",), (partial.id,), (StageOutput(0, "g"),), None)
+        edges = (StageEdge("a", "s", "joined", 0, 0, 0, "map"),
+                 StageEdge("b", "i", "joined", 0, 0, 1, "broadcast"),
+                 StageEdge("c", "joined", "root", 0, 0, 0, "union_all", parallel=False))
+        after = replace(before, plan=replace(before.plan, nodes=(*self.scans, self.join, partial, final)),
+                        stage_graph=StageGraph("root", (*scans, joined, root), edges))
+        self.plans = {"before": before, "after": after}
+        return before, after
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
+    def test_endpoint_rounding_example_keeps_the_complete_checked_premise(self):
+        self._routed_moments()
+        args = ["before", "after", "--solver", os.environ["RBO_Z3"]]
+        result = self.check("verify-endpoint", *args, "--rows", "2", status="UNKNOWN")
+        self.assertNotIn("witness", result)
+        premise = result["conditional_proof"]
+        self.assertEqual(premise["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+        example = result["rounding_example"]
+        self.assertIn(example["group"], premise["results"][0]["initial_moment_inputs"])
+        self.assertEqual(dict(example["counts"]), {2: 2, 1 << 53: 2})
+        with patch("rbo_verifier.average_probe.prepare_endpoint") as search:
+            for proof in result["restricted_proofs"].values():
+                self.check("verify-endpoint", *args, *proof["replay_bounds"], status="VERIFIED_BOUNDED")
+            self.check("verify-endpoint", *args, "--rows", "2", "--table-rows=items=1", status="VERIFIED_BOUNDED")
+            self.check("verify-endpoint", *args, "--rows", "2", "--table-rows=items=0", "--explicit-rows",
+                       status="VERIFIED_BOUNDED")
+            search.assert_not_called()
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
+    def test_changed_endpoint_or_failed_search_keeps_the_general_row_check(self):
+        from rbo_verifier import average_probe, verify
+
+        before, after = self._routed_moments()
+        changed = replace(self.join, keys=(JoinKey("v", "ik"),))
+        nodes = tuple(changed if n.id == changed.id else n for n in after.plan.nodes)
+        other = replace(after, plan=replace(after.plan, nodes=nodes))
+        self.assertEqual(average_probe.prepare_endpoint(before, other, 2, 5000), (None, None))
+        for staged in (after, other):
+            self.plans["after"] = staged
+            with patch("rbo_verifier.average_probe.check", return_value=None) as search, \
+                    patch("rbo_verifier.cli.solve", return_value=verify.Result("UNKNOWN", 2, reason="row check")) as solve:
+                report = self.check("verify-endpoint", "before", "after", "--rows", "2",
+                                    "--solver", os.environ["RBO_Z3"], status="UNKNOWN")
+                self.assertEqual(search.called, staged is after)
+                solve.assert_called_once()
+                self.assertEqual(report["reason"], "row check")
+                self.assertNotIn("rounding_example", report)
 
     def test_double_schedules_name_the_assumption_and_separate_the_key_projection(self):
         self._double_sum_plans()
