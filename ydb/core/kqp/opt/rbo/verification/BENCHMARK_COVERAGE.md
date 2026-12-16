@@ -45,6 +45,8 @@ At two rows, the four [scalar checks](#diagnosing-scalar-cardinality-gaps)
 prove under calendar dependencies. For Q6 and Q54 it suffices that
 the month and year determine the month sequence. For both Q14 checks
 it suffices that the day, month and year determine the date key.
+At 10¹⁸, Q22, Q27 and Q35 also have [per-key AVG proofs](#per-key-limits-for-joined-averages)
+that leave all table limits intact.
 The [timing experiment](#scalar-timing-comparisons) shows why the
 unrestricted question is harder. When the scalar returns multiple
 rows, checking it at the producer or at the consumer can give different
@@ -4041,6 +4043,50 @@ pair="$corpus/cases/tpcds-q17-r0-s0-push-filters-before-inlining"
 python3 -m native_adapter verify-moment-inputs "$pair/before.json" "$pair/after.json" \
   --observation "$pair/observation.json" --rows 2
 ```
+
+### Per-key limits for joined averages
+
+The [per-key diagnostic](native_adapter/README.md#using-per-key-limits-for-a-rounded-avg)
+keeps the integer ranges in the table above. It replaces the lower
+table cap with two limits on duplicate keys. All six comparisons below
+prove at 10¹⁸ rows per table **under the listed conditions**. Each
+key cap includes the NULL group.
+
+| TPC-DS rewrite and whole logical result | First key and maximum rows | Second key and maximum rows |
+|---|---|---|
+| Q22 shared subtree expansion | `date_dim.d_month_seq` 151,348 | `inventory.inv_date_sk` 151,349 |
+| Q27 shared subtree expansion | `date_dim.d_year` 524,288 | `store_sales.ss_sold_date_sk` 524,288 |
+| Q35 IN/EXISTS inlining | `customer_demographics` grouped by gender, marital status and the three dependent counts, 524,288 | `customer.c_current_cdemo_sk` 524,288 |
+
+With magnitude at most 32,768, each proper subtotal of an integral AVG
+is exact through 2³⁸ + 1 contributors. Q22 admits twelve months, so its
+bound is 12 × 151,348 × 151,349. Q27 tests one year. Q35 groups by
+the five demographic fields, and each eligible demographic key can
+contribute at most 524,288 customers. Both bounds are 524,288².
+The [checker](TRUSTED_CORE.md) reproves every group and result column
+on the original pair at the proposed limits.
+
+All six proposals replayed with the verifier from `27a0529afc5`.
+Raising either cap by one left each check open. With the first cap
+set by the caller to 31, 366 or 512 respectively, the new verifier
+proved the same comparisons with second caps of 738,919,104,
+751,032,532 and 536,870,912. All three rewrite proofs also replayed in
+reverse at the original suggested limits. In Q27 the verifier now keeps
+both the smaller two-row proof and the per-key result when the caller
+supplies the year cap and quantity range.
+
+The new proof adds one structural check to these diagnostics. In two
+alternating runs of each standalone binary on the same CPU per pair,
+the sum of mean CPU times for the three rewrites rose from 7.14 to
+7.67 seconds including startup. The verifier also checked 168 generated
+pairs covering one to 1,024 selected months, three magnitude bounds
+and four choices of existing key cap in both directions. It declined
+all 168 changed filters and all 168 increases of one row per date.
+
+Compared with `27a0529afc5`, only six of 15,188 logical reports
+changed. Each gained the per-key result. All 386 physical reports
+matched at three bounds. All 2,276 verifier tests and 61 inspector
+tests passed.
 
 ### TPC-DS Q84 and evaluation of discarded names
 

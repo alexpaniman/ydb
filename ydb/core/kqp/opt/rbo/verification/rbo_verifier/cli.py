@@ -683,16 +683,21 @@ def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver
     else:
         try:
             report = decimal_probe.explain(*inputs, observation, bound, timeout_ms, solver, boundaries=boundaries)
-            if report is None and all(s.stage_graph is None and s.semantic_mode == BINARY64_SEMANTIC_MODE
-                                      for s in inputs):
+            # A mixed Decimal and integral AVG can have an easy two-row
+            # proof. Keep it, but also try caps at the requested bound.
+            smaller_only = report is not None and report["restricted_proofs"].keys() == {"uniform_rows"}
+            if (report is None or smaller_only) and all(
+                    s.stage_graph is None and s.semantic_mode == BINARY64_SEMANTIC_MODE for s in inputs):
                 proofs = average_limits.restricted_proof(*inputs, observation, bound, timeout_ms, solver, boundaries)
-                if not proofs and not boundaries:
+                if not proofs and report is None and not boundaries:
                     proofs = average_limits.double_group_proof(*inputs, observation, bound, timeout_ms, solver)
                 if proofs:
+                    if smaller_only:
+                        proofs.update(report["restricted_proofs"])
                     reason = "comparison with rounded aggregates proved only under additional input restrictions"
                     report = restricted_report(bound, reason, proofs)
         except ValueError:
-            return None  # Keep the original construction failure.
+            pass  # Keep any successful Decimal proof or the construction failure.
     if report is not None:
         report["construction_limit"] = str(error)
         if not boundaries and "restricted_proofs" in report and "conditional_proof" not in report:
