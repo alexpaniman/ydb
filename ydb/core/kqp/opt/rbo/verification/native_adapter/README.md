@@ -621,6 +621,14 @@ For example, two distinct values of a nullable column guarantee at least
 one non-NULL value. A probe of the same table that skips only NULLs
 must then read a returned scalar. If the probe also skips 7, a lookup
 containing only NULL and 7 can fail without a read.
+
+A returned global scalar is shared by all rows. For example, when
+both the lookup and probe read the same unfiltered table, two lookup
+rows guarantee a read under `ORDER BY id LIMIT 1 OFFSET 1`. Increasing
+the offset to two allows the page to be empty. A comparison below the
+full sort can still require the scalar on that same input. See the
+[page checks](../BENCHMARK_COVERAGE.md#global-scalars-on-a-sorted-page).
+
 For opaque calls, `equivalence_condition` can name the function results
 that still need comparison if the solver returns `UNKNOWN`.
 

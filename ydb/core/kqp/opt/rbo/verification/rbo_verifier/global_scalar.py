@@ -14,7 +14,7 @@ from .ir import (
     Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort, UnionAll,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import GuardReduction, _plain_projection, comparison_input, filter_read
+from .logical_scalar import GuardReduction, _bounded_page, _plain_projection, comparison_input, filter_read
 from .physical_congruence import (
     _closed_lookup, _counted_scalar, _has_only_blocking_limits, _lookup_survives_probe, guarded_logical_bags,
 )
@@ -31,6 +31,7 @@ class GlobalUse:
     guard: str | None
     nullable_operand: str | None
     returned: bool
+    skip: int = 0
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,21 @@ class _Demand:
 
 def _comparison(predicate, value, probe, probe_columns):
     # A global lookup always has a nullable result, including on empty input.
+    if predicate.kind == "and" and len(predicate.args) == 2:
+        # A present probe field makes its IS NOT NULL conjunct true.
+        # The other conjunct must then decide whether this row survives.
+        for gate, test in (predicate.args, predicate.args[::-1]):
+            while gate.kind == "not" and gate.args[0].kind == "not":
+                gate = gate.args[0].args[0]
+            if gate.kind != "exists" or gate.args[0].kind != "column":
+                continue
+            name = gate.args[0].column
+            if name not in probe_columns:
+                continue
+            read = filter_read(test, value, probe_columns, nullable_value=True)
+            if read is not None and read.nullable_operand in (None, name):
+                return _Demand(probe, name)
+        return None
     read = filter_read(predicate, value, probe_columns, nullable_value=True)
     return _Demand(probe, read.nullable_operand) if read is not None else None
 
@@ -97,16 +113,40 @@ def _deduplicates(node: PlanNode) -> bool:
             and (node.distinct_all or not node.aggregates))
 
 
+def _sorted_offset(snapshot: Snapshot) -> int | None:
+    """One positive, literal page over a full sort, with no other slices."""
+    nodes = snapshot.plan.node_map()
+    site = nodes[snapshot.plan.root]
+    while _plain_projection(site):
+        site = nodes[site.input]
+    if (not isinstance(site, Limit) or site.phase != "undefined" or site.ensure_at_most_one
+            or not _bounded_page(site)):
+        return None
+    source = nodes[site.input]
+    while _plain_projection(source):
+        source = nodes[source.input]
+    if not isinstance(source, Sort) or source.phase != "undefined" or not source.order:
+        return None
+    if any((isinstance(n, Limit) and n is not site) or (isinstance(n, Sort) and n.limit is not None)
+           for n in nodes.values()):
+        return None
+    return site.offset.value
+
+
 def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
     """Recognize one scalar call or its checked COUNT/MIN expansion."""
-    if snapshot.semantic_mode or snapshot.stage_graph or not _has_only_blocking_limits(snapshot):
+    if snapshot.semantic_mode or snapshot.stage_graph:
+        return None
+    skip = 0 if _has_only_blocking_limits(snapshot) else _sorted_offset(snapshot)
+    if skip is None:
         return None
     plan = snapshot.plan
     nodes = plan.node_map()
     site = nodes[plan.root]
     # A positive TopSort consumes all candidates and returns at least
     # one row on nonempty input. Unlike a keyed lookup, every returned
-    # copy here reads the very same scalar. Never cross an offset.
+    # copy here reads the very same scalar. With an offset, we also
+    # need the exact number of copies entering the page.
     visible = set(plan.output)
     consumers = {key for sub in plan.subplans for key in sub.consumers}
     while site.id not in consumers:
@@ -114,6 +154,8 @@ def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
             visible = {c.expression.column for c in site.columns
                        if c.output in visible and c.expression.kind == "column"}
         elif _deduplicates(site):
+            if skip:
+                return None
             # Removing duplicates preserves nonemptiness. A visible
             # scalar key is still read even if only one group survives.
             if site.distinct_all:
@@ -154,7 +196,17 @@ def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
     inner = _closed_lookup(snapshot, nodes, lookup, output, allow_branches=True)
     if outer is None or inner is None:
         return None
-    return GlobalUse(outer, inner, guard, use.nullable_operand, use.returned)
+    # A comparison below the full sort must run even for an empty page.
+    return GlobalUse(outer, inner, guard, use.nullable_operand, use.returned, skip if use.returned else 0)
+
+
+def offset_use(original: Snapshot) -> GlobalUse | None:
+    """Recover the original demand when a shared terminal has been stripped."""
+    from .analysis import ValidatedPlan
+
+    if _sorted_offset(original) is None:
+        return None
+    return global_use(original, ValidatedPlan(original).schemas)
 
 
 def _must_probe(comparison: GlobalUse, schemas, bound) -> bool:
@@ -173,12 +225,16 @@ def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tupl
     if not any(isinstance(n, Project) and any(c.require_at_most_one is not None for c in n.columns)
                for s in originals for n in s.plan.nodes):
         return {}
-    if not all(_has_only_blocking_limits(s) for s in originals):
-        return {}
-    a = global_use(left.snapshot, left.schemas)
+
+    def use(plan, original):
+        if not _has_only_blocking_limits(original):
+            return offset_use(original)
+        return global_use(plan.snapshot, plan.schemas)
+
+    a = use(left, originals[0])
     if a is None:
         return {}
-    b = global_use(right.snapshot, right.schemas)
+    b = use(right, originals[1])
     if b is None:
         return {}
     checked = {(side, comp.guard): comp for side, comp in (("before", a), ("after", b)) if comp.guard is not None}
@@ -191,7 +247,8 @@ def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tupl
             maximum = input_cardinality_bound(comp.lookup, comp.lookup.plan.root, bound, plan.schemas)
             if maximum is None or maximum >= 1 << 64:
                 return {}
-            if require_probe and (comp.nullable_operand is not None or not _must_probe(comp, plan.schemas, bound)):
+            if require_probe and (comp.skip or comp.nullable_operand is not None
+                                  or not _must_probe(comp, plan.schemas, bound)):
                 return {}
         # A raw call checks every probe. In the admitted domain, a
         # failing checked count with no required read is excluded.
@@ -270,7 +327,8 @@ def guard_reduction(left, right, bound, originals) -> GuardReduction | None:
 
     Keep the derivations of any two lookup occurrences, even if the
     values coincide. Deleting all other rows cannot create a new probe
-    or non-NULL operand. Keys, dependencies and upper bounds survive.
+    or non-NULL operand. A probe too small to reach the returned page
+    stays too small. Keys, dependencies and upper bounds survive.
 
     The match, successful bags and Uint64 headroom use the original bound.
     The evaluator must still emit each matched guard and SMT must rule

@@ -450,6 +450,65 @@ class GlobalScalarTests(unittest.TestCase):
             result = Project(test.id, test.input, (Projection("p", col("p")), Projection("result", col("s"))), False)
             yield replace(snapshot, plan=replace(snapshot.plan, nodes=(*prefix, result), output=("p", "result")))
 
+    @staticmethod
+    def page(snapshot, skip):
+        order = Sort("sorted", snapshot.plan.root, (SortOrder("p", True, True),), None, "undefined")
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        limit = Limit("page", order.id, one, replace(one, value=skip), "undefined")
+        return replace(snapshot, unordered_result=False,
+                       plan=replace(snapshot.plan, nodes=(*snapshot.plan.nodes, order, limit), root=limit.id))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_returned_global_scalar_needs_enough_probes_to_reach_the_page(self):
+        for snapshots, use, skip, required in (
+            (self.returned_pair(), self.same_table, 1, True),
+            (self.returned_pair(), self.same_table, 2, False),
+            (self.returned_pair(), lambda s: self.filtered(s, 7), 1, False),
+            (self.returned_pair(), self.singleton, 1, False),
+            # The comparison must run below a full sort, even on an empty page.
+            (pair(), self.same_table, 2, True),
+        ):
+            raw, checked = (self.page(use(s), skip) for s in snapshots)
+            expected = "VERIFIED_BOUNDED" if required else "UNKNOWN"
+            for left, right in ((raw, checked), (checked, raw)):
+                for rows, explicit in ((2, True), (2, False), (10**18, False)):
+                    with self.subTest(skip=skip, returned=len(raw.plan.output) > 1, rows=rows, explicit=explicit):
+                        self.assertEqual(self.solve(left, right, rows, explicit=explicit).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_global_page_keeps_the_offset_and_the_original_count_obligation(self):
+        raw, checked = map(self.same_table, self.returned_pair())
+        second = self.page(checked, 1)
+        for explicit in (False, True):
+            change = self.solve(self.page(raw, 0), second, explicit=explicit)
+            self.assertEqual(change.status, "COUNTEREXAMPLE")
+            lost = self.solve(second, self.dedup(second), explicit=explicit)
+            self.assertEqual((lost.status, lost.witness_error_side), ("COUNTEREXAMPLE", "before"))
+            third = self.page(checked, 2)
+            self.assertEqual(self.solve(third, self.dedup(third), explicit=explicit).status, "UNKNOWN")
+        self.assertIsNone(verify.build_transformation_pair_problem(
+            self.page(raw, 1), second, 1 << 64, observation_snapshot=second, structural_only=True))
+
+    def test_global_conjunct_requires_one_present_field_to_force_the_read(self):
+        from rbo_verifier.global_scalar import global_use
+
+        _, s = pair()
+        t, p, a = s.tables
+        p = replace(p, columns=(Column("p", "Int64", True), Column("q", "Int64", True)))
+        lookup, probe, *middle, test = s.plan.nodes
+        probe = replace(probe, columns=(*probe.columns, ScanColumn("q", "q")))
+
+        def use(gate, comparison):
+            predicate = Expr("and", (gate, comparison))
+            nodes = (lookup, probe, *middle, replace(test, predicate=predicate))
+            snap = replace(s, tables=(t, p, a), plan=replace(s.plan, nodes=nodes))
+            return global_use(snap, ValidatedPlan(snap).schemas)
+
+        present = Expr("exists", (col("p"),))
+        self.assertEqual(use(present, test.predicate).nullable_operand, "p")
+        self.assertIsNone(use(Expr("not", (present,)), test.predicate))
+        self.assertIsNone(use(present, Expr("eq", (col("q"), col("s")))))
+
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_returned_scalar_can_have_a_guaranteed_probe(self):
         for use in (self.same_table, self.singleton):
