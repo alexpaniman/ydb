@@ -5,6 +5,24 @@ bounded semantic verifier. Run one diagnostic by test name; running the whole
 manual target still fails deliberately on the unresolved Decimal witness
 described below.
 
+## Scalar cast boundaries
+
+With the local `kqprun` binary available, run this from the verifier
+directory. Choose a new output directory.
+
+```bash
+PYTHONPATH=. python3 runtime_ut/replay_scalar_casts.py --work "$work"
+```
+
+The [replay](replay_scalar_casts.py) checks 21 conversions on 21 rows
+using new RBO with fallback disabled. It compares native results against
+the expected Boolean, integer and UTC values at NULL, zero, signed and
+unsigned extremes, and both sides of each UTC upper limit. Timestamp
+counts fit exactly in a Double. The query converts that result back to
+Uint64 so JSON formatting cannot round away the last microsecond.
+The [offline cast matrix](../BENCHMARK_COVERAGE.md#scalar-cast-matrix)
+checks the plan rewrites separately.
+
 ## COUNT DISTINCT and grouping sets
 
 Run the [three grouping witnesses](../FINDINGS.md#count-distinct-can-overcount-a-grand-total)

@@ -272,6 +272,16 @@ Consequently one microsecond before the epoch casts to day zero as
 `Date32` and to NULL as `Date`. Duration narrowing uses the signed
 `Interval` bounds instead.
 
+An integer cast to Date, Datetime or Timestamp is already in days,
+seconds or microseconds respectively. The [encoder](rbo_verifier/scalar.py)
+checks the original integer against the half-open UTC range before any
+storage conversion. Negative values and values at or above the limit
+yield NULL. Both the adapter and the IR checker require an optional
+result unless the entire input type fits and the input is required.
+Casting a UTC value to Double uses its unsigned storage count and the
+existing binary64 integer conversion model. UTC text uses the same
+calendar and clock fields for String and Utf8.
+
 [Addition](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_add.cpp)
 and [subtraction](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_sub.cpp)
 operate in microseconds, check the domain and only then return to the
@@ -371,9 +381,31 @@ for each operation and pair of input types can return any binary64
 payload. This includes every widened Float result. The adapter checks
 NULL propagation independently. This path accepts plain
 integer inputs and Float literals, with a nonzero constant divisor for
-division and remainder. It does not expose a Float column or a projected
-Float value. A proof must hold for all interpretations and a candidate
+division and remainder. A proof must hold for all interpretations and a candidate
 difference still needs [witness replay](#checking-a-witness-with-abstract-functions).
+
+### Scalar cast contracts
+
+The [adapter](native_adapter/scalars.py) compares an integer with zero
+when casting it to Bool. For a present Bool it selects zero or one in
+the requested numeric type, or the lower-case text `false` or `true`.
+All of these conversions propagate NULL.
+
+[Symbolic SafeCast](native_adapter/contracts.py) checks the source
+and target slots, including Decimal precision and scale. The function
+identity includes both slots. A missing input bypasses the function
+and returns NULL. For a present input, text parsing and Double to Bool
+can also return NULL. Numeric formatting and conversion to a floating
+slot always return a present value for the admitted numeric inputs.
+No inverse, injectivity, arithmetic or ordering property follows from
+these contracts. A proof must hold for every allowed function.
+
+A projected Float from SafeCast is an opaque token. The verifier can
+transport that token and test presence. It rejects arithmetic and value
+comparisons on it, including attempts to use it as an already widened
+Float. The [tests](native_adapter/tests/test_contracts.py) also change
+the source column and check that an ambiguous mismatch yields
+`UNKNOWN` without a fabricated witness.
 
 ### Regular expressions
 

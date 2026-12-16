@@ -62,7 +62,8 @@ FROM_UNITS = {
     **{f"timestamp_from_{unit}": (unit, source, "Timestamp") for unit, source in EPOCH_UNITS.items()},
     **{f"interval_from_{unit}": (unit, source, "Interval") for unit, source in INTERVAL_UNITS.items()},
 }
-TEMPORAL_UNARY = frozenset({"temporal_to_int", *TEMPORAL_CASTS, *UTC_COMPONENTS, *TO_UNITS, *FROM_UNITS, *UTC_START})
+TEMPORAL_UNARY = frozenset({"temporal_to_int", "int_to_utc", *TEMPORAL_CASTS, *UTC_COMPONENTS,
+                            *TO_UNITS, *FROM_UNITS, *UTC_START})
 
 
 def temporal_peers(left: str, right: str) -> bool:
@@ -103,6 +104,12 @@ def temporal_result(kind: str, source: str) -> str | None:
 def temporal_int_fits(source: str, target: str) -> bool:
     low, high = DATE_TIME_BOUNDS[source]
     minimum, maximum = integer_bounds(target)
+    return minimum <= low and high <= maximum
+
+
+def integer_fits_utc(source: str, target: str) -> bool:
+    low, high = integer_bounds(source)
+    minimum, maximum = DATE_TIME_BOUNDS[target]
     return minimum <= low and high <= maximum
 
 
@@ -160,7 +167,7 @@ NULL_EQUAL_JOIN_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", 
 STABLE_PICKLE_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "Timestamp"}
 # Opaque input tokens support identity and transport only. Their arbitrary
 # SMT representatives cannot be decoded into concrete database witnesses.
-OPAQUE_INPUT_TYPES = frozenset({"JsonDocument", "DyNumber"})
+OPAQUE_INPUT_TYPES = frozenset({"JsonDocument", "DyNumber", "Float"})
 FIXED_SCALAR_TYPES = frozenset({BOOL, DOUBLE, TZ_TIMESTAMP, *DATE_TIME_BOUNDS}) | INTEGER_TYPES | STRING_TYPES | OPAQUE_INPUT_TYPES
 
 

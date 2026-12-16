@@ -10,9 +10,10 @@ import re
 from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import (
     ASCII_CASE, DATE_TIME_BOUNDS, FROM_UNITS, INTEGER_TYPES, STRING_TYPES, TO_UNITS, UNICODE_CASE, UNICODE_TEXT, UTC_START,
+    UTC_TYPES, is_decimal_type,
 )
 from .archive import keys, load_json_artifact, require
-from .scalars import Scalar, _just
+from .scalars import DATE_ONLY, Scalar, _just
 
 
 @dataclass(frozen=True)
@@ -110,6 +111,40 @@ def total_call(identity, values, result):
     name, nullable = result.removesuffix("?"), result.endswith("?")
     return Scalar({"kind": "opaque", "fingerprint": NATIVE_UDF_FINGERPRINT_PREFIX + identity,
                    "args": [v.expression for v in values], "type": name, "nullable": nullable}, name, nullable)
+
+
+def abstract_cast(source: Scalar, target) -> Scalar | None:
+    """Total SafeCast overloads whose result is transported symbolically.
+
+    Pass only present values to the function. Allow an extra NULL
+    result only for conversions that can fail on a present input.
+    """
+    src = source.type
+    dst, nullable = target
+    if src in STRING_TYPES:
+        if dst not in {"Bool", "Double", "Float", "Datetime"} and not is_decimal_type(dst):
+            return None
+        if source.expression["kind"] == "literal":
+            if is_decimal_type(dst) or dst == "Datetime" and DATE_ONLY.fullmatch(source.expression["value"]):
+                return None  # Preserve the checked literal folds.
+        fallible = True
+    elif src == "Double" and dst in STRING_TYPES | {"Bool", "Float"}:
+        fallible = dst == "Bool"
+    elif is_decimal_type(src) and dst in STRING_TYPES | {"Double", "Float"}:
+        fallible = False
+    elif dst == "Float" and (src in INTEGER_TYPES or src in UTC_TYPES or src == "Bool"):
+        fallible = False
+    else:
+        return None
+    require(nullable or not (source.nullable or fallible), "SafeCast can return NULL")
+    arg = Scalar({"kind": "bound", "depth": 0}, src, False) if source.nullable else source
+    value = total_call(f"builtin:SafeCast.{src}To{dst}", [arg], dst + ("?" if fallible else ""))
+    if nullable and not fallible:
+        value = _just("Just", [value])
+    if not source.nullable:
+        return value
+    return Scalar({"kind": "if_present", "optional": source.expression, "present": value.expression,
+                   "missing": {"kind": "null", "type": dst}, "type": dst, "nullable": True}, dst, True)
 
 
 def _dynumber_literal(value: Scalar) -> tuple[bool, str, str] | None:

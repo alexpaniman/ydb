@@ -11,7 +11,8 @@ import unittest
 from native_adapter import AdapterError
 from native_adapter.lower import lower
 from native_adapter.cli import main
-from native_adapter.contracts import load_assumptions
+from native_adapter.contracts import abstract_cast, load_assumptions
+from native_adapter.scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
 from . import test_adapter as fixtures
 from .test_udfs import Calls
 
@@ -109,6 +110,68 @@ def stored_json(path, *, second_path=None, filtered=False, fixture=None):
     return f.raw
 
 
+class CastTest(unittest.TestCase):
+    def test_boolean_conversions(self):
+        from rbo_verifier import floating, smt
+        from rbo_verifier.ir import _infer_expr, _parse_expr
+        from rbo_verifier.scalar import Encoder
+
+        script = smt.Script()
+        encoder = Encoder(script, semantic_mode=floating.SEMANTIC_MODE)
+
+        def cast(src, value, dst):
+            source = {"kind": "null", "type": src} if value is None else {
+                "kind": "literal", "type": src, "value": value}
+            result = numeric_cast("SafeCast", Scalar(source, src, value is None), (dst, value is None))
+            expr = _parse_expr(result.expression, "cast")
+            inferred = _infer_expr(expr, {}, "cast", binary64_mode=True)
+            self.assertEqual((inferred.name, inferred.nullable), result.signature)
+            return encoder.evaluate(expr, {})
+
+        for value in (-2, -1, 0, 1, 2):
+            self.assertEqual(cast("Int32", value, "Bool").value, smt.bool_value(bool(value)))
+        self.assertEqual(cast("Uint64", None, "Bool").is_null, smt.TRUE)
+        for dst in ("Int8", "Uint64", "Double", "Utf8", "String"):
+            self.assertEqual(cast("Bool", None, dst).is_null, smt.TRUE)
+            for flag in (False, True):
+                result = cast("Bool", flag, dst)
+                self.assertEqual(result.is_null, smt.FALSE)
+                if dst in ("String", "Utf8"):
+                    expected = script.string_atom(str(flag).lower())
+                elif dst == "Double":
+                    expected = smt.int_value(0x3ff0000000000000 if flag else 0)
+                else:
+                    expected = smt.int_value(int(flag))
+                self.assertEqual(result.value, expected)
+
+    def test_abstract_cast_respects_overload_and_presence(self):
+        from rbo_verifier import smt
+        from rbo_verifier.ir import _parse_expr
+        from rbo_verifier.scalar import Encoder, Value
+
+        arg = Scalar({"kind": "column", "column": "x"}, "String", True)
+        with self.assertRaisesRegex(AdapterError, "can return NULL"):
+            abstract_cast(arg, ("Bool", False))
+        self.assertIsNone(abstract_cast(arg, ("JsonDocument", True)))
+        functions = set()
+        for dst in ("Decimal(9,1)", "Decimal(9,2)", "Datetime", "Bool", "Float"):
+            expr = _parse_expr(abstract_cast(arg, (dst, True)).expression, "cast")
+            functions.add(expr.args[1].fingerprint)
+            value = Encoder(smt.Script()).evaluate(expr, {"x": Value("String", smt.TRUE, smt.ZERO)})
+            self.assertEqual(value.is_null, smt.TRUE)
+        self.assertEqual(len(functions), 5)
+        with self.assertRaisesRegex(AdapterError, "can return NULL"):
+            abstract_cast(Scalar(arg.expression, "Double", False), ("Bool", False))
+
+    def test_passive_float_cannot_be_used_as_widened_arithmetic(self):
+        source = Scalar({"kind": "column", "column": "x"}, "Int32", False)
+        value = abstract_cast(source, ("Float", False))
+        for operand in (value, Scalar(source.expression, "Float", False)):
+            for name in ("==", "+"):
+                with self.subTest(name=name, operand=operand), self.assertRaises(AdapterError):
+                    DEFAULT_SCALAR_HANDLERS[name](name, [operand, operand])
+
+
 class ContractTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -166,10 +229,13 @@ class ContractTest(unittest.TestCase):
     def test_json_double_cast_keeps_the_nullable_result_and_target_descriptor(self):
         from rbo_verifier.ir import parse_snapshot
         raw = project_json("$.a", stored_column=True, as_double=True)
-        term = parse_snapshot(lower(raw)).plan.nodes[1].columns[-1].expression
+        outer = parse_snapshot(lower(raw)).plan.nodes[1].columns[-1].expression
+        self.assertEqual(outer.kind, "if_present")
+        source, term, missing = outer.args
         self.assertEqual((term.kind, term.result_type, term.nullable), ("opaque", "Double", True))
         self.assertTrue(term.fingerprint.endswith("SafeCast.Utf8ToDouble"))
-        self.assertEqual(term.args[0].args[1].value, "$.a")
+        self.assertEqual((term.args[0].kind, missing.kind), ("bound", "null"))
+        self.assertEqual(source.args[1].value, "$.a")
         cast = next(n for n in raw["expressions"] if n["content_hex"] == fixtures.hx("SafeCast"))
         cast["type"] = fixtures.data_type("Utf8", True)
         with self.assertRaisesRegex(AdapterError, "target differs"):
@@ -242,6 +308,24 @@ class ContractTest(unittest.TestCase):
                 for raw in (project_json(path, stored_column=True), stored_json(path)):
                     with self.assertRaisesRegex(AdapterError, "static single-member path"):
                         lower(raw)
+
+    @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
+    def test_float_projection_cannot_hide_a_changed_input_or_invent_a_witness(self):
+        def projection(key):
+            f = fixtures.Fixture()
+            u = Calls(f)
+            target = u.annotation("Float")
+            expr = f.lambda_(lambda row: f.call("SafeCast", [f.member(row, key), u.desc("Float")], target), target)
+            f.wrap("Map", {**f.scope, "2": ("Float", False)},
+                   {"need_to_push": False, "definitions": [{"expression": expr, "output": "2"}]})
+            f.raw["operators"][0]["fields"]["columns"] = [{"id": "2", "label_hex": fixtures.hx("cast")}]
+            return f.raw
+
+        original = projection("0")
+        self.assertEqual(self.verify(original, original)["status"], "VERIFIED_BOUNDED")
+        mismatch = self.verify(original, projection("1"))
+        self.assertEqual(mismatch["status"], "UNKNOWN", mismatch)
+        self.assertNotIn("witness", mismatch)
 
     @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
     def test_contracts_do_not_leak_between_checks_or_invent_witnesses(self):
