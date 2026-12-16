@@ -14,24 +14,33 @@ STORED_TEXT_BYTES = {"row": 16 * 1024**2, "column": MAX_STORED_TEXT_BYTES}
 # Mirrors NYql::NUdf::MAX_DATE.  Date is an unsigned day-since-epoch value and
 # this upper bound is non-inclusive.
 MAX_DATE = 49_673
-MICROS_PER_UNIT = {"Date": 86_400_000_000, "Datetime": 1_000_000, "Timestamp": 1, "Interval": 1}
+MICROS_PER_UNIT = {
+    "Date": 86_400_000_000, "Datetime": 1_000_000, "Timestamp": 1, "Interval": 1,
+    "Date32": 86_400_000_000, "Datetime64": 1_000_000, "Timestamp64": 1, "Interval64": 1,
+}
 MAX_TIMESTAMP = MAX_DATE * MICROS_PER_UNIT["Date"]
+MIN_TIMESTAMP64 = -4_611_669_897_600_000_000
+MAX_TIMESTAMP64 = 4_611_669_811_199_999_999
+MAX_INTERVAL64 = MAX_TIMESTAMP64 - MIN_TIMESTAMP64
 # Inclusive lower and exclusive upper bounds, mirroring udf_data_type.h.
-# Date/Datetime/Timestamp use unsigned epoch days/seconds/microseconds;
-# Timestamp64 uses signed microseconds and has a distinct, wider domain.
 DATE_TIME_BOUNDS = {
     DATE: (0, MAX_DATE),
     "Datetime": (0, MAX_DATE * 86_400),
     "Timestamp": (0, MAX_TIMESTAMP),
     "Interval": (1 - MAX_TIMESTAMP, MAX_TIMESTAMP),
-    "Timestamp64": (-4_611_669_897_600_000_000, 4_611_669_811_200_000_000),
+    "Date32": (-53_375_809, 53_375_808),
+    "Datetime64": (-4_611_669_897_600, 4_611_669_811_200),
+    "Timestamp64": (MIN_TIMESTAMP64, MAX_TIMESTAMP64 + 1),
+    "Interval64": (-MAX_INTERVAL64, MAX_INTERVAL64 + 1),
 }
 
-# UTC instants are stored in three different units. Interval is a signed
-# duration and only participates in the unit operations below.
+# Calendar UDFs below only accept ordinary UTC instants. Extended instants
+# share their unit conversions but include dates before 1970.
 UTC_TYPES = {"Date": "Uint16", "Datetime": "Uint32", "Timestamp": "Uint64"}
-TEMPORAL_LAYOUTS = {**UTC_TYPES, "Interval": "Int64"}
-UTC_CASTS = {f"to_{name.lower()}": name for name in UTC_TYPES}
+EXTENDED_TIME = {"Date32": "Int32", "Datetime64": "Int64", "Timestamp64": "Int64", "Interval64": "Int64"}
+INTERVALS = frozenset({"Interval", "Interval64"})
+TEMPORAL_LAYOUTS = {**UTC_TYPES, "Interval": "Int64", **EXTENDED_TIME}
+TEMPORAL_CASTS = {f"to_{name.lower()}": name for name in TEMPORAL_LAYOUTS}
 # Only derived values with timezone id 0 are admitted. Keep this result
 # distinct from a Timestamp, even though its payload is the same instant.
 TZ_TIMESTAMP = "TzTimestamp"
@@ -53,10 +62,29 @@ FROM_UNITS = {
     **{f"timestamp_from_{unit}": (unit, source, "Timestamp") for unit, source in EPOCH_UNITS.items()},
     **{f"interval_from_{unit}": (unit, source, "Interval") for unit, source in INTERVAL_UNITS.items()},
 }
-TEMPORAL_UNARY = frozenset({"temporal_to_int", *UTC_CASTS, *UTC_COMPONENTS, *TO_UNITS, *FROM_UNITS, *UTC_START})
+TEMPORAL_UNARY = frozenset({"temporal_to_int", *TEMPORAL_CASTS, *UTC_COMPONENTS, *TO_UNITS, *FROM_UNITS, *UTC_START})
+
+
+def temporal_peers(left: str, right: str) -> bool:
+    """Instants compare with instants and durations with durations."""
+    return (left in TEMPORAL_LAYOUTS and right in TEMPORAL_LAYOUTS
+            and (left in INTERVALS) == (right in INTERVALS))
+
+
+def narrows_time(source: str, target: str) -> bool:
+    return source in EXTENDED_TIME and target in TEMPORAL_LAYOUTS and target not in EXTENDED_TIME
+
+
+def microsecond_type(name: str) -> str:
+    if name in INTERVALS:
+        return name
+    return "Timestamp64" if name in EXTENDED_TIME else "Timestamp"
 
 
 def temporal_result(kind: str, source: str) -> str | None:
+    if kind in TEMPORAL_CASTS:
+        target = TEMPORAL_CASTS[kind]
+        return target if temporal_peers(source, target) else None
     if kind in FROM_UNITS:
         _, expected, result = FROM_UNITS[kind]
         return result if source == expected else None
@@ -68,7 +96,7 @@ def temporal_result(kind: str, source: str) -> str | None:
     if source in UTC_TYPES:
         if kind in UTC_START:
             return TZ_TIMESTAMP
-        return UTC_CASTS.get(kind) or UTC_COMPONENTS.get(kind)
+        return UTC_COMPONENTS.get(kind)
     return None
 
 
@@ -82,11 +110,14 @@ def temporal_arithmetic(operation: str, left: str, right: str) -> tuple[str, boo
     """MiniKQL overload result and whether arithmetic itself can produce NULL."""
     if operation not in {"add", "sub"} or left not in MICROS_PER_UNIT or right not in MICROS_PER_UNIT:
         return None
-    if right == "Interval":
+    duration = "Interval64" if left in EXTENDED_TIME or right in EXTENDED_TIME else "Interval"
+    if left in INTERVALS and right in INTERVALS:
+        return duration, True
+    if right in INTERVALS:
         return left, True
-    if left == "Interval":
+    if left in INTERVALS:
         return (right, True) if operation == "add" else None
-    return ("Interval", False) if operation == "sub" else None
+    return (duration, False) if operation == "sub" else None
 
 
 INTEGER_TYPES = frozenset(

@@ -1,4 +1,4 @@
-"""Exact temporal storage domains; conversions between units are excluded."""
+"""Temporal storage domains, checked conversions and arithmetic."""
 
 import copy
 import os
@@ -10,7 +10,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, SnapshotError, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, SnapshotError, ValueType, _infer_expr, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, date_domain
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_logical_kernel_problem_for_tests, solve
 
@@ -21,7 +21,11 @@ BOUNDS = {
     "Date": (0, 49_673),
     "Datetime": (0, 4_291_747_200),
     "Timestamp": (0, 4_291_747_200_000_000),
+    "Interval": (-4_291_747_199_999_999, 4_291_747_200_000_000),
+    "Date32": (-53_375_809, 53_375_808),
+    "Datetime64": (-4_611_669_897_600, 4_611_669_811_200),
     "Timestamp64": (-4_611_669_897_600_000_000, 4_611_669_811_200_000_000),
+    "Interval64": (-9_223_339_708_799_999_999, 9_223_339_708_800_000_000),
 }
 
 
@@ -42,6 +46,89 @@ def snapshot(kind, value, scalar_type):
 
 
 class TemporalTest(unittest.TestCase):
+    def test_signed_conversions_and_narrowing(self):
+        end = BOUNDS["Timestamp"][1]
+        for source, value, target, expected in (
+            ("Timestamp64", -1, "Date32", 0), ("Timestamp64", -1, "Date", None),
+            ("Timestamp64", -1_000_001, "Datetime64", -1),
+            ("Timestamp64", end - 1, "Datetime", 4_291_747_199),
+            ("Timestamp64", end, "Datetime", None),
+            ("Date32", -1, "Timestamp64", -86_400_000_000),
+            ("Date32", -1, "Timestamp", None), ("Date32", 49_673, "Date", None),
+            ("Interval64", 1 - end, "Interval", 1 - end), ("Interval64", -end, "Interval", None),
+            ("Interval64", end, "Interval", None),
+        ):
+            with self.subTest(source=source, value=value, target=target):
+                literal = Expr("literal", result_type=source, value=value, nullable=False)
+                expr = Expr("to_" + target.lower(), (literal,), result_type=target,
+                            nullable=target in ("Date", "Datetime", "Timestamp", "Interval"))
+                self.check_value(expr, expected)
+
+    def check_value(self, expr, expected):
+        self.assertEqual(_infer_expr(expr, {}, "time"), ValueType(expr.result_type, expr.nullable))
+        value = Encoder(smt.Script()).evaluate(expr, {})
+        self.assertEqual(value.type, expr.result_type)
+        self.assertEqual(value.is_null, smt.bool_value(expected is None))
+        if expected is not None:
+            self.assertEqual(value.value, smt.int_value(expected))
+
+    def test_scaled_arithmetic_checks_before_truncation(self):
+        low, high = BOUNDS["Timestamp64"]
+        span = BOUNDS["Interval64"][1] - 1
+        for op, ltype, lhs, rtype, rhs, output, expected in (
+            ("sub", "Timestamp64", high - 1, "Timestamp64", low, "Interval64", span),
+            ("sub", "Timestamp64", low, "Timestamp64", high - 1, "Interval64", -span),
+            ("sub", "Timestamp", 1, "Date32", -1, "Interval64", 86_400_000_001),
+            ("sub", "Date", 0, "Interval64", 1, "Date", None),
+            ("sub", "Date32", 0, "Interval64", 1, "Date32", 0),
+            ("add", "Interval", 1, "Datetime64", -1, "Datetime64", 0),
+            ("sub", "Date32", -53_375_809, "Interval", 1, "Date32", None),
+            ("add", "Timestamp64", high - 1, "Interval64", span, "Timestamp64", None),
+            ("sub", "Interval64", -span, "Interval64", span, "Interval64", None),
+            ("add", "Interval64", span, "Interval", 1, "Interval64", None),
+        ):
+            with self.subTest(left=(ltype, lhs), right=(rtype, rhs)):
+                args = (Expr("literal", result_type=ltype, value=lhs, nullable=False),
+                        Expr("literal", result_type=rtype, value=rhs, nullable=False))
+                difference = op == "sub" and not ltype.startswith("Interval") and not rtype.startswith("Interval")
+                self.check_value(Expr(op, args, result_type=output, nullable=not difference), expected)
+
+    @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
+    def test_epoch_day_includes_negative_fractions_only_for_date32(self):
+        def epoch_day(target):
+            raw = snapshot("eq", 0, target)
+            raw["schema"]["tables"][0]["columns"][0]["type"] = "Timestamp64"
+            predicate = raw["plan"]["nodes"][1]["predicate"]
+            predicate["left"] = {"kind": "to_" + target.lower(), "arg": predicate["left"],
+                                 "type": target, "nullable": True}
+            return parse_snapshot(raw)
+
+        def interval(start):
+            raw = snapshot("gte", start, "Timestamp64")
+            end = snapshot("lt", 86_400_000_000, "Timestamp64")
+            node = raw["plan"]["nodes"][1]
+            node["predicate"] = {"kind": "and", "args": [node["predicate"], end["plan"]["nodes"][1]["predicate"]]}
+            return parse_snapshot(raw)
+
+        for target, start in (("Date", 0), ("Date32", -86_399_999_999)):
+            for delta, status in ((0, "VERIFIED_BOUNDED"), (-1, "COUNTEREXAMPLE")):
+                problem = build_logical_kernel_problem_for_tests(epoch_day(target), interval(start + delta), 1, 2000)
+                result = solve(problem, SOLVER, 1, 2000)
+                self.assertEqual(result.status, status)
+                if delta:
+                    self.assertEqual(result.witness["T"], [{"time": start - 1}])
+
+    def test_instant_and_duration_casts_are_distinct(self):
+        for source, target in (("Interval64", "Timestamp64"), ("Date32", "Interval64"),
+                               ("Date32", "Timestamp"), ("Interval64", "Interval")):
+            raw = snapshot("eq", 0, source)
+            raw["schema"]["tables"][0]["columns"][0]["nullable"] = False
+            raw["plan"]["nodes"][1]["predicate"] = {"kind": "exists", "arg": {
+                "kind": "to_" + target.lower(), "arg": {"kind": "column", "column": "t.time"},
+                "type": target, "nullable": False}}
+            with self.subTest(source=source, target=target), self.assertRaises(SnapshotError):
+                parse_snapshot(raw)
+
     def test_literal_boundaries_and_mixed_units(self):
         for scalar_type, (lower, upper) in BOUNDS.items():
             for value in (lower, 0, upper - 1):

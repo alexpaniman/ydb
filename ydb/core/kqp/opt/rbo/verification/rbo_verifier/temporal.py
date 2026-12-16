@@ -1,8 +1,8 @@
-"""UTC arithmetic for Date, Datetime, Timestamp and signed Interval."""
+"""Exact unit conversion for instants and durations, and ordinary UTC calendar fields."""
 
 from . import smt
 from .smt import Term, int_value as number
-from .types import MICROS_PER_UNIT, TO_UNITS, UNIT_MICROS, UTC_CASTS
+from .types import EXTENDED_TIME, MICROS_PER_UNIT, TEMPORAL_CASTS, TO_UNITS, UNIT_MICROS
 
 
 def _calendar(days: Term, field: str) -> Term:
@@ -77,6 +77,14 @@ def period_start(kind: str, source: str, value: Term) -> Term:
     return smt.mul(start, number(MICROS_PER_UNIT["Date"]))
 
 
+def truncate(value: Term, divisor: int) -> Term:
+    """Signed MiniKQL division rounds toward zero, SMT div rounds down."""
+    if divisor == 1:
+        return value
+    return smt.ite(smt.lt(value, smt.ZERO),
+                   smt.sub(smt.ZERO, smt.div(smt.sub(smt.ZERO, value), divisor)), smt.div(value, divisor))
+
+
 def _rescale(value: Term, old: int, new: int) -> Term:
     if old == new:
         return value
@@ -86,13 +94,15 @@ def _rescale(value: Term, old: int, new: int) -> Term:
 def convert(kind: str, source: str, value: Term) -> Term:
     """Exact total projections. An interval's unit count truncates toward zero."""
     unit = MICROS_PER_UNIT[source]
-    if kind in UTC_CASTS:
-        return _rescale(value, unit, MICROS_PER_UNIT[UTC_CASTS[kind]])
+    if kind in TEMPORAL_CASTS:
+        target = MICROS_PER_UNIT[TEMPORAL_CASTS[kind]]
+        if source in EXTENDED_TIME and unit < target:
+            return truncate(value, target // unit)
+        return _rescale(value, unit, target)
     if kind in TO_UNITS:
         divisor = UNIT_MICROS[TO_UNITS[kind]]
         if source == "Interval":
-            return smt.ite(smt.lt(value, smt.ZERO),
-                           smt.sub(smt.ZERO, smt.div(smt.sub(smt.ZERO, value), divisor)), smt.div(value, divisor))
+            return truncate(value, divisor)
         return _rescale(value, unit, divisor)
     if kind in _CLOCK:
         divisor, modulus = _CLOCK[kind]

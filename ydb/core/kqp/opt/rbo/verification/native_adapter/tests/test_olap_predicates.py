@@ -5,7 +5,8 @@ import unittest
 
 from native_adapter import AdapterError
 from native_adapter.lower import Lowerer
-from native_adapter.storage import olap_filter, storage_range
+from native_adapter.scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
+from native_adapter.storage import olap_filter, storage_predicate, storage_range
 from . import test_adapter as fixtures
 from .test_adapter import Fixture, data_type, hx
 from .test_udfs import Calls
@@ -138,6 +139,51 @@ class PredicateTest(unittest.TestCase):
             result = fixtures.solve_pair(query("-"), comparison)
             self.assertEqual(result.status, "COUNTEREXAMPLE")
             self.assertTrue(any(row["x"] == 0 for row in result.witness["T"]))
+
+    def test_direct_time_comparisons_scale_both_inputs(self):
+        columns = {"days": ("Date32", True), "seconds": ("Datetime", False)}
+        left = {"kind": "column", "column": "days"}
+        right = {"kind": "column", "column": "seconds"}
+        predicate = {"kind": "gte", "left": left, "right": right}
+        comparison = storage_predicate(predicate, columns)
+        self.assertEqual(comparison["kind"], "gte")
+        for side, arg in (("left", left), ("right", right)):
+            self.assertEqual(comparison[side], {"kind": "to_timestamp64", "arg": arg,
+                                               "type": "Timestamp64", "nullable": side == "left"})
+        # Leave unsupported forms for ordinary IR validation. Do not lose
+        # an unknown flag or reinterpret a duration as an instant.
+        for invalid in ({**predicate, "extra": True}, {**predicate, "left": {**left, "extra": True}},
+                        {**predicate, "right": {"kind": "literal", "type": "Interval64", "value": 0}}):
+            self.assertEqual(storage_predicate(invalid, columns), invalid)
+
+    def test_temporal_literals_and_checked_narrowing(self):
+        text = Scalar({"kind": "literal", "type": "String", "value": "1969-12-31"}, "String", False)
+        day = numeric_cast("SafeCast", text, ("Date32", True))
+        self.assertEqual(day.guaranteed_value["value"], -1)
+        for name in ("Date", "Datetime", "Datetime64"):
+            self.assertEqual(numeric_cast("SafeCast", text, (name, True)).expression, {"kind": "null", "type": name})
+        value = Scalar(day.guaranteed_value, "Date32", False)
+        with self.assertRaisesRegex(AdapterError, "optional output"):
+            numeric_cast("SafeCast", value, ("Timestamp", False))
+        with self.assertRaisesRegex(AdapterError, "unsupported temporal conversion"):
+            numeric_cast("Convert", value, ("Timestamp", True))
+
+    def test_constant_interval_difference_matches_folded_storage_comparison(self):
+        def literal(kind, raw):
+            return Scalar({"kind": "literal", "type": kind, "value": raw}, kind, False)
+
+        day = 86_400_000_000
+        sub = DEFAULT_SCALAR_HANDLERS["-"]
+        difference = sub("-", [literal("Interval", 100 * day), literal("Interval", 20 * day)])
+        self.assertEqual(difference.guaranteed_value, literal("Interval", 80 * day).expression)
+        field = Scalar({"kind": "column", "column": "duration"}, "Interval64", True)
+        predicate = DEFAULT_SCALAR_HANDLERS[">="]
+        folded = DEFAULT_SCALAR_HANDLERS["Just"]("Just", [literal("Interval", 80 * day)])
+        self.assertEqual(predicate(">=", [field, difference]), predicate(">=", [field, folded]))
+        partial = sub("-", [literal("Date32", 0), literal("Interval64", 1)])
+        self.assertEqual(partial.expression["kind"], "sub")
+        overflow = sub("-", [literal("Date", 0), literal("Interval64", day)])
+        self.assertEqual(overflow.expression, {"kind": "null", "type": "Date"})
 
     def test_time_range_rejects_an_implicit_unit_change(self):
         f = Fixture()

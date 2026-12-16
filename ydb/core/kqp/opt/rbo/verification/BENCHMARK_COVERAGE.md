@@ -1465,6 +1465,49 @@ row checks across 127 inputs, 48 pattern predicates and 16 arithmetic
 predicates in both pushdown modes. These controls are separate from
 the optimizer findings.
 
+### OLAP date and time predicates
+
+The [date fixture](../../../ut/rbo/olap/kqp_rbo_olap_ut.cpp) contains
+28 general predicates and 36 block predicates in
+`PredicatePushdown_Datetime_QS`. Three occur in both groups. The
+[generator](tools/regression_inputs.py) preserves the 64 positions.
+Its additional 146 queries mix ordinary and extended instants, compare
+instants at different resolutions, subtract them and shift them by
+ordinary and extended durations.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+work=$(mktemp -d)
+for suite in olap-datetime olap-datetime-off olap-datetime-not olap-datetime-generated
+do
+  python3 "$v/tools/regression_inputs.py" "$work/$suite" --suite "$suite"
+done
+```
+
+Use the [predicate pushdown commands](#olap-predicate-pushdown) above
+with each suite directory. Use `--rbo-final` in place of
+`--rbo-stop-after-stage 'Physical rewrites I'` for routed final plans.
+All 64 fixture cases and 146 generated queries proved from Initial
+through Physical rewrites I and from Initial through Final at 1, 2, 10
+and 10¹⁸ rows per table. Explicit SMT agreed at one and two rows.
+
+Negating the predicate distinguished 62 of 64 fixture cases.
+Cases 25 and 26 compare a tuple against a date-only string cast to
+`Datetime` or `Datetime64`. Both parsers require a time component.
+The first tuple comparison is unknown, so both filters reject every
+row. The verifier proved these two equivalences. KQP reproduced all
+496 differences across both comparison directions, two explicit bounds
+and both Initial and pushed negated plans. Replay assigned distinct
+keys while preserving the comparison with 3. Both pushdown settings
+gave the same answers.
+
+With 96 generated rows including NULLs, instants around the epoch,
+minimum and maximum instants and both extreme durations, KQP agreed
+with the [model](TRUSTED_CORE.md#extended-dates-and-durations) on
+52,608 row checks. The runtime queries selected IDs for each original,
+negated and generated predicate with pushdown enabled and disabled.
+These checks are separate from the frozen benchmark corpus.
+
 ### Regular expressions
 
 The [regexp suite](tools/regression_inputs.py) includes 12 valid queries
