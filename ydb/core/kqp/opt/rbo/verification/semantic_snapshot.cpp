@@ -14160,11 +14160,25 @@ private:
         if (HasColumnShardMap(join, side)) {
             return true;
         }
-        const auto& child = *join.GetChild(side);
-        if (!dynamic_cast<const TMapConnection*>(&edge->Connection()) || child.GetKind() != EOperator::Aggregate) {
+        if (!dynamic_cast<const TMapConnection*>(&edge->Connection())) {
             return false;
         }
-        const auto& group = static_cast<const TOpAggregate&>(child);
+        const auto* child = join.GetChild(side).Get();
+        // A local Map appends definitions without moving rows. A scalar
+        // count check often sits between the final group and the join.
+        // Still require an actual shuffle into that group, never a guess
+        // about the placement of source rows.
+        if (child->GetKind() == EOperator::Map) {
+            const auto& map = static_cast<const TOpMap&>(*child);
+            child = map.GetInput().Get();
+            if (OperatorStage(map) != OperatorStage(*child)) {
+                return false;
+            }
+        }
+        if (child->GetKind() != EOperator::Aggregate) {
+            return false;
+        }
+        const auto& group = static_cast<const TOpAggregate&>(*child);
         if (group.IsDistinctAll() || group.GetAggregationPhase() != EOpPhase::Final) {
             return false;
         }

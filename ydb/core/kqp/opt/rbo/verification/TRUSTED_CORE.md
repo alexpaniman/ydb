@@ -3400,6 +3400,36 @@ the reduction. The [tests](native_adapter/tests/test_returned_scalars.py)
 cover a hidden key, changed matches, swapped outputs, an unused failure
 beside a mandatory one, and count overflow.
 
+#### Multiple returned scalars in a physical plan
+
+The [endpoint proof](rbo_verifier/returned_scalars.py) checks evaluation
+and data placement separately. First, trace visible direct copies from
+the buffered result through left joins and Cartesian products. Every
+join on a path must use the [native block implementation](#scalar-timing-and-complete-results)
+and read two direct, single-output producers. To finish successfully it
+must finish both inputs, even if the build is empty. Map and Broadcast,
+or HashShuffle and Map on a left join, deliver all producer rows to
+the consuming tasks. A checked column sent directly to the join and
+returned by the query therefore needs its count check on every row.
+A limit or missing implementation evidence breaks this argument.
+
+Second, [fold the routing](rbo_verifier/physical_congruence.py). After
+a final group, a projection in the same task may add the check. The
+Map edge preserves the partition only for keys copied unchanged from
+the group. Recheck that the two hash functions, key representations
+and join equalities agree. Only after folding may the proof swap the
+inputs of a Cartesian product in an unordered result. The ordinary
+single-lookup proofs must still account for every returned value and
+every possible failure.
+
+For a [lookup on the probe table](rbo_verifier/keyed_scalar.py), each
+nonempty group has a contributing row. An unfiltered, unlimited probe
+scan must contain that same row. Trace every key through copies to the
+same base column, then check self-equality and NULL handling as for a
+group drawn from the probe domain. A filtered probe may omit every
+contributor to a failing group. In that case the verifier can search
+for an error on the complete physical plan.
+
 #### Matching visits after scalar inlining
 
 The [global scalar proof](rbo_verifier/global_scalar.py) can compare

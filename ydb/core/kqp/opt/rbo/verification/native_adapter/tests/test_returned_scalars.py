@@ -6,13 +6,16 @@ import unittest
 from offline.witness import bind_witness
 from rbo_verifier import guard_probe, verify
 from rbo_verifier.analysis import ValidatedPlan
+from rbo_verifier.bundle import build_bundle_problem
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Expr, Filter, Join, JoinKey, Limit, Project, Projection, ScalarSubplan, Scan,
-    ScanColumn, SubplanOutput, UniqueKey,
+    ScanColumn, Stage, StageEdge, StageOutput, SubplanOutput, UniqueKey,
 )
+from rbo_verifier.physical_congruence import proves_endpoint
+from rbo_verifier.physical_scalar import returned_join_guards, witness_bound
 from rbo_verifier.returned_scalars import guard_reduction, returned_scalars
 
-from .test_keyed_scalar import ONE, SOLVER, TRUE, change, col, pair
+from .test_keyed_scalar import ONE, SOLVER, TRUE, change, col, pair, physical_lookup
 
 
 def mixed(*, domain=True, key="p"):
@@ -40,6 +43,46 @@ def mixed(*, domain=True, key="p"):
     return extend(before, "probe", (), (scalar,)), extend(after, cross.id, (group, checked, cross), ())
 
 
+def routed(*, shuffle=False, same_table=True):
+    """Attach the keyed scalar first, then cross with a global scalar on the left."""
+    initial, logical = mixed(domain=False)
+    _, final = physical_lookup(output=True)
+    *first, attach, _ = final.plan.nodes
+    *_, source, lookup, group, checked, both, out = logical.plan.nodes
+    partial = replace(group, id="part", phase="intermediate",
+                      aggregates=tuple(replace(t, output=t.output + "1", output_nullable=False) for t in group.aggregates))
+    group = replace(group, input=partial.id, phase="final", aggregates=(
+        replace(group.aggregates[0], input="rows1", function="sum"),
+        replace(group.aggregates[1], input="minimum1")))
+    both = replace(both, left=checked.id, right=attach.id)
+    nodes = (*first, attach, source, lookup, partial, group, checked, both, out)
+    *sources, join = final.stage_graph.stages
+    stages = (*sources, replace(join, nodes=(attach.id,), outputs=(StageOutput(0, attach.id),)),
+              Stage("scan", (source.id, lookup.id, partial.id), (), (StageOutput(0, partial.id),), "column"),
+              Stage("global", (group.id, checked.id), (partial.id,), (StageOutput(0, checked.id),), None),
+              Stage("last", (both.id, out.id), (checked.id, attach.id), (StageOutput(0, out.id),), None))
+    gather, left, right = final.stage_graph.edges
+    if shuffle:
+        left = replace(left, kind="hash_shuffle", keys=("p",), hash_function="HashV2", use_spilling=False)
+        right = replace(right, kind="map")
+    edges = (gather, left, right,
+             StageEdge("gather", "scan", "global", 0, 0, 0, "union_all", parallel=False),
+             StageEdge("map", "global", "last", 0, 0, 0, "map"),
+             StageEdge("broadcast", "root", "last", 0, 0, 1, "broadcast"))
+    graph = replace(final.stage_graph, root_stage="last", stages=stages, edges=edges,
+                    native_block_joins=frozenset((attach.id, both.id)))
+    final = replace(final, plan=replace(logical.plan, nodes=nodes), stage_graph=graph)
+    if not same_table:
+        return initial, final
+
+    def shared(s):
+        probe, other = s.tables
+        table = replace(probe, columns=(*probe.columns, other.columns[1]))
+        return change(replace(s, tables=(table,)), "lookup", table=table.name,
+                      columns=(ScanColumn("p", "k"), ScanColumn("v", "v")))
+    return shared(initial), shared(final)
+
+
 def compare(a, b, bound=10**18):
     return returned_scalars(ValidatedPlan(a), ValidatedPlan(b), bound, (a, b))
 
@@ -52,6 +95,60 @@ def explicit(a, b, rows=None):
 
 
 class ReturnedScalarTests(unittest.TestCase):
+    def test_returned_scalars_on_both_sides_of_block_joins(self):
+        for shuffle in (False, True):
+            a, b = routed(shuffle=shuffle)
+            self.assertEqual(returned_join_guards(b, b.plan.node_map()), {"guard", "checked"})
+            self.assertTrue(proves_endpoint(ValidatedPlan(a), ValidatedPlan(b), 10**18))
+            check = build_bundle_problem(((a, b),), 2, 10000)
+            self.assertIsNone(check.proof_method)
+            self.assertEqual(verify.solve(check, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+            wrong = change(b, "attach", keys=(JoinKey("z", "k"),))
+            self.assertFalse(proves_endpoint(ValidatedPlan(a), ValidatedPlan(wrong), 10**18))
+            hidden = replace(b, plan=replace(b.plan, output=("key", "b")))
+            self.assertEqual(returned_join_guards(hidden, hidden.plan.node_map()), {"guard"})
+
+    def test_self_lookup_does_not_cover_filtered_out_probes(self):
+        test = Expr("lt", (col("p"), replace(ONE, result_type="Int64")))
+        a, b = (change(s, "probe", predicate=test) for s in routed())
+        self.assertFalse(proves_endpoint(ValidatedPlan(a), ValidatedPlan(b), 10**18))
+        # A visible probe exists, but neither discarded contributor has
+        # its key. Keep the global lookup at exactly one matching row.
+        rows = [dict(p=7, z=1, v=None), dict(p=7, z=0, v=None), dict(p=0, z=0, v=1)]
+        problem = build_bundle_problem(((a, b),), 3, 10000)
+        bind_witness(problem, {"P": rows})
+        self.assertEqual(verify.solve(problem, SOLVER, 3, 10000).witness_error_side, "after")
+
+    def test_routing_key_must_survive_the_projection(self):
+        from rbo_verifier.physical_congruence import _logical_endpoint
+
+        a, b = routed(shuffle=True)
+        k, count, value = b.plan.node_map()["checked"].columns
+        other = change(b, "checked", columns=(replace(k, expression=replace(ONE, result_type="Int64")), count, value))
+        self.assertIsNone(_logical_endpoint(other, ValidatedPlan(other).schemas, row_bound=2))
+        self.assertFalse(proves_endpoint(ValidatedPlan(a), ValidatedPlan(other), 2))
+        # A different hash on the other join input is also insufficient.
+        graph = b.stage_graph
+        edges = tuple(replace(e, hash_function="HashV1") if e.id == "a" else e for e in graph.edges)
+        other = replace(b, stage_graph=replace(graph, edges=edges))
+        self.assertFalse(proves_endpoint(ValidatedPlan(a), ValidatedPlan(other), 2))
+
+    def test_empty_probe_needs_both_join_implementations(self):
+        for shuffle in (False, True):
+            a, b = routed(shuffle=shuffle, same_table=False)
+            self.assertEqual(witness_bound(((a, b),), 10**18), 2)
+            for blocked in (None, "both", "attach"):
+                graph = b.stage_graph
+                graph = replace(graph, native_block_joins=graph.native_block_joins - {blocked})
+                other = replace(b, stage_graph=graph)
+                problem = build_bundle_problem(((a, other),), 2, 10000, use_physical_congruence=True)
+                bind_witness(problem, {"P": [], "T": [dict(k=1, v=None)] * 2})
+                result = verify.solve(problem, SOLVER, 2, 10000)
+                if blocked is None:
+                    self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "after"))
+                else:
+                    self.assertEqual(result.status, "UNKNOWN")
+
     def test_complete_result_and_both_lookup_errors(self):
         a, b = mixed()
         for left, right in ((a, b), (b, a)):

@@ -13,7 +13,8 @@ def witness_bound(pairs, bound: RowBound) -> RowBound | None:
     if (bound if isinstance(bound, int) else bound.default) <= 2:
         return None
     for _, after in pairs:
-        if broadcast_guard(after, after.plan.node_map()) is not None:
+        nodes = after.plan.node_map()
+        if broadcast_guard(after, nodes) is not None or returned_join_guards(after, nodes):
             # TableRowBounds clips every table cap to the new default.
             return 2 if isinstance(bound, int) else replace(bound, default=2)
     return None
@@ -135,6 +136,54 @@ def _result_source(snapshot, nodes) -> tuple[Stage, PlanNode, set[str]] | None:
           or type(local.value) is not int or local.value != prefix):
         return None
     return producer, node, live
+
+
+def returned_join_guards(snapshot: Snapshot, nodes) -> frozenset[str]:
+    """Directly returned checks in a fully consumed chain of block joins.
+
+    On success a buffered result needs every row or end of stream from
+    every root task. Each block join finishes both its build and its probe,
+    even with no matches. Map, Broadcast and HashShuffle cover all producer
+    rows. Follow only joins that preserve the input column names all the
+    way out. Matching the two partitions is a separate bag obligation.
+    """
+    graph = snapshot.stage_graph
+    if graph is None or not graph.native_block_joins or snapshot.plan.subplans:
+        return frozenset()
+    source = _result_source(snapshot, nodes)
+    if source is None or not isinstance(source[1], Join):
+        return frozenset()
+    stage, root, live = source
+    stages = graph.stage_map()
+    edges = {(e.consumer, e.consumer_input): e for e in graph.edges}
+    pending = [(stage, root)]
+    found = set()
+    seen = set()
+    while pending:
+        stage, join = pending.pop()
+        if join.id in seen:
+            continue
+        seen.add(join.id)
+        if (len(stage.outputs) != 1 or join.id not in graph.native_block_joins
+                or join.kind not in {"left", "cross"} or join.predicate.kind != "literal"
+                or join.predicate.value is not True
+                or join.id not in stage.nodes or stage.inputs != (join.left, join.right)):
+            continue
+        left, right = edges[stage.id, 0], edges[stage.id, 1]
+        broadcast = left.kind == "map" and right.kind == "broadcast"
+        shuffled = join.kind == "left" and left.kind == "hash_shuffle" and right.kind == "map"
+        if not (broadcast or shuffled):
+            continue
+        for edge, key in ((left, join.left), (right, join.right)):
+            producer = stages[edge.producer]
+            if len(producer.outputs) != 1 or producer.outputs[0].node != key:
+                continue
+            child = nodes[key]
+            if isinstance(child, Join):
+                pending.append((producer, child))
+            elif _checked_output(child) in live:
+                found.add(key)
+    return frozenset(found)
 
 
 def drained_join_guards(snapshot: Snapshot, nodes) -> frozenset[str]:

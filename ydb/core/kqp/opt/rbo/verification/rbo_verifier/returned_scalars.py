@@ -231,6 +231,28 @@ def returned_scalars(left, right, bound, originals):
     return True
 
 
+def returned_endpoint(before, after, folded, bound):
+    """Reuse the logical bag proof only after establishing physical demand."""
+    from .physical_scalar import returned_join_guards
+
+    if not before.snapshot.unordered_result or len(before.snapshot.plan.subplans) < 2:
+        return False
+    demanded = returned_join_guards(after.snapshot, after.snapshot.plan.node_map())
+    if not demanded or any(n.id not in demanded for n, _ in _guards(folded.plan)):
+        return False
+    # Routing and demand were checked on the actual joins. In the folded
+    # bag only, orient a Cartesian product with the scalar on the right.
+    # _attached still has to prove that it contributes exactly one row.
+    nodes = tuple(replace(n, left=n.right, right=n.left)
+                  if isinstance(n, Join) and n.kind == "cross" and n.left in demanded else n
+                  for n in folded.plan.nodes)
+    try:
+        candidate = ValidatedPlan(replace(folded, plan=replace(folded.plan, nodes=nodes)))
+    except SnapshotError:
+        return False
+    return returned_scalars(before, candidate, bound, (before.snapshot, after.snapshot))
+
+
 def guard_reduction(left, right, bound, originals):
     """Reduce unconsumed checks over a common probe.
 
