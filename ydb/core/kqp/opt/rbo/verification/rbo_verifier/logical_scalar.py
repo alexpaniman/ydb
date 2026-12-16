@@ -384,7 +384,8 @@ def _can_avoid_failure(evaluator, checked, side, complete_output, page, global_p
                     return smt.not_(smt.lt(smt.int_value(use.skip), size))
                 return smt.not_(smt.or_(*(smt.and_(
                     row.present,
-                    smt.not_(row.values[use.nullable_operand].is_null) if use.nullable_operand is not None else smt.TRUE,
+                    *(evaluator.scalar.is_true(evaluator.scalar.evaluate(term, row.values))
+                      for term in use.conditions),
                 ) for row in relation.rows)))
 
             return successful_family_reachable(

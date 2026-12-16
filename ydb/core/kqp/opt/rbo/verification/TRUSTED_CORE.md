@@ -2884,9 +2884,11 @@ Returning even one copy forces the check. A direct comparison against
 a non-NULL operand also forces it. The comparison can be a
 filter over a cross product, the sole inner join predicate or its only
 equality key. A comparison with a literal can move into the scalar
-input of the product. For a comparison conjoined with `x IS NOT NULL`,
-the comparison is required on a probe where x is present and the other
-operand is either required or x itself. The verifier follows direct
+input of the product. For a conjunction, exactly one conjunct may
+use the scalar. All others must be total predicates on the probe alone.
+A single row must make every one of them TRUE and supply any required
+non-NULL comparison operand. A FALSE or NULL conjunct could reject
+the row without reading the scalar. The verifier follows direct
 aliases. It rejects streaming and zero limits. A complete sort
 and a positive TopSort read their entire input and keep at least one
 copy on nonempty input. Key-only grouping also preserves nonemptiness.
@@ -2914,9 +2916,9 @@ the inputs of a common sort as bags.
    fails when there is a probe and the lookup has more than one row.
 2. For each checked scalar, prove a failing lookup implies a required
    read. A constant row or a scan admitting the contributing lookup rows
-   guarantees a probe. If the read depends on a non-NULL operand, prove
-   its presence statically or test for a probe with a non-NULL operand
-   on that same row in the row evaluator.
+   guarantees a probe. When a comparison has additional conditions,
+   the row evaluator tests them together on each probe using SQL
+   three-valued logic. The existence of a probe alone no longer suffices.
    It keeps an exclusion for a failing count without such a read. Only
    the guarded proof can use this exclusion, and the solver must check it.
 3. Compare successful bags with the checks removed. With a probe, MIN
@@ -3039,7 +3041,8 @@ two rows without any probe having to read the scalar?
    groups look identical, so retain both occurrences even if the lookup
    values coincide. Keep the parameters and delete all other rows.
    The probe can lose rows, but cannot gain a row or change a NULL
-   operand into a present one. If the probe had too few rows to reach
+   operand into a present one. Every other conjunct on a surviving
+   probe sees the same values. If the probe had too few rows to reach
    the global scalar's page, the smaller probe still does. This last
    argument would fail for a keyed lookup, where deleting a safe row
    can expose a failing group. Keys, dependencies and the supported

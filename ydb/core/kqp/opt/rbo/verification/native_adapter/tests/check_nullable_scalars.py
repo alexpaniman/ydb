@@ -33,6 +33,8 @@ def duplicate_input(snapshot, suite, case):
     """Make two matches and leave a potentially masking operand NULL."""
     tables = {decode_table_identity(t.name)["path"]: t.name for t in snapshot.tables}
     required = case.required
+    if suite == "global-gates":
+        return {tables["/Root/rhs"]: [dict(id=i, x=case.sample_x) for i in (1, 2)]}
     if suite == "global-pages":
         # A filter may discard key 3. Use distinct payloads when the
         # lookup itself removes duplicates, otherwise mask nullable reads.
@@ -91,8 +93,8 @@ def check(path, case, solver, suite):
         proof = problem(a, b)
         result = verify.solve(problem(a, b, explicit=True), solver, 2, TIMEOUT)
         expected = "VERIFIED_BOUNDED" if required else "UNKNOWN"
-        if suite == "global-pages":
-            # A returned page can require a reduced guard proof with SMT.
+        if suite in ("global-pages", "global-gates"):
+            # A returned page or a filter can require a reduced guard proof with SMT.
             large = verify.build_transformation_pair_problem(a, b, BOUND, TIMEOUT, observation_snapshot=before)
             actual = verify.solve(large, solver, BOUND, TIMEOUT).status
             if actual != expected:

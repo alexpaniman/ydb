@@ -2,8 +2,8 @@
 
 A global COUNT/MIN emits one row even for an empty lookup. Its checked
 field is shared by every row of the product. A single observed copy or
-comparison against a present operand forces the check. Both inputs must
-be deterministic and total.
+required comparison against a present operand forces the check. Both
+inputs must be deterministic and total.
 """
 
 from collections import Counter
@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from functools import cache
 
 from .ir import (
-    Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort, UnionAll,
+    Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan,
+    Snapshot, SnapshotError, Sort, UnionAll, _conjuncts, _total_probe_expression, expression_columns,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import GuardReduction, _plain_projection, bounded_page, comparison_input, filter_read
@@ -29,7 +30,7 @@ class GlobalUse:
     probe: Snapshot
     lookup: Snapshot
     guard: str | None
-    nullable_operand: str | None
+    conditions: tuple[Expr, ...]
     returned: bool
     skip: int = 0
 
@@ -37,29 +38,36 @@ class GlobalUse:
 @dataclass(frozen=True)
 class _Demand:
     probe: str
-    nullable_operand: str | None = None
+    conditions: tuple[Expr, ...] = ()
     returned: bool = False
 
 
 def _comparison(predicate, value, probe, probe_columns):
-    # A global lookup always has a nullable result, including on empty input.
-    if predicate.kind == "and" and len(predicate.args) == 2:
-        # A present probe field makes its IS NOT NULL conjunct true.
-        # The other conjunct must then decide whether this row survives.
-        for gate, test in (predicate.args, predicate.args[::-1]):
-            while gate.kind == "not" and gate.args[0].kind == "not":
-                gate = gate.args[0].args[0]
-            if gate.kind != "exists" or gate.args[0].kind != "column":
-                continue
-            name = gate.args[0].column
-            if name not in probe_columns:
-                continue
-            read = filter_read(test, value, probe_columns, nullable_value=True)
-            if read is not None and read.nullable_operand in (None, name):
-                return _Demand(probe, name)
+    """Find a single required comparison and sufficient conditions for reading it."""
+    read = None
+    conditions = []
+    for term in _conjuncts(predicate):
+        fields = expression_columns(term)
+        if value in fields:
+            if read is not None:
+                return None
+            # A global lookup is nullable even for a required payload.
+            read = filter_read(term, value, probe_columns, nullable_value=True)
+            if read is None:
+                return None
+        elif fields <= probe_columns.keys() and _total_probe_expression(term):
+            # A false or NULL conjunct could filter this row without
+            # reading the scalar, irrespective of evaluation order.
+            conditions.append(term)
+        else:
+            return None
+    if read is None:
         return None
-    read = filter_read(predicate, value, probe_columns, nullable_value=True)
-    return _Demand(probe, read.nullable_operand) if read is not None else None
+    if read.nullable_operand is not None:
+        present = Expr("exists", (Expr("column", column=read.nullable_operand),))
+        if present not in conditions:
+            conditions.append(present)
+    return _Demand(probe, tuple(conditions))
 
 
 def _checked_use(nodes, schemas, site, visible, checked, column):
@@ -198,7 +206,7 @@ def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
     if outer is None or inner is None:
         return None
     # A comparison below the full sort must run even for an empty page.
-    return GlobalUse(outer, inner, guard, use.nullable_operand, use.returned, skip if use.returned else 0)
+    return GlobalUse(outer, inner, guard, use.conditions, use.returned, skip if use.returned else 0)
 
 
 def offset_use(original: Snapshot) -> GlobalUse | None:
@@ -272,7 +280,7 @@ def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tupl
             maximum = input_cardinality_bound(comp.lookup, comp.lookup.plan.root, bound, plan.schemas)
             if maximum is None or maximum >= 1 << 64:
                 return {}
-            if require_probe and (comp.skip or comp.nullable_operand is not None
+            if require_probe and (comp.skip or comp.conditions
                                   or not _must_probe(comp, plan.schemas, bound)):
                 return {}
         schemas = (left.schemas, right.schemas)
@@ -351,8 +359,8 @@ def guard_reduction(left, right, bound, originals) -> GuardReduction | None:
 
     Keep the derivations of any two lookup occurrences, even if the
     values coincide. Deleting all other rows cannot create a new probe
-    or non-NULL operand. A probe too small to reach the returned page
-    stays too small. Keys, dependencies and upper bounds survive.
+    or change a condition on a surviving row. A probe too small to reach
+    the page stays too small. Keys, dependencies and upper bounds survive.
 
     The match, successful bags and Uint64 headroom use the original bound.
     The evaluator must still emit each matched guard and SMT must rule
