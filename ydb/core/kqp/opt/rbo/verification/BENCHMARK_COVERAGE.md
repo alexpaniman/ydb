@@ -1033,6 +1033,46 @@ of predicates before sorting and early or delayed evaluation of a
 returned scalar. Ordinary and explicit row verification agreed with
 323 proofs, 372 counterexamples and 289 inconclusive results.
 
+### Scalar pages after the optimizer bounds the sort
+
+Compare Initial with `Inline duplicated definitions`. The outer LIMIT
+and OFFSET can survive above a sort that now has its own row limit.
+On the same captures, `28322469267` returned `UNKNOWN` for all 111
+comparisons at both two and 10¹⁸ rows per table.
+
+| SQL suite | Queries | Proved at 2 | Proved at 3 | Proved at 4 | Proved at 10¹⁸ |
+|---|---:|---:|---:|---:|---:|
+| `keyed-pages` | 48 | 36 | 30 | 24 | 24 |
+| `global-pages` | 63 | 30 | — | — | 30 |
+
+Every remaining comparison returned `UNKNOWN` with a guard example.
+The [page check](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+keeps enough earlier probes to preserve the position of a failing group.
+For example, the sixth keyed query reads
+
+```sql
+SELECT s.a, (SELECT r.e FROM `/Root/t1` AS r
+             WHERE r.b=s.b AND r.a > 0l AND r.a < 3l) AS v
+FROM `/Root/t1` AS s WHERE s.a > -2l ORDER BY s.a ASC LIMIT 1 OFFSET 1;
+```
+
+Only primary keys 1 and 2 can produce two matches. With three rows,
+the second position must contain one of them whenever the lookup fails.
+With four rows, keys −1 and 0 can precede both. Give key 0 a different
+`b` and the page skips the failure. A producer may still check it.
+
+The two directions agreed with explicit row SMT at two, three and four
+rows for the keyed queries and at two for the global queries. Both
+directions also agreed at 10¹⁸. A separate mutation grouped duplicate
+key and payload pairs before counting them. At two rows, 144 of 192
+directed checks across the two proof modes detected a lost error. The
+other 48 stayed open. Every witness had the two matching keys, equal
+payloads and a failing lookup on the returned row.
+
+To reproduce either suite, use the [correlated lookup commands](#correlated-scalar-lookups-on-a-shared-table)
+with `--suite keyed-pages` or `--suite global-pages` and
+`p="$work/stages/GeneratedPage-06.sql"`.
+
 ### Replaying the scalar suites
 
 From the repository root with `RBO_Z3` set, choose `nullable-scalars`,

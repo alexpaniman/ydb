@@ -37,6 +37,9 @@ class MismatchBranch:
     # A matched failure is now a query error. Only unused failures are
     # excluded, so this cannot serve as a premise that all counts are safe.
     matched_guard_node: str | None = None
+    # A returned page can omit even a matched group. Reducing this
+    # exclusion requires preserving the rows ahead of the page as well.
+    page_guard_node: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

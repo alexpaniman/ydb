@@ -2814,18 +2814,41 @@ marks each joined row whose non-NULL count exceeds one. A padded row is safe.
   on the checked value or an excessive pair count uses the first rule.
 
 Keep the exclusion if any successful join outcome can avoid the error.
-This analysis never removes probe rows to shrink the solver bound.
-Deleting a safe row could force a failing row onto the page. A slice
-exclusion cannot discharge a raw producer or full-probe obligation.
+For a Take with offset S and count N directly above a TopSort of K rows,
+the visible interval in the full order ends at min(S + N, K). Only use
+this rule if K exceeds S. It requires the same adjacency in the original
+plan even when the comparison removes both operators.
 
-There are two alternatives for large bounds. For a common positive
-sorted prefix with no offset, a [keyed lookup proof](rbo_verifier/keyed_scalar.py)
+For a common positive sorted prefix with no offset, a
+[keyed lookup proof](rbo_verifier/keyed_scalar.py)
 can show that both complete bags of attached counts fit in the prefix.
 It still has to prove that every failing group reaches a probe and that
 the counts and successful values agree. This checks the multiplicity
 of the probes at the requested bound, even for a much larger lookup table.
 
-Otherwise a [reduced guard check](rbo_verifier/logical_scalar.py)
+For a short sorted page, [page support](rbo_verifier/keyed_scalar.py)
+can reduce the unused-failure question to a smaller database. Suppose
+a group fails but some allowed page avoids every failing row. Keep two
+derivations in that group. Also keep a derivation of each probe through
+the end of the chosen page, including every skipped row. For each table,
+the sum of twice its lookup support and the end position times its probe
+support suffices. The [row support argument](#bounding-the-rows-needed-for-an-unread-global-scalar)
+ensures that deleting other rows cannot create a new probe or increase
+a surviving group's count.
+
+The left join must match the complete, exactly typed group key. It
+then emits one row per probe even when a match disappears. The order
+uses only integer fields of the probe, so changing a lookup payload
+cannot change the order. Reuse the same choices at ties. The retained
+prefix still fills the same positions and the selected rows are still
+safe. This also covers a short or empty page. The converse needs no
+construction because a smaller database is allowed at the larger bound.
+Just keeping the failing group would be unsound. A safe row preceding
+it can make the difference between reading it and skipping it.
+
+The current search uses this argument for shared inputs with up to six
+required slots per probe table. For larger pages or independent inputs,
+a [reduced guard check](rbo_verifier/logical_scalar.py)
 can exclude *all* multiple-row groups at a returned lookup. Two
 derivations in one group suffice to exhibit a producer failure.
 No inference about the result page depends on their positions.
@@ -2870,7 +2893,8 @@ copy on nonempty input. Key-only grouping also preserves nonemptiness.
 The verifier follows each visible DISTINCT alias back to its input key.
 A hidden column cannot establish a returned use.
 
-A positive literal LIMIT with OFFSET over a full sort has two cases.
+A positive literal LIMIT with OFFSET over a full sort or a TopSort
+whose cap exceeds the offset has two cases.
 For a comparison below the sort, all candidates must be tested even
 when the page is empty. For a returned value, every copy carries the
 same checked scalar. The page must read it exactly when the number of
@@ -2880,7 +2904,12 @@ duplicate elimination with a positive offset and any further slice.
 It recovers the offset from the original plan even when comparing
 the inputs of a common sort as bags.
 
-1. Compare the deterministic probe multiplicities and full lookup bags.
+1. Compare the full lookup bags. Check that the deterministic probe
+   multiplicities match, or that removing one filter on the checked side
+   restores the original probe multiplicities for a scalar comparison.
+   In the latter case every surviving probe still invokes the raw scalar.
+   A failing count without a required read remains excluded. Both filters
+   stay in the comparison of successful results.
    Prove that COUNT includes every row and fits in Uint64. A raw scalar
    fails when there is a probe and the lookup has more than one row.
 2. For each checked scalar, prove a failing lookup implies a required
@@ -2959,8 +2988,9 @@ sort must read all qualifying rows. A filter directly below that sort
 must therefore test every input, including a key outside the prefix.
 The [demand check](rbo_verifier/logical_scalar.py) follows simple copies
 and literals, and rejects streaming, zero and cardinality-checking limits.
-It admits one literal offset over a complete sort if the requested
-interval is nonempty and both ends fit in Uint64. Skipping rows still
+It admits one literal offset over a complete sort or a TopSort covering
+the first requested position. The interval must be nonempty and both
+ends must fit in Uint64. Skipping rows still
 requires reading the sorted input, even if the page is empty. A scalar
 used only in the output may never be read for a discarded row. Neither
 the structural proof nor explicit row SMT assumes that such a read
@@ -2974,7 +3004,9 @@ conditional filter may skip the checked value. All counts are safe
 on the admitted inputs. The complete predicate still has to agree
 under the successful-value proof. A `matched_guard_node` records a
 mandatory probe error separately and
-excludes failures that no probe demands. On admitted inputs both rules
+excludes failures that no probe demands. A `page_guard_node` excludes
+failures that a permissible page can omit. A proof must preserve the
+specific kind of each exclusion. On admitted inputs all three rules
 therefore agree with testing the attached counts. The count comparison
 can include extra probes discarded by a filter when it leaves the
 producer unchanged. If all producer counts pass, no additional probe
@@ -2992,7 +3024,7 @@ The [global scalar rule](rbo_verifier/global_scalar.py) can establish a
 cutoff for one remaining question. Can a checked lookup produce at least
 two rows without any probe having to read the scalar?
 
-1. Prove successful results, matching probe multiplicities and matching
+1. Prove successful results, coverage of the checked probes and matching
    lookup values at the requested bound. Check the original observation,
    any sort and slice, and that COUNT cannot reach 2⁶⁴.
 2. Require a closed, deterministic lookup and probe made only of scans

@@ -713,7 +713,12 @@ the plan `side`, the `node` and the failed `condition`. A `producer_count`
 exceeds one. An `unprobed_group` exceeds one without a required read of
 the failing value. A probe can be absent, match another key or have a
 NULL comparison operand. A checked field returned directly to the
-caller must be read even for a NULL payload. A limit can hide that row.
+caller must be read even for a NULL payload. An `unread_page` example
+shows a failing lookup that a permitted result page can omit. Check
+the probe order, LIMIT and OFFSET on the original plan. The
+[page proof](../TRUSTED_CORE.md#scalar-timing-and-complete-results)
+can retain extra probe rows in the solver to preserve the positions
+of skipped and returned rows.
 For example, in
 `WHERE t1.c > (SELECT t2.c FROM t2)`, two rows of `t2` cause an error
 when a required `t1.c` reaches the comparison. With an empty `t1`, the

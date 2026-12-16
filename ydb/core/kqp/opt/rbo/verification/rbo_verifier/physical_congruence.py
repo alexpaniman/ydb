@@ -915,11 +915,12 @@ def _has_only_blocking_limits(snapshot, *, filter_offset=None):
             serial_limit = isinstance(source, Limit) and source.id in single and all(n in single for n in chain)
             if not (isinstance(source, Sort) or serial_limit):
                 return False
-            # Only the filter proof can name a Skip/Take that must read a
-            # full sort. It may return no rows, even for a nonempty input.
-            if node.offset is not None and not (
-                    node.id == filter_offset and isinstance(source, Sort) and source.limit is None):
-                return False
+            # Only the logical filter proof can name a Skip/Take which
+            # must open a full sort or a TopSort covering that offset.
+            if node.offset is not None:
+                from .logical_scalar import bounded_page
+                if node.id != filter_offset or not isinstance(source, Sort) or not bounded_page(node, source.limit):
+                    return False
             count = node.count
         elif isinstance(node, Sort) and node.limit is not None:
             count = node.limit

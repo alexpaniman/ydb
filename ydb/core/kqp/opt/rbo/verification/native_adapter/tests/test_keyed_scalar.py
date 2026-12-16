@@ -133,6 +133,20 @@ def sorted_prefix(snapshot, *, top, count=ONE):
                    plan=replace(plan, nodes=(*plan.nodes, *suffix), root=suffix[-1].id))
 
 
+def self_lookup_page(cutoff, skip, *, cap=None, count=1):
+    """Only ids 1 and 2 can contribute to the lookup. Earlier ids can hide them."""
+    for snapshot in self_lookup(cutoff=cutoff):
+        nodes = snapshot.plan.node_map()
+        high = Expr("lt", (col("w"), Expr("literal", result_type="Int64", nullable=False, value=3)))
+        snapshot = change(snapshot, "lookup", predicate=Expr("and", (nodes["lookup"].predicate, high)))
+        snapshot = change(snapshot, "use", columns=(*nodes["use"].columns, Projection("id", col("z"))))
+        snapshot = replace(snapshot, plan=replace(snapshot.plan, output=("id", "answer")))
+        snapshot = sorted_prefix(snapshot, top=False, count=replace(ONE, value=count))
+        if not snapshot.plan.subplans:
+            snapshot = change(snapshot, "sorted", limit=replace(ONE, value=skip + count if cap is None else cap))
+        yield change(snapshot, "take", offset=replace(ONE, value=skip))
+
+
 def proves(left, right, bound=10**18, timing=None):
     return keyed_scalar_equivalent(ValidatedPlan(left), ValidatedPlan(right), bound, (left, right), timing=timing)
 
@@ -841,6 +855,55 @@ class AssignedScalarTests(unittest.TestCase):
 
 class KeyedScalarTests(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_returned_page_preserves_the_skipped_and_visible_probes(self):
+        # A duplicate needs ids 1 and 2. At offset 1 the page must see
+        # one of them until BOTH -1 and 0 can precede them.
+        for cutoff, skip, first_hidden in ((0, 0, None), (-1, 0, 3), (-1, 1, None), (-2, 1, 4), (0, 2, 2)):
+            before, after = self_lookup_page(cutoff, skip)
+            for bound in (2, 3, 4, 10**18):
+                expected = "UNKNOWN" if first_hidden and bound >= first_hidden else "VERIFIED_BOUNDED"
+                for a, b in ((before, after), (after, before)):
+                    with self.subTest(cutoff=cutoff, skip=skip, bound=bound, reverse=a is after):
+                        problem = verify.build_transformation_pair_problem(
+                            a, b, bound, 5000, observation_snapshot=before, explicit_rows=bound <= 4)
+                        if bound > 4:
+                            self.assertEqual(problem.solver_row_bound, 3 + skip)
+                            self.assertEqual(problem.proof_method, "logical_guarded_congruence")
+                        self.assertEqual(verify.solve(problem, SOLVER, bound, 5000).status, expected)
+
+    def test_page_reduction_rejects_weaker_guards_and_other_slices(self):
+        from rbo_verifier.logical_proofs import LogicalComparison
+        from rbo_verifier.logical_scalar import returned_page
+
+        a, b = self_lookup_page(-2, 1)
+        reduction = LogicalComparison((ValidatedPlan(a), ValidatedPlan(b)), 10**18, True).guard_reduction()
+        self.assertEqual(reduction.pages, {("after", "checked")})
+        problem = verify.build_transformation_pair_problem(a, b, 10**18, 5000, observation_snapshot=a)
+        guard, = problem.soundness_exclusions
+        self.assertTrue(reduction.covers([guard]))
+        for other in ({"matched_guard_node": "checked"}, {"logical_guard_node": "checked"}, {}):
+            self.assertFalse(reduction.covers([replace(guard, page_guard_node=None, **other)]))
+        for cap in (1, 2, 3, 4):
+            _, trimmed = self_lookup_page(-2, 1, cap=cap, count=2)
+            page = returned_page(trimmed)
+            self.assertEqual(page and (page.skip, page.count), None if cap == 1 else (1, min(2, cap - 1)))
+        another = Limit("again", "take", ONE, None, "undefined")
+        nested = replace(b, plan=replace(b.plan, root="again", nodes=(*b.plan.nodes, another)))
+        self.assertIsNone(returned_page(nested))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_page_example_keeps_rows_that_hide_a_failing_lookup(self):
+        a, b = self_lookup_page(-2, 1)
+        probe = guard_probe.prepare(a, b, a, 10**18, 5000)
+        report = guard_probe.check(probe, SOLVER, 10**18, 5000)
+        example = report["guard_example"]
+        self.assertEqual(example["failed_guards"], [{"side": "after", "node": "checked", "condition": "unread_page"}])
+        self.assertEqual(sorted(r["z"] for r in example["witness"]["P"]), [-1, 0, 1, 2])
+        # The join key still matches both duplicate rows. Grouping by
+        # payload before COUNT can incorrectly discard a failing copy.
+        self.assertIsNone(guard_probe.prepare(a, deduplicate_lookup(b), a, 10**18, 5000))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_unprobed_failure_depends_on_shared_unique_key_and_cutoff(self):
         bound = 10**18
         for options, status in (
@@ -1387,6 +1450,10 @@ class KeyedScalarTests(unittest.TestCase):
         a, b = page(before), page(lookup)
         self.assertEqual(prove(a, b).proof_method, "logical_keyed_scalar_congruence")
         self.assertEqual(explicit(a, b).status, "VERIFIED_BOUNDED")
+        capped = change(b, "sorted", limit=replace(ONE, value=2))
+        self.assertEqual(prove(a, capped).proof_method, "logical_keyed_scalar_congruence")
+        self.assertEqual(explicit(a, capped).status, "VERIFIED_BOUNDED")
+        self.assertIsNone(prove(a, change(b, "sorted", limit=ONE)))
         self.assertIsNone(prove(a, change(b, "take", offset=None)))
         self.assertIsNone(prove(a, page(pair(domain=False)[1])))
         rows = {"P": [dict(p=1, z=1)], "T": [dict(k=1, v=0), dict(k=1, v=0)]}
