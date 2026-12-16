@@ -12,7 +12,8 @@ from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import (
     ASCII_PREDICATES,
     DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, bit_result, equality_comparison_compatible, integer_bounds,
-    integer_arithmetic_type, is_ascii_needle, is_decimal_type, ordering_comparison_compatible, supports_scalar_extrema,
+    integer_arithmetic_type, integer_fits_utc, is_ascii_needle, is_decimal_type, ordering_comparison_compatible,
+    supports_scalar_extrema,
     INTERVALS, TEMPORAL_LAYOUTS, UTC_TYPES, narrows_time, supports_stable_pickle, temporal_arithmetic, temporal_peers,
 )
 
@@ -296,7 +297,10 @@ def float_literal(text):
 
 
 def _widen_float(arg):
-    return Scalar(arg.expression, "Double", arg.nullable) if arg.type == "Float" else arg
+    if arg.type != "Float":
+        return arg
+    require(arg.expression.get("type") == "Double", "cannot widen a passive Float result")
+    return Scalar(arg.expression, "Double", arg.nullable)
 
 
 def _at_integer_zero(operation, args, otherwise):
@@ -325,7 +329,8 @@ def _single_precision(operation, args):
     inputs keep their original slots so rounding the integer *before* a
     subtraction cannot be confused with rounding a Double difference.
     """
-    require(all(a.type in INTEGER_TYPES | {"Float"} and a.expression["kind"] in {"column", "literal"} for a in args),
+    require(all(a.type in INTEGER_TYPES and a.expression["kind"] in {"column", "literal"}
+                or a.type == "Float" and a.expression["kind"] == "literal" for a in args),
             "expected plain integers and Float literals for single-precision arithmetic")
     if operation in ("div", "rem"):
         require(args[1].expression["kind"] == "literal", "expected a constant divisor for Float arithmetic")
@@ -450,12 +455,42 @@ def _coalesce(name, args):
                   value.type, fallback.nullable)
 
 
+DATE_ONLY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _from_bool(source, target):
+    """MiniKQL prints lower-case Boolean text and converts true to one."""
+    name, nullable = target
+    require(nullable == source.nullable, "Boolean conversion must preserve nullability")
+
+    def literal(bit):
+        if name in STRING_TYPES:
+            value = "true" if bit else "false"
+        elif name == "Double":
+            value = double_literal(str(bit))
+        else:
+            value = bit
+        return {"kind": "literal", "type": name, "value": value}
+
+    # A missing condition selects neither branch of the IR conditional.
+    return Scalar({"kind": "if", "condition": source.expression, "then": literal(1), "else": literal(0),
+                   "type": name, "nullable": nullable}, *target)
+
+
 def numeric_cast(callable_name, source, target):
     name, nullable = target
     if source.signature == target:
         return source
     if name == source.type and nullable:
         return _just("Just", [source])
+    if callable_name == "SafeCast" and source.type in INTEGER_TYPES and name == "Bool":
+        require(nullable == source.nullable, "integer to Boolean conversion must preserve nullability")
+        zero = Scalar({"kind": "literal", "type": source.type, "value": 0}, source.type, False)
+        return _comparison("!=", [source, zero])
+    if source.type == "Bool" and (
+            callable_name == "SafeCast" and name in INTEGER_TYPES | STRING_TYPES | {"Double"}
+            or callable_name == "ToString" and name in STRING_TYPES):
+        return _from_bool(source, target)
     if callable_name in {"SafeCast", "ToString"} and source.type in INTEGER_TYPES and name in STRING_TYPES:
         require(nullable == source.nullable, "integer formatting must preserve nullability")
         return Scalar({"kind": "text_call", "name": "FormatInteger", "args": [source.expression],
@@ -487,22 +522,29 @@ def numeric_cast(callable_name, source, target):
         result = Scalar({"kind": "to_" + name.lower(), "arg": source.expression, "type": name,
                          "nullable": optional}, name, optional)
         return _just("Just", [result]) if nullable and not result.nullable else result
-    if callable_name in {"SafeCast", "ToString"} and source.type in UTC_TYPES and name == "String":
+    if callable_name in {"SafeCast", "ToString"} and source.type in UTC_TYPES and name in STRING_TYPES:
         require(nullable == source.nullable, "UTC formatting must preserve nullability")
         return Scalar({"kind": "text_call", "name": "Format" + source.type, "args": [source.expression],
                        "type": name, "nullable": nullable}, *target)
+    if callable_name == "SafeCast" and source.type in UTC_TYPES and name == "Double":
+        stored = numeric_cast("SafeCast", source, (UTC_TYPES[source.type], source.nullable))
+        return numeric_cast("SafeCast", stored, target)
     if callable_name == "SafeCast" and source.type in TEMPORAL_LAYOUTS and name in INTEGER_TYPES:
         return Scalar({"kind": "temporal_to_int", "arg": source.expression, "type": name,
                        "nullable": nullable}, *target)
     if (callable_name == "SafeCast" and target == ("Date", True) and source.signature == ("Int32", False)
             and source.expression == {"kind": "literal", "type": "Int32", "value": 0}):
         return _just("Just", [Scalar({"kind": "literal", "type": "Date", "value": 0}, "Date", False)])
+    if callable_name == "SafeCast" and source.type in INTEGER_TYPES and name in UTC_TYPES:
+        require(nullable or not source.nullable and integer_fits_utc(source.type, name),
+                "integer to UTC conversion can return NULL")
+        return Scalar({"kind": "int_to_utc", "arg": source.expression, "type": name, "nullable": nullable}, *target)
     if name == "Double" and source.type in INTEGER_TYPES and nullable == source.nullable:
         return Scalar({"kind": "cast_double", "arg": source.expression, "source_type": source.type,
                        "type": name, "nullable": nullable}, *target)
     if callable_name == "SafeCast" and source.type in {"String", "Utf8"} and nullable and source.expression["kind"] == "literal":
         text = source.expression["value"]
-        if name in ("Datetime", "Datetime64") and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        if name in ("Datetime", "Datetime64") and DATE_ONLY.fullmatch(text):
             # ParseDatetime and ParseDatetime64 require a time component.
             return Scalar({"kind": "null", "type": name}, *target)
         day_fields = re.fullmatch(r"([0-9]{1,4})-([0-9]{1,2})-([0-9]{1,2})", text)

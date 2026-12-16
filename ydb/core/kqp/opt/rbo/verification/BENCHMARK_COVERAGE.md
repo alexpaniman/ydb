@@ -2110,6 +2110,34 @@ NULL, overflow, subsecond precision and the GMT zone. For each of the
 boundaries with Python's Gregorian calendar, including its ISO week
 calculation. All 596,076 values agreed.
 
+### Scalar cast matrix
+
+Run `python3 tools/regression_inputs.py "$inputs" --suite scalar-casts`
+and capture through `Logical rewrites II` in generic mode. From this
+directory, pass the directory containing the `GeneratedCast-*.sql`
+capture directories to the [replay](native_adapter/tests/check_scalar_casts.py).
+
+```bash
+PYTHONPATH=. python3 native_adapter/tests/check_scalar_casts.py "$captures" --solver "$RBO_Z3"
+```
+
+The initial survey tried 140 nonidentity source and destination pairs.
+SQL translation rejected 28 before new RBO. For each of the 112 accepted
+pairs the generator projects a nullable column, projects a required
+column and tests for NULL in a filter. The standalone verifier at
+`0315d276d5e` proved 192 of 336 pairs. With the
+[cast contracts](TRUSTED_CORE.md#scalar-cast-contracts) all 336 proved
+at 10¹⁸ rows by projection congruence and independently at two rows
+with explicit SMT. These are additional checks outside the 886 rewrites.
+
+Forcing each filter to reject every row produced 336 two-row
+counterexamples. Replacing the nullable input of each computed
+projection with NULL produced 92 counterexamples and 20 inconclusive
+results. No edited pair received a structural proof. The
+[native boundary check](runtime_ut/README.md#scalar-cast-boundaries)
+also matched all 441 expected results. The 15,188 existing logical
+reports and 386 physical captures at three bounds were unchanged.
+
 ### Double casts and decimal rounding
 
 Run `python3 tools/regression_inputs.py "$inputs" --suite double-casts`

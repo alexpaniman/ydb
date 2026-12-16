@@ -27,6 +27,8 @@ from .types import (
     TEMPORAL_UNARY,
     TZ_TIMESTAMP,
     UTC_START,
+    UTC_TYPES,
+    integer_fits_utc,
     narrows_time,
     temporal_int_fits,
     temporal_result,
@@ -2267,9 +2269,9 @@ def _infer_expr(
                 _fail(path, "integer formatting requires an integer and a String or Utf8 target")
             expected = ValueType(expr.result_type, args[0].nullable)
         elif expr.fingerprint in UTC_FORMAT_BYTES:
-            if args[0].name != expr.fingerprint.removeprefix("Format"):
-                _fail(path, "UTC formatting requires the corresponding instant type")
-            expected = ValueType("String", args[0].nullable)
+            if args[0].name != expr.fingerprint.removeprefix("Format") or expr.result_type not in STRING_TYPES:
+                _fail(path, "UTC formatting requires the corresponding instant type and a String or Utf8 target")
+            expected = ValueType(expr.result_type, args[0].nullable)
         elif expr.fingerprint in UNICODE_TEXT:
             if args[0].name != "Utf8":
                 _fail(path, f"{expr.fingerprint} needs a Utf8 value")
@@ -2663,6 +2665,12 @@ def _infer_expr(
 
     if expr.kind in TEMPORAL_UNARY or expr.kind == "utf8_bytes":
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
+        if expr.kind == "int_to_utc":
+            result = expr.result_type
+            if (argument.name not in INTEGER_TYPES or result not in UTC_TYPES
+                    or not expr.nullable and (argument.nullable or not integer_fits_utc(argument.name, result))):
+                _fail(path, "invalid integer to UTC cast or missing optional result")
+            return ValueType(result, expr.nullable)
         if expr.kind == "temporal_to_int":
             result = expr.result_type
             if (argument.name not in TEMPORAL_LAYOUTS or result not in INTEGER_TYPES

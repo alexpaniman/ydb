@@ -588,6 +588,12 @@ class Encoder:
                 value = temporal.period_start(expression.kind, argument.type, argument.value)
                 missing = smt.or_(argument.is_null, smt.lt(value, smt.ZERO))
                 return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, value))
+            if expression.kind == "int_to_utc":
+                # SafeCast tests the original integer in the destination
+                # units before any narrowing to the native storage width.
+                valid = date_domain(argument.value, expression.result_type)
+                missing = smt.or_(argument.is_null, smt.not_(valid))
+                return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, argument.value))
             if expression.kind == "temporal_to_int":
                 if temporal_int_fits(argument.type, expression.result_type):
                     return Value(expression.result_type, argument.is_null, argument.value)
@@ -776,7 +782,7 @@ class Encoder:
             if name in UTC_FORMAT_BYTES:
                 arg, = args
                 text = text_facts.format_utc(self.script, self.text_functions, arg.type, arg.value, arg.is_null)
-                return Value("String", arg.is_null, text, max_text_bytes=UTC_FORMAT_BYTES[name])
+                return Value(expression.result_type, arg.is_null, text, max_text_bytes=UTC_FORMAT_BYTES[name])
             if name == "ParseInteger":
                 value, valid, minus = text_facts.integer_parts(self.script, self.text_functions, args[0].value)
                 missing = smt.or_(args[0].is_null, smt.not_(valid), smt.not_(integer_domain(value, expression.result_type)))

@@ -367,6 +367,14 @@ seconds. The [UTC model](../TRUSTED_CORE.md#utc-dates-and-intervals)
 admits derived GMT period boundaries and rejects arbitrary stored
 timezones.
 
+The [scalar cast matrix](../BENCHMARK_COVERAGE.md#scalar-cast-matrix)
+covers 112 conversions in projections and filters. Integer to UTC casts
+check the original value before narrowing. Integer to Bool tests for a
+nonzero value. Some other conversions use [typed functions](../TRUSTED_CORE.md#scalar-cast-contracts)
+so the verifier can check that a rewrite preserves a call on the same
+input. This includes Float outputs that can be projected or tested for
+NULL. Comparing those Float values or computing with them is unsupported.
+
 The [integer and text suite](../BENCHMARK_COVERAGE.md#integer-casts-and-ascii-case)
 covers `SafeCast` between every fixed-width integer type and `String` or
 `Utf8`. Integer `ToString` uses the same decimal formatting. A parse can

@@ -16,7 +16,7 @@ from rbo_verifier.types import (
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
 from . import cbo, decimal_states, relational, table_parameters
-from .contracts import dynumber_equal, json_member, total_call
+from .contracts import abstract_cast, dynumber_equal, json_member, total_call
 from .scalars import (
     COMPARISON_CALLS, DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, bool_xor, decimal_literal, double_literal,
     float_literal, numeric_cast, tuple_comparison,
@@ -27,7 +27,7 @@ from .udfs import UdfCalls
 
 
 SCOPE = "OPTIMIZER_TRANSFORMATION_PAIR"
-SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | OPAQUE_INPUT_TYPES | {"Bool", "Double"}
+SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | (OPAQUE_INPUT_TYPES - {"Float"}) | {"Bool", "Double"}
 # Schema-v1 producer's EOperator IDs. Enum changes need an explicit adapter
 # review; a contradictory display name must not reinterpret another operator.
 NATIVE_KINDS = {
@@ -46,13 +46,14 @@ def supported_type(name):
     return name in SCALARS or is_decimal_type(name)
 
 
-def scalar_type(raw):
+def scalar_type(raw, *, allow_float=False):
     require(raw is not None, "missing scalar annotation")
     if raw["kind"] == 11 and raw["text"] == "Void":
         return "Void", False
     nullable = raw["kind"] == 8
     item = raw["item"] if nullable else raw
-    require(item["kind"] == 6 and (supported_type(item["text"]) or item["text"] == TZ_TIMESTAMP),
+    require(item["kind"] == 6 and (supported_type(item["text"]) or item["text"] == TZ_TIMESTAMP
+                                   or allow_float and item["text"] == "Float"),
             "unreviewed scalar type")
     if nullable:
         require(raw["text"] in {f"Optional<{item['text']}>", f"{item['text']}?"},
@@ -67,7 +68,7 @@ def column_type(raw, name, carriers):
         require(decimal_states.tuple_item(raw) == item and raw["text"] in {f"Optional<{item}>", f"{item}?"},
                 "AVG tuple annotation differs from its producer")
         return logical, True
-    return scalar_type(raw)
+    return scalar_type(raw, allow_float=True)
 
 
 def _key_only_group(fields):
@@ -332,8 +333,8 @@ class Lowerer:
         self.safe(node, unordered=name in EQUALITY_CALLS or name in {"And", "Or", "Min", "Max"})
         children = node["children"]
         member = self.atom(children[1]) if name == "Member" and len(children) == 2 else None
-        # Binary32 is an intermediate numeric operand only. It cannot
-        # escape as a column, parameter, projected value or UDF argument.
+        # A widened binary32 literal or operation is an intermediate
+        # operand only. SafeCast can instead return a passive Float slot.
         raw = node["type"]
         arithmetic = name in {"+", "-", "*", "/", "%"}
         if allow_float and (arithmetic or name == "Float") and raw and raw["text"] in ("Float", "Float?", "Optional<Float>"):
@@ -344,6 +345,8 @@ class Lowerer:
             annotated = ("Float", optional)
         else:
             annotated = column_type(raw, member, self.carriers) if raw is not None else None
+            if annotated and annotated[0] == "Float":
+                require(name in {"SafeCast", "Member"}, "expected a passive Float result")
         if annotated is None:
             if name in SCALARS or name == "Void":
                 annotated = (name, False)
@@ -405,14 +408,15 @@ class Lowerer:
             if name == "Convert" and target["kind"] == "Atom":
                 require(self.atom(children[1]) == annotated[0], "Convert target differs from its result")
             else:
-                descriptor = self.descriptor(children[1], require_annotation=True)
+                descriptor = self.descriptor(children[1], require_annotation=True, allow_float=name == "SafeCast")
                 # Convert can carry a bare DataType under optional propagation.
                 propagated = (name == "Convert" and source.type in INTEGER_TYPES and annotated[0] in INTEGER_TYPES
                               and source.nullable and annotated[1] and descriptor == (annotated[0], False))
                 require(descriptor == annotated or propagated, f"{name} target differs from its result")
-            if name == "SafeCast" and source.type == "Utf8" and annotated == ("Double", True):
-                result = total_call("builtin:SafeCast.Utf8ToDouble", [source], "Double?")
-            elif name == "SafeCast" and annotated[0] in OPAQUE_INPUT_TYPES and annotated[1]:
+            symbolic = abstract_cast(source, annotated) if name == "SafeCast" else None
+            if symbolic is not None:
+                result = symbolic
+            elif name == "SafeCast" and annotated[0] in {"JsonDocument", "DyNumber"} and annotated[1]:
                 require(source.signature == ("String", False) and source.expression["kind"] == "literal"
                         and len(source.expression["value"].encode("utf-8")) <= 4096, "expected a short source literal")
                 result = total_call("builtin:SafeCast." + annotated[0], [source], annotated[0] + "?")

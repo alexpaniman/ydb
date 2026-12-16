@@ -216,6 +216,31 @@ def integer_text_examples(integers):
             yield select(f"String::AsciiTo{op}({source})")
 
 
+CAST_SOURCES = ("Int32", "Uint64", "Double", "String", "Utf8", "Decimal(12,2)", "Bool", "Date", "Datetime", "Timestamp")
+
+
+def scalar_cast_examples():
+    """Nonidentity conversions accepted by SQL, with and without a NULL input."""
+    targets = CAST_SOURCES + ("Int8", "Int64", "Float", "Decimal(20,4)", "Decimal(9,1)")
+    time = {"Date", "Datetime", "Timestamp"}
+    for form in ("optional", "required", "filter"):
+        for i, source in enumerate(CAST_SOURCES):
+            for target in targets:
+                if source == target or (target in time and source in {"Double", "Bool", "Decimal(12,2)"}):
+                    continue
+                if target.startswith("Decimal") and source in time | {"Double", "Bool"}:
+                    continue
+                if target == "Bool" and source in time | {"Decimal(12,2)"}:
+                    continue
+                field = f"required{i}" if form == "required" else f"x{i}"
+                value = f"CAST({field} AS {target})"
+                if form == "filter":
+                    query = f"SELECT id FROM `/Root/t1` WHERE {value} IS NULL OR id > 0l;"
+                else:
+                    query = f"SELECT id, {value} AS ans FROM `/Root/t1` WHERE id > 0l;"
+                yield "PRAGMA YqlSelect = 'force';\n" + query
+
+
 def double_cast_examples():
     """Narrow a Double before or after a checked rounding operation."""
     for column in ("x", "y"):
@@ -1361,6 +1386,11 @@ def prepare(directory, suite="subqueries"):
                        "a Date NOT NULL, b Datetime NOT NULL, c Timestamp NOT NULL, "
                        + fields + ", PRIMARY KEY(id)) WITH (Store = COLUMN);"])
 
+    if suite == "scalar-casts":
+        add("GeneratedCast", None, scalar_cast_examples())
+        columns = ", ".join(f"x{i} {t}, required{i} {t} NOT NULL" for i, t in enumerate(CAST_SOURCES))
+        return finish([f"CREATE TABLE `/Root/t1` (id Int64 NOT NULL, {columns}, PRIMARY KEY (id)) WITH (STORE=COLUMN);"])
+
     if suite == "double-casts":
         add("GeneratedDoubleCast", None, double_cast_examples())
         return finish(["CREATE TABLE `/Root/t` (id Int64 NOT NULL, k Int64, x Double, y Double NOT NULL, "
@@ -1617,7 +1647,7 @@ if __name__ == "__main__":
                                             "repeated-triples", "distinct-deviations", "decimal-averages", "double-averages",
                                             "double-reductions", "double-distinct", "mixed-double", "mixed-averages",
                                             "filtered-averages", "double-presence",
-                                            "unary", "bitwise", "extrema", "integer-text", "some", "double-casts",
+                                            "unary", "bitwise", "extrema", "integer-text", "some", "double-casts", "scalar-casts",
                                             "temporal", "temporal-periods", "unicode", "ilike", "ilike-indexed", "regexp",
                                             "olap-predicates", "olap-predicates-off", "olap-predicates-not",
                                             "olap-datetime", "olap-datetime-off", "olap-datetime-not", "olap-datetime-generated",
