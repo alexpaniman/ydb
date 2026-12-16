@@ -1,6 +1,7 @@
 """Interpret typed native operators and optional audited execution routes in Python."""
 
 import re
+import weakref
 from collections import Counter
 from dataclasses import replace
 
@@ -126,7 +127,10 @@ class Lowerer:
         self.repeated_keys = set()
         self.repeated_outputs = {}
         self.pending_map_outputs = {}
-        self.udfs = UdfCalls(self)
+        # The helper calls back into this lowerer. A strong back reference
+        # would retain the entire native archive between batch requests.
+        self.udfs = UdfCalls(weakref.proxy(self))
+        self._last_argument = None
 
     def safe(self, node, *, unordered=False):
         require(not node["has_result"] and not node["position_aware"] and not node["has_side_effects"]
@@ -565,9 +569,21 @@ class Lowerer:
     def checked_unwrap_type(self, dtype):
         return dtype in STRING_TYPES or dtype in INTEGER_TYPES or decimal.is_type(dtype)
 
+    def _argument_columns(self, raw):
+        """Decode a repeated lambda parameter type once per run of identical rows."""
+        if self.carriers or self.repeated_keys or raw["kind"] != 3:
+            return struct_type(raw, self.carriers, self.repeated_keys)
+        # The read-only decoder shares byte-identical member lists. Only
+        # reuse context-free signatures. Each lambda still binds its own
+        # scope and checks its own references to stale columns below.
+        items = raw["items"]
+        if self._last_argument is None or self._last_argument[0] is not items:
+            self._last_argument = items, struct_type(raw)
+        return self._last_argument[1].copy()
+
     def expression(self, root, scope, consumer=None, projection=None):
         node, argument, body = self.lambda_body(root)
-        annotated = struct_type(argument["type"], self.carriers, self.repeated_keys) if argument["type"] is not None else dict(scope)
+        annotated = self._argument_columns(argument["type"]) if argument["type"] is not None else dict(scope)
         if argument["type"] is None and self.subplans.types:
             # Newly constructed lambdas sometimes precede ComputeTypes.
             # Bind only actual direct members of their own row parameter.
