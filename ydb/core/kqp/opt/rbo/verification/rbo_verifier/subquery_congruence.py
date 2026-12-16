@@ -1466,6 +1466,38 @@ def singleton_scalar_lookups(validated, row_bound):
                 yield from bound_boolean_filters(form, row_bound=row_bound)
 
 
+def _terminal_lookup_slice(snapshot, nodes, consumer):
+    """A total, single-valued lookup can be attached before a result slice.
+
+    Start from an unordered scan. The lookup preserves one occurrence per
+    probe, including a NULL for a missing key. The same filter or projection
+    therefore gives the same bag before the optional Sort. The final proof
+    still compares the sort keys, ties, count, offset and returned columns.
+    """
+    if len(snapshot.plan.subplans) != 1 or not isinstance(consumer, (Filter, Project)):
+        return False
+
+    def copies(node):
+        while (node.id != consumer.id and isinstance(node, Project) and bag_consumer(node)
+               and all(c.expression.kind == "column" for c in node.columns)):
+            node = nodes[node.input]
+        return node
+
+    take = copies(nodes[snapshot.plan.root])
+    if (not isinstance(take, Limit) or take.phase != "undefined" or take.ensure_at_most_one
+            or take.count.kind != "literal" or take.count.value <= 0):
+        return False
+    source = copies(nodes[take.input])
+    if isinstance(source, Sort) and bag_consumer(source):
+        source = copies(nodes[source.input])
+    if source.id != consumer.id:
+        return False
+    probe = nodes[consumer.input]
+    while isinstance(probe, (Project, Filter)) and bag_consumer(probe):
+        probe = nodes[probe.input]
+    return isinstance(probe, Scan) and _closed_probe_input(probe.id, nodes, {})
+
+
 def _singleton_forms(validated, sub, row_bound, *, enclosing=None):
     snapshot = validated.snapshot
     if not isinstance(sub, ScalarSubplan) or not sub.dependencies or len(sub.consumers) != 1:
@@ -1473,7 +1505,10 @@ def _singleton_forms(validated, sub, row_bound, *, enclosing=None):
     nodes, schemas = snapshot.plan.node_map(), validated.schemas
     consumer = nodes[sub.consumers[0]]
     roots = (enclosing.root,) if enclosing else ()
-    if not bag_observed_nodes(validated, nodes, bag_roots=roots).get(consumer.id) or not bag_consumer(consumer):
+    if not bag_consumer(consumer):
+        return
+    if (not bag_observed_nodes(validated, nodes, bag_roots=roots).get(consumer.id)
+            and (isinstance(nodes[sub.root], Limit) or not _terminal_lookup_slice(snapshot, nodes, consumer))):
         return
     outer = consumer.input
     parameters = sub.dependencies

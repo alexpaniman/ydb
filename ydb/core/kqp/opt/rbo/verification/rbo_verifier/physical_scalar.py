@@ -3,7 +3,9 @@
 from dataclasses import replace
 
 from .bounds import RowBound, TableRowBounds
-from .ir import Aggregate, Filter, Join, Limit, Project, Scan, Snapshot, Sort, _plan_descendants, stage_input_slots
+from .ir import (
+    Aggregate, Filter, Join, Limit, PlanNode, Project, Scan, Snapshot, Sort, Stage, _plan_descendants, stage_input_slots,
+)
 
 
 def witness_bound(pairs, bound: RowBound) -> RowBound | None:
@@ -24,7 +26,13 @@ def lookup_source_bound(pairs, bound: RowBound) -> TableRowBounds | None:
         return None
     for _, after in pairs:
         nodes = after.plan.node_map()
-        if guards := drained_join_guards(after, nodes):
+        guards = drained_join_guards(after, nodes)
+        # A broadcast build can expose the failure without constructing
+        # the sort permutations or row choices of a result slice.
+        if not guards and any(isinstance(n, (Limit, Sort)) for n in nodes.values()):
+            if (guard := broadcast_guard(after, nodes)) is not None:
+                guards = frozenset((guard,))
+        if guards:
             # Keep the lookup sources. An empty probe avoids constructing
             # large products and can already expose an eager physical check.
             sources = {nodes[k].table for guard in guards for k in _plan_descendants(nodes, guard)
@@ -55,34 +63,78 @@ def _checked_output(node):
     return guards[0] if len(guards) == 1 else None
 
 
-def _merged_top_sort(snapshot, nodes):
-    """A positive final take needs a head or end from every merged TopSort."""
+def _positive_prefix(take: Limit) -> int | None:
+    """Rows needed before Skip. Do not rely on wrapped or dynamic counts."""
+    if take.phase != "final" or take.ensure_at_most_one:
+        return None
+    for expr in (take.count, take.offset):
+        if expr is not None and (expr.kind != "literal" or expr.result_type != "Uint64"
+                                 or type(expr.value) is not int or not 0 <= expr.value < 2**64):
+            return None
+    count = take.count.value
+    prefix = count + (take.offset.value if take.offset is not None else 0)
+    return prefix if count > 0 and prefix < 2**64 else None
+
+
+def _result_source(snapshot, nodes) -> tuple[Stage, PlanNode, set[str]] | None:
+    """Follow direct copies to the producer that must supply a row or end.
+
+    A positive final Take can stop early, but cannot skip the first fetch.
+    Match its local prefix exactly. Only Merge of sorted streams guarantees
+    demand on *every* producer. UnionAll can request just one of them.
+    """
     graph = snapshot.stage_graph
     stages = graph.stage_map()
     root = stages[graph.root_stage]
-    incoming = [edge for edge in graph.edges if edge.consumer == root.id]
-    if len(incoming) != 1 or incoming[0].kind != "merge" or len(root.inputs) != 1:
-        return None
+    live = set(snapshot.plan.output)
 
     def copies(node):
+        nonlocal live
         while isinstance(node, Project) and node.id in root.nodes and not node.logical_window and all(
                 c.expression.kind == "column" and not c.error_on_null and not c.require_total
                 and c.require_at_most_one is None for c in node.columns):
+            live = {c.expression.column for c in node.columns if c.output in live}
             node = nodes[node.input]
         return node
 
-    take = copies(nodes[snapshot.plan.root])
-    if (not isinstance(take, Limit) or take.phase != "final" or take.ensure_at_most_one or take.offset is not None
-            or take.count.kind != "literal" or type(take.count.value) is not int or not 0 < take.count.value < 2**64):
+    node = copies(nodes[snapshot.plan.root])
+    if not isinstance(node, (Limit, Sort)):
+        return root, node, live
+
+    prefix = None
+    if isinstance(node, Limit):
+        if node.id not in root.nodes or (prefix := _positive_prefix(node)) is None:
+            return None
+        node = copies(nodes[node.input])
+        # A sorted OFFSET may retain the global Take(K+S) below Skip(S).
+        if isinstance(node, Limit) and node.id in root.nodes:
+            if node.offset is not None or _positive_prefix(node) != prefix:
+                return None
+            node = copies(nodes[node.input])
+
+    incoming = [edge for edge in graph.edges if edge.consumer == root.id]
+    if len(incoming) != 1 or root.inputs != (node.id,) or not isinstance(node, (Sort, Limit)):
         return None
-    top = copies(nodes[take.input])
-    if (not isinstance(top, Sort) or top.id != root.inputs[0] or top.phase != "intermediate"
-            or top.limit != take.count or not top.order or top.order != incoming[0].order):
+    edge = incoming[0]
+    producer = stages[edge.producer]
+    if (node.phase != "intermediate" or node.input not in producer.nodes
+            or len(producer.outputs) != 1 or producer.outputs[0].node != node.id):
         return None
-    producer = stages[incoming[0].producer]
-    if len(producer.outputs) != 1 or producer.outputs[0].node != top.id or top.input not in producer.nodes:
+    if isinstance(node, Sort):
+        if edge.kind != "merge" or not node.order or node.order != edge.order:
+            return None
+        local = node.limit
+    else:
+        if edge.kind != "union_all" or edge.parallel is not False or node.offset is not None or node.ensure_at_most_one:
+            return None
+        local = node.count
+    if local is None:
+        if prefix is not None:
+            return None
+    elif (local.kind != "literal" or local.result_type != "Uint64"
+          or type(local.value) is not int or local.value != prefix):
         return None
-    return top
+    return producer, node, live
 
 
 def drained_join_guards(snapshot: Snapshot, nodes) -> frozenset[str]:
@@ -97,8 +149,11 @@ def drained_join_guards(snapshot: Snapshot, nodes) -> frozenset[str]:
     if (graph is None or not graph.native_block_joins or snapshot.plan.subplans
             or not any(isinstance(n, Project) and any(c.require_at_most_one for c in n.columns) for n in nodes.values())):
         return frozenset()
-    top = _merged_top_sort(snapshot, nodes)
-    if top is None:
+    source = _result_source(snapshot, nodes)
+    if source is None:
+        return frozenset()
+    _, top, _ = source
+    if not isinstance(top, Sort) or top.limit is None:
         return frozenset()
     owners = {key: stage for stage in graph.stages for key in stage.nodes}
     edges = {(e.consumer, e.consumer_input): e for e in graph.edges}
@@ -156,27 +211,14 @@ def broadcast_guard(snapshot: Snapshot, nodes) -> str | None:
     if graph is None or not graph.native_block_joins or snapshot.plan.subplans:
         return None
 
-    # A buffered root of copies and one optional comparison must pull the
-    # join to completion. A LIMIT or an unused output needs separate proof.
+    # One join task is enough. Broadcast sends every checked row to that
+    # task, and its first fetch must finish the build before it can return.
     stages = graph.stage_map()
-    stage = stages[graph.root_stage]
-    join = nodes[snapshot.plan.root]
-    live = set(snapshot.plan.output)
-    while isinstance(join, Project):
-        if join.logical_window or any(
-                c.expression.kind != "column" or c.error_on_null or c.require_total or c.require_at_most_one is not None
-                for c in join.columns):
-            return None
-        live = {c.expression.column for c in join.columns if c.output in live}
-        join = nodes[join.input]
-    if isinstance(join, Sort):
-        # A buffered Merge drains all sorted streams. A TopSort or a
-        # result LIMIT could allow the reader to stop early.
-        incoming = [edge for edge in graph.edges if edge.consumer == stage.id]
-        if (join.limit is not None or len(incoming) != 1 or incoming[0].kind != "merge"
-                or stage.inputs != (join.id,)):
-            return None
-        stage = stages[incoming[0].producer]
+    source = _result_source(snapshot, nodes)
+    if source is None:
+        return None
+    stage, join, live = source
+    if isinstance(join, (Sort, Limit)):
         join = nodes[join.input]
     if len(stage.outputs) != 1:
         return None
