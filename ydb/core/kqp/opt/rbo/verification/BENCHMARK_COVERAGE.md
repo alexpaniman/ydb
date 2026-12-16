@@ -1246,12 +1246,50 @@ total of Python CPU time and solver user time fell from 6.48 to 4.35
 seconds. The five workers alternated the order of the checks by query
 and trial. The measurement excludes loading the archives.
 
+### Scalar comparisons inside OR
+
+The separate `scalar-branches` suite tests 48 global and 48 correlated
+lookups. It varies the order of the OR branches, nested AND, NOT, NULL
+tests and a sorted page with an offset. For example, take a table with
+primary key `a` and required key `b`.
+
+```sql
+SELECT s.a AS k FROM `/Root/t1` AS s
+WHERE s.a = 1l OR s.a > (SELECT r.e FROM `/Root/t1` AS r
+                          WHERE r.b = s.b AND r.a > 0l);
+```
+
+If two positive keys supply the same lookup group, at most one can
+equal 1. The other row must read the checked result. Changing the first
+branch to `s.a <= 2l` lets keys 1 and 2 bypass that comparison. The
+[read test](TRUSTED_CORE.md#scalar-timing-and-complete-results) checks
+all the conditions on one probe at a time.
+
+Comparing Initial with each of `Inline scalar subplans` and
+`Inline duplicated definitions` gives 192 comparisons. At `d0e92f1992f`
+all 192 were inconclusive. The standalone verifier now proves 48 at
+each stage and leaves 48 open at each stage. This split holds at 2,
+3, 4 and 10¹⁸ rows per table. Every open report includes a two-row
+input with a failing count and no proven read. These additional cases
+leave the [original generated suite](#diagnosing-scalar-cardinality-gaps)
+and frozen benchmark totals unchanged.
+
+Explicit two-row SMT agreed in both directions. The
+[mutation check](native_adapter/tests/check_nullable_scalars.py)
+removed the lookup inputs on the checked side. It found 192 missing
+errors on required reads and left 192 potentially masked errors open.
+As a separate control, negating the final predicate on captures without
+a page gave 384 counterexamples across both stages, both directions
+and ordinary and explicit evaluation. SQLite reproduced the differing
+rows in all 384 cases without encountering a multirow lookup.
+
 ### Replaying the scalar suites
 
 From the repository root with `RBO_Z3` set, choose `nullable-scalars`,
-`scalar-predicates`, `scalar-types`, `global-pages`, `global-gates` or `keyed-gates`.
+`scalar-predicates`, `scalar-types`, `global-pages`, `global-gates`, `keyed-gates`
+or `scalar-branches`.
 For the later stage replace `Inline scalar subplans` with
-`Inline duplicated definitions` when capturing either filter suite.
+`Inline duplicated definitions` when capturing a filter suite.
 
 ```bash
 v=ydb/core/kqp/opt/rbo/verification

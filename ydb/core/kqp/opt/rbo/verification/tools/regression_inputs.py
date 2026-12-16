@@ -850,6 +850,34 @@ def keyed_gate_cases():
                 yield ScalarCase(sql, required, sample_value=1 if lookup == "r.e>0l" else None)
 
 
+def scalar_branch_cases():
+    """Mix OR, AND and NOT around a global or correlated scalar comparison."""
+    # For the two-row controls use primary keys 1 and 2. At most one
+    # row can bypass the comparison through a=1, but both can via a<=2.
+    for key in ("", "r.b=s.b AND "):
+        for lookup, operand, test, gate, required in (
+            ("r.a>0l", "s.a", "{}", "s.a=1l", True),
+            ("r.a>0l", "s.a", "{}", "s.a<=2l", False),
+            ("r.e>0l", "s.e", "{}", "s.e IS NULL", True),
+            ("r.a>0l", "s.e", "{}", "s.e IS NULL", False),
+            ("r.e>0l", "s.a", "NOT ({})", "s.e<=0l", True),
+            ("r.a>0l", "s.a", "NOT ({})", "s.e<=0l", False),
+            ("r.a>0l", "s.a", "({} AND s.a>0l)", "s.a=1l", True),
+            ("r.a>0l", "s.a", "({} AND s.a>2l)", "s.a=1l", False),
+            ("r.e>0l", "s.e", "({} AND s.e IS NOT NULL)", "s.a=1l", True),
+            ("r.a>0l", "s.e", "({} AND s.e IS NOT NULL)", "s.a=1l", False),
+            ("r.a>0l", "s.a", "({} OR s.a=0l)", "s.a=1l", True),
+            ("r.a>0l", "s.a", "({} OR s.a=2l)", "s.a=1l", False),
+        ):
+            scalar = f"{operand} > (SELECT r.e FROM `/Root/t1` AS r WHERE {key}{lookup})"
+            branch = test.format(scalar)
+            for condition in (f"{branch} OR {gate}", f"{gate} OR {branch}"):
+                for suffix in ("", " ORDER BY k LIMIT 1 OFFSET 2"):
+                    sql = ("PRAGMA YqlSelect = 'force';\n"
+                           f"SELECT s.a AS k FROM `/Root/t1` AS s WHERE {condition}{suffix};")
+                    yield ScalarCase(sql, required, sample_value=1 if lookup == "r.e>0l" else None)
+
+
 def nullable_scalar_cases():
     """Vary whether a nonempty scalar invocation requires a present operand."""
     for predicate, required in (
@@ -907,6 +935,7 @@ def scalar_type_cases():
 SCALAR_SUITES = {
     "global-gates": ("GeneratedGate", global_gate_cases),
     "keyed-gates": ("GeneratedGate", keyed_gate_cases),
+    "scalar-branches": ("GeneratedBranch", scalar_branch_cases),
     "global-pages": ("GeneratedPage", global_page_cases),
     "nullable-scalars": ("GeneratedNullable", nullable_scalar_cases),
     "scalar-predicates": ("GeneratedPredicate", scalar_predicate_cases),
@@ -1158,7 +1187,7 @@ def prepare(directory, suite="subqueries"):
         add(family, None, (case.sql for case in cases()))
         if suite in ("global-pages", "global-gates"):
             return finish(global_scalar_schema())
-        if suite == "keyed-gates":
+        if suite in ("keyed-gates", "scalar-branches"):
             return finish([f"CREATE TABLE `/Root/t1` ({keyed_fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
         fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, e Int64"
         if suite == "scalar-types":

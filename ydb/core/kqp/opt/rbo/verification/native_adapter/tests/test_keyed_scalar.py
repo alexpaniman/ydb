@@ -1053,8 +1053,15 @@ class KeyedScalarTests(unittest.TestCase):
                     self._check_guard(domain, optional, True, False, nullable, null_safe,
                                       copied=swap, swap=swap, inline=True)
 
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_disjunction_must_read_the_scalar_for_the_failing_key(self):
+        for domain, optional, swap in product((False, True), repeat=3):
+            with self.subTest(domain=domain, optional=optional, swap=swap):
+                self._check_guard(domain, optional, True, False, True, True,
+                                  copied=swap, swap=swap, inline=True, disjunction=True)
+
     def _check_guard(self, domain, optional, gated, output, nullable, null_safe, *, copied=False, swap=False,
-                     inline=False):
+                     inline=False, disjunction=False):
         three = Expr("literal", result_type="Int64", nullable=False, value=3)
         gate = Expr("lt", (col("z"), three))
         _, plan = pair(domain=domain, nullable=nullable, null_safe=null_safe,
@@ -1064,7 +1071,15 @@ class KeyedScalarTests(unittest.TestCase):
         if inline:
             comparison = plan.plan.node_map()["use"].predicate
             gate = Expr("lt", (col("s" if swap else "z"), three))
-            plan = change(plan, "use", predicate=Expr("and", (comparison, gate)))
+            if disjunction:
+                # Only the bypass reads z. A NULL z must fail the read
+                # proof even though the comparison has a present operand.
+                bypass = replace(gate, kind="gte")
+                comparison = replace(comparison, args=(three, comparison.args[1]))
+                predicate = Expr("or", (bypass, Expr("not", (comparison,))))
+            else:
+                predicate = Expr("and", (comparison, gate))
+            plan = change(plan, "use", predicate=predicate)
         if optional:
             probe, lookup = plan.tables
             p, z = probe.columns
