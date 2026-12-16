@@ -4,15 +4,18 @@ The estimates here only propose inputs for the existing proof checker.
 Every reported result must prove the original pair at its stated limits.
 """
 
+from collections import defaultdict
 from dataclasses import replace
 from math import isqrt
 
 from . import decimal
 from .analysis import ValidatedPlan
-from .bounds import TableRowBounds, table_rows
-from .ir import Aggregate, Filter, Join, Project, Scan
+from .bounds import KeyRowBound, TableRowBounds, rows_with_fixed_columns, table_rows
+from .group_cardinality import scan_source
+from .ir import Aggregate, Filter, Join, Project, Scan, _conjuncts
 from .restricted_proof import prove_restricted_pair, restricted_report
 from .scalar_lookup import propose_dependencies
+from .types import STRING_TYPES, integer_bounds
 
 
 def _accumulator(trait):
@@ -23,12 +26,11 @@ def _accumulator(trait):
     return None
 
 
-def _sum_inputs(snapshot):
+def _sum_inputs(snapshot, schemas):
     """Find stored amounts, and a group-size candidate even for computed amounts."""
     plan = snapshot.plan
     nodes = plan.node_map()
     tables = snapshot.table_map()
-    schemas = ValidatedPlan(snapshot).schemas
     amounts = {}
     sizes = []
     for group in plan.nodes:
@@ -80,6 +82,85 @@ def _sum_inputs(snapshot):
     return amounts, min(sizes, default=2)
 
 
+def _join_keys(plan, nodes, selected):
+    """Keep composite equalities together, before or after filter pushdown."""
+    keys = set()
+    for node in nodes.values():
+        if not isinstance(node, (Join, Filter)):
+            continue
+        pairs = []
+        if isinstance(node, Join):
+            pairs.extend((scan_source(plan, nodes, node.left, k.left),
+                          scan_source(plan, nodes, node.right, k.right)) for k in node.keys)
+        for term in _conjuncts(node.predicate):
+            if term.kind == "eq" and all(arg.kind == "column" for arg in term.args):
+                root = node.input if isinstance(node, Filter) else node.id
+                pairs.append(tuple(scan_source(plan, nodes, root, arg.column) for arg in term.args))
+        # A fact table may also join several dimensions. Adding their
+        # columns to the same key can leave the relevant fanout unbounded.
+        by_partner = defaultdict(set)
+        for left, right in pairs:
+            for source, partner in ((left, right), (right, left)):
+                if source and (source[0] in selected or (partner and partner[0] in selected)):
+                    by_partner[source[0], partner and partner[0]].add(source[1])
+        keys.update((table, tuple(sorted(fields))) for (table, _), fields in by_partner.items())
+    return sorted(keys, key=lambda key: (key[0] not in selected, -len(key[1]), key))
+
+
+def _group_ranges(plan, nodes, selected, limits, maximum):
+    """A cross product repeats each subtotal once per group on the other side."""
+    tables = plan.snapshot.table_map()
+    ranges = dict(limits.integer_ranges)
+    for join in nodes.values():
+        if not isinstance(join, Join) or join.kind != "cross":
+            continue
+        for group in (nodes[join.left], nodes[join.right]):
+            while isinstance(group, (Project, Filter)):
+                group = nodes[group.input]
+            if not isinstance(group, Aggregate) or len(group.keys) != 1:
+                continue
+            source = scan_source(plan, nodes, group.input, group.keys[0])
+            if not source or source[0] not in selected:
+                continue
+            column = tables[source[0]].column_map()[source[1]]
+            bounds = integer_bounds(column.type)
+            width = maximum - int(column.nullable)
+            if bounds is None or width <= 0:
+                continue
+            low, high = ranges.get(source, (bounds[0], bounds[1] - 1))
+            if high - low + 1 > width:
+                # Prefer IDs starting at zero, staying inside the caller's interval.
+                start = max(low, min(0, high - width + 1))
+                ranges[source] = (start, start + width - 1)
+    return replace(limits, integer_ranges=ranges)
+
+
+def _fanout_proof(plan, selected, limits, maximum, prove):
+    """Try to limit copies of each amount while retaining the original table bounds."""
+    nodes = plan.snapshot.plan.node_map()
+    grouped = _group_ranges(plan, nodes, selected, limits, maximum)
+    if grouped != limits and (proof := prove(grouped)):
+        return {"integer_ranges": proof}
+
+    tables = plan.snapshot.table_map()
+    caps = {(k.table, k.columns): k.maximum for k in limits.key_row_bounds}
+    attempts = 0
+    for key in _join_keys(plan, nodes, selected):
+        table, fields = tables[key[0]], key[1]
+        if table.derived_from or maximum >= rows_with_fixed_columns(limits, table, set(fields)):
+            continue
+        columns = table.column_map()
+        if any(columns[c].type not in STRING_TYPES and integer_bounds(columns[c].type) is None for c in fields):
+            continue
+        bounds = tuple(KeyRowBound(t, c, m) for (t, c), m in sorted({**caps, key: maximum}.items()))
+        if proof := prove(replace(limits, key_row_bounds=bounds)):
+            return {"key_rows": proof}
+        attempts += 1
+        if attempts == 4:
+            break
+    return {}
+
+
 def explain(before, after, observation, bound, timeout_ms, solver, *, boundaries=()):
     """Retry a row-budget failure with a few bounded structural checks."""
     if before.stage_graph is not None or after.stage_graph is not None:
@@ -126,7 +207,8 @@ def restricted_sums(before, bound, prove):
         return None
     label = "Decimal " + " and ".join(sorted(f.upper() for f in functions))
     limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
-    amounts, group_size = _sum_inputs(before)
+    plan = ValidatedPlan(before)
+    amounts, group_size = _sum_inputs(before, plan.schemas)
     names = sorted({table for table, _ in amounts})
     # Keep search linear in the number of source tables and independent
     # of the requested row count. Never suggest an empty input domain.
@@ -203,6 +285,8 @@ def restricted_sums(before, bound, prove):
             if capped:
                 proofs["table_rows"] = capped
                 break
+        if joined and individual < domain.default:
+            proofs.update(_fanout_proof(plan, selected, domain, individual, prove))
 
     reason = f"cannot prove order independence of {label} at the requested input bounds"
     if domain.dependencies != limits.dependencies:

@@ -1586,16 +1586,19 @@ The `--explicit-rows` check reports the original limitation directly.
 | `uniform_rows` | Use the entry's `row_bound` with `--rows`. |
 | `table_rows` | Keep `--rows` and set `--table-rows` for the named table. |
 | `decimal_abs_sums` | Keep `--rows` and pass every listed `--max-decimal-abs-sum`. |
+| `key_rows` | Limit repetitions of a join key with `--max-key-rows`. |
+| `integer_ranges` | Limit the number of groups with the listed `--integer-range` options. |
 
-For example, the first command below reports three alternatives for the
-TPC-DS Q25 filter pushdown. The second verifies the one-table cap.
+For example, the first command below reports four alternatives for the
+TPC-DS Q25 filter pushdown. The second verifies the limit on catalog
+sales per customer and item. Each table may still have 10¹⁸ rows.
 
 ```bash
 pair="$corpus/cases/tpcds-q25-r0-s0-push-filters-before-inlining"
 plans=("$pair/before.json" "$pair/after.json" --observation "$pair/observation.json")
 python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000
 python3 -m native_adapter verify "${plans[@]}" --solver "$z3" --rows 1000000000000000000 \
-  --table-rows /Root/test/ds/store_sales=10000001000
+  --max-key-rows /Root/test/ds/catalog_sales:cs_bill_customer_sk,cs_item_sk=10000001000
 ```
 
 The first command exits with code 2 because the original bound remains
@@ -1603,6 +1606,13 @@ open. For the Q54 scalar inlining and whole logical comparisons, repeat
 the reported `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq`
 along with whichever bounds you choose. This assumes one month sequence
 for each year and month. Preserve any original input restrictions too.
+
+In Q77 a cross join repeats each subtotal once per group on the other
+side. Limiting both `catalog_sales.cs_call_center_sk` and
+`catalog_returns.cr_call_center_sk` to `0..2500000248` allows up to
+2,500,000,250 groups per side including NULL. Both ranges must hold
+for this proof. Use the entry's `replay_bounds` to repeat the whole set
+of conditions.
 
 `--max-decimal-abs-sum TABLE.COLUMN=N` requires each non-NULL input in
 that base column to be finite and the sum of its absolute scaled integers

@@ -11,28 +11,10 @@ from dataclasses import replace
 from .aggregate_inputs import direct_group_columns, moment_requirements, stable_double_reduction
 from .analysis import ValidatedPlan
 from .bounds import KeyRowBound, TableRowBounds, table_rows
-from .group_cardinality import trace_group_input
-from .ir import Join, Scan, _plan_descendants, plan_node_inputs
+from .group_cardinality import scan_source
+from .ir import Join, _plan_descendants, plan_node_inputs
 from .restricted_proof import prove_restricted_pair
 from .types import STRING_TYPES, integer_bounds
-
-
-def scan_source(plan, nodes, root, column=None):
-    """Trace one alias, or follow the left input to guess the driving scan."""
-    while True:
-        node, fields = trace_group_input(nodes, root, () if column is None else (column,))
-        if column is not None:
-            if not fields:
-                return None
-            column, = fields
-        if isinstance(node, Join):
-            root = node.left if column is None or column in plan.schemas[node.left] else node.right
-            continue
-        if not isinstance(node, Scan):
-            return None
-        if column is None:
-            return node.table
-        return next(((node.table, c.source) for c in node.columns if c.output == column), None)
 
 
 def _integer_limits(limits, tables, arguments, drivers, *, distinct):

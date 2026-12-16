@@ -4852,8 +4852,11 @@ and all-fractional types and reject a changed annotation.
 
 After a logical pair exceeds the row budget, `decimal_probe.py` may
 propose smaller input domains. The estimates use the source precision,
-the accumulator precision and a two-table product. Actual joins may
-have different multiplicities. Every reported alternative requires a
+the accumulator precision and a two-table product. For an equijoin
+the search also tries limiting rows per key on either side. For a cross
+join of grouped inputs it can restrict integer grouping keys, reserving
+one group for NULL when the column is nullable. Actual joins may have
+different multiplicities. Every reported alternative requires a
 fresh structural proof of the original pair with its observation and
 all existing restrictions. A scalar lookup may suggest an additional
 functional dependency on fixed source columns. That dependency is an

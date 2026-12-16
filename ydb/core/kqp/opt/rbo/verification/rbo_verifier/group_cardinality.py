@@ -25,6 +25,24 @@ def trace_group_input(nodes, input_id, keys):
     return node, fixed
 
 
+def scan_source(plan, nodes, root, column=None):
+    """Trace one alias, or follow the left input to guess the driving scan."""
+    while True:
+        node, fields = trace_group_input(nodes, root, () if column is None else (column,))
+        if column is not None:
+            if not fields:
+                return None
+            column, = fields
+        if isinstance(node, Join):
+            root = node.left if column is None or column in plan.schemas[node.left] else node.right
+            continue
+        if not isinstance(node, Scan):
+            return None
+        if column is None:
+            return node.table
+        return next(((node.table, c.source) for c in node.columns if c.output == column), None)
+
+
 def scan_group_bound(nodes, tables, limit, bound):
     """Each surviving row needs a distinct scan occurrence, except at a global aggregate."""
     node, fixed = trace_group_input(nodes, limit.input, limit.keys)

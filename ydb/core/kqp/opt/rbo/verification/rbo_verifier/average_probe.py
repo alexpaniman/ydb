@@ -10,9 +10,9 @@ from dataclasses import dataclass, replace
 from . import smt, verify
 from .aggregate_inputs import fold_argument_deduplication
 from .analysis import ValidatedPlan
-from .average_limits import scan_source
 from .bounds import KeyRowBound, RowBound, TableRowBounds, bound_json, column_integer_range, table_rows
 from .bundle import verify_logical_aggregate_inputs
+from .group_cardinality import scan_source
 from .integral_average import group_profile, integral_average_input
 from .integral_variance import integral_deviation_input
 from .ir import (

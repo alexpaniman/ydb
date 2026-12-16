@@ -4218,6 +4218,70 @@ class LogicalCongruenceTest(unittest.TestCase):
         wrong = replace(after, plan=replace(after.plan, nodes=(changed, scan, swapped, alias, total)))
         self.assertIsNone(decimal_probe.explain(before, wrong, before, bound, 5000, "unused"))
 
+    def test_decimal_probe_rechecks_composite_join_keys_in_both_directions(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound
+
+        fact = Table("fact", (Column("amount", "Decimal(7,2)", True), Column("id", "Int64", False),
+                              Column("item", "Int64", False)), ())
+        copies = Table("copies", fact.columns[1:], ())
+        scan = Scan("f", fact.name, tuple(ScanColumn(c.name, "f." + c.name) for c in fact.columns), None, None)
+        other = Scan("c", copies.name, tuple(ScanColumn(c.name, "c." + c.name) for c in copies.columns), None, None)
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        cross = Join("j", scan.id, other.id, "cross", (), truth)
+        keys = (JoinKey("f.item", "c.item"), JoinKey("f.id", "c.id"))
+        match = Expr("and", tuple(Expr("eq", (Expr("column", column=k.left), Expr("column", column=k.right)))
+                                  for k in keys))
+        where = Filter("w", cross.id, match)
+        amount = AggregateTrait("f.amount", "sum", "s", "Decimal(35,2)", True, False, False)
+        total = Aggregate("total", where.id, (), (amount,), "undefined", False)
+        left = Snapshot((fact, copies), Plan((scan, other, cross, where, total), total.id, ("s",), ()))
+        inner = replace(cross, kind="inner", keys=keys)
+        right = replace(left, plan=replace(left.plan, nodes=(scan, other, inner, replace(total, input=inner.id))))
+        maximum = 10000001000
+        limits = TableRowBounds(10**18, {}, key_row_bounds=(KeyRowBound("copies", ("id", "item"), maximum + 1),))
+        for before, after in ((left, right), (right, left)):
+            report = decimal_probe.explain(before, after, before, limits, 5000, "unused")
+            self.assertEqual(report["status"], "UNKNOWN")
+            self.assertEqual(report["key_row_bounds"][0]["max"], maximum + 1)
+            proof = report["restricted_proofs"]["key_rows"]
+            self.assertEqual(proof["status"], "VERIFIED_BOUNDED")
+            self.assertEqual(proof["replay_bounds"], [f"--rows={limits.default}", f"--max-key-rows=copies:id,item={maximum}"])
+        # A tighter user cap cannot be replaced with a looser suggestion.
+        tight = replace(limits, key_row_bounds=tuple(KeyRowBound(t.name, ("id",), 5) for t in left.tables))
+        self.assertEqual(decimal_probe._fanout_proof(ValidatedPlan(left), {"fact"}, tight, maximum,
+                                                     lambda _: self.fail("redundant key cap")), {})
+        changed = replace(inner, keys=keys[:1])
+        wrong = replace(right, plan=replace(right.plan, nodes=(scan, other, changed, right.plan.nodes[-1])))
+        self.assertIsNone(decimal_probe.explain(left, wrong, left, limits, 5000, "unused"))
+
+    def test_decimal_probe_bounds_count_of_groups_across_projected_cross_join(self):
+        columns = (Column("key", "Int64", True), Column("amount", "Decimal(7,2)", True))
+        tables = tuple(Table(name, columns, ()) for name in ("a", "b"))
+        nodes, totals = [], []
+        for table in tables:
+            name = table.name
+            scan = Scan(name, name, tuple(ScanColumn(c.name, c.name) for c in columns), None, None)
+            subtotal = AggregateTrait("amount", "sum", "subtotal", "Decimal(35,2)", True, False, False)
+            group = Aggregate("g" + name, name, ("key",), (subtotal,), "undefined", False)
+            alias = Project("p" + name, group.id, (Projection(name, Expr("column", column="subtotal")),), False)
+            nodes.extend((scan, group, alias))
+            totals.append(replace(subtotal, input=name, output="total" + name))
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        cross = Join("j", "pa", "pb", "cross", (), truth)
+        total = Aggregate("total", cross.id, (), tuple(totals), "undefined", False)
+        left = Snapshot(tables, Plan((*nodes, cross, total), total.id, ("totala", "totalb"), ()))
+        swapped = replace(cross, left="pb", right="pa")
+        right = replace(left, plan=replace(left.plan, nodes=(*nodes, swapped, total)))
+        limits = TableRowBounds(10**18, {}, integer_ranges={("a", "key"): (10, 10**17)})
+        report = decimal_probe.explain(left, right, left, limits, 5000, "unused")
+        self.assertEqual(report["status"], "UNKNOWN")
+        proof = report["restricted_proofs"]["integer_ranges"]
+        self.assertEqual(proof["status"], "VERIFIED_BOUNDED")
+        # Each range leaves a slot for NULL and respects the caller's lower endpoint.
+        self.assertEqual(proof["replay_bounds"], [f"--rows={limits.default}",
+                                                  "--integer-range=a.key=10..10000001008",
+                                                  "--integer-range=b.key=0..10000000998"])
+
     def test_only_suggest_dependencies_for_fixed_lookup_keys(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar_lookup import propose_dependencies
 
