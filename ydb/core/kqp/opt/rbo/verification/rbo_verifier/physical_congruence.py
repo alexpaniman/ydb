@@ -727,10 +727,12 @@ def guarded_logical_bags(before, after, row_bound, checked=frozenset(), *, allow
     if proven_observation(lhs.snapshot, rhs.snapshot, before_evaluation=True, row_bound=row_bound,
                           schemas=(lhs.schemas, rhs.schemas)) is not None:
         return True
+    from .global_scalar import matching_scalar_visits
     from .subquery_congruence import correlated_bag_observation
     if rhs.snapshot.plan.subplans and not lhs.snapshot.plan.subplans:
         lhs, rhs = rhs, lhs
-    return correlated_bag_observation(lhs, rhs, row_bound) is not None
+    return (matching_scalar_visits(lhs, rhs, row_bound)
+            or correlated_bag_observation(lhs, rhs, row_bound) is not None)
 
 
 def prove_scalar_lookup_bound(before, after, row_bound):

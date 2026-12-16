@@ -10,7 +10,7 @@ from itertools import count
 
 from .analysis import _project_effects
 from .ir import (
-    Aggregate, Expr, Filter, Join, LateralApply, Limit, Project, Projection, Sort, UnionAll,
+    Aggregate, AggregateTrait, Expr, Filter, Join, LateralApply, Limit, Project, Projection, Sort, UnionAll,
     _total_probe_expression, plan_node_inputs,
 )
 from .types import BOOL, INTEGER_TYPES, STRING_TYPES
@@ -18,6 +18,17 @@ from .types import BOOL, INTEGER_TYPES, STRING_TYPES
 
 def copy_column(name, source):
     return Projection(name, Expr("column", column=source))
+
+
+def counted_minimum(fresh, source, keys, minimum):
+    """Count every lookup row, even when the value passed to MIN is NULL."""
+    unit, count = fresh("one"), fresh("count")
+    copies = tuple(copy_column(k, k) for k in (*keys, minimum.input))
+    one = Projection(unit, Expr("literal", result_type="Uint64", nullable=False, value=1))
+    marked = Project(fresh("marked"), source, (*copies, one), False)
+    cardinality = AggregateTrait(unit, "count", count, "Uint64", False, False, False)
+    group = Aggregate(fresh("scalar"), marked.id, keys, (cardinality, minimum), "undefined", False)
+    return marked, group, count
 
 
 def _keeps_partition_match(predicate, window, keys):

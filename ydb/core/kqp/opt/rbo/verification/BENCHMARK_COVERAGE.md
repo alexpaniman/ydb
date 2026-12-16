@@ -35,7 +35,7 @@ One comparison can require more than one condition.
 | Comparison | Rows per table | Integral AVG or deviation | Scalar error | Decimal SUM | Concat | Total unknown |
 |---|---:|---:|---:|---:|---:|---:|
 | Rewrite | 2 | 0 | 4 | 0 | 0 | 4 |
-| Rewrite | 10¹⁸ | 4 | 3 | 2 | 1 | 10 |
+| Rewrite | 10¹⁸ | 4 | 4 | 1 | 1 | 10 |
 | Whole logical result | 2 | 0 | 3 | 0 | 0 | 3 |
 | Whole logical result | 10¹⁸ | 4 | 2 | 2 | 1 | 9 |
 
@@ -59,11 +59,12 @@ These counts describe individual rewrites.
 The [physical endpoint check](#physical-endpoint-results)
 compares the Initial and routed Final results directly.
 
-Both Decimal SUM rewrite gaps at 10¹⁸ have [conditional proofs](native_adapter/README.md#bounding-decimal-sums-across-joins)
-that retain the row limit on every table. Q54 scalar inlining limits
-store sales per customer and requires the calendar dependency above.
-Q77 shared subtree expansion limits the ranges of the two call center
-keys. The table of unrestricted results assumes none of these conditions.
+[Q54 scalar inlining](#q54-range-comparisons) now needs just the calendar
+dependency through 10¹⁸. The whole logical result still needs a bound
+on the Decimal sum as well. The remaining Decimal SUM rewrite gap is
+Q77 shared subtree expansion. It has a [conditional proof](native_adapter/README.md#bounding-decimal-sums-across-joins)
+with limits on the ranges of the two call center keys. The table of
+unrestricted results assumes none of these conditions.
 
 The [filtered product proof](TRUSTED_CORE.md#filtered-products-feeding-logical-aggregates)
 closes filter pushdown in TPC-DS Q7, Q13, Q17, Q22, Q25, Q26, Q27,
@@ -3259,9 +3260,11 @@ again. We audited 110 comparisons at both two and 10¹⁸ rows. These include
 the 100 cases below, three later adjacent events, four frozen TPC-DS stages
 and three whole logical plans. They overlap the totals above. All 220
 unrestricted checks stayed `UNKNOWN`. Of these, 218 returned a
-`restricted_proofs.scalar_lookups` proof. At 10¹⁸ rows Q54 scalar inlining
-and the whole Q54 plan each needed a calendar dependency together with one
-of three [Decimal restrictions](#earlier-stage-measurements).
+`restricted_proofs.scalar_lookups` proof. At the time of this audit,
+Q54 scalar inlining and the whole Q54 plan each needed a calendar
+dependency together with one of three [Decimal restrictions](#earlier-stage-measurements)
+at 10¹⁸ rows. [Matching visits](#q54-range-comparisons) has since
+removed the Decimal restriction for scalar inlining.
 All 224 alternatives verified when replayed with the standalone command.
 
 For each of the 218 lookup proofs we changed a one-row limit to two,
@@ -3950,7 +3953,7 @@ absolute amounts in the input columns.
 | Q54 scalar inlining and whole logical plan, with the calendar dependency below | 100,000,005,000,000 | `store_sales` ≤ 10,000,001,000 |
 | Q77 shared subtree expansion, logical rewrites I, filter pushdown and whole logical plan | 50,000,002,500,000 | `catalog_sales` ≤ 2,500,000,250 |
 
-Q54 scalar inlining and its whole logical result require
+In this run Q54 scalar inlining and its whole logical result required
 `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq` for all
 three alternatives. Replaying all 27 alternatives with explicit flags
 reproduced the proof methods and original plan hashes. The separately
@@ -4138,7 +4141,7 @@ under `restricted_proofs` give sufficient options for each capture.
 | TPC-DS Q22 | 1 | `--table-rows /Root/test/ds/inventory=274877906945` <br> `--integer-range /Root/test/ds/inventory.inv_quantity_on_hand=-32768..32768` |
 | TPC-DS Q27 | 1 | `--table-rows /Root/test/ds/store_sales=274877906945` <br> `--integer-range /Root/test/ds/store_sales.ss_quantity=-32768..32768` |
 | TPC-DS Q35 | 1 | `--table-rows /Root/test/ds/customer=274877906945` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_college_count=-32768..32768` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_count=-32768..32768` <br> `--integer-range /Root/test/ds/customer_demographics.cd_dep_employed_count=-32768..32768` |
-| TPC-DS Q54 | 1 | `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq` <br> `--max-key-rows /Root/test/ds/store_sales:ss_customer_sk=10000001000` |
+| TPC-DS Q54 | 1 | `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq` <br> For the whole logical result also add `--max-key-rows /Root/test/ds/store_sales:ss_customer_sk=10000001000` |
 | TPC-DS Q77 | 1 | `--integer-range /Root/test/ds/catalog_sales.cs_call_center_sk=0..2500000248` <br> `--integer-range /Root/test/ds/catalog_returns.cr_call_center_sk=0..2500000248` |
 | TPC-DS Q84 | 1 | `--max-text-bytes /Root/test/ds/customer.c_first_name=2147483646` |
 
@@ -5173,6 +5176,32 @@ two-row time changed from 0.97 to 0.92 seconds for Q6 and from 1.93 to
 
 #### Q54 range comparisons
 
+For scalar inlining, the [visit proof](TRUSTED_CORE.md#matching-visits-after-scalar-inlining)
+matches both global lookups at the same filter. It retains the full
+stream of customer keys and sales amounts reaching SUM. The
+[calendar dependency alone](native_adapter/README.md#bounding-decimal-sums-across-joins)
+proved the rewrite in both directions at 2, 3, 10, 10⁶ and 10¹⁸ rows.
+On unrestricted data the two date rows in the example trigger both
+counts with an empty probe. The report stays `UNKNOWN`. Checking the
+counts at their consumer gives a conditional proof through 10¹⁸.
+
+Z3 compared all 16 candidate input positions at two rows per table
+under the count guards, with and without key compaction. Presence,
+customer and amount agreed at each live position. In both runs the solver
+could produce multiple live positions and found a difference after
+changing the inclusive lower bound to a strict one. The structural
+proof declined 124 one-sided changes across both directions, including
+swapped bounds, changed amount, missing guards and COUNT of a nullable
+field.
+
+Against `42421df41a1`, five of 15,188 logical reports changed. The new
+10¹⁸ report includes both guard sites and the two conditional proofs.
+Four smaller bounds reuse the large consumer timing proof. All 386
+physical captures matched at three bounds. All 2,293 verifier tests
+and 61 inspector tests passed. At 10¹⁸ with `--search-scalar-witness`
+the mean CPU time for this rewrite fell from 4.42 to 3.84 seconds over
+four alternating pairs of standalone runs on one CPU.
+
 Q54 logical rewrites I proves at all five bounds, including 10¹⁸ rows
 per table. The two range bounds select distinct
 month numbers from the same dates after adding 1 and 3 respectively.
@@ -5343,14 +5372,13 @@ All four use `logical_guarded_congruence`. The same restricted result
 holds for the three affected whole logical result slots. These checks
 leave the overall verdicts at `UNKNOWN`.
 The open question is which plans must evaluate a scalar when its lookup
-returns multiple rows. Q17 has a separate numerical obligation.
+returns multiple rows.
 
 | TPC-DS query | Open stages at two rows |
 |---|---|
 | Q6 | Inline scalar subplans |
 | Q14, second result | Inline scalar subplans, Logical rewrites I |
 | Q54 | Inline scalar subplans |
-| Q17 | Push filters before inlining |
 
 In `9446e912208`, Q6 scalar inlining and its whole logical result have
 a structural proof on the admitted domain through 10¹⁸ rows per table.
@@ -5358,12 +5386,11 @@ The count guard lets the verifier represent the calendar lookup by
 a global MIN. The price average uses the distinct outer category keys,
 including NULL, before either scalar comparison filters the rows.
 
-The verifier now reports a `guard_example` for all four stages at three,
-ten and one million rows. At 10¹⁸ it reports examples for the Q6 and
-Q14 stages and both corresponding whole logical results. Q54 still
-lacks a sufficient range bound for a Decimal sum at 10¹⁸. A separate
-replay fixed the original input rows in the evaluator with structural
-proofs disabled. All 17 examples reached a scalar guard. Ten checks
+The verifier now reports a `guard_example` for all four stages through
+10¹⁸ rows. At that bound it also reports examples for the Q6 and Q14
+whole logical results. The whole Q54 result still needs a Decimal sum
+bound. An earlier replay fixed the original input rows in the evaluator
+with structural proofs disabled. All 17 examples reached a scalar guard. Ten checks
 that previously exceeded construction limits now report this condition.
 The unrestricted proof and counterexample counts stayed the same.
 
@@ -5449,11 +5476,9 @@ and delayed checks with scalar subplans at their uses. All 22 replays
 confirmed both outcomes. These results leave the engine's choice of
 timing open. The ordinary counterexample count stays at three.
 
-The Q6 and Q14 proofs in the table hold through 10¹⁸. Q54 proves at
-one million. At 10¹⁸ its Decimal sum needs more information. Either
-`--table-rows /Root/test/ds/store=10000001000` or
-`--max-decimal-abs-sum /Root/test/ds/store_sales.ss_ext_sales_price=100000000000000000`
-suffices under consumer timing.
+The three conditional proofs in the table now hold through 10¹⁸.
+[Q54 scalar inlining](#q54-range-comparisons) preserves the input to
+the Decimal sum under consumer timing.
 
 At two rows, direct SMT confirmed the Q6 and Q14 proofs with structural
 shortcuts disabled. Direct Q54 comparison exceeded 130 seconds. Checking
@@ -5537,12 +5562,10 @@ cases this covered all four choices on both inputs in both directions.
 For each single input it covered all-early and all-delayed checks in
 both directions.
 
-At two rows, the verifier also proved equivalence under the other
-timing for all three single-input cases. Q6 scalar inlining proved
-with consumer checks and Q14 logical rewrites I proved with producer
-checks through 10¹⁸ rows. Q54 scalar inlining proved with consumer
-checks at 2, 3, 10 and 10⁶ rows. At 10¹⁸ the decimal sum bounds
-no longer suffice for that proof.
+The verifier also proved equivalence under the other timing for all
+three single-input cases through 10¹⁸ rows. Q6 and Q54 scalar inlining
+proved with consumer checks and Q14 logical rewrites I proved with
+producer checks.
 
 Of 96 generated scalar comparisons left open at two rows, 43 had
 paired conflicts and 53 had a producer conflict with a conditional

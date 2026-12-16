@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from .analysis import ValidatedPlan
 from .dependent_domain import _domain_keys, proves_domain_elimination
 from .ir import (
-    Aggregate, AggregateTrait, Expr, Filter, Join, Limit, OuterBind, Project, Projection, ScalarSubplan, Scan, Sort,
+    Aggregate, AggregateTrait, Expr, Filter, Join, Limit, OuterBind, Project, ScalarSubplan, Scan, Sort,
     SnapshotError, _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
@@ -23,7 +23,7 @@ from .logical_scalar import (
     read_conditions, result_source, returned_page, unordered_inputs,
 )
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
-from .subquery_rules import bag_consumer, copy_column, fresh_names, subquery_form
+from .subquery_rules import bag_consumer, copy_column, counted_minimum, fresh_names, subquery_form
 from .types import is_exact_group_type, key_matches_itself
 
 
@@ -250,13 +250,8 @@ def _correlated(validated, sub, bound, other):
         nodes[restricted.id] = restricted
         params = replace(params, input=restricted.id)
         consumer = replace(consumer, input=restricted.id, predicate=remaining)
-    unit, count = fresh("one"), fresh("count")
-    copies = tuple(copy_column(k, k) for k in (*domain.keys, sub.output.column))
-    one = Projection(unit, Expr("literal", result_type="Uint64", nullable=False, value=1))
-    marked = Project(fresh("marked"), apply.id, (*copies, one), False)
-    cardinality = AggregateTrait(unit, "count", count, "Uint64", False, False, False)
     minimum = AggregateTrait(sub.output.column, "min", sub.binding, sub.output.type, sub.output.nullable, False, False)
-    group = Aggregate(fresh("scalar"), marked.id, domain.keys, (cardinality, minimum), "undefined", False)
+    marked, group, count = counted_minimum(fresh, apply.id, domain.keys, minimum)
     join = Join(fresh("attach"), consumer.input, group.id, "left", match, _TRUE)
     steps = (params, domain, apply, marked, group, join, replace(consumer, input=join.id))
     nodes.update((n.id, n) for n in steps)
