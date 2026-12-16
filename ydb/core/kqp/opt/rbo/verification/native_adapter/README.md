@@ -1230,6 +1230,13 @@ lookup fails. A correlated scalar needs a probe of a failing group.
 The [Boolean examples](../BENCHMARK_COVERAGE.md#boolean-scalar-filters)
 include cases where every failing group can be skipped.
 
+For [integer filters](../BENCHMARK_COVERAGE.md#integer-scalar-filters)
+the verifier can also test several legal values on the same probe.
+For example, `WHERE 2 * scalar = 6` gives different decisions at 0 and
+3. This establishes that the probe must read the scalar. If none of
+the tested values changes the decision, the verifier still needs a
+separate reason to conclude that the read is required.
+
 For a comparison moved from a filter into a keyless inner join,
 `logical_checked_filter_congruence` can prove that a single global
 COUNT/MIN result preserves the probe visits. For a range it also checks

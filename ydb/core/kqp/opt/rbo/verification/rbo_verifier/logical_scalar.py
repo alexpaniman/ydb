@@ -19,9 +19,11 @@ from .ir import (
     ScalarSubplan, Scan, Snapshot, Sort, SortOrder, _conjuncts, _total_probe_expression, expression_columns,
     plan_node_inputs,
 )
-from .relation import Evaluator, MismatchBranch, Relation, RelationFamily, slice_can_avoid, successful_family_reachable
-from .scalar import Value
-from .types import family
+from .relation import (
+    Evaluator, MismatchBranch, Relation, RelationFamily, combine_families, slice_can_avoid, successful_family_reachable,
+)
+from .scalar_decision import ReadConditions, ScalarDecision
+from .types import INTEGER_TYPES, family
 
 if TYPE_CHECKING:
     from .global_scalar import GlobalUse
@@ -287,7 +289,7 @@ _COMPARISONS = {"eq", "lt", "lte", "gt", "gte"}
 
 
 def comparison_input(nodes, test: Filter):
-    """Trace all filter operands for demand, including simultaneous aliases."""
+    """Trace simultaneous aliases and at most one layer of integer computations."""
     def substitute(term, copies):
         if term.kind == "column":
             return copies[term.column]
@@ -296,13 +298,30 @@ def comparison_input(nodes, test: Filter):
         return replace(term, args=tuple(substitute(a, copies) for a in term.args))
 
     node, predicate = nodes[test.input], test.predicate
-    while _plain_projection(node):
+    computed = False
+    while isinstance(node, Project) and not node.logical_window:
+        if not _plain_projection(node):
+            # Substitution through repeated computed aliases can grow
+            # exponentially. Limit the extra work to one operation per use.
+            if computed or any(not _filter_operand(c) for c in node.columns):
+                break
+            computed = True
         aliases = {c.output: c.expression for c in node.columns}
         if not _total_probe_expression(predicate) or not expression_columns(predicate) <= aliases.keys():
             break
         predicate = substitute(predicate, aliases)
         node = nodes[node.input]
     return node, predicate
+
+
+def _filter_operand(column: Projection) -> bool:
+    if _plain_value(column):
+        return True
+    expr = column.expression
+    return (not column.error_on_null and not column.require_total and column.require_at_most_one is None
+            and expr.kind in {"add", "sub", "mul", "div", "rem", "cast_integral", "wrap_integral", "widen_integral"}
+            and expr.result_type in INTEGER_TYPES
+            and all(a.kind in {"column", "literal", "parameter"} for a in expr.args))
 
 
 def _other_operand(predicate: Expr, value: str) -> Expr | None:
@@ -366,26 +385,6 @@ def _choice_gate(term: Expr, index: int) -> tuple[Expr, ...] | None:
     return _gate(condition, index == 1)
 
 
-@dataclass(frozen=True)
-class BooleanDecision:
-    """A second way to force a read when the path alone is insufficient."""
-    predicate: Expr
-    name: str
-    gates: tuple[Expr, ...] | None
-
-    def changes(self, row, scalar):
-        # A filter can distinguish TRUE from NULL, but rejects both FALSE
-        # and NULL. Keep every enclosing NOT and change all aliases together.
-        def accepted(bit):
-            probe = {**row.values, self.name: Value("Bool", smt.FALSE, bit)}
-            return scalar.is_true(scalar.evaluate(self.predicate, probe))
-
-        return smt.not_(smt.eq(accepted(smt.TRUE), accepted(smt.FALSE)))
-
-
-ReadConditions = tuple[Expr, ...] | BooleanDecision
-
-
 def read_conditions(predicate: Expr, field: Column, probe_columns: Mapping[str, Column]) -> ReadConditions | None:
     """Sufficient conditions on one probe for a checked filter input.
 
@@ -401,8 +400,17 @@ def read_conditions(predicate: Expr, field: Column, probe_columns: Mapping[str, 
     if path is None:
         return None
     gates = _path_conditions(path, field, probe_columns)
+    if gates is None and any(term.kind in {"if", "if_present"} and _choice_gate(term, port) is None
+                             for term, port in path):
+        # Leave dead branches and unrecognized lambda handlers at the producer.
+        return None
     if field.type == "Bool" and gates != ():
-        return BooleanDecision(predicate, field.name, gates)
+        return ScalarDecision(predicate, field, gates, tuple(path))
+    # Preserve the inexpensive checks for a simple integer comparison.
+    # A conditional can also distinguish TRUE from a missing result.
+    if field.type in INTEGER_TYPES and path and gates != () and (
+            gates is None or any(term.kind == "if" and port == 0 for term, port in path)):
+        return ScalarDecision(predicate, field, gates, tuple(path))
     return gates
 
 
@@ -452,12 +460,54 @@ def _path_conditions(path, field, probe_columns):
 
 def _requires_read(row, scalar, conditions):
     changed = smt.FALSE
-    if isinstance(conditions, BooleanDecision):
+    if isinstance(conditions, ScalarDecision):
         changed = conditions.changes(row, scalar)
         conditions = conditions.gates
     forced = smt.FALSE if conditions is None else smt.and_(
         *(scalar.is_true(scalar.evaluate(term, row.values)) for term in conditions))
     return smt.and_(row.present, smt.or_(changed, forced))
+
+
+def filtered_lookup(snapshot, checked, field):
+    """Find a private checked group filtered before a keyed inner join.
+
+    Only the probe is visible. A strict comparison on the checked field
+    rejects a NULL-padded row, so for bags we may equivalently attach
+    every count by left join before testing this same predicate.
+    """
+    plan = snapshot.plan
+    if snapshot.stage_graph or snapshot.semantic_mode or plan.subplans or not snapshot.unordered_result:
+        return None
+    nodes = plan.node_map()
+    join = nodes[plan.root]
+    visible = set(plan.output)
+    while _plain_projection(join):
+        visible = _visible_inputs(join, visible)
+        join = nodes[join.input]
+    if (not isinstance(join, Join) or join.kind != "inner" or not join.keys
+            or join.predicate != Expr("literal", result_type="Bool", nullable=False, value=True)):
+        return None
+    test = nodes[join.right]
+    if not isinstance(test, Filter) or test.input != checked.id:
+        return None
+    if any(n.id not in {join.id, test.id} and {test.id, checked.id}.intersection(plan_node_inputs(n))
+           for n in plan.nodes):
+        return None
+    if join.left in {test.id, checked.id} or visible.intersection(c.output for c in checked.columns):
+        return None
+    group = nodes[checked.input]
+    if not isinstance(group, Aggregate) or not group.keys:
+        return None
+    keys = {c.output for c in checked.columns if c.expression.kind == "column" and c.expression.column in group.keys}
+    if any(k.right not in keys for k in join.keys):
+        return None
+    predicate = test.predicate
+    if not _total_probe_expression(predicate) or expression_columns(predicate) != {field}:
+        return None
+    if not any(t.kind in _COMPARISONS and not t.null_safe and Expr("column", column=field) in t.args
+               for t in _conjuncts(predicate)):
+        return None
+    return join, test
 
 
 def matched_failure(relation: Relation, count: str, scalar, conditions: ReadConditions = ()):
@@ -514,6 +564,21 @@ def _can_avoid_failure(evaluator, checked, side, complete_output, page, global_p
         return successful_family_reachable(
             evaluator.node(join.id), evaluator.scalar.script, f"{side}:returned_page:{join.id}",
             lambda relation: slice_can_avoid(relation, order, page.skip, page.count, fails))
+    if lookup := filtered_lookup(evaluator.snapshot, checked, value):
+        # Evaluate the original plan for its output. For demand only,
+        # match probes with the producer *before* its filter. The MIN
+        # of two rows could otherwise erase the failing match itself.
+        join, test = lookup
+        conditions = read_conditions(test.predicate, evaluator.schemas[checked.id][value], {})
+        if conditions is None:
+            return None
+        matches = combine_families(
+            (evaluator.node(join.left), evaluator.node(checked.id)),
+            lambda pair: evaluator._join(replace(join, right=checked.id), *pair, encoding="baseline"),
+        )
+        return successful_family_reachable(
+            matches, evaluator.scalar.script, f"{side}:unfiltered_matches:{join.id}",
+            lambda relation: smt.not_(matched_failure(relation, count, evaluator.scalar, conditions)))
     current, visible, _ = result_source(nodes, evaluator.snapshot.plan, through_computed=True)
     if isinstance(current, (Sort, Limit)):
         current = blocking_filter(evaluator.snapshot)
