@@ -1,13 +1,15 @@
 """Exhaustive small-domain check for direct scalar comparisons.
 
 Run with RBO_Z3 set via python3 -m native_adapter.tests.check_global_scalar.
+Add --pages for comparisons below a sort and returned scalars with OFFSET.
 The expected outcomes below use only Python integers, bags and comparisons.
 """
 
+import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
-from itertools import combinations_with_replacement, product
+from itertools import chain, combinations_with_replacement, product
 import operator
 
 from rbo_verifier.bounds import TableRowBounds
@@ -29,7 +31,7 @@ class Case:
     scalar_on_left: bool
     join_predicate: bool
     change: str
-    order: str
+    order: str | int  # An integer is the offset of a single-row page.
 
     def outcomes(self, lookup, outer):
         if self.probe == "constant":
@@ -39,12 +41,27 @@ class Case:
         elif self.probe == "filtered":
             outer = tuple(x for x in lookup if x > 0)
 
+        if self.comparison == "return":
+            page = sorted(outer)[self.order:self.order + 1]
+
+            def result(values, read):
+                if len(values) > 1 and read:
+                    return "error"
+                return tuple((x, values[0] if values else None) for x in page)
+
+            # The raw scalar is invoked by each row before sorting.
+            # The checked projection can fail early or at a returned copy.
+            checked = tuple(set(lookup)) if self.change == "dedup" else lookup
+            return result(lookup, bool(outer)), {result(checked, True), result(checked, bool(page))}
+
         def evaluate(values, compare, eager):
             if len(values) > 1 and (outer or eager):
                 return "error"
             if not values:
                 return ()
             rows = sorted(x for x in outer if (compare(values[0], x) if self.reverse_args else compare(x, values[0])))
+            if isinstance(self.order, int):
+                return tuple(rows[self.order:self.order + 1])
             # Sorted tuples also give a canonical representation of a bag.
             return tuple(rows[:1] if self.order == "first" else rows)
 
@@ -67,6 +84,8 @@ class Case:
         return status
 
     def ordered(self, snapshot):
+        if isinstance(self.order, int):
+            return GlobalScalarTests.page(snapshot, self.order)
         if self.order == "bag":
             return snapshot
         cap = Expr("literal", result_type="Uint64", nullable=False, value=1) if self.order == "first" else None
@@ -75,7 +94,7 @@ class Case:
         return replace(snapshot, unordered_result=False, plan=replace(plan, nodes=(*plan.nodes, sort), root=sort.id))
 
     def plans(self):
-        raw, checked = pair()
+        raw, checked = GlobalScalarTests.returned_pair() if self.comparison == "return" else pair()
         if self.probe == "constant":
             raw, checked = map(GlobalScalarTests.singleton, (raw, checked))
         elif self.probe in ("same", "filtered"):
@@ -83,13 +102,15 @@ class Case:
             gate = positive if self.probe == "filtered" else None
             raw, checked = (GlobalScalarTests.same_table(s, gate) for s in (raw, checked))
 
+        if self.change == "dedup":
+            checked = GlobalScalarTests.dedup(checked)
+        if self.comparison == "return":
+            return self.ordered(raw), self.ordered(checked)
         *prefix, test = raw.plan.nodes
         args = test.predicate.args
         predicate = replace(test.predicate, kind=self.comparison, args=args[::-1] if self.reverse_args else args)
         raw = replace(raw, plan=replace(raw.plan, nodes=(*prefix, replace(test, predicate=predicate))))
-        if self.change == "dedup":
-            checked = GlobalScalarTests.dedup(checked)
-        elif self.change == "predicate":
+        if self.change == "predicate":
             predicate = replace(predicate, kind="gt" if predicate.kind == "eq" else "eq")
         *prefix, cross, test = checked.plan.nodes
         if self.scalar_on_left:
@@ -120,13 +141,20 @@ def check(case):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pages", action="store_true")
+    args = parser.parse_args()
     if not SOLVER:
         raise SystemExit("Set RBO_Z3 to the solver executable.")
     choices = (False, True)
-    cases = (Case(*args) for args in product(
-        ("constant", "same", "filtered", "independent"), OPERATORS, choices, choices, choices,
-        ("original", "dedup", "predicate"), ("bag", "sort", "first"),
+    probes = ("constant", "same", "filtered", "independent")
+    orders = (1, 2) if args.pages else ("bag", "sort", "first")
+    cases = (Case(*fields) for fields in product(
+        probes, OPERATORS, choices, choices, choices, ("original", "dedup", "predicate"), orders,
     ))
+    if args.pages:
+        cases = chain(cases, (Case(probe, "return", False, False, False, change, offset)
+                              for probe, change, offset in product(probes, ("original", "dedup"), range(3))))
     with ProcessPoolExecutor(12) as pool:
         results = Counter(pool.map(check, cases))
     print(f"{len(BAGS)**2} databases per comparison, {results.total()} pairs, {dict(results)}")

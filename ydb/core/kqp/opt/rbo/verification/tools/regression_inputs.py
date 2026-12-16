@@ -470,6 +470,11 @@ def grouping_examples():
                f"FROM `/Root/GroupingKeys` GROUP BY {group};")
 
 
+def global_scalar_schema():
+    return [f"CREATE TABLE `/Root/{table}` (id Int64 NOT NULL, x Int64, PRIMARY KEY (id)) "
+            "PARTITION BY HASH(id) WITH (STORE=COLUMN);" for table in ("lhs", "rhs")]
+
+
 def global_scalar_examples():
     """Vary the source of the probe, the lookup's nullability and the observed prefix."""
     for field in ("id", "x"):
@@ -709,6 +714,32 @@ class ScalarCase:
     null_safe_key: str | None = None
 
 
+def global_page_cases():
+    """Whether two lookup rows force a read of one shared scalar."""
+    for field in ("id", "x", "DISTINCT x"):
+        for probe in ("self", "other", "positive", "hide", "comparison", "nullable", "guarded"):
+            table = "lhs" if probe == "other" else "rhs"
+            lookup = " WHERE id > 0l" if probe == "positive" else ""
+            scalar = f"(SELECT {field} FROM `/Root/rhs`{lookup})"
+            select = f"id AS k, {scalar} AS v"
+            condition = " WHERE id != 3l" if probe == "hide" else ""
+            if probe in ("comparison", "nullable", "guarded"):
+                select = "id AS k"
+                operand = "x" if probe == "nullable" else "id"
+                condition = f" WHERE {operand} > {scalar}"
+                if probe == "guarded":
+                    condition += " AND x IS NOT NULL"
+            for skip in range(3):
+                # Two distinct x values cannot both be NULL. A full sort
+                # needs every filter result, even if the offset skips them all.
+                required = {
+                    "self": skip < 2, "other": False, "positive": skip < 2, "hide": skip == 0,
+                    "comparison": True, "nullable": field == "DISTINCT x", "guarded": field == "DISTINCT x",
+                }[probe]
+                yield ScalarCase(f"PRAGMA YqlSelect = 'force';\nSELECT {select} FROM `/Root/{table}`"
+                                 f"{condition} ORDER BY k LIMIT 1 OFFSET {skip};", required)
+
+
 def nullable_scalar_cases():
     """Vary whether a nonempty scalar invocation requires a present operand."""
     for predicate, required in (
@@ -764,6 +795,7 @@ def scalar_type_cases():
 
 
 SCALAR_SUITES = {
+    "global-pages": ("GeneratedPage", global_page_cases),
     "nullable-scalars": ("GeneratedNullable", nullable_scalar_cases),
     "scalar-predicates": ("GeneratedPredicate", scalar_predicate_cases),
     "scalar-types": ("GeneratedType", scalar_type_cases),
@@ -1009,6 +1041,8 @@ def prepare(directory, suite="subqueries"):
     if suite in SCALAR_SUITES:
         family, cases = SCALAR_SUITES[suite]
         add(family, None, (case.sql for case in cases()))
+        if suite == "global-pages":
+            return finish(global_scalar_schema())
         fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, e Int64"
         if suite == "scalar-types":
             for name, dtype in SCALAR_FIELDS.items():
@@ -1030,8 +1064,7 @@ def prepare(directory, suite="subqueries"):
             add("GeneratedJoined", None, joined_scalar_examples())
         else:
             add("GeneratedFiltered", None, filtered_scalar_examples(distinct=suite == "distinct-scalars"))
-        return finish([f"CREATE TABLE `/Root/{table}` (id Int64 NOT NULL, x Int64, PRIMARY KEY (id)) "
-                       "PARTITION BY HASH(id) WITH (STORE=COLUMN);" for table in ("lhs", "rhs")])
+        return finish(global_scalar_schema())
 
     if suite == "json-reads":
         path = RBO / "reads/kqp_rbo_yql_reads_ut.cpp"

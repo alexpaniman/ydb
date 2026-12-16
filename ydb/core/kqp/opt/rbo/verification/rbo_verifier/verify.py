@@ -906,6 +906,7 @@ def _evaluate_boundary(
     model_scalar_demand: bool = False,
     complete_output: bool = True,
     page_source: Snapshot | None = None,
+    global_page_source: Snapshot | None = None,
 ) -> RelationFamily:
     if model_scalar_demand and node_observer is None and snapshot.stage_graph is None:
         validated = logical_scalar.unordered_inputs(validated)
@@ -926,10 +927,13 @@ def _evaluate_boundary(
         )
         result = evaluator.root()
         if totality is not None:
+            from .global_scalar import offset_use
             page = logical_scalar.returned_page(page_source) if page_source is not None else None
-            if model_scalar_demand or page is not None:
+            global_page = offset_use(global_page_source) if global_page_source is not None else None
+            if model_scalar_demand or page is not None or global_page is not None:
                 return logical_scalar.demanded_error(
-                    evaluator, result, exclusions, side, complete_output=complete_output, page=page)
+                    evaluator, result, exclusions, side, complete_output=complete_output, page=page,
+                    global_page=global_page)
         return result
     return StageEvaluator(
         snapshot, database, scalar, router,
@@ -1070,13 +1074,16 @@ def _build_problem(
         router = Router(script)
         soundness_exclusions: list[MismatchBranch] = []
         model_demand = separate_stage_choices and before.stage_graph is None and after.stage_graph is None
-        # A returned page can force a read even when the slice does not
+        # A keyed page can force a read even when the slice does not
         # drain its input. Count rows only on the unreduced database:
         # deleting a safe row could force a failure onto the page.
         check_pages = model_demand and solver_row_bound is None
         # A positive TopSort still reads every filter input. Its output can
         # omit a failing projected scalar, even after stripping the terminal.
         complete_output = terminals is None or all(not t.start and t.limit is None for t in terminals)
+        # A global lookup has one shared error. Deleting probe rows cannot
+        # make an empty page nonempty, even in a reduced guard check.
+        check_global_page = model_demand and not complete_output
         if model_demand and not complete_output:
             # Stripping a zero Take can expose a comparison that never has
             # to execute. Only a blocking sort with positive caps is safe.
@@ -1090,6 +1097,7 @@ def _build_problem(
             model_scalar_demand=model_demand,
             complete_output=complete_output,
             page_source=originals[0] if check_pages else None,
+            global_page_source=originals[0] if check_global_page else None,
         )
         if separate_stage_choices and observed_order is None:
             observed_order = before_family.sequence
@@ -1100,6 +1108,7 @@ def _build_problem(
             model_scalar_demand=model_demand,
             complete_output=complete_output,
             page_source=originals[1] if check_pages else None,
+            global_page_source=originals[1] if check_global_page else None,
         )
         if boundary_observer is not None:
             boundary_observer("before", before_family)

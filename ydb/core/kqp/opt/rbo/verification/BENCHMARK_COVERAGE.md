@@ -1003,10 +1003,40 @@ row, a NULL key or a Decimal NaN must recover the value 7. Ordinary
 equality instead loses the match and returns NULL. All 24 directed
 checks produce result differences without cardinality errors.
 
+### Global scalars on a sorted page
+
+The `global-pages` suite compares Initial with Inline scalar subplans
+on 63 SQL queries. Each uses LIMIT 1 with an offset of zero, one or
+two. The lookup selects a required key, a nullable value or the
+distinct nullable values. At `e9b8ab18b32` the standalone verifier
+reported 45 unknowns and 18 unsupported comparisons at 10¹⁸ rows.
+
+| How the query uses the scalar | Proved at both 2 and 10¹⁸ rows | Unknown at both bounds |
+|---|---:|---:|
+| Return it on the lookup table, with or without a filter inside the lookup | 12 | 6 |
+| Return it after the probe skips one primary key | 3 | 6 |
+| Return it on an independent table | 0 | 9 |
+| Compare it to a required key before sorting | 9 | 0 |
+| Compare it to a nullable field or guard the comparison with IS NOT NULL | 6 | 12 |
+
+Both directions agreed with explicit row SMT at two rows. All 33
+open cases include an input on which the checked value may go unread.
+The [replay](native_adapter/tests/check_nullable_scalars.py) also deletes
+the input of COUNT/MIN. With two fixed lookup rows, all 60 directed
+mutations of proved cases exposed the missing error on the correct side.
+The remaining 66 stayed inconclusive on inputs that can hide the error.
+
+Run `python3 -m native_adapter.tests.check_global_scalar --pages`
+with `RBO_Z3` set for a separate finite check. A Python model enumerates
+100 databases for each of 984 comparisons. It checks full evaluation
+of predicates before sorting and early or delayed evaluation of a
+returned scalar. Ordinary and explicit row verification agreed with
+323 proofs, 372 counterexamples and 289 inconclusive results.
+
 ### Replaying the scalar suites
 
 From the repository root with `RBO_Z3` set, choose `nullable-scalars`,
-`scalar-predicates` or `scalar-types`.
+`scalar-predicates`, `scalar-types` or `global-pages`.
 
 ```bash
 v=ydb/core/kqp/opt/rbo/verification

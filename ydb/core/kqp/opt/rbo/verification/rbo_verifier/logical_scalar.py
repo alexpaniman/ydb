@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 from . import smt
 from .analysis import ValidatedPlan
@@ -19,6 +20,9 @@ from .ir import (
 )
 from .relation import Evaluator, MismatchBranch, Relation, RelationFamily, slice_can_avoid, successful_family_reachable
 from .types import family
+
+if TYPE_CHECKING:
+    from .global_scalar import GlobalUse
 
 
 def _bag_input(node: PlanNode) -> str | None:
@@ -336,7 +340,7 @@ def matched_failure(relation: Relation, count: str, *, nonnull_probe: str | None
     ) for row in relation.rows))
 
 
-def _can_avoid_failure(evaluator, checked, side, complete_output, page):
+def _can_avoid_failure(evaluator, checked, side, complete_output, page, global_page):
     """Return a successful escape condition, or None without a demand proof."""
     from .global_scalar import global_use
     from .physical_congruence import _counted_scalar
@@ -346,11 +350,16 @@ def _can_avoid_failure(evaluator, checked, side, complete_output, page):
     if len(values) != 1 or not _counted_scalar(nodes, checked, values[0], evaluator.schemas, allow_group_keys=True):
         return None
     if page is None and not nodes[checked.input].keys:
-        use = global_use(evaluator.snapshot, evaluator.schemas)
+        use = global_page or global_use(evaluator.snapshot, evaluator.schemas)
         if use is not None and use.guard == checked.id:
             probe = use.probe.plan.root
 
             def no_read(relation):
+                if use.skip:
+                    # Every returned probe carries this same checked value.
+                    # Tie order cannot change whether the page is empty.
+                    size = smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in relation.rows))
+                    return smt.not_(smt.lt(smt.int_value(use.skip), size))
                 return smt.not_(smt.or_(*(smt.and_(
                     row.present,
                     smt.not_(row.values[use.nullable_operand].is_null) if use.nullable_operand is not None else smt.TRUE,
@@ -420,6 +429,7 @@ def demanded_error(
     *,
     complete_output: bool,
     page: ReturnedPage | None = None,
+    global_page: GlobalUse | None = None,
 ) -> RelationFamily:
     """Turn a matched checked lookup into a query error, irrespective of timing.
 
@@ -431,14 +441,15 @@ def demanded_error(
     if len(relevant) != 1 or evaluator.snapshot.plan.subplans:
         return result
     index, guard = relevant[0]
-    safe = _can_avoid_failure(evaluator, evaluator.nodes[guard.logical_guard_node], side, complete_output, page)
+    safe = _can_avoid_failure(evaluator, evaluator.nodes[guard.logical_guard_node], side,
+                              complete_output, page, global_page)
     if safe is None:
         return result
     demanded = smt.and_(guard.predicate, smt.not_(safe))
     # Do not let a conditional congruence assume a total producer from
     # discharging just the unused-key exclusion.
-    # A page may hide even a matched group. Neither the raw producer
-    # premise nor the full-probe reduction applies to this exclusion.
+    # A keyed page may hide even a matched group. It has no reduction.
+    # A global page can miss the shared value only if it is empty.
     exclusions[index] = replace(
         guard, predicate=smt.and_(guard.predicate, smt.not_(demanded)), logical_guard_node=None,
         matched_guard_node=guard.logical_guard_node if page is None else None,

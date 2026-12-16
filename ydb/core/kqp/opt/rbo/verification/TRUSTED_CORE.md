@@ -2861,12 +2861,24 @@ Returning even one copy forces the check. A direct comparison against
 a non-NULL operand also forces it. The comparison can be a
 filter over a cross product, the sole inner join predicate or its only
 equality key. A comparison with a literal can move into the scalar
-input of the product. The verifier follows direct aliases. It rejects
-extra predicates, offsets and streaming or zero limits. A complete sort
+input of the product. For a comparison conjoined with `x IS NOT NULL`,
+the comparison is required on a probe where x is present and the other
+operand is either required or x itself. The verifier follows direct
+aliases. It rejects streaming and zero limits. A complete sort
 and a positive TopSort read their entire input and keep at least one
 copy on nonempty input. Key-only grouping also preserves nonemptiness.
 The verifier follows each visible DISTINCT alias back to its input key.
 A hidden column cannot establish a returned use.
+
+A positive literal LIMIT with OFFSET over a full sort has two cases.
+For a comparison below the sort, all candidates must be tested even
+when the page is empty. For a returned value, every copy carries the
+same checked scalar. The page must read it exactly when the number of
+probe rows exceeds the offset. This test is independent of tie order.
+The [page check](rbo_verifier/global_scalar.py) disallows intervening
+duplicate elimination with a positive offset and any further slice.
+It recovers the offset from the original plan even when comparing
+the inputs of a common sort as bags.
 
 1. Compare the deterministic probe multiplicities and full lookup bags.
    Prove that COUNT includes every row and fits in Uint64. A raw scalar
@@ -2995,7 +3007,10 @@ two rows without any probe having to read the scalar?
    groups look identical, so retain both occurrences even if the lookup
    values coincide. Keep the parameters and delete all other rows.
    The probe can lose rows, but cannot gain a row or change a NULL
-   operand into a present one. Keys, dependencies and the supported
+   operand into a present one. If the probe had too few rows to reach
+   the global scalar's page, the smaller probe still does. This last
+   argument would fail for a keyed lookup, where deleting a safe row
+   can expose a failing group. Keys, dependencies and the supported
    input upper bounds still hold.
 3. Bound the number of source rows needed for one lookup occurrence,
    separately for each base table. A scan needs one occurrence of its

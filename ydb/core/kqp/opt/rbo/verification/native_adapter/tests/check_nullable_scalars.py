@@ -29,9 +29,15 @@ def empty_lookup(snapshot):
     return replace(snapshot, plan=replace(plan, nodes=(*nodes, empty)))
 
 
-def duplicate_input(snapshot, suite, required):
+def duplicate_input(snapshot, suite, case):
     """Make two matches and leave a potentially masking operand NULL."""
     tables = {decode_table_identity(t.name)["path"]: t.name for t in snapshot.tables}
+    required = case.required
+    if suite == "global-pages":
+        # A filter may discard key 3. Use distinct payloads when the
+        # lookup itself removes duplicates, otherwise mask nullable reads.
+        pair = [dict(id=i, x=i if "DISTINCT x" in case.sql else None) for i in (1, 3)]
+        return {name: pair if path == "/Root/rhs" else [] for path, name in tables.items()}
     if suite == "nullable-scalars":
         # Two distinct payloads also fail after GROUP BY.
         return {
@@ -79,13 +85,21 @@ def check(path, case, solver, suite):
 
     outcomes = Counter()
     required = case.required
-    rows = duplicate_input(before, suite, required)
+    rows = duplicate_input(before, suite, case)
     for reverse in (False, True):
         a, b = (after, before) if reverse else (before, after)
         proof = problem(a, b)
         result = verify.solve(problem(a, b, explicit=True), solver, 2, TIMEOUT)
         expected = "VERIFIED_BOUNDED" if required else "UNKNOWN"
-        if (proof is not None) != required or result.status != expected:
+        if suite == "global-pages":
+            # A returned page can require a reduced guard proof with SMT.
+            large = verify.build_transformation_pair_problem(a, b, BOUND, TIMEOUT, observation_snapshot=before)
+            actual = verify.solve(large, solver, BOUND, TIMEOUT).status
+            if actual != expected:
+                raise AssertionError((path, reverse, expected, actual))
+        elif (proof is not None) != required:
+            raise AssertionError((path, reverse, expected, proof and proof.proof_method))
+        if result.status != expected:
             raise AssertionError((path, reverse, expected, proof and proof.proof_method, result.status))
         outcomes[expected] += 1
         if not required:
