@@ -1,5 +1,6 @@
 """Semantic controls for tuple and ColumnShard predicate lowering."""
 
+from decimal import Decimal
 import unittest
 
 from native_adapter import AdapterError
@@ -108,15 +109,35 @@ class PredicateTest(unittest.TestCase):
         wide = make("Double", "-", "2.")
         inexact = make("Float", "-", "0.1")
         zero = make("Float", "/", "-0.")
+        abstract = [make("Float", "+", x) for x in ("-0.", str(Decimal.from_float(2.0 ** -127)))]
         reader = Lowerer(f.raw)
         narrow = reader.scalar(single, row, f.scope).expression["left"]
         self.assertEqual(narrow["kind"], "if")
-        self.assertIn("Float.sub(Int32,Float)", narrow["then"]["fingerprint"])
+        self.assertIn("Float.sub(Int32,Float)", narrow["then"]["else"]["fingerprint"])
+        self.assertEqual(narrow["then"]["then"]["value"], {"bits": "c000000000000000"})
+        for expr in abstract:
+            self.assertEqual(reader.scalar(expr, row, f.scope).expression["left"]["then"]["kind"], "opaque")
         self.assertEqual(reader.scalar(wide, row, f.scope).expression["left"]["kind"], "sub")
         with self.assertRaisesRegex(AdapterError, "exactly representable"):
             reader.scalar(inexact, row, f.scope)
         with self.assertRaisesRegex(AdapterError, "nonzero"):
             reader.scalar(zero, row, f.scope)
+
+    @unittest.skipUnless(fixtures.SOLVER, "set RBO_Z3")
+    def test_zero_distinguishes_single_precision_addition_and_subtraction(self):
+        def query(op, reverse=False):
+            f = Fixture(nullable=True)
+            u = Calls(f)
+            def condition(row):
+                args = [f.member(row, "1"), u.literal("Float", "2.")]
+                value = f.call(op, args[::-1] if reverse else args, data_type("Float", True))
+                return f.call(">=", [value, u.literal("Double", "1.")], data_type("Bool", True))
+            f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(condition, data_type("Bool", True))
+            return f.raw
+        for comparison in (query("+"), query("-", reverse=True)):
+            result = fixtures.solve_pair(query("-"), comparison)
+            self.assertEqual(result.status, "COUNTEREXAMPLE")
+            self.assertTrue(any(row["x"] == 0 for row in result.witness["T"]))
 
     def test_time_range_rejects_an_implicit_unit_change(self):
         f = Fixture()

@@ -2,6 +2,7 @@
 
 import re
 
+from rbo_verifier import regexp
 from rbo_verifier.ir import (
     NATIVE_UDF_FINGERPRINT_PREFIX, Project, Sort, _parse_expr, _total_probe_expression,
     expression_columns, plan_node_inputs,
@@ -507,7 +508,7 @@ def _like(value, columns):
             or body["args"] != [{"kind": "bound", "depth": 0}] or not isinstance(optional, dict)):
         return None
     match = re.fullmatch(r"format:34:yql-re2-pattern-from-like-match-v1;pattern:([0-9]{1,4}):"
-                         r"([a-zA-Z0-9%_ ():-]{1,4096});escape:4:none;case_sensitive:4:true;", body["fingerprint"])
+                         rf"({regexp.LIKE_PATTERN});escape:4:none;case_sensitive:4:true;", body["fingerprint"])
     if match is None or match[1] != str(len(match[2])):
         return None
     source = optional.get("then", optional)

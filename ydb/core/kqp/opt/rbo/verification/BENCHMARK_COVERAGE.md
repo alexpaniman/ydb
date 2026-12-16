@@ -1450,6 +1450,21 @@ comparison. It also tried NULLs, embedded NULs, Unicode, Int32 extremes
 and 16,777,217, the first positive integer beyond the consecutive
 binary32 range. Pushdown on and off agreed on 33,168 row checks.
 
+Eight deliberate changes to storage expressions tested tuple boundary
+and NULL handling, addition, absolute value, XOR, timestamp inclusion,
+Float subtraction and case sensitivity. The standalone verifier found
+a one-row witness for each. KQP reproduced all eight differences on
+the corresponding SQL predicates with pushdown both enabled and disabled.
+For example, `level = 0` distinguishes `level - 2.f >= 1.` from
+`level + 2.f >= 1.`, and `uid = 'uid002'` distinguishes
+`LIKE 'UID%002'` from `ILIKE 'UID%002'`.
+
+KQP also agreed with the [compiled pattern](TRUSTED_CORE.md#compiled-like-and-ilike)
+and [Float](TRUSTED_CORE.md#mixed-floating-predicates) rules on 16,256
+row checks across 127 inputs, 48 pattern predicates and 16 arithmetic
+predicates in both pushdown modes. These controls are separate from
+the optimizer findings.
+
 ### Regular expressions
 
 The [regexp suite](tools/regression_inputs.py) includes 12 valid queries

@@ -1684,7 +1684,9 @@ class Script:
                 constraints.append(lt(by_rank[low], by_rank[high]))
         return and_(*constraints)
 
-    def alternate_literal_comparison(self, root: Term, values: Mapping[str, bool | int | str]) -> Term:
+    def alternate_literal_comparison(
+        self, root: Term, values: Mapping[str, bool | int | str], *, visible: Mapping[Term, Term] | None = None
+    ) -> Term:
         """Suggest one more input by changing a comparison with a literal.
 
         This is a search hint only. Visit direct input comparisons in the
@@ -1717,7 +1719,8 @@ class Script:
                     continue
                 a, b = (value, constant) if variable is left else (constant, value)
                 held = a == b if term.operation == "=" else a < b
-                changes.append(not_(term) if held else term)
+                change = not_(term) if held else term
+                changes.append(and_(visible.get(variable, TRUE), change) if visible else change)
         return or_(*changes)
 
     @property

@@ -210,7 +210,7 @@ class UdfCalls:
                 "expected literal RE2 pattern")
         text = pattern.expression["value"]
         if name in {"Like", "ILike"}:
-            require(re.fullmatch(r"[a-zA-Z0-9%_ ():-]{1,4096}", text), "unsupported compiled LIKE pattern")
+            require(re.fullmatch(regexp.LIKE_PATTERN, text), "unsupported compiled LIKE pattern")
         else:
             parsed = regexp.parse(text)
             require(parsed is not None,
