@@ -260,7 +260,7 @@ def matching_scalar_visits(before: ValidatedPlan, after: ValidatedPlan, bound) -
     The caller has already accounted for cardinality errors. This proves
     only the normalized plans, including any order-sensitive reductions.
     """
-    from .projection_congruence import projected_observation
+    from .ordered_joins import matching_filtered_products
 
     snapshot = before.snapshot
     plan = snapshot.plan
@@ -299,7 +299,7 @@ def matching_scalar_visits(before: ValidatedPlan, after: ValidatedPlan, bound) -
         form = ValidatedPlan(subquery_form(snapshot, nodes, _plan_descendants(nodes, plan.root), ()))
     except SnapshotError:
         return False
-    return projected_observation(form, after, require_layout_change=False, preserve_traits=True) is not None
+    return matching_filtered_products(form, after)
 
 
 def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tuple[str, str], GlobalUse]:

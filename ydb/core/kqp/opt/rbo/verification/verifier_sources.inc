@@ -39,6 +39,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/lookup_reduction.py
     rbo_verifier/moment_examples.py
     rbo_verifier/observation.py
+    rbo_verifier/ordered_joins.py
     rbo_verifier/ordinal_proof.py
     rbo_verifier/outcomes.py
     rbo_verifier/output_contract.py

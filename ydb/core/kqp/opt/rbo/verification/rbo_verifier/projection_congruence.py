@@ -156,7 +156,7 @@ def _selector_payloads_total(validated):
 
 
 def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expand_top_sort=False,
-               selector_payloads_total=False, preserve_traits=False):
+               selector_payloads_total=False, preserve_traits=False, product_filters=False):
     """Match operator occurrences by input port, resolving column names at each use.
 
     A shared producer has one site. Two equal-looking producers have two distinct
@@ -249,6 +249,22 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
         if not can_fail and _total_at_site(head):
             return total_expression(head, args)
         return field(("expression", head, args), can_fail)
+
+    def filter_tests(predicate, scope):
+        if not product_filters:
+            return (scalar(predicate, scope),)
+        # Compare conjunctions only after resolving aliases and join
+        # ports. Short-circuiting a partial operand would be observable.
+        if not _total_probe_expression(predicate) or not partial.isdisjoint(scope.values()):
+            raise _OutsideProjectionProof
+        tests = []
+        for term in predicate.args if predicate.kind == "and" else (predicate,):
+            if term.kind == "eq" and all(a.kind == "column" for a in term.args):
+                x, y = term.args
+                if scope[x.column] > scope[y.column]:
+                    term = replace(term, args=(y, x))
+            tests.append(scalar(term, scope))
+        return tuple(sorted(tests))
 
     def window(expr, columns):
         # The input stream, its partition and the peer-order choices belong
@@ -397,7 +413,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
                 return seen[key]
             spec = (node.ordered, node.logical_window, tuple(definitions), tuple(evaluation))
         elif isinstance(node, Filter):
-            spec, columns = (scalar(node.predicate, scope),), inputs
+            spec, columns = filter_tests(node.predicate, scope), inputs
         elif isinstance(node, OuterBind):
             spec = (node.dependency, node.type, node.nullable)
             columns = inputs | {node.local_column: field(("formal", site), True)}
@@ -534,7 +550,8 @@ def same_enclosure(left, right, *, bodies=(None, None), inputs=((), ())):
         return False
 
 
-def projected_observation(before, after, *, require_layout_change=True, expand_top_sort=False, preserve_traits=False):
+def projected_observation(before, after, *, require_layout_change=True, expand_top_sort=False,
+                          preserve_traits=False, product_filters=False):
     """Return the common observation when projected field computations match at their uses."""
     left, right = before.snapshot, after.snapshot
     if (left.stage_graph is not None or right.stage_graph is not None
@@ -556,10 +573,10 @@ def projected_observation(before, after, *, require_layout_change=True, expand_t
     try:
         context = analyze_validated(before)
         first, left_layout = _signature(context, intern, expand_top_sort=expand_top_sort,
-                                        preserve_traits=preserve_traits,
+                                        preserve_traits=preserve_traits, product_filters=product_filters,
                                         selector_payloads_total=expand_top_sort and _selector_payloads_total(before))
         second, right_layout = _signature(analyze_validated(after), intern, expand_top_sort=expand_top_sort,
-                                          preserve_traits=preserve_traits,
+                                          preserve_traits=preserve_traits, product_filters=product_filters,
                                           selector_payloads_total=expand_top_sort and _selector_payloads_total(after))
         if first == second and (not require_layout_change or left_layout != right_layout):
             return "sequence" if context.logical_result_ordered() else "bag"
