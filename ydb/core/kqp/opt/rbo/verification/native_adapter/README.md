@@ -866,6 +866,11 @@ why the explicit row model could not finish the comparison.
   array covers every slot. A `compact_rounding_example` gives two ways to
   reduce an Initial group. It leaves open which reductions the physical
   plan can realize.
+* On a single result, `schedule_independent_projection` lists columns
+  proved **together at the requested bounds**, including row multiplicity
+  and any required ordering. Positions start at zero. For example, on
+  TPC-DS Q17 the grouping keys and all three counts agree. The averages,
+  deviations and their ratios remain open. The whole result stays `UNKNOWN`.
 * For a direct read, `initial_rounding_example` can show three concrete
   rows, the stored grouping columns, and the two orders of the argument
   values in `reductions`. Each order has a decimal `result` and an exact

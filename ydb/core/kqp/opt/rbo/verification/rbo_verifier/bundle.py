@@ -367,7 +367,7 @@ def _aggregate_bags(left, right, *, stable_avg_union):
     return left, right, ()
 
 
-def _projection_report(left, right, ordered, order, row_bound):
+def _projection_report(left, right, ordered, order, row_bound, *, method="logical_reduction_projection"):
     from .reduction_projection import independent_projection, leading_key_projection
 
     indices = None
@@ -379,7 +379,36 @@ def _projection_report(left, right, ordered, order, row_bound):
         return None
     fields = left.snapshot.plan.output
     return {"positions": indices, "columns": [fields[i] for i in indices],
-            "observation_kind": "sequence" if ordered else "bag", "proof_method": "logical_reduction_projection"}
+            "observation_kind": "sequence" if ordered else "bag", "proof_method": method}
+
+
+def endpoint_reduction_projection(pairs, row_bound):
+    """Reprove one projected result on the original domain, including physical routing."""
+    from .physical_congruence import _logical_endpoint
+    from .reduction_projection import has_reduction
+    from .some_reduction import staged_some
+
+    # A different result can turn the whole buffered query into an error.
+    if len(pairs) != 1:
+        return None
+    _, ((before, after),), _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    if staged_some(after.snapshot) or not has_reduction((before, after)):
+        return None
+    # Only use the direct stage fold. It checks placement, partial/final
+    # pairs and local prefixes. It does not establish arithmetic stability.
+    candidate = _logical_endpoint(after.snapshot, after.schemas, row_bound=row_bound)
+    if candidate is None:
+        return None
+    folded = ValidatedPlan(candidate)
+    if folded.output_schema != after.output_schema:
+        return None
+    ordered = analyze_validated(before).logical_result_ordered()
+    analyze_validated(after)
+    if analyze_validated(folded).logical_result_ordered() != ordered:
+        return None
+    # Prove the surviving tuple without matching scan or merge schedules.
+    left, right, order = _aggregate_bags(before, folded, stable_avg_union=False)
+    return _projection_report(left, right, ordered, order, row_bound, method="physical_reduction_projection")
 
 
 def logical_reduction_projection(before, after, observation, row_bound):

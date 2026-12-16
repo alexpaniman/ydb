@@ -129,6 +129,18 @@ def restricted_lookup_proof(pairs, bound):
 
 
 def explain(pairs, bound):
+    """Keep the original verdict even when some output columns agree unconditionally."""
+    report = _restrictions(pairs, bound)
+    if report is not None:
+        try:
+            if projection := bundle.endpoint_reduction_projection(pairs, bound):
+                report["schedule_independent_projection"] = projection
+        except ValueError:
+            pass  # An inapplicable fold must not discard a checked restriction.
+    return report
+
+
+def _restrictions(pairs, bound):
     """Return only checked restrictions. Leave the original failure alone if none work."""
     limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
     mode = next((p.semantic_mode for pair in pairs for p in pair if p.semantic_mode), None)
