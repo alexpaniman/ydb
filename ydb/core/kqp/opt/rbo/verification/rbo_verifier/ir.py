@@ -1330,7 +1330,7 @@ def _parse_expr(
     if kind == "text_call":
         _keys(obj, {"kind", "name", "type", "nullable", "args"}, path)
         name = _string(obj["name"], f"{path}.name")
-        arities = {"Size": 1, "Like": 2, "ValidateUtf8": 1, "Concat": 2, "Substring": 3,
+        arities = {"Size": 1, "ValidateUtf8": 1, "Concat": 2, "Substring": 3,
                    "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1,
                    **dict.fromkeys(TOTAL_TEXT_PREDICATES, 2),
                    **dict.fromkeys(TEXT_CONVERSIONS, 1), **dict.fromkeys(UNICODE_CASE, 1), **UNICODE_TEXT}
@@ -2248,7 +2248,7 @@ def _infer_expr(
                     or expr.args[1].kind != "literal" or regexp.parse(expr.args[1].value) is None):
                 _fail(path, "RE2 predicate needs Optional<String> and a checked literal pattern")
             expected = ValueType("Bool", False)
-        elif expr.fingerprint == "Like":
+        elif expr.fingerprint in ("Like", "ILike"):
             if (args != [ValueType("String", True), ValueType("String", False)] or expr.args[1].kind != "literal"
                     or not re.fullmatch(r"[a-zA-Z0-9%_ ():-]{1,4096}", expr.args[1].value)):
                 _fail(path, "compiled LIKE requires Optional<String> and a supported literal pattern")

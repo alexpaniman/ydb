@@ -2,11 +2,13 @@
 
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal, InvalidOperation
 import math
 import re
 import struct
 
 from rbo_verifier import decimal
+from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import (
     ASCII_PREDICATES,
     DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, bit_result, equality_comparison_compatible, integer_bounds,
@@ -51,6 +53,12 @@ def _comparison(name, args):
     null_safe = name in NULL_SAFE_EQUALITY
     compatible = equality_comparison_compatible if equality else ordering_comparison_compatible
     require(len(args) == 2, "comparison needs two operands")
+    if any(arg.type == "Float" for arg in args):
+        require(not null_safe and all(arg.type in ("Float", "Double") for arg in args),
+                "expected floating operands for a Float comparison")
+        # Widening a binary32 value preserves equality and order, including
+        # signed zeros and unordered comparisons. Arithmetic is separate.
+        args = [_widen_float(arg) for arg in args]
     if any(arg.type == "Double" for arg in args):
         require(all(arg.type == "Double" or (not null_safe and arg.type in INTEGER_TYPES) for arg in args),
                 "unsupported binary64 comparison operands")
@@ -66,6 +74,34 @@ def _comparison(name, args):
     if name in {"!=", "IsDistinctFrom"}:
         expression = {"kind": "not", "arg": expression}
     return Scalar(expression, "Bool", not null_safe and any(arg.nullable for arg in args))
+
+
+def tuple_comparison(name, left, right):
+    """Mirror SqlEqualTuples and SqlCompareTuplesImpl for equal-width rows."""
+    require(name in {"==", "!=", "<", "<=", ">", ">="} and 1 <= len(left) == len(right) <= 32,
+            "expected equal nonempty tuple widths up to 32")
+
+    def compare(operator, pair):
+        # A bare Null has no data slot and gives an unknown comparison.
+        if None in pair:
+            return Scalar({"kind": "null", "type": "Bool"}, "Bool", True)
+        return _comparison(operator, pair)
+
+    pairs = list(zip(left, right))
+    if name in {"==", "!="}:
+        # One definite difference settles inequality even beside a NULL.
+        return _boolean_call("And" if name == "==" else "Or", [compare(name, p) for p in pairs])
+
+    # Continue only on a definite tie. A missing component yields NULL
+    # even if a later component would settle the order.
+    result = compare(name, pairs[-1])
+    for pair in reversed(pairs[:-1]):
+        equal = compare("==", pair)
+        if equal.nullable:
+            false = Scalar({"kind": "literal", "type": "Bool", "value": False}, "Bool", False)
+            equal = _coalesce("Coalesce", [equal, false])
+        result = _conditional("If", [equal, result, compare(name[0], pair)])
+    return result
 
 
 def _exists(name, args):
@@ -239,10 +275,61 @@ def _integer_operand(arg, target):
                   target, arg.nullable)
 
 
+def float_literal(text):
+    """Keep the YQL Float slot, storing its exact widening in the binary64 IR."""
+    require(len(text) <= 128, "Float literal exceeds the length limit")
+    bits = double_literal(text)
+    number = float(text)
+    try:
+        exact = Decimal(text) == Decimal.from_float(number)
+    except InvalidOperation as error:
+        raise AdapterError("invalid Float literal") from error
+    require(exact and abs(number) <= float.fromhex("0x1.fffffep127")
+            and struct.unpack(">f", struct.pack(">f", number))[0] == number,
+            "expected an exactly representable Float literal")
+    return Scalar({"kind": "literal", "type": "Double", "value": bits}, "Float", False)
+
+
+def _widen_float(arg):
+    return Scalar(arg.expression, "Double", arg.nullable) if arg.type == "Float" else arg
+
+
+def _single_precision(operation, args):
+    """A distinct total function for each binary32 operator and operand pair.
+
+    An arbitrary binary64 result includes every widened Float result. The
+    inputs keep their original slots so rounding the integer *before* a
+    subtraction cannot be confused with rounding a Double difference.
+    """
+    require(all(a.type in INTEGER_TYPES | {"Float"} and a.expression["kind"] in {"column", "literal"} for a in args),
+            "expected plain integers and Float literals for single-precision arithmetic")
+    if operation in ("div", "rem"):
+        require(args[1].expression["kind"] == "literal", "expected a constant divisor for Float arithmetic")
+        divisor = args[1].expression["value"]
+        if args[1].type == "Float":
+            divisor = int(divisor["bits"], 16) & ((1 << 63) - 1)  # Reject both signs of zero.
+        require(divisor != 0, "expected a nonzero divisor for Float arithmetic")
+    identity = f"builtin:Float.{operation}({args[0].type},{args[1].type})"
+    value = Scalar({"kind": "opaque", "fingerprint": NATIVE_UDF_FINGERPRINT_PREFIX + identity,
+                    "args": [arg.expression for arg in args], "type": "Double", "nullable": False}, "Double", False)
+    # Only the integer operand can be nullable. The arithmetic result
+    # is unknown but its presence is determined by the inputs.
+    for arg in args:
+        if arg.nullable:
+            missing = Scalar({"kind": "null", "type": "Double"}, "Double", True)
+            value = _conditional("If", [_exists("Exists", [arg]), value, missing])
+    return Scalar(value.expression, "Float", value.nullable)
+
+
 def _arithmetic(name, args):
     require(len(args) == 2, "arithmetic needs two operands")
     operation = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem",
                  "DecimalMul": "mul", "DecimalDiv": "div", "DecimalMod": "rem"}[name]
+    if any(arg.type == "Float" for arg in args):
+        require(name in {"+", "-", "*", "/", "%"}, "invalid Float operator")
+        if not any(arg.type == "Double" for arg in args):
+            return _single_precision(operation, args)
+        args = [_widen_float(arg) for arg in args]
     if name == "/" and all(arg.signature == ("Double", False) and arg.expression["kind"] == "literal" for arg in args):
         value = _normal_double_quotient(*(arg.expression["value"] for arg in args))
         if value is not None:

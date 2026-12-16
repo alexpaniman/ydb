@@ -1,0 +1,142 @@
+"""Semantic controls for tuple and ColumnShard predicate lowering."""
+
+import unittest
+
+from native_adapter import AdapterError
+from native_adapter.lower import Lowerer
+from native_adapter.storage import olap_filter, storage_range
+from . import test_adapter as fixtures
+from .test_adapter import Fixture, data_type, hx
+from .test_udfs import Calls
+
+
+def _pair(f, children, types):
+    return f.expr("List", children=children, annotation={"kind": 2, "text": f"Tuple<{types}>", "flags": 0})
+
+
+def _storage_filter(f, condition):
+    row = f.expr("Argument", "flow")
+    body = f.call("KqpOlapFilter", [row, condition], None)
+    process = f.expr("Lambda", children=[f.expr("Arguments", children=[row]), body])
+    read = f.raw["operators"][2]
+    next(r for r in read["expressions"] if r["role"] == "olap_filter")["root"] = process
+    return olap_filter(Lowerer(f.raw), read, f.scope)
+
+
+class PredicateTest(unittest.TestCase):
+    @unittest.skipUnless(fixtures.SOLVER, "set RBO_Z3")
+    def test_comparison_at_a_missing_field(self):
+        def query(op, first, fallback):
+            f = Fixture()
+            def condition(_):
+                literal = f.call("Bool", [f.expr("Atom", str(fallback).lower())], data_type("Bool"))
+                if op is None:
+                    return literal
+                missing = f.call("Null", [], {"kind": 19, "text": "Null", "flags": 0})
+                args = ([missing, f.literal(2)], "Null,Int32") if first else ([f.literal(2), missing], "Int32,Null")
+                left = _pair(f, *args)
+                right = _pair(f, [f.literal(1), f.literal(1)], "Int32,Int32")
+                result = f.call(op, [left, right], data_type("Bool", True))
+                return f.call("Coalesce", [result, literal], data_type("Bool"))
+            f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(condition, data_type("Bool"))
+            return f.raw
+
+        # A leading NULL blocks the ordering comparison. A definite
+        # inequality elsewhere still settles equality in either position.
+        for op, first, expected in ((">", True, None), (">=", False, True), ("<", False, False),
+                                    ("==", True, False), ("!=", True, True)):
+            for fallback in (False, True):
+                with self.subTest(op=op, first=first, fallback=fallback):
+                    actual = query(op, first, fallback)
+                    reference = query(None, first, fallback if expected is None else expected)
+                    self.assertEqual(fixtures.solve_pair(actual, reference).status, "VERIFIED_BOUNDED")
+
+    def test_tuple_types_and_width_are_checked_before_comparison(self):
+        f = Fixture()
+        left = _pair(f, [f.literal(1)], "Int32")
+        right = _pair(f, [f.literal(1), f.literal(2)], "Int32,Int32")
+        test = f.call(">", [left, right], data_type("Bool"))
+        with self.assertRaisesRegex(AdapterError, "tuple widths"):
+            Lowerer(f.raw).scalar(test, None, {})
+        f.expressions[int(left[1:])]["type"]["text"] = "Tuple<Uint32>"
+        with self.assertRaisesRegex(AdapterError, "tuple annotation"):
+            Lowerer(f.raw).scalar(test, None, {})
+
+    def test_conditional_and_not_require_checked_boolean_types(self):
+        f = Fixture(nullable=True)
+        u = Calls(f)
+        value = u.list(u.atom("+"), u.atom("1"), f.literal(2), f.descriptor("Int32", True))
+        compare = u.list(u.atom("lt"), value, f.literal(3), f.descriptor("Bool", True))
+        required = u.list(u.atom("??"), compare, u.literal("Bool", "false"), f.descriptor("Bool"))
+        present = u.list(u.atom("exists"), u.atom("1"))
+        choose = u.list(u.atom("if"), present, required, u.literal("Bool", "true"), f.descriptor("Bool"))
+        test = f.call("KqpOlapNot", [choose], None)
+        result = _storage_filter(f, test)
+        self.assertEqual(result["kind"], "not")
+        self.assertEqual(result["arg"]["then"]["optional"]["left"]["kind"], "add")
+        with self.assertRaisesRegex(AdapterError, "required Boolean"):
+            _storage_filter(f, f.call("KqpOlapNot", [compare], None))
+        with self.assertRaisesRegex(AdapterError, "descriptor disagrees"):
+            _storage_filter(f, u.list(u.atom("lt"), value, f.literal(3), f.descriptor("Bool")))
+        with self.assertRaisesRegex(AdapterError, "unsupported OLAP binary"):
+            _storage_filter(f, u.list(u.atom("unknown"), value, f.literal(3), f.descriptor("Bool", True)))
+
+    def test_named_ascii_call_checks_both_arguments_and_empty_options(self):
+        f = Fixture()
+        u = Calls(f)
+        missing = f.call("Nothing", [u.desc("String?")], u.annotation("String?"))
+        args = [missing, u.literal("String", "UI")]
+        direct = u.apply("String._yql_AsciiEqualsIgnoreCase", ("String?", "String"), "Bool", args,
+                         blocks=True, automap=False)
+        udf = f.expressions[int(direct[1:])]["children"][0]
+        fields = f.call("AsStruct", [], {"kind": 3, "text": "Struct<>", "flags": 0, "items": []})
+        positional = _pair(f, args, "String?,String")
+        call = f.call("NamedApply", [udf, positional, fields], data_type("Bool"))
+        self.assertEqual(Lowerer(f.raw).scalar(call, None, {}).expression["name"], "EqualsIgnoreCase")
+        f.expressions[int(fields[1:])]["children"].append(u.atom("unexpected"))
+        with self.assertRaisesRegex(AdapterError, "AsStruct"):
+            Lowerer(f.raw).scalar(call, None, {})
+
+    def test_single_precision_arithmetic_keeps_its_own_identity(self):
+        f = Fixture(nullable=True)
+        u = Calls(f)
+        row = f.expr("Argument", "row", annotation=fixtures.struct_type(f.scope))
+        def make(kind, op, text):
+            value = f.call(op, [f.member(row, "1"), u.literal(kind, text)], data_type(kind, True))
+            return f.call("<", [value, u.literal("Double", "1.")], data_type("Bool", True))
+        single = make("Float", "-", "2.")
+        wide = make("Double", "-", "2.")
+        inexact = make("Float", "-", "0.1")
+        zero = make("Float", "/", "-0.")
+        reader = Lowerer(f.raw)
+        narrow = reader.scalar(single, row, f.scope).expression["left"]
+        self.assertEqual(narrow["kind"], "if")
+        self.assertIn("Float.sub(Int32,Float)", narrow["then"]["fingerprint"])
+        self.assertEqual(reader.scalar(wide, row, f.scope).expression["left"]["kind"], "sub")
+        with self.assertRaisesRegex(AdapterError, "exactly representable"):
+            reader.scalar(inexact, row, f.scope)
+        with self.assertRaisesRegex(AdapterError, "nonzero"):
+            reader.scalar(zero, row, f.scope)
+
+    def test_time_range_rejects_an_implicit_unit_change(self):
+        f = Fixture()
+        u = Calls(f)
+        read = f.raw["operators"][2]
+        read["fields"].update(storage_type=2, has_range_info=True, range_used_prefix_len=1,
+                              range_key_columns_hex=[hx("k")], range_point_prefix_len=0, range_expected_max_ranges=1,
+                              range_main_table_hex=hx("T"), range_point_prefixes=[])
+        table = f.raw["catalog"]["tables"][0]
+        table["primary_key"] = ["k"]
+        table["columns"][0]["type"] = "Timestamp"
+        scan = {"columns": [{"source": "k", "output": "0"}]}
+        for slot in ("Timestamp", "Datetime"):
+            term = f.call("RangeFor", [u.atom(">="), u.literal(slot, "3000001"), u.desc("Timestamp")], None)
+            cap = f.call("Uint64", [u.atom("10000")], None)
+            root = f.call("RangeFinalize", [f.call("RangeMultiply", [cap, term], None)], None)
+            next(r for r in read["expressions"] if r["role"] == "ranges")["root"] = root
+            if slot == "Timestamp":
+                result = storage_range(Lowerer(f.raw), read, scan, table)
+                self.assertEqual(result["right"], {"kind": "literal", "type": "Timestamp", "value": 3000001})
+            else:
+                with self.assertRaisesRegex(AdapterError, "same temporal type"):
+                    storage_range(Lowerer(f.raw), read, scan, table)

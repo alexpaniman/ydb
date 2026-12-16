@@ -26,6 +26,7 @@ PY_SRCS(
     native_adapter/json_example.py
     native_adapter/lower.py
     native_adapter/moment_csv.py
+    native_adapter/olap_predicates.py
     native_adapter/reannotation.py
     native_adapter/relational.py
     native_adapter/scalar_csv.py
