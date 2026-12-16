@@ -1098,9 +1098,10 @@ physical stage inputs.
 When a counterexample has `"witness_method": "function_independent"`, the
 verifier checked the reported rows and scalar parameters against every
 allowed interpretation of the calls. You can use those inputs directly.
-The witness gives no particular return value for a UDF. The direction of a
-success-versus-error difference can depend on the implementation, so this
-method leaves out `witness_error_side`.
+The witness gives no particular return value for a UDF. When
+`witness_error_side` is present, a separate check proved the same plan
+fails for every admitted interpretation on these inputs. The direction
+can remain open even if the mismatch itself is certain.
 
 For `"witness_method": "disjoint_outcomes"` the verifier also checked
 every possible pair of execution orders on the supplied input. Both
@@ -1109,7 +1110,7 @@ For example, a rewritten join can drop the NULL partition of a window
 regardless of how the engine rounds its AVG. A Double input uses the
 same 16 lowercase hexadecimal digits as a plan literal. For example,
 `{"bits":"8000000000000000"}` preserves negative zero. The verifier
-leaves the arithmetic functions free and reports no error direction.
+leaves the arithmetic functions free during the direction check too.
 
 The method `binary64_ground_replay` checks the same execution and
 disjointness conditions using [a few exact arithmetic results](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions).

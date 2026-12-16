@@ -4896,6 +4896,55 @@ class BundleContractTest(unittest.TestCase):
             self.assertEqual((query.status, query.witness_error_side, query.values), ("sat", "after", {x.atom: True}))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_text_guard_replay_confirms_the_reported_sites_not_only_the_disjunction(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import guard_probe
+
+        for fixed in (True, False):
+            script = smt.Script()
+            key = script.fresh_constant("key", smt.BOOL)
+            answer = script.fresh_function("parse", (smt.INT,), smt.BOOL)(smt.ZERO)
+            # One guard must fail for every interpretation of parse, but
+            # which one fails can vary on exactly the same decoded input.
+            conditions = (key, key) if fixed else (answer, smt.not_(answer))
+            guards = [relation_model.MismatchBranch("count", predicate, scalar_guard_side=side,
+                                                    logical_guard_node="lookup")
+                      for side, predicate in zip(("before", "after"), conditions, strict=True)]
+            mismatch = relation_model.FamilyMismatch(smt.FALSE, ())
+            problem = verifier._finish_problem(script, {}, mismatch, guards, abstract_text=True,
+                                               parameters={"key": Value("Bool", smt.FALSE, key)})
+            problem = replace(problem, proof_method="logical_guarded_congruence", observation_kind="bag")
+            self.assertIsNone(guard_probe.at_bound(replace(problem, omitted_text_error=True), 2))
+            report = guard_probe.check(guard_probe.at_bound(problem, 2), SOLVER, 2, 5000)
+            if fixed:
+                self.assertEqual(report["status"], "UNKNOWN")
+                self.assertEqual(len(report["guard_example"]["failed_guards"]), 2)
+            else:
+                self.assertIsNone(report)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_function_independent_direction_requires_a_second_proof_on_the_same_input(self):
+        for side in ("before", "after", None):
+            with self.subTest(side=side):
+                script = smt.Script()
+                answer = script.fresh_function("opaque", (smt.INT,), smt.BOOL)(smt.ZERO)
+                key = script.fresh_constant("key", smt.BOOL)
+                base = self._family([1])
+                # When the bags agree, the only witness has key=true
+                # and must fail independently of the function. Distinct
+                # bags also allow two successes for some interpretations.
+                error = answer if side is None else smt.and_(key, smt.or_(answer, key))
+                left = relation_model.RelationFamily((replace(base.outcomes[0], error=error),))
+                right = self._family([2]) if side is None else base
+                if side == "after":
+                    left, right = right, left
+                mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
+                problem = verifier._finish_problem(script, {}, mismatch, [], abstract_udf=True,
+                                                   parameters={"key": Value("Bool", smt.FALSE, key)})
+                result = solve(problem, SOLVER, 2, 5000)
+                self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "function_independent"))
+                self.assertEqual(result.witness_error_side, side)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_function_independent_witness_can_have_function_dependent_direction(self):
         script = smt.Script()
         f = script.fresh_function("opaque", (smt.INT,), smt.BOOL)
