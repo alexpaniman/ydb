@@ -3,7 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 import io
-from itertools import combinations, product
+from itertools import combinations, permutations, product
 import json
 import os
 import subprocess
@@ -1048,9 +1048,93 @@ class KeyedScalarTests(unittest.TestCase):
                 self.assertEqual(first, second)
                 self.assertIn(first["k"], {row["p"] for row in result.witness["P"]})
             limited = check(sort(before, ONE), sort(after, ONE), explicit)
-            self.assertEqual(limited.status, "UNKNOWN")
+            self.assertEqual((limited.status, limited.witness_error_side), ("COUNTEREXAMPLE", "before"))
+            self.assertTrue(limited.witness["P"])
+            self.assertEqual(min(row["p"] for row in limited.witness["P"]), limited.witness["T"][0]["k"])
             dead = [replace(s, plan=replace(s.plan, output=("p",))) for s in (before, after)]
             self.assertEqual(check(*dead, explicit).status, "UNKNOWN")
+            self.assertEqual(check(*(sort(s, ONE) for s in dead), explicit).status, "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_returned_page_can_skip_a_failing_lookup(self):
+        _, lookup = pair(output=True, domain=False)
+        use = lookup.plan.nodes[-1]
+        lookup = change(lookup, "use", columns=(*use.columns, Projection("p", col("p"))))
+        lookup = replace(lookup, plan=replace(lookup.plan, output=("p", "answer")))
+        for explicit in (True, False):
+            for probes, skip, count, status in (
+                    ((2,), 0, 0, "UNKNOWN"), ((2,), 1, 1, "UNKNOWN"),
+                    ((1, 2), 0, 1, "UNKNOWN"), ((2, 2), 1, 1, "COUNTEREXAMPLE"),
+                    ((1, 2), 1, 1, "COUNTEREXAMPLE"), ((2, 3), 0, 1, "COUNTEREXAMPLE"),
+                    ((1, 2), 0, 2, "COUNTEREXAMPLE")):
+                # The unmatched key 1 gives a padded row. Both matched
+                # rows have NULL payloads, so MIN alone hides the change.
+                rows = {"P": [dict(p=p, z=0) for p in probes], "T": [dict(k=2, v=None)] * 2}
+                def sliced(s):
+                    return change(sorted_prefix(s, top=False, count=replace(ONE, value=count)),
+                                  "take", offset=ONE if skip else None)
+                a, b = sliced(lookup), sliced(deduplicate_lookup(lookup))
+                problem = verify.build_transformation_pair_problem(
+                    a, b, 2, 5000, observation_snapshot=a, explicit_rows=explicit)
+                bind_witness(problem, rows)
+                result = verify.solve(problem, SOLVER, 2, 5000)
+                self.assertEqual(result.status, status, (probes, skip, count, explicit))
+                if status == "COUNTEREXAMPLE":
+                    self.assertEqual(result.witness_error_side, "before")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_page_demand_matches_every_permutation_of_three_probes(self):
+        # Compare with an independent reference on the base table slots.
+        # Keyed grouping, join padding and absent rows are all symbolic.
+        for ordered, (skip, count) in product((False, True), ((0, 1), (0, 2), (1, 1), (1, 2), (2, 1))):
+            _, lookup = pair(output=True, domain=False)
+            if ordered:
+                root = lookup.plan.nodes[-1]
+                lookup = change(lookup, "use", columns=(*root.columns, Projection("sort_key", col("z"))))
+                lookup = replace(lookup, plan=replace(lookup.plan, output=("sort_key", "answer")))
+            script = smt.Script(10000)
+            db = Database(lookup, 3, script, logical_key_compaction=True)
+            guards = []
+            page = change(sorted_prefix(lookup, top=False, count=replace(ONE, value=count)),
+                          "take", offset=replace(ONE, value=skip))
+            result = verify._evaluate_boundary(
+                lookup, ValidatedPlan(lookup), db, Encoder(script), Router(script),
+                "after", guards, model_scalar_demand=True, complete_output=False, page_source=page)
+            outcome, = result.outcomes
+            exclusion, = guards
+            self.assertIsNone(exclusion.logical_guard_node)
+            self.assertIsNone(exclusion.matched_guard_node)
+            probes = db.witness["P"]
+            failures = [[] for _ in probes]
+            produced = []
+            for a, b in combinations(db.witness["T"], 2):
+                key = a.cells["k"].value
+                duplicate = smt.and_(a.present, b.present, smt.eq(key, b.cells["k"].value))
+                produced.append(duplicate)
+                for bad, p in zip(failures, probes):
+                    bad.append(smt.and_(duplicate, smt.eq(key, p.cells["p"].value)))
+            orders = []
+            for order in permutations(range(len(probes))):
+                rank, read = smt.ZERO, []
+                # Sorting on the checked value cannot locate a failed
+                # lookup. For an independent key reject only inversions.
+                if ordered:
+                    for i, j in combinations(order, 2):
+                        read.append(smt.and_(probes[i].present, probes[j].present,
+                                             smt.lt(probes[j].cells["z"].value, probes[i].cells["z"].value)))
+                for i in order:
+                    selected = smt.and_(probes[i].present, smt.not_(smt.lt(rank, smt.int_value(skip))),
+                                        smt.lt(rank, smt.int_value(skip + count)))
+                    read.append(smt.and_(selected, smt.or_(*failures[i])))
+                    rank = smt.add(rank, smt.ite(probes[i].present, smt.ONE, smt.ZERO))
+                orders.append(smt.or_(*read))
+            forced = smt.and_(*orders)
+            uncertain = smt.and_(smt.or_(*produced), smt.not_(forced))
+            script.assert_obligation(smt.or_(smt.not_(smt.eq(outcome.error, forced)),
+                                             smt.not_(smt.eq(exclusion.predicate, uncertain))))
+            answer = subprocess.run([SOLVER, "-in"], input=script.render(), text=True,
+                                    capture_output=True, timeout=15, check=True)
+            self.assertEqual(answer.stdout.strip(), "unsat", (ordered, skip, count, answer.stderr))
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_returned_copy_next_to_a_conditional_read(self):

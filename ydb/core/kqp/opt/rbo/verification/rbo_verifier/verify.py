@@ -905,6 +905,7 @@ def _evaluate_boundary(
     choice_scope: str | None = None,
     model_scalar_demand: bool = False,
     complete_output: bool = True,
+    page_source: Snapshot | None = None,
 ) -> RelationFamily:
     if model_scalar_demand and node_observer is None and snapshot.stage_graph is None:
         validated = logical_scalar.unordered_inputs(validated)
@@ -924,8 +925,11 @@ def _evaluate_boundary(
                             if model_scalar_demand and complete_output else None),
         )
         result = evaluator.root()
-        if model_scalar_demand and totality is not None:
-            return logical_scalar.demanded_error(evaluator, result, exclusions, side, complete_output=complete_output)
+        if totality is not None:
+            page = logical_scalar.returned_page(page_source) if page_source is not None else None
+            if model_scalar_demand or page is not None:
+                return logical_scalar.demanded_error(
+                    evaluator, result, exclusions, side, complete_output=complete_output, page=page)
         return result
     return StageEvaluator(
         snapshot, database, scalar, router,
@@ -1066,6 +1070,10 @@ def _build_problem(
         router = Router(script)
         soundness_exclusions: list[MismatchBranch] = []
         model_demand = separate_stage_choices and before.stage_graph is None and after.stage_graph is None
+        # A returned page can force a read even when the slice does not
+        # drain its input. Count rows only on the unreduced database:
+        # deleting a safe row could force a failure onto the page.
+        check_pages = model_demand and solver_row_bound is None
         # A positive TopSort still reads every filter input. Its output can
         # omit a failing projected scalar, even after stripping the terminal.
         complete_output = terminals is None or all(not t.start and t.limit is None for t in terminals)
@@ -1081,6 +1089,7 @@ def _build_problem(
             choice_scope="before" if separate_stage_choices else None,
             model_scalar_demand=model_demand,
             complete_output=complete_output,
+            page_source=originals[0] if check_pages else None,
         )
         if separate_stage_choices and observed_order is None:
             observed_order = before_family.sequence
@@ -1090,6 +1099,7 @@ def _build_problem(
             choice_scope="after" if separate_stage_choices else None,
             model_scalar_demand=model_demand,
             complete_output=complete_output,
+            page_source=originals[1] if check_pages else None,
         )
         if boundary_observer is not None:
             boundary_observer("before", before_family)

@@ -2790,15 +2790,33 @@ failure. A matched count above one forces an error in two cases.
 
 * A filter directly compares the checked field with a probe value that
   is present on that row. A NULL probe may bypass the comparison.
-* The checked field reaches the result through copies and full sorts.
-  Even a NULL payload must pass the check to be returned. This argument
-  requires the complete output. It stops at a slice even if the paired
-  comparison has already moved below a common terminal sort and limit.
+* The checked field reaches the complete result through copies and full sorts.
+  Even a NULL payload must pass the check to be returned.
   At each projection, follow visible direct copies individually. For
   example, returning both `s` and `f(id)` requires reading `s`. Returning
   only `IF(TRUE, id, s)` gives no such guarantee. Structural comparison
   still stops at a projection that computes any expression beyond copies
   and literals.
+
+For a literal positive LIMIT on a returned lookup, inspect the
+[original page](rbo_verifier/logical_scalar.py) even when the comparison
+removed a common sort and limit. Track only a visible direct copy of
+the checked field through projections. The [row check](rbo_verifier/relation.py)
+marks each joined row whose non-NULL count exceeds one. A padded row is safe.
+
+* With no known order, the page can avoid all marked rows if they fit in
+  the skipped prefix or if enough unmarked rows exist to fill the page.
+* For a direct sort on integer probe columns, count the rows strictly
+  before a group of tied keys and those through the end of that group.
+  This fixes the interval occupied by the group. A marked row must reach
+  the page if its group has more marked rows than positions outside the
+  page. This allows every tie permutation. An unknown order, a sort
+  on the checked value or an excessive pair count uses the first rule.
+
+Keep the exclusion if any successful join outcome can avoid the error.
+This analysis never removes probe rows to shrink the solver bound.
+Deleting a safe row could force a failing row onto the page. A slice
+exclusion cannot discharge a raw producer or full-probe obligation.
 
 If every successful join outcome requires a failing check, the query
 fails under both producer and consumer timing. Otherwise a possible

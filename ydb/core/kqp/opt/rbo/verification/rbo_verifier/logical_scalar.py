@@ -15,9 +15,9 @@ from . import smt
 from .analysis import ValidatedPlan
 from .ir import (
     Aggregate, Column, Expr, Filter, Join, LateralApply, Limit, PlanNode, Project, Projection,
-    ScalarSubplan, Scan, Snapshot, Sort, plan_node_inputs,
+    ScalarSubplan, Scan, Snapshot, Sort, SortOrder, plan_node_inputs,
 )
-from .relation import Evaluator, MismatchBranch, Relation, RelationFamily, successful_family_reachable
+from .relation import Evaluator, MismatchBranch, Relation, RelationFamily, slice_can_avoid, successful_family_reachable
 from .types import family
 
 
@@ -72,6 +72,11 @@ def unordered_inputs(validated: ValidatedPlan) -> ValidatedPlan:
     return ValidatedPlan(replace(snapshot, plan=plan))
 
 
+def _visible_inputs(node: Project, visible):
+    return {c.expression.column for c in node.columns
+            if c.output in visible and _plain_value(c) and c.expression.kind == "column"}
+
+
 def result_source(nodes, plan, *, through_computed=False):
     """Trace visible copies to the operator that supplies every result row.
 
@@ -87,8 +92,7 @@ def result_source(nodes, plan, *, through_computed=False):
         if isinstance(node, Project):
             if not through_computed and not _plain_projection(node):
                 break
-            visible = {c.expression.column for c in node.columns
-                       if c.output in visible and _plain_value(c) and c.expression.kind == "column"}
+            visible = _visible_inputs(node, visible)
             consumer = node.id
         node = nodes[node.input]
     return node, visible, consumer
@@ -165,6 +169,67 @@ def _bounded_page(limit: Limit) -> bool:
     return (skip is not None and all(x.kind == "literal" and x.result_type == "Uint64"
                                      and type(x.value) is int for x in (skip, count))
             and 0 <= skip.value < skip.value + count.value < 2**64)
+
+
+@dataclass(frozen=True)
+class ReturnedPage:
+    """A literal slice of a left join with direct copies in the result."""
+    join: str
+    visible: frozenset[str]
+    skip: int
+    count: int
+    order: tuple[SortOrder, ...]
+
+
+def _page_order(nodes, source) -> tuple[SortOrder, ...]:
+    """Use only the sort directly selecting the page, following copies to the join."""
+    if not isinstance(source, Sort):
+        return ()
+    order, node = source.order, nodes[source.input]
+    while isinstance(node, Project) and not node.logical_window:
+        aliases = {c.output: c.expression.column for c in node.columns
+                   if _plain_value(c) and c.expression.kind == "column"}
+        if not all(key.column in aliases for key in order):
+            return ()
+        order = tuple(replace(key, column=aliases[key.column]) for key in order)
+        node = nodes[node.input]
+    return order if isinstance(node, Join) else ()
+
+
+def returned_page(original: Snapshot) -> ReturnedPage | None:
+    """Read the original slice even when the comparison stripped a common sort."""
+    if original.stage_graph is not None or original.plan.subplans:
+        return None
+    nodes = original.plan.node_map()
+    node, visible = nodes[original.plan.root], set(original.plan.output)
+    skip, count = 0, None
+    order = ()
+    while (isinstance(node, Project) and not node.logical_window) or isinstance(node, (Sort, Limit)):
+        if isinstance(node, Project):
+            visible = _visible_inputs(node, visible)
+        else:
+            if node.phase != "undefined":
+                return None
+            if isinstance(node, Limit):
+                if node.ensure_at_most_one:
+                    return None
+                if node.offset is not None:
+                    if not _bounded_page(node):
+                        return None
+                    skip = node.offset.value
+                cap = node.count
+            else:
+                cap = node.limit
+            if cap is not None:
+                if (count is not None or cap.kind != "literal" or cap.result_type != "Uint64"
+                        or type(cap.value) is not int or cap.value <= 0):
+                    return None
+                count = cap.value
+                order = _page_order(nodes, node if isinstance(node, Sort) else nodes[node.input])
+        node = nodes[node.input]
+    if count is None or not visible or not isinstance(node, Join) or node.kind != "left":
+        return None
+    return ReturnedPage(node.id, frozenset(visible), skip, count, order)
 
 
 def preserves_filter_demand(snapshot: Snapshot) -> bool:
@@ -255,7 +320,7 @@ def matched_failure(relation: Relation, count: str, *, nonnull_probe: str | None
     ) for row in relation.rows))
 
 
-def _can_avoid_failure(evaluator, checked, side, complete_output):
+def _can_avoid_failure(evaluator, checked, side, complete_output, page):
     """Return a successful escape condition, or None without a demand proof."""
     from .global_scalar import global_use
     from .physical_congruence import _counted_scalar
@@ -264,7 +329,7 @@ def _can_avoid_failure(evaluator, checked, side, complete_output):
     values = [c for c in checked.columns if c.require_at_most_one is not None]
     if len(values) != 1 or not _counted_scalar(nodes, checked, values[0], evaluator.schemas, allow_group_keys=True):
         return None
-    if not nodes[checked.input].keys:
+    if page is None and not nodes[checked.input].keys:
         use = global_use(evaluator.snapshot, evaluator.schemas)
         if use is not None and use.guard == checked.id:
             probe = use.probe.plan.root
@@ -283,6 +348,24 @@ def _can_avoid_failure(evaluator, checked, side, complete_output):
     if not any(c.output == count and c.expression.kind == "column" and c.expression.column == count
                for c in checked.columns):
         return None
+    if page is not None:
+        join = nodes.get(page.join)
+        if (not isinstance(join, Join) or join.kind != "left"
+                or join.right != checked.id or value not in page.visible):
+            return None
+        # A checked payload has no defined value when its guard fails.
+        # Only independent probe columns can establish its position.
+        probe = evaluator.schemas[join.left]
+        order = page.order if all(k.column in probe and family(probe[k.column].type) == "int"
+                                  and k.comparison is None for k in page.order) else ()
+
+        def fails(row):
+            cell = row.values[count]
+            return smt.and_(smt.not_(cell.is_null), smt.lt(smt.ONE, cell.value))
+
+        return successful_family_reachable(
+            evaluator.node(join.id), evaluator.scalar.script, f"{side}:returned_page:{join.id}",
+            lambda relation: slice_can_avoid(relation, order, page.skip, page.count, fails))
     current, visible, _ = result_source(nodes, evaluator.snapshot.plan, through_computed=True)
     if isinstance(current, (Sort, Limit)):
         current = blocking_filter(evaluator.snapshot)
@@ -320,6 +403,7 @@ def demanded_error(
     side: str,
     *,
     complete_output: bool,
+    page: ReturnedPage | None = None,
 ) -> RelationFamily:
     """Turn a matched checked lookup into a query error, irrespective of timing.
 
@@ -331,13 +415,17 @@ def demanded_error(
     if len(relevant) != 1 or evaluator.snapshot.plan.subplans:
         return result
     index, guard = relevant[0]
-    safe = _can_avoid_failure(evaluator, evaluator.nodes[guard.logical_guard_node], side, complete_output)
+    safe = _can_avoid_failure(evaluator, evaluator.nodes[guard.logical_guard_node], side, complete_output, page)
     if safe is None:
         return result
     demanded = smt.and_(guard.predicate, smt.not_(safe))
     # Do not let a conditional congruence assume a total producer from
     # discharging just the unused-key exclusion.
-    exclusions[index] = replace(guard, predicate=smt.and_(guard.predicate, smt.not_(demanded)),
-                                logical_guard_node=None, matched_guard_node=guard.logical_guard_node,
-                                domain_reason="an unprobed scalar group may fail cardinality")
+    # A page may hide even a matched group. Neither the raw producer
+    # premise nor the full-probe reduction applies to this exclusion.
+    exclusions[index] = replace(
+        guard, predicate=smt.and_(guard.predicate, smt.not_(demanded)), logical_guard_node=None,
+        matched_guard_node=guard.logical_guard_node if page is None else None,
+        domain_reason=("an unprobed scalar group may fail cardinality" if page is None else
+                       "the result slice may omit a failing scalar group"))
     return RelationFamily(tuple(replace(o, error=smt.or_(o.error, demanded)) for o in result.outcomes))
