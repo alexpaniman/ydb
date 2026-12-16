@@ -2946,11 +2946,9 @@ Returning even one copy forces the check. A direct comparison against
 a non-NULL operand also forces it. The comparison can be a
 filter over a cross product, the sole inner join predicate or its only
 equality key. A comparison with a literal can move into the scalar
-input of the product. For a conjunction, exactly one conjunct may
-use the scalar. All others must be total predicates on the probe alone.
-A single row must make every one of them TRUE and supply any required
-non-NULL comparison operand. A FALSE or NULL conjunct could reject
-the row without reading the scalar. The verifier follows direct
+input of the product. Inside a [Boolean filter](rbo_verifier/logical_scalar.py),
+one probe must both force the scalar test and supply any required
+non-NULL comparison operand. The verifier follows direct
 aliases. It rejects streaming and zero limits. A complete sort
 and a positive TopSort read their entire input and keep at least one
 copy on nonempty input. Key-only grouping also preserves nonemptiness.
@@ -3020,12 +3018,22 @@ literal. A NULL test on a nullable checked value must read its NULL flag.
 So must a NULL-safe comparison with a NULL operand. Check nullability
 **before** the left join. If only join padding can introduce NULL, the
 match flag alone can answer those tests. A keyless MIN always has an
-optional result. The test stops at a conditional branch around the scalar.
-In a conjunction it accepts just one test using the scalar. All other
-conjuncts must be total functions of probe fields and fixed parameters.
-Trace their aliases through the same projections as the comparison.
-Only a probe making all these conjuncts TRUE can establish a mandatory
-read. With a grouped lookup, that very probe must match a failing count.
+optional result. The test stops at a conditional expression around the scalar.
+
+For a Boolean filter, [read_conditions](rbo_verifier/logical_scalar.py)
+follows one occurrence of the checked field through AND, OR and NOT.
+Each sibling must be a total expression of probe fields and fixed
+parameters. Direct aliases follow the same projections as the comparison.
+At AND, every sibling must be TRUE. At OR, every sibling must be FALSE.
+These values leave the operator's result equal to its remaining operand
+for all three SQL truth values. NOT needs its operand as well. A NULL
+sibling fails the check even after negation. This is a sufficient test
+independent of the order of evaluation.
+
+All conditions must hold on the same row. With a grouped lookup, that
+very row must match a failing count. For example, the predicate
+`a = 1 OR (a > 0 AND a > scalar)` forces a read on a row with `a = 2`.
+Two rows with `a = 1` and `a = 0` cannot supply that read between them.
 The [symbolic tests](native_adapter/tests/test_keyed_scalar.py) compare
 the error and the unused-count exclusion separately with the conditions
 on the original base rows. The successful-value proof still compares
@@ -3111,8 +3119,8 @@ two rows without any probe having to read the scalar?
    groups look identical, so retain both occurrences even if the lookup
    values coincide. Keep the parameters and delete all other rows.
    The probe can lose rows, but cannot gain a row or change a NULL
-   operand into a present one. Every other conjunct on a surviving
-   probe sees the same values. If the probe had too few rows to reach
+   operand into a present one. Every probe condition on a surviving
+   row sees the same values. If the probe had too few rows to reach
    the global scalar's page, the smaller probe still does. This last
    argument would fail for a keyed lookup, where deleting a safe row
    can expose a failing group. Keys, dependencies and the supported
@@ -3161,7 +3169,7 @@ Other groups can disappear or shrink. The left join must match only
 on direct copies of group keys, with no residual predicate. Otherwise
 a changing MIN or COUNT could introduce a match. Every probe that
 survives deletion keeps its key, operands and the truth value of each
-independent conjunct. Consequently every failing read in the smaller
+independent probe condition. Consequently every failing read in the smaller
 database would also have occurred in the original one.
 
 When a cross product takes its left input from a key-only group, trace

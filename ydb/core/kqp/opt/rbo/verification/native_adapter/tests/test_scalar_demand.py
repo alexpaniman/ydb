@@ -574,6 +574,40 @@ class GlobalScalarTests(unittest.TestCase):
                 self.assertEqual(self.solve(left, right, 10**18).status, expected)
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_global_scalar_inside_a_disjunction_needs_one_forced_read(self):
+        def form(s, bypass):
+            filtered = self.filtered(s, 7)
+            lookup, probe, *middle, test = filtered.plan.nodes
+            # The comparison must run on a row with p != 7, unless
+            # that same row satisfies the other branch of the OR.
+            gate = Expr("eq", (col("p"), Expr("literal", result_type="Int64", nullable=False, value=bypass)))
+            branch = Expr("and", (probe.predicate, test.predicate))
+            predicate = Expr("or", (gate, branch))
+            nodes = (lookup, replace(probe, predicate=None), *middle, replace(test, predicate=predicate))
+            return replace(filtered, plan=replace(filtered.plan, nodes=nodes))
+
+        for bypass, expected in ((7, "VERIFIED_BOUNDED"), (8, "UNKNOWN")):
+            a, b = (form(s, bypass) for s in pair())
+            for left, right in ((a, b), (b, a)):
+                self.assertEqual(self.solve(left, right, 2, explicit=True).status, expected)
+                self.assertEqual(self.solve(left, right, 10**18).status, expected)
+
+    def test_or_needs_a_false_sibling_even_when_the_operand_is_required(self):
+        from rbo_verifier.logical_scalar import read_conditions
+
+        fields = {"p": Column("p", "Int64", False), "q": Column("q", "Int64", True)}
+        gate = Expr("lt", (col("q"), col("p")))
+        test = Expr("eq", (col("p"), col("s")))
+        negated = Expr("not", (gate,))
+        for sibling, expected in ((gate, negated), (negated, gate)):
+            predicate = Expr("not", (Expr("or", (test, sibling)),))
+            conditions = read_conditions(predicate, "s", fields, nullable_value=True)
+            self.assertEqual(conditions, (expected,))
+        for other in (test, Expr("exists", (col("unrelated"),))):
+            predicate = Expr("or", (test, other))
+            self.assertIsNone(read_conditions(predicate, "s", fields, nullable_value=True))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_returned_scalar_can_have_a_guaranteed_probe(self):
         for use in (self.same_table, self.singleton):
             raw, checked = map(use, self.returned_pair())

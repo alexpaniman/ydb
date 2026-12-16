@@ -327,6 +327,34 @@ def comparison_probe(predicate, value, left):
     return left.get(other.column) if other is not None and other.kind == "column" else None
 
 
+def _read_path(predicate: Expr, value: str) -> tuple[Expr, list[Expr]] | None:
+    """Find the first scalar test and record what makes each sibling neutral.
+
+    Search only the leaves for the checked column. Looking through the
+    entire remaining predicate at every level is quadratic in its depth.
+    The caller must reject any sibling containing another use.
+    """
+    test = _without_negation(predicate)
+    if test.kind not in {"and", "or"}:
+        return (test, []) if value in expression_columns(test) else None
+    for index, branch in enumerate(test.args):
+        path = _read_path(branch, value)
+        if path is None:
+            continue
+        _, conditions = path
+        for i, term in enumerate(test.args):
+            if i == index:
+                continue
+            # AND requires TRUE, OR requires FALSE. SQL NOT preserves
+            # NULL, so a NULL sibling never proves a read.
+            gate = Expr("not", (term,)) if test.kind == "or" else term
+            while gate.kind == "not" and gate.args[0].kind == "not":
+                gate = gate.args[0].args[0]
+            conditions.extend(_conjuncts(gate))
+        return path
+    return None
+
+
 def read_conditions(predicate: Expr, value: str, probe_columns: Mapping[str, Column],
                     *, nullable_value: bool) -> tuple[Expr, ...] | None:
     """Return sufficient conditions on a single probe, or None without a read proof.
@@ -336,24 +364,14 @@ def read_conditions(predicate: Expr, value: str, probe_columns: Mapping[str, Col
     Inspecting the NULL flag of a genuinely optional payload needs the
     checked value itself, including when both operands are NULL.
     """
-    test = None
-    conditions = []
-    for term in _conjuncts(predicate):
-        fields = expression_columns(term)
-        if value in fields:
-            if test is not None:
-                return None
-            test = _without_negation(term)
-        elif fields <= probe_columns.keys() and _total_probe_expression(term):
-            # A false or NULL conjunct could reject this row without
-            # reading the scalar, irrespective of evaluation order.
-            while term.kind == "not" and term.args[0].kind == "not":
-                term = term.args[0].args[0]
-            conditions.append(term)
-        else:
-            return None
-    if test is None:
+    path = _read_path(predicate, value)
+    if path is None:
         return None
+    test, conditions = path
+    for gate in conditions:
+        fields = expression_columns(gate)
+        if value in fields or not fields <= probe_columns.keys() or not _total_probe_expression(gate):
+            return None
     if test.kind == "exists" and nullable_value and test.args == (Expr("column", column=value),):
         return tuple(conditions)
     other = _other_operand(test, value)
