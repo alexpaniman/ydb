@@ -1473,11 +1473,53 @@ each pair. All 15,188 existing logical reports and 386 physical captures
 at three bounds matched the previous commit field for field. All 2,311
 verifier tests and 61 inspector tests passed.
 
+### Scalar casts inside filters
+
+The `scalar-cast-reads` suite combines 16 predicates with global and
+correlated lookups, required and nullable payloads and two outer
+filters. For example,
+
+```sql
+SELECT s.a AS k FROM `/Root/t1` AS s
+WHERE CAST((SELECT r.f FROM `/Root/t1` AS r
+            WHERE r.b = s.b AND r.a > 0l) AS Int32) = 7
+  AND s.a != 1l;
+```
+
+Two matches have distinct positive primary keys, so at least one must
+test the parsed value. With `s.a < 3l` instead, keys 3 and 4 can both
+skip the read. The [filter proof](TRUSTED_CORE.md#scalar-timing-and-complete-results)
+tests whether changing a typed input can change acceptance. A separate
+native query evaluated the 16 predicates on both nullable and required
+columns over six rows. All 32 variants both accepted and rejected rows.
+
+Against Initial at each of `Inline scalar subplans` and
+`Inline duplicated definitions`, 64 of 128 comparisons proved at
+2, 3, 4 and 10¹⁸ rows per table, up from 12 at `c1f337e902d`. Across
+both stages, 96 of the large proofs used two SMT row slots and 32 used
+three. Every other comparison returned `UNKNOWN`. All 512 guard
+examples had a duplicate lookup and no required read of the failing
+group. At 10¹⁸ the previous executable rejected 96 comparisons.
+
+Explicit two-row SMT agreed in both directions. Emptying the lookup
+before COUNT/MIN produced 256 counterexamples with the expected error
+side. The other 256 mutations remained inconclusive when the probe
+could skip the read. These generated examples are outside the 886
+frozen comparisons.
+
+On one CPU, checking queries 1, 6, 9, 12, 23, 26, 93 and 96 at both
+stages at 10¹⁸ took a mean of 11.67 CPU seconds before and 11.93 after.
+Two runs per executable reversed the order and included startup for
+each pair. All 15,188 earlier logical reports and 386 physical captures
+at three bounds matched `c1f337e902d` field for field. All 2,320 verifier
+tests and 61 inspector tests passed.
+
 ### Replaying the scalar suites
 
 From the repository root with `RBO_Z3` set, choose `nullable-scalars`,
 `scalar-predicates`, `scalar-types`, `global-pages`, `global-gates`, `keyed-gates`,
-`scalar-branches`, `scalar-booleans`, `scalar-integers` or `scalar-choices`.
+`scalar-branches`, `scalar-booleans`, `scalar-integers`, `scalar-cast-reads`
+or `scalar-choices`.
 For the later stage replace `Inline scalar subplans` with
 `Inline duplicated definitions` when capturing a filter suite.
 
