@@ -4028,6 +4028,19 @@ and declined 2,176, agreeing with the reference throughout.
 
 ### Possible results under matching reduction schedules
 
+The ordinary logical command reports a [conditional proof](native_adapter/README.md#comparing-possible-rounded-results)
+at the original bound for Q17's open rewrite and whole logical result at
+two rows. At 10¹⁸ this covers 19 of 27 open rewrites (15 with rounding
+and four with Decimal SUM) and 12 of 17 open whole logical results.
+These counts assume matching schedules. The top-level verdict stays
+`UNKNOWN`, even when the report also proves a subset of columns without
+that assumption.
+
+Compared with `3151f6b0f42`, 97 reports gained a nested schedule proof.
+All previous fields matched across 15,188 reports. The dedicated command
+reproduced the new proofs on all 96 distinct pairs of capture path and
+bound. All 386 physical reports matched at all three bounds.
+
 [The schedule check](native_adapter/README.md#comparing-possible-rounded-results)
 in `357a04d4b6e` covered all 66 logical comparisons with an explicit
 row example across the measured bounds. At 10¹⁸ this includes 15 stages and

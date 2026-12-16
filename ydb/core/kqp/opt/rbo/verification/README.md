@@ -154,6 +154,10 @@ For `UNKNOWN` on an aggregate rewrite, look for
 [`schedule_independent_projection`](native_adapter/README.md#comparing-possible-rounded-results).
 It lists columns proved equal **together at the requested bound**, including
 row multiplicities and any visible ordering. The other columns remain open.
+If `conditional_proof.proof_method` is `joint_reduction_congruence`, read
+`conditional_proof.assumption` for the extra scheduling guarantee needed
+to cover the full result. A join rewrite can preserve every aggregate
+input and still change the order in which the aggregate receives them.
 
 Also look for `restricted_proofs`. Each entry gives a checked
 set of input limits under which the full comparison succeeds. Pick one

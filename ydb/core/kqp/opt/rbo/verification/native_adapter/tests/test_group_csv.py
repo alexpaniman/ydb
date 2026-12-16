@@ -15,7 +15,7 @@ from native_adapter.group_csv import check_group_files
 from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
-    Join, JoinKey, Plan, Project, Projection, ResultObservation, Scan, ScanColumn, Snapshot, Sort, SortOrder,
+    Join, JoinKey, Limit, Plan, Project, Projection, ResultObservation, Scan, ScanColumn, Snapshot, Sort, SortOrder,
     Stage, StageEdge, StageGraph, StageOutput, Table, UnionAll, UnionInput, VarianceStateType,
 )
 
@@ -240,18 +240,54 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.assertNotIn("schedule_independent_projection", failed)
 
     @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
-    def test_unresolved_double_row_check_reports_only_the_proved_key(self):
+    def test_unresolved_double_row_check_separates_key_and_conditional_proof(self):
         self._double_sum_plans()
         args = [*self.args, "--rows", "2", "--solver", os.environ["RBO_Z3"]]
         report = self.check("verify", *args, status="UNKNOWN")
         self.assertEqual(report["schedule_independent_projection"]["positions"], [0])
         self.assertNotIn("schedule_condition", report)
+        standalone = self.check("verify-reduction-schedules", *self.args, "--rows", "2")
+        proof = report["conditional_proof"]
+        self.assertEqual(proof["schedule_condition"], "joint_double_reduction_schedules_v1")
+        self.assertEqual(proof["matched_reductions"], standalone["matched_reductions"])
+        self.assertEqual(proof, {k: standalone[k] for k in proof})
         proof = report["restricted_proofs"]["key_rows"]
         self.assertEqual(proof["replay_bounds"], ["--rows=2", "--max-key-rows=sales:k=1"])
         self.check("verify", *self.args, *proof["replay_bounds"], "--solver", "unused", status="VERIFIED_BOUNDED")
         explicit = self.check("verify", *args, "--explicit-rows", status="UNKNOWN")
         self.assertNotIn("schedule_independent_projection", explicit)
         self.assertNotIn("restricted_proofs", explicit)
+        self.assertNotIn("conditional_proof", explicit)
+
+    def test_optional_schedule_timeout_keeps_the_projection_and_reason(self):
+        from rbo_verifier.cli import _ConstructionTimeout, _explain_reductions
+
+        report = {"status": "UNKNOWN", "reason": "unresolved"}
+        with patch("rbo_verifier.bundle._matched_reductions", side_effect=_ConstructionTimeout) as check:
+            _explain_reductions(report, (self.before, self.after), self.before, 2)
+        check.assert_called_once()
+        self.assertEqual(report.pop("schedule_independent_projection")["columns"], ["k"])
+        self.assertEqual(report, {"status": "UNKNOWN", "reason": "unresolved"})
+
+    def test_schedules_and_projections_require_the_same_sorted_page(self):
+        def page(snapshot, start, count, ascending=True):
+            sort = replace(self.sort, order=(SortOrder("k", ascending, True),))
+            limit = Limit("page", sort.id, replace(sort.limit, value=count), replace(sort.limit, value=start), "undefined")
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=(*snapshot.plan.nodes[:-1], sort, limit), root=limit.id))
+
+        before = page(self.before, 1, 3)
+        self.plans.update(before=before, after=page(self.after, 1, 3), anchor=before)
+        args = [*self.args, "--rows", "10", "--integer-range", "sales.v=0..100"]
+        report = self.check("verify-reduction-schedules", *args)
+        self.assertEqual(report["schedule_independent_projection"]["columns"], ["k", "mean"])
+        self.assertEqual(report["observation_kind"], "sequence")
+        self.assertEqual(report["matched_reductions"], [{"before": "g", "after": "g", "uses": 1}])
+        for start, count, ascending in ((2, 2, True), (1, 2, True), (1, 3, False)):
+            with self.subTest(start=start, count=count, ascending=ascending):
+                self.plans["after"] = page(self.after, start, count, ascending)
+                failed = self.check("verify-reduction-schedules", *args, status="UNKNOWN")
+                self.assertNotIn("matched_reductions", failed)
+                self.assertNotIn("schedule_independent_projection", failed)
 
     def test_double_limit_recheck_preserves_existing_restrictions_and_original_verdict(self):
         self._double_sum_plans()
@@ -900,6 +936,28 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                 self.plans.update(before=a, after=b, anchor=a)
                 report = self.check("verify-reduction-schedules", *self.args, "--rows", "7")
                 self.assertNotIn("schedule_independent_projection", report)
+
+    def test_schedule_match_on_a_union_ordered_by_a_rounded_mean(self):
+        from rbo_verifier.cli import _explain_reductions
+        from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
+
+        def form(side):
+            names = ("k", "mean")
+            group = replace(side.plan.node_map()["g"], aggregates=self.group.aggregates[:1])
+            other = replace(group, id="other")
+            union = UnionAll("both", (UnionInput(group.id, names), UnionInput(other.id, names)), names, False)
+            order = (SortOrder("mean", True, True, BINARY64_ORDER_COMPARISON), SortOrder("k", True, True))
+            sort = replace(self.sort, input=union.id, order=order)
+            return replace(side, plan=Plan((*side.plan.nodes[:-2], group, other, union, sort), sort.id, names, ()))
+
+        a, b = form(self.before), form(self.after)
+        self.plans.update(before=a, after=b, anchor=a)
+        standalone = self.check("verify-reduction-schedules", *self.args, "--rows", "7")
+        report = {"status": "UNKNOWN"}
+        _explain_reductions(report, (a, b), a, 7)
+        self.assertNotIn("schedule_independent_projection", report)
+        self.assertEqual(report["status"], "UNKNOWN")
+        self.assertEqual(report["conditional_proof"]["matched_reductions"], standalone["matched_reductions"])
 
     def test_rounding_in_a_tie_breaker_preserves_only_the_leading_keys(self):
         from rbo_verifier.bundle import logical_reduction_projection

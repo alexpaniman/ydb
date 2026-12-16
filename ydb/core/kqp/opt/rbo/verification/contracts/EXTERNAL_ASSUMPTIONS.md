@@ -40,10 +40,11 @@ Separate DISTINCT reductions may choose representatives and orders
 independently, even when they read the same argument.
 These assumptions do not extend to physical hash routing or legacy plans.
 
-Only the separate [conditional schedule check](../TRUSTED_CORE.md#matching-logical-reduction-schedules)
-can assume `joint_double_reduction_schedules_v1`. Its premise concerns
+Only the [conditional schedule check](../TRUSTED_CORE.md#matching-logical-reduction-schedules)
+can assume `joint_double_reduction_schedules_v1`. It can appear as a nested
+`conditional_proof` in an ordinary `UNKNOWN` report. Its premise concerns
 the entire set of choices across the result, including which representatives
-and reduction orders can occur together. Ordinary verification and the
+and reduction orders can occur together. The overall verdict and the
 reported schedule-independent columns use no such premise.
 
 The row obligation requires **every enabled left/right schedule pair to agree**

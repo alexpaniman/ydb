@@ -122,12 +122,8 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
         report = {"scope": scope + "moment_inputs", "input_conditions": {
             "avg": AVG_INPUT_CONDITION, "stddev_samp": DEVIATION_INPUT_CONDITION}}
     elif schedules:
-        report = {"scope": "logical_pair_with_matching_reduction_schedules",
-                  "schedule_condition": "joint_reduction_schedules_v1",
-                  "assumption": "Both plans allow the same joint visits, flushes and merges on matched input tuples. "
-                                "All traits share each visit and use deterministic state transitions. "
-                                "All consumers share a site's result.",
-                  "claim": "Equality of possible results. Independent runs can round or overflow differently."}
+        from rbo_verifier.bundle import reduction_schedule_condition
+        report = reduction_schedule_condition()
     elif concat:
         report = {"scope": scope + "concat_inputs", "input_condition": "concat_row_bytes_v1"}
     else:
@@ -180,16 +176,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                     report["input_semantic_mode"] = mode
                 if sites:
                     report["matched_reductions"] = sites
-                    if "double_group_traits" in sites[0]:
-                        report.update(
-                            schedule_condition="joint_double_reduction_schedules_v1",
-                            assumption="For each input the plans admit the same nonempty set of joint choices "
-                                       "across all groups and traits. Match DISTINCT representatives, ordered "
-                                       "reduction trees over contributing values after expanding partial states, "
-                                       "operand order, Welford updates and merges, and winners of tied extrema. "
-                                       "Preserve correlations between choices and all uses of each result.",
-                            claim="Equality of possible results under this assumption. Independent runs can differ.",
-                        )
+                    report.update(reduction_schedule_condition(sites))
                 else:
                     report["reason"] = f"could not match joint reduction inputs, sharing and {kind} observations"
                 slots = [{"proved": bool(sites)}]
