@@ -11,8 +11,8 @@ from dataclasses import dataclass, replace
 
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
-    Aggregate, Expr, Filter, Join, Project, Scan, SnapshotError, _plan_descendants, _total_probe_expression,
-    snapshot_expressions,
+    Aggregate, ExistsSubplan, Expr, Filter, InSubplan, Join, Project, Scan, SnapshotError, _closed_probe_input,
+    _plan_descendants, _total_probe_expression, snapshot_expressions,
 )
 from .keys import direct_equalities, scan_unique_key
 from .logical_congruence import (
@@ -34,7 +34,7 @@ class _Product:
 def _reduction_source(validated):
     """Find a common input, possibly feeding several grouping sets."""
     snapshot, plan = validated.snapshot, validated.snapshot.plan
-    if snapshot.stage_graph is not None or plan.subplans:
+    if snapshot.stage_graph is not None:
         return None
     nodes = plan.node_map()
     roots = set()
@@ -133,6 +133,26 @@ def _driving_reads(context, root, seed, joins):
     return tuple(drivers)
 
 
+def _membership_bodies(context, product):
+    """Keep closed IN and EXISTS inputs in the proof of the filtered bag.
+
+    A membership test can reject a visit, but cannot multiply it. Only
+    the lifted predicate and element may depend on the probe. Evaluating
+    a test on extra product rows must be harmless.
+    """
+    nodes = context.nodes
+    bodies = set()
+    for sub in context.snapshot.plan.subplans:
+        if (not isinstance(sub, (ExistsSubplan, InSubplan)) or sub.bound_body
+                or any(c not in product or not isinstance(nodes[c], Filter) for c in sub.consumers)
+                or not _closed_probe_input(sub.root, nodes, context.subplans_by_consumer)):
+            return None
+        bodies.update(_plan_descendants(nodes, sub.root))
+    if not bodies.isdisjoint(product) or any(not context.parents[k] <= bodies for k in bodies):
+        return None
+    return bodies
+
+
 def _product(context, root, row_bound):
     """Require the same left-major enumeration in the reference and compact kernels."""
     nodes, snapshot = context.nodes, context.snapshot
@@ -172,6 +192,10 @@ def _product(context, root, row_bound):
     keep = _plan_descendants(nodes, root)
     if any(len(context.parents[k]) != 1 for k in keep if k != root) or not _feeds_groups(context, root, row_bound):
         return None
+    bodies = _membership_bodies(context, keep)
+    if bodies is None:
+        return None
+    keep = keep | bodies
     # No projections inside the product. In particular retain all driver
     # columns even when the final group observes only a measure.
     plan = replace(snapshot.plan, root=root, output=tuple(sorted(context.schemas[root])),

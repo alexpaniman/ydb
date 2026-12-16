@@ -27,7 +27,7 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 All 160 frozen queries enter verification. The verifier decides 882 of
-886 rewrites at two rows and 872 at 10¹⁸ rows per table. Both totals
+886 rewrites at two rows and 873 at 10¹⁸ rows per table. Both totals
 include the same three counterexamples. These are the
 first unresolved obligations reported by the ordinary logical checks.
 One comparison can require more than one condition.
@@ -35,7 +35,7 @@ One comparison can require more than one condition.
 | Comparison | Rows per table | Integral AVG or deviation | Scalar error | Decimal SUM | Concat | Total unknown |
 |---|---:|---:|---:|---:|---:|---:|
 | Rewrite | 2 | 0 | 4 | 0 | 0 | 4 |
-| Rewrite | 10¹⁸ | 5 | 3 | 4 | 2 | 14 |
+| Rewrite | 10¹⁸ | 4 | 3 | 4 | 2 | 13 |
 | Whole logical result | 2 | 0 | 3 | 0 | 0 | 3 |
 | Whole logical result | 10¹⁸ | 4 | 2 | 2 | 1 | 9 |
 
@@ -66,7 +66,7 @@ assumed in the table of unrestricted results.
 
 The [filtered product proof](TRUSTED_CORE.md#filtered-products-feeding-logical-aggregates)
 closes filter pushdown in TPC-DS Q7, Q13, Q17, Q22, Q25, Q26, Q27,
-Q39 and Q85. Q17 and Q25 allow repeated catalog purchases by the
+Q35, Q39 and Q85. Q17 and Q25 allow repeated catalog purchases by the
 same customer for the same item. Both plans feed the same sequence
 of matching rows to the aggregates. No restriction on quantities,
 order counts or monetary totals is required. At two rows the verifier
@@ -80,9 +80,19 @@ The physical checks still need separate reasoning about shuffles.
 |---|---:|---:|---:|
 | 2 | 879 | 3 | 4 |
 | 3 | 877 | 3 | 6 |
-| 10 | 875 | 3 | 8 |
-| 1,000,000 | 873 | 3 | 10 |
-| 10¹⁸ | 869 | 3 | 14 |
+| 10 | 876 | 3 | 7 |
+| 1,000,000 | 874 | 3 | 9 |
+| 10¹⁸ | 870 | 3 | 13 |
+
+Compared with `55e02dd2a70`, the [Q35 filter pushdown](#five-identical-inputs-to-avg-in-tpc-ds-q35)
+now proves at 10, 10⁶ and 10¹⁸ rows without restrictions on the
+demographic columns. The next stage replaces EXISTS with joins.
+It still blocks the whole logical proof at the largest bound.
+Seven of 15,188 logical reports changed. Four gained proofs, including
+a separate ten-row check. Two smaller bounds reuse the 10¹⁸ proof.
+The whole Q35 proof chain advances from link 2 to link 3. All 386
+physical reports matched at three bounds. All 2,264 verifier tests
+and 61 inspector tests passed.
 
 Compared with `ceed1379dff`, the repeated-match proof covers Q17 at
 all five bounds and Q25 at 10¹⁸. The [offline example](native_adapter/README.md#comparing-possible-rounded-results)
@@ -4137,14 +4147,14 @@ It proves the listed columns as a tuple with the original row multiplicities,
 ordering and limits. It uses the original row bound and needs no matching
 schedule premise. The full results remain open.
 
-At 10¹⁸ rows per table this covers 7 of the 14 open rewrites and 4
+At 10¹⁸ rows per table this covers 6 of the 13 open rewrites and 4
 of the 9 open whole logical results. Each row below gives the number
 of proved positions **per comparison**, including the whole result.
 
 | Query | Rewrites | Proved positions | Remaining outputs |
 |---|---:|---:|---|
 | TPC-DS Q27 | 1 | 6 / 7 | First average |
-| TPC-DS Q35 | 2 | 15 / 18 | Three averages |
+| TPC-DS Q35 | 1 | 15 / 18 | Three averages |
 | TPC-DS Q77 | 3 | 2 / 5 | Three monetary totals |
 | ClickBench Q10 | 1 | 4 / 5 | Average resolution width |
 
@@ -4210,7 +4220,7 @@ and declined 2,176, agreeing with the reference throughout.
 
 At 10¹⁸ rows the ordinary logical command reports a
 [conditional proof](native_adapter/README.md#comparing-possible-rounded-results)
-under matching schedules for 8 of 14 open rewrites (five with rounding
+under matching schedules for 7 of 13 open rewrites (four with rounding
 and three with Decimal SUM) and 5 of 9 open whole logical results.
 These counts assume matching schedules. The top-level verdict stays
 `UNKNOWN`, even when the report also proves a subset of columns without
@@ -4772,19 +4782,44 @@ differ by one. The plans' actual reduction schedules remain unresolved.
 
 ### Five identical inputs to AVG in TPC-DS Q35
 
-Decorrelation and the first logical rewrite prove at 10¹⁸ rows per table
-without an AVG stability condition. The [lookup proof](TRUSTED_CORE.md#matching-visits-through-logical-lookups)
-checks that the store, web and catalog lookups preserve the input visits.
-Filter pushdown, IN/EXISTS inlining and the whole logical result still
-have open rounding obligations at that bound.
+Filter pushdown, decorrelation and the first logical rewrite prove at
+10¹⁸ rows per table without an AVG stability condition. Filter pushdown
+retains all three EXISTS tests inside the [product proof](TRUSTED_CORE.md#filtered-products-feeding-logical-aggregates).
+The [lookup proof](TRUSTED_CORE.md#matching-visits-through-logical-lookups)
+checks that the later changes to store, web and catalog lookups
+preserve the input visits.
+
+IN/EXISTS inlining and the whole logical result still have open rounding
+obligations at that bound. Consider customers 1 and 2, both with a
+qualifying store sale. Only customer 1 has a web sale and only customer
+2 has a catalog sale. Give them different dependent counts so that
+the order is visible at the group input. Before inlining, the filter
+keeps both customers in order. The reference left join emits the catalog match before the
+unmatched customer, reversing their order. The compact lookup preserves
+it. Z3 confirmed both sequences on the captured inputs. This difference
+in visits alone establishes no difference in final averages.
 
 ```bash
-for stage in decorrelation logical-rewrites-i; do
+for stage in push-filters-before-inlining decorrelation logical-rewrites-i; do
   pair="$corpus/cases/tpcds-q35-r0-s0-$stage"
   bin/kqp_rbo_verify --native "$pair/before.json" "$pair/after.json" \
     --observation "$pair/observation.json" --rows 1000000000000000000 --solver "$solver"
 done
 ```
+
+For filter pushdown the standalone check at 10¹⁸ rows used 3.23 CPU
+seconds, down from 4.47 at `55e02dd2a70`. At five rows it used 3.48
+seconds, down from 4.55. Each figure averages two runs on one CPU in
+opposite binary orders, including startup. Both directions proved at
+2, 3, 4, 5, 10, 10⁶ and 10¹⁸ rows. Changing scan or join predicates,
+forcing a filter or EXISTS predicate to FALSE, or dropping a condition
+inside EXISTS blocked all 92 altered comparisons.
+
+On 16 generated pairs with two membership tests the proof matched
+the explicit two-row input sequences. Changing an inner comparison
+to read another outer column produced 16 more pairs. The proof
+declined each and Z3 found a difference in every case, with and
+without key compaction.
 
 Median elapsed times include startup in four fresh processes per binary,
 alternating versions on one CPU. Each row measures the change that first
