@@ -20,6 +20,7 @@ from .ir import (
     plan_node_inputs,
 )
 from .relation import Evaluator, MismatchBranch, Relation, RelationFamily, slice_can_avoid, successful_family_reachable
+from .scalar import Value
 from .types import family
 
 if TYPE_CHECKING:
@@ -285,14 +286,6 @@ def preserves_filter_demand(snapshot: Snapshot) -> bool:
 _COMPARISONS = {"eq", "lt", "lte", "gt", "gte"}
 
 
-def _without_negation(predicate: Expr) -> Expr:
-    # NOT must read its operand even when that operand is NULL. This
-    # simplification is for demand only, never for comparing result rows.
-    while predicate.kind == "not":
-        predicate, = predicate.args
-    return predicate
-
-
 def comparison_input(nodes, test: Filter):
     """Trace all filter operands for demand, including simultaneous aliases."""
     def substitute(term, copies):
@@ -302,7 +295,7 @@ def comparison_input(nodes, test: Filter):
             return term
         return replace(term, args=tuple(substitute(a, copies) for a in term.args))
 
-    node, predicate = nodes[test.input], _without_negation(test.predicate)
+    node, predicate = nodes[test.input], test.predicate
     while _plain_projection(node):
         aliases = {c.output: c.expression for c in node.columns}
         if not _total_probe_expression(predicate) or not expression_columns(predicate) <= aliases.keys():
@@ -373,26 +366,53 @@ def _choice_gate(term: Expr, index: int) -> tuple[Expr, ...] | None:
     return _gate(condition, index == 1)
 
 
-def read_conditions(predicate: Expr, value: str, probe_columns: Mapping[str, Column],
-                    *, nullable_value: bool) -> tuple[Expr, ...] | None:
-    """Sufficient conditions on one probe for a checked comparison or NULL test.
+@dataclass(frozen=True)
+class BooleanDecision:
+    """A second way to force a read when the path alone is insufficient."""
+    predicate: Expr
+    name: str
+    gates: tuple[Expr, ...] | None
+
+    def changes(self, row, scalar):
+        # A filter can distinguish TRUE from NULL, but rejects both FALSE
+        # and NULL. Keep every enclosing NOT and change all aliases together.
+        def accepted(bit):
+            probe = {**row.values, self.name: Value("Bool", smt.FALSE, bit)}
+            return scalar.is_true(scalar.evaluate(self.predicate, probe))
+
+        return smt.not_(smt.eq(accepted(smt.TRUE), accepted(smt.FALSE)))
+
+
+ReadConditions = tuple[Expr, ...] | BooleanDecision
+
+
+def read_conditions(predicate: Expr, field: Column, probe_columns: Mapping[str, Column]) -> ReadConditions | None:
+    """Sufficient conditions on one probe for a checked filter input.
 
     Follow the selected expression all the way to the checked field.
     Every condition must be evaluable before attaching the lookup.
+    Use the field's nullability before any outer join padding.
     """
     if not _total_probe_expression(predicate):
         return None
-    path = _read_path(predicate, value)
-    if not path:
+    if not (expression_columns(predicate) - {field.name}).issubset(probe_columns):
         return None
+    path = _read_path(predicate, field.name)
+    if path is None:
+        return None
+    gates = _path_conditions(path, field, probe_columns)
+    if field.type == "Bool" and gates != ():
+        return BooleanDecision(predicate, field.name, gates)
+    return gates
+
+
+def _path_conditions(path, field, probe_columns):
     conditions = []
     tested = False
     for term, index in reversed(path):
         siblings = [arg for i, arg in enumerate(term.args) if i != index]
-        for arg in siblings:
-            fields = expression_columns(arg)
-            if value in fields or not fields <= probe_columns.keys():
-                return None
+        if any(field.name in expression_columns(arg) for arg in siblings):
+            return None
         if term.kind == "not":
             continue
         if term.kind in {"and", "or"}:
@@ -406,14 +426,14 @@ def read_conditions(predicate: Expr, value: str, probe_columns: Mapping[str, Col
         elif term.kind == "exists":
             # A left join can know a required payload is present from
             # the match flag alone. Inspect nullability before padding.
-            if tested or not nullable_value or term.args[0].kind != "column":
+            if tested or not field.nullable or term.args[0].kind != "column":
                 return None
             tested = True
         elif term.kind in _COMPARISONS and not tested:
             tested = True
             other, = siblings
             direct = term.args[index].kind == "column"
-            if term.null_safe and direct and nullable_value:
+            if term.null_safe and direct and field.nullable:
                 continue  # Even a NULL probe needs the checked NULL flag.
             if other.kind == "literal" and other.value is not None:
                 continue
@@ -424,14 +444,23 @@ def read_conditions(predicate: Expr, value: str, probe_columns: Mapping[str, Col
                 conditions.append(present)
         else:
             return None
-    return tuple(conditions) if tested else None
+    # A Bool can supply the predicate itself, including through NOT,
+    # neutral siblings and selected branches. An empty path is a direct
+    # read. Every other type needs an explicit comparison or NULL test.
+    return tuple(conditions) if tested or field.type == "Bool" else None
 
 
 def _requires_read(row, scalar, conditions):
-    return smt.and_(row.present, *(scalar.is_true(scalar.evaluate(term, row.values)) for term in conditions))
+    changed = smt.FALSE
+    if isinstance(conditions, BooleanDecision):
+        changed = conditions.changes(row, scalar)
+        conditions = conditions.gates
+    forced = smt.FALSE if conditions is None else smt.and_(
+        *(scalar.is_true(scalar.evaluate(term, row.values)) for term in conditions))
+    return smt.and_(row.present, smt.or_(changed, forced))
 
 
-def matched_failure(relation: Relation, count: str, scalar, conditions: tuple[Expr, ...] = ()):
+def matched_failure(relation: Relation, count: str, scalar, conditions: ReadConditions = ()):
     """Only a present probe row with a matching, failing group demands an error."""
     return smt.or_(*(smt.and_(
         _requires_read(row, scalar, conditions),
@@ -496,8 +525,7 @@ def _can_avoid_failure(evaluator, checked, side, complete_output, page, global_p
         return None
     conditions = ()
     if test is not None:
-        conditions = read_conditions(predicate, value, evaluator.schemas[join.left],
-                                     nullable_value=evaluator.schemas[checked.id][value].nullable)
+        conditions = read_conditions(predicate, evaluator.schemas[checked.id][value], evaluator.schemas[join.left])
         if conditions is None:
             return None
     elif not complete_output or value not in visible:

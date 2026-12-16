@@ -592,6 +592,53 @@ class GlobalScalarTests(unittest.TestCase):
                 self.assertEqual(self.solve(left, right, 2, explicit=True).status, expected)
                 self.assertEqual(self.solve(left, right, 10**18).status, expected)
 
+    def test_boolean_read_paths_use_only_the_checked_value_and_probe(self):
+        from rbo_verifier.logical_scalar import read_conditions
+
+        flag = Column("s", "Bool", True)
+        fields = {"gate": Column("gate", "Bool", True)}
+        scalar, gate = col("s"), col("gate")
+        for field in (flag, replace(flag, nullable=False)):
+            self.assertEqual(read_conditions(scalar, field, fields), ())
+            self.assertEqual(read_conditions(Expr("not", (scalar,)), field, fields), ())
+            self.assertEqual(read_conditions(Expr("and", (gate, scalar)), field, fields).gates, (gate,))
+            self.assertEqual(read_conditions(Expr("or", (scalar, gate)), field, fields).gates, (Expr("not", (gate,)),))
+        self.assertIsNone(read_conditions(scalar, replace(flag, type="Int64"), fields))
+        self.assertIsNone(read_conditions(gate, flag, fields))
+        self.assertIsNone(read_conditions(Expr("or", (scalar, col("other"))), flag, fields))
+        self.assertIsNone(read_conditions(Expr("or", (scalar, scalar)), flag, fields).gates)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_global_boolean_filter_can_bypass_the_only_checked_value(self):
+        def boolean(s, predicate):
+            s = self.same_table(s)
+            table, *other = s.tables
+            table = replace(table, columns=(Column("v", "Bool", False),))
+            subs = tuple(replace(sub, output=replace(sub.output, type="Bool")) for sub in s.plan.subplans)
+            nodes = s.plan.node_map()
+            nodes["test"] = replace(nodes["test"], predicate=predicate)
+            if "group" in nodes:
+                count, minimum = nodes["group"].aggregates
+                nodes["group"] = replace(nodes["group"], aggregates=(count, replace(minimum, output_type="Bool")))
+            return replace(s, tables=(table, *other), plan=replace(s.plan, nodes=tuple(nodes.values()), subplans=subs))
+
+        scalar = col("s")
+        fallback = Expr("if_present", (scalar, Expr("bound", depth=0), TRUE), result_type="Bool", nullable=False)
+        missing = Expr("null", result_type="Bool", nullable=True)
+        yes = Expr("if", (TRUE, TRUE, missing), result_type="Bool", nullable=True)
+        choice = Expr("if", (fallback, yes, missing), result_type="Bool", nullable=True)
+        # TRUE and NULL differ as filter results. Under NOT the same
+        # alternatives become FALSE and NULL, both of which discard a row.
+        for predicate, expected in ((scalar, "VERIFIED_BOUNDED"), (fallback, "VERIFIED_BOUNDED"),
+                                    (choice, "VERIFIED_BOUNDED"), (Expr("not", (choice,)), "UNKNOWN"),
+                                    (Expr("or", (scalar, scalar)), "VERIFIED_BOUNDED"),
+                                    (Expr("or", (scalar, Expr("not", (scalar,)))), "UNKNOWN"),
+                                    (Expr("or", (col("p"), scalar)), "UNKNOWN")):
+            a, b = (boolean(s, predicate) for s in pair())
+            for left, right in ((a, b), (b, a)):
+                self.assertEqual(self.solve(left, right, 2, explicit=True).status, expected)
+                self.assertEqual(self.solve(left, right, 10**18).status, expected)
+
     def test_or_needs_a_false_sibling_even_when_the_operand_is_required(self):
         from rbo_verifier.logical_scalar import read_conditions
 
@@ -601,11 +648,11 @@ class GlobalScalarTests(unittest.TestCase):
         negated = Expr("not", (gate,))
         for sibling, expected in ((gate, negated), (negated, gate)):
             predicate = Expr("not", (Expr("or", (test, sibling)),))
-            conditions = read_conditions(predicate, "s", fields, nullable_value=True)
+            conditions = read_conditions(predicate, Column("s", "Int64", True), fields)
             self.assertEqual(conditions, (expected,))
         for other in (test, Expr("exists", (col("unrelated"),))):
             predicate = Expr("or", (test, other))
-            self.assertIsNone(read_conditions(predicate, "s", fields, nullable_value=True))
+            self.assertIsNone(read_conditions(predicate, Column("s", "Int64", True), fields))
 
     def test_optional_choices_cannot_leak_bound_values_or_skip_presence(self):
         from rbo_verifier.ir import _infer_expr
@@ -621,7 +668,7 @@ class GlobalScalarTests(unittest.TestCase):
 
         def needs(predicate):
             _infer_expr(predicate, {**fields, "s": Column("s", "Int64", True)}, "predicate")
-            return read_conditions(predicate, "s", fields, nullable_value=True)
+            return read_conditions(predicate, Column("s", "Int64", True), fields)
 
         self.assertEqual(needs(Expr("eq", (other, fallback))), (
             Expr("exists", (other,)), Expr("not", (Expr("exists", (col("q"),)),))))

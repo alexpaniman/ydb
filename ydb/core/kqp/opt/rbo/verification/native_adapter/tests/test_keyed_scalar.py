@@ -858,6 +858,18 @@ class AssignedScalarTests(unittest.TestCase):
 
 class KeyedScalarTests(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_boolean_lookup_needs_a_read_in_each_failing_group(self):
+        for domain in (True, False):
+            for predicate in (col("s"), Expr("not", (col("s"),))):
+                a, b = (change(s, "use", predicate=predicate) for s in pair(domain=domain, payload="Bool"))
+                for left, right in ((a, b), (b, a)):
+                    self.assertEqual(proves(left, right), domain)
+                    problem = verify.build_transformation_pair_problem(
+                        left, right, 2, 5000, observation_snapshot=a, explicit_rows=True)
+                    expected = "VERIFIED_BOUNDED" if domain else "UNKNOWN"
+                    self.assertEqual(verify.solve(problem, SOLVER, 2, 5000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_returned_page_preserves_the_skipped_and_visible_probes(self):
         # A duplicate needs ids 1 and 2. At offset 1 the page must see
         # one of them until BOTH -1 and 0 can precede them.

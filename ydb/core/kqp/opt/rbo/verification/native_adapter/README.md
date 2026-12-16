@@ -1222,6 +1222,14 @@ behavior without a timing assumption. For comparisons such as
 The ordinary verifier requires a non-NULL operand to establish demand.
 The consumer hypothesis assumes evaluation on every comparison input.
 
+For a Boolean lookup, the ordinary verifier also handles a direct
+`WHERE (SELECT flag FROM rhs)`. It can prove that a probe needs the
+flag by checking whether changing it from TRUE to FALSE would change
+the filter's decision. A global scalar needs one such probe when its
+lookup fails. A correlated scalar needs a probe of a failing group.
+The [Boolean examples](../BENCHMARK_COVERAGE.md#boolean-scalar-filters)
+include cases where every failing group can be skipped.
+
 For a comparison moved from a filter into a keyless inner join,
 `logical_checked_filter_congruence` can prove that a single global
 COUNT/MIN result preserves the probe visits. For a range it also checks

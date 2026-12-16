@@ -878,6 +878,40 @@ def scalar_branch_cases():
                     yield ScalarCase(sql, required, sample_value=1 if lookup == "r.e>0l" else None)
 
 
+def scalar_boolean_cases():
+    """Use a required or nullable Bool directly as a filter decision."""
+    for key in ("", "r.b = s.b AND "):
+        for field in ("r.c", "r.d"):
+            scalar = f"(SELECT {field} FROM `/Root/t1` AS r WHERE {key}r.a > 0l)"
+            # Two positive primary keys cannot both equal 1. Keys 3 and
+            # 4 can both avoid the scalar in every optional-read case.
+            for predicate, required in (
+                ("{}", True),
+                ("NOT ({})", True),
+                ("COALESCE({}, false)", True),
+                ("COALESCE({}, true)", True),
+                ("s.a != 1l AND {}", True),
+                ("s.a < 3l AND {}", False),
+                ("{} OR s.a = 1l", True),
+                ("{} OR s.a > 0l", False),
+                ("IF(s.a != 1l, {}, false)", True),
+                ("IF(s.a = 1l, {}, false)", False),
+                ("s.d AND {}", False),
+                ("{} OR s.c", False),
+                ("NOT (s.a = 1l OR ({} AND s.a > 0l))", True),
+                ("NOT (s.a != 1l OR ({} AND s.a > 0l))", False),
+                ("IF({} ?? false, s.a > 0l, s.a < 0l)", True),
+                ("IF({} ?? false, s.c, s.d)", False),
+                ("IF({} ?? false, s.a > 0l, CAST(NULL AS Bool?))", True),
+                ("NOT IF({} ?? false, s.a > 0l, CAST(NULL AS Bool?))", False),
+                ("IF({} ?? false, s.a < 0l, CAST(NULL AS Bool?))", False),
+                ("NOT IF({} ?? false, s.a < 0l, CAST(NULL AS Bool?))", True),
+            ):
+                sql = ("PRAGMA YqlSelect = 'force';\n"
+                       f"SELECT s.a AS k FROM `/Root/t1` AS s WHERE {predicate.format(scalar)};")
+                yield ScalarCase(sql, required, sample_value=predicate == "{} OR s.c")
+
+
 def scalar_choice_cases():
     """Force or bypass a scalar check with IF, CASE, COALESCE and nullable arithmetic."""
     for key in ("", "r.b=s.b AND "):
@@ -970,6 +1004,7 @@ SCALAR_SUITES = {
     "global-gates": ("GeneratedGate", global_gate_cases),
     "keyed-gates": ("GeneratedGate", keyed_gate_cases),
     "scalar-branches": ("GeneratedBranch", scalar_branch_cases),
+    "scalar-booleans": ("GeneratedBoolean", scalar_boolean_cases),
     "scalar-choices": ("GeneratedChoice", scalar_choice_cases),
     "global-pages": ("GeneratedPage", global_page_cases),
     "nullable-scalars": ("GeneratedNullable", nullable_scalar_cases),
@@ -1224,6 +1259,9 @@ def prepare(directory, suite="subqueries"):
             return finish(global_scalar_schema())
         if suite in ("keyed-gates", "scalar-branches", "scalar-choices"):
             return finish([f"CREATE TABLE `/Root/t1` ({keyed_fields}, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
+        if suite == "scalar-booleans":
+            return finish(["CREATE TABLE `/Root/t1` (a Int64 NOT NULL, b Int64 NOT NULL, c Bool NOT NULL, "
+                           "d Bool, PRIMARY KEY (a)) WITH (STORE=COLUMN);"])
         fields = "a Int64 NOT NULL, b Int64 NOT NULL, c Int64 NOT NULL, e Int64"
         if suite == "scalar-types":
             for name, dtype in SCALAR_FIELDS.items():
