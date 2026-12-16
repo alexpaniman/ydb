@@ -1516,6 +1516,8 @@ It validates both resulting plans and separately proves the complete
 successful result. A failure to establish either part leaves the original
 guard obligations in the row model.
 
+#### Checked scalar comparisons
+
 The [checked filter proof](rbo_verifier/subquery_congruence.py) reports
 `logical_checked_filter_congruence`. Both plans already contain the same
 checked scalar producers. Each produces one row through a keyless COUNT
@@ -1554,7 +1556,8 @@ through copies to its comparison with a probe column.
   the two checks to fail together.
 
 For the range proof each COUNT includes every row of a single-key
-DISTINCT, including one row for NULL when present. The verifier compares
+DISTINCT, including one row for NULL when present. The verifier bounds
+each COUNT input below 2⁶⁴, independently of the probe size. It compares
 the underlying integer bags, allowing aliases and addition or subtraction
 of a same-type literal. These maps preserve NULL and are bijections even
 across integer wraparound. The two DISTINCT results can have different
@@ -1565,9 +1568,26 @@ the check on the lower bound.
 The verifier constructs the local change with every count check intact
 and compares the complete result to the other plan by projection
 congruence. This preserves the checked producers even for an empty
-probe. It separately compares the bags with the checked outputs replaced
-by their values, to verify ordinary computations and order-independent
-reductions. This second check alone cannot establish equivalence.
+probe.
+
+For one direct comparison or the two range comparisons, the global
+COUNT/MIN on each right input yields exactly one row even on empty input.
+Before the rewrite, each left occurrence contributes exactly one candidate
+to the filter. After the rewrite, the first keyless inner join keeps that
+occurrence precisely when the lower comparison is TRUE. For a range, the
+second join keeps it precisely when the upper comparison is also TRUE.
+On successful executions the same live rows reach the next operator in
+the same order, including duplicates. The [checker](rbo_verifier/subquery_congruence.py)
+matches every remaining operator and accumulator through projection
+congruence with trait reuse disabled. It can replay the same logical
+visits and merges even when one visit order can overflow a Decimal SUM
+and another can cancel the inputs before overflow.
+
+For other changes, including moving a comparison below a left join or
+turning membership into a semijoin, the verifier separately compares the
+bags with the checked outputs replaced by their values, to verify ordinary
+computations and order-independent reductions. This second check alone
+cannot establish equivalence.
 The proof applies to logical pairs with a bag observation, including
 bags below matching terminal sorts with positive blocking limits.
 

@@ -1215,6 +1215,14 @@ behavior without a timing assumption. For comparisons such as
 The ordinary verifier requires a non-NULL operand to establish demand.
 The consumer hypothesis assumes evaluation on every comparison input.
 
+For a comparison moved from a filter into a keyless inner join,
+`logical_checked_filter_congruence` can prove that a single global
+COUNT/MIN result preserves the probe visits. For a range it also checks
+that a skipped upper comparison cannot hide an independent scalar error.
+This lets the verifier [match the input order](../TRUSTED_CORE.md#checked-scalar-comparisons)
+of a following Decimal SUM in TPC-DS Q54 even when different partial
+sums could overflow. The proof covers that logical rewrite only.
+
 For a grouped lookup, the checker follows the count through a left join
 to a comparison or a direct output projection. Producer timing checks
 all groups. Consumer timing checks only the groups matched at that site.

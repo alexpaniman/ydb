@@ -27,7 +27,7 @@ this directory; use `--check` to check this document without writing it.
 ## Current offline results
 
 All 160 frozen queries enter verification. The verifier decides 881 of
-886 rewrites at two rows and 861 at 10¹⁸ rows per table. Both totals
+886 rewrites at two rows and 862 at 10¹⁸ rows per table. Both totals
 include the same three counterexamples. These are the
 first unresolved obligations reported by the ordinary logical checks.
 One comparison can require more than one condition.
@@ -35,7 +35,7 @@ One comparison can require more than one condition.
 | Comparison | Rows per table | Integral AVG or deviation | Scalar error | Decimal SUM | Concat | Total unknown |
 |---|---:|---:|---:|---:|---:|---:|
 | Rewrite | 2 | 1 | 4 | 0 | 0 | 5 |
-| Rewrite | 10¹⁸ | 14 | 3 | 6 | 2 | 25 |
+| Rewrite | 10¹⁸ | 14 | 3 | 5 | 2 | 24 |
 | Whole logical result | 2 | 1 | 3 | 0 | 0 | 4 |
 | Whole logical result | 10¹⁸ | 11 | 2 | 3 | 1 | 17 |
 
@@ -59,9 +59,9 @@ with an open stage at two rows. These counts describe the individual
 rewrites. The [physical endpoint check](#physical-endpoint-results)
 compares the Initial and routed Final results directly.
 
-All six Decimal SUM rewrite gaps at 10¹⁸ have [conditional proofs](native_adapter/README.md#bounding-decimal-sums-across-joins)
+All five Decimal SUM rewrite gaps at 10¹⁸ have [conditional proofs](native_adapter/README.md#bounding-decimal-sums-across-joins)
 that retain the row limit on every table. Q25 limits sales per customer
-and item, two Q54 checks limit store sales per customer, and three Q77
+and item, Q54 scalar inlining limits store sales per customer, and three Q77
 checks limit the ranges of the two call center keys. Q54 scalar inlining
 also needs the calendar dependency above. None of these conditions is
 assumed in the table of unrestricted results.
@@ -3893,7 +3893,7 @@ the three replayed counterexamples unchanged.
 |---|---|---:|---:|
 | 2 | Stage | 4 | 1 |
 | 2 | Whole logical result slot | 3 | 1 |
-| 10¹⁸ | Stage | 12 | 15 |
+| 10¹⁸ | Stage | 11 | 13 |
 | 10¹⁸ | Whole logical result slot | 7 | 10 |
 
 Use the following options with `verify` for the first group. Each listed
@@ -3906,7 +3906,7 @@ apply only to the corresponding query.
 | TPC-DS Q6 | 1 | `--determines /Root/test/ds/date_dim:d_year,d_moy=d_month_seq` |
 | TPC-DS Q14 second result | 2 | `--determines /Root/test/ds/date_dim:d_year,d_moy,d_dom=d_date_sk` |
 | TPC-DS Q25 | 1 | `--integer-range /Root/test/ds/item.i_item_sk=1..502000` <br> `--integer-range /Root/test/ds/store_sales.ss_ticket_number=1..24000000000` <br> `--integer-range /Root/test/ds/catalog_sales.cs_order_number=1..16000000000` |
-| TPC-DS Q54 | 2 | `--determines /Root/test/ds/date_dim:d_year,d_moy=d_month_seq` <br> `--table-rows /Root/test/ds/store=10000001000` |
+| TPC-DS Q54 | 1 | `--determines /Root/test/ds/date_dim:d_year,d_moy=d_month_seq` <br> `--table-rows /Root/test/ds/store=10000001000` |
 | TPC-DS Q77 | 3 | `--integer-range /Root/test/ds/catalog_sales.cs_call_center_sk=1..60` <br> `--integer-range /Root/test/ds/catalog_returns.cr_call_center_sk=1..60` |
 | TPC-DS Q84 | 2 | `--max-text-bytes /Root/test/ds/customer.c_first_name=2147483646` |
 
@@ -4062,7 +4062,7 @@ It proves the listed columns as a tuple with the original row multiplicities,
 ordering and limits. It uses the original row bound and needs no matching
 schedule premise. The full results remain open.
 
-At 10¹⁸ rows per table this covers 14 of the 25 open rewrites and 10
+At 10¹⁸ rows per table this covers 14 of the 24 open rewrites and 10
 of the 17 open whole logical results. Each row below gives the number
 of proved positions **per comparison**, including the whole result.
 
@@ -4139,7 +4139,7 @@ and declined 2,176, agreeing with the reference throughout.
 
 The ordinary logical command reports a [conditional proof](native_adapter/README.md#comparing-possible-rounded-results)
 at the original bound for Q17's open rewrite and whole logical result at
-two rows. At 10¹⁸ this covers 18 of 25 open rewrites (14 with rounding
+two rows. At 10¹⁸ this covers 18 of 24 open rewrites (14 with rounding
 and four with Decimal SUM) and 13 of 17 open whole logical results.
 These counts assume matching schedules. The top-level verdict stays
 `UNKNOWN`, even when the report also proves a subset of columns without
@@ -4613,8 +4613,8 @@ decline the proof. All 28 changes were rejected. In Q77 the inner
 subtotals pass the ordinary arithmetic checks even after copying.
 Only the three outer groups need matched schedules.
 
-Q54 also has checked scalar subqueries. The logical rewrites I comparison
-proved with both the schedule condition and
+Q54 also has checked scalar subqueries. Before the [singleton join proof](#q54-range-comparisons),
+the logical rewrites I comparison proved with both the schedule condition and
 `--determines /Root/test/ds/date_dim:d_moy,d_year=d_month_seq`.
 The schedule condition alone left it open. Scalar inlining and the
 whole Q54 plan remained open even with both conditions. The standalone
@@ -4841,17 +4841,39 @@ two-row time changed from 0.97 to 0.92 seconds for Q6 and from 1.93 to
 1.83 seconds for Q14. These times include startup. The earlier revision
 `f7fbafceac8` returned UNKNOWN for both.
 
-Verifier `4c9dcf8138a` also proves Q54 logical rewrites I at two, three,
-ten and one million rows per table. The two range bounds select distinct
+#### Q54 range comparisons
+
+Q54 logical rewrites I proves at all five bounds, including 10¹⁸ rows
+per table. The two range bounds select distinct
 month numbers from the same dates after adding 1 and 3 respectively.
 Both shifts preserve distinctness, including NULL, so both lookups have
 the same row count. The lower check catches any cardinality error that
 the upper comparison might skip when the filter becomes two inner joins.
-The [proof](TRUSTED_CORE.md) checks the successful result separately.
-At 10¹⁸ the join on county and state can repeat a sale for many stores.
-The verifier cannot rule out Decimal SUM overflow at that bound.
+The [proof](TRUSTED_CORE.md#checked-scalar-comparisons) uses the single COUNT/MIN result on each
+right side to match every surviving sale in order. Even when the join
+on county and state repeats a sale for many stores, both sides can
+replay the same partial sums. The earlier filter pushdown still has
+a success-versus-error counterexample.
 
-The full two-row SMT cross-check timed out. Splitting it at the input
+```bash
+pair="$corpus/cases/tpcds-q54-r0-s0-logical-rewrites-i"
+bin/kqp_rbo_verify --native "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --rows 1000000000000000000 --solver "$solver"
+```
+
+In four alternating fresh processes per version on one CPU, median
+time for this command fell from 1.21 seconds at `796aec6478a` to
+0.78 seconds. All 35 individual changes to captured predicates, offsets
+or guard checks prevented structural proof in both directions. The
+[row tests](ut/test_physical_congruence.py) check the successful sum,
+errors, a changed sum argument and the Uint64 count limit.
+
+Of 15,188 logical reports, only this rewrite changed. The 10¹⁸ verdict
+became `VERIFIED_BOUNDED` and the sweep reused it at four smaller bounds.
+All 386 physical captures matched the previous reports at three bounds.
+All 2,246 verifier tests and 61 inspector tests passed.
+
+At `4c9dcf8138a` the full two-row SMT cross-check timed out. Splitting it at the input
 to the range filter worked. Z3 verified the same bag of customer, price
 and month on both sides. The key constraints bound that bag at four
 rows. Z3 then verified the rest of the computation for an arbitrary bag
