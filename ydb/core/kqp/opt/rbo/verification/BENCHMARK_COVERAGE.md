@@ -5175,6 +5175,33 @@ two-row time changed from 0.97 to 0.92 seconds for Q6 and from 1.93 to
 1.83 seconds for Q14. These times include startup. The earlier revision
 `f7fbafceac8` returned UNKNOWN for both.
 
+#### Join order across projections
+
+The [traversal check](TRUSTED_CORE.md#comparing-join-visits-across-projections)
+was exercised on 288 generated pairs. The inputs varied cross, inner,
+left and right joins, uniqueness, nullable keys, the side receiving
+a projection and the order of duplicate aliases. At two rows Z3 compared
+the live amount sequences feeding SUM with key propagation off and on.
+The structural checker proved 268 pairs in both directions at 10¹⁸.
+All 268 matched in both row checks. The remaining 20 were declined.
+Twelve had a sequence difference in both modes and eight only with
+propagation off. A sequence difference is evidence against this proof
+method. It does not by itself establish an optimizer bug.
+
+On the frozen plans, alternate names for the same key occur in Q6
+pruning and inlining and in both outer joins of Q77 inlining. At two
+rows Z3 found matching join-key sequences for each of the four pairs
+with and without propagation. Each pair admitted a mix of matches and
+misses and distinguished a false join predicate. With propagation,
+the Q6 comparisons used two candidate positions per side instead of
+56 and the Q77 comparisons used two instead of six.
+
+Relative to `214f244620c`, all 15,188 logical verdicts and all 386
+physical reports at three bounds were unchanged. Only the values of
+one Q14 scalar timing example differed across the logical replays.
+Fixing the old and new input rows reproduced the same guards and
+outcomes on both the populated and lookup-only databases.
+
 #### Q54 range comparisons
 
 For the [whole logical result](native_adapter/README.md#bounding-decimal-sums-across-joins),

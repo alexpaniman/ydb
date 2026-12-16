@@ -27,6 +27,7 @@ from .outcomes import (
     MAX_OUTCOME_COMPARISONS, ExecutionStatus, FamilyMismatch, MismatchBranch, language_mismatch,
 )
 from . import keys as key_facts
+from .cross_schedule import delayed_product, direct_unique_rhs_scan
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import plan_node_inputs  # noqa: F401 - public traversal helper used by verifier callers
 from .ir import (
@@ -1976,78 +1977,19 @@ class Evaluator:
     ) -> _DelayedCrossPlan | None:
         """Admit and schedule a private spine without evaluating or pruning rows."""
 
-        if (
-            self.snapshot.stage_graph is not None
-            or node.id in self.subplans_by_consumer
-            or (node.id, 0) in self.edge_inputs
-        ):
+        product = delayed_product(self._context, node)
+        if product is None or (node.id, 0) in self.edge_inputs:
             return None
-
-        conjuncts = (
-            node.predicate.args
-            if node.predicate.kind == "and"
-            else (node.predicate,)
-        )
-        equalities = key_facts.direct_equalities(conjuncts)
-        spine: list[Join] = []
-        current = node.input
-        while True:
-            candidate = self.nodes[current]
-            if not (
-                isinstance(candidate, Join)
-                and candidate.kind == "cross"
-                and not candidate.keys
-                and candidate.predicate.kind == "literal"
-                and candidate.predicate.result_type == BOOL
-                and candidate.predicate.nullable is False
-                and candidate.predicate.value is True
-            ):
-                break
-            # A cached node may be an explicit caller override or an already
-            # observed shared producer.  Its original Cross meaning must win.
-            if (
-                candidate.id in self.cache
-                or (candidate.id, 0) in self.edge_inputs
-                or (candidate.id, 1) in self.edge_inputs
-            ):
-                return None
-            spine.append(candidate)
-            current = candidate.left
-        if not spine:
+        # A cached join can be a caller override or an already observed
+        # producer. Its original cross meaning must win.
+        if any(j.id in self.cache or (j.id, 0) in self.edge_inputs or (j.id, 1) in self.edge_inputs
+               for j in product.spine):
             return None
-        spine.reverse()
-        for index, join in enumerate(spine):
-            expected_parent = (
-                spine[index + 1].id
-                if index + 1 < len(spine)
-                else node.id
-            )
-            if self._context.parents[join.id] != frozenset({expected_parent}):
-                return None
-        transformed_nodes = {
-            item
-            for join in spine
-            for item in (join.id, join.right)
-        } | {current}
-        if (
-            transformed_nodes & self.node_overrides
-            or any(
-                subplan.root in transformed_nodes
-                for subplan in self.snapshot.plan.subplans
-            )
-        ):
+        factors = product.factors
+        if not self.node_overrides.isdisjoint(factors):
             return None
-
-        scheduled_seed, schedule = self._schedule_delayed_unique_rhs(
-            spine,
-            current,
-            equalities,
-        )
-        factors = (current,) + tuple(join.right for join in spine)
-        local_conjuncts = self._factor_local_conjuncts(
-            factors,
-            conjuncts,
-        )
+        scheduled_seed, schedule = product.schedule(self._context)
+        local_conjuncts = self._factor_local_conjuncts(factors, product.conjuncts)
         has_keys = any(keys for _join, keys in schedule)
         if not has_keys and not any(local_conjuncts.values()):
             return None
@@ -2206,59 +2148,6 @@ class Evaluator:
 
         return map_family(source, prune), changed
 
-    def _schedule_delayed_unique_rhs(
-        self,
-        spine: list[Join],
-        seed: str,
-        equalities: list[tuple[str, str]],
-    ) -> tuple[str, tuple[tuple[Join, tuple[JoinKey, ...]], ...]]:
-        available = dict(self.schemas[seed])
-        pending = list(spine)
-        schedule: list[tuple[Join, tuple[JoinKey, ...]]] = []
-        first = pending[0]
-        assert first.left == seed
-        # Cross is bag-commutative.  Rebase only the innermost factor when
-        # the fixed orientation has no certificate but the original seed is
-        # itself a certified direct unique RHS.
-        if not self._delayed_unique_rhs_keys(
-            first,
-            equalities,
-            available,
-        ):
-            rebased = replace(
-                first,
-                left=first.right,
-                right=seed,
-            )
-            rebased_keys = self._delayed_unique_rhs_keys(
-                rebased,
-                equalities,
-                self.schemas[first.right],
-            )
-            if rebased_keys:
-                seed = first.right
-                available = dict(self.schemas[seed])
-                pending.pop(0)
-                schedule.append((rebased, rebased_keys))
-                available.update(self.schemas[rebased.right])
-        while pending:
-            selected = 0
-            keys: tuple[JoinKey, ...] = ()
-            for index, candidate in enumerate(pending):
-                candidate_keys = self._delayed_unique_rhs_keys(
-                    candidate,
-                    equalities,
-                    available,
-                )
-                if candidate_keys:
-                    selected = index
-                    keys = candidate_keys
-                    break
-            factor = pending.pop(selected)
-            schedule.append((factor, keys))
-            available.update(self.schemas[factor.right])
-        return seed, tuple(schedule)
-
     def _join_scheduled_cross(
         self,
         original: Join,
@@ -2283,46 +2172,15 @@ class Evaluator:
                 right,
                 output_columns=columns,
                 compact_left_schema=left_schema,
+                # The schedule fixed the driving prefix. Propagated keys
+                # may differ from the storage key that justified this lookup.
+                encoding="compact",
             )
         return self._join(
             original,
             left,
             right,
             output_columns=columns,
-        )
-
-    def _delayed_unique_rhs_keys(
-        self,
-        node: Join,
-        equalities: list[tuple[str, str]],
-        left_schema: Mapping[str, Column],
-    ) -> tuple[JoinKey, ...]:
-        right_schema = self.schemas[node.right]
-        keys: list[JoinKey] = []
-        for first, second in equalities:
-            if first in left_schema and second in right_schema:
-                left, right = first, second
-            elif second in left_schema and first in right_schema:
-                left, right = second, first
-            else:
-                continue
-            if left_schema[left].type != right_schema[right].type:
-                continue
-            key = JoinKey(left, right)
-            if key not in keys:
-                keys.append(key)
-        if not keys:
-            return ()
-
-        promoted = replace(node, kind="inner", keys=tuple(keys))
-        return (
-            tuple(keys)
-            if self._direct_unique_rhs_scan(
-                promoted,
-                left_schema=left_schema,
-            )
-            is not None
-            else ()
         )
 
     def _with_consumer_subplans(
@@ -2874,7 +2732,8 @@ class Evaluator:
         # boundary use only the key carried by the actual routed input.
         staged = self.snapshot.stage_graph is not None and self.snapshot.semantic_mode is None
         if encoding == "auto" and (self.database.logical_key_compaction or staged):
-            side = key_facts.unique_lookup_side(node, left, right)
+            context = self._context if self.snapshot.stage_graph is None else None
+            side = key_facts.unique_lookup_side(node, left, right, context)
             if side == "right":
                 admission = _DirectUniqueRhs(node, right)
             elif side == "left":
@@ -2995,10 +2854,7 @@ class Evaluator:
         *,
         left_schema: Mapping[str, Column] | None = None,
     ) -> _DirectUniqueRhs | None:
-        right_node = self._direct_unique_rhs_scan(
-            node,
-            left_schema=left_schema,
-        )
+        right_node = direct_unique_rhs_scan(self._context, node, left_schema)
         if right_node is None:
             return None
         expected_columns = tuple(self.schemas[right_node.id].values())
@@ -3036,55 +2892,6 @@ class Evaluator:
                 if row.values.get(mapping.output) != expected:
                     return None
         return _DirectUniqueRhs(node, right)
-
-    def _direct_unique_rhs_scan(
-        self,
-        node: Join,
-        *,
-        left_schema: Mapping[str, Column] | None = None,
-    ) -> Scan | None:
-        if node.kind not in {"inner", "left"}:
-            return None
-        right_node = self.nodes[node.right]
-        if not isinstance(right_node, Scan):
-            return None
-        if right_node.predicate is not None or right_node.pushed_limit is not None:
-            return None
-        if not (
-            node.predicate.kind == "literal"
-            and node.predicate.result_type == BOOL
-            and node.predicate.nullable is False
-            and node.predicate.value is True
-        ):
-            return None
-
-        table = self.snapshot.table_map()[right_node.table]
-        table_columns = table.column_map()
-        left_schema = (
-            self.schemas[node.left]
-            if left_schema is None
-            else left_schema
-        )
-        right_schema = self.schemas[node.right]
-        # Catalog uniqueness is stated on source values. Requiring the same
-        # scalar type keeps comparison coercions from collapsing distinct keys.
-        identity_compared_sources = {
-            mapping.source
-            for mapping in right_node.columns
-            for join_key in node.keys
-            if (
-                mapping.output == join_key.right
-                and left_schema[join_key.left].type
-                == right_schema[join_key.right].type
-            )
-        }
-        if not any(
-            set(key.columns) <= identity_compared_sources
-            and all(not table_columns[column].nullable for column in key.columns)
-            for key in table.unique_keys
-        ):
-            return None
-        return right_node
 
     def _compact_direct_unique_rhs_join(
         self,

@@ -299,7 +299,7 @@ def matching_scalar_visits(before: ValidatedPlan, after: ValidatedPlan, bound) -
         form = ValidatedPlan(subquery_form(snapshot, nodes, _plan_descendants(nodes, plan.root), ()))
     except SnapshotError:
         return False
-    return matching_filtered_products(form, after)
+    return matching_filtered_products(before, form, after)
 
 
 def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tuple[str, str], GlobalUse]:
