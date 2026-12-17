@@ -981,6 +981,42 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(GraceHashShuffleV1MixedTypeLeftJoins, EnableShuffleElimination) {
+        NKikimrConfig::TAppConfig config;
+        auto* service = config.MutableTableServiceConfig();
+        service->SetEnableNewRBO(false);
+        service->SetAllowOlapDataQuery(true);
+        service->SetDefaultHashShuffleFuncType(NKikimrConfig::TTableServiceConfig_EHashKind_HASH_V1);
+        service->SetBlockChannelsMode(NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_FORCE);
+        service->MutableAggregationConfig()->SetAggregationComputeThreads(4);
+        service->MutableAggregationConfig()->SetCSScanThreadsPerNode(4);
+        auto settings = TKikimrSettings(config).SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableSeparationComputeActorsFromRead(true);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        CreateMixedTypeJoinKeyTables(session);
+
+        // The shared Decimal input uses scalar, multiple-output channels; the Int64 input uses blocks.
+        // HashV1 must route equal nullable keys to the same partition on both paths.
+        const TString query = TStringBuilder()
+            << "PRAGMA ydb.OptShuffleElimination = '" << (EnableShuffleElimination ? "true" : "false") << "';\n"
+            << R"(
+                PRAGMA ydb.UseBlockHashJoin = 'false';
+                PRAGMA ydb.UseScalarHashJoin = 'true';
+                PRAGMA ydb.CostBasedOptimizationLevel = '4';
+                PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c)';
+
+                SELECT COUNT(b.id) AS matches
+                FROM `/Root/ints` AS a
+                LEFT JOIN `/Root/decimals` AS b ON a.k = b.k
+                LEFT JOIN `/Root/decimals` AS c ON a.k = c.k;
+            )";
+        const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+            NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), "[[16u]]", query);
+    }
+
     Y_UNIT_TEST_TWIN(ShuffleEliminationMixedTypeKeys, BlockHash) {
         NKikimrConfig::TAppConfig config;
         auto* service = config.MutableTableServiceConfig();
