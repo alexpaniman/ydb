@@ -16,6 +16,8 @@ from .bounds import (
 )
 from .bundle import verify_logical_aggregate_inputs
 from .group_cardinality import scan_source
+from .methods import Method
+from .problem import diagnostic_problem
 from .integral_average import group_profile, integral_average_input
 from .integral_variance import integral_deviation_input
 from .ir import (
@@ -100,14 +102,14 @@ def _compact_probe(before, after, observation, bound, timeout_ms):
     # caps. compact_scan_example already rules out other input restrictions.
     uniform = at_most_rows(limits, maximum) if limits.caps else maximum
     smaller = certificate(uniform)
-    if smaller is None or smaller.proof_method != "logical_split_aggregate_congruence":
+    if smaller is None or smaller.method is not Method.SPLIT_AGGREGATE:
         return None
     proofs = [("uniform_rows", uniform, smaller)]
     columns = table.column_map()
     if keys and all(columns[k].type in INTEGER_TYPES | STRING_TYPES for k in keys):
         restricted = replace(limits, key_row_bounds=(KeyRowBound(table.name, keys, maximum),))
         grouped = certificate(restricted)
-        if grouped is not None and grouped.proof_method == smaller.proof_method:
+        if grouped is not None and grouped.method is smaller.method:
             proofs.append(("key_rows", restricted, grouped))
     return CompactAverageProbe(smaller.observation_kind, tuple(proofs), example, before.tables)
 
@@ -348,9 +350,8 @@ def _prepare_inputs(before, inputs, order, bound, timeout_ms):
             histogram = smt.and_(total, smt.eq(copies(1 << 53), smt.ite(four, two, smt.ONE)),
                                  smt.eq(smt.ite(four, copies(2), copies(1)), two))
     predicate = smt.and_(outcome.enabled, smt.not_(outcome.error), members[0], histogram)
-    script.assert_obligation(predicate)
     branch = MismatchBranch("integral_moment_rounding", predicate)
-    problem = verify.Problem(script, database.witness, semantic_mismatch=branch, parameters=scalar.parameters)
+    problem = diagnostic_problem(database, scalar, branch)
     return MomentProbe(problem, four, target, order, bound_json(sample))
 
 

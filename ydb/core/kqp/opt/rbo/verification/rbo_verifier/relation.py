@@ -468,6 +468,7 @@ class Database:
         self.logical_key_compaction = logical_key_compaction
         self.has_abstract_inputs = any(c.type in OPAQUE_INPUT_TYPES for t in snapshot.tables for c in t.columns)
         default_rows(row_bound)
+        self.row_bound = row_bound
         for table in snapshot.tables:
             _require_relation_rows(table_rows(row_bound, table), "database table")
         self.relations: dict[str, Relation] = {}

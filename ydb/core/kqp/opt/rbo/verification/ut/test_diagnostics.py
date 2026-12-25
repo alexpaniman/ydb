@@ -70,7 +70,7 @@ class NonemptyDiagnosticTests(unittest.TestCase):
         for domain_status in ("sat", "unknown", "unsat"):
             problem = _problem()
             exclusion = MismatchBranch("domain", smt.TRUE)
-            problem = replace(problem, soundness_exclusion=exclusion)
+            problem = replace(problem, soundness_exclusions=(exclusion,))
             observer = diagnostics.NonemptyOutputObserver()
             observer("before", _family())
             observer("after", _family())

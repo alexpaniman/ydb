@@ -19,6 +19,7 @@ from . import smt
 from .analysis import ValidatedPlan, analyze_validated
 from .bounds import RowBound
 from .ir import BINARY64_SEMANTIC_MODE
+from .methods import Method
 from .terminal_order import LogicalTerminal, logical_terminal
 
 if TYPE_CHECKING:
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class Proof:
-    method: str
+    method: Method
     observation: str
 
 
@@ -93,7 +94,7 @@ class LogicalComparison:
         left, right = self.terminals
         return left.order == right.order and left.limit == right.limit
 
-    def _root_proof(self, method: str, observation: str | None) -> Proof | None:
+    def _root_proof(self, method: Method, observation: str | None) -> Proof | None:
         if observation not in ("bag", "sequence"):
             return None
         if observation == "bag":
@@ -103,7 +104,7 @@ class LogicalComparison:
                 return None
         return Proof(method, "bag" if self.ordered is False else observation)
 
-    def _input_proof(self, method: str, observation: str | None) -> Proof | None:
+    def _input_proof(self, method: Method, observation: str | None) -> Proof | None:
         if self.terminals is None:
             return self._root_proof(method, observation)
         if not self.can_lift_bag_proof or observation not in ("bag", "sequence"):
@@ -132,16 +133,16 @@ class LogicalComparison:
             if restored is not None and proven_observation(
                     left.snapshot, restored.snapshot, before_evaluation=True, row_bound=bound,
                     schemas=(left.schemas, restored.schemas), preserve_scan_order=False) == "bag":
-                return self._input_proof("logical_bag_congruence", "bag")
+                return self._input_proof(Method.BAG, "bag")
 
             from .subquery_congruence import correlated_bag_observation
             if correlated_bag_observation(left, right, bound) is not None:
-                return self._input_proof("logical_bag_congruence", "bag")
+                return self._input_proof(Method.BAG, "bag")
             if self.terminals is None or not self.terminals[0].start:
                 from .projection_congruence import common_result_maps
                 limit = self.terminals[0].limit if self.terminals else None
                 if common_result_maps(left, right, bound, limit):
-                    return self._input_proof("logical_bag_congruence", "bag")
+                    return self._input_proof(Method.BAG, "bag")
 
             # Keep each input paired with its enclosing LIMIT when checking
             # which scalar failures can reach the original result.
@@ -149,11 +150,11 @@ class LogicalComparison:
             first, second = self.roots[::-1] if reverse else self.roots
             result = checked_filter_observation(left, right, bound, (first.snapshot, second.snapshot))
             if result is not None:
-                return self._input_proof("logical_checked_filter_congruence", result)
+                return self._input_proof(Method.CHECKED_FILTER, result)
 
         from .dependent_domain import proves_domain_elimination
         if proves_domain_elimination(left, right, bound):
-            return self._input_proof("logical_domain_congruence", "bag")
+            return self._input_proof(Method.DOMAIN, "bag")
         return None
 
     def prove_algebra(self) -> Proof | None:
@@ -170,16 +171,16 @@ class LogicalComparison:
             schemas=(left.schemas, right.schemas), match_scalar_errors=True,
         )
         if result is not None:
-            return self._input_proof("logical_bag_congruence", result)
+            return self._input_proof(Method.BAG, result)
 
         if matching_decimal_scan_reductions(left, right, bound):
-            return self._input_proof("logical_scan_reduction", "bag")
+            return self._input_proof(Method.SCAN_REDUCTION, "bag")
 
         from .reduction_projection import independent_projection
         order = self.terminals[0].order if self.terminals else ()
         # A proof of selected fields alone must never settle the pair.
         if independent_projection(self.inputs, bound, order, require_all=True):
-            return self._input_proof("logical_reduction_projection", "bag")
+            return self._input_proof(Method.REDUCTION_PROJECTION, "bag")
 
         if proof := self._prove_directed_bags(reverse=False):
             return proof
@@ -190,23 +191,23 @@ class LogicalComparison:
         originals = self.roots[0].snapshot, self.roots[1].snapshot
         result = logical_membership_observation(left, right, bound, originals)
         if result is not None:
-            return self._input_proof("logical_membership_scalar_congruence", result)
+            return self._input_proof(Method.MEMBERSHIP, result)
         if self.input_order is False:
             from .keyed_scalar import keyed_scalar_equivalent
             prefix = (self.terminals[0].limit if self.can_lift_bag_proof and self.terminals
                       and not self.terminals[0].start else None)
             if keyed_scalar_equivalent(left, right, bound, originals, prefix=prefix):
-                return self._input_proof("logical_keyed_scalar_congruence", "bag")
+                return self._input_proof(Method.KEYED_SCALAR, "bag")
         if self.input_order is not True:
             from .global_scalar import global_scalar_equivalent
             if global_scalar_equivalent(left, right, bound, originals):
-                return self._input_proof("logical_global_scalar_congruence", "bag")
+                return self._input_proof(Method.GLOBAL_SCALAR, "bag")
             from .returned_scalars import returned_scalars
             if returned_scalars(left, right, bound, originals):
-                return self._input_proof("logical_returned_scalars", "bag")
+                return self._input_proof(Method.RETURNED_SCALARS, "bag")
         if (self.input_order is not True and before.semantic_mode is None
                 and guarded_logical_bags(left, right, bound)):
-            return self._input_proof("logical_bag_congruence", "bag")
+            return self._input_proof(Method.BAG, "bag")
         return None
 
     def prove_layout(self) -> Proof | None:
@@ -215,63 +216,63 @@ class LogicalComparison:
         roots, bound = self.roots, self.row_bound
         result = projected_observation(*roots)
         if result is not None:
-            return self._root_proof("logical_projection_congruence", result)
+            return self._root_proof(Method.PROJECTION, result)
         result = projected_observation(*roots, require_layout_change=False, expand_top_sort=True)
         if result is not None:
-            return self._root_proof("logical_sort_limit_congruence", result)
+            return self._root_proof(Method.SORT_LIMIT, result)
 
         from .lookup_reduction import matching_lookup_reductions
         if self.can_lift_bag_proof and matching_lookup_reductions(*self.inputs, bound):
-            return self._input_proof("logical_lookup_reduction", "bag")
+            return self._input_proof(Method.LOOKUP_REDUCTION, "bag")
 
         if self.can_lift_bag_proof:
             from .key_average import matching_key_averages
             if matching_key_averages(*self.inputs, bound):
-                return self._input_proof("logical_key_average", "bag")
+                return self._input_proof(Method.KEY_AVERAGE, "bag")
             from .product_reduction import product_reduction_observation
             result = product_reduction_observation(*self.inputs, bound)
             if result is not None:
-                return self._input_proof("logical_product_reduction", result)
+                return self._input_proof(Method.PRODUCT_REDUCTION, result)
             result = reassociated_union_observation(*self.inputs)
             if result is not None:
-                return self._input_proof("logical_union_reassociation", result)
+                return self._input_proof(Method.UNION, result)
 
         from .shared_subtrees import shared_subtree_observation
         result = shared_subtree_observation(*roots, bound)
         if result is not None:
-            return self._root_proof("logical_shared_subtree_congruence", result)
+            return self._root_proof(Method.SHARED_SUBTREE, result)
 
         from .subquery_congruence import grouped_boolean_observation
         result = grouped_boolean_observation(*roots, bound)
         if result is not None:
-            return self._root_proof("logical_subquery_group_congruence", result)
+            return self._root_proof(Method.SUBQUERY_GROUP, result)
 
         from .physical_congruence import logical_concat_observation
         checked = logical_concat_observation(*roots, bound)
         if checked is not None:
-            return self._root_proof("logical_checked_concat_congruence", checked[0])
+            return self._root_proof(Method.CHECKED_CONCAT, checked[0])
         if self.terminals is None:
             from .reduction_projection import leading_key_projection
             if leading_key_projection(roots, bound, require_all=True):
-                return self._root_proof("logical_reduction_projection", "sequence")
+                return self._root_proof(Method.REDUCTION_PROJECTION, "sequence")
         if self.terminals is None and roots[0].snapshot.semantic_mode == BINARY64_SEMANTIC_MODE:
             from .terminal_order import stable_average_union_observation
             result = stable_average_union_observation(*roots, bound)
             if result is not None:
-                return self._root_proof("logical_bag_congruence", result)
+                return self._root_proof(Method.BAG, result)
 
         if not self.can_lift_bag_proof:
             return None
         from .split_aggregate import split_aggregate_observation
         result = split_aggregate_observation(*self.inputs, bound)
-        if proof := self._input_proof("logical_split_aggregate_congruence", result):
+        if proof := self._input_proof(Method.SPLIT_AGGREGATE, result):
             return proof
         # Defer the second orientation until the usual fast paths miss.
         return self._prove_directed_bags(reverse=True)
 
     def guard_reduction(self) -> GuardReduction | None:
         """Check the original observation and any terminal before reducing a guard query."""
-        if self.input_order is not False or self._input_proof("logical_guarded_congruence", "bag") is None:
+        if self.input_order is not False or self._input_proof(Method.GUARDED, "bag") is None:
             return None
         from . import global_scalar, keyed_scalar, returned_scalars
         originals = tuple(root.snapshot for root in self.roots)
@@ -284,7 +285,7 @@ class LogicalComparison:
         families: tuple[RelationFamily, RelationFamily],
         exclusions: list[MismatchBranch],
         ordered: bool,
-    ) -> str | None:
+    ) -> Method | None:
         """Return a method only for the already evaluated, in-domain inputs.
 
         A nested scalar guard depends on its invocation. A matched guard
@@ -295,7 +296,7 @@ class LogicalComparison:
             return None
         originals = self.roots[0].snapshot, self.roots[1].snapshot
         if not ordered and guarded_inputs(left, right, self.row_bound, originals, exclusions):
-            return "logical_guarded_congruence"
+            return Method.GUARDED
 
         # The complete evaluations retain the type, aggregate headroom and
         # resource checks. The algebra alone cannot discharge query errors.
@@ -304,5 +305,5 @@ class LogicalComparison:
         from .logical_congruence import proven_observation
         result = proven_observation(left.snapshot, right.snapshot)
         if result == "sequence" or (result == "bag" and not ordered):
-            return "logical_bag_congruence"
+            return Method.BAG
         return None

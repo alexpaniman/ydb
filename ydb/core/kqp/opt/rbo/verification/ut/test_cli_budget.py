@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
 from .test_join import SOLVER
 
 
@@ -103,8 +104,9 @@ class ConstructionDeadlineTest(unittest.TestCase):
 
         def build(before, after, *args, **kwargs):
             pair = names[id(before)] + names[id(after)]
-            method = "logical_bag_congruence" if pair == "ab" else None
-            return SimpleNamespace(pair=pair, observation_kind="bag", proof_method=method, semantic_mode=None,
+            method = Method.BAG if pair == "ab" else None
+            return SimpleNamespace(pair=pair, observation_kind="bag", method=method, semantic_mode=None,
+                                   proof_method=method.code if method else None,
                                    abstract_udf=False, solver_row_bound=None, can_check_disjointness=False)
 
         for last_link, endpoint in (("VERIFIED_BOUNDED", None), ("COUNTEREXAMPLE", "VERIFIED_BOUNDED"),
@@ -300,7 +302,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
         with (
             mock.patch.object(cli, "load_snapshot"),
             mock.patch.object(cli, "build_problem", return_value=SimpleNamespace(
-                observation_kind=None, proof_method=None, solver_row_bound=None)),
+                observation_kind=None, method=None, proof_method=None, solver_row_bound=None)),
             mock.patch.object(cli, "solve", side_effect=solve),
             redirect_stdout(io.StringIO()) as output,
         ):

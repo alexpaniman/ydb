@@ -24,14 +24,13 @@ from .relation import Database, MismatchBranch, RelationError, bundle_mismatch, 
 from .scalar import Encoder as ScalarEncoder
 from .stages import Router, StageError
 from .types import UNICODE_CASE
+from .methods import Method
+from .problem import Problem, assemble_problem, certified_problem, diagnostic_problem
 from .verify import (
     BoundaryObserver,
-    Problem,
     VerificationError,
-    _certified_problem,
     _check_boundary_roles,
     _evaluate_boundary,
-    _finish_problem,
     _problem_snapshots,
     _validate_pair,
     _validate_result_observation,
@@ -617,7 +616,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
             # in v1, so equality in every slot preserves the buffered tuple.
             certified = {i for i, (left, right) in enumerate(validated) if proves_endpoint(left, right, row_bound)}
             if len(certified) == len(pairs):
-                return _certified_problem(catalog, row_bound, script, scalar, "physical_plan_congruence")
+                return certified_problem(catalog, row_bound, script, scalar, Method.PHYSICAL)
             # Outside these caps at least one certified result necessarily
             # fails on both sides. Under buffered tuple-or-error semantics
             # such a database cannot distinguish the remaining results.
@@ -630,7 +629,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
                 certified.update(i for i, (left, right) in enumerate(validated)
                                  if i not in certified and proves_endpoint(left, right, input_bound))
                 if len(certified) == len(pairs):
-                    return _certified_problem(catalog, row_bound, script, scalar, "buffered_scalar_cardinality")
+                    return certified_problem(catalog, row_bound, script, scalar, Method.BUFFERED_SCALAR)
             common_errors = {i: _common_error_kind(pairs[i][1]) for i in certified}
             omitted_text_error = "text_size" in common_errors.values()
             remaining = [i for i in remaining if i not in certified or common_errors[i] == "modeled"]
@@ -663,19 +662,14 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
                                  for i, (left, _) in enumerate(families)))
             predicate = smt.and_(success, smt.or_(*final_guards), smt.not_(smt.or_(*others)))
             branch = MismatchBranch("initial_success_and_final_scalar_guard", predicate)
-            script.assert_obligation(predicate)
-            return Problem(script, database.witness, semantic_mismatch=branch, observation_kind="scalar_cardinality_replay_input",
-                           parameters=scalar.parameters,
-                           abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
-                           list_parameters=scalar.list_parameters, semantic_mode=scalar.semantic_mode,
-                           abstract_text=bool(scalar.text_functions), abstract_integral_average=scalar.uses_abstract_integral_average)
+            return diagnostic_problem(database, scalar, branch)
         unordered = frozenset(i for i, slot in enumerate(remaining) if pairs[slot][0].unordered_result)
         mismatch = bundle_mismatch(tuple(families), scalar, unordered_slots=unordered)
         if boundary_observer is not None:
             for pair in families:
                 for side, family in zip(("before", "after"), pair):
                     boundary_observer(side, family)
-        return _finish_problem(
+        return assemble_problem(
             script, database.witness, mismatch, exclusions, scalar.semantic_mode, row_bound=row_bound,
             binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
             abstract_integral_average=scalar.uses_abstract_integral_average,

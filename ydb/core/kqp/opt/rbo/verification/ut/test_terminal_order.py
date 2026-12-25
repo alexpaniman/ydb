@@ -400,7 +400,7 @@ class TerminalOrderBuilderScopeTest(unittest.TestCase):
                 mock.patch.object(verify, "Router", return_value=object()), \
                 mock.patch.object(verify, "_evaluate_boundary", return_value=object()), \
                 mock.patch.object(verify, "family_mismatch", return_value=object()), \
-                mock.patch.object(verify, "_finish_problem", return_value=problem), \
+                mock.patch.object(verify, "assemble_problem", return_value=problem), \
                 mock.patch.object(terminal_order, "certify", wraps=terminal_order.certify) as inspected:
             built = verify.build_problem(before, after, 2)
             inspected.assert_called_once()

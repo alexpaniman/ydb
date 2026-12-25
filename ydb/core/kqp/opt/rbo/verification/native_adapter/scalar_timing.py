@@ -5,6 +5,8 @@ from dataclasses import replace
 from rbo_verifier import smt, verify
 from rbo_verifier.analysis import analyze_validated
 from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table_rows
+from rbo_verifier.methods import Method
+from rbo_verifier.problem import diagnostic_problem
 from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
 from rbo_verifier.global_scalar import global_use
 from rbo_verifier.ir import (
@@ -171,9 +173,8 @@ def _problem(plans, sites, bound, timing, timeout_ms, *, errors_only):
         branches.append(MismatchBranch("different_successful_bags", different))
     if scalar.uses_abstract_integral_average or scalar.list_parameters or scalar.text_size_exclusions:
         raise ValueError("timing proof requires exact aggregate, parameter and text domains")
-    script.assert_obligation(smt.or_(*(b.predicate for b in branches)))
-    problem = verify.Problem(script, db.witness, parameters=scalar.parameters,
-                             abstract_udf=scalar.uses_abstract_udf, abstract_text=bool(scalar.text_functions))
+    goal = MismatchBranch("scalar_timing", smt.or_(*(b.predicate for b in branches)))
+    problem = diagnostic_problem(db, scalar, goal)
     return problem, branches, flags
 
 
@@ -226,9 +227,9 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         # leading membership gate, left input or checked range.
         strict = verify.build_transformation_pair_problem(
             before, after, bound, timeout_ms, observation_snapshot=observation, structural_only=True)
-        if (strict is not None and strict.proof_method and not strict.soundness_exclusions
-                and (strict.proof_method in {"logical_membership_scalar_congruence", "logical_checked_filter_congruence",
-                                             "logical_keyed_scalar_congruence", "logical_global_scalar_congruence"}
+        if (strict is not None and strict.unconditional_certificate
+                and (strict.method in {Method.MEMBERSHIP, Method.CHECKED_FILTER,
+                                       Method.KEYED_SCALAR, Method.GLOBAL_SCALAR}
                      or all(_bounded(v, columns, bound) for v, columns in checks))):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": strict.proof_method}
         a, b = logical_terminal(left), logical_terminal(right)

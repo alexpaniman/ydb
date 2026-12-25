@@ -11,6 +11,7 @@ from .bounds import (
     rows_with_fixed_columns, table_rows,
 )
 from .ir import NativePartitionStep, NativeWindowProgram, Table
+from .methods import Method
 from .scan_filters import filtered_domain
 from .types import INTEGER_TYPES, integer_bounds
 
@@ -106,7 +107,7 @@ def _check_reduction(name, argument, signature, partition):
     raise ValueError(f"unreviewed whole-partition {name} over {dtype}")
 
 
-def proof_method(before, after, observation, row_bound):
+def proof_method(before, after, observation, row_bound) -> Method:
     """Prove identical executions, or check each changed reduction separately."""
     if not isinstance(before, NativeWindowProgram) or not isinstance(after, NativeWindowProgram):
         raise ValueError("changed window pipeline requires an independent proof")
@@ -117,7 +118,7 @@ def proof_method(before, after, observation, row_bound):
     if assigned and table_rows(row_bound, table) >= 1 << 64:
         raise ReductionLimit("assigned window count may overflow Uint64")
     if before.steps == after.steps:
-        return "native_window_count_order" if assigned else "native_window_congruence"
+        return Method.WINDOW_COUNT_ORDER if assigned else Method.WINDOW
     if len(before.steps) != len(after.steps):
         raise ValueError("window pipelines have different operations")
     # The reader permits only scan filters before the initial grouping.
@@ -151,7 +152,7 @@ def proof_method(before, after, observation, row_bound):
         partition = _Partition(table, domain, fixed, sums, group_keys)
         for name, argument, signature in left.calls:
             _check_reduction(name, argument, signature, partition)
-    return "native_partition_expansion" if expanded else "native_scalar_product_pruning"
+    return Method.PARTITION if expanded else Method.SCALAR_PRODUCT
 
 
 def explain_limit(before, after, bound, reason, timeout_ms, solver):

@@ -1,6 +1,6 @@
 """Recheck sufficient input restrictions and make successful checks reproducible."""
 
-from . import smt, verify
+from . import verify
 from .bounds import base_table_resolver, resolve_table_bounds
 from .ir import decode_table_identity
 
@@ -63,8 +63,7 @@ def prove_restricted_pair(before, after, observation, candidate, timeout_ms, sol
         return None
     problem = verify.build_transformation_pair_problem(
         before, after, candidate, timeout_ms, observation_snapshot=observation, structural_only=True)
-    if (problem is None or problem.proof_method is None or problem.soundness_exclusions
-            or problem.semantic_mismatch is None or problem.semantic_mismatch.predicate != smt.FALSE):
+    if problem is None or not problem.unconditional_certificate:
         return None
     result = verify.solve(problem, solver, candidate, timeout_ms)
     if result.status == "VERIFIED_BOUNDED":

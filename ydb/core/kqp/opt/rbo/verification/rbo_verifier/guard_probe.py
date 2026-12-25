@@ -7,6 +7,7 @@ from .analysis import ValidatedPlan
 from .bounds import RowBound, at_most_rows, bound_json, default_rows
 from .ir import Project, Snapshot
 from .logical_proofs import LogicalComparison, guarded_inputs
+from .methods import Method
 from .restricted_proof import prove_restricted_pair
 from .scalar_lookup import propose_guard_limits
 
@@ -42,14 +43,14 @@ def _scalar_sites_only(problem):
 
 def _guard_only(problem):
     """Only the timing of a top-level count check can still block this proof."""
-    return (problem.proof_method == "logical_guarded_congruence" and _scalar_sites_only(problem)
-            and problem.semantic_mismatch is not None and problem.semantic_mismatch.predicate == smt.FALSE)
+    return problem.method is Method.GUARDED and _scalar_sites_only(problem)
 
 
 def at_bound(problem, bound):
     """Reuse the already built small problem without changing its proof obligation."""
     if not _guard_only(problem):
         return None
+    problem.checked_bound(bound)
     return GuardProbe(problem, problem.observation_kind, bound, bound_json(bound))
 
 
@@ -197,7 +198,7 @@ def check(probe, solver, bound, timeout_ms):
         reason += " (" + reasons.pop() + ")"
     # The proof comes from guarded_inputs at the requested bound, even
     # when the sample used the explicit evaluator to locate the guards.
-    result = verify.Result("UNKNOWN", bound, in_domain_proof_method="logical_guarded_congruence", reason=reason)
+    result = verify.Result("UNKNOWN", bound, in_domain_proof_method=Method.GUARDED.code, reason=reason)
     return {
         **result.to_json(), "observation_kind": probe.observation,
         "guard_example": {"sample_bounds": probe.sample_bounds, "failed_guards": failed_guards, **inputs},

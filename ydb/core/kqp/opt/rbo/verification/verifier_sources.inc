@@ -40,6 +40,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/logical_proofs.py
     rbo_verifier/logical_scalar.py
     rbo_verifier/lookup_reduction.py
+    rbo_verifier/methods.py
     rbo_verifier/moment_examples.py
     rbo_verifier/observation.py
     rbo_verifier/ordered_joins.py
@@ -49,6 +50,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/physical_congruence.py
     rbo_verifier/physical_scalar.py
     rbo_verifier/predicate_facts.py
+    rbo_verifier/problem.py
     rbo_verifier/product_reduction.py
     rbo_verifier/projection_congruence.py
     rbo_verifier/list_parameters.py

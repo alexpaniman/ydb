@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from rbo_verifier import smt, verify
 from rbo_verifier.analysis import ValidatedPlan, analyze_validated
 from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table_rows
+from rbo_verifier.problem import diagnostic_problem
 from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
 from rbo_verifier.global_scalar import global_scalar_equivalent, global_use
 from rbo_verifier.ir import (
@@ -322,10 +323,7 @@ def _search(left, right, bound, timeout_ms, *, paired=False, prefer_pair=False):
         raise ValueError("scalar timing does not support approximate AVG or list parameters")
     if scalar.text_size_exclusions:
         raise ValueError("cannot isolate a scalar guard from a text size exclusion")
-    script.assert_obligation(changed)
-    problem = verify.Problem(script, database.witness, observation_kind="scalar_cardinality_replay_input",
-                             parameters=scalar.parameters, abstract_udf=scalar.uses_abstract_udf,
-                             abstract_text=bool(scalar.text_functions))
+    problem = diagnostic_problem(database, scalar, MismatchBranch("scalar_demand", changed))
     rows = [r for table in problem.witness.values() for r in table]
     count = smt.add(*(smt.ite(r.present, smt.ONE, smt.ZERO) for r in rows))
 

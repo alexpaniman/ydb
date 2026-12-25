@@ -4,10 +4,17 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
     FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import FamilyMismatch, MismatchBranch
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import (
+    assemble_problem, diagnostic_problem, discharged_mismatch, discharged_problem,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.ut.test_analysis import _snapshot
 from .test_join import SOLVER
 
@@ -64,3 +71,60 @@ class ProofDomainTest(unittest.TestCase):
         for bound in (True, False, -1, 1.0, None):
             with self.subTest(bound=bound), self.assertRaisesRegex(verify.VerificationError, "nonnegative integer"):
                 verify.build_transformation_pair_problem(plan, plan, bound, observation_snapshot=plan)
+
+
+class ProofEvidenceTest(unittest.TestCase):
+    def test_only_a_checked_method_can_discharge_the_result(self):
+        codes = [method.code for method in Method]
+        self.assertEqual(len(codes), len(set(codes)))
+        for method in Method:
+            if method.needs_singleton_check:
+                continue
+            with self.subTest(method=method):
+                problem = discharged_problem(smt.Script(), {}, method, None, 2)
+                self.assertEqual(problem.proof_method, method.code)
+                self.assertTrue(problem.unconditional_certificate)
+                self.assertEqual(verify.solve(problem, "unused").status, "VERIFIED_BOUNDED")
+                with self.assertRaises(verify.VerificationError):
+                    replace(problem, method=method.code)
+                with self.assertRaisesRegex(verify.VerificationError, "semantic mismatch"):
+                    replace(problem, semantic_mismatch=MismatchBranch("reachable", smt.TRUE))
+
+    def test_singleton_check_needs_a_lifting_argument_and_an_smt_result(self):
+        branch = MismatchBranch("different", smt.TRUE)
+        mismatch = FamilyMismatch(smt.TRUE, (branch,))
+        full = assemble_problem(smt.Script(), {}, mismatch, [], row_bound=10)
+        with self.assertRaisesRegex(verify.VerificationError, "lifting argument"):
+            replace(full, solver_row_bound=1)
+        for method in (Method.SINGLE_ROW_ORDERED, Method.SINGLE_ROW_BAG):
+            for wrong in (None, 0, 2, 10, True):
+                with self.subTest(bound=wrong), self.assertRaises(verify.VerificationError):
+                    replace(full, method=method, solver_row_bound=wrong)
+            lifted = replace(full, method=method, solver_row_bound=1)
+            self.assertFalse(lifted.semantic_proof)
+            if SOLVER:
+                self.assertEqual(verify.solve(lifted, SOLVER, timeout_ms=5000).status, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_a_result_proof_cannot_discharge_a_domain_exclusion(self):
+        for reachable, expected in ((smt.TRUE, "UNKNOWN"), (smt.FALSE, "VERIFIED_BOUNDED")):
+            guard = MismatchBranch("guard", reachable, "scalar cardinality")
+            problem = assemble_problem(smt.Script(), {}, discharged_mismatch(Method.GUARDED), [guard],
+                                       row_bound=10, method=Method.GUARDED, solver_row_bound=2)
+            self.assertTrue(problem.semantic_proof)
+            self.assertFalse(problem.unconditional_certificate)
+            self.assertEqual(verify.solve(problem, SOLVER, timeout_ms=5000).status, expected)
+
+    def test_diagnostics_cannot_issue_verdicts_even_when_their_formula_is_false(self):
+        check = MismatchBranch("impossible_example", smt.FALSE)
+        script = smt.Script()
+        diagnostic = diagnostic_problem(Database(_snapshot(), 2, script), Encoder(script), check)
+        full = discharged_problem(smt.Script(), {}, Method.BAG, None, 2)
+        for probe in (diagnostic, full.probe(check)):
+            self.assertIsNone(probe.method)
+            for solve in (verify.solve, verify.query_solver):
+                with self.assertRaisesRegex(verify.VerificationError, "no equivalence verdict"):
+                    solve(replace(probe, observation_kind="bag"), "unused")
+            if SOLVER:
+                answer, = verify.query_diagnostic_obligations(probe, [check], SOLVER, 5000)
+                self.assertEqual(answer.status, "unsat")

@@ -327,7 +327,7 @@ class EndpointProbeHookTests(unittest.TestCase):
                 patch.object(verify, "family_mismatch", return_value=generic_result),
                 patch.object(verify, "compare_families", return_value=SimpleNamespace(mismatch=generic_result)),
                 patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order.certify", return_value=certificate),
-                patch.object(verify, "_finish_problem") as finish,
+                patch.object(verify, "assemble_problem") as finish,
             ):
                 verify._build_problem(source, source, 2, 100, **kwargs,
                                       allow_endpoint_bag_probe=enabled, observed_order=observed_order,

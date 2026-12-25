@@ -5,14 +5,13 @@ from __future__ import annotations
 import math
 import subprocess
 import time
-from dataclasses import dataclass, field, replace
-from functools import cached_property
+from dataclasses import dataclass, replace
 from heapq import nsmallest
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, TypeAlias
 
 from . import floating, logical_scalar, smt
-from .bounds import RowBound, at_most_rows, bound_json, default_rows, table_rows
+from .bounds import RowBound, at_most_rows, default_rows, table_rows
 from .errors import ObservationSchemaMismatch, SchemaMismatch, SolverError, VerificationError
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
@@ -36,14 +35,17 @@ from .ir import (
     plan_node_inputs,
     query_parameters,
 )
-from .outcomes import ScheduleProof
+from .methods import Method
+from .problem import (
+    Problem, Result, assemble_problem, certified_problem, discharged_problem, discharged_mismatch,
+    outcome_equality_metadata,
+)
 from .row_lifting import bag_shape, single_row_shape
 from .relation import (
     BoundedChoice,
     Database,
     Evaluator,
     FamilyComparison,
-    FamilyMismatch,
     MismatchBranch,
     NodeObserver,
     Relation,
@@ -57,14 +59,13 @@ from .relation import (
 )
 from .scalar import Encoder as ScalarEncoder, IntegralAverageCertificate, Value
 from .stages import (
-    TASKS,
     EdgeObserver,
     Evaluator as StageEvaluator,
     Router,
     StageError,
 )
 from .types import OPAQUE_INPUT_TYPES, family, integer_bounds, is_decimal_type
-from .list_parameters import ListParameter, ListWitnessError, prepare_witnesses, decode_lists
+from .list_parameters import ListWitnessError, decode_lists
 
 
 class WindowBoundError(VerificationError):
@@ -83,219 +84,6 @@ class _ProcessDeadlineExceeded(RuntimeError):
 BoundaryObserver: TypeAlias = Callable[[str, RelationFamily], None]
 ComparisonObserver: TypeAlias = Callable[[FamilyComparison], None]
 RequestedValues: TypeAlias = Iterable[smt.Term] | Callable[[int | None], Iterable[smt.Term]]
-
-
-class _ProvenInputs(Mapping[str, tuple[WitnessRow, ...]]):
-    """Keep inputs accessible to diagnostics after a proof discharges the mismatch."""
-
-    def __init__(self, snapshot: Snapshot, row_bound: RowBound, script: smt.Script):
-        self.snapshot = snapshot
-        self.row_bound = row_bound
-        self.script = script
-
-    @cached_property
-    def rows(self) -> Mapping[str, tuple[WitnessRow, ...]]:
-        # No table slots are needed for UNSAT. Materializing slots on demand
-        # still goes through Database's ordinary allocation and resource checks.
-        try:
-            return Database(self.snapshot, self.row_bound, self.script).witness
-        except RelationError as error:
-            raise VerificationError(str(error)) from error
-
-    def __getitem__(self, table: str) -> tuple[WitnessRow, ...]:
-        return self.rows[table]
-
-    def __iter__(self) -> Iterator[str]:
-        return (t.name for t in self.snapshot.tables if t.derived_from is None)
-
-    def __len__(self) -> int:
-        return sum(t.derived_from is None for t in self.snapshot.tables)
-
-
-def outcome_equality_metadata(input_mode: str) -> dict[str, str]:
-    """Keep the input's scalar interpretation separate from the theorem proved."""
-    return {"proof_obligation": "outcome_language_equality", "input_semantic_mode": input_mode}
-
-
-@dataclass(frozen=True, slots=True)
-class Problem:
-    script: smt.Script
-    witness: Mapping[str, tuple[WitnessRow, ...]]
-    # Semantic obligation: one canonical mismatch and its exact decomposition.
-    mismatch_branches: tuple[MismatchBranch, ...] | None = None
-    semantic_mismatch: MismatchBranch | None = None
-    # Model-domain obligation: rule out every exclusion before semantics.
-    soundness_exclusion: MismatchBranch | None = None
-    soundness_exclusions: tuple[MismatchBranch, ...] = ()
-    # Optional exact stable portfolio that replaces the canonical-first probe.
-    preferred_branches: tuple[MismatchBranch, ...] | None = None
-    semantic_mode: str | None = None
-    abstract_integral_average: bool = False
-    abstract_udf: bool = False
-    abstract_text: bool = False
-    observation_kind: str | None = None
-    proof_method: str | None = None
-    parameters: Mapping[str, Value] = field(default_factory=dict)
-    list_parameters: Mapping[str, ListParameter] = field(default_factory=dict)
-    sufficient_proofs: tuple[ScheduleProof, ...] = ()
-    compared_terminal_inputs: bool = False
-    equivalence_condition: Mapping[str, Any] | None = None
-    witness_errors: tuple[smt.Term, smt.Term] | None = None
-    # A certified buffered result can still fail on both sides. Leaving it
-    # out preserves UNSAT, but a witness must account for its shared error.
-    omitted_text_error: bool = False
-    # Present when a reduction uses fewer rows than the requested domain.
-    solver_row_bound: int | None = None
-    # Separate replay obligation for a fixed concrete input in binary64 mode.
-    disjointness_blocker: smt.Term | None = None
-    binary64_primitives: floating.Primitives = ()
-    # Every public plan builder records its full theorem domain. A bare
-    # solver-protocol test or a diagnostic predicate can have no database.
-    row_bound: RowBound | None = None
-
-    def checked_bound(self, requested: RowBound | None) -> RowBound:
-        """A caller may repeat the domain, never relabel the result."""
-        if requested is not None:
-            default_rows(requested)
-            if self.row_bound is not None and requested != self.row_bound:
-                raise VerificationError("solver row bound or input restrictions differ from the constructed problem")
-            return requested
-        if self.row_bound is None:
-            raise VerificationError("a problem without a recorded input domain requires an explicit row bound")
-        return self.row_bound
-
-    @property
-    def requires_replay(self) -> bool:
-        """A satisfying mismatch alone cannot establish a counterexample."""
-        return (self.omitted_text_error or self.abstract_text or self.abstract_udf
-                or self.abstract_integral_average or self.semantic_mode is not None
-                or self.disjointness_blocker is not None)
-
-    @property
-    def can_check_disjointness(self) -> bool:
-        return self.semantic_mode == BINARY64_SEMANTIC_MODE and self.disjointness_blocker is not None
-
-    @property
-    def uses_structural_reduction(self) -> bool:
-        # A certificate can match choices on the two sides. In particular,
-        # identical programs can both have two different rounded results.
-        # Lifting bag equality through a common sort can also match peers.
-        return self.proof_method is not None or self.compared_terminal_inputs
-
-    def formula_metadata(self) -> dict[str, str]:
-        if self.semantic_mode is None:
-            return {}
-        if self.uses_structural_reduction:
-            return outcome_equality_metadata(self.semantic_mode)
-        return {"semantic_mode": self.semantic_mode}
-
-    def witness_values(self, timeout_ms: int | None = None) -> tuple[smt.Term, ...]:
-        values: list[smt.Term] = []
-        for rows in self.witness.values():
-            for row in rows:
-                values.append(row.present)
-                for cell in row.cells.values():
-                    if cell.is_null.operation == "symbol":
-                        values.append(cell.is_null)
-                    values.append(cell.value)
-        for parameter in self.parameters.values():
-            if parameter.is_null.operation == "symbol":
-                values.append(parameter.is_null)
-            values.append(parameter.value)
-        values.extend(prepare_witnesses(self.script, self.list_parameters, timeout_ms=timeout_ms))
-        return tuple(values)
-
-    def formula(
-        self,
-        values: Iterable[smt.ModelValue] = (),
-        timeout_ms: int | None = None,
-    ) -> str:
-        try:
-            text = self.script.render(values, timeout_ms)
-            if self.semantic_mode is not None and self.uses_structural_reduction:
-                # The residual formula alone cannot audit the structural step.
-                return "; Structural reduction for outcome language equality.\n" + text
-            return text
-        except smt.SmtError as error:
-            raise VerificationError(str(error)) from error
-
-    def branch_formula(
-        self,
-        branch: MismatchBranch,
-        values: Iterable[smt.ModelValue] = (),
-        timeout_ms: int | None = None,
-    ) -> str:
-        candidates = (
-            ()
-            if self.mismatch_branches is None
-            else self.mismatch_branches
-        ) + (
-            ()
-            if self.preferred_branches is None
-            else self.preferred_branches
-        ) + tuple(
-            b for proof in self.sufficient_proofs for b in proof.obligations
-        ) + self.soundness_exclusions + (
-            ()
-            if self.semantic_mismatch is None
-            else (self.semantic_mismatch,)
-        ) + (
-            ()
-            if self.soundness_exclusion is None
-            else (self.soundness_exclusion,)
-        )
-        if not any(branch is candidate for candidate in candidates):
-            raise VerificationError("solver branch does not belong to this problem")
-        try:
-            return self.script.render_branch(
-                branch.predicate,
-                values,
-                timeout_ms,
-            )
-        except smt.SmtError as error:
-            raise VerificationError(str(error)) from error
-
-
-@dataclass(frozen=True, slots=True)
-class Result:
-    status: str
-    row_bound: RowBound
-    task_bound: int = TASKS
-    witness: Mapping[str, list[dict[str, Any]]] | None = None
-    reason: str | None = None
-    semantic_mode: str | None = None
-    parameters: Mapping[str, Any] | None = None
-    parameter_types: Mapping[str, Mapping[str, Any]] | None = None
-    witness_error_side: str | None = None
-    in_domain_proof_method: str | None = None
-    input_semantic_mode: str | None = None
-    witness_method: str | None = None
-
-    def to_json(self) -> dict[str, Any]:
-        result: dict[str, Any] = {
-            "status": self.status,
-            **bound_json(self.row_bound),
-            "task_bound": self.task_bound,
-        }
-        if self.witness is not None:
-            result["witness"] = self.witness
-            if self.witness_method is not None:
-                result["witness_method"] = self.witness_method
-            if self.witness_error_side is not None:
-                result["witness_error_side"] = self.witness_error_side
-        if self.in_domain_proof_method is not None:
-            result["in_domain_proof_method"] = self.in_domain_proof_method
-        if self.parameters is not None:
-            result["parameters"] = self.parameters
-        if self.parameter_types is not None:
-            result["parameter_types"] = self.parameter_types
-        if self.reason is not None:
-            result["reason"] = self.reason
-        if self.semantic_mode is not None:
-            result["semantic_mode"] = self.semantic_mode
-        if self.input_semantic_mode is not None:
-            result.update(outcome_equality_metadata(self.input_semantic_mode))
-        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -536,7 +324,7 @@ def build_transformation_pair_problem(
             raise VerificationError(str(error)) from error
         # Replay proves equality on the requested domain. There is no
         # row interpreter or decoded witness for this IR.
-        problem = _discharged_problem(smt.Script(timeout_ms), {}, method, before.observation.semantic_mode, row_bound)
+        problem = discharged_problem(smt.Script(timeout_ms), {}, method, before.observation.semantic_mode, row_bound)
         return replace(problem, observation_kind="sequence")
     if explicit_rows:
         if structural_only:
@@ -991,7 +779,7 @@ def _build_problem(
         if problem is None and not structural_only:
             raise VerificationError(f"native contexts differ: {required_native_context}")
         return problem
-    proof_method = None
+    method = None
     originals = before, after
     if not separate_stage_choices and before.unordered_result:
         observed_order = False
@@ -1024,9 +812,9 @@ def _build_problem(
         if allow_physical_congruence and no_observers:
             from .physical_congruence import proves_endpoint
             if proves_endpoint(before_validated, after_validated, row_bound):
-                return _certified_problem(before, row_bound, script, scalar, "physical_plan_congruence")
+                return certified_problem(before, row_bound, script, scalar, Method.PHYSICAL)
         if logical is not None and (proof := logical.prove_algebra()) is not None:
-            problem = _certified_problem(before, row_bound, script, scalar, proof.method)
+            problem = certified_problem(before, row_bound, script, scalar, proof.method)
             return replace(problem, observation_kind=proof.observation)
         if native_context_prover is not None and boundary_observer is None:
             observation = ("bag" if original_observed_order is False else
@@ -1035,7 +823,7 @@ def _build_problem(
             if problem is not None:
                 return problem
         if logical is not None and (proof := logical.prove_layout()) is not None:
-            problem = _certified_problem(originals[0], row_bound, script, scalar, proof.method)
+            problem = certified_problem(originals[0], row_bound, script, scalar, proof.method)
             return replace(problem, observation_kind=proof.observation)
         if structural_only:
             return None
@@ -1050,13 +838,13 @@ def _build_problem(
                 # hide a changed comparator, offset or top count.
                 shape = single_row_shape(originals[0], allow_bag=terminals is None and observed_order is not True)
                 if shape is not None and shape == single_row_shape(originals[1]):
-                    proof_method = shape.method
+                    method = shape.method
             elif allow_physical_congruence and no_observers and certificate is None and observed_order is not True:
                 from .physical_congruence import single_row_endpoint
                 reduction = single_row_endpoint(before_validated, after_validated, row_bound)
                 if reduction is not None:
-                    proof_method, folded = reduction
-            if proof_method is not None:
+                    method, folded = reduction
+            if method is not None:
                 # The input restrictions hold on every singleton subset,
                 # and the common suffix is the identity on a singleton.
                 solver_row_bound = 1
@@ -1122,21 +910,20 @@ def _build_problem(
             mismatch = comparison.mismatch
         else:
             mismatch = None
-            if logical is not None and proof_method is None and observed_order is not None:
+            if logical is not None and method is None and observed_order is not None:
                 if guard_reduction is not None:
                     # Never compare general results on a reduced database.
                     if observed_order or text_size_exclusions or not guard_reduction.covers(soundness_exclusions):
                         raise VerificationError("reduced scalar guard obligations differ from the proved sites")
-                    proof_method = "logical_guarded_congruence"
+                    method = Method.GUARDED
                 else:
-                    proof_method = logical.in_domain_method(
+                    method = logical.in_domain_method(
                         (before_family, after_family), soundness_exclusions, observed_order,
                     )
-                if proof_method is not None:
+                if method is not None:
                     # Discharge only the semantic disjunct. All domain
-                    # exclusions still go to the solver in _finish_problem.
-                    branch = MismatchBranch(proof_method, smt.FALSE)
-                    mismatch = FamilyMismatch(smt.FALSE, (branch,), (branch,))
+                    # exclusions still go to the solver in assemble_problem.
+                    mismatch = discharged_mismatch(method)
             if terminals is not None and mismatch is None and terminals[0].order != terminals[1].order:
                 from .terminal_order import complete_order_mismatch
                 mismatch = complete_order_mismatch(terminals, (before_family, after_family), scalar)
@@ -1162,23 +949,22 @@ def _build_problem(
     if text_size_exclusions:
         soundness_exclusions.append(MismatchBranch("text_result_size", smt.or_(*text_size_exclusions),
                                                    "a text result may exceed the size limit"))
-    problem = _finish_problem(
-        script, database.witness, mismatch, soundness_exclusions, scalar.semantic_mode, row_bound=row_bound,
+    problem = assemble_problem(
+        script, database.witness, mismatch, soundness_exclusions, scalar.semantic_mode,
+        row_bound=row_bound, method=method, solver_row_bound=solver_row_bound,
         binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
         abstract_integral_average=scalar.uses_abstract_integral_average,
         abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
         text_functions=scalar.text_functions,
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
     )
-    if solver_row_bound is not None:
-        problem = replace(problem, solver_row_bound=solver_row_bound)
     if separate_stage_choices:
         sequence = observed_order or (terminals is not None and original_observed_order is not False)
         return replace(problem, observation_kind="sequence" if sequence else "bag",
-                       proof_method=proof_method, compared_terminal_inputs=terminals is not None)
+                       compared_terminal_inputs=terminals is not None)
     if folded is not None:
         from .row_lifting import function_condition
-        return replace(problem, proof_method=proof_method, equivalence_condition=function_condition(before, folded))
+        return replace(problem, equivalence_condition=function_condition(before, folded))
     return problem
 
 
@@ -1194,99 +980,21 @@ def _same_native_shape(before, after):
 
 
 def _native_context_problem(before, after, row_bound, timeout_ms, prover, observation, boundaries=()):
-    method = prover() if _same_native_shape(before, after) else None
-    if method not in {"native_archive_identity", "native_expression_congruence"}:
+    # Native callbacks cannot select an unrelated checker by its report code.
+    allowed = (Method.ARCHIVE_IDENTITY, Method.NATIVE_EXPRESSION)
+    code = prover() if _same_native_shape(before, after) else None
+    method = next((rule for rule in allowed if rule.code == code), None)
+    if method is None:
         from . import grouped_join
         if not boundaries or not grouped_join.matches(before, after, boundaries, row_bound):
             return None
-        method = "native_grouped_join_congruence"
+        method = Method.GROUPED_JOIN
     script = smt.Script(timeout_ms)
     scalar = ScalarEncoder(script, semantic_mode=before.semantic_mode)
     scalar.register_parameters(query_parameters(before))
     scalar.register_parameters(query_parameters(after))
-    problem = _certified_problem(before, row_bound, script, scalar, method)
+    problem = certified_problem(before, row_bound, script, scalar, method)
     return replace(problem, observation_kind=observation)
-
-
-def _certified_problem(snapshot, row_bound, script, scalar, method):
-    return _discharged_problem(script, _ProvenInputs(snapshot, row_bound, script), method, scalar.semantic_mode, row_bound,
-                               parameters=scalar.parameters, list_parameters=scalar.list_parameters)
-
-
-def _discharged_problem(script, witness, method, semantic_mode, row_bound, *, parameters=None, list_parameters=None):
-    """Only call after a checked structural proof has ruled out every mismatch."""
-    branch = MismatchBranch(method, smt.FALSE)
-    problem = _finish_problem(script, witness, FamilyMismatch(smt.FALSE, (branch,), (branch,)), [], semantic_mode,
-                              row_bound=row_bound, parameters=parameters, list_parameters=list_parameters)
-    return replace(problem, proof_method=method)
-
-
-def _finish_problem(
-    script: smt.Script,
-    witness: Mapping[str, tuple[WitnessRow, ...]],
-    mismatch: FamilyMismatch,
-    soundness_exclusions: list[MismatchBranch],
-    semantic_mode: str | None = None,
-    *,
-    row_bound: RowBound | None = None,
-    binary64_primitives: floating.Primitives = (),
-    abstract_integral_average: bool = False,
-    abstract_udf: bool = False,
-    abstract_text: bool = False,
-    text_functions: Mapping[str, smt.Function] | None = None,
-    omitted_text_error: bool = False,
-    parameters: Mapping[str, Value] | None = None,
-    list_parameters: Mapping[str, ListParameter] | None = None,
-) -> Problem:
-    if text_functions:
-        from .text_facts import constrain_literals
-        constrain_literals(script, text_functions)
-        abstract_text = True
-    semantic_mismatch = MismatchBranch(
-        "semantic_mismatch",
-        mismatch.counterexample,
-    )
-    soundness_exclusion = (
-        MismatchBranch(
-            "bounded_model_domain",
-            smt.or_(
-                *(branch.predicate for branch in soundness_exclusions)
-            ),
-        )
-        if soundness_exclusions
-        else None
-    )
-    # Preserve the semantic predicate identity when it is the complete
-    # obligation, so an emitted script can serve the canonical solver probe.
-    script.assert_obligation(
-        semantic_mismatch.predicate
-        if soundness_exclusion is None
-        else smt.or_(
-            semantic_mismatch.predicate,
-            soundness_exclusion.predicate,
-        )
-    )
-    return Problem(
-        script=script,
-        witness=witness,
-        row_bound=row_bound,
-        mismatch_branches=mismatch.branches,
-        semantic_mismatch=semantic_mismatch,
-        soundness_exclusion=soundness_exclusion,
-        soundness_exclusions=tuple(soundness_exclusions),
-        preferred_branches=mismatch.preferred_branches,
-        sufficient_proofs=mismatch.sufficient_proofs,
-        witness_errors=mismatch.witness_errors,
-        disjointness_blocker=mismatch.disjointness_blocker,
-        binary64_primitives=binary64_primitives,
-        semantic_mode=semantic_mode,
-        abstract_integral_average=abstract_integral_average,
-        abstract_udf=abstract_udf,
-        abstract_text=abstract_text,
-        omitted_text_error=omitted_text_error,
-        parameters={} if parameters is None else dict(parameters),
-        list_parameters={} if list_parameters is None else dict(list_parameters),
-    )
 
 
 def _check_boundary_roles(before: Snapshot, after: Snapshot) -> None:
@@ -1455,7 +1163,7 @@ def _disjoint_replay_impossible(problem: Problem, solver: str | Path, budget: _S
         return False
     predicate = smt.and_(smt.not_(blocker), *(smt.eq(c, smt.ZERO) for c in choices))
     branch = MismatchBranch("possible_disjoint_input", predicate)
-    query = _query_obligation(replace(problem, semantic_mismatch=branch), solver, (), probe, branch)
+    query = _query_obligation(problem.probe(branch), solver, (), probe, branch)
     return query.status == "unsat"
 
 
@@ -1477,7 +1185,7 @@ def _language_agreement(script: smt.Script, mismatch: smt.Term) -> smt.Term:
 def _forced_on_input(problem, solver, budget, fixed_input, claim, limit_ms=None):
     """Require UNSAT for every way to refute the claim on this input."""
     alternative = MismatchBranch("refute_on_input", smt.and_(fixed_input, smt.not_(claim)))
-    check = _query_obligation(replace(problem, semantic_mismatch=alternative), solver, (), budget,
+    check = _query_obligation(problem.probe(alternative), solver, (), budget,
                               alternative, check_limit_ms=limit_ms)
     return check.status == "unsat"
 
@@ -1512,7 +1220,7 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
         return None
     if (problem.semantic_mismatch is None or problem.omitted_text_error or problem.abstract_integral_average
             or problem.list_parameters
-            or isinstance(problem.witness, _ProvenInputs) or callable(requested)):
+            or problem.semantic_proof or callable(requested)):
         return None
     if not binary64 and (problem.semantic_mode is not None or problem.disjointness_blocker is not None):
         return None
@@ -1547,7 +1255,7 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
         return None
 
     def find_input(probe):
-        return _query_obligation(replace(problem, semantic_mismatch=probe), solver, inputs, budget, probe)
+        return _query_obligation(problem.probe(probe), solver, inputs, budget, probe)
 
     def candidates():
         if ground_hint is not None:
@@ -1632,7 +1340,7 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
         # facts. Never copy a function result or schedule from the model.
         fixed_input = smt.and_(facts, _input_constraints(problem, candidate.values))
         agreement = MismatchBranch("agreement_on_candidate", smt.and_(fixed_input, smt.or_(guard, blocker)))
-        check = _query_obligation(replace(problem, semantic_mismatch=agreement), solver, (), budget, agreement)
+        check = _query_obligation(problem.probe(agreement), solver, (), budget, agreement)
         if check.status == "unsat":
             side = _replayed_error_side(problem, solver, budget, fixed_input)
             phase = "disjoint_outcomes" if binary64 else "function_independent"
@@ -1647,7 +1355,7 @@ def _replay_witness(problem, solver, requested, budget, *, ground_hint=None):
 def _can_sample_rows(problem: Problem) -> bool:
     return (problem.semantic_mismatch is not None and bool(problem.mismatch_branches)
             and not problem.requires_replay and not problem.list_parameters
-            and not problem.uses_structural_reduction and not isinstance(problem.witness, _ProvenInputs)
+            and not problem.uses_structural_reduction
             and sum(map(len, problem.witness.values())) <= 256)
 
 
@@ -1753,8 +1461,7 @@ def query_solver(
     requested_values: RequestedValues = (),
     timeout_ms: int | None = None,
 ) -> SolverQuery:
-    if problem.observation_kind == "scalar_cardinality_replay_input":
-        raise VerificationError("a scalar replay-input search has no equivalence verdict")
+    problem.require_comparison()
     requested = requested_values if callable(requested_values) else tuple(requested_values)
     effective_timeout = (
         problem.script.timeout_ms
@@ -1805,7 +1512,7 @@ def query_solver(
         )
         if exactness.status == "sat":
             in_domain_method = None
-            if problem.proof_method == "logical_guarded_congruence":
+            if problem.method is Method.GUARDED:
                 in_domain_method = problem.proof_method
             # A failing guard on one database rules out a universal proof.
             # Another database can still witness a mismatch if every guard
@@ -1820,7 +1527,7 @@ def query_solver(
                 in_domain = smt.and_(problem.semantic_mismatch.predicate, smt.not_(problem.soundness_exclusion.predicate))
                 if in_domain != smt.FALSE:
                     branch = MismatchBranch("in_domain_mismatch", in_domain)
-                    witness = check_mismatch(replace(problem, semantic_mismatch=branch), branch)
+                    witness = check_mismatch(problem.probe(branch), branch)
                     if witness.status == "sat" or witness.phase == "model":
                         return classify_exact(witness)
                     if witness.status == "unsat":
@@ -1852,9 +1559,7 @@ def query_solver(
                 f"{exactness.status!r}"
             )
 
-    if ((problem.proof_method in {"logical_bag_congruence", "logical_guarded_congruence"} or isinstance(problem.witness, _ProvenInputs))
-            and problem.semantic_mismatch is not None
-            and problem.semantic_mismatch.predicate == smt.FALSE):
+    if problem.semantic_proof:
         # The certificate has discharged the mismatch. Any independent domain
         # obligations have already been checked above.
         return SolverQuery("unsat", {})
@@ -1862,7 +1567,7 @@ def query_solver(
     # A single contributing row can expose a changed AVG argument before
     # the solver explores permutations and merge trees. Only a successful
     # disjointness replay at the full requested bound can settle the pair.
-    if (requested and problem.can_check_disjointness and not isinstance(problem.witness, _ProvenInputs)
+    if (requested and problem.can_check_disjointness
             and {"div", "from_Uint64"} <= dict(problem.binary64_primitives).keys()):
         hint = _single_double_candidate(problem)
         remaining = budget.remaining_ms()
@@ -1886,7 +1591,7 @@ def query_solver(
             if search_budget is None or search_budget.remaining_ms() == 0:
                 break
             probe = _query_obligation(
-                replace(problem, semantic_mismatch=candidate), solver, exact_requested,
+                problem.probe(candidate), solver, exact_requested,
                 search_budget, candidate, witness_errors=problem.witness_errors,
             )
             if probe.status == "sat" and probe.values and budget.remaining_ms() != 0:
@@ -1983,7 +1688,7 @@ def query_diagnostic_obligations(
 
     budget = _SolverBudget.start(timeout_ms)
     for branch in branches:
-        diagnostic = replace(problem, semantic_mismatch=branch)
+        diagnostic = problem.probe(branch)
         answer = _query_obligation(diagnostic, solver, requested if include_inputs or extra_values else (), budget, branch)
         if confirm_input is not None and answer.status == "sat":
             values = answer.values
@@ -2144,10 +1849,11 @@ def solve(
     row_bound: RowBound | None = None,
     timeout_ms: int | None = None,
 ) -> Result:
+    problem.require_comparison()
     row_bound = problem.checked_bound(row_bound)
     # Even a constant query with no input columns may have status flags
     # to read on SAT. Abstract function replay needs the input terms alone.
-    defer_witness = (problem.list_parameters or isinstance(problem.witness, _ProvenInputs)
+    defer_witness = (problem.list_parameters or problem.semantic_proof
                      or (problem.witness_errors is not None and not (problem.abstract_udf or problem.abstract_text)))
     requested = problem.witness_values if defer_witness else problem.witness_values()
     query = query_solver(problem, solver, requested, timeout_ms)

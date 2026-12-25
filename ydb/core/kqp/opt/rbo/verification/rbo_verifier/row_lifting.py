@@ -9,6 +9,7 @@ On a singleton these suffixes are identities.
 from dataclasses import dataclass
 
 from .ir import Aggregate, Filter, Limit, Project, Scan, Snapshot, Sort, _total_probe_expression
+from .methods import Method
 from .output_contract import without_optional_lift
 
 
@@ -25,7 +26,7 @@ def _base_scan(snapshot, node, total):
 
 @dataclass(frozen=True, slots=True)
 class BagShape:
-    method = "single_row_bag_smt"
+    method = Method.SINGLE_ROW_BAG
     table: str
     distinct: bool
     limit: int | None
@@ -91,7 +92,7 @@ def bag_shape(snapshot: Snapshot, *, plain_only=False) -> BagShape | None:
 
 @dataclass(frozen=True, slots=True)
 class OrderedShape:
-    method = "single_row_ordered_smt"
+    method = Method.SINGLE_ROW_ORDERED
     table: str
     order: tuple[tuple[int, bool, bool, str | None], ...]
     limit: int | None

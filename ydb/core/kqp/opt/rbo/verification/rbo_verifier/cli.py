@@ -23,6 +23,7 @@ from .bounds import at_most_rows, bound_json, resolve_table_bounds, table_rows
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
 from .errors import DecimalAccumulatorLimit, RowConstructionLimit
+from .methods import Method
 from .stages import TASKS
 from .verify import (
     ObservationSchemaMismatch,
@@ -981,7 +982,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         # Try the supplied links before either solver query. A failed link
         # need not distinguish the endpoints, so keep the direct problem.
         chain_failure = None
-        if check_link is not None and (probe is not None or problem.proof_method is None):
+        if check_link is not None and (probe is not None or problem.method is None):
             mode = before.semantic_mode if probe is not None else problem.semantic_mode
             kind = probe.observation if probe is not None else problem.observation_kind
             domain = _scoped({**bound_json(bound), "task_bound": TASKS, "semantic_mode": mode},
@@ -1079,8 +1080,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             return 0, verdict
         result = solve(problem, options.solver, bound, solver_ms)
         if (result.status == "UNKNOWN" and problem.abstract_udf and not problem.soundness_exclusions
-                and (problem.proof_method == "single_row_bag_smt"
-                     or (options.rows == 1 and pair_diagnostics and problem.proof_method is None))):
+                and (problem.method is Method.SINGLE_ROW_BAG
+                     or (options.rows == 1 and pair_diagnostics and problem.method is None))):
             from .row_lifting import function_condition
             condition = problem.equivalence_condition or function_condition(*inputs)
             if condition is not None:
@@ -1089,12 +1090,12 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                     example = native_function_example(inputs[0], condition, bound)
                     if example is not None:
                         observation_metadata["conditional_counterexample"] = example
-        if result.status == "UNKNOWN" and problem.proof_method == "logical_guarded_congruence":
+        if result.status == "UNKNOWN" and problem.method is Method.GUARDED:
             observation_metadata.pop("proof_method", None)
         if result.status == "UNKNOWN" and chain_failure is not None:
             observation_metadata["chain_stopped"] = chain_failure
         if ((native_loader is not None or options.explicit_rows)
-                and result.status == "VERIFIED_BOUNDED" and problem.proof_method is None):
+                and result.status == "VERIFIED_BOUNDED" and problem.method is None):
             # Structural certificates and reduced obligations name their method
             # at construction. The general path proves the bounded mismatch UNSAT.
             observation_metadata["proof_method"] = "smt"

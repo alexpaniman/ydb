@@ -3462,7 +3462,7 @@ class SolverProtocolTest(unittest.TestCase):
             mismatch = relation_model.family_mismatch(*pair, ScalarEncoder(script))
             self.assertTrue(mismatch.preferred_branches)
             self.assertFalse(mismatch.sufficient_proofs)
-            item = verifier._finish_problem(script, {}, mismatch, [])
+            item = verifier.assemble_problem(script, {}, mismatch, [])
             for candidate in (item, replace(item, preferred_branches=None)):
                 verdict = verifier.query_solver(candidate, SOLVER, timeout_ms=5000)
                 self.assertEqual(verdict.status, "unsat" if enabled and expected == 0 else "sat")
@@ -3485,7 +3485,7 @@ class SolverProtocolTest(unittest.TestCase):
                 family("left", left), family("right", right), ScalarEncoder(script))
             self.assertTrue(mismatch.sufficient_proofs)
             guards = [relation_model.MismatchBranch("excluded", smt.TRUE)] if excluded else []
-            return verifier._finish_problem(script, {}, mismatch, guards)
+            return verifier.assemble_problem(script, {}, mismatch, guards)
 
         for left, right, expected in (
             ((1,), (1,), "unsat"),
@@ -3587,10 +3587,6 @@ class SolverProtocolTest(unittest.TestCase):
                 relation_model.MismatchBranch("exact_component", exact),
             ),
             semantic_mismatch=exact_branch,
-            soundness_exclusion=relation_model.MismatchBranch(
-                "integral_avg_model_domain",
-                inexact,
-            ),
             soundness_exclusions=(inexact_branch,),
             abstract_integral_average=True,
         )
@@ -3611,7 +3607,7 @@ class SolverProtocolTest(unittest.TestCase):
     def test_constant_false_domain_check_skips_only_its_solver_call(self):
         problem, _, _ = self._integral_average_problem()
         domain = replace(problem.soundness_exclusion, predicate=smt.FALSE)
-        problem = replace(problem, soundness_exclusion=domain, soundness_exclusions=(domain,))
+        problem = replace(problem, soundness_exclusions=(domain,))
         unsat = subprocess.CompletedProcess(["z3"], 0, "unsat\n", "")
         with mock.patch.object(verifier, "_run_solver", return_value=unsat) as run:
             result = verifier.query_solver(problem, "z3")
@@ -3740,7 +3736,7 @@ class SolverProtocolTest(unittest.TestCase):
             relation_model.MismatchBranch("left", left),
             relation_model.MismatchBranch("right", right),
         ))
-        problem = verifier._finish_problem(script, mock.Mock(witness={}), mismatch, [])
+        problem = verifier.assemble_problem(script, mock.Mock(witness={}), mismatch, [])
         emitted = problem.formula()
         # A syntactically redundant OR must not lose the canonical identity.
         self.assertIs(script.assertions[-1], predicate)
@@ -3781,7 +3777,7 @@ class SolverProtocolTest(unittest.TestCase):
                                 smt.or_(*(branch.predicate for branch in exclusions)) if exclusions else smt.FALSE,
                             ))
                         else:
-                            verifier._finish_problem(
+                            verifier.assemble_problem(
                                 script, mock.Mock(witness={}),
                                 relation_model.FamilyMismatch(predicate, ()), exclusions,
                             )
@@ -3799,7 +3795,7 @@ class SolverProtocolTest(unittest.TestCase):
             relation_model.MismatchBranch("right", right),
         ))
         exclusion = relation_model.MismatchBranch("excluded", excluded)
-        problem = verifier._finish_problem(script, mock.Mock(witness={}), mismatch, [exclusion])
+        problem = verifier.assemble_problem(script, mock.Mock(witness={}), mismatch, [exclusion])
         emitted = problem.formula()
         self.assertIn("(assert (or v_0 v_1 v_2))", emitted)
         unsat = subprocess.CompletedProcess(["z3"], 0, "unsat\n", "")
@@ -4063,7 +4059,7 @@ class SolverProtocolTest(unittest.TestCase):
         self.assertAlmostEqual(run.call_args_list[0].args[2], 0.32)
         self.assertAlmostEqual(run.call_args_list[1].args[2], 1.6)
         exclusion = relation_model.MismatchBranch("model_domain", smt.TRUE)
-        guarded = replace(problem, soundness_exclusion=exclusion, soundness_exclusions=(exclusion,))
+        guarded = replace(problem, soundness_exclusions=(exclusion,))
         with mock.patch.object(verifier, "_run_solver", return_value=unknown) as run:
             result = verifier.query_solver(guarded, "solver", problem.witness_values(), timeout_ms=1600)
         self.assertEqual(result.phase, "soundness")
@@ -4087,7 +4083,7 @@ class SolverProtocolTest(unittest.TestCase):
     def test_singleton_portfolio_preserves_model_domain_and_unknown(self):
         problem, _ = self._singleton_problem(changed=True)
         exclusion = relation_model.MismatchBranch("model_domain", smt.TRUE)
-        guarded = replace(problem, soundness_exclusion=exclusion, soundness_exclusions=(exclusion,))
+        guarded = replace(problem, soundness_exclusions=(exclusion,))
         for status in ("sat", "unknown"):
             with self.subTest(status=status):
                 with mock.patch.object(verifier, "_run_solver", return_value=subprocess.CompletedProcess(
@@ -4109,7 +4105,7 @@ class SolverProtocolTest(unittest.TestCase):
         problem, _ = self._singleton_problem(changed=True)
         predicate = problem.script.fresh_constant("guard_fails", smt.BOOL)
         exclusion = relation_model.MismatchBranch("model_domain", predicate)
-        problem = replace(problem, soundness_exclusion=exclusion, soundness_exclusions=(exclusion,))
+        problem = replace(problem, soundness_exclusions=(exclusion,))
         for status in ("unknown", "unsat"):
             responses = [subprocess.CompletedProcess(["solver"], 0, v + "\n", "") for v in ("sat", status)]
             with mock.patch.object(verifier, "_run_solver", side_effect=responses) as run:
@@ -4206,7 +4202,7 @@ class SolverProtocolTest(unittest.TestCase):
     def test_grouped_outcomes_cannot_skip_the_model_domain(self):
         problem, _ = self._many_outcome_problem()
         exclusion = relation_model.MismatchBranch('out_of_model', smt.TRUE)
-        problem = replace(problem, soundness_exclusion=exclusion, soundness_exclusions=(exclusion,))
+        problem = replace(problem, soundness_exclusions=(exclusion,))
         with mock.patch.object(verifier, '_run_solver', return_value=subprocess.CompletedProcess(
             ['solver'], 0, 'sat\n', '',
         )) as run:
@@ -4853,7 +4849,7 @@ class BundleContractTest(unittest.TestCase):
             failed = replace(passed.outcomes[0], choices=(choice,), enabled=enabled, error=chosen)
             right = relation_model.RelationFamily((failed, replace(passed.outcomes[0], enabled=smt.FALSE)))
             mismatch = relation_model.bundle_mismatch(((passed, right),), ScalarEncoder(script))
-            problem = verifier._finish_problem(script, {}, mismatch, [])
+            problem = verifier.assemble_problem(script, {}, mismatch, [])
             result = solve(problem, SOLVER, 2, 5000)
             self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", expected), condition)
 
@@ -4871,7 +4867,7 @@ class BundleContractTest(unittest.TestCase):
             right = (failing(smt.not_(x)), empty)
             pairs = tuple(zip(left, right))
             mismatch = relation_model.bundle_mismatch(pairs[::-1] if reverse else pairs, ScalarEncoder(script))
-            problem = verifier._finish_problem(script, {}, mismatch, [], parameters={"x": Value("Bool", smt.FALSE, x)})
+            problem = verifier.assemble_problem(script, {}, mismatch, [], parameters={"x": Value("Bool", smt.FALSE, x)})
             with mock.patch.object(verifier, "_run_solver", wraps=verifier._run_solver) as run:
                 result = solve(problem, SOLVER, 2, 5000)
             self.assertEqual(run.call_count, 2)
@@ -4890,14 +4886,14 @@ class BundleContractTest(unittest.TestCase):
             mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
             self.assertTrue(mismatch.preferred_branches[0].name.startswith("outcome_group_"))
             exclusions = [relation_model.MismatchBranch("excluded", smt.not_(x))] if restricted else []
-            problem = verifier._finish_problem(script, {}, mismatch, exclusions,
+            problem = verifier.assemble_problem(script, {}, mismatch, exclusions,
                                                parameters={"x": Value("Bool", smt.FALSE, x)})
             query = verifier.query_solver(problem, SOLVER, (x,), 5000)
             self.assertEqual((query.status, query.witness_error_side, query.values), ("sat", "after", {x.atom: True}))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_text_guard_replay_confirms_the_reported_sites_not_only_the_disjunction(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import guard_probe
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import guard_probe, methods
 
         for fixed in (True, False):
             script = smt.Script()
@@ -4910,9 +4906,9 @@ class BundleContractTest(unittest.TestCase):
                                                     logical_guard_node="lookup")
                       for side, predicate in zip(("before", "after"), conditions, strict=True)]
             mismatch = relation_model.FamilyMismatch(smt.FALSE, ())
-            problem = verifier._finish_problem(script, {}, mismatch, guards, abstract_text=True,
+            problem = verifier.assemble_problem(script, {}, mismatch, guards, abstract_text=True,
                                                parameters={"key": Value("Bool", smt.FALSE, key)})
-            problem = replace(problem, proof_method="logical_guarded_congruence", observation_kind="bag")
+            problem = replace(problem, method=methods.Method.GUARDED, row_bound=2, observation_kind="bag")
             self.assertIsNone(guard_probe.at_bound(replace(problem, omitted_text_error=True), 2))
             report = guard_probe.check(guard_probe.at_bound(problem, 2), SOLVER, 2, 5000)
             if fixed:
@@ -4938,7 +4934,7 @@ class BundleContractTest(unittest.TestCase):
                 if side == "after":
                     left, right = right, left
                 mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-                problem = verifier._finish_problem(script, {}, mismatch, [], abstract_udf=True,
+                problem = verifier.assemble_problem(script, {}, mismatch, [], abstract_udf=True,
                                                    parameters={"key": Value("Bool", smt.FALSE, key)})
                 result = solve(problem, SOLVER, 2, 5000)
                 self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "function_independent"))
@@ -4953,7 +4949,7 @@ class BundleContractTest(unittest.TestCase):
         left, right = (relation_model.RelationFamily((replace(base.outcomes[0], error=flag),))
                        for flag in (answer, smt.not_(answer)))
         mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-        problem = verifier._finish_problem(script, {}, mismatch, [], abstract_udf=True)
+        problem = verifier.assemble_problem(script, {}, mismatch, [], abstract_udf=True)
         result = solve(problem, SOLVER, 2, 5000)
         self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", None))
         self.assertEqual(result.to_json()["witness_method"], "function_independent")
@@ -4982,7 +4978,7 @@ class BundleContractTest(unittest.TestCase):
 
                 left, right = plan("a", True, mode == "sometimes"), plan("b", mode == "same")
                 mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-                problem = verifier._finish_problem(script, {}, mismatch, [], abstract_udf=True)
+                problem = verifier.assemble_problem(script, {}, mismatch, [], abstract_udf=True)
                 result = solve(problem, SOLVER, 2, 5000)
                 self.assertEqual(result.status, expected, (bound, mode, result))
                 if mode == "always":
@@ -4996,7 +4992,7 @@ class BundleContractTest(unittest.TestCase):
         guard = relation_model.MismatchBranch("guard", excluded)
         branch = relation_model.MismatchBranch("different", smt.TRUE)
         mismatch = relation_model.FamilyMismatch(smt.TRUE, (branch,))
-        problem = verifier._finish_problem(script, {}, mismatch, [guard], abstract_udf=True)
+        problem = verifier.assemble_problem(script, {}, mismatch, [guard], abstract_udf=True)
         # A candidate can choose f(0) = false. Confirmation has to allow
         # f(0) = true even though the mismatch itself is unconditional.
         result = solve(problem, SOLVER, 2, 5000)
@@ -5022,7 +5018,7 @@ class BundleContractTest(unittest.TestCase):
             text, script.string_atom("京"),
         )
         mismatch = relation_model.FamilyMismatch(chosen, (relation_model.MismatchBranch("candidate", chosen),))
-        problem = verifier._finish_problem(script, witness, mismatch, [], parameters=parameters, abstract_text=True)
+        problem = verifier.assemble_problem(script, witness, mismatch, [], parameters=parameters, abstract_text=True)
         result = solve(problem, SOLVER, 1, 5000)
         self.assertEqual(result.to_json()["witness_method"], "function_independent")
         self.assertEqual(result.witness, {"T": [{"price": -101}]})
@@ -5057,7 +5053,7 @@ class BundleContractTest(unittest.TestCase):
 
             test = smt.ite(at_literal, branch(2), branch(0))
             mismatch = relation_model.FamilyMismatch(test, (relation_model.MismatchBranch("case", test),))
-            problem = verifier._finish_problem(script, {}, mismatch, [], abstract_udf=True,
+            problem = verifier.assemble_problem(script, {}, mismatch, [], abstract_udf=True,
                                                parameters={"$x": Value("String", smt.FALSE, x)})
             result = solve(problem, SOLVER, 1, 5000)
             decisive = {is_literal for is_literal in (False, True)
