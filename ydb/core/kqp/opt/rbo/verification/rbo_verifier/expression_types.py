@@ -25,8 +25,8 @@ from .ir import (
     BINARY64_ORDER_COMPARISON, Column, DOUBLE_TESTS, DOUBLE_UNARY, Expr, INTEGRAL_AVG_RANK_COMPARISON,
     OPAQUE_DOUBLE_FINGERPRINT_PREFIX, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, SortOrder, ValueType,
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_ORDERED_KINDS, WINDOW_PARTITION_KINDS,
-    WINDOW_RANK_FRAME, WINDOW_RANK_RESULT_TYPE, WINDOW_ROWS_KINDS, WINDOW_ROWS_ORDER_TYPE,
-    WINDOW_ROWS_PARTITION_TYPE, WindowFrame, _bool, _fail, _string, _validate_literal,
+    WINDOW_ROWS_KINDS, WINDOW_ROWS_ORDER_TYPE,
+    WINDOW_ROWS_PARTITION_TYPE, _bool, _fail, _string, _validate_literal,
 )
 
 
@@ -189,8 +189,6 @@ def infer_expression(
         return ValueType(expr.result_type, expr.nullable)
 
     if expr.kind in WINDOW_PARTITION_KINDS:
-        if expr.window_input is None or expr.partition_by is None:
-            _fail(path, f"{expr.kind} must name its argument and partition")
         window_input = columns.get(expr.window_input)
         if window_input is None:
             _fail(path, f"window input column {expr.window_input!r} is not available")
@@ -216,20 +214,6 @@ def infer_expression(
         return expected
 
     if expr.kind in WINDOW_ROWS_KINDS:
-        if (
-            expr.result_type != WHOLE_PARTITION_DECIMAL_SUM_TYPE
-            or expr.nullable is not True
-            or expr.window_input is None
-            or expr.partition_by is None
-            or len(expr.partition_by) != 1
-            or expr.window_name is None
-            or not expr.window_name
-            or expr.execution_order is None
-            or expr.order_by is None
-            or len(expr.order_by) != 1
-            or expr.window_frame != WINDOW_RANK_FRAME
-        ):
-            _fail(path, f"{expr.kind} must carry the audited q51 ROWS shape")
         window_input = columns.get(expr.window_input)
         if window_input is None:
             _fail(path, f"window input column {expr.window_input!r} is not available")
@@ -245,15 +229,6 @@ def infer_expression(
         if partition.type != WINDOW_ROWS_PARTITION_TYPE:
             _fail(path, f"{expr.kind} partition key must be Int64 or Optional<Int64>")
         order = expr.order_by[0]
-        if (
-            not order.ascending
-            or not order.nulls_first
-            or order.comparison is not None
-        ):
-            _fail(
-                path,
-                f"{expr.kind} requires one ascending nulls-first direct order key",
-            )
         key = columns.get(order.column)
         if key is None:
             _fail(path, f"window order column {order.column!r} is not available")
@@ -264,8 +239,6 @@ def infer_expression(
     if expr.kind in WINDOW_ORDERED_KINDS:
         if expr.kind in WINDOW_FRAME_KINDS:
             frame = expr.window_frame
-            if not isinstance(frame, WindowFrame) or not frame.valid() or not expr.order_by:
-                _fail(path, "moving windows require a valid frame and ORDER BY")
             argument = columns.get(expr.window_input)
             if argument is None:
                 _fail(path, "missing window argument")
@@ -278,26 +251,9 @@ def infer_expression(
                 key = columns.get(expr.order_by[0].column)
                 if len(expr.order_by) != 1 or key is None or key.type not in INTEGER_TYPES | {DOUBLE}:
                     _fail(path, "RANGE offsets require a single integer or Double order key")
-        elif (expr.window_frame != WINDOW_RANK_FRAME or expr.result_type != WINDOW_RANK_RESULT_TYPE
-              or expr.nullable is not False):
-            _fail(path, "invalid ranking frame or result")
-        if (
-            expr.partition_by is None
-            or len(expr.partition_by) > 4
-            or expr.window_name is None
-            or not expr.window_name
-            or expr.execution_order is None
-            or expr.order_by is None
-            or len(expr.order_by) > 2
-        ):
-            _fail(path, f"{expr.kind} must carry a valid ranking window definition")
         for order in expr.order_by:
-            # RANGE with no offset compares peer ranks. Rank ordering and
-            # numeric endpoints both use MiniKQL's binary64 order on keys.
-            if order.comparison is not None and not (
-                    expr.kind in WINDOW_FRAME_KINDS and expr.window_frame.unit == "range"
-                    and binary64_mode and order.comparison == BINARY64_ORDER_COMPARISON):
-                _fail(path, f"{expr.kind} requires untagged direct order keys")
+            if order.comparison is not None and not binary64_mode:
+                _fail(path, "Double window order requires binary64 semantics")
             key = columns.get(order.column)
             if key is None:
                 _fail(path, f"window rank order column {order.column!r} is not available")

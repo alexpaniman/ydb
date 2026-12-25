@@ -12,7 +12,7 @@ from typing import Any, Mapping, Sequence
 from . import decimal
 from .list_parameters import LIST_TYPES
 from .types import BOOL, DATE, DOUBLE, VOID, integer_bounds, is_scalar_type, supports_parameter, supports_stable_pickle
-from .operations import COMPARISONS, OPAQUE_CALLS, SOURCE_TYPED, TYPED_BINARY, TYPED_UNARY, check_text_call
+from .operations import COMPARISONS, OPAQUE_CALLS, SOURCE_TYPED, TYPED_BINARY, TYPED_UNARY, check_shape, check_text_call
 from .ir import (
     AGGREGATE_STATES,
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column,
@@ -22,8 +22,8 @@ from .ir import (
     PlanNode, PointLookup, Project, Projection, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, STAGE_CONNECTION_KINDS,
     ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput,
     Subplan, SubplanOutput, Table, UnionAll, UnionInput, UniqueKey, VERSION, VarianceStateType,
-    WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_ORDERED_KINDS, WINDOW_PARTITION_KINDS,
-    WINDOW_RANK_FRAME, WINDOW_RANK_RESULT_TYPE, WINDOW_ROWS_KINDS, WindowFrame, _bool, _fail, _string, _unique,
+    WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS,
+    WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS, WindowFrame, _bool, _fail, _string, _unique,
     _validate_literal, binary64_average_state,
 )
 
@@ -184,6 +184,56 @@ def _decimal_literal(value: Any, scalar_type: str, path: str) -> decimal.Literal
     _fail(f"{path}.kind", f"unsupported Decimal literal kind {kind!r}")
 
 
+def _parse_window(obj: Mapping[str, Any], kind: str, path: str) -> Expr:
+    """Normalize legacy spellings before applying the canonical shape checks."""
+    partition_only = kind in WINDOW_PARTITION_KINDS
+    has_input = kind not in WINDOW_RANKING_KINDS
+    required = {"kind", "type", "nullable", "partition_by"}
+    if has_input:
+        required.add("input")
+    if not partition_only:
+        required.update(("window_name", "execution_order", "order_by", "frame"))
+    _keys(obj, required, path)
+
+    partition = obj["partition_by"]
+    if kind == "window_sum" and isinstance(partition, str):
+        partition = [partition]
+    columns = tuple(_array(partition, f"{path}.partition_by"))
+    frame = order = None
+    if not partition_only:
+        order = (() if obj["order_by"] == [] and kind not in WINDOW_ROWS_KINDS
+                 else _parse_sort_order(obj["order_by"], f"{path}.order_by"))
+        if kind in {"window_rows_count", "window_range_count"}:
+            extent = _object(obj["frame"], f"{path}.frame")
+            _keys(extent, {"preceding", "following"}, f"{path}.frame")
+            for name, distance in extent.items():
+                if distance is not None:
+                    _index(distance, f"{path}.frame.{name}")
+            start = extent["preceding"]
+            frame = WindowFrame("rows" if kind == "window_rows_count" else "range",
+                                None if start is None else -start, extent["following"])
+            kind = "window_frame_count"
+        elif kind in WINDOW_FRAME_KINDS:
+            extent = _object(obj["frame"], f"{path}.frame")
+            _keys(extent, {"unit", "start", "end"}, f"{path}.frame")
+            frame = WindowFrame(extent["unit"], extent["start"], extent["end"])
+        else:
+            frame = _string(obj["frame"], f"{path}.frame")
+    expr = Expr(
+        kind=kind,
+        result_type=_scalar_type(obj["type"], f"{path}.type"),
+        nullable=_bool(obj["nullable"], f"{path}.nullable"),
+        window_input=obj.get("input"),
+        partition_by=columns,
+        window_name=obj.get("window_name"),
+        execution_order=obj.get("execution_order"),
+        order_by=order,
+        window_frame=frame,
+    )
+    check_shape(expr, path)
+    return expr
+
+
 def parse_expression(
     value: Any,
     path: str,
@@ -272,159 +322,8 @@ def parse_expression(
             nullable=True,
         )
 
-    if kind in WINDOW_PARTITION_KINDS:
-        _keys(obj, {"kind", "input", "partition_by", "type", "nullable"}, path)
-        result_type = _scalar_type(obj["type"], f"{path}.type")
-        nullable = _bool(obj["nullable"], f"{path}.nullable")
-        raw_partition = obj["partition_by"]
-        # Earlier SUM captures spell a single partition field as a string.
-        if kind == "window_sum" and isinstance(raw_partition, str):
-            raw_partition = [raw_partition]
-        partition = tuple(_string(column, f"{path}.partition_by[{index}]")
-                          for index, column in enumerate(_array(raw_partition, f"{path}.partition_by")))
-        _unique(partition, f"{path}.partition_by")
-        return Expr(kind=kind, result_type=result_type, nullable=nullable,
-                    window_input=_string(obj["input"], f"{path}.input"), partition_by=partition)
-
-    if kind in WINDOW_ROWS_KINDS:
-        _keys(
-            obj,
-            {
-                "kind",
-                "input",
-                "partition_by",
-                "order_by",
-                "frame",
-                "window_name",
-                "execution_order",
-                "type",
-                "nullable",
-            },
-            path,
-        )
-        window_name = _string(obj["window_name"], f"{path}.window_name")
-        if not window_name:
-            _fail(f"{path}.window_name", "must not be empty")
-        raw_partition = _array(obj["partition_by"], f"{path}.partition_by")
-        if len(raw_partition) != 1:
-            _fail(
-                f"{path}.partition_by",
-                f"{kind} requires exactly one partition key",
-            )
-        partition_by = (
-            _string(raw_partition[0], f"{path}.partition_by[0]"),
-        )
-        order_by = _parse_sort_order(obj["order_by"], f"{path}.order_by")
-        if (
-            len(order_by) != 1
-            or not order_by[0].ascending
-            or not order_by[0].nulls_first
-            or order_by[0].comparison is not None
-        ):
-            _fail(
-                f"{path}.order_by",
-                f"{kind} requires one ascending nulls-first direct order key",
-            )
-        frame = _string(obj["frame"], f"{path}.frame")
-        if frame != WINDOW_RANK_FRAME:
-            _fail(
-                f"{path}.frame",
-                f"{kind} frame must be {WINDOW_RANK_FRAME!r}",
-            )
-        result_type = _scalar_type(obj["type"], f"{path}.type")
-        nullable = _bool(obj["nullable"], f"{path}.nullable")
-        if result_type != WHOLE_PARTITION_DECIMAL_SUM_TYPE or not nullable:
-            _fail(path, f"{kind} result must be Optional<Decimal(35,2)>")
-        return Expr(
-            kind=kind,
-            result_type=result_type,
-            nullable=nullable,
-            window_input=_string(obj["input"], f"{path}.input"),
-            partition_by=partition_by,
-            window_name=window_name,
-            execution_order=_index(
-                obj["execution_order"],
-                f"{path}.execution_order",
-            ),
-            order_by=order_by,
-            window_frame=frame,
-        )
-
-    legacy_count = kind in {"window_rows_count", "window_range_count"}
-    if kind in WINDOW_ORDERED_KINDS or legacy_count:
-        framed = kind in WINDOW_FRAME_KINDS or legacy_count
-        _keys(
-            obj,
-            {
-                "kind",
-                "window_name",
-                "execution_order",
-                "partition_by",
-                "order_by",
-                "frame",
-                "type",
-                "nullable",
-            } | ({"input"} if framed else set()),
-            path,
-        )
-        window_name = _string(obj["window_name"], f"{path}.window_name")
-        if not window_name:
-            _fail(f"{path}.window_name", "must not be empty")
-        raw_partition = _array(obj["partition_by"], f"{path}.partition_by")
-        if len(raw_partition) > 4:
-            _fail(f"{path}.partition_by", f"{kind} admits at most four partition columns")
-        partition_by = tuple(
-            _string(column, f"{path}.partition_by[{index}]")
-            for index, column in enumerate(raw_partition)
-        )
-        _unique(partition_by, f"{path}.partition_by")
-        order_by = () if obj["order_by"] == [] else _parse_sort_order(obj["order_by"], f"{path}.order_by")
-        if (
-            len(order_by) > 2
-            or any(item.comparison is not None for item in order_by) and not framed
-        ):
-            _fail(
-                f"{path}.order_by",
-                f"{kind} requires at most two untagged direct order keys",
-            )
-        if legacy_count:
-            extent = _object(obj["frame"], f"{path}.frame")
-            _keys(extent, {"preceding", "following"}, f"{path}.frame")
-            for name, distance in extent.items():
-                if distance is not None:
-                    _index(distance, f"{path}.frame.{name}")
-            start = extent["preceding"]
-            frame = WindowFrame("rows" if kind == "window_rows_count" else "range",
-                                None if start is None else -start, extent["following"])
-            kind = "window_frame_count"
-        elif framed:
-            extent = _object(obj["frame"], f"{path}.frame")
-            _keys(extent, {"unit", "start", "end"}, f"{path}.frame")
-            frame = WindowFrame(extent["unit"], extent["start"], extent["end"])
-            if not frame.valid():
-                _fail(path, "expected an ordered frame with ROWS offsets below 2^63 or RANGE offsets below 2^31")
-        else:
-            frame = _string(obj["frame"], f"{path}.frame")
-            if frame != WINDOW_RANK_FRAME:
-                _fail(f"{path}.frame", f"{kind} frame must be {WINDOW_RANK_FRAME!r}")
-        result_type = _scalar_type(obj["type"], f"{path}.type")
-        nullable = _bool(obj["nullable"], f"{path}.nullable")
-        if not framed and (result_type != WINDOW_RANK_RESULT_TYPE or nullable):
-            _fail(path, f"{kind} result must be non-null Uint64")
-        return Expr(
-            kind=kind,
-            result_type=result_type,
-            nullable=nullable,
-            window_input=_string(obj["input"], f"{path}.input") if framed else None,
-            partition_by=partition_by,
-            window_name=window_name,
-            execution_order=_index(
-                obj["execution_order"],
-                f"{path}.execution_order",
-            ),
-            order_by=order_by,
-            window_frame=frame,
-        )
+    if kind in WINDOW_KINDS or kind in {"window_rows_count", "window_range_count"}:
+        return _parse_window(obj, kind, path)
 
     if kind in {"and", "or"}:
         _keys(obj, {"kind", "args"}, path)

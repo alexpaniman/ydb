@@ -9,7 +9,7 @@ from ydb.core.kqp.opt.rbo.verification.inspector.plan import (
     render_snapshot,
     snapshot_digest,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, ir
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, ir, operations
 
 
 def _column(name="x"):
@@ -30,6 +30,21 @@ class ExpressionRendererTest(unittest.TestCase):
         two = _literal(2)
         cases = (
             (_column('a."x"'), 'column("a.\\\"x\\\"")'),
+            (
+                ir.Expr(kind="parameter", parameter="$x", result_type="Int64", nullable=False),
+                'parameter(name="$x", type="Int64", nullable=false)',
+            ),
+            (
+                ir.Expr(kind="in_parameter", args=(_column(),), parameter="$xs", parameter_type="List<String>",
+                        ansi=True, result_type="Bool", nullable=True),
+                'in_parameter(name="$xs", parameter_type="List<String>", ansi=true, '
+                'lookup=column("x"), nullable=true)',
+            ),
+            (
+                ir.Expr(kind="checked_concat", args=(_column(),), fingerprint="concat",
+                        result_type="String", nullable=False),
+                'checked_concat(fingerprint="concat", type="String", nullable=false, args=[column("x")])',
+            ),
             (ir.Expr(kind="bound", depth=2), "bound(depth=2)"),
             (ir.Expr(kind="void", result_type="Void", nullable=False), "void()"),
             (
@@ -270,6 +285,30 @@ class ExpressionRendererTest(unittest.TestCase):
             with self.subTest(kind=expression.kind):
                 self.assertEqual(render_expression(expression), expected)
 
+        # Exercise every wire shape. Operand overloads are checked in the verifier.
+        examples = {expr.kind: expr for expr, _ in cases}
+        for kind in operations.TYPED_UNARY | operations.TYPED_BINARY:
+            example = "add" if kind in operations.TYPED_BINARY else "cast_integral"
+            source = "Int64" if kind in operations.SOURCE_TYPED else None
+            examples[kind] = replace(examples[example], kind=kind, source_type=source)
+        for kind in ir.WINDOW_PARTITION_KINDS:
+            examples[kind] = replace(examples["window_avg"], kind=kind)
+        for kind in ir.WINDOW_RANKING_KINDS:
+            examples[kind] = replace(examples["window_rank"], kind=kind)
+        for kind in ir.WINDOW_ROWS_KINDS:
+            examples[kind] = replace(examples["window_rows_max"], kind=kind)
+        for kind in ir.WINDOW_FRAME_KINDS:
+            examples[kind] = replace(examples["window_rows_max"], kind=kind, window_frame=ir.WindowFrame("rows", -2, 1))
+            self.assertIn('frame={unit="rows", start=-2, end=1}', render_expression(examples[kind]))
+        for name, count in operations.TEXT_ARITIES.items():
+            call = ir.Expr("text_call", args=(_column(),) * count, fingerprint=name, result_type="String", nullable=True)
+            self.assertIn(f'name="{name}", type="String", nullable=true', render_expression(call))
+            examples[call.kind] = call
+        self.assertEqual(set(examples), operations.OPERATIONS.keys())
+        for kind, expr in examples.items():
+            with self.subTest(kind=kind):
+                self.assertTrue(render_expression(expr).startswith(kind + "("))
+
     def test_binary64_and_checked_concat_fields_are_explicit(self):
         for bits in (0, 0x8000000000000000, 0x7FF8000000000001):
             self.assertEqual(
@@ -290,7 +329,7 @@ class ExpressionRendererTest(unittest.TestCase):
                 render_expression(expression),
                 f'{kind}(arg=column("x"){source}, type="{result_type}", nullable=true)',
             )
-            with self.assertRaisesRegex(InspectionError, "exactly one argument"):
+            with self.assertRaisesRegex(InspectionError, "arguments for .*expected 1"):
                 render_expression(replace(expression, args=()))
         fingerprint = ir.RESTRICTED_CONCAT_FINGERPRINT_PREFIX + "concat"
         self.assertEqual(
@@ -319,16 +358,17 @@ class ExpressionRendererTest(unittest.TestCase):
         ):
             with self.subTest(changes=changes), self.assertRaises(InspectionError):
                 render_expression(replace(rank, **changes))
-        with self.assertRaisesRegex(InspectionError, "between one and five"):
-            render_expression(ir.Expr(
-                kind="window_avg", window_input="x", partition_by=tuple("abcdef"),
+        for keys in ((), tuple("abcdef")):
+            window = ir.Expr(
+                kind="window_avg", window_input="x", partition_by=keys,
                 result_type="Decimal(35,2)", nullable=True,
-            ))
+            )
+            self.assertIn("partition_by=[", render_expression(window))
 
     def test_unknown_or_malformed_expression_fails_closed(self):
-        with self.assertRaisesRegex(InspectionError, "unknown expression kind"):
+        with self.assertRaisesRegex(InspectionError, "unsupported expression kind"):
             render_expression(ir.Expr(kind="future"))
-        with self.assertRaisesRegex(InspectionError, "exactly one partition"):
+        with self.assertRaisesRegex(InspectionError, "tuple of partition columns"):
             render_expression(
                 ir.Expr(
                     kind="window_sum",
@@ -338,7 +378,7 @@ class ExpressionRendererTest(unittest.TestCase):
                     nullable=True,
                 )
             )
-        with self.assertRaisesRegex(InspectionError, "between one and five"):
+        with self.assertRaisesRegex(InspectionError, "duplicate name"):
             render_expression(
                 ir.Expr(
                     kind="window_avg",
@@ -366,11 +406,11 @@ class ExpressionRendererTest(unittest.TestCase):
                     nullable=False,
                 )
             )
-        with self.assertRaisesRegex(InspectionError, "exactly two arguments"):
+        with self.assertRaisesRegex(InspectionError, "arguments for .*expected 2"):
             render_expression(ir.Expr(kind="eq", args=(_literal(),)))
-        with self.assertRaisesRegex(InspectionError, "between 1 and 512 items"):
+        with self.assertRaisesRegex(InspectionError, "arguments for in, expected 2..513"):
             render_expression(ir.Expr(kind="in", args=(_column(),)))
-        with self.assertRaisesRegex(InspectionError, "exactly one argument"):
+        with self.assertRaisesRegex(InspectionError, "arguments for .*expected 1"):
             render_expression(ir.Expr(kind="cast_decimal", args=()))
         with self.assertRaisesRegex(InspectionError, "source_type"):
             render_expression(
@@ -381,17 +421,17 @@ class ExpressionRendererTest(unittest.TestCase):
                     nullable=False,
                 )
             )
-        with self.assertRaisesRegex(InspectionError, "exactly one argument"):
+        with self.assertRaisesRegex(InspectionError, "arguments for .*expected 1"):
             render_expression(ir.Expr(kind="cast_integral", args=()))
-        with self.assertRaisesRegex(InspectionError, "exactly one argument"):
+        with self.assertRaisesRegex(InspectionError, "arguments for .*expected 1"):
             render_expression(ir.Expr(kind="exists", args=()))
         with self.assertRaisesRegex(InspectionError, "non-negative integer"):
             render_expression(ir.Expr(kind="bound", depth=-1))
-        with self.assertRaisesRegex(InspectionError, "exactly three arguments"):
+        with self.assertRaisesRegex(InspectionError, "arguments for .*expected 3"):
             render_expression(ir.Expr(kind="if", args=()))
-        with self.assertRaisesRegex(InspectionError, "exactly three arguments"):
+        with self.assertRaisesRegex(InspectionError, "arguments for .*expected 3"):
             render_expression(ir.Expr(kind="if_present", args=()))
-        with self.assertRaisesRegex(InspectionError, "not Boolean"):
+        with self.assertRaisesRegex(InspectionError, "expected a Boolean"):
             render_expression(
                 ir.Expr(
                     kind="if_present",

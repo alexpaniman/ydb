@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import operations as ops
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.expression_types import infer_expression
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, SnapshotError
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, SnapshotError, SortOrder, WindowFrame
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.snapshot_reader import parse_expression
 
 
@@ -61,3 +61,24 @@ class OperationTest(unittest.TestCase):
                     Expr("unregistered"), Expr("bound", depth=True)):
             with self.subTest(kind=bad.kind), self.assertRaises(SnapshotError):
                 infer_expression(bad, {}, "root")
+
+    def test_window_shape_checked_on_typed_input_before_name_resolution(self):
+        order = SortOrder("key", True, False)
+        frame = Expr(
+            "window_frame_count", result_type="Uint64", nullable=False, window_input="x", window_name="w",
+            partition_by=(), execution_order=0, order_by=(order,), window_frame=WindowFrame("rows", -1, 0),
+        )
+        ops.check_shape(frame, "root")
+        for changes, error in (
+            ({"window_name": 1}, "non-empty string"),
+            ({"execution_order": False}, "non-negative integer"),
+            ({"execution_order": -1}, "non-negative integer"),
+            ({"partition_by": ("p", "p")}, "duplicate name"),
+            ({"partition_by": "key"}, "tuple of partition columns"),
+            ({"order_by": (replace(order, ascending=1),)}, "expected a Boolean"),
+            ({"order_by": ()}, "valid frame and ORDER BY"),
+            ({"window_frame": WindowFrame("rows", 2, 1)}, "valid frame"),
+            ({"kind": "window_count"}, "cannot carry an ordered frame"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(SnapshotError, error):
+                infer_expression(replace(frame, **changes), {}, "root")

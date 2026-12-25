@@ -9,8 +9,10 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from .ir import (
-    DOUBLE_UNARY, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS, WINDOW_FRAME_KINDS, WINDOW_PARTITION_KINDS,
-    WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS, Expr, _fail,
+    BINARY64_ORDER_COMPARISON, DOUBLE_UNARY, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS,
+    WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS,
+    WINDOW_RANK_FRAME, WINDOW_RANK_RESULT_TYPE, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
+    Expr, SortOrder, WindowFrame, _bool, _fail, _string, _unique,
 )
 from .types import (
     BIT_BINARY, SCALAR_EXTREMA, TEMPORAL_UNARY, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES,
@@ -48,6 +50,10 @@ class Signature:
     minimum: int
     maximum: int
     declares_result: bool = True
+
+    @property
+    def arity(self) -> str:
+        return str(self.minimum) if self.minimum == self.maximum else f"{self.minimum}..{self.maximum}"
 
 
 SIGNATURES = (
@@ -105,17 +111,20 @@ def check_shape(expr: Expr, path: str) -> None:
             _fail(path, "checked_concat requires one or two stored-text arguments")
         if expr.kind == "opaque_double":
             _fail(path, "opaque_double requires exactly three arguments")
-        _fail(path, f"wrong number of arguments for {expr.kind}: {len(expr.args)}")
+        _fail(path, f"wrong number of arguments for {expr.kind}, expected {signature.arity}, got {len(expr.args)}")
     if expr.kind == "void":
         if expr.result_type not in (None, VOID) or expr.nullable is not None and expr.nullable is not False:
             _fail(path, "void requires the non-null Void marker")
     elif signature.declares_result:
-        if not isinstance(expr.result_type, str) or not is_scalar_type(expr.result_type) or type(expr.nullable) is not bool:
-            _fail(path, f"{expr.kind} requires a scalar type and exact nullability")
+        if not isinstance(expr.result_type, str) or not is_scalar_type(expr.result_type):
+            _fail(path, f"{expr.kind} requires a scalar type")
+        _bool(expr.nullable, f"{path}.nullable")
     if type(expr.null_safe) is not bool or expr.null_safe and expr.kind != "eq":
         _fail(path, "only equality may request null-safe comparison")
     if expr.kind == "text_call":
         check_text_call(expr.fingerprint, len(expr.args), path)
+    if expr.kind in WINDOW_KINDS:
+        _check_window(expr, path)
 
 
 def check_text_call(name: str | None, count: int, path: str) -> None:
@@ -123,3 +132,58 @@ def check_text_call(name: str | None, count: int, path: str) -> None:
         _fail(path, "unknown text operation")
     if count != TEXT_ARITIES[name]:
         _fail(path, "wrong text operation arity")
+
+
+def _check_window(expr: Expr, path: str) -> None:
+    """Checks independent of the input schema, projection and semantic mode."""
+    kind = expr.kind
+    columns = expr.partition_by
+    if not isinstance(columns, tuple):
+        _fail(f"{path}.partition_by", "expected a tuple of partition columns")
+    if kind not in WINDOW_PARTITION_KINDS and len(columns) > 4:
+        _fail(f"{path}.partition_by", f"{kind} admits at most four partition columns")
+    for column in columns:
+        _string(column, f"{path}.partition_by")
+    _unique(columns, f"{path}.partition_by")
+    if kind not in WINDOW_RANKING_KINDS:
+        _string(expr.window_input, f"{path}.input")
+    elif expr.window_input is not None:
+        _fail(path, f"{kind} has no input column")
+    if kind in WINDOW_PARTITION_KINDS:
+        if any(value is not None for value in (expr.window_name, expr.execution_order, expr.order_by, expr.window_frame)):
+            _fail(path, f"{kind} cannot carry an ordered frame")
+        return
+
+    _string(expr.window_name, f"{path}.window_name")
+    if type(expr.execution_order) is not int or expr.execution_order < 0:
+        _fail(f"{path}.execution_order", "expected a non-negative integer")
+    order = expr.order_by
+    if not isinstance(order, tuple) or len(order) > 2:
+        _fail(f"{path}.order_by", f"{kind} admits at most two order keys")
+    frame = expr.window_frame
+    if kind in WINDOW_FRAME_KINDS:
+        if not isinstance(frame, WindowFrame) or not frame.valid() or not order:
+            _fail(path, "moving windows require a valid frame and ORDER BY")
+    elif frame != WINDOW_RANK_FRAME:
+        _fail(f"{path}.frame", f"{kind} frame must be {WINDOW_RANK_FRAME!r}")
+    for key in order:
+        if not isinstance(key, SortOrder):
+            _fail(f"{path}.order_by", "expected a direct order key")
+        _string(key.column, f"{path}.order_by.column")
+        _bool(key.ascending, f"{path}.order_by.ascending")
+        _bool(key.nulls_first, f"{path}.order_by.nulls_first")
+        if key.comparison is not None and not (
+            isinstance(frame, WindowFrame) and frame.unit == "range" and key.comparison == BINARY64_ORDER_COMPARISON
+        ):
+            _fail(f"{path}.order_by", f"{kind} requires untagged direct order keys")
+
+    if kind in WINDOW_ROWS_KINDS:
+        if len(columns) != 1:
+            _fail(f"{path}.partition_by", f"{kind} requires exactly one partition key")
+        if len(order) != 1 or not order[0].ascending or not order[0].nulls_first:
+            _fail(f"{path}.order_by", f"{kind} requires one ascending nulls-first direct order key")
+        if expr.result_type != WHOLE_PARTITION_DECIMAL_SUM_TYPE or expr.nullable is not True:
+            _fail(path, f"{kind} result must be Optional<Decimal(35,2)>")
+    elif kind in WINDOW_RANKING_KINDS:
+        if expr.result_type != WINDOW_RANK_RESULT_TYPE or expr.nullable is not False:
+            _fail(path, f"{kind} result must be non-null Uint64")

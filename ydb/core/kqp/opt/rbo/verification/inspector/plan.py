@@ -12,8 +12,8 @@ import json
 from collections.abc import Callable, Iterable
 from typing import TypeVar
 
-from ..rbo_verifier import decimal, ir
-from ..rbo_verifier.types import TEMPORAL_UNARY
+from ..rbo_verifier import decimal, ir, operations
+from ..rbo_verifier.list_parameters import LIST_TYPES
 
 
 T = TypeVar("T")
@@ -37,6 +37,8 @@ def _quote(value: str) -> str:
 
 
 def _boolean(value: bool) -> str:
+    if type(value) is not bool:
+        raise InspectionError("expected a Boolean")
     return "true" if value else "false"
 
 
@@ -54,9 +56,44 @@ def _required(value: T | None, field: str) -> T:
     return value
 
 
+def _result_type(expr: ir.Expr) -> str:
+    name = _required(expr.result_type, "type")
+    nullable = _required(expr.nullable, "nullable")
+    return f"type={_quote(name)}, nullable={_boolean(nullable)}"
+
+
+def _render_window(expr: ir.Expr) -> str:
+    """The shared expression grammar has already checked the frame."""
+    columns = expr.partition_by
+    fields = []
+    if expr.kind not in ir.WINDOW_RANKING_KINDS:
+        fields.append(f"input={_quote(expr.window_input)}")
+    if expr.kind not in ir.WINDOW_PARTITION_KINDS:
+        fields.extend((f"name={_quote(expr.window_name)}", f"execution_order={expr.execution_order}"))
+    # Earlier SUM captures spell a single partition field as a string.
+    if expr.kind == "window_sum" and len(columns) == 1:
+        fields.append(f"partition_by={_quote(columns[0])}")
+    else:
+        fields.append(f"partition_by={_list(columns, _quote)}")
+    if expr.kind not in ir.WINDOW_PARTITION_KINDS:
+        frame = expr.window_frame
+        if isinstance(frame, ir.WindowFrame):
+            extent = (f"{{unit={_quote(frame.unit)}, start={_optional(frame.start)}, "
+                      f"end={_optional(frame.end)}}}")
+        else:
+            extent = _quote(frame)
+        fields.extend((f"order_by={_list(expr.order_by, _order)}", f"frame={extent}"))
+    fields.append(_result_type(expr))
+    return f"{expr.kind}({', '.join(fields)})"
+
+
 def render_expression(expression: ir.Expr) -> str:
     """Render one strict-IR expression as an unambiguous single line."""
 
+    try:
+        operations.check_shape(expression, "expression")
+    except ir.SnapshotError as error:
+        raise InspectionError(str(error)) from error
     kind = expression.kind
     if kind == "column":
         return f"column({_quote(str(_required(expression.column, 'column')))})"
@@ -85,152 +122,19 @@ def render_expression(expression: ir.Expr) -> str:
             if type(value) is not int or not 0 <= value < 2**64:
                 raise InspectionError("Double literal must contain 64-bit IEEE bits")
             value = {"bits": f"{value:016x}"}
-        return f"literal(type={_quote(scalar_type)}, value={json.dumps(value, ensure_ascii=True)})"
+        optional = ", nullable=true" if expression.nullable else ""
+        return f"literal(type={_quote(scalar_type)}, value={json.dumps(value, ensure_ascii=True)}{optional})"
     if kind == "null":
         scalar_type = str(_required(expression.result_type, "type"))
         return f"null(type={_quote(scalar_type)})"
-    if kind == "window_sum":
-        window_input = str(_required(expression.window_input, "input"))
-        partition_columns = _required(expression.partition_by, "partition_by")
-        if (
-            not isinstance(partition_columns, tuple)
-            or len(partition_columns) != 1
-            or not isinstance(partition_columns[0], str)
-            or not partition_columns[0]
-        ):
-            raise InspectionError("window_sum must have exactly one partition column")
-        partition_by = partition_columns[0]
-        scalar_type = str(_required(expression.result_type, "type"))
-        nullable = _required(expression.nullable, "nullable")
-        if not isinstance(nullable, bool):
-            raise InspectionError("expression field 'nullable' is not Boolean")
-        return (
-            f"window_sum(input={_quote(window_input)}, "
-            f"partition_by={_quote(partition_by)}, type={_quote(scalar_type)}, "
-            f"nullable={_boolean(nullable)})"
-        )
-    if kind in {"window_avg", "window_count"}:
-        window_input = str(_required(expression.window_input, "input"))
-        partition_by = _required(expression.partition_by, "partition_by")
-        if (
-            not isinstance(partition_by, tuple)
-            or (kind == "window_avg" and not 1 <= len(partition_by) <= 5)
-            or any(not isinstance(column, str) or not column for column in partition_by)
-            or len(set(partition_by)) != len(partition_by)
-        ):
-            if kind == "window_avg":
-                raise InspectionError("window_avg must have between one and five partition columns")
-            raise InspectionError("window_count requires distinct partition columns")
-        scalar_type = str(_required(expression.result_type, "type"))
-        nullable = _required(expression.nullable, "nullable")
-        if not isinstance(nullable, bool):
-            raise InspectionError("expression field 'nullable' is not Boolean")
-        return (
-            f"{kind}(input={_quote(window_input)}, "
-            f"partition_by={_list(partition_by, _quote)}, "
-            f"type={_quote(scalar_type)}, nullable={_boolean(nullable)})"
-        )
-    if kind in ir.WINDOW_ROWS_KINDS:
-        window_input = _required(expression.window_input, "input")
-        window_name = _required(expression.window_name, "window_name")
-        execution_order = _required(
-            expression.execution_order,
-            "execution_order",
-        )
-        partition_by = _required(expression.partition_by, "partition_by")
-        order_by = _required(expression.order_by, "order_by")
-        frame = _required(expression.window_frame, "frame")
-        scalar_type = _required(expression.result_type, "type")
-        nullable = _required(expression.nullable, "nullable")
-        if not isinstance(window_input, str) or not window_input:
-            raise InspectionError(f"{kind} input must be a non-empty string")
-        if not isinstance(window_name, str) or not window_name:
-            raise InspectionError(f"{kind} name must be a non-empty string")
-        if type(execution_order) is not int or execution_order < 0:
-            raise InspectionError(
-                f"{kind} execution_order must be a non-negative integer"
-            )
-        if (
-            not isinstance(partition_by, tuple)
-            or len(partition_by) != 1
-            or not isinstance(partition_by[0], str)
-            or not partition_by[0]
-        ):
-            raise InspectionError(f"{kind} must have exactly one partition key")
-        if (
-            not isinstance(order_by, tuple)
-            or len(order_by) != 1
-            or not order_by[0].ascending
-            or not order_by[0].nulls_first
-            or order_by[0].comparison is not None
-        ):
-            raise InspectionError(f"{kind} requires one ascending nulls-first direct order key")
-        if frame != ir.WINDOW_RANK_FRAME:
-            raise InspectionError(f"{kind} frame is unsupported")
-        if scalar_type != ir.WHOLE_PARTITION_DECIMAL_SUM_TYPE or nullable is not True:
-            raise InspectionError(
-                f"{kind} result must be Optional<Decimal(35,2)>"
-            )
-        return (
-            f"{kind}(input={_quote(window_input)}, name={_quote(window_name)}, "
-            f"execution_order={execution_order}, "
-            f"partition_by={_list(partition_by, _quote)}, "
-            f"order_by={_list(order_by, _order)}, frame={_quote(frame)}, "
-            f"type={_quote(scalar_type)}, nullable=true)"
-        )
-    if kind == "window_rank":
-        window_name = _required(expression.window_name, "window_name")
-        execution_order = _required(
-            expression.execution_order,
-            "execution_order",
-        )
-        partition_by = _required(expression.partition_by, "partition_by")
-        order_by = _required(expression.order_by, "order_by")
-        frame = _required(expression.window_frame, "frame")
-        scalar_type = str(_required(expression.result_type, "type"))
-        nullable = _required(expression.nullable, "nullable")
-        if not isinstance(window_name, str) or not window_name:
-            raise InspectionError("window_rank name must be a non-empty string")
-        if type(execution_order) is not int or execution_order < 0:
-            raise InspectionError(
-                "window_rank execution_order must be a non-negative integer"
-            )
-        if (
-            not isinstance(partition_by, tuple)
-            or len(partition_by) > 4
-            or any(not isinstance(column, str) or not column for column in partition_by)
-            or len(set(partition_by)) != len(partition_by)
-        ):
-            raise InspectionError("window_rank admits at most four distinct partition columns")
-        if (
-            not isinstance(order_by, tuple)
-            or not 1 <= len(order_by) <= 2
-            or any(item.comparison is not None for item in order_by)
-        ):
-            raise InspectionError("window_rank requires one or two untagged direct order keys")
-        if frame != ir.WINDOW_RANK_FRAME:
-            raise InspectionError("window_rank frame is unsupported")
-        if scalar_type != ir.WINDOW_RANK_RESULT_TYPE or nullable is not False:
-            raise InspectionError("window_rank result must be non-null Uint64")
-        return (
-            f"window_rank(name={_quote(window_name)}, "
-            f"execution_order={execution_order}, partition_by={_list(partition_by, _quote)}, "
-            f"order_by={_list(order_by, _order)}, frame={_quote(frame)}, "
-            f"type={_quote(scalar_type)}, nullable={_boolean(nullable)})"
-        )
+    if kind in ir.WINDOW_KINDS:
+        return _render_window(expression)
     if kind in {"and", "or"}:
         return f"{kind}(args={_list(expression.args, render_expression)})"
-    if kind == "not":
-        if len(expression.args) != 1:
-            raise InspectionError("not expression does not have exactly one argument")
-        return f"not(arg={render_expression(expression.args[0])})"
-    if kind == "exists":
-        if len(expression.args) != 1:
-            raise InspectionError("exists expression does not have exactly one argument")
-        return f"exists(arg={render_expression(expression.args[0])})"
+    if kind in {"not", "exists"}:
+        return f"{kind}(arg={render_expression(expression.args[0])})"
     if kind == "in_parameter":
-        if (len(expression.args) != 1 or expression.parameter_type not in
-                {"List<String>", "List<Optional<String>>"} or type(expression.ansi) is not bool
+        if (expression.parameter_type not in LIST_TYPES or type(expression.ansi) is not bool
                 or not isinstance(expression.parameter, str) or len(expression.parameter) < 2
                 or not expression.parameter.startswith("$")):
             raise InspectionError("malformed IN parameter expression")
@@ -238,17 +142,11 @@ def render_expression(expression: ir.Expr) -> str:
                 f"parameter_type={_quote(expression.parameter_type)}, ansi={_boolean(expression.ansi)}, "
                 f"lookup={render_expression(expression.args[0])}, nullable={_boolean(expression.nullable)})")
     if kind == "in":
-        if not 2 <= len(expression.args) <= ir.MAX_STATIC_IN_ITEMS + 1:
-            raise InspectionError(
-                f"in expression must have between 1 and {ir.MAX_STATIC_IN_ITEMS} items"
-            )
         return (
             f"in(lookup={render_expression(expression.args[0])}, "
             f"items={_list(expression.args[1:], render_expression)})"
         )
-    if kind in {"eq", "lt", "lte", "gt", "gte"}:
-        if len(expression.args) != 2:
-            raise InspectionError(f"{kind} expression does not have exactly two arguments")
+    if kind in operations.COMPARISONS:
         fields = (
             f"left={render_expression(expression.args[0])}, "
             f"right={render_expression(expression.args[1])}"
@@ -256,74 +154,27 @@ def render_expression(expression: ir.Expr) -> str:
         if kind == "eq":
             fields += f", null_safe={_boolean(expression.null_safe)}"
         return f"{kind}({fields})"
-    if kind in {"add", "sub", "mul", "div"}:
-        if len(expression.args) != 2:
-            raise InspectionError(f"{kind} expression does not have exactly two arguments")
-        scalar_type = str(_required(expression.result_type, "type"))
-        nullable = _required(expression.nullable, "nullable")
-        if not isinstance(nullable, bool):
-            raise InspectionError("expression field 'nullable' is not Boolean")
-        return (
-            f"{kind}(left={render_expression(expression.args[0])}, "
-            f"right={render_expression(expression.args[1])}, "
-            f"type={_quote(scalar_type)}, nullable={_boolean(nullable)})"
-        )
-    if kind in {
-        "cast_decimal", "cast_integral", "widen_integral", "decimal_to_int", "decimal_abs",
-        "cast_double", "sqrt_double", "is_nan_double", *TEMPORAL_UNARY, "utf8_bytes",
-    }:
-        if len(expression.args) != 1:
-            raise InspectionError(f"{kind} expression does not have exactly one argument")
-        scalar_type = str(_required(expression.result_type, "type"))
-        nullable = _required(expression.nullable, "nullable")
-        if not isinstance(nullable, bool):
-            raise InspectionError("expression field 'nullable' is not Boolean")
+    if kind in operations.TYPED_BINARY:
+        left, right = map(render_expression, expression.args)
+        return f"{kind}(left={left}, right={right}, {_result_type(expression)})"
+    if kind in operations.TYPED_UNARY:
         argument = f"arg={render_expression(expression.args[0])}"
-        if kind in {"cast_decimal", "cast_double"}:
-            source_type = str(_required(expression.source_type, "source_type"))
+        if kind in operations.SOURCE_TYPED:
+            source_type = _required(expression.source_type, "source_type")
             argument += f", source_type={_quote(source_type)}"
-        return (
-            f"{kind}({argument}, type={_quote(scalar_type)}, "
-            f"nullable={_boolean(nullable)})"
-        )
-    if kind == "if":
-        if len(expression.args) != 3:
-            raise InspectionError("if expression does not have exactly three arguments")
-        scalar_type = str(_required(expression.result_type, "type"))
-        nullable = _required(expression.nullable, "nullable")
-        if not isinstance(nullable, bool):
-            raise InspectionError("expression field 'nullable' is not Boolean")
-        return (
-            f"if(condition={render_expression(expression.args[0])}, "
-            f"then={render_expression(expression.args[1])}, "
-            f"else={render_expression(expression.args[2])}, "
-            f"type={_quote(scalar_type)}, nullable={_boolean(nullable)})"
-        )
-    if kind == "if_present":
-        if len(expression.args) != 3:
-            raise InspectionError("if_present expression does not have exactly three arguments")
-        scalar_type = str(_required(expression.result_type, "type"))
-        nullable = _required(expression.nullable, "nullable")
-        if not isinstance(nullable, bool):
-            raise InspectionError("expression field 'nullable' is not Boolean")
-        return (
-            f"if_present(optional={render_expression(expression.args[0])}, "
-            f"present={render_expression(expression.args[1])}, "
-            f"missing={render_expression(expression.args[2])}, "
-            f"type={_quote(scalar_type)}, nullable={_boolean(nullable)})"
-        )
+        return f"{kind}({argument}, {_result_type(expression)})"
+    if kind in {"if", "if_present"}:
+        names = ("condition", "then", "else") if kind == "if" else ("optional", "present", "missing")
+        fields = [f"{name}={render_expression(arg)}" for name, arg in zip(names, expression.args, strict=True)]
+        return f"{kind}({', '.join(fields)}, {_result_type(expression)})"
     if kind == "text_call":
-        return f"{expression.fingerprint}({_list(expression.args, render_expression)})"
-    if kind in {"opaque", "opaque_double", "checked_concat"}:
-        fingerprint = str(_required(expression.fingerprint, "fingerprint"))
-        scalar_type = str(_required(expression.result_type, "type"))
-        nullable = _required(expression.nullable, "nullable")
-        if not isinstance(nullable, bool):
-            raise InspectionError("expression field 'nullable' is not Boolean")
-        return (
-            f"{kind}(fingerprint={_quote(fingerprint)}, type={_quote(scalar_type)}, "
-            f"nullable={_boolean(nullable)}, args={_list(expression.args, render_expression)})"
-        )
+        name = _required(expression.fingerprint, "name")
+        return (f"text_call(name={_quote(name)}, {_result_type(expression)}, "
+                f"args={_list(expression.args, render_expression)})")
+    if kind in operations.OPAQUE_CALLS:
+        fingerprint = _required(expression.fingerprint, "fingerprint")
+        return (f"{kind}(fingerprint={_quote(fingerprint)}, {_result_type(expression)}, "
+                f"args={_list(expression.args, render_expression)})")
     raise InspectionError(f"unknown expression kind {kind!r}")
 
 
