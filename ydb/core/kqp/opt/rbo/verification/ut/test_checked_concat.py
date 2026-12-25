@@ -9,6 +9,7 @@ except ImportError:
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import admission, verify as verifier
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column,
     Expr,
@@ -35,6 +36,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_problem,
     solve,
 )
+from .test_proof_contract import assert_abstract_candidate
 
 
 FINGERPRINT = f"{RESTRICTED_CONCAT_FINGERPRINT_PREFIX}q84-customer-name"
@@ -1050,8 +1052,6 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
             admission.check_concat_demand(snapshot, 3)
 
     def test_one_representative_per_source_row_is_enough(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
-
         raw = _six_scan_snapshot()
         caps = {f"T{i}": 1 for i in range(2, 6)}
         caps.update(T0=2, T1=99)
@@ -1078,8 +1078,6 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
             admission.check_concat_demand(parse_snapshot(raw), 10**18)
 
     def test_one_copy_of_each_pair_of_source_rows_is_enough(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
-
         snapshot = parse_snapshot(_six_scan_snapshot(split_name=True))
         # Of four possible combinations, at most three can hide the fourth.
         caps = {"T0": 2, "T1": 2, "T2": 33, "T3": 1, "T4": 1, "T5": 1}
@@ -1103,7 +1101,6 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
 
     def test_only_matching_rows_count_toward_hiding_a_source_value(self):
         from dataclasses import replace
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Filter
 
         cross = parse_snapshot(_six_scan_snapshot())
@@ -1138,7 +1135,6 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
 
     def test_only_customers_matching_a_dimension_can_hide_a_checked_name(self):
         from dataclasses import replace
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Filter, UniqueKey
 
         snapshot = parse_snapshot(_six_scan_snapshot())
@@ -1199,6 +1195,12 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
 
 @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3 for solver tests")
 class CheckedConcatProofTest(unittest.TestCase):
+    def assert_concat_comparison(self, problem, *, drop_failure):
+        if not drop_failure:
+            self.assertEqual(solve(problem, SOLVER).status, "VERIFIED_BOUNDED")
+            return
+        assert_abstract_candidate(self, problem)
+
     def test_same_selector_sees_the_same_visits_even_when_a_name_can_be_discarded(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_concat_inputs
 
@@ -1226,8 +1228,6 @@ class CheckedConcatProofTest(unittest.TestCase):
                         a, b, 10**18, 5000, observation_snapshot=before, structural_only=True))
 
     def test_lookup_determines_a_name_across_scans_before_fanout(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
-
         def endpoint(unique, top):
             raw = _six_scan_snapshot(split_name=True)
             if unique:
@@ -1256,7 +1256,6 @@ class CheckedConcatProofTest(unittest.TestCase):
                             self.assertIsNone(problem)
 
     def test_logical_concat_through_filter_reordering_and_top_requires_each_input_tuple(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_concat_inputs
 
         before = _native_concat(_six_scan_snapshot(), prefix="t0").snapshot
@@ -1412,7 +1411,7 @@ class CheckedConcatProofTest(unittest.TestCase):
             build_problem(before, after, 101, use_physical_congruence=True)
         checked["columns"][1]["expression"]["kind"] = "opaque"
         mutant = build_problem(before, parse_snapshot(physical), 1, 4000, use_physical_congruence=True)
-        self.assertEqual(solve(mutant, SOLVER, 1, 4000).status, "COUNTEREXAMPLE")
+        self.assert_concat_comparison(mutant, drop_failure=True)
 
         checked["columns"][1]["expression"]["kind"] = "checked_concat"
         sort["limit"] = None
@@ -1435,9 +1434,8 @@ class CheckedConcatProofTest(unittest.TestCase):
                         raw["plan"]["nodes"][1]["columns"][1]["expression"]["type"] = result_type
                     if drop_failure:
                         after["plan"]["nodes"][1]["columns"][1]["expression"]["kind"] = "opaque"
-                    result = solve(build_problem(parse_snapshot(before), parse_snapshot(after), 2, 30_000),
-                                   SOLVER, 2, 30_000)
-                    self.assertEqual(result.status, "COUNTEREXAMPLE" if drop_failure else "VERIFIED_BOUNDED")
+                    problem = build_problem(parse_snapshot(before), parse_snapshot(after), 2, 30_000)
+                    self.assert_concat_comparison(problem, drop_failure=drop_failure)
 
     def test_result_projection_preserves_checked_failure(self):
         for drop_failure, retain_identity in product((False, True), repeat=2):
@@ -1452,9 +1450,8 @@ class CheckedConcatProofTest(unittest.TestCase):
                     )
                 if drop_failure:
                     after["plan"]["nodes"][1]["columns"][1]["expression"]["kind"] = "opaque"
-                result = solve(build_problem(parse_snapshot(before),
-                                             parse_snapshot(after), 2, 30_000), SOLVER, 2, 30_000)
-                self.assertEqual(result.status, "COUNTEREXAMPLE" if drop_failure else "VERIFIED_BOUNDED")
+                problem = build_problem(parse_snapshot(before), parse_snapshot(after), 2, 30_000)
+                self.assert_concat_comparison(problem, drop_failure=drop_failure)
 
     def test_shared_checked_value_and_failure_prove_across_stage_gather(self):
         # The final Map is evaluated independently in both source tasks and its
@@ -1475,24 +1472,12 @@ class CheckedConcatProofTest(unittest.TestCase):
 
         self.assertEqual(result.status, "VERIFIED_BOUNDED")
 
-    def test_dropping_checked_failure_has_a_counterexample(self):
+    def test_abstract_failure_of_short_concat_is_only_a_candidate(self):
         final = _staged_snapshot()
-        final["plan"]["nodes"][1]["columns"][1]["expression"]["kind"] = (
-            "opaque"
-        )
-        result = solve(
-            build_problem(
-                parse_snapshot(_root_project_snapshot()),
-                parse_snapshot(final),
-                1,
-                10_000,
-            ),
-            SOLVER,
-            1,
-            10_000,
-        )
-
-        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        final["plan"]["nodes"][1]["columns"][1]["expression"]["kind"] = "opaque"
+        bound = TableRowBounds(1, {}, text_byte_limits={("A", "first"): 20, ("A", "last"): 20})
+        problem = build_problem(parse_snapshot(_root_project_snapshot()), parse_snapshot(final), bound, 10_000)
+        self.assert_concat_comparison(problem, drop_failure=True)
 
 
 if __name__ == "__main__":

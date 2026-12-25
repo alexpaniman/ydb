@@ -34,6 +34,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, decimal, decimal_probe, smt, verify
 from .test_join import SOLVER, _snapshot
+from .test_proof_contract import assert_abstract_candidate
 from .test_subplans import (
     _bound_boolean_snapshot, _correlated_scalar_snapshot, _exists_snapshot, _in_snapshot, _lower_in_snapshot,
     _nested_scalar_in_snapshot,
@@ -1195,7 +1196,11 @@ class LogicalCongruenceTest(unittest.TestCase):
                                        preserve_scan_order=False, schemas=schemas)
             self.assertEqual(proof, "bag" if expected else None)
             raw = build_logical_kernel_problem_for_tests(before, after, 2, 3000)
-            self.assertEqual(solve(raw, SOLVER, 2, 3000).status, "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
+            if a.kind == "opaque" and not expected:
+                # The two applications could agree, even on different arguments.
+                assert_abstract_candidate(self, raw)
+            else:
+                self.assertEqual(solve(raw, SOLVER).status, "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
 
         check(x, x, True)
         check(x, y, False)

@@ -537,10 +537,15 @@ can use the sampled values below.
 ### Checking a witness with abstract functions
 
 A satisfying abstract mismatch gives a candidate input. The
-[verifier](rbo_verifier/verify.py) can confirm it without implementing
+[replay checker](rbo_verifier/replay.py) can confirm it without implementing
 the called function. It asks whether **any** allowed interpretation lets the
 plans agree or reach a model exclusion on that input. Confirmation
 requires UNSAT. An exclusion reachable elsewhere still blocks a proof.
+
+[Scalar encoding](rbo_verifier/scalar.py) records this obligation as soon
+as it declares any opaque application or checked-concatenation failure.
+Both native and semantic inputs use this rule. The fingerprint determines
+which calls must agree. It cannot certify which results they return.
 
 For example, an unrequested lookup key can have two matching rows.
 That makes scalar error timing relevant on some databases. The witness

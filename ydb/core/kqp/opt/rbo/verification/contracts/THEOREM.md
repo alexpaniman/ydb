@@ -344,11 +344,21 @@ This is not unbounded SQL equivalence. It does not cover unsupported semantics,
 inputs with more than `N` rows per table, execution with more than two tasks,
 `ConvertToPhysical`, the execution engine, optimizer optimality, or error
 codes/text beyond the modeled success/error distinction. `FORMULA_EMITTED` and
-`UNKNOWN` are not proofs. A satisfiable semantic-mismatch assertion is normally
-a symbolic candidate and may need real-YDB replay because admitted opaque
-values can over-approximate runtime behavior. Raw model-domain disjunctions and
-explicit binary64 mode are stricter: standalone `SAT` is not classified as a
-counterexample.
+`UNKNOWN` are not proofs.
+
+An opaque fingerprint says which calls share a function. It gives the solver
+no particular implementation of that function. This applies to semantic
+snapshots as well as native plans, including passive Double functions and
+the possible failure of checked concatenation. A satisfiable mismatch can
+therefore depend on a behavior the actual implementation never exhibits.
+
+For `function_independent` evidence, [replay](../rbo_verifier/replay.py)
+fixes the decoded input, leaves function interpretations free, and checks
+whether any of them permits agreement or a model exclusion. Only UNSAT
+confirms a difference. For example, changing the result of a NULL branch can
+force a mismatch even when both non-NULL branches use opaque functions.
+A candidate that cannot be confirmed gives `UNKNOWN`. Raw diagnostic SAT
+remains available to test the encoding.
 
 Native whole-partition Window operators may export the existing Decimal SUM/AVG
 leaf in a projection when they have one direct aggregate argument, no order

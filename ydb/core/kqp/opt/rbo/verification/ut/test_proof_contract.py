@@ -23,6 +23,17 @@ from ydb.core.kqp.opt.rbo.verification.ut.test_analysis import _snapshot
 from .test_join import SOLVER
 
 
+def assert_abstract_candidate(test, problem):
+    """Keep the encoding sensitive to the mutation, even when replay rejects it."""
+    raw, = verify.query_diagnostic_obligations(problem, (problem.semantic_mismatch,), SOLVER, 4000)
+    test.assertEqual(raw.status, "sat")
+    result = verify.solve(problem, SOLVER)
+    test.assertEqual(result.status, "UNKNOWN")
+    test.assertIn("uninterpreted function", result.reason)
+    test.assertIsNone(result.witness)
+    test.assertIsNone(result.witness_error_side)
+
+
 class ProofDomainTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_fixed_input_agreement_cannot_be_presented_as_a_general_proof(self):

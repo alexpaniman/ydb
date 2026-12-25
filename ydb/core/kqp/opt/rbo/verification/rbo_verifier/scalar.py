@@ -7,7 +7,7 @@ from typing import Mapping, TypeAlias
 
 from . import decimal, floating, smt, stable_pickle, temporal, text_facts
 from .arithmetic_proof import ArithmeticProof
-from .ir import DOUBLE_UNARY, NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS, Expr, ValueType
+from .ir import DOUBLE_UNARY, WINDOW_KINDS, Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
 from .types import (
     ASCII_CASE,
@@ -214,7 +214,6 @@ class Encoder:
         self.arithmetic_proof = ArithmeticProof()
         self.semantic_mode = semantic_mode
         self.binary64 = floating.Kernel(script) if semantic_mode is not None else None
-        self.uses_abstract_udf = False
         self._opaque: dict[tuple[object, ...], _OpaqueFunctions] = {}
         self.text_functions: dict[str, smt.Function] = {}
         self.text_size_exclusions = text_size_exclusions
@@ -254,6 +253,15 @@ class Encoder:
             value = input_payload(self.script, f"parameter:{name}:value", declared.name)
             self.parameters[name] = Value(declared.name, is_null, value)
             self._parameter_types[name] = declared
+
+    @property
+    def uses_abstract_udf(self) -> bool:
+        """A model may choose any of these functions, including whether Concat fails.
+
+        Derive replay requirements from actual declarations. A fingerprint
+        identifies shared applications but never fixes their interpretation.
+        """
+        return bool(self._opaque or self._checked_concat_failure)
 
     @property
     def uses_abstract_integral_average(self) -> bool:
@@ -990,8 +998,6 @@ class Encoder:
         assert expression.fingerprint is not None
         assert expression.result_type is not None
         assert expression.nullable is not None
-        if expression.fingerprint.startswith(NATIVE_UDF_FINGERPRINT_PREFIX):
-            self.uses_abstract_udf = True
         functions = self._opaque.get(application.key)
         if functions is None:
             functions = _OpaqueFunctions(

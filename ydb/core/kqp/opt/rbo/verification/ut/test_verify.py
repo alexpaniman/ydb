@@ -78,6 +78,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_transformation_prefix_problem,
     solve,
 )
+from .test_proof_contract import assert_abstract_candidate
 
 
 SOLVER = (
@@ -9741,18 +9742,8 @@ class VerificationTest(unittest.TestCase):
             ),
         ):
             with self.subTest(mutation=mutation):
-                result = solve(
-                    build_logical_kernel_problem_for_tests(
-                        original,
-                        changed,
-                        1,
-                        10_000,
-                    ),
-                    SOLVER,
-                    1,
-                    10_000,
-                )
-                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                problem = build_logical_kernel_problem_for_tests(original, changed, 1, 10_000)
+                assert_abstract_candidate(self, problem)
 
     def test_compiled_like_bridge_preserves_null_and_function_identity(self):
         fingerprint = compiled_like_fingerprint("%special%requests%")
@@ -9795,18 +9786,14 @@ class VerificationTest(unittest.TestCase):
         }
         for mutation, changed in mutations.items():
             with self.subTest(mutation=mutation):
-                result = solve(
-                    build_logical_kernel_problem_for_tests(
-                        logical,
-                        changed,
-                        1,
-                        10_000,
-                    ),
-                    SOLVER,
-                    1,
-                    10_000,
-                )
-                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                problem = build_logical_kernel_problem_for_tests(logical, changed, 1, 10_000)
+                if mutation == "pattern identity":
+                    assert_abstract_candidate(self, problem)
+                else:
+                    # On the NULL row the fallback is observable with the function completely free.
+                    result = solve(problem, SOLVER)
+                    self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "function_independent"))
+                    self.assertEqual(result.witness, {"T": [{"s": None}]})
 
     def test_passive_double_fingerprint_and_arguments_are_semantic(self):
         original = passive_double_snapshot()
@@ -9851,18 +9838,8 @@ class VerificationTest(unittest.TestCase):
             ),
         ):
             with self.subTest(mutation=mutation):
-                result = solve(
-                    build_logical_kernel_problem_for_tests(
-                        original,
-                        changed,
-                        1,
-                        10_000,
-                    ),
-                    SOLVER,
-                    1,
-                    10_000,
-                )
-                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                problem = build_logical_kernel_problem_for_tests(original, changed, 1, 10_000)
+                assert_abstract_candidate(self, problem)
 
     def test_passive_double_is_a_sort_merge_passenger(self):
         result = solve(
@@ -9910,21 +9887,16 @@ class VerificationTest(unittest.TestCase):
             ),
         ):
             with self.subTest(mutation=mutation):
-                result = solve(
-                    build_logical_kernel_problem_for_tests(
-                        original,
-                        changed,
-                        1,
-                        10_000,
-                    ),
-                    SOLVER,
-                    1,
-                    10_000,
-                )
-                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                problem = build_logical_kernel_problem_for_tests(original, changed, 1, 10_000)
+                assert_abstract_candidate(self, problem)
+
+    def test_an_opaque_filter_may_accept_every_match(self):
+        before = right_join({"kind": "and", "args": [KEY_EQUALITY, RESIDUAL]})
+        assert_abstract_candidate(self, build_logical_kernel_problem_for_tests(before, right_join(KEY_EQUALITY), 1, 10_000))
 
     def test_dropped_right_join_filter_has_a_witness(self):
-        before = right_join({"kind": "and", "args": [KEY_EQUALITY, RESIDUAL]})
+        residual = {"kind": "gt", "left": RESIDUAL["args"][0], "right": RESIDUAL["args"][1]}
+        before = right_join({"kind": "and", "args": [KEY_EQUALITY, residual]})
         after = right_join(KEY_EQUALITY)
         result = solve(
             build_logical_kernel_problem_for_tests(before, after, 1, 10_000),
@@ -9936,6 +9908,7 @@ class VerificationTest(unittest.TestCase):
         self.assertEqual(len(result.witness["A"]), 1)
         self.assertEqual(len(result.witness["B"]), 1)
         self.assertEqual(result.witness["A"][0]["k"], result.witness["B"][0]["k"])
+        self.assertLessEqual(result.witness["A"][0]["x"], result.witness["B"][0]["x"])
 
     def test_dropping_union_all_branch_changes_multiplicity(self):
         result = solve(

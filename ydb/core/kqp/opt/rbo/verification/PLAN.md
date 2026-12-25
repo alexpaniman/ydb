@@ -127,7 +127,8 @@ does not authorize neighboring shapes.
 - Passive Double payloads and opaque scalar functions use closed fingerprints
   with exact argument/type identity. Outside explicit binary64 mode, general
   floating arithmetic and arbitrary Double consumers remain unsupported.
-  Over-approximate opaque functions can make symbolic candidates spurious.
+  An opaque mismatch requires [fixed-input replay](contracts/THEOREM.md).
+  Every admissible interpretation must distinguish the plans on that input.
 - Explicit `binary64_uf_universal_v1` admits reviewed scalar operations and
   sample standard deviation through shared primitive functions and literal
   Welford transitions. The universal proof checks all enabled schedule pairs.
@@ -159,7 +160,7 @@ outside the bounded theorem.
 |---|---|
 | `VERIFIED_BOUNDED` | The required model-domain and semantic obligations are UNSAT within the declared bounds. |
 | `FORMULA_EMITTED` | The canonical formula was constructed; no proof is claimed. |
-| `COUNTEREXAMPLE` | A semantic mismatch is satisfiable; extraction may still lack a witness, and opaque models require confirmation. |
+| `COUNTEREXAMPLE` | An exact mismatch is satisfiable or a second solver check confirms an abstract witness. An exact SAT may lack a decoded input. |
 | `UNKNOWN` | Required solving or model-domain certification did not establish a proof/candidate classification. |
 | `SCHEMA_MISMATCH` | Observable root schemas differ; no solver witness is required. |
 | `UNSUPPORTED` | A semantic/admission/construction boundary was not met. |
