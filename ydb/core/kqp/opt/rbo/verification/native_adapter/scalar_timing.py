@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from rbo_verifier import smt, verify
 from rbo_verifier.analysis import analyze_validated
-from rbo_verifier.bounds import TableRowBounds, bound_json, table_rows
+from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table_rows
 from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
 from rbo_verifier.global_scalar import global_use
 from rbo_verifier.ir import (
@@ -181,7 +181,7 @@ def explain_timing(before, after, observation, domain, sizes, solver, timeout_ms
     """Keep the small counterexample search separate from the full-domain proof."""
     from .scalar_demand import timing_example
 
-    sample = replace(domain, default=2)
+    sample = at_most_rows(domain, 2)
     example = timing_example(before, after, observation, sample, solver, timeout_ms, construction_ms)
     if example is None or example["conflict"] == "every_fixed_placement":
         return example, None
@@ -191,7 +191,7 @@ def explain_timing(before, after, observation, domain, sizes, solver, timeout_ms
     # all successful values, at the actual requested bounds.
     alternative = "consumer" if example["conflict"] == "producer" else "producer"
     for size in sorted(sizes, reverse=True):
-        bound = replace(domain, default=size)
+        bound = at_most_rows(domain, size)
         try:
             proof = verify_timing(before, after, observation, bound, solver, timeout_ms,
                                   construction_ms, alternative, structural_only=True)
@@ -205,8 +205,7 @@ def explain_timing(before, after, observation, domain, sizes, solver, timeout_ms
 def verify_timing(before, after, observation, bound, solver, timeout_ms, construction_ms, timing, *,
                   structural_only=False):
     """A verdict under an explicit timing contract never changes the ordinary verdict."""
-    if isinstance(bound, int):
-        bound = TableRowBounds(bound, {})
+    bound = as_table_bounds(bound)
     report = {"scope": "logical_pair_with_scalar_timing", "timing": timing, "assumption": _ASSUMPTIONS[timing],
               "comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR", **bound_json(bound), "task_bound": TASKS}
     with _construction_deadline(construction_ms):
@@ -253,7 +252,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
     # results too, unless a terminal limit could hide their difference.
     searches = [(bound, False)]
     if any(table_rows(bound, t) > 2 for t in before.tables if not t.derived_from):
-        searches.insert(0, (replace(bound, default=2), limited))
+        searches.insert(0, (at_most_rows(bound, 2), limited))
     if timing == "producer" and not all(sites.values()):
         # A newly eager guard often differs on the lookup alone. Elide
         # unrelated probe tables before allocating their join products.

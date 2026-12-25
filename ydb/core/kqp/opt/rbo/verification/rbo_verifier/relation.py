@@ -11,7 +11,10 @@ from typing import Callable, Iterator, Literal, Mapping, TypeAlias
 from . import aggregate as aggregate_kernel
 from . import decimal, floating, join as join_kernel, ordinal_proof, smt, sort_network, sort_strategy
 from . import window as window_kernel
-from .bounds import RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
+from .bounds import (
+    RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, default_rows, table_dependencies,
+    table_key_row_bounds, table_rows,
+)
 from .comparison_proofs import FamilyComparison, compare_normalized
 from .errors import RelationError, RowConstructionLimit
 from .integral_average import integral_average_input
@@ -464,8 +467,7 @@ class Database:
                  logical_key_compaction: bool = False) -> None:
         self.logical_key_compaction = logical_key_compaction
         self.has_abstract_inputs = any(c.type in OPAQUE_INPUT_TYPES for t in snapshot.tables for c in t.columns)
-        if isinstance(row_bound, int) and row_bound < 0:
-            raise ValueError("row bound must not be negative")
+        default_rows(row_bound)
         for table in snapshot.tables:
             _require_relation_rows(table_rows(row_bound, table), "database table")
         self.relations: dict[str, Relation] = {}

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, replace
 
-from .bounds import FunctionalDependency, KeyRowBound, TableRowBounds, table_rows
+from .bounds import FunctionalDependency, KeyRowBound, as_table_bounds, table_rows
 from .group_cardinality import _integer_constant, trace_group_input
 from .ir import Aggregate, Filter, Join, Project, ScalarSubplan, Scan, _conjuncts
 from .types import INTEGER_TYPES, STRING_TYPES
@@ -95,7 +95,7 @@ def propose_guard_limits(snapshots, bound):
     Collect restrictions across all supplied plans. Every suggestion
     still needs a fresh proof on the complete comparison.
     """
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    limits = as_table_bounds(bound)
     caps = dict(limits.caps)
     per_key = {(k.table, k.columns): k.maximum for k in limits.key_row_bounds}
     dependencies = set(limits.dependencies)

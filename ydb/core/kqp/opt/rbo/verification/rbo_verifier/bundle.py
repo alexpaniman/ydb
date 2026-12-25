@@ -15,7 +15,7 @@ from pathlib import Path
 from . import smt
 from .aggregate_inputs import moment_requirements
 from .analysis import AnalysisError, ValidatedPlan, _project_effects, analyze_validated
-from .bounds import RowBound, TableRowBounds, table_rows
+from .bounds import RowBound, as_table_bounds, table_rows
 from .ir import (
     Aggregate, Column, EmptySource, ExistsSubplan, Expr, Filter, Join, Limit, Project, Projection, ResultObservation, Scan,
     Snapshot, SnapshotError, Sort, Table, UnionAll, _plan_descendants, load_snapshot, query_parameters, snapshot_expressions,
@@ -302,7 +302,7 @@ def concat_limits(terms, bound):
     """Propose source byte limits for a fresh proof of the complete comparison."""
     from .types import MAX_STORED_TEXT_BYTES
 
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    limits = as_table_bounds(bound)
     caps = dict(limits.text_byte_limits)
     for term in terms:
         source = term.get("source_utf8_row")
@@ -625,7 +625,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
             caps = {table: 1 for i in certified if (table := returned_scalar_table(pairs[i][0])) is not None
                     and table_rows(row_bound, tables[table]) > 1}
             if caps:
-                original = row_bound if isinstance(row_bound, TableRowBounds) else TableRowBounds(row_bound, {})
+                original = as_table_bounds(row_bound)
                 input_bound = replace(original, caps={**original.caps, **caps})
                 certified.update(i for i, (left, right) in enumerate(validated)
                                  if i not in certified and proves_endpoint(left, right, input_bound))
@@ -676,7 +676,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
                 for side, family in zip(("before", "after"), pair):
                     boundary_observer(side, family)
         return _finish_problem(
-            script, database.witness, mismatch, exclusions, scalar.semantic_mode,
+            script, database.witness, mismatch, exclusions, scalar.semantic_mode, row_bound=row_bound,
             binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
             abstract_integral_average=scalar.uses_abstract_integral_average,
             abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,

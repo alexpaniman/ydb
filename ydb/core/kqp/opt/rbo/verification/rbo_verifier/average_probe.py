@@ -10,7 +10,10 @@ from dataclasses import dataclass, replace
 from . import smt, verify
 from .aggregate_inputs import fold_argument_deduplication
 from .analysis import ValidatedPlan
-from .bounds import KeyRowBound, RowBound, TableRowBounds, bound_json, column_integer_range, table_rows
+from .bounds import (
+    KeyRowBound, RowBound, TableRowBounds, as_table_bounds, at_most_rows, bound_json, column_integer_range,
+    default_rows, table_rows,
+)
 from .bundle import verify_logical_aggregate_inputs
 from .group_cardinality import scan_source
 from .integral_average import group_profile, integral_average_input
@@ -35,7 +38,7 @@ _REPEATED_VALUE = (1 << 54) // 5 + 3
 
 
 def _candidate(before, bound):
-    rows = bound if isinstance(bound, int) else bound.default
+    rows = default_rows(bound)
 
     def candidate(group, trait):
         if integral_deviation_input(trait, allow_distinct=True):
@@ -87,7 +90,7 @@ def _compact_probe(before, after, observation, bound, timeout_ms):
     table = before.table_map()[example["table"]]
     keys = tuple(example["keys"])
     maximum = example["rows"] - 1
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    limits = as_table_bounds(bound)
 
     def certificate(cap):
         return verify.build_transformation_pair_problem(before, after, cap, timeout_ms,
@@ -95,7 +98,7 @@ def _compact_probe(before, after, observation, bound, timeout_ms):
 
     # Both domains narrow the original one, including any explicit table
     # caps. compact_scan_example already rules out other input restrictions.
-    uniform = replace(limits, default=maximum) if limits.caps else maximum
+    uniform = at_most_rows(limits, maximum) if limits.caps else maximum
     smaller = certificate(uniform)
     if smaller is None or smaller.proof_method != "logical_split_aggregate_congruence":
         return None
@@ -162,8 +165,8 @@ def _sample_bound(before, bound, target):
         # A foreign-key lookup may need four fact rows for two copies of
         # both values. DISTINCT can only use the three-value example.
         maximum = 4
-    sample = (TableRowBounds(min(maximum, bound), {}) if isinstance(bound, int)
-              else replace(bound, default=min(maximum, bound.default)))
+    limits = as_table_bounds(bound)
+    sample = at_most_rows(limits, maximum)
     source = _left_argument_table(before, target)
     tables = before.table_map()
     if not repeated and (source is None or table_rows(sample, tables[source]) < 3):
@@ -363,7 +366,7 @@ def check(probe, solver, bound, timeout_ms):
                 return None
             proof = {**verified.to_json(), "proof_method": problem.proof_method}
             report[legacy[name]] = proof
-            limits = TableRowBounds(cap, {}) if isinstance(cap, int) else cap
+            limits = as_table_bounds(cap)
             report.setdefault("restricted_proofs", {})[name] = with_replay_bounds(
                 {**proof, "observation_kind": probe.observation}, limits, probe.tables)
         return report

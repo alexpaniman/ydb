@@ -7,7 +7,7 @@ from .aggregate_stability import (
     bounded_average_sums, common_rounded_integer, power_of_two_divisor, stable_decimal_sum, stable_integer_average,
 )
 from .bounds import (
-    KeyRowBound, RowBound, TableRowBounds, column_decimal_abs_sum, column_integer_range, distinct_group_bound,
+    KeyRowBound, RowBound, as_table_bounds, column_decimal_abs_sum, column_integer_range, distinct_group_bound,
     rows_with_fixed_columns, table_rows,
 )
 from .ir import NativePartitionStep, NativeWindowProgram, Table
@@ -161,7 +161,7 @@ def explain_limit(before, after, bound, reason, timeout_ms, solver):
     table = next(t for t in before.tables if t.name == before.steps[0][1])
     if table.derived_from is not None:
         return None
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    limits = as_table_bounds(bound)
     # A cap per common stored key also bounds every finer partition.
     # A global aggregate or assigned count can require a table-wide cap.
     keys = [{t[1] for t in a.partition if t[0] == "stored"}

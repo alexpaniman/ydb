@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 
 from . import smt, verify
 from .analysis import ValidatedPlan
-from .bounds import RowBound, bound_json
+from .bounds import RowBound, at_most_rows, bound_json, default_rows
 from .ir import Project, Snapshot
 from .logical_proofs import LogicalComparison, guarded_inputs
 from .restricted_proof import prove_restricted_pair
@@ -60,11 +60,11 @@ def prepare_assigned_join(before, after, observation, bound, timeout_ms, boundar
     evaluation timing. Evaluate the original guard sites and keep the
     exclusion for every unused failing group, even on identical skeletons.
     """
-    size = bound if isinstance(bound, int) else bound.default
+    size = default_rows(bound)
     if (size < 2 or not applicable(before, after) or not boundaries
             or not all(b.only_scalar_guards for b in boundaries)):
         return None
-    sample = 2 if isinstance(bound, int) else replace(bound, default=2)
+    sample = at_most_rows(bound, 2)
     problem = verify.build_transformation_pair_problem(
         before, after, sample, timeout_ms, observation_snapshot=observation, explicit_rows=True)
     if not _scalar_sites_only(problem):
@@ -86,7 +86,7 @@ def prepare(before, after, observation, bound, timeout_ms):
     # Use the actual evaluator to distinguish complete producer checks from
     # checks of unused groups. A nested check cannot justify a substitution.
     # Preserve every smaller cap and input constraint.
-    size = bound if isinstance(bound, int) else bound.default
+    size = default_rows(bound)
     if not applicable(before, after) or size <= 2:
         return None
     # A self-join can need several base rows to produce each of the
@@ -106,8 +106,7 @@ def prepare(before, after, observation, bound, timeout_ms):
                 if page := returned_page(snapshot):
                     rows = page_support(validated, page, rows) or rows
                 width = max(width, rows)
-    width = min(size, width)
-    sample = width if isinstance(bound, int) else replace(bound, default=width)
+    sample = at_most_rows(bound, width)
     problem = verify.build_transformation_pair_problem(before, after, sample, timeout_ms,
                                                        observation_snapshot=observation)
     if not _guard_only(problem):

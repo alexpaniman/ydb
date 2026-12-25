@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, TypeAlias
 
 from . import floating, logical_scalar, smt
-from .bounds import RowBound, bound_json, table_rows
+from .bounds import RowBound, at_most_rows, bound_json, default_rows, table_rows
+from .errors import ObservationSchemaMismatch, SchemaMismatch, SolverError, VerificationError
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
     Aggregate,
@@ -66,10 +67,6 @@ from .types import OPAQUE_INPUT_TYPES, family, integer_bounds, is_decimal_type
 from .list_parameters import ListParameter, ListWitnessError, prepare_witnesses, decode_lists
 
 
-class VerificationError(ValueError):
-    pass
-
-
 class WindowBoundError(VerificationError):
     """Keep the original validated pair when a window reduction exceeds its bound."""
 
@@ -77,18 +74,6 @@ class WindowBoundError(VerificationError):
         super().__init__(reason)
         self.before = before
         self.after = after
-
-
-class SchemaMismatch(VerificationError):
-    """The two plans have observably different root result schemas."""
-
-
-class ObservationSchemaMismatch(VerificationError):
-    """The pair agrees on its schema but an earlier event changed it."""
-
-
-class SolverError(RuntimeError):
-    pass
 
 
 class _ProcessDeadlineExceeded(RuntimeError):
@@ -164,6 +149,20 @@ class Problem:
     # Separate replay obligation for a fixed concrete input in binary64 mode.
     disjointness_blocker: smt.Term | None = None
     binary64_primitives: floating.Primitives = ()
+    # Every public plan builder records its full theorem domain. A bare
+    # solver-protocol test or a diagnostic predicate can have no database.
+    row_bound: RowBound | None = None
+
+    def checked_bound(self, requested: RowBound | None) -> RowBound:
+        """A caller may repeat the domain, never relabel the result."""
+        if requested is not None:
+            default_rows(requested)
+            if self.row_bound is not None and requested != self.row_bound:
+                raise VerificationError("solver row bound or input restrictions differ from the constructed problem")
+            return requested
+        if self.row_bound is None:
+            raise VerificationError("a problem without a recorded input domain requires an explicit row bound")
+        return self.row_bound
 
     @property
     def requires_replay(self) -> bool:
@@ -523,8 +522,7 @@ def build_transformation_pair_problem(
     evaluate both original plans without plan-level proof shortcuts.
     """
     if isinstance(before, NativeWindowProgram) or isinstance(after, NativeWindowProgram):
-        if isinstance(row_bound, int) and row_bound < 0:
-            raise VerificationError("row bound must not be negative")
+        default_rows(row_bound)
         if explicit_rows or boundary_observer is not None:
             raise VerificationError("native window congruence cannot evaluate explicit rows")
         if required_native_context is not None:
@@ -538,7 +536,7 @@ def build_transformation_pair_problem(
             raise VerificationError(str(error)) from error
         # Replay proves equality on the requested domain. There is no
         # row interpreter or decoded witness for this IR.
-        problem = _discharged_problem(smt.Script(timeout_ms), {}, method, before.observation.semantic_mode)
+        problem = _discharged_problem(smt.Script(timeout_ms), {}, method, before.observation.semantic_mode, row_bound)
         return replace(problem, observation_kind="sequence")
     if explicit_rows:
         if structural_only:
@@ -861,8 +859,7 @@ def _validate_pair(
     after: Snapshot,
     row_bound: RowBound,
 ) -> tuple[ValidatedPlan, ValidatedPlan]:
-    if isinstance(row_bound, int) and row_bound < 0:
-        raise VerificationError("row bound must not be negative")
+    default_rows(row_bound)
     _check_checked_concat_eager_bound(before, row_bound)
     _check_checked_concat_eager_bound(after, row_bound)
     _check_catalogs(before, after)
@@ -1046,7 +1043,7 @@ def _build_problem(
         folded = None
         guard_reduction = None
         solver_row_bound = None
-        maximum = row_bound if isinstance(row_bound, int) else row_bound.default
+        maximum = default_rows(row_bound)
         if maximum > 1:
             if logical is not None:
                 # Check the original roots. Terminal stripping alone can
@@ -1068,7 +1065,7 @@ def _build_problem(
                 if reduction is not None and reduction.rows < maximum:
                     guard_reduction, solver_row_bound = reduction, reduction.rows
         if solver_row_bound is not None:
-            database_bound = solver_row_bound if isinstance(row_bound, int) else replace(row_bound, default=solver_row_bound)
+            database_bound = at_most_rows(row_bound, solver_row_bound)
         database = Database(before, database_bound, script, logical_key_compaction=(
             separate_stage_choices and before.stage_graph is None and after.stage_graph is None))
         router = Router(script)
@@ -1166,7 +1163,7 @@ def _build_problem(
         soundness_exclusions.append(MismatchBranch("text_result_size", smt.or_(*text_size_exclusions),
                                                    "a text result may exceed the size limit"))
     problem = _finish_problem(
-        script, database.witness, mismatch, soundness_exclusions, scalar.semantic_mode,
+        script, database.witness, mismatch, soundness_exclusions, scalar.semantic_mode, row_bound=row_bound,
         binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
         abstract_integral_average=scalar.uses_abstract_integral_average,
         abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
@@ -1212,15 +1209,15 @@ def _native_context_problem(before, after, row_bound, timeout_ms, prover, observ
 
 
 def _certified_problem(snapshot, row_bound, script, scalar, method):
-    return _discharged_problem(script, _ProvenInputs(snapshot, row_bound, script), method, scalar.semantic_mode,
+    return _discharged_problem(script, _ProvenInputs(snapshot, row_bound, script), method, scalar.semantic_mode, row_bound,
                                parameters=scalar.parameters, list_parameters=scalar.list_parameters)
 
 
-def _discharged_problem(script, witness, method, semantic_mode, *, parameters=None, list_parameters=None):
+def _discharged_problem(script, witness, method, semantic_mode, row_bound, *, parameters=None, list_parameters=None):
     """Only call after a checked structural proof has ruled out every mismatch."""
     branch = MismatchBranch(method, smt.FALSE)
     problem = _finish_problem(script, witness, FamilyMismatch(smt.FALSE, (branch,), (branch,)), [], semantic_mode,
-                              parameters=parameters, list_parameters=list_parameters)
+                              row_bound=row_bound, parameters=parameters, list_parameters=list_parameters)
     return replace(problem, proof_method=method)
 
 
@@ -1231,6 +1228,7 @@ def _finish_problem(
     soundness_exclusions: list[MismatchBranch],
     semantic_mode: str | None = None,
     *,
+    row_bound: RowBound | None = None,
     binary64_primitives: floating.Primitives = (),
     abstract_integral_average: bool = False,
     abstract_udf: bool = False,
@@ -1271,6 +1269,7 @@ def _finish_problem(
     return Problem(
         script=script,
         witness=witness,
+        row_bound=row_bound,
         mismatch_branches=mismatch.branches,
         semantic_mismatch=semantic_mismatch,
         soundness_exclusion=soundness_exclusion,
@@ -2142,9 +2141,10 @@ def _query_obligation(
 def solve(
     problem: Problem,
     solver: str | Path,
-    row_bound: RowBound,
+    row_bound: RowBound | None = None,
     timeout_ms: int | None = None,
 ) -> Result:
+    row_bound = problem.checked_bound(row_bound)
     # Even a constant query with no input columns may have status flags
     # to read on SAT. Abstract function replay needs the input terms alone.
     defer_witness = (problem.list_parameters or isinstance(problem.witness, _ProvenInputs)

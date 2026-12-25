@@ -10,7 +10,7 @@ from math import isqrt
 
 from . import decimal
 from .analysis import ValidatedPlan
-from .bounds import KeyRowBound, TableRowBounds, rows_with_fixed_columns, table_rows
+from .bounds import KeyRowBound, as_table_bounds, at_most_rows, rows_with_fixed_columns, table_rows
 from .group_cardinality import scan_source
 from .ir import Aggregate, Filter, Join, Project, Scan, _conjuncts
 from .restricted_proof import prove_restricted_pair, restricted_report
@@ -241,7 +241,7 @@ def _row_limit_only(bound, limits, group_size, prove, label):
     for size in sorted({product, group_size, 2}, reverse=True):
         if size >= limits.default:
             continue
-        proof = prove(replace(limits, default=size))
+        proof = prove(at_most_rows(limits, size))
         if proof:
             reason = f"comparison involving {label} proved only at a smaller row bound"
             return restricted_report(bound, reason, {"uniform_rows": proof})
@@ -255,7 +255,7 @@ def restricted_sums(before, bound, prove):
     if not functions:
         return None
     label = "Decimal " + " and ".join(sorted(f.upper() for f in functions))
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    limits = as_table_bounds(bound)
     plan = ValidatedPlan(before)
     amounts, group_size = _sum_inputs(before, plan.schemas)
     names = sorted({table for table, _ in amounts})
@@ -329,7 +329,7 @@ def restricted_sums(before, bound, prove):
         candidates.insert(0, budget.uniform)
     for uniform in candidates:
         if 0 < uniform < domain.default:
-            smaller = prove(replace(domain, default=uniform))
+            smaller = prove(at_most_rows(domain, uniform))
             if smaller:
                 proofs["uniform_rows"] = smaller
                 break

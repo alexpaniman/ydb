@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 from rbo_verifier import smt, verify
 from rbo_verifier.analysis import ValidatedPlan, analyze_validated
-from rbo_verifier.bounds import TableRowBounds, bound_json, table_rows
+from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table_rows
 from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
 from rbo_verifier.global_scalar import global_scalar_equivalent, global_use
 from rbo_verifier.ir import (
@@ -364,8 +364,7 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
     """A timing-sensitive example is a replay candidate, never an equivalence verdict."""
     if paired and prefer_pair:
         raise ValueError("the exhaustive paired search cannot fall back to a single input")
-    if isinstance(bound, int):
-        bound = TableRowBounds(bound, {})
+    bound = as_table_bounds(bound)
     report = {"scope": "logical_scalar_demand", **bound_json(bound), "task_bound": TASKS, "attempts": []}
     if paired:
         report["scope"] = "logical_scalar_demand_pair"
@@ -391,7 +390,7 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
             return {**report, "status": "NO_CANDIDATE", "proof_method": "logical_global_scalar_congruence"}
         searches = [bound]
         if any(table_rows(bound, t) > 2 for t in before.tables if not t.derived_from):
-            searches.insert(0, replace(bound, default=2))
+            searches.insert(0, at_most_rows(bound, 2))
     for search in searches:
         try:
             with _construction_deadline(construction_ms):

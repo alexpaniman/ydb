@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 
-from .bounds import RowBound, TableRowBounds
+from .bounds import RowBound, TableRowBounds, as_table_bounds, at_most_rows, default_rows
 from .ir import (
     Aggregate, Filter, Join, Limit, PlanNode, Project, Scan, Snapshot, Sort, Stage, _plan_descendants, stage_input_slots,
 )
@@ -10,19 +10,18 @@ from .ir import (
 
 def witness_bound(pairs, bound: RowBound) -> RowBound | None:
     """Two rows can violate a count guard. Keep all stricter input restrictions."""
-    if (bound if isinstance(bound, int) else bound.default) <= 2:
+    if default_rows(bound) <= 2:
         return None
     for _, after in pairs:
         nodes = after.plan.node_map()
         if broadcast_guard(after, nodes) is not None or returned_join_guards(after, nodes):
-            # TableRowBounds clips every table cap to the new default.
-            return 2 if isinstance(bound, int) else replace(bound, default=2)
+            return at_most_rows(bound, 2)
     return None
 
 
 def lookup_source_bound(pairs, bound: RowBound) -> TableRowBounds | None:
     """Try rows only in the sources of a compulsory joined scalar check."""
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    limits = as_table_bounds(bound)
     if limits.default < 2 or not all(isinstance(s, Snapshot) for pair in pairs for s in pair):
         return None
     for _, after in pairs:
@@ -42,7 +41,7 @@ def lookup_source_bound(pairs, bound: RowBound) -> TableRowBounds | None:
             caps = {name: 0 for name in tables - sources}
             if not (tables & sources) or not any(limits.caps.get(name, limits.default) for name in caps):
                 continue
-            sample = replace(limits, default=2, caps={**limits.caps, **caps})
+            sample = replace(at_most_rows(limits, 2), caps={**limits.caps, **caps})
             if sample != limits:
                 return sample
     return None

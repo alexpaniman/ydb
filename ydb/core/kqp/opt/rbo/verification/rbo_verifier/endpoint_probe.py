@@ -9,7 +9,7 @@ from dataclasses import replace
 
 from . import average_limits, bundle, decimal_probe
 from .aggregate_inputs import moment_requirements
-from .bounds import KeyRowBound, TableRowBounds
+from .bounds import KeyRowBound, as_table_bounds, at_most_rows
 from .integral_average import AVG_INPUT_CONDITION
 from .integral_variance import DEVIATION_INPUT_CONDITION
 from .ir import Filter, Project, ScalarSubplan, Scan
@@ -79,7 +79,7 @@ def _moment_candidates(snapshot, terms, limits):
     size = min(n for _, _, n in proposals)
     if size >= limits.caps.get(table.name, limits.default):
         return
-    yield "uniform_rows", replace(limits, default=size)
+    yield "uniform_rows", at_most_rows(limits, size)
     declared = table.column_map()
     if names and all(declared[k].type in INTEGER_TYPES | STRING_TYPES for k in names):
         bounds = {(k.table, k.columns): k.maximum for k in limits.key_row_bounds}
@@ -121,7 +121,7 @@ def _prove_restriction(pairs, limits, candidate):
 
 def restricted_lookup_proof(pairs, bound):
     """Recheck the whole endpoint under the proposed scalar cardinality limits."""
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    limits = as_table_bounds(bound)
     for candidate in propose_guard_limits(_folded_scalar_lookups(pairs, limits), limits):
         if proof := _prove_restriction(pairs, limits, candidate):
             return proof
@@ -142,7 +142,7 @@ def explain(pairs, bound):
 
 def _restrictions(pairs, bound):
     """Return only checked restrictions. Leave the original failure alone if none work."""
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    limits = as_table_bounds(bound)
     mode = next((p.semantic_mode for pair in pairs for p in pair if p.semantic_mode), None)
 
     def unknown(reason):

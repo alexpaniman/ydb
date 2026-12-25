@@ -10,7 +10,6 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Sequence
@@ -20,7 +19,7 @@ from .ir import (
     Aggregate, Join, Limit, NativeContextBoundary, NativeWindowProgram, Project, ResultObservation, ScalarSubplan,
     Scan, Snapshot, SnapshotError, Sort, load_snapshot, parse_snapshot, query_parameters,
 )
-from .bounds import bound_json, resolve_table_bounds, table_rows
+from .bounds import at_most_rows, bound_json, resolve_table_bounds, table_rows
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
 from .errors import DecimalAccumulatorLimit, RowConstructionLimit
@@ -451,7 +450,7 @@ def _explain_scalar_timing(options, results, load, explain):
             if proof is not None and size <= proof["row_bound"]:
                 # Only a larger proof implies another result in this sweep.
                 verdict["scalar_timing_proof"] = proof if size == proof["row_bound"] else {
-                    **proof, **bound_json(replace(domain, default=size)), "implied_by_row_bound": proof["row_bound"]}
+                    **proof, **bound_json(at_most_rows(domain, size)), "implied_by_row_bound": proof["row_bound"]}
 
 
 def _scalar_witness(options, results, load, check):
@@ -589,7 +588,7 @@ def _explicit_pair(inputs, options, native_loader, digests, observation, bound, 
             raise failure
         # Keep all value and per-table restrictions. TableRowBounds clips
         # explicit table caps when the default is reduced.
-        sample = 2 if isinstance(bound, int) else replace(bound, default=2)
+        sample = at_most_rows(bound, 2)
     try:
         problem = build_transformation_pair_problem(
             *snapshots, sample, solver_ms, observation_snapshot=observation, explicit_rows=True)

@@ -117,10 +117,12 @@ class ProjectionCongruenceTest(unittest.TestCase):
         if SOLVER:
             # The raw binary64 check compares all pairs of visitation orders.
             # Hold the non-NULL input constant in the two-row cross-check.
-            for rows, bound in ((1, 1), (2, resolve_table_bounds(2, [], before.tables, ["t.v=1..1"]))):
+            for bound in (1, resolve_table_bounds(2, [], before.tables, ["t.v=1..1"])):
                 raw = build_logical_kernel_problem_for_tests(before, after, bound, 5000)
                 self.assertIsNone(raw.proof_method)
-                self.assertEqual(solve(raw, SOLVER, rows, 5000).status, "VERIFIED_BOUNDED")
+                result = solve(raw, SOLVER, timeout_ms=5000)
+                self.assertEqual(result.status, "VERIFIED_BOUNDED")
+                self.assertEqual(result.row_bound, bound)
 
     def test_common_partial_result_expression_needs_the_entire_eligible_bag(self):
         table = Table("t", (Column("k", "Uint64", False), Column("v", "String", True)), ())

@@ -11,7 +11,7 @@ from math import isqrt
 
 from .aggregate_inputs import moment_requirements
 from .analysis import ValidatedPlan
-from .bounds import KeyRowBound, TableRowBounds, rows_with_fixed_columns, table_rows
+from .bounds import KeyRowBound, as_table_bounds, rows_with_fixed_columns, table_rows
 from .group_cardinality import scan_source
 from .ir import Filter, Join, Project, Scan, _plan_descendants, expression_columns, plan_node_inputs
 from .restricted_proof import prove_restricted_pair
@@ -311,7 +311,7 @@ def double_group_proof(before, after, observation, bound, timeout_ms, solver):
     name = table.name
     if table.derived_from or table_rows(bound, table) <= maximum:
         return None
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    limits = as_table_bounds(bound)
     columns = table.column_map()
     keys = tuple(sorted(c for c in fixed if columns[c].type in STRING_TYPES
                         or integer_bounds(columns[c].type) is not None))
@@ -331,7 +331,7 @@ def double_group_proof(before, after, observation, bound, timeout_ms, solver):
 
 def restricted_proof(before, after, observation, bound, timeout_ms, solver, boundaries):
     """Start with the expanded join where grouping keys are usually visible."""
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    limits = as_table_bounds(bound)
 
     def prove(candidate):
         return prove_restricted_pair(before, after, observation, candidate, timeout_ms, solver,

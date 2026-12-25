@@ -1,11 +1,12 @@
 """Explicit row and value bounds for the shared symbolic input database."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 from types import MappingProxyType
 from typing import Mapping
 
 from . import decimal
+from .errors import VerificationError
 from .ir import Table, decode_table_identity
 from .types import STRING_TYPES, integer_bounds
 
@@ -15,6 +16,9 @@ class FunctionalDependency:
     table: str
     columns: tuple[str, ...]
     dependent: str
+
+    def __post_init__(self):
+        object.__setattr__(self, "columns", tuple(self.columns))
 
 
 @dataclass(frozen=True, order=True)
@@ -26,6 +30,7 @@ class KeyRowBound:
     def __post_init__(self):
         if type(self.maximum) is not int or self.maximum < 0:
             raise ValueError("key row limits must be nonnegative integers")
+        object.__setattr__(self, "columns", tuple(self.columns))
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,8 @@ class TableRowBounds:
         if any(type(n) is not int or n < 0 for n in self.caps.values()):
             raise ValueError("table row caps must be nonnegative integers")
         object.__setattr__(self, "caps", MappingProxyType({k: min(self.default, v) for k, v in self.caps.items()}))
+        object.__setattr__(self, "dependencies", tuple(self.dependencies))
+        object.__setattr__(self, "key_row_bounds", tuple(self.key_row_bounds))
         if any(type(n) is not int or not 0 <= n < 2**32 for n in self.text_byte_limits.values()):
             raise ValueError("text byte limits must fit a Uint32")
         object.__setattr__(self, "text_byte_limits", MappingProxyType(dict(self.text_byte_limits)))
@@ -59,6 +66,34 @@ class TableRowBounds:
 
 
 RowBound = int | TableRowBounds
+
+
+def default_rows(bound: RowBound) -> int:
+    """The uniform cap before table, key and value restrictions."""
+    if isinstance(bound, TableRowBounds):
+        return bound.default
+    if type(bound) is not int or bound < 0:
+        raise VerificationError("row bound must be a nonnegative integer")
+    return bound
+
+
+def as_table_bounds(bound: RowBound) -> TableRowBounds:
+    """Expose restrictions uniformly, including the integer shorthand."""
+    return bound if isinstance(bound, TableRowBounds) else TableRowBounds(default_rows(bound), {})
+
+
+def at_most_rows(bound: RowBound, maximum: int) -> RowBound:
+    """Intersect the input domain with a smaller uniform per-table cap.
+
+    This operation alone never licenses lifting a proof. A witness in
+    the subset is a witness in the original domain. A proof needs its
+    own argument that all possible failures have small support.
+    """
+    if type(maximum) is not int or maximum < 0:
+        raise VerificationError("row cap must be a nonnegative integer")
+    if maximum >= default_rows(bound):
+        return bound
+    return replace(bound, default=maximum) if isinstance(bound, TableRowBounds) else maximum
 
 
 def table_rows(bound: RowBound, table: Table) -> int:

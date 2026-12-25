@@ -15,6 +15,13 @@ preserves observable order, correlates choices created by shared DAG nodes, and
 allows independent choices where executions are independent. Root names,
 column order, types, and nullability are checked before the formula is built.
 
+The Python plan builders store the entire input domain on the problem. Use
+`solve(problem, solver, timeout_ms=...)` to inherit it. Passing an explicit
+bound checks that it matches, including table and key caps, value ranges,
+byte and absolute sum limits, and functional dependencies. A witness found
+in a smaller domain also works in the larger one. A proof in a smaller
+domain needs a separate lifting argument to cover the larger one.
+
 Native snapshots use numeric plan-local IDs for internal bindings and an explicit
 ordered result projection. Its output names include the result position and
 client label; repeated bindings and labels therefore retain distinct tuple

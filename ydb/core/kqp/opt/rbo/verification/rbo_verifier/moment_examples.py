@@ -4,7 +4,7 @@ These helpers may explain a failed stability premise. They have no authority
 to report a plan counterexample or to admit a proof.
 """
 
-from .bounds import TableRowBounds, table_rows
+from .bounds import TableRowBounds, as_table_bounds, table_rows
 from .integral_average import group_profile, integral_average_input
 from .integral_variance import deviation_profile, sequential_sample_deviation
 from .ir import Aggregate, Project, Scan
@@ -118,7 +118,7 @@ def compact_scan_example(before, bound, *, matching=None):
     """Describe two reductions of one legal input group of an unfiltered AVG."""
     # No extra promises about column ranges, multiplicities or dependencies
     # may invalidate the generated rows.
-    limits = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    limits = as_table_bounds(bound)
     if limits != TableRowBounds(limits.default, limits.caps):
         return None
     source = _scan_average(before)

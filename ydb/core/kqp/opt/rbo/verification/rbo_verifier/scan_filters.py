@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 
-from .bounds import TableRowBounds
+from .bounds import as_table_bounds
 from .predicate_facts import integer_comparison_interval
 from .types import ordinary_integer_comparison_compatible
 
@@ -89,7 +89,7 @@ def filtered_domain(table, bound, filters):
         _intersect(known, _required_ranges(predicate))
     if not known:
         return bound
-    domain = TableRowBounds(bound, {}) if isinstance(bound, int) else bound
+    domain = as_table_bounds(bound)
     ranges = dict(domain.integer_ranges)
     for column, (low, end) in known.items():
         key = table.name, column

@@ -1,4 +1,20 @@
-"""The shared failure boundary for bounded relational encodings."""
+"""Failures shared by admission, symbolic evaluation and solver clients."""
+
+
+class VerificationError(ValueError):
+    """The requested comparison cannot be verified under its stated contract."""
+
+
+class SchemaMismatch(VerificationError):
+    """The two plans have observably different root result schemas."""
+
+
+class ObservationSchemaMismatch(VerificationError):
+    """The pair agrees on its schema but an earlier event changed it."""
+
+
+class SolverError(RuntimeError):
+    """The solver protocol failed. There is no verdict."""
 
 
 class RelationError(ValueError):
