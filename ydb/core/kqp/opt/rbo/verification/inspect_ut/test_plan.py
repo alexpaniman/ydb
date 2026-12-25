@@ -671,6 +671,16 @@ class OperatorRendererTest(unittest.TestCase):
         with self.assertRaisesRegex(InspectionError, "unknown variance state kind"):
             render_node(replace(node, aggregates=(replace(trait, state=replace(state, kind="future")),)))
 
+    def test_binary64_average_has_no_integral_exact_count_guarantee(self):
+        state = ir.binary64_average_state(True)
+        trait = ir.AggregateTrait("x", "avg", "s", "Double", True, False, False, state)
+        node = ir.Aggregate("average", "scan", (), (trait,), "undefined", False)
+        self.assertIn(
+            'state={kind="binary64_average_v1", source_type="Double", sum_type="Double", '
+            'count_type="Uint64", nullable=true}', render_node(node),
+        )
+        self.assertNotIn("exact_when_count_at_most", render_node(node))
+
     def test_integral_average_rank_comparison_is_visible_only_when_present(self):
         tagged = ir.SortOrder(
             "average",
@@ -1133,6 +1143,16 @@ stage_graph root_stage="root" stages=3 edges=2 assumptions=[]
             'consumers=["main_filter"]',
             rendered,
         )
+        correlated = replace(
+            descriptor, dependencies=("outer.other",),
+            predicate=ir.Expr("eq", args=(_column("inner.other"), _column("outer.other"))),
+            element=_column("inner.value"),
+        )
+        other = replace(snapshot, plan=replace(snapshot.plan, subplans=(correlated,)))
+        self.assertNotEqual(snapshot_digest(snapshot), snapshot_digest(other))
+        self.assertIn('dependencies=["outer.other"]', render_snapshot(other))
+        self.assertIn('predicate=eq(left=column("inner.other")', render_snapshot(other))
+        self.assertIn('element=column("inner.value")', render_snapshot(other))
         self.assertNotEqual(
             snapshot_digest(snapshot),
             snapshot_digest(
@@ -1175,6 +1195,38 @@ stage_graph root_stage="root" stages=3 edges=2 assumptions=[]
                 )
             ),
         )
+
+    def test_digest_binds_null_matching_storage_order_and_join_implementation(self):
+        before = _stage_snapshot()
+        left, right, join = before.plan.nodes
+        matching = replace(join, keys=(replace(join.keys[0], equal_nulls=True),))
+        plan = before.plan
+        for field, after in (
+            ("equal_nulls=true", replace(before, plan=replace(plan, nodes=(left, right, matching)))),
+            ("unordered_result=true", replace(before, unordered_result=True)),
+            ('storage="column"', replace(before, plan=replace(plan, nodes=(replace(left, storage="column"), right, join)))),
+            ('native_block_joins=["join"]',
+             replace(before, stage_graph=replace(before.stage_graph, native_block_joins=frozenset({"join"})))),
+        ):
+            with self.subTest(field=field):
+                self.assertIn(field, render_snapshot(after))
+                self.assertNotEqual(snapshot_digest(before), snapshot_digest(after))
+
+    def test_digest_distinguishes_private_predicate_bindings_and_shard_keys(self):
+        table = ir.Table(
+            "T", (ir.Column("k", "Int64", False), ir.Column("p", "Bool", False), ir.Column("q", "Bool", False)),
+            (ir.UniqueKey(("k",), False),), primary_key=("k",),
+        )
+        scan = ir.Scan("s", "T", (ir.ScanColumn("k", "k"),), _column("keep"), None,
+                       predicate_columns=(ir.ScanColumn("p", "keep"),))
+        before = ir.Snapshot((table,), ir.Plan((scan,), "s", ("k",), ()))
+        changed = replace(scan, predicate_columns=(ir.ScanColumn("q", "keep"),))
+        after = replace(before, plan=replace(before.plan, nodes=(changed,)))
+        self.assertIn('predicate_columns=[{source="q", output="keep"}]', render_snapshot(after))
+        self.assertNotEqual(snapshot_digest(before), snapshot_digest(after))
+        routed = replace(before, tables=(replace(table, uniform_column_shard_keys=("k",)),))
+        self.assertIn('uniform_column_shard_keys=["k"]', render_snapshot(routed))
+        self.assertNotEqual(snapshot_digest(before), snapshot_digest(routed))
 
     def test_semantic_digest_is_stable_and_field_sensitive(self):
         snapshot = _stage_snapshot()

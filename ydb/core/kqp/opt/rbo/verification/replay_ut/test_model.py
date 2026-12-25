@@ -349,6 +349,13 @@ class CaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ReplayError, "exact snapshots and query"):
             prepare_case(before, after, value, query)
 
+    def test_trace_rejects_changed_result_order_contract(self):
+        before, after, value = snapshot(False), snapshot(True), trace()
+        query = f"SELECT * FROM `{table_path(TABLE)}`;"
+        prepared(before, after, value, query)
+        with self.assertRaisesRegex(ReplayError, "exact snapshots and query"):
+            prepare_case(replace(before, unordered_result=True), after, value, query)
+
     def test_trace_semantics_must_match_initial_order(self):
         before = snapshot(False, ordered=True)
         after = snapshot(True, ordered=True)

@@ -211,32 +211,29 @@ def _aggregate_state(state: ir.AverageStateType | ir.VarianceStateType | None) -
                 f"nullable={_boolean(item.nullable)}}}"
             )
         if item.kind == ir.INTEGRAL_DOUBLE_AVERAGE_STATE.kind:
-            if (
-                item.source_type is None
-                or item.exact_when_count_at_most is None
-            ):
-                raise InspectionError(
-                    "integral avg state is missing its source type or exact-count bound"
-                )
-            return (
-                f"{{kind={_quote(item.kind)}, "
-                f"source_type={_quote(item.source_type)}, "
-                f"sum_type={_quote(item.sum_type)}, "
-                f"count_type={_quote(item.count_type)}, "
-                f"nullable={_boolean(item.nullable)}, "
-                "exact_when_count_at_most="
-                f"{item.exact_when_count_at_most}}}"
-            )
-        raise InspectionError(f"unknown avg state kind {item.kind!r}")
+            if item.source_type is None or item.exact_when_count_at_most is None:
+                raise InspectionError("integral avg state is missing its source type or exact-count bound")
+            exact = f", exact_when_count_at_most={item.exact_when_count_at_most}"
+        elif item == ir.binary64_average_state(item.nullable):
+            exact = ""
+        else:
+            raise InspectionError(f"unknown avg state kind {item.kind!r}")
+        return (
+            f"{{kind={_quote(item.kind)}, source_type={_quote(item.source_type)}, "
+            f"sum_type={_quote(item.sum_type)}, count_type={_quote(item.count_type)}, "
+            f"nullable={_boolean(item.nullable)}{exact}}}"
+        )
 
-    return _optional(
-        state,
-        render,
-    )
+    return _optional(state, render)
 
 
 def _join_key(key: ir.JoinKey) -> str:
-    return f"{{left={_quote(key.left)}, right={_quote(key.right)}}}"
+    policy = ", equal_nulls=true" if key.equal_nulls else ""
+    return f"{{left={_quote(key.left)}, right={_quote(key.right)}{policy}}}"
+
+
+def _scan_column(column: ir.ScanColumn) -> str:
+    return f"{{source={_quote(column.source)}, output={_quote(column.output)}}}"
 
 
 def render_node(node: ir.PlanNode) -> str:
@@ -250,14 +247,12 @@ def render_node(node: ir.PlanNode) -> str:
                 f"keys={_list(node.keys, lambda key: _quote(key.input) + '->' + _quote(key.source))} "
                 f"columns={_list(node.columns, lambda col: _quote(col.source) + '->' + _quote(col.output))}")
     if isinstance(node, ir.Scan):
-        columns = _list(
-            node.columns,
-            lambda item: f"{{source={_quote(item.source)}, output={_quote(item.output)}}}",
-        )
         return (
-            prefix + f"scan table={_quote(node.table)} columns={columns} "
+            prefix + f"scan table={_quote(node.table)} columns={_list(node.columns, _scan_column)} "
             f"predicate={_optional(node.predicate, render_expression)} "
             f"pushed_limit={_optional(node.pushed_limit, render_expression)}"
+            + (f" predicate_columns={_list(node.predicate_columns, _scan_column)}" if node.predicate_columns else "")
+            + (f" storage={_quote(node.storage)}" if node.storage is not None else "")
         )
     if isinstance(node, ir.Project):
         columns = _list(
@@ -395,6 +390,7 @@ def _subplan(subplan: ir.Subplan) -> str:
             f"type={_quote(ir.BOOL)} nullable=false "
             f"dependencies={_list(subplan.dependencies, _quote)} "
             f"consumers={_list(subplan.consumers, _quote)}"
+            + (" bound_body=true" if subplan.bound_body else "")
         )
     if isinstance(subplan, ir.InSubplan):
         return (
@@ -402,8 +398,12 @@ def _subplan(subplan: ir.Subplan) -> str:
             f"root={_quote(subplan.root)} "
             f"lookup={column_metadata(subplan.lookup)} "
             f"output={column_metadata(subplan.output)} "
-            f"type={_quote(ir.BOOL)} nullable={_boolean(subplan.nullable)} dependencies=[] "
+            f"type={_quote(ir.BOOL)} nullable={_boolean(subplan.nullable)} "
+            f"dependencies={_list(subplan.dependencies, _quote)} "
             f"consumers={_list(subplan.consumers, _quote)}"
+            + (f" predicate={render_expression(subplan.predicate)}" if subplan.predicate is not None else "")
+            + (f" element={render_expression(subplan.element)}" if subplan.element is not None else "")
+            + (" bound_body=true" if subplan.bound_body else "")
         )
     raise InspectionError(
         f"unknown subplan class {type(subplan).__name__!r}"
@@ -417,7 +417,8 @@ def render_snapshot(snapshot: ir.Snapshot) -> str:
     output = tuple(schemas[snapshot.plan.root][name] for name in snapshot.plan.output)
     lines = [
         f"semantic_snapshot format={_quote(ir.FORMAT)} version={ir.VERSION} "
-        f"semantic_mode={_optional(snapshot.semantic_mode, _quote)}",
+        f"semantic_mode={_optional(snapshot.semantic_mode, _quote)}"
+        + (" unordered_result=true" if snapshot.unordered_result else ""),
         f"schema tables={len(snapshot.tables)}",
     ]
     for table in snapshot.tables:
@@ -433,6 +434,8 @@ def render_snapshot(snapshot: ir.Snapshot) -> str:
             f"unique_keys={keys}"
             + (f" primary_key={table.primary_key!r}" if table.primary_key is not None else "")
             + (f" derived_from={_quote(table.derived_from)}" if table.derived_from is not None else "")
+            + (f" uniform_column_shard_keys={_list(table.uniform_column_shard_keys, _quote)}"
+               if table.uniform_column_shard_keys else "")
         )
 
     lines.extend((
@@ -452,6 +455,7 @@ def render_snapshot(snapshot: ir.Snapshot) -> str:
     lines.append(
         f"stage_graph root_stage={_quote(graph.root_stage)} "
         f"stages={len(graph.stages)} edges={len(graph.edges)} assumptions=[]"
+        + (f" native_block_joins={_list(sorted(graph.native_block_joins), _quote)}" if graph.native_block_joins else "")
     )
     for stage in graph.stages:
         outputs = _list(
