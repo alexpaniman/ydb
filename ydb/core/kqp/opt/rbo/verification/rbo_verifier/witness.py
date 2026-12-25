@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from . import decimal, smt
+from . import smt
 from .errors import SolverError, VerificationError
 from .ir import BINARY64_SEMANTIC_MODE, SnapshotError, binary64_literal_bits
 from .list_parameters import decode_lists
@@ -12,7 +12,7 @@ from .problem import Problem
 from .relation import WitnessCell, WitnessRow
 from .scalar import Value
 from .string_order import MAX_STRING_BYTES
-from .types import DATE_TIME_BOUNDS, family, integer_bounds
+from .types import BOOL, DOUBLE, STRING_TYPES, valid_numeric_payload
 
 
 def _checked_payload(cell: Value | WitnessCell, value: Any, label: str, *, binary64: bool) -> str | int | bool | None:
@@ -21,10 +21,9 @@ def _checked_payload(cell: Value | WitnessCell, value: Any, label: str, *, binar
         if cell.is_null == smt.FALSE:
             raise VerificationError(f"{label} is NULL for a non-nullable value")
         return None
-    kind = family(cell.type)
-    if kind == "bool" and type(value) is bool:
+    if cell.type == BOOL and type(value) is bool:
         return value
-    if kind == "string" and type(value) is str:
+    if cell.type in STRING_TYPES and type(value) is str:
         try:
             size = len(value.encode("utf-8", errors="strict"))
         except UnicodeError as error:
@@ -32,18 +31,13 @@ def _checked_payload(cell: Value | WitnessCell, value: Any, label: str, *, binar
         if size > MAX_STRING_BYTES:
             raise VerificationError(f"{label} exceeds the witness cell-size audit cap")
         return value
-    if cell.type == "Double" and binary64:
+    if cell.type == DOUBLE and binary64:
         try:
             return binary64_literal_bits(value, label)
         except SnapshotError as error:
             raise VerificationError(str(error)) from error
-    if type(value) is int:
-        bounds = integer_bounds(cell.type) or DATE_TIME_BOUNDS.get(cell.type)
-        if bounds is not None and bounds[0] <= value < bounds[1]:
-            return value
-        if (dtype := decimal.parse_type(cell.type)) is not None:
-            if value in {-decimal.INF, decimal.INF, decimal.NAN} or abs(value) < 10**dtype.precision:
-                return value
+    if valid_numeric_payload(cell.type, value):
+        return value
     raise VerificationError(f"{label} is outside {cell.type} or has no concrete input encoding")
 
 
@@ -142,7 +136,11 @@ def term_value(term: smt.Term, values: Mapping[str, bool | int | str]) -> bool |
     if term.operation == "symbol":
         assert isinstance(term.atom, str)
         try:
-            return values[term.atom]
+            value = values[term.atom]
+            expected = bool if term.sort == smt.BOOL else int
+            if type(value) is not expected:
+                raise SolverError(f"solver value for {term.atom!r} does not have {term.sort} sort")
+            return value
         except KeyError as error:
             raise SolverError(f"solver omitted requested value {term.atom!r}") from error
     if term.operation in {"bool", "int"}:
@@ -151,22 +149,28 @@ def term_value(term: smt.Term, values: Mapping[str, bool | int | str]) -> bool |
     raise SolverError(f"cannot decode non-constant witness term {term.render()}")
 
 
+def _decode_cell(cell: Value | WitnessCell, values: Mapping[str, bool | int | str],
+                 literals: Mapping[int, str], *, binary64_bits: bool = False) -> Any:
+    if term_value(cell.is_null, values):
+        return None
+    raw = term_value(cell.value, values)
+    if cell.type in STRING_TYPES:
+        return decode_string_atom(raw, literals)
+    if cell.type == DOUBLE:
+        if type(raw) is not int or not 0 <= raw < 1 << 64:
+            raise SolverError("expected an unsigned 64-bit Double payload")
+        return {"bits": f"{raw:016x}"} if binary64_bits else raw
+    if (cell.type == BOOL and type(raw) is bool) or valid_numeric_payload(cell.type, raw):
+        return raw
+    raise SolverError(f"solver returned an invalid or opaque {cell.type} input")
+
+
 def decode_parameters(
     parameters: Mapping[str, Value],
     values: Mapping[str, bool | int | str],
     string_literals: Mapping[int, str],
 ) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for name, parameter in parameters.items():
-        if term_value(parameter.is_null, values) is True:
-            result[name] = None
-        else:
-            raw_value = term_value(parameter.value, values)
-            result[name] = (
-                decode_string_atom(raw_value, string_literals)
-                if family(parameter.type) == "string" else raw_value
-            )
-    return result
+    return {name: _decode_cell(param, values, string_literals) for name, param in parameters.items()}
 
 
 def decode_witness(
@@ -176,28 +180,13 @@ def decode_witness(
     *,
     binary64_bits: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
-    result: dict[str, list[dict[str, Any]]] = {}
+    result = {}
     for table, rows in witness.items():
-        present_rows: list[dict[str, Any]] = []
-        for row in rows:
-            if term_value(row.present, values) is not True:
-                continue
-            decoded: dict[str, Any] = {}
-            for name, cell in row.cells.items():
-                if term_value(cell.is_null, values) is True:
-                    decoded[name] = None
-                else:
-                    raw_value = term_value(cell.value, values)
-                    if family(cell.type) == "string":
-                        decoded[name] = decode_string_atom(raw_value, string_literals)
-                    elif binary64_bits and cell.type == "Double":
-                        if type(raw_value) is not int or not 0 <= raw_value < 1 << 64:
-                            raise SolverError("expected an unsigned 64-bit Double payload")
-                        decoded[name] = {"bits": f"{raw_value:016x}"}
-                    else:
-                        decoded[name] = raw_value
-            present_rows.append(decoded)
-        result[table] = present_rows
+        result[table] = [
+            {name: _decode_cell(cell, values, string_literals, binary64_bits=binary64_bits)
+             for name, cell in row.cells.items()}
+            for row in rows if term_value(row.present, values)
+        ]
     return result
 
 

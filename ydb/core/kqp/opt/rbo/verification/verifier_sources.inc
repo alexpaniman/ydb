@@ -31,6 +31,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/group_cardinality.py
     rbo_verifier/grouped_join.py
     rbo_verifier/guard_probe.py
+    rbo_verifier/integer.py
     rbo_verifier/ir.py
     rbo_verifier/join.py
     rbo_verifier/join_traversal.py

@@ -22,7 +22,6 @@ from .relation import (
 )
 from .scalar import Encoder as ScalarEncoder, IntegralAverageCertificate
 from .stages import EdgeObserver, Evaluator as StageEvaluator, Router
-from .types import family
 
 BoundaryObserver: TypeAlias = Callable[[str, RelationFamily], None]
 

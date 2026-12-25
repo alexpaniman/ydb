@@ -65,6 +65,7 @@ TEST_SRCS(
     test_stable_pickle.py
     test_temporal.py
     test_terminal_order.py
+    test_type_catalog.py
     test_verify.py
     test_window_avg.py
     test_window_rank.py

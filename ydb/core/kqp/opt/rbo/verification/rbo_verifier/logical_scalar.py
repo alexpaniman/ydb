@@ -24,7 +24,7 @@ from .relation import (
     Evaluator, Relation, RelationFamily, combine_families, slice_can_avoid, successful_family_reachable,
 )
 from .scalar_decision import ReadConditions, ScalarDecision, supports_decision
-from .types import INTEGER_TYPES, family
+from .types import INTEGER_TYPES
 
 if TYPE_CHECKING:
     from .global_scalar import GlobalUse
@@ -71,7 +71,7 @@ def unordered_inputs(validated: ValidatedPlan) -> ValidatedPlan:
                 key = child.input
                 continue
             if (isinstance(child, Sort) and child.limit is None and child.phase == "undefined"
-                    and all(family(validated.schemas[key][o.column].type) == "int" for o in child.order)):
+                    and all(validated.schemas[key][o.column].type in INTEGER_TYPES for o in child.order)):
                 columns = tuple(Projection(name, Expr("column", column=name)) for name in validated.schemas[key])
                 replacements[key] = Project(key, child.input, columns, False)
             break
@@ -216,7 +216,7 @@ class ReturnedPage:
 
     def probe_order(self, probe: Mapping[str, Column]) -> tuple[SortOrder, ...]:
         """A failing lookup has no defined payload to order by."""
-        if all(k.column in probe and family(probe[k.column].type) == "int" and k.comparison is None
+        if all(k.column in probe and probe[k.column].type in INTEGER_TYPES and k.comparison is None
                for k in self.order):
             return self.order
         return ()

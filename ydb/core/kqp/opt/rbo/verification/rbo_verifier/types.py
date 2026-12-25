@@ -1,6 +1,17 @@
-"""Exact scalar identities supported by semantic snapshot version one."""
+"""YQL identities, input admission and operation-specific type rules.
 
-from . import decimal, regexp
+ScalarKind describes the representation. Comparison, grouping, aggregate,
+partition and packing predicates below express independent runtime contracts.
+"""
+
+from enum import Enum, unique
+from types import MappingProxyType
+
+from . import decimal, regexp, smt
+from .integer import (
+    BIT_BINARY, BIT_OPERATIONS, BIT_SHIFTS, INTEGER_TYPES, bit_result, integer_arithmetic_type,
+    integer_bounds, integer_comparison_compatible, integer_width, ordinary_integer_comparison_compatible,
+)
 
 BOOL = "Bool"
 DATE = "Date"
@@ -23,7 +34,7 @@ MIN_TIMESTAMP64 = -4_611_669_897_600_000_000
 MAX_TIMESTAMP64 = 4_611_669_811_199_999_999
 MAX_INTERVAL64 = MAX_TIMESTAMP64 - MIN_TIMESTAMP64
 # Inclusive lower and exclusive upper bounds, mirroring udf_data_type.h.
-DATE_TIME_BOUNDS = {
+DATE_TIME_BOUNDS = MappingProxyType({
     DATE: (0, MAX_DATE),
     "Datetime": (0, MAX_DATE * 86_400),
     "Timestamp": (0, MAX_TIMESTAMP),
@@ -32,7 +43,7 @@ DATE_TIME_BOUNDS = {
     "Datetime64": (-4_611_669_897_600, 4_611_669_811_200),
     "Timestamp64": (MIN_TIMESTAMP64, MAX_TIMESTAMP64 + 1),
     "Interval64": (-MAX_INTERVAL64, MAX_INTERVAL64 + 1),
-}
+})
 
 # Calendar UDFs below only accept ordinary UTC instants. Extended instants
 # share their unit conversions but include dates before 1970.
@@ -127,19 +138,6 @@ def temporal_arithmetic(operation: str, left: str, right: str) -> tuple[str, boo
     return (duration, False) if operation == "sub" else None
 
 
-INTEGER_TYPES = frozenset(
-    {
-        "Int8",
-        "Int16",
-        "Int32",
-        "Int64",
-        "Uint8",
-        "Uint16",
-        "Uint32",
-        "Uint64",
-    }
-)
-
 STRING_TYPES = frozenset({"String", "Utf8"})
 # Both -2**63 and 2**64 - 1 take twenty decimal bytes including any sign.
 MAX_FORMATTED_INTEGER_BYTES = 20
@@ -168,7 +166,93 @@ STABLE_PICKLE_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "T
 # Opaque input tokens support identity and transport only. Their arbitrary
 # SMT representatives cannot be decoded into concrete database witnesses.
 OPAQUE_INPUT_TYPES = frozenset({"JsonDocument", "DyNumber", "Float"})
-FIXED_SCALAR_TYPES = frozenset({BOOL, DOUBLE, TZ_TIMESTAMP, *DATE_TIME_BOUNDS}) | INTEGER_TYPES | STRING_TYPES | OPAQUE_INPUT_TYPES
+
+
+@unique
+class ScalarKind(Enum):
+    """SMT sorts are representations. The YQL identities remain distinct."""
+
+    BOOLEAN = ("Boolean", smt.BOOL)
+    INTEGER = ("fixed-width integer", smt.INT)
+    TEXT = ("byte string", smt.INT)
+    TEMPORAL = ("date, time or interval", smt.INT)
+    DECIMAL = ("scaled Decimal", smt.INT)
+    DOUBLE = ("Double", smt.INT)
+    OPAQUE = ("opaque input", smt.INT)
+    ZONED_TIME = ("derived UTC timestamp", smt.INT)
+    UNIT = ("unit marker", smt.BOOL)
+
+    @property
+    def label(self) -> str:
+        return self.value[0]
+
+    @property
+    def sort(self) -> str:
+        return self.value[1]
+
+    @property
+    def stored(self) -> bool:
+        return self in (ScalarKind.BOOLEAN, ScalarKind.INTEGER, ScalarKind.TEXT, ScalarKind.TEMPORAL,
+                        ScalarKind.DECIMAL, ScalarKind.DOUBLE, ScalarKind.OPAQUE)
+
+    @property
+    def parameter(self) -> bool:
+        return self in (ScalarKind.BOOLEAN, ScalarKind.INTEGER, ScalarKind.TEXT,
+                        ScalarKind.TEMPORAL, ScalarKind.DECIMAL)
+
+    @property
+    def ordered(self) -> bool:
+        return self in (ScalarKind.INTEGER, ScalarKind.TEXT, ScalarKind.TEMPORAL, ScalarKind.DECIMAL)
+
+
+_FIXED_KINDS = MappingProxyType({
+    BOOL: ScalarKind.BOOLEAN,
+    DOUBLE: ScalarKind.DOUBLE,
+    TZ_TIMESTAMP: ScalarKind.ZONED_TIME,
+    **dict.fromkeys(INTEGER_TYPES, ScalarKind.INTEGER),
+    **dict.fromkeys(STRING_TYPES, ScalarKind.TEXT),
+    **dict.fromkeys(DATE_TIME_BOUNDS, ScalarKind.TEMPORAL),
+    **dict.fromkeys(OPAQUE_INPUT_TYPES, ScalarKind.OPAQUE),
+})
+FIXED_SCALAR_TYPES = frozenset(_FIXED_KINDS)
+
+
+_KINDS = MappingProxyType({
+    **_FIXED_KINDS,
+    **dict.fromkeys(decimal.TYPES, ScalarKind.DECIMAL),
+    VOID: ScalarKind.UNIT,
+})
+_SORTS = MappingProxyType({name: kind.sort for name, kind in _KINDS.items()})
+_ORDERED_TYPES = frozenset(name for name, kind in _KINDS.items() if kind.ordered)
+
+
+def scalar_kind(name: str) -> ScalarKind:
+    """Void is internal. It has a payload sort but is never a scalar column."""
+    try:
+        return _KINDS[name]
+    except KeyError:
+        raise ValueError(f"unsupported scalar type {name!r}") from None
+
+
+def smt_sort(name: str) -> str:
+    try:
+        return _SORTS[name]
+    except KeyError:
+        raise ValueError(f"unsupported scalar type {name!r}") from None
+
+
+def supports_parameter(name: str) -> bool:
+    return is_scalar_type(name) and scalar_kind(name).parameter
+
+
+def valid_numeric_payload(dtype: str, value: object) -> bool:
+    """Concrete integer, temporal or scaled Decimal code, including its specials."""
+    if type(value) is not int:
+        return False
+    bounds = integer_bounds(dtype) or DATE_TIME_BOUNDS.get(dtype)
+    if bounds is not None:
+        return bounds[0] <= value < bounds[1]
+    return decimal.valid_code(dtype, value)
 
 
 def is_decimal_type(scalar_type: str) -> bool:
@@ -196,7 +280,7 @@ def key_matches_itself(scalar_type: str, nullable: bool, *, equal_nulls: bool) -
 
 
 def is_scalar_type(scalar_type: str) -> bool:
-    return scalar_type in FIXED_SCALAR_TYPES or is_decimal_type(scalar_type)
+    return scalar_type != VOID and scalar_type in _KINDS
 
 
 def partition_reduction_type(function: str, dtype: str, nullable: bool, *, explicit_frame=False) -> tuple[str, bool] | None:
@@ -219,74 +303,6 @@ def partition_reduction_type(function: str, dtype: str, nullable: bool, *, expli
         return None
     result = decimal.window_type(function, dtype)
     return (result, nullable) if result is not None else None
-
-
-def integer_width(scalar_type: str) -> int | None:
-    if scalar_type.startswith("Uint"):
-        suffix = scalar_type[4:]
-    elif scalar_type.startswith("Int"):
-        suffix = scalar_type[3:]
-    else:
-        return None
-    return int(suffix) if suffix in {"8", "16", "32", "64"} else None
-
-
-def integer_bounds(scalar_type: str) -> tuple[int, int] | None:
-    """Inclusive lower and exclusive upper bounds for one YQL integer type."""
-
-    width = integer_width(scalar_type)
-    if width is None:
-        return None
-    if scalar_type.startswith("Uint"):
-        return 0, 1 << width
-    half = 1 << (width - 1)
-    return -half, half
-
-
-BIT_SHIFTS = frozenset({"shift_left", "shift_right", "rotate_left", "rotate_right"})
-BIT_BINARY = BIT_SHIFTS | {"bit_and", "bit_or", "bit_xor"}
-BIT_OPERATIONS = BIT_BINARY | {"bit_not"}
-
-
-def bit_result(kind: str, operands: tuple[tuple[str, bool], ...]) -> tuple[str, bool] | None:
-    """MiniKQL registers unsigned operands, with a required Uint8 shift count."""
-    if kind not in BIT_OPERATIONS or len(operands) != (1 if kind == "bit_not" else 2):
-        return None
-    if any(t not in INTEGER_TYPES or not t.startswith("Uint") for t, _ in operands):
-        return None
-    if kind in BIT_SHIFTS:
-        return operands[0] if operands[1] == ("Uint8", False) else None
-    widest = max((t for t, _ in operands), key=integer_width)
-    return widest, any(nullable for _, nullable in operands)
-
-
-def integer_arithmetic_type(left: str, right: str) -> str | None:
-    """MiniKQL binary integral overloads use the wider slot, signed on a tie."""
-    if left not in INTEGER_TYPES or right not in INTEGER_TYPES:
-        return None
-    return max((left, right), key=lambda t: (integer_width(t), t.startswith("Int")))
-
-
-def integer_comparison_compatible(left: str, right: str) -> bool:
-    """Whether YQL's common integer type preserves both operands exactly."""
-
-    left_width = integer_width(left)
-    right_width = integer_width(right)
-    if left_width is None or right_width is None:
-        return False
-    left_signed = left.startswith("Int")
-    right_signed = right.startswith("Int")
-    if left_signed == right_signed:
-        return True
-    signed_width = left_width if left_signed else right_width
-    unsigned_width = right_width if left_signed else left_width
-    return signed_width > unsigned_width
-
-
-def ordinary_integer_comparison_compatible(left: str, right: str) -> bool:
-    """Whether ordinary DataCompare has exact mathematical-integer semantics."""
-
-    return left in INTEGER_TYPES and right in INTEGER_TYPES
 
 
 def equality_comparison_compatible(left: str, right: str) -> bool:
@@ -360,31 +376,8 @@ def is_ascii_needle(value: str | bytes) -> bool:
     return bool(value) and value.isascii() and ("\0" not in value if isinstance(value, str) else b"\0" not in value)
 
 
-def family(scalar_type: str) -> str:
-    if scalar_type == VOID:
-        return "unit"
-    if scalar_type == BOOL:
-        return "bool"
-    if scalar_type in INTEGER_TYPES:
-        return "int"
-    if scalar_type in STRING_TYPES:
-        return "string"
-    if scalar_type in DATE_TIME_BOUNDS:
-        return "date"
-    if scalar_type == DOUBLE:
-        return "carrier"
-    if is_decimal_type(scalar_type) or scalar_type in OPAQUE_INPUT_TYPES or scalar_type == TZ_TIMESTAMP:
-        return "atom"
-    raise ValueError(f"unsupported scalar type {scalar_type!r}")
-
-
 def is_ordered_type(scalar_type: str) -> bool:
-    return (
-        scalar_type in INTEGER_TYPES
-        or scalar_type in STRING_TYPES
-        or scalar_type in DATE_TIME_BOUNDS
-        or is_decimal_type(scalar_type)
-    )
+    return scalar_type in _ORDERED_TYPES
 
 
 SCALAR_EXTREMA = frozenset({"least", "greatest"})

@@ -26,35 +26,60 @@ from .types import (
     temporal_int_fits,
     MAX_FORMATTED_INTEGER_BYTES,
     SCALAR_EXTREMA,
-    BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, OPAQUE_INPUT_TYPES, VOID,
-    family, integer_bounds, integer_width, is_scalar_type,
+    BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, VOID,
+    ScalarKind, integer_bounds, integer_width, is_scalar_type, scalar_kind, smt_sort, supports_parameter,
 )
 
 
 DecimalSumState = decimal.DecimalSumState
 
 
-def smt_sort(scalar_type: str) -> str:
-    return smt.BOOL if family(scalar_type) in {"bool", "unit"} else smt.INT
+def _in_range(value: smt.Term, bounds: tuple[int, int]) -> smt.Term:
+    lower, upper = bounds
+    return smt.and_(smt.not_(smt.lt(value, smt.int_value(lower))), smt.lt(value, smt.int_value(upper)))
 
 
 def date_domain(value: smt.Term, scalar_type: str = DATE) -> smt.Term:
-    lower, upper = DATE_TIME_BOUNDS[scalar_type]
-    return smt.and_(
-        smt.not_(smt.lt(value, smt.int_value(lower))),
-        smt.lt(value, smt.int_value(upper)),
-    )
+    return _in_range(value, DATE_TIME_BOUNDS[scalar_type])
 
 
 def integer_domain(value: smt.Term, scalar_type: str) -> smt.Term:
     bounds = integer_bounds(scalar_type)
     if bounds is None:
         raise ValueError(f"not an integer type: {scalar_type!r}")
-    lower, upper = bounds
-    return smt.and_(
-        smt.not_(smt.lt(value, smt.int_value(lower))),
-        smt.lt(value, smt.int_value(upper)),
-    )
+    return _in_range(value, bounds)
+
+
+def _numeric_domain(value: smt.Term, dtype: str, kind: ScalarKind) -> smt.Term | None:
+    if kind is ScalarKind.INTEGER:
+        return integer_domain(value, dtype)
+    if kind is ScalarKind.TEMPORAL:
+        return date_domain(value, dtype)
+    if kind is ScalarKind.DECIMAL:
+        return decimal.domain(value, dtype)
+    return None
+
+
+def input_payload(script: smt.Script, name: str, dtype: str) -> smt.Term:
+    """One exact payload domain for base cells and admitted scalar parameters.
+
+    A source slot always has some legal representative, even under NULL.
+    A function application may depend on the execution schedule and must
+    use the separately guarded choice invariant in the encoder.
+    """
+    kind = scalar_kind(dtype)
+    if not kind.stored:
+        raise smt.SmtError(f"{dtype} cannot be a source input")
+    value = script.fresh_constant(name, kind.sort)
+    if kind is ScalarKind.TEXT:
+        script.register_string_term(value)
+    elif kind is ScalarKind.DOUBLE:
+        script.assert_global(floating.domain(floating.Binary64(value)))
+    elif (domain := _numeric_domain(value, dtype, kind)) is not None:
+        script.assert_global(domain)
+    elif kind not in (ScalarKind.BOOLEAN, ScalarKind.OPAQUE):
+        raise smt.SmtError(f"no payload domain for {dtype}")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +147,8 @@ def decimal_sum_state_terms(
 
 @dataclass(frozen=True, slots=True)
 class Value:
+    """A YQL value keeps its identity even when another type uses the same SMT sort."""
+
     type: str
     is_null: smt.Term
     value: smt.Term
@@ -143,6 +170,21 @@ class Value:
     # Maximum UTF-8/byte string length for this non-NULL payload. Used only
     # to establish that a MiniKQL string operation cannot exceed ui32.
     max_text_bytes: int | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.is_null, smt.Term) or self.is_null.sort != smt.BOOL:
+            raise smt.SmtError("a scalar NULL flag must have Boolean sort")
+        if not isinstance(self.value, smt.Term) or self.value.sort != smt_sort(self.type):
+            raise smt.SmtError(f"{self.type} payload must have {smt_sort(self.type)} sort")
+        if self.max_text_bytes is not None and (
+                self.type not in STRING_TYPES or type(self.max_text_bytes) is not int or self.max_text_bytes < 0):
+            raise smt.SmtError("a text length bound requires a text value and a nonnegative byte count")
+        if self.decimal_finite_abs_bound is not None and (
+                not decimal.is_type(self.type) or type(self.decimal_finite_abs_bound) is not int
+                or self.decimal_finite_abs_bound < 0):
+            raise smt.SmtError("a Decimal magnitude bound requires a Decimal value and a nonnegative integer")
+        if self.binary64_state is not None and self.type != DOUBLE:
+            raise smt.SmtError("only a Double carries binary64 physical state")
 
 
 def max_selected_text_bytes(values):
@@ -203,22 +245,13 @@ class Encoder:
                 self.list_parameters[name] = ListParameter.create(self.script, name, declared.name)
                 self._parameter_types[name] = declared
                 continue
-            if declared.name == DOUBLE or declared.name in OPAQUE_INPUT_TYPES:
+            if not supports_parameter(declared.name):
                 raise smt.SmtError(f"{declared.name} query parameters require a separate input-domain audit")
             is_null = (
                 self.script.fresh_constant(f"parameter:{name}:null", smt.BOOL)
                 if declared.nullable else smt.FALSE
             )
-            value = self.script.fresh_constant(f"parameter:{name}:value", smt_sort(declared.name))
-            if family(declared.name) == "string":
-                self.script.register_string_term(value)
-            elif declared.name in DATE_TIME_BOUNDS:
-                self.script.assert_global(date_domain(value, declared.name))
-            elif family(declared.name) == "int":
-                self.script.assert_global(integer_domain(value, declared.name))
-            elif decimal.is_type(declared.name):
-                # All legal finite coefficients and +/-Inf/NaN remain possible.
-                self.script.assert_global(decimal.domain(value, declared.name))
+            value = input_payload(self.script, f"parameter:{name}:value", declared.name)
             self.parameters[name] = Value(declared.name, is_null, value)
             self._parameter_types[name] = declared
 
@@ -555,7 +588,7 @@ class Encoder:
             argument = self._evaluate(
                 expression.args[0], row, bindings, relational_values
             )
-            if family(argument.type) == "int":
+            if argument.type in INTEGER_TYPES:
                 value = decimal.cast_integral(
                     argument.value,
                     argument.type,
@@ -637,13 +670,13 @@ class Encoder:
             argument = self._evaluate(
                 expression.args[0], row, bindings, relational_values
             )
-            assert family(argument.type) == "int"
+            assert argument.type in INTEGER_TYPES
             in_range = integer_domain(argument.value, expression.result_type)
             is_null = smt.or_(argument.is_null, smt.not_(in_range))
             return Value(
                 expression.result_type,
                 is_null,
-                smt.ite(is_null, _default(expression.result_type), argument.value),
+                smt.ite(is_null, default_payload(expression.result_type), argument.value),
             )
 
         if expression.kind == "if":
@@ -899,7 +932,7 @@ class Encoder:
         return Value(
             scalar_type,
             smt.TRUE,
-            _default(scalar_type),
+            default_payload(scalar_type),
             0 if decimal.is_type(scalar_type) else None,
         )
 
@@ -987,25 +1020,15 @@ class Encoder:
             ),
             functions.value(*application.arguments),
         )
-        if family(result.type) == "string":
+        kind = scalar_kind(result.type)
+        if kind is ScalarKind.TEXT:
             self.script.register_string_term(result.value)
-        elif result.type in DATE_TIME_BOUNDS:
-            self.script.assert_choice_invariant(
-                smt.or_(result.is_null, date_domain(result.value, result.type))
-            )
-        elif family(result.type) == "int":
-            self.script.assert_choice_invariant(
-                smt.or_(result.is_null, integer_domain(result.value, result.type))
-            )
-        elif decimal.is_type(result.type):
-            self.script.assert_choice_invariant(
-                smt.or_(result.is_null, decimal.domain(result.value, result.type))
-            )
-        elif family(result.type) == "carrier":
-            # A passive Double is an uninterpreted identity token.  No
-            # arithmetic or ordering domain is attached to its SMT integer.
-            if self.binary64 is not None:
-                self.binary64.from_bits(result.value)
+        elif (domain := _numeric_domain(result.value, result.type, kind)) is not None:
+            self.script.assert_choice_invariant(smt.or_(result.is_null, domain))
+        elif kind is ScalarKind.DOUBLE and self.binary64 is not None:
+            # Passive Double functions are identity tokens. Only explicit
+            # binary64 mode constrains their results to IEEE payloads.
+            self.binary64.from_bits(result.value)
         return result
 
     def checked_concat_failure(
@@ -1065,7 +1088,7 @@ class Encoder:
                     argument.is_null,
                     smt.ite(
                         argument.is_null,
-                        _default(argument.type),
+                        default_payload(argument.type),
                         argument.value,
                     ),
                 )
@@ -1081,7 +1104,7 @@ class Encoder:
             if self.binary64 is None:
                 raise smt.SmtError("Double literal requires explicit binary64 semantic mode")
             return floating.literal_bits(value).bits
-        if family(scalar_type) == "string":
+        if scalar_type in STRING_TYPES:
             assert isinstance(value, str)
             return self.script.string_atom(value)
         if decimal.is_type(scalar_type):
@@ -1142,8 +1165,8 @@ class Encoder:
             self.script.known_string_atom_equality(left_value, right_value)
             if (
                 kind == "eq"
-                and family(left.type) == "string"
-                and family(right.type) == "string"
+                and left.type in STRING_TYPES
+                and right.type in STRING_TYPES
             )
             else None
         )
@@ -1218,29 +1241,17 @@ class Encoder:
 
 
 def _literal(scalar_type: str, value: bool | int | str | None) -> smt.Term:
-    scalar_family = family(scalar_type)
-    if scalar_family == "bool":
+    if scalar_type == BOOL:
         assert isinstance(value, bool)
         return smt.bool_value(value)
-    if scalar_family in {"int", "date"}:
+    if scalar_type in INTEGER_TYPES or scalar_type in DATE_TIME_BOUNDS:
         assert isinstance(value, int) and not isinstance(value, bool)
         return smt.int_value(value)
     raise AssertionError(f"unknown scalar type {scalar_type!r}")
 
 
-def _default(scalar_type: str) -> smt.Term:
-    scalar_family = family(scalar_type)
-    if scalar_family == "bool":
-        return smt.FALSE
-    if scalar_family in {"int", "date"}:
-        return smt.ZERO
-    if scalar_family in {"string", "atom"}:
-        return smt.ZERO
-    if scalar_family == "carrier":
-        return smt.ZERO
-    if scalar_family == "unit":
-        return smt.FALSE
-    raise AssertionError(f"unknown scalar type {scalar_type!r}")
+def default_payload(scalar_type: str) -> smt.Term:
+    return smt.FALSE if smt_sort(scalar_type) == smt.BOOL else smt.ZERO
 
 
 def _selected_decimal_finite_abs_bound(

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence, TypeAlias
 
 from . import decimal, regexp
+from .floating import SEMANTIC_MODE as BINARY64_SEMANTIC_MODE
 from .types import (
     ASCII_CASE,
     ASCII_PREDICATES,
@@ -45,7 +46,6 @@ from .types import (
     VOID,
     bit_result,
     equality_comparison_compatible,
-    family,
     integer_arithmetic_type,
     integer_bounds,
     is_ascii_needle,
@@ -94,7 +94,6 @@ STAGE_CONNECTION_KINDS = frozenset({"map", "stream_lookup", "broadcast", "hash_s
 HASH_FUNCTIONS = frozenset({"HashV1", "HashV2", "ColumnShardHashV1"})
 OPERATOR_PHASES = frozenset({"undefined", "intermediate", "final"})
 INTEGRAL_AVG_RANK_COMPARISON = "integral_avg_rank_v1"
-BINARY64_SEMANTIC_MODE = "binary64_uf_universal_v1"
 DOUBLE_TESTS = frozenset({"is_nan_double", "is_inf_double", "is_finite_double"})
 DOUBLE_UNARY = DOUBLE_TESTS | {
     "negate_double", "abs_double", "sqrt_double", "floor_double", "ceil_double", "trunc_double",
@@ -881,8 +880,7 @@ def _literal(value: Any, scalar_type: str, path: str) -> bool | int | str | deci
         return binary64_literal_bits(value, path)
     if decimal.is_type(scalar_type):
         return _decimal_literal(value, scalar_type, path)
-    scalar_family = family(scalar_type)
-    if scalar_family == "int":
+    if scalar_type in INTEGER_TYPES:
         if not isinstance(value, int) or isinstance(value, bool):
             _fail(path, f"value does not have type {scalar_type!r}")
         bounds = integer_bounds(scalar_type)
@@ -895,17 +893,17 @@ def _literal(value: Any, scalar_type: str, path: str) -> bool | int | str | deci
             f"[{bounds[0]}, {bounds[1] - 1}]",
         )
     valid = (
-        (scalar_family == "bool" and isinstance(value, bool))
+        (scalar_type == BOOL and isinstance(value, bool))
         or (
-            scalar_family == "date"
+            scalar_type in DATE_TIME_BOUNDS
             and type(value) is int
             and DATE_TIME_BOUNDS[scalar_type][0] <= value < DATE_TIME_BOUNDS[scalar_type][1]
         )
-        or (scalar_family == "string" and isinstance(value, str))
+        or (scalar_type in STRING_TYPES and isinstance(value, str))
     )
     if not valid:
         _fail(path, f"value does not have type {scalar_type!r}")
-    if scalar_family == "string":
+    if scalar_type in STRING_TYPES:
         assert isinstance(value, str)
         try:
             value.encode("utf-8", errors="strict")
@@ -2627,7 +2625,7 @@ def _infer_expr(
             if left.name != expr.result_type:
                 _fail(path, f"Decimal {expr.kind} left operand must exactly match its result type")
             accepts_integer = expr.kind in {"mul", "div", "rem"}
-            right_may_be_integral = accepts_integer and family(right.name) == "int"
+            right_may_be_integral = accepts_integer and right.name in INTEGER_TYPES
             if right.name != expr.result_type and not right_may_be_integral:
                 _fail(
                     path,
@@ -2635,7 +2633,7 @@ def _infer_expr(
                     + (" or be integral" if accepts_integer else ""),
                 )
         else:
-            if family(expr.result_type) != "int":
+            if expr.result_type not in INTEGER_TYPES:
                 _fail(
                     path,
                     (
@@ -2744,7 +2742,7 @@ def _infer_expr(
         if result.integral_digits < 1:
             _fail(path, "Decimal cast result must have at least one integral digit")
         source = decimal.parse_type(argument.name)
-        if family(argument.name) == "int":
+        if argument.name in INTEGER_TYPES:
             pass
         elif source is None:
             _fail(path, "Decimal cast source must be integral or Decimal")
@@ -2774,9 +2772,9 @@ def _infer_expr(
     if expr.kind in {"cast_integral", "widen_integral"}:
         assert expr.result_type is not None and expr.nullable is not None
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
-        if family(argument.name) != "int":
+        if argument.name not in INTEGER_TYPES:
             _fail(path, "integral SafeCast source must be an integer")
-        if family(expr.result_type) != "int":
+        if expr.result_type not in INTEGER_TYPES:
             _fail(path, "integral SafeCast result must be an integer")
         source_bounds = integer_bounds(argument.name)
         result_bounds = integer_bounds(expr.result_type)

@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Mapping
 
-from ..rbo_verifier.types import DOUBLE, family, is_scalar_type
+from ..rbo_verifier.types import BOOL, STRING_TYPES, supports_parameter, valid_numeric_payload
 
 from .model import (
     COVERAGE_FORMAT,
@@ -332,15 +332,15 @@ def _validate_typed_parameter_values(parameters: Mapping[str, Any], declarations
                 if cells > 16_384 or encoded_bytes > 16 << 20:
                     raise ConfirmationError("List parameter witness exceeds its protocol budget")
         else:
-            if not is_scalar_type(parameter_type) or parameter_type == DOUBLE:
+            if not supports_parameter(parameter_type):
                 raise ConfirmationError("unsupported scalar parameter declaration")
             if value is None:
                 if not declaration["nullable"]:
                     raise ConfirmationError("required scalar parameter witness is NULL")
-            else:
-                expected = bool if family(parameter_type) == "bool" else str if family(parameter_type) == "string" else int
-                if type(value) is not expected:
-                    raise ConfirmationError("scalar parameter witness disagrees with its declared type")
+            elif not ((parameter_type == BOOL and type(value) is bool)
+                      or (parameter_type in STRING_TYPES and type(value) is str)
+                      or valid_numeric_payload(parameter_type, value)):
+                raise ConfirmationError("scalar parameter witness disagrees with its declared type")
 
 
 def _validate_verifier_verdict(candidate: Candidate, value: Any) -> None:

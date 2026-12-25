@@ -16,7 +16,7 @@ from .outcomes import MismatchBranch
 from .problem import Problem
 from .relation import BoundedChoice
 from .smt_process import SolverBudget
-from .types import OPAQUE_INPUT_TYPES, family, integer_bounds, is_decimal_type
+from .types import DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, integer_bounds, supports_parameter
 from .witness import term_value, text_witness_error
 
 
@@ -35,7 +35,7 @@ def input_constraints(problem: Problem, values: Mapping[str, bool | int | str]) 
             return
         if cell.type == "Bool":
             flag(cell.value)
-        elif family(cell.type) == "string":
+        elif cell.type in STRING_TYPES:
             strings.append((cell.value, term_value(cell.value, values)))
         else:
             pins.append(smt.eq(cell.value, smt.int_value(term_value(cell.value, values))))
@@ -71,11 +71,11 @@ def _literal_text_candidate(problem: Problem) -> smt.Term | None:
 
     for rows in problem.witness.values():
         for row in rows:
-            fields = [suggest(c) for c in row.cells.values() if family(c.type) == "string"]
+            fields = [suggest(c) for c in row.cells.values() if c.type in STRING_TYPES]
             if fields:
                 pins.append(row.present)
                 pins.extend(fields)
-    pins.extend(suggest(c) for c in problem.parameters.values() if family(c.type) == "string")
+    pins.extend(suggest(c) for c in problem.parameters.values() if c.type in STRING_TYPES)
     return smt.and_(*pins) if pins else None
 
 
@@ -91,7 +91,7 @@ def _small_numeric_candidate(problem: Problem, *, include_zero: bool) -> smt.Ter
         bits += tuple(map(floating.exact_bits, floating.REPLAY_FRACTIONS))
 
     def small(cell):
-        domain = bits if cell.type == "Double" else numbers if family(cell.type) == "int" else ()
+        domain = bits if cell.type == "Double" else numbers if cell.type in INTEGER_TYPES else ()
         return smt.or_(*(smt.eq(cell.value, value) for value in domain)) if domain else smt.TRUE
 
     return smt.and_(*(small(c) for rows in problem.witness.values() for row in rows for c in row.cells.values()),
@@ -126,7 +126,7 @@ def _double_pair_candidate(problem: Problem) -> smt.Term | None:
     for index, row in enumerate(rows[:2]):
         hints.append(row.present)
         for cell in row.cells.values():
-            if cell.type != "Double" and family(cell.type) != "int":
+            if cell.type != "Double" and cell.type not in INTEGER_TYPES:
                 continue
             hints.append(smt.not_(cell.is_null))
             one = smt.eq(cell.value, floating.ONE.bits if cell.type == "Double" else smt.ONE)
@@ -141,7 +141,7 @@ def _repeated_numeric_candidate(problem: Problem) -> smt.Term | None:
         if len(rows) < 2:
             continue
         left, right = rows[:2]
-        integers = [(cell, right.cells[name]) for name, cell in left.cells.items() if family(cell.type) == "int"]
+        integers = [(cell, right.cells[name]) for name, cell in left.cells.items() if cell.type in INTEGER_TYPES]
         doubles = [(cell, right.cells[name]) for name, cell in left.cells.items() if cell.type == "Double"]
         if not integers and not doubles:
             continue
@@ -236,8 +236,7 @@ def confirm_witness(problem, solver, requested, budget, *, ground_hint=None):
         return None
 
     def concrete(cell):
-        return (family(cell.type) in {"int", "bool", "date", "string"} or is_decimal_type(cell.type)
-                or (binary64 and cell.type == "Double"))
+        return supports_parameter(cell.type) or (binary64 and cell.type == DOUBLE)
 
     if not all(concrete(p) for p in problem.parameters.values()):
         return None

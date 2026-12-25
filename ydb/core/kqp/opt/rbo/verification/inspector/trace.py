@@ -16,7 +16,7 @@ from ..rbo_verifier.scalar import (
     average_metadata_terms,
 )
 from ..rbo_verifier.stages import TASKS
-from ..rbo_verifier.types import family as type_family
+from ..rbo_verifier.types import STRING_TYPES
 from ..rbo_verifier.verify import (
     Problem,
     build_problem,
@@ -550,7 +550,7 @@ def _cell_value(
     raw = probes.value(value, values)
     return (
         decode_string_atom(raw, literals)
-        if type_family(scalar_type) == "string"
+        if scalar_type in STRING_TYPES
         else raw
     )
 

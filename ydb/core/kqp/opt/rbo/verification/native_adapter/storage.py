@@ -7,7 +7,7 @@ from rbo_verifier.ir import (
     NATIVE_UDF_FINGERPRINT_PREFIX, Project, Sort, _parse_expr, _total_probe_expression,
     expression_columns, plan_node_inputs,
 )
-from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type, temporal_peers
+from rbo_verifier.types import INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type, temporal_peers
 from .archive import keys, require, uint, unhex
 from .olap_predicates import olap_predicates
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast

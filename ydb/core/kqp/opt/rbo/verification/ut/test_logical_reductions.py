@@ -36,8 +36,8 @@ class LogicalReductionTest(unittest.TestCase):
                            ("Decimal(7,2)", smt.int_value(-70), smt.int_value(288))):
             with self.subTest(kind=kind):
                 trait = AggregateTrait("x", "some", "y", kind, True, False, False)
-                values = (Value(kind, smt.FALSE, a, max_text_bytes=13),
-                          Value(kind, smt.FALSE, b, max_text_bytes=29))
+                values = (Value(kind, smt.FALSE, a, max_text_bytes=13 if kind == "Utf8" else None),
+                          Value(kind, smt.FALSE, b, max_text_bytes=29 if kind == "Utf8" else None))
                 for ranks, expected in ((None, a), ((smt.ONE, smt.ZERO), b)):
                     result = aggregate.some(trait, values, (smt.TRUE, smt.TRUE), ranks)
                     self.assertEqual((result.is_null, result.value), (smt.FALSE, expected))

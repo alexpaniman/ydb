@@ -18,7 +18,7 @@ from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, key
 from . import cbo, decimal_states, relational, table_parameters
 from .contracts import abstract_cast, dynumber_equal, json_member, total_call
 from .scalars import (
-    COMPARISON_CALLS, DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, bool_xor, decimal_literal, double_literal,
+    COMPARISON_CALLS, DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, decimal_literal, double_literal,
     float_literal, numeric_cast, tuple_comparison,
 )
 from .storage import check_ordered_reads, storage_range, olap_filter, olap_json_projection, storage_predicate
@@ -27,7 +27,9 @@ from .udfs import UdfCalls
 
 
 SCOPE = "OPTIMIZER_TRANSFORMATION_PAIR"
-SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | (OPAQUE_INPUT_TYPES - {"Float"}) | {"Bool", "Double"}
+# TzTimestamp is derived from a checked UTC boundary. Float has its own
+# explicitly audited descriptor paths and is opaque in the row model.
+SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool", "Double", "JsonDocument", "DyNumber"}
 # Schema-v1 producer's EOperator IDs. Enum changes need an explicit adapter
 # review; a contradictory display name must not reinterpret another operator.
 NATIVE_KINDS = {

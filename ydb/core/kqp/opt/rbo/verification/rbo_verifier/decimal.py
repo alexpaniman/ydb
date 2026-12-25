@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from . import smt
+from .integer import integer_width
 
 
 MAX_PRECISION = 35
@@ -24,12 +26,7 @@ NAN_KIND = "nan"
 LITERAL_KINDS = frozenset({FINITE, POS_INF, NEG_INF, NAN_KIND})
 _SPECIAL_CODES = {POS_INF: INF, NEG_INF: -INF, NAN_KIND: NAN}
 
-_TYPE = re.compile(
-    r"Decimal\((?P<precision>[1-9]|[12][0-9]|3[0-5]),"
-    r"(?P<scale>0|[1-9]|[12][0-9]|3[0-5])\)"
-)
 _SCALED_INTEGER = re.compile(r"(?:0|-[1-9][0-9]*|[1-9][0-9]*)")
-_INTEGER_TYPE = re.compile(r"(?:Int|Uint)(?P<bits>8|16|32|64)")
 _INTEGER_DECIMAL_DIGITS = {8: 3, 16: 5, 32: 10, 64: 20}
 
 
@@ -104,16 +101,28 @@ class DecimalSumState:
             )
 
 
+# Every valid name is canonical. Materialize the finite grammar once so
+# validation, arithmetic and witness checks share the exact same type.
+TYPES = MappingProxyType({
+    f"Decimal({precision},{scale})": Type(precision, scale)
+    for precision in range(1, MAX_PRECISION + 1)
+    for scale in range(precision + 1)
+})
+
+
 def parse_type(scalar_type: str) -> Type | None:
-    match = _TYPE.fullmatch(scalar_type)
-    if match is None:
-        return None
-    result = Type(int(match["precision"]), int(match["scale"]))
-    return result if result.scale <= result.precision else None
+    return TYPES.get(scalar_type)
 
 
 def is_type(scalar_type: str) -> bool:
-    return parse_type(scalar_type) is not None
+    return scalar_type in TYPES
+
+
+def valid_code(scalar_type: str, value: int) -> bool:
+    """A stored code is finite at this precision or one of the three specials."""
+    dtype = parse_type(scalar_type)
+    return (dtype is not None and type(value) is int
+            and (abs(value) < 10**dtype.precision or value in _SPECIAL_CODES.values()))
 
 
 def sum_type(input_type: str) -> str | None:
@@ -937,8 +946,7 @@ def _normal(value: smt.Term, precision: int) -> smt.Term:
 
 
 def _integer_decimal_digits(scalar_type: str) -> int | None:
-    match = _INTEGER_TYPE.fullmatch(scalar_type)
-    return None if match is None else _INTEGER_DECIMAL_DIGITS[int(match["bits"])]
+    return _INTEGER_DECIMAL_DIGITS.get(integer_width(scalar_type))
 
 
 def _require_integer_decimal_digits(scalar_type: str) -> int:

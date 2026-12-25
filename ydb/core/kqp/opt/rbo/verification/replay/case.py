@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -29,7 +28,7 @@ from ..rbo_verifier.ir import (
     query_parameters,
 )
 from ..rbo_verifier.string_order import MAX_STRING_BYTES
-from ..rbo_verifier.types import family
+from ..rbo_verifier.types import BOOL, MAX_DATE, STRING_TYPES, integer_bounds
 from .model import (
     InconclusiveReplay,
     ReplayCase,
@@ -44,7 +43,6 @@ from .model import (
 
 TRACE_FORMAT = "ydb-rbo-concrete-trace"
 TRACE_VERSION = 1
-INTEGER_TYPE = re.compile(r"(Uint|Int)(8|16|32|64)\Z")
 
 
 def load_json(path: str | Path) -> Any:
@@ -424,7 +422,7 @@ def _validate_rows(
         checked: dict[str, Any] = {}
         for name, column in columns.items():
             checked[name] = _validate_value(row[name], column)
-            if family(column.type) == "string" and row[name] is not None:
+            if column.type in STRING_TYPES and row[name] is not None:
                 synthetic += 1
         rows.append(checked)
 
@@ -443,25 +441,19 @@ def _validate_value(value: Any, column: Column) -> Any:
         if not column.nullable:
             raise ReplayError(f"non-nullable column {column.name!r} has NULL witness value")
         return None
-    scalar_family = family(column.type)
-    if scalar_family == "bool":
+    if column.type == BOOL:
         if type(value) is not bool:
             raise ReplayError(f"column {column.name!r} witness is not Bool")
         return value
-    integer = INTEGER_TYPE.fullmatch(column.type)
-    if integer:
+    if (bounds := integer_bounds(column.type)) is not None:
         if type(value) is not int:
             raise ReplayError(f"column {column.name!r} witness is not an integer")
-        kind, raw_width = integer.groups()
-        width = int(raw_width)
-        minimum = 0 if kind == "Uint" else -(1 << (width - 1))
-        maximum = (1 << width) - 1 if kind == "Uint" else (1 << (width - 1)) - 1
-        if not minimum <= value <= maximum:
+        if not bounds[0] <= value < bounds[1]:
             raise ReplayError(
                 f"column {column.name!r} witness {value} is outside {column.type}"
             )
         return value
-    if column.type in {"String", "Utf8"}:
+    if column.type in STRING_TYPES:
         if not isinstance(value, str):
             raise ReplayError(f"column {column.name!r} witness is not text")
         try:
@@ -472,16 +464,13 @@ def _validate_value(value: Any, column: Column) -> Any:
             raise ReplayError(f"column {column.name!r} witness exceeds the cell-size audit cap")
         return value
     if column.type == "Date":
-        if type(value) is not int or not 0 <= value < 49_673:
+        if type(value) is not int or not 0 <= value < MAX_DATE:
             raise ReplayError(f"column {column.name!r} witness is outside the Date domain")
         return value
-    decimal_type = decimal.parse_type(column.type)
-    if decimal_type is not None:
+    if decimal.is_type(column.type):
         if type(value) is not int:
             raise ReplayError(f"column {column.name!r} Decimal witness is not an atom integer")
-        precision = decimal_type.precision
-        special = value in {-decimal.INF, decimal.INF, decimal.NAN}
-        if not special and abs(value) >= 10**precision:
+        if not decimal.valid_code(column.type, value):
             raise ReplayError(f"column {column.name!r} witness is outside {column.type}")
         return value
     raise ReplayError(f"column {column.name!r} has unsupported replay type {column.type!r}")

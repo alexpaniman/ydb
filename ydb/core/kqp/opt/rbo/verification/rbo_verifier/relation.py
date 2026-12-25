@@ -74,9 +74,9 @@ from .scalar import (
     average_metadata_terms,
     decimal_sum_state_terms,
 )
-from .scalar import Value, date_domain, integer_domain, smt_sort
+from .scalar import Value, default_payload, input_payload
 from .types import (
-    BOOL, DATE_TIME_BOUNDS, DOUBLE, OPAQUE_INPUT_TYPES, STORED_TEXT_BYTES, family,
+    BOOL, DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STORED_TEXT_BYTES, STRING_TYPES, smt_sort,
     integer_bounds, is_decimal_type, is_ordered_type, is_scalar_type,
 )
 from .value_transport import (
@@ -489,22 +489,13 @@ class Database:
                         if column.nullable
                         else smt.FALSE
                     )
-                    value = script.fresh_constant(
-                        f"{table.name}_{slot}_{column.name}_value",
-                        smt_sort(column.type),
-                    )
+                    value = input_payload(script, f"{table.name}_{slot}_{column.name}_value", column.type)
                     width = None
-                    if family(column.type) == "string":
-                        script.register_string_term(value)
+                    if column.type in STRING_TYPES:
                         width = column_text_limit(row_bound, table, column.name)
                         if width is not None:
                             script.restrict_input_text(present, is_null, value, width)
-                    elif column.type == DOUBLE:
-                        script.assert_global(floating.domain(floating.Binary64(value)))
-                    elif column.type in DATE_TIME_BOUNDS:
-                        script.assert_global(date_domain(value, column.type))
-                    elif family(column.type) == "int":
-                        script.assert_global(integer_domain(value, column.type))
+                    elif column.type in INTEGER_TYPES:
                         interval = column_integer_range(row_bound, table, column.name)
                         if interval is not None:
                             low, high = map(smt.int_value, interval)
@@ -512,8 +503,6 @@ class Database:
                                 smt.not_(present), is_null,
                                 smt.and_(smt.not_(smt.lt(value, low)), smt.not_(smt.lt(high, value))),
                             ))
-                    elif decimal.is_type(column.type):
-                        script.assert_global(decimal.domain(value, column.type))
                     values[column.name] = Value(column.type, is_null, value, max_text_bytes=width)
                     cells[column.name] = WitnessCell(column.type, is_null, value)
                 rows.append(
@@ -5054,7 +5043,7 @@ def _ordered_singleton_fallback(column: Column) -> Value:
     return Value(
         column.type,
         smt.TRUE if column.nullable else smt.FALSE,
-        smt.FALSE if smt_sort(column.type) == smt.BOOL else smt.ZERO,
+        default_payload(column.type),
         0 if is_decimal_type(column.type) else None,
     )
 
@@ -5373,7 +5362,7 @@ def _absent_limit_row(relation: Relation) -> Row:
             column.name: Value(
                 column.type,
                 smt.TRUE if column.nullable else smt.FALSE,
-                smt.FALSE if smt_sort(column.type) == smt.BOOL else smt.ZERO,
+                default_payload(column.type),
                 0 if is_decimal_type(column.type) else None,
             )
             for column in relation.columns

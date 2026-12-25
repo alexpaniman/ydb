@@ -1,92 +1,45 @@
 """Tiny independent bag oracle and checks of the public verification paths."""
 
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from itertools import product
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation as rel, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation as rel, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
-
-
-@dataclass(frozen=True)
-class Tiny:
-    operation: str
-    arguments: tuple = ()
-    atom: object = None
-    sort: str = "Bool"
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 
 
 def constant(value):
-    return Tiny("constant", atom=value, sort="Bool" if type(value) is bool else "Int")
-
-
-class TinySmt:
-    TRUE, FALSE = constant(True), constant(False)
-    ONE, ZERO = constant(1), constant(0)
-    BOOL, INT = "Bool", "Int"
-
-    @staticmethod
-    def and_(*args):
-        return Tiny("and", args)
-
-    @staticmethod
-    def not_(arg):
-        return Tiny("not", (arg,))
-
-    @staticmethod
-    def eq(*args):
-        return Tiny("eq", args)
-
-    @staticmethod
-    def ite(*args):
-        return Tiny("ite", args, sort=args[1].sort)
-
-    @staticmethod
-    def add(*args):
-        return Tiny("add", args, sort="Int")
+    return smt.bool_value(value) if type(value) is bool else smt.int_value(value)
 
 
 def evaluate(term, assignment):
-    if term.operation == "constant":
+    """Interpret the emitted terms without Z3 or the verifier's equality helpers."""
+    if term.operation in {"int", "bool"}:
         return term.atom
     if term.operation == "symbol":
         return assignment[term.atom]
     args = [evaluate(arg, assignment) for arg in term.arguments]
     if term.operation == "and":
         return all(args)
+    if term.operation == "or":
+        return any(args)
     if term.operation == "not":
         return not args[0]
-    if term.operation == "eq":
+    if term.operation == "=":
         return args[0] == args[1]
     if term.operation == "ite":
         return args[1] if args[0] else args[2]
-    if term.operation == "add":
+    if term.operation == "+":
         return sum(args)
-    if term.operation == "same_value":
-        return (args[0] and args[2]) or (not args[0] and not args[2] and args[1] == args[3])
     raise AssertionError(term.operation)
 
 
-class TinyScript:
-    def __init__(self):
-        self.declarations = []
-        self.string_universe = ("existing", "representatives")
-
-    def fresh_constant(self, hint, sort):
-        term = Tiny("symbol", atom=hint, sort=sort)
-        self.declarations.append(term)
-        return term
-
-
 def scalar():
-    return SimpleNamespace(
-        script=TinyScript(), binary64=None, uses_abstract_integral_average=False,
-        not_distinct=lambda a, b: Tiny("same_value", (a.is_null, a.value, b.is_null, b.value)),
-    )
+    return Encoder(smt.Script())
 
 
 def family(rows, types=("Int32",), present=None, names=None):
@@ -98,11 +51,11 @@ def family(rows, types=("Int32",), present=None, names=None):
                      if value is None else constant(value))
          for name, typ, value in zip(names, types, row)},
     ) for index, row in enumerate(rows))
-    return rel.RelationFamily((rel.Outcome(TinySmt.TRUE, rel.Relation(columns, modeled), TinySmt.FALSE),))
+    return rel.RelationFamily((rel.Outcome(smt.TRUE, rel.Relation(columns, modeled), smt.FALSE),))
 
 
-def assign_probe(values, types=None):
-    return {
+def assign_probe(encoder, values, types=None):
+    by_hint = {
         f"endpoint_bag_probe:{i}:{part}": value
         for i, item in enumerate(values)
         for part, value in (
@@ -110,27 +63,23 @@ def assign_probe(values, types=None):
             ("value", (False if types and types[i] == "Bool" else 999) if item is None else item),
         )
     }
+    return {d.name: by_hint[d.hint] for d in encoder.script.declarations}
 
 
 class EndpointBagProbeTests(unittest.TestCase):
     def setUp(self):
-        self.smt_patch = patch.object(rel, "smt", TinySmt)
-        self.threshold_patch = patch.object(rel, "_MIN_ENDPOINT_BAG_COMPARISON_PAIRS", 0)
-        self.audit_patch = patch.object(rel, "_comparison_inputs", side_effect=lambda a, b, *args: (a, b, False))
-        self.smt_patch.start()
-        self.threshold_patch.start()
-        self.audit = self.audit_patch.start()
-        self.addCleanup(self.smt_patch.stop)
-        self.addCleanup(self.threshold_patch.stop)
-        self.addCleanup(self.audit_patch.stop)
+        threshold = patch.object(rel, "_MIN_ENDPOINT_BAG_COMPARISON_PAIRS", 0)
+        threshold.start()
+        self.addCleanup(threshold.stop)
 
     def assert_projection(self, left, right, types, probes, left_present=None, right_present=None):
+        enc = scalar()
         result = rel._endpoint_bag_mismatch(
-            family(left, types, left_present), family(right, types, right_present), scalar())
+            family(left, types, left_present), family(right, types, right_present), enc)
         self.assertIsNotNone(result)
         observed = []
         for probe in product(probes, repeat=len(types)):
-            observed.append(evaluate(result.counterexample, assign_probe(probe, types)))
+            observed.append(evaluate(result.counterexample, assign_probe(enc, probe, types)))
         lbag = Counter(row for i, row in enumerate(left) if left_present is None or left_present[i])
         rbag = Counter(row for i, row in enumerate(right) if right_present is None or right_present[i])
         self.assertEqual(any(observed), lbag != rbag, (left, right))
@@ -176,10 +125,11 @@ class EndpointBagProbeTests(unittest.TestCase):
             for left, right in product(bags, repeat=2):
                 self.assert_projection(left, right, (typ,), domain)
         enc = scalar()
-        old_universe = enc.script.string_universe
+        enc.script.seal_string_order()
+        old_universe = enc.script.string_literals
         rel._endpoint_bag_mismatch(family(((0,),), ("String",)), family(((1,),), ("String",)), enc)
-        self.assertIs(enc.script.string_universe, old_universe)
-        self.assertEqual([term.sort for term in enc.script.declarations], ["Bool", "Int"])
+        self.assertEqual(enc.script.string_literals, old_universe)
+        self.assertEqual([d.result for d in enc.script.declarations], ["Bool", "Int"])
 
     def test_zero_column_bags_and_empty_results(self):
         for a, b in product(range(4), repeat=2):
@@ -189,10 +139,10 @@ class EndpointBagProbeTests(unittest.TestCase):
         base = family(((0,),))
         outcome = base.outcomes[0]
         mutations = (
-            replace(outcome, enabled=TinySmt.FALSE),
-            replace(outcome, enabled=Tiny("symbol", atom="enabled")),
-            replace(outcome, error=TinySmt.TRUE),
-            replace(outcome, error=Tiny("symbol", atom="error")),
+            replace(outcome, enabled=smt.FALSE),
+            replace(outcome, enabled=smt.symbol("enabled", smt.BOOL)),
+            replace(outcome, error=smt.TRUE),
+            replace(outcome, error=smt.symbol("error", smt.BOOL)),
             replace(outcome, choices=(object(),)),
             replace(outcome, decisions=(("shared", 1),)),
             replace(outcome, relation=replace(outcome.relation, sequence=True)),
@@ -209,18 +159,20 @@ class EndpointBagProbeTests(unittest.TestCase):
 
     def test_rejects_types_hidden_state_and_abstract_modes(self):
         base = family(((0,),))
-        for typ in ("Double", "Void"):
-            self.assertIsNone(rel._endpoint_bag_mismatch(
-                family(((0,),), (typ,)), family(((0,),), (typ,)), scalar()))
+        for typ, value in (("Double", 0), ("Void", False)):
+            side = family(((value,),), (typ,))
+            self.assertIsNone(rel._endpoint_bag_mismatch(side, side, scalar()))
         self.assertIsNone(rel._endpoint_bag_mismatch(base, family(((0,),), ("Int64",)), scalar()))
         for field in ("average_metadata", "decimal_sum_state", "binary64_state"):
             row = base.outcomes[0].relation.rows[0]
-            value = replace(row.values["c0"], **{field: object()})
+            # Exercise the defensive check on a malformed hand-built relation.
+            value = SimpleNamespace(type="Int32", average_metadata=None, decimal_sum_state=None, binary64_state=None)
+            setattr(value, field, object())
             relation = replace(base.outcomes[0].relation, rows=(replace(row, values={"c0": value}),))
             changed = rel.RelationFamily((replace(base.outcomes[0], relation=relation),))
             self.assertIsNone(rel._endpoint_bag_mismatch(changed, base, scalar()))
         for field in ("binary64", "uses_abstract_integral_average"):
-            enc = scalar()
+            enc = SimpleNamespace(binary64=None, uses_abstract_integral_average=False)
             setattr(enc, field, True)
             self.assertIsNone(rel._endpoint_bag_mismatch(base, base, enc))
 
@@ -239,20 +191,23 @@ class EndpointBagProbeTests(unittest.TestCase):
         self.assertIsNone(rel._endpoint_bag_mismatch(mutated, base, scalar()))
 
     def test_probe_predicate_is_not_a_pointwise_equality_replacement(self):
-        result = rel._endpoint_bag_mismatch(family(((0,),)), family(((1,),)), scalar())
-        self.assertTrue(evaluate(result.counterexample, assign_probe((0,))))
-        self.assertFalse(evaluate(result.counterexample, assign_probe((12345,))))
+        enc = scalar()
+        result = rel._endpoint_bag_mismatch(family(((0,),)), family(((1,),)), enc)
+        self.assertTrue(evaluate(result.counterexample, assign_probe(enc, (0,))))
+        self.assertFalse(evaluate(result.counterexample, assign_probe(enc, (12345,))))
         # The existential closure, not each arbitrary probe valuation, is the
         # mismatch. This distinction requires the standalone-endpoint gate.
 
     def test_one_global_probe_cannot_cross_opponent_choices(self):
         empty = family(())
         variants = (family(((0,),)), family(((1,),)))
-        predicates = [rel._endpoint_bag_mismatch(empty, variant, scalar()).counterexample
-                      for variant in variants]
-        probes = tuple(assign_probe((value,)) for value in (None, 0, 1, 9999))
-        self.assertTrue(all(any(evaluate(term, value) for value in probes) for term in predicates))
-        self.assertFalse(any(all(evaluate(term, value) for term in predicates) for value in probes))
+        answers = []
+        for variant in variants:
+            enc = scalar()
+            predicate = rel._endpoint_bag_mismatch(empty, variant, enc).counterexample
+            answers.append([evaluate(predicate, assign_probe(enc, (v,))) for v in (None, 0, 1, 9999)])
+        self.assertTrue(all(map(any, answers)))
+        self.assertFalse(any(map(all, zip(*answers))))
         # For every opponent choice there is a distinguishing tuple; there is
         # no one tuple distinguishing all choices. Admission must reject both
         # choice-bearing outcomes and enumerated multiple-outcome families.
@@ -268,18 +223,25 @@ class EndpointBagProbeTests(unittest.TestCase):
 
     def test_dependency_audit_precedes_probe_declarations(self):
         enc = scalar()
-        self.audit.side_effect = rel.RelationError("un-carried bounded choice")
-        with self.assertRaisesRegex(rel.RelationError, "un-carried"):
-            rel._endpoint_bag_mismatch(family(((0,),)), family(((1,),)), enc)
-        self.assertFalse(enc.script.declarations)
+        term = enc.script.fresh_constant("hidden", smt.INT)
+        enc.script.register_quantified_choice(term, 2)
+        base = family(((0,),))
+        bad_row = rel.Row(smt.TRUE, {"c0": Value("Int32", smt.FALSE, term)})
+        relation = replace(base.outcomes[0].relation, rows=(bad_row,))
+        bad = rel.RelationFamily((replace(base.outcomes[0], relation=relation),))
+        declarations = enc.script.declarations
+        with self.assertRaisesRegex(rel.RelationError, "without carrying"):
+            rel._endpoint_bag_mismatch(base, bad, enc)
+        self.assertEqual(enc.script.declarations, declarations)
 
     def test_renamed_output_positions_and_single_complete_branch(self):
+        enc = scalar()
         result = rel._endpoint_bag_mismatch(
-            family(((0,),), names=("left",)), family(((1,),), names=("right",)), scalar())
+            family(((0,),), names=("left",)), family(((1,),), names=("right",)), enc)
         self.assertEqual(result.branches, result.preferred_branches)
         self.assertEqual(len(result.branches), 1)
         self.assertIs(result.branches[0].predicate, result.counterexample)
-        self.assertTrue(evaluate(result.counterexample, assign_probe((0,))))
+        self.assertTrue(evaluate(result.counterexample, assign_probe(enc, (0,))))
 
 
 class EndpointProbeHookTests(unittest.TestCase):
