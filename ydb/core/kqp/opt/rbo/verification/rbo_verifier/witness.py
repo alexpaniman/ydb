@@ -6,7 +6,8 @@ from typing import Any, Mapping
 
 from . import smt
 from .errors import SolverError, VerificationError
-from .ir import BINARY64_SEMANTIC_MODE, SnapshotError, binary64_literal_bits
+from .snapshot_reader import binary64_literal_bits
+from .ir import BINARY64_SEMANTIC_MODE, SnapshotError
 from .list_parameters import decode_lists
 from .problem import Problem
 from .relation import WitnessCell, WitnessRow

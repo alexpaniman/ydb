@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable
 from typing import TypeVar
 
 from ..rbo_verifier import decimal, ir
+from ..rbo_verifier.types import TEMPORAL_UNARY
 
 
 T = TypeVar("T")
@@ -269,7 +270,7 @@ def render_expression(expression: ir.Expr) -> str:
         )
     if kind in {
         "cast_decimal", "cast_integral", "widen_integral", "decimal_to_int", "decimal_abs",
-        "cast_double", "sqrt_double", "is_nan_double", *ir.TEMPORAL_UNARY, "utf8_bytes",
+        "cast_double", "sqrt_double", "is_nan_double", *TEMPORAL_UNARY, "utf8_bytes",
     }:
         if len(expression.args) != 1:
             raise InspectionError(f"{kind} expression does not have exactly one argument")

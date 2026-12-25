@@ -23,6 +23,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/endpoint_probe.py
     rbo_verifier/errors.py
     rbo_verifier/evaluation.py
+    rbo_verifier/expression_types.py
     rbo_verifier/floating.py
     rbo_verifier/full_join.py
     rbo_verifier/global_scalar.py
@@ -73,6 +74,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/shared_subtrees.py
     rbo_verifier/smt.py
     rbo_verifier/smt_process.py
+    rbo_verifier/snapshot_reader.py
     rbo_verifier/solver.py
     rbo_verifier/some_reduction.py
     rbo_verifier/stable_pickle.py

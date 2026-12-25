@@ -1,7 +1,8 @@
 """Prove a local constant fold in its original native evaluation context."""
 
 from rbo_verifier import smt
-from rbo_verifier.ir import _infer_expr, _parse_expr
+from rbo_verifier.expression_types import infer_expression
+from rbo_verifier.snapshot_reader import parse_expression
 from rbo_verifier.scalar import Encoder
 
 from .archive import MemberChecks, load_archive, unhex
@@ -53,9 +54,9 @@ def _closed_value(lowerer, root, encoder):
             return None
     lowerer.scalar_budget = 0
     scalar = lowerer.scalar(root, None, {})
-    expr = _parse_expr(scalar.expression, "closed native constant")
+    expr = parse_expression(scalar.expression, "closed native constant")
     double_literal = expr.kind == "literal" and scalar.signature == ("Double", False)
-    inferred = _infer_expr(expr, {}, "closed native constant", binary64_mode=double_literal)
+    inferred = infer_expression(expr, {}, "closed native constant", binary64_mode=double_literal)
     if (inferred.name, inferred.nullable) != scalar.signature:
         return None
     # Literal lowering includes the correctly rounded quotient of two normal

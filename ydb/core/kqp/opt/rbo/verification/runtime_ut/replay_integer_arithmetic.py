@@ -12,7 +12,9 @@ from replay_tpcds_shuffle import KQPRUN
 
 from native_adapter.scalars import DEFAULT_SCALAR_HANDLERS, Scalar
 from rbo_verifier import smt
-from rbo_verifier.ir import Column, _infer_expr, _parse_expr
+from rbo_verifier.expression_types import infer_expression
+from rbo_verifier.snapshot_reader import parse_expression
+from rbo_verifier.ir import Column
 from rbo_verifier.scalar import Encoder, Value
 
 
@@ -76,8 +78,8 @@ def check(rows, result):
     expressions = []
     for i, (op, left, right) in enumerate(EXPRESSIONS):
         args = [Scalar({"kind": "column", "column": k}, FIELDS[k], True) for k in (left, right)]
-        expr = _parse_expr(DEFAULT_SCALAR_HANDLERS[op](op, args).expression, "expr")
-        inferred = _infer_expr(expr, columns, "expr")
+        expr = parse_expression(DEFAULT_SCALAR_HANDLERS[op](op, args).expression, "expr")
+        inferred = infer_expression(expr, columns, "expr")
         output = result["columns"][start + i]
         native = TYPES[output["type"]["optional_type"]["item"]["type_id"]]
         if output["name"] != f"v{i}" or inferred.name != native or not inferred.nullable:

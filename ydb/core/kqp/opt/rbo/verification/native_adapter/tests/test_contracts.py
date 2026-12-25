@@ -113,7 +113,8 @@ def stored_json(path, *, second_path=None, filtered=False, fixture=None):
 class CastTest(unittest.TestCase):
     def test_boolean_conversions(self):
         from rbo_verifier import floating, smt
-        from rbo_verifier.ir import _infer_expr, _parse_expr
+        from rbo_verifier.expression_types import infer_expression
+        from rbo_verifier.snapshot_reader import parse_expression
         from rbo_verifier.scalar import Encoder
 
         script = smt.Script()
@@ -123,8 +124,8 @@ class CastTest(unittest.TestCase):
             source = {"kind": "null", "type": src} if value is None else {
                 "kind": "literal", "type": src, "value": value}
             result = numeric_cast("SafeCast", Scalar(source, src, value is None), (dst, value is None))
-            expr = _parse_expr(result.expression, "cast")
-            inferred = _infer_expr(expr, {}, "cast", binary64_mode=True)
+            expr = parse_expression(result.expression, "cast")
+            inferred = infer_expression(expr, {}, "cast", binary64_mode=True)
             self.assertEqual((inferred.name, inferred.nullable), result.signature)
             return encoder.evaluate(expr, {})
 
@@ -146,7 +147,7 @@ class CastTest(unittest.TestCase):
 
     def test_abstract_cast_respects_overload_and_presence(self):
         from rbo_verifier import smt
-        from rbo_verifier.ir import _parse_expr
+        from rbo_verifier.snapshot_reader import parse_expression
         from rbo_verifier.scalar import Encoder, Value
 
         arg = Scalar({"kind": "column", "column": "x"}, "String", True)
@@ -155,7 +156,7 @@ class CastTest(unittest.TestCase):
         self.assertIsNone(abstract_cast(arg, ("JsonDocument", True)))
         functions = set()
         for dst in ("Decimal(9,1)", "Decimal(9,2)", "Datetime", "Bool", "Float"):
-            expr = _parse_expr(abstract_cast(arg, (dst, True)).expression, "cast")
+            expr = parse_expression(abstract_cast(arg, (dst, True)).expression, "cast")
             functions.add(expr.args[1].fingerprint)
             value = Encoder(smt.Script()).evaluate(expr, {"x": Value("String", smt.TRUE, smt.ZERO)})
             self.assertEqual(value.is_null, smt.TRUE)

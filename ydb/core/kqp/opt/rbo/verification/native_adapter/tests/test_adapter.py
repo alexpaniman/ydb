@@ -210,7 +210,7 @@ class DecimalRangeTest(unittest.TestCase):
     def test_literal_matches_decimal_range_fixture(self):
         from native_adapter.storage import storage_range
         from rbo_verifier import decimal, smt
-        from rbo_verifier.ir import _parse_expr
+        from rbo_verifier.snapshot_reader import parse_expression
         from rbo_verifier.scalar import Encoder, Value
 
         # Row ids and expected sets from kqp_rbo_decimal_ranges_ut.cpp.
@@ -224,7 +224,7 @@ class DecimalRangeTest(unittest.TestCase):
         for storage in (1, 2):
             for op, rhs, expected in examples:
                 with self.subTest(storage=storage, op=op, rhs=rhs):
-                    expr = _parse_expr(storage_range(*self.read(storage, op, rhs)), "predicate")
+                    expr = parse_expression(storage_range(*self.read(storage, op, rhs)), "predicate")
                     encoder = Encoder(smt.Script())
                     selected = []
                     for row_id, code in enumerate(values, 1):
@@ -290,7 +290,7 @@ class LiteralRowRangeTest(unittest.TestCase):
 
     def test_prefix_and_complete_key_membership(self):
         from rbo_verifier import smt
-        from rbo_verifier.ir import _parse_expr
+        from rbo_verifier.snapshot_reader import parse_expression
         from rbo_verifier.scalar import Encoder, Value
 
         rows = [(41, 0), (42, -1), (42, 0), (42, 1), (43, 0)]
@@ -300,7 +300,7 @@ class LiteralRowRangeTest(unittest.TestCase):
             ([42, -1], [42, 1], False, rows[2:3]), ([43], [41], True, []),
         ):
             with self.subTest(lower=lower, upper=upper, inclusive=inclusive):
-                expr = _parse_expr(self.read(lower, upper, inclusive=inclusive), "range")
+                expr = parse_expression(self.read(lower, upper, inclusive=inclusive), "range")
                 encoder = Encoder(smt.Script())
                 selected = []
                 for row in rows:
@@ -1264,7 +1264,9 @@ class AdapterTest(unittest.TestCase):
 
     def test_scalar_extrema_match_native_splits_after_common_type_conversion(self):
         from native_adapter.scalars import Scalar
-        from rbo_verifier.ir import Column, SnapshotError, _infer_expr, _parse_expr
+        from rbo_verifier.expression_types import infer_expression
+        from rbo_verifier.snapshot_reader import parse_expression
+        from rbo_verifier.ir import Column, SnapshotError
 
         def column(name, dtype="Int32", nullable=True):
             return Scalar({"kind": "column", "column": name}, dtype, nullable)
@@ -1278,10 +1280,10 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(expr["right"]["left"], args[2].expression)
             self.assertEqual(expr["right"]["right"], op(name, args[3:]).expression)
             columns = {c: Column(c, "Int32", True) for c in "abcde"}
-            _infer_expr(_parse_expr(expr, name), columns, name)
+            infer_expression(parse_expression(expr, name), columns, name)
             for change in ({"type": "Int64"}, {"nullable": False}):
                 with self.assertRaises(SnapshotError):
-                    _infer_expr(_parse_expr({**expr, **change}, name), columns, name)
+                    infer_expression(parse_expression({**expr, **change}, name), columns, name)
             for invalid in ([], args[:1], [args[0], column("b", "Int64")],
                             [args[0], column("b", nullable=False)], [column("a", "Json")] * 2):
                 with self.assertRaises(AdapterError):
@@ -1289,7 +1291,9 @@ class AdapterTest(unittest.TestCase):
 
     def test_bit_operations_require_registered_unsigned_overloads(self):
         from native_adapter.scalars import Scalar
-        from rbo_verifier.ir import Column, SnapshotError, _infer_expr, _parse_expr
+        from rbo_verifier.expression_types import infer_expression
+        from rbo_verifier.snapshot_reader import parse_expression
+        from rbo_verifier.ir import Column, SnapshotError
         from rbo_verifier.scalar import Encoder, Value
         from rbo_verifier import smt
 
@@ -1306,14 +1310,14 @@ class AdapterTest(unittest.TestCase):
             args = [x] if name == "BitNot" else [x, other]
             lowered = DEFAULT_SCALAR_HANDLERS[name](name, args)
             self.assertEqual(lowered.signature, ("Uint64" if binary_mask else "Uint16", True))
-            expr = _parse_expr(lowered.expression, name)
-            _infer_expr(expr, columns, name)
+            expr = parse_expression(lowered.expression, name)
+            infer_expression(expr, columns, name)
             for missing in (smt.FALSE, smt.TRUE):
                 row = {key: Value(c.type, missing if key == "x" else smt.FALSE, smt.ONE) for key, c in columns.items()}
                 self.assertEqual(Encoder(smt.Script()).evaluate(expr, row).is_null, missing)
             for change in ({"type": "Uint8"}, {"nullable": False}):
                 with self.assertRaises(SnapshotError):
-                    _infer_expr(_parse_expr({**lowered.expression, **change}, name), columns, name)
+                    infer_expression(parse_expression({**lowered.expression, **change}, name), columns, name)
             with self.assertRaises(AdapterError):
                 DEFAULT_SCALAR_HANDLERS[name](name, [operand("x", "Int16", True), *args[1:]])
             if name.startswith(("Shift", "Rot")):
@@ -1324,7 +1328,9 @@ class AdapterTest(unittest.TestCase):
     def test_signed_shift_input_conversion_differs_from_checked_cast(self):
         from native_adapter.scalars import Scalar, numeric_cast
         from rbo_verifier import smt
-        from rbo_verifier.ir import Column, _infer_expr, _parse_expr
+        from rbo_verifier.expression_types import infer_expression
+        from rbo_verifier.snapshot_reader import parse_expression
+        from rbo_verifier.ir import Column
         from rbo_verifier.scalar import Encoder, Value
 
         for width in (8, 16, 32, 64):
@@ -1332,8 +1338,8 @@ class AdapterTest(unittest.TestCase):
             row = {"x": Value(src.type, smt.FALSE, smt.int_value(-1))}
             for call in ("Convert", "SafeCast"):
                 value = numeric_cast(call, src, (f"Uint{width}", True))
-                expr = _parse_expr(value.expression, call)
-                _infer_expr(expr, {"x": Column("x", *src.signature)}, call)
+                expr = parse_expression(value.expression, call)
+                infer_expression(expr, {"x": Column("x", *src.signature)}, call)
                 payload = Encoder(smt.Script()).evaluate(expr, row)
                 self.assertEqual(payload.is_null, smt.bool_value(call == "SafeCast"))
                 if call == "Convert":
@@ -1341,7 +1347,9 @@ class AdapterTest(unittest.TestCase):
 
     def test_integer_text_cast_signatures_are_checked_again_in_the_ir(self):
         from native_adapter.scalars import Scalar, numeric_cast
-        from rbo_verifier.ir import Column, SnapshotError, _infer_expr, _parse_expr
+        from rbo_verifier.expression_types import infer_expression
+        from rbo_verifier.snapshot_reader import parse_expression
+        from rbo_verifier.ir import Column, SnapshotError
 
         for nullable in (False, True):
             for kind in ("String", "Utf8"):
@@ -1350,12 +1358,12 @@ class AdapterTest(unittest.TestCase):
                     columns = {"x": Column("x", src, nullable)}
                     optional = nullable or src == kind
                     result = numeric_cast("SafeCast", arg, (dst, optional))
-                    expr = _parse_expr(result.expression, "cast")
-                    inferred = _infer_expr(expr, columns, "cast")
+                    expr = parse_expression(result.expression, "cast")
+                    inferred = infer_expression(expr, columns, "cast")
                     self.assertEqual((inferred.name, inferred.nullable), (dst, optional))
                     for changes in ({"type": "Double"}, {"nullable": not optional}, {"args": []}):
                         with self.assertRaises(SnapshotError):
-                            _infer_expr(_parse_expr({**result.expression, **changes}, "cast"), columns, "cast")
+                            infer_expression(parse_expression({**result.expression, **changes}, "cast"), columns, "cast")
                     with self.assertRaises(AdapterError):
                         numeric_cast("SafeCast", arg, (dst, not optional))
                     with self.assertRaises(AdapterError):
@@ -1366,7 +1374,9 @@ class AdapterTest(unittest.TestCase):
     def test_native_sign_operations_preserve_width_and_decimal_special_values(self):
         from native_adapter.scalars import Scalar
         from rbo_verifier import decimal, smt
-        from rbo_verifier.ir import Column, _infer_expr, _parse_expr
+        from rbo_verifier.expression_types import infer_expression
+        from rbo_verifier.snapshot_reader import parse_expression
+        from rbo_verifier.ir import Column
         from rbo_verifier.scalar import Encoder, Value
 
         kind = "Decimal(12,2)"
@@ -1380,8 +1390,8 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(DEFAULT_SCALAR_HANDLERS["Plus"]("Plus", [src]), src)
             minus = DEFAULT_SCALAR_HANDLERS["Minus"]("Minus", [src])
             self.assertEqual(minus.signature, src.signature)
-            expr = _parse_expr(minus.expression, "minus")
-            _infer_expr(expr, {"x": Column("x", dtype, True)}, "minus")
+            expr = parse_expression(minus.expression, "minus")
+            infer_expression(expr, {"x": Column("x", dtype, True)}, "minus")
             for missing in (smt.FALSE, smt.TRUE):
                 row = {"x": Value(dtype, missing, smt.int_value(operand))}
                 value = Encoder(smt.Script()).evaluate(expr, row)
@@ -1392,7 +1402,7 @@ class AdapterTest(unittest.TestCase):
     def test_nullable_xor_truth_table(self):
         from native_adapter.scalars import Scalar
         from rbo_verifier import smt
-        from rbo_verifier.ir import _parse_expr
+        from rbo_verifier.snapshot_reader import parse_expression
         from rbo_verifier.scalar import Encoder, Value
 
         for left in (None, False, True):
@@ -1402,14 +1412,16 @@ class AdapterTest(unittest.TestCase):
                 xor = DEFAULT_SCALAR_HANDLERS["Xor"]("Xor", args)
                 self.assertEqual(xor.signature, ("Bool", None in inputs.values()))
                 row = {key: Value("Bool", smt.bool_value(v is None), smt.bool_value(bool(v))) for key, v in inputs.items()}
-                value = Encoder(smt.Script()).evaluate(_parse_expr(xor.expression, "xor"), row)
+                value = Encoder(smt.Script()).evaluate(parse_expression(xor.expression, "xor"), row)
                 self.assertEqual(value.is_null, smt.bool_value(xor.nullable))
                 if not xor.nullable:
                     self.assertEqual(value.value, smt.bool_value(left != right))
 
     def test_registered_integer_arithmetic_slots_and_wrap(self):
         from rbo_verifier import smt
-        from rbo_verifier.ir import Column, _infer_expr, _parse_expr
+        from rbo_verifier.expression_types import infer_expression
+        from rbo_verifier.snapshot_reader import parse_expression
+        from rbo_verifier.ir import Column
         from rbo_verifier.scalar import Encoder, Value
         from native_adapter.scalars import Scalar
 
@@ -1423,7 +1435,7 @@ class AdapterTest(unittest.TestCase):
                 for op in ("+", "-", "*", "/", "%"):
                     value = DEFAULT_SCALAR_HANDLERS[op](op, args)
                     self.assertEqual(value.signature, (result, True), (op, left, right))
-                    _infer_expr(_parse_expr(value.expression, "expr"), columns, "expr")
+                    infer_expression(parse_expression(value.expression, "expr"), columns, "expr")
 
         for left, x, right, y, op, expected in (
             ("Uint8", 249, "Int8", 3, "%", -1),
@@ -1435,7 +1447,7 @@ class AdapterTest(unittest.TestCase):
             ("Uint64", 2**64 - 1, "Int64", -3, "*", 3),
         ):
             args = [Scalar({"kind": "column", "column": k}, t, False) for k, t in (("x", left), ("y", right))]
-            expr = _parse_expr(DEFAULT_SCALAR_HANDLERS[op](op, args).expression, "expr")
+            expr = parse_expression(DEFAULT_SCALAR_HANDLERS[op](op, args).expression, "expr")
             value = Encoder(smt.Script()).evaluate(expr, {
                 "x": Value(left, smt.FALSE, smt.int_value(x)), "y": Value(right, smt.FALSE, smt.int_value(y))})
             self.assertEqual(value.is_null, smt.bool_value(expected is None))

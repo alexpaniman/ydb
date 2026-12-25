@@ -3,8 +3,9 @@
 import re
 
 from rbo_verifier import regexp
+from rbo_verifier.snapshot_reader import parse_expression
 from rbo_verifier.ir import (
-    NATIVE_UDF_FINGERPRINT_PREFIX, Project, Sort, _parse_expr, _total_probe_expression,
+    NATIVE_UDF_FINGERPRINT_PREFIX, Project, Sort, _total_probe_expression,
     expression_columns, plan_node_inputs,
 )
 from rbo_verifier.types import INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type, temporal_peers
@@ -142,7 +143,7 @@ def _range_guard(reader, root):
     """A range is computed even on an empty scan. Only move a total test to rows."""
     guard = reader.scalar(root, None, {})
     require(guard.signature == ("Bool", False), "conditional range requires a non-nullable Bool")
-    test = _parse_expr(guard.expression, "column range condition")
+    test = parse_expression(guard.expression, "column range condition")
     require(not expression_columns(test) and _total_probe_expression(test),
             "conditional range needs a total row-independent condition")
     return guard.expression

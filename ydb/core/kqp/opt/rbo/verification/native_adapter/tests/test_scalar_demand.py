@@ -707,7 +707,7 @@ class GlobalScalarTests(unittest.TestCase):
         self.assertIsNone(read_conditions(Expr("or", (test, unrelated)), field, fields))
 
     def test_optional_choices_cannot_leak_bound_values_or_skip_presence(self):
-        from rbo_verifier.ir import _infer_expr
+        from rbo_verifier.expression_types import infer_expression
         from rbo_verifier.logical_scalar import read_conditions
 
         fields = {"p": Column("p", "Int64", False), "q": Column("q", "Int64", True)}
@@ -719,7 +719,7 @@ class GlobalScalarTests(unittest.TestCase):
         other = Expr("rem", (col("p"), col("q")), result_type="Int64", nullable=True)
 
         def needs(predicate):
-            _infer_expr(predicate, {**fields, "s": Column("s", "Int64", True)}, "predicate")
+            infer_expression(predicate, {**fields, "s": Column("s", "Int64", True)}, "predicate")
             return read_conditions(predicate, Column("s", "Int64", True), fields)
 
         self.assertEqual(needs(Expr("eq", (other, fallback))), (

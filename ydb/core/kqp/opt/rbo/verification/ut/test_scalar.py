@@ -6,12 +6,12 @@ from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, floating, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import scalar as scalar_module
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.expression_types import infer_expression
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     OPAQUE_DOUBLE_FINGERPRINT_PREFIX,
     Column,
     Expr,
     SnapshotError,
-    _infer_expr,
     parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database
@@ -1585,7 +1585,7 @@ class DateScalarTest(unittest.TestCase):
                 for kind, number in expected.items():
                     target = "Uint16" if kind in {"utc_year", "utc_ordinal"} else "Uint8"
                     expr = Expr(kind, (_literal("Date", days),), result_type=target, nullable=False)
-                    _infer_expr(expr, {}, "field")
+                    infer_expression(expr, {}, "field")
                     self.assertEqual(_ground(encoder.evaluate(expr, {}).value), number, (kind, day))
 
     def test_unit_conversion_checks_and_signed_truncation(self):
@@ -1621,7 +1621,7 @@ class DateScalarTest(unittest.TestCase):
             for empty in (False, True):
                 arg = Expr("null", result_type=source, nullable=True) if empty else _literal(source, data)
                 expr = Expr(kind, (arg,), result_type=target, nullable=optional or empty)
-                _infer_expr(expr, {}, "conversion")
+                infer_expression(expr, {}, "conversion")
                 result = Encoder(smt.Script()).evaluate(expr, {})
                 self.assertEqual(_ground(result.is_null), empty or expected is None, (expr, data))
                 if not empty and expected is not None:
@@ -1639,7 +1639,7 @@ class DateScalarTest(unittest.TestCase):
         ):
             expr = Expr(kind, (_literal(source, 0),), result_type=target, nullable=False)
             with self.subTest(expr=expr), self.assertRaises(SnapshotError):
-                _infer_expr(expr, {}, "invalid")
+                infer_expression(expr, {}, "invalid")
 
     def test_utc_periods_and_epoch_underflow(self):
         epoch = date(1970, 1, 1)
@@ -1654,7 +1654,7 @@ class DateScalarTest(unittest.TestCase):
             ):
                 expr = Expr("utc_start_" + unit, (_literal("Timestamp", stamp),),
                             result_type="TzTimestamp", nullable=True)
-                _infer_expr(expr, {}, "start")
+                infer_expression(expr, {}, "start")
                 result = Encoder(smt.Script()).evaluate(expr, {})
                 self.assertEqual(_ground(result.is_null), boundary < epoch)
                 if boundary >= epoch:
@@ -1662,7 +1662,7 @@ class DateScalarTest(unittest.TestCase):
         for expr in (_literal("TzTimestamp", 0), Expr("parameter", parameter="x", result_type="TzTimestamp", nullable=True),
                      Expr("utc_start_day", (_literal("Date", 0),), result_type="Timestamp", nullable=True)):
             with self.assertRaises(SnapshotError):
-                _infer_expr(expr, {}, "invalid")
+                infer_expression(expr, {}, "invalid")
 
     def test_canonical_utc_string_literals(self):
         for source, value, expected in (
@@ -1674,7 +1674,7 @@ class DateScalarTest(unittest.TestCase):
             encoder = Encoder(smt.Script())
             expr = Expr("text_call", (_literal(source, value),), fingerprint="Format" + source,
                         result_type="String", nullable=False)
-            _infer_expr(expr, {}, "format")
+            infer_expression(expr, {}, "format")
             self.assertEqual(encoder.evaluate(expr, {}).value, encoder.script.string_atom(expected))
 
     def test_if_present_date_payload_or_zero_is_exact_and_non_null(self):
@@ -1762,10 +1762,10 @@ class StringScalarTest(unittest.TestCase):
         upper = Expr("text_call", (Expr("column", column="s"),), result_type="Utf8", nullable=True,
                      fingerprint="Unicode.ToUpper")
         nullable = Column("s", "Utf8", True)
-        self.assertEqual(_infer_expr(upper, {"s": nullable}, "upper"), nullable.value_type)
+        self.assertEqual(infer_expression(upper, {"s": nullable}, "upper"), nullable.value_type)
         for column in (Column("s", "String", True), Column("s", "Utf8", False)):
             with self.assertRaises(SnapshotError):
-                _infer_expr(upper, {"s": column}, "upper")
+                infer_expression(upper, {"s": column}, "upper")
         self.assertEqual(encoder.evaluate(upper, {"s": encoder.null("Utf8")}).is_null, smt.TRUE)
         missing = smt.symbol("absent", smt.BOOL)
         value = Value("Utf8", missing, script.string_atom("abc"), max_text_bytes=2**31 - 1)
@@ -2024,8 +2024,8 @@ class ScalarExtremaTest(unittest.TestCase):
                 return Expr(kind, args, result_type="Double", nullable=False)
             expr = operation(-math.inf, 3.0)
             with self.assertRaises(SnapshotError):
-                _infer_expr(expr, {}, "extrema")
-            _infer_expr(expr, {}, "extrema", binary64_mode=True)
+                infer_expression(expr, {}, "extrema")
+            infer_expression(expr, {}, "extrema", binary64_mode=True)
             self.assertEqual(encoder.evaluate(expr, {}).value, floating.exact_bits(expected))
             self.assertEqual(encoder.evaluate(operation(-0., -0.), {}).value, floating.exact_bits(-0.))
             self.assertFalse(encoder.binary64.primitives)
@@ -2072,13 +2072,13 @@ class Binary64ScalarTest(unittest.TestCase):
         rounding = Expr("round_double", (x, p), result_type="Double", nullable=False)
         for expr in (cast, rounding):
             with self.assertRaises(SnapshotError):
-                _infer_expr(expr, columns, "op")
-            self.assertEqual(_infer_expr(expr, columns, "op", binary64_mode=True).name, expr.result_type)
+                infer_expression(expr, columns, "op")
+            self.assertEqual(infer_expression(expr, columns, "op", binary64_mode=True).name, expr.result_type)
         for malformed in (Expr("double_to_int", (x,), result_type="Uint64", nullable=False),
                           Expr("double_to_int", (p,), result_type="Int64", nullable=True),
                           Expr("round_double", (x, x), result_type="Double", nullable=False)):
             with self.assertRaises(SnapshotError):
-                _infer_expr(malformed, columns, "op", binary64_mode=True)
+                infer_expression(malformed, columns, "op", binary64_mode=True)
         row = {"x": Value("Double", smt.FALSE, floating.ONE.bits)}
         absent = self.encoder.evaluate(rounding, {**row, "p": Value("Int32", smt.TRUE, smt.ONE)})
         zero = self.encoder.evaluate(rounding, {**row, "p": Value("Int32", smt.FALSE, smt.ZERO)})
@@ -2097,7 +2097,7 @@ class Binary64ScalarTest(unittest.TestCase):
             columns = {key: Column(key, "Double", True) for key in row}
             for safe, expected in ((False, ordinary), (True, grouped)):
                 expr = Expr("eq", args=tuple(Expr("column", column=c) for c in row), null_safe=safe)
-                self.assertEqual(_infer_expr(expr, columns, "eq", binary64_mode=True).nullable, not safe)
+                self.assertEqual(infer_expression(expr, columns, "eq", binary64_mode=True).nullable, not safe)
                 value = self.encoder.evaluate(expr, row)
                 self.assertEqual(value.is_null, smt.bool_value(expected is None))
                 if expected is not None:
@@ -2109,7 +2109,7 @@ class Binary64ScalarTest(unittest.TestCase):
         def membership(item):
             return Expr("in", args=(Expr("column", column="x"), item))
         expr = membership(_literal("Double", 0))
-        self.assertTrue(_infer_expr(expr, columns, "in", binary64_mode=True).nullable)
+        self.assertTrue(infer_expression(expr, columns, "in", binary64_mode=True).nullable)
         for payload, expected in ((1 << 63, True), (0x7FF8000000000000, False), (None, None)):
             row = {"x": Value("Double", smt.bool_value(payload is None), smt.int_value(payload or 0))}
             value = self.encoder.evaluate(expr, row)
@@ -2119,7 +2119,7 @@ class Binary64ScalarTest(unittest.TestCase):
         for item in (Expr("column", column="y"), _literal("Double", 0xFFF0000000000000),
                      _literal("Double", 0x7FF8000000000000)):
             with self.assertRaisesRegex(SnapshotError, "finite Double literals"):
-                _infer_expr(membership(item), columns, "in", binary64_mode=True)
+                infer_expression(membership(item), columns, "in", binary64_mode=True)
 
     def test_double_unary_requires_explicit_mode_and_preserves_nulls(self):
         columns = {"x": Column("x", "Double", True)}
@@ -2130,9 +2130,9 @@ class Binary64ScalarTest(unittest.TestCase):
                 expr = Expr(name + "_double", args=(arg,), result_type=result, nullable=nullable)
                 if not (nullable and mode):
                     with self.assertRaises(SnapshotError):
-                        _infer_expr(expr, columns, name, binary64_mode=mode)
+                        infer_expression(expr, columns, name, binary64_mode=mode)
                     continue
-                _infer_expr(expr, columns, name, binary64_mode=True)
+                infer_expression(expr, columns, name, binary64_mode=True)
                 value = self.encoder.evaluate(expr, {"x": Value("Double", smt.TRUE, smt.ZERO)})
                 self.assertEqual((value.type, value.is_null), (result, smt.TRUE))
         self.assertEqual(set(dict(self.encoder.binary64.primitives)), {"floor", "ceil", "trunc", "sqrt"})

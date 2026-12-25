@@ -10,7 +10,8 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, SnapshotError, ValueType, _infer_expr, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.expression_types import infer_expression
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, SnapshotError, ValueType, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, date_domain
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_logical_kernel_problem_for_tests, solve
 
@@ -65,7 +66,7 @@ class TemporalTest(unittest.TestCase):
                 self.check_value(expr, expected)
 
     def check_value(self, expr, expected):
-        self.assertEqual(_infer_expr(expr, {}, "time"), ValueType(expr.result_type, expr.nullable))
+        self.assertEqual(infer_expression(expr, {}, "time"), ValueType(expr.result_type, expr.nullable))
         value = Encoder(smt.Script()).evaluate(expr, {})
         self.assertEqual(value.type, expr.result_type)
         self.assertEqual(value.is_null, smt.bool_value(expected is None))

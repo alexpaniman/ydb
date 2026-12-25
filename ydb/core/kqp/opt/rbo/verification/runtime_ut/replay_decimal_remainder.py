@@ -10,7 +10,9 @@ from replay_scalar_demand import config
 
 from native_adapter.scalars import DEFAULT_SCALAR_HANDLERS, Scalar
 from rbo_verifier import smt
-from rbo_verifier.ir import Column, _infer_expr, _parse_expr
+from rbo_verifier.expression_types import infer_expression
+from rbo_verifier.snapshot_reader import parse_expression
+from rbo_verifier.ir import Column
 from rbo_verifier.scalar import Encoder, Value
 
 
@@ -66,8 +68,8 @@ def check(rows, result):
         right = (fields[divisor] if isinstance(divisor, str) else
                  Scalar({"kind": "literal", "type": "Int32", "value": divisor}, "Int32", False))
         scalar = DEFAULT_SCALAR_HANDLERS["DecimalMod"]("DecimalMod", [fields["x"], right])
-        expr = _parse_expr(scalar.expression, "expr")
-        inferred = _infer_expr(expr, schema, "expr")
+        expr = parse_expression(scalar.expression, "expr")
+        inferred = infer_expression(expr, schema, "expr")
         output = result["columns"][start + i]
         native = output["type"]["optional_type"]["item"]["decimal_type"]
         if native != {"precision": 7, "scale": 2} or inferred.name != TYPE or not inferred.nullable:
