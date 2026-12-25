@@ -853,6 +853,34 @@ def passive_double_snapshot():
 
 
 class SnapshotTest(unittest.TestCase):
+    def test_in_memory_tables_cannot_supply_unchecked_domain_facts(self):
+        source = parse_snapshot(minimal_snapshot())
+        table, = source.tables
+        key, flag = table.columns
+        for change in ({"type": "Uint7"}, {"type": "Decimal(2,3)"}, {"nullable": 1},
+                       {"type": "Void"}, {"integral_avg_rank": True}, {"name": ""}):
+            malformed = replace(table, columns=(replace(key, **change), flag))
+            with self.subTest(change=change), self.assertRaises(SnapshotError):
+                validate_snapshot(replace(source, tables=(malformed,)))
+
+    def test_in_memory_literals_and_bounds_obey_the_wire_contract(self):
+        source = parse_snapshot(minimal_snapshot())
+        scan, keep = source.plan.nodes
+        count = Expr("literal", result_type="Uint64", nullable=False, value=2)
+        for changed in ({"value": True}, {"value": -1}, {"value": 2**64}, {"nullable": 0},
+                        {"result_type": "Int64"}, {"kind": "column"}, {"args": (count,)}):
+            limited = replace(scan, pushed_limit=replace(count, **changed))
+            with self.subTest(changed=changed), self.assertRaises(SnapshotError):
+                validate_snapshot(replace(source, plan=replace(source.plan, nodes=(limited, keep))))
+        for bad in (Expr("literal", result_type="Bool", nullable=False, value=1),
+                    Expr("null", result_type="Bool", nullable=False),
+                    Expr("opaque", result_type="Bool", nullable=True, fingerprint=""),
+                    Expr("gt", (count, count), null_safe=True),
+                    Expr("eq", (count, replace(count, value=-1)))):
+            with self.subTest(bad=bad), self.assertRaises(SnapshotError):
+                nodes = (scan, replace(keep, predicate=bad))
+                validate_snapshot(replace(source, plan=replace(source.plan, nodes=nodes)))
+
     def test_binary64_mode_is_explicit_and_scalar_types_remain_strict(self):
         value = minimal_snapshot()
         value["semantic_mode"] = BINARY64_SEMANTIC_MODE

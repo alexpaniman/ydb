@@ -15,6 +15,7 @@ from typing import Any, Iterator, Mapping, Sequence, TypeAlias
 
 from . import decimal, regexp
 from .floating import SEMANTIC_MODE as BINARY64_SEMANTIC_MODE
+from .list_parameters import LIST_TYPES
 from .types import (
     ASCII_CASE,
     ASCII_PREDICATES,
@@ -55,6 +56,8 @@ from .types import (
     is_scalar_type,
     ordering_comparison_compatible,
     partition_reduction_type,
+    scalar_kind,
+    supports_parameter,
     supports_scalar_extrema,
     static_in_comparison_compatible,
     sum_result_type,
@@ -880,13 +883,31 @@ def _literal(value: Any, scalar_type: str, path: str) -> bool | int | str | deci
         return binary64_literal_bits(value, path)
     if decimal.is_type(scalar_type):
         return _decimal_literal(value, scalar_type, path)
+    _validate_literal(value, scalar_type, path)
+    return value
+
+
+def _validate_literal(value: Any, scalar_type: str, path: str) -> None:
+    """Check decoded values too. Dataclass constructors can bypass the JSON reader."""
+    if scalar_type == DOUBLE:
+        if type(value) is not int or not 0 <= value < 1 << 64:
+            _fail(path, "Double literal requires an unsigned 64-bit payload")
+        return
+    if decimal.is_type(scalar_type):
+        if not isinstance(value, decimal.Literal):
+            _fail(path, f"expected a decoded {scalar_type} literal")
+        try:
+            decimal.literal_code(value, scalar_type)
+        except ValueError as error:
+            _fail(path, str(error))
+        return
     if scalar_type in INTEGER_TYPES:
         if not isinstance(value, int) or isinstance(value, bool):
             _fail(path, f"value does not have type {scalar_type!r}")
         bounds = integer_bounds(scalar_type)
         assert bounds is not None
         if bounds[0] <= value < bounds[1]:
-            return value
+            return
         _fail(
             path,
             f"{scalar_type} literal is outside "
@@ -909,7 +930,6 @@ def _literal(value: Any, scalar_type: str, path: str) -> bool | int | str | deci
             value.encode("utf-8", errors="strict")
         except UnicodeEncodeError:
             _fail(path, f"{scalar_type} literal is not valid Unicode")
-    return value
 
 
 def _decimal_literal(value: Any, scalar_type: str, path: str) -> decimal.Literal:
@@ -967,8 +987,8 @@ def _parse_expr(
         if len(name) < 2 or not name.startswith("$"):
             _fail(f"{path}.name", "only external SQL parameter names beginning with '$' are modeled")
         result_type = _scalar_type(obj["type"], f"{path}.type")
-        if result_type == DOUBLE:
-            _fail(f"{path}.type", "Double query parameters require a separate input-domain audit")
+        if not supports_parameter(result_type):
+            _fail(f"{path}.type", f"{result_type} query parameters require a separate input-domain audit")
         return Expr(
             kind=kind, parameter=name, result_type=result_type,
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
@@ -980,7 +1000,7 @@ def _parse_expr(
         if len(name) < 2 or not name.startswith("$"):
             _fail(f"{path}.name", "only external SQL parameter names beginning with '$' are modeled")
         parameter_type = _string(obj["parameter_type"], f"{path}.parameter_type")
-        if parameter_type not in {"List<String>", "List<Optional<String>>"}:
+        if parameter_type not in LIST_TYPES:
             _fail(f"{path}.parameter_type", "IN parameter requires List<String> or List<Optional<String>>")
         if obj["type"] != BOOL:
             _fail(f"{path}.type", "IN parameter result must be Bool")
@@ -1394,16 +1414,11 @@ def _parse_expr(
     _fail(f"{path}.kind", f"unsupported expression kind {kind!r}")
 
 
-def _parse_uint64_literal(value: Any, path: str) -> Expr:
-    """Decode the deliberately narrow v1 limit-count expression subset."""
-
-    expression = _parse_expr(value, path)
-    if expression.kind != "literal" or expression.result_type != "Uint64":
+def _validate_limit_literal(expression: Expr, path: str) -> None:
+    if (expression.kind != "literal" or expression.result_type != "Uint64"
+            or expression.nullable is not False or expression.args):
         _fail(path, "expected a non-null Uint64 literal")
-    assert type(expression.value) is int
-    if not 0 <= expression.value < 1 << 64:
-        _fail(path, "Uint64 literal is outside [0, 2^64 - 1]")
-    return expression
+    _validate_literal(expression.value, "Uint64", path)
 
 
 def _parse_sort_order(value: Any, path: str) -> tuple[SortOrder, ...]:
@@ -1544,7 +1559,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             pushed_limit=(
                 None
                 if obj.get("pushed_limit") is None
-                else _parse_uint64_literal(obj["pushed_limit"], f"{path}.pushed_limit")
+                else _parse_expr(obj["pushed_limit"], f"{path}.pushed_limit")
             ),
         )
 
@@ -1651,16 +1666,14 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             {"ensure_at_most_one"},
         )
         phase = _string(obj["phase"], f"{path}.phase")
-        if phase not in OPERATOR_PHASES:
-            _fail(f"{path}.phase", f"unsupported limit phase {phase!r}")
         return Limit(
             id=node_id,
             input=_string(obj["input"], f"{path}.input"),
-            count=_parse_uint64_literal(obj["count"], f"{path}.count"),
+            count=_parse_expr(obj["count"], f"{path}.count"),
             offset=(
                 None
                 if obj["offset"] is None
-                else _parse_uint64_literal(obj["offset"], f"{path}.offset")
+                else _parse_expr(obj["offset"], f"{path}.offset")
             ),
             phase=phase,
             ensure_at_most_one=_bool(
@@ -1672,8 +1685,6 @@ def _parse_node(value: Any, path: str) -> PlanNode:
     if operation == "sort":
         _keys(obj, {"id", "op", "input", "order", "limit", "phase"}, path)
         phase = _string(obj["phase"], f"{path}.phase")
-        if phase not in OPERATOR_PHASES:
-            _fail(f"{path}.phase", f"unsupported sort phase {phase!r}")
         return Sort(
             id=node_id,
             input=_string(obj["input"], f"{path}.input"),
@@ -1681,7 +1692,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             limit=(
                 None
                 if obj["limit"] is None
-                else _parse_uint64_literal(obj["limit"], f"{path}.limit")
+                else _parse_expr(obj["limit"], f"{path}.limit")
             ),
             phase=phase,
         )
@@ -1732,8 +1743,6 @@ def _parse_node(value: Any, path: str) -> PlanNode:
                 )
             )
         phase = _string(obj["phase"], f"{path}.phase")
-        if phase not in OPERATOR_PHASES:
-            _fail(f"{path}.phase", f"unsupported aggregate phase {phase!r}")
         return Aggregate(
             id=node_id,
             input=_string(obj["input"], f"{path}.input"),
@@ -1751,8 +1760,6 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             {"keys"},
         )
         kind = _string(obj["kind"], f"{path}.kind")
-        if kind not in JOIN_KINDS:
-            _fail(f"{path}.kind", f"unsupported join kind {kind!r}")
         keys: list[JoinKey] = []
         budget = _ExprBudget()
         for index, raw_key in enumerate(
@@ -1811,8 +1818,6 @@ def _parse_node(value: Any, path: str) -> PlanNode:
                     ),
                 )
             )
-        if len(inputs) < 2:
-            _fail(f"{path}.inputs", "requires at least two inputs")
         output = tuple(
             _string(column, f"{path}.output[{index}]")
             for index, column in enumerate(_array(obj["output"], f"{path}.output"))
@@ -2311,10 +2316,21 @@ def _infer_expr(
         return expected
 
     if expr.kind in {"literal", "null", "opaque", "parameter"}:
-        assert expr.result_type is not None and expr.nullable is not None
+        if not isinstance(expr.result_type, str) or not is_scalar_type(expr.result_type) or type(expr.nullable) is not bool:
+            _fail(path, f"{expr.kind} requires a scalar type and exact nullability")
         if expr.result_type == TZ_TIMESTAMP and expr.kind != "null":
             _fail(path, "TzTimestamp requires a checked UTC period boundary")
-        if expr.kind == "opaque":
+        if expr.kind != "opaque" and expr.args:
+            _fail(path, f"{expr.kind} cannot have arguments")
+        if expr.kind == "literal":
+            # A typed rewrite may retain the optional slot when it folds
+            # a computation to a present value. Its payload must still fit.
+            _validate_literal(expr.value, expr.result_type, path)
+        elif expr.kind == "null":
+            if not expr.nullable or expr.value is not None:
+                _fail(path, "null must be nullable with no payload")
+        elif expr.kind == "opaque":
+            _string(expr.fingerprint, f"{path}.fingerprint")
             for index, arg in enumerate(expr.args):
                 infer(arg, columns, f"{path}.args[{index}]", bindings)
         return ValueType(expr.result_type, expr.nullable)
@@ -2533,8 +2549,7 @@ def _infer_expr(
         return ValueType(BOOL, False)
 
     if expr.kind == "in_parameter":
-        if (len(expr.args) != 1 or expr.parameter_type not in
-                {"List<String>", "List<Optional<String>>"} or type(expr.ansi) is not bool):
+        if len(expr.args) != 1 or expr.parameter_type not in LIST_TYPES or type(expr.ansi) is not bool:
             _fail(path, "malformed IN parameter expression")
         lookup = infer(expr.args[0], columns, f"{path}.lookup", bindings)
         if lookup.name != "String":
@@ -2572,6 +2587,8 @@ def _infer_expr(
         return ValueType(BOOL, lookup.nullable)
 
     if expr.kind in {"eq", "lt", "lte", "gt", "gte"}:
+        if type(expr.null_safe) is not bool or expr.null_safe and expr.kind != "eq":
+            _fail(path, "only equality may request null-safe comparison")
         left = infer(expr.args[0], columns, f"{path}.left", bindings)
         right = infer(expr.args[1], columns, f"{path}.right", bindings)
         if DOUBLE in {left.name, right.name}:
@@ -2835,7 +2852,7 @@ def _infer_expr(
             )
         return result
 
-    raise AssertionError(f"parser admitted unknown expression kind {expr.kind!r}")
+    _fail(path, f"unsupported expression kind {expr.kind!r}")
 
 
 def _nullable_columns(columns: Mapping[str, Column]) -> dict[str, Column]:
@@ -2849,6 +2866,8 @@ def _validate_order_column(
 ) -> None:
     """Admit Double ordering only for one independently derived AVG lineage."""
 
+    _bool(item.ascending, f"{path}.ascending")
+    _bool(item.nulls_first, f"{path}.nulls_first")
     if column.type == DOUBLE:
         if item.comparison == BINARY64_ORDER_COMPARISON:
             return
@@ -3497,13 +3516,13 @@ def query_parameters(snapshot: Snapshot) -> dict[str, ValueType]:
         if not isinstance(name, str) or len(name) < 2 or not name.startswith("$"):
             _fail("snapshot.parameters", "only external SQL parameter names beginning with '$' are modeled")
         if expression.kind == "in_parameter":
-            if (expression.parameter_type not in {"List<String>", "List<Optional<String>>"}
+            if (expression.parameter_type not in LIST_TYPES
                     or len(expression.args) != 1 or type(expression.ansi) is not bool
                     or expression.result_type != BOOL or type(expression.nullable) is not bool):
                 _fail("snapshot.parameters", "malformed IN parameter declaration")
             value_type = ValueType(expression.parameter_type, False)
         else:
-            if not isinstance(scalar_type, str) or not is_scalar_type(scalar_type) or scalar_type == DOUBLE:
+            if not isinstance(scalar_type, str) or not supports_parameter(scalar_type):
                 _fail("snapshot.parameters", f"unsupported query parameter type {scalar_type!r}")
             if type(expression.nullable) is not bool or expression.args:
                 _fail("snapshot.parameters", "parameter must be a typed leaf with exact nullability")
@@ -4444,18 +4463,68 @@ def _node_expression_columns(node: PlanNode) -> frozenset[str]:
     return result
 
 
+def _validate_stored_column(table: str, column: Column, binary64_mode: bool) -> None:
+    """Direct Python callers can supply a typed catalog without a JSON round trip."""
+    path = f"table {table!r} column {column.name!r}"
+    _string(column.name, path)
+    if not isinstance(column.type, str) or not is_scalar_type(column.type):
+        _fail(path, f"unsupported scalar type {column.type!r}")
+    if type(column.nullable) is not bool:
+        _fail(path, "stored column nullability must be Boolean")
+    if column.integral_avg_rank is not False:
+        _fail(path, "only an inferred aggregate result can carry an integral AVG rank")
+    if not scalar_kind(column.type).stored:
+        _fail(path, "stored TzTimestamp has no verified timezone")
+    if column.type == DOUBLE and not binary64_mode:
+        _fail(path, "base-table Double needs explicit binary64 semantics; the default mode admits only a derived passive carrier")
+
+
+def _validate_node_options(node: PlanNode, path: str) -> None:
+    """Fields that control semantics independently of the input schemas."""
+    _string(node.id, f"{path}.id")
+    if isinstance(node, (Limit, Sort, Aggregate)) and node.phase not in OPERATOR_PHASES:
+        _fail(f"{path}.phase", f"unsupported {type(node).__name__.lower()} phase {node.phase!r}")
+    if isinstance(node, Limit):
+        _validate_limit_literal(node.count, f"{path}.count")
+        if node.offset is not None:
+            _validate_limit_literal(node.offset, f"{path}.offset")
+        _bool(node.ensure_at_most_one, f"{path}.ensure_at_most_one")
+    elif isinstance(node, Sort):
+        if not node.order:
+            _fail(f"{path}.order", "must not be empty")
+        if node.limit is not None:
+            _validate_limit_literal(node.limit, f"{path}.limit")
+    elif isinstance(node, Scan):
+        if node.storage not in (None, "row", "column"):
+            _fail(path, "scan storage must be row or column")
+        if node.pushed_limit is not None:
+            _validate_limit_literal(node.pushed_limit, f"{path}.pushed_limit")
+    elif isinstance(node, Join):
+        if node.kind not in JOIN_KINDS:
+            _fail(f"{path}.kind", f"unsupported join kind {node.kind!r}")
+    elif isinstance(node, Project):
+        _bool(node.ordered, f"{path}.ordered")
+        _bool(node.logical_window, f"{path}.logical_window")
+    elif isinstance(node, Aggregate):
+        _bool(node.distinct_all, f"{path}.distinct_all")
+        for trait in node.aggregates:
+            _bool(trait.distinct, f"{path}.distinct")
+            _bool(trait.unwrap, f"{path}.unwrap")
+            _bool(trait.output_nullable, f"{path}.output_nullable")
+    elif isinstance(node, UnionAll):
+        _bool(node.ordered, f"{path}.ordered")
+        if len(node.inputs) < 2:
+            _fail(f"{path}.inputs", "requires at least two inputs")
+
+
 def validate_catalog(catalog: tuple[Table, ...], *, binary64_mode: bool) -> dict[str, Table]:
     """Check identities and constraints before using catalog facts in a proof."""
     _unique([table.name for table in catalog], "snapshot.schema.tables")
     for table in catalog:
+        _string(table.name, "snapshot.schema.tables.name")
         _unique([column.name for column in table.columns], f"table {table.name!r}")
-        if any(column.type == TZ_TIMESTAMP for column in table.columns):
-            _fail(f"table {table.name!r}", "stored TzTimestamp has no verified timezone")
-        if not binary64_mode and any(column.type == DOUBLE for column in table.columns):
-            _fail(
-                f"table {table.name!r}",
-                "base-table Double needs explicit binary64 semantics; the default mode admits only a derived passive carrier",
-            )
+        for column in table.columns:
+            _validate_stored_column(table.name, column, binary64_mode)
         table_columns = table.column_map()
         for key in table.unique_keys:
             if (not isinstance(key, UniqueKey) or not isinstance(key.columns, tuple)
@@ -4505,6 +4574,10 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
 
     if snapshot.semantic_mode not in {None, BINARY64_SEMANTIC_MODE}:
         _fail("snapshot.semantic_mode", "unsupported semantic mode")
+    if type(snapshot.unordered_result) is not bool:
+        _fail("snapshot.unordered_result", "expected a Boolean")
+    for index, node in enumerate(snapshot.plan.nodes):
+        _validate_node_options(node, f"snapshot.plan.nodes[{index}]")
     query_parameters(snapshot)
     binary64_mode = snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
     orders = [item for node in snapshot.plan.nodes if isinstance(node, Sort) for item in node.order]
@@ -4723,6 +4796,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
             result = {}
             for index, column in enumerate(node.columns):
                 expression_path = f"node {node.id!r}.columns[{index}]"
+                _bool(column.error_on_null, f"{expression_path}.error_on_null")
                 if type(column.require_total) is not bool:
                     _fail(expression_path, "require_total must be a Boolean")
                 if column.require_total and not column.error_on_null:

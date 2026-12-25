@@ -9,6 +9,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
     FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows, cap_scalar_tables,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_scalar import GuardReduction
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import (
@@ -35,6 +36,14 @@ def assert_abstract_candidate(test, problem):
 
 
 class ProofDomainTest(unittest.TestCase):
+    def test_identity_does_not_bypass_the_input_type_check(self):
+        source = _snapshot()
+        table, = source.tables
+        column, = table.columns
+        bad = replace(source, tables=(replace(table, columns=(replace(column, type="Uint7"),)),))
+        with self.assertRaisesRegex(SnapshotError, "Uint7"):
+            verify.build_transformation_pair_problem(bad, bad, 2, observation_snapshot=bad, structural_only=True)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_fixed_input_agreement_cannot_be_presented_as_a_general_proof(self):
         before, after = _snapshot(), _snapshot(staged=True)

@@ -66,7 +66,9 @@ class ParameterAdmissionTest(unittest.TestCase):
         for update in ({"name": ""}, {"name": "$"}, {"name": "p"}, {"name": 3},
                        {"name": "%kqp_physical_tx_param_binding_0"},
                        {"name": "%kqp%tx_result_binding_0_0"}, {"nullable": 1}, {"extra": "ignored"},
-                       {"type": "Double"}, {"type": "List<Int32>"}, {"type": "Optional<Int32>"},
+                       {"type": "Double"}, {"type": "Float"}, {"type": "TzTimestamp"},
+                       {"type": "DyNumber"}, {"type": "JsonDocument"},
+                       {"type": "List<Int32>"}, {"type": "Optional<Int32>"},
                        {"type": "Struct<k:Int32>"}, {"type": "PgInt4"}, {"type": "Void"}):
             changed = parameter()
             changed.update(update)
