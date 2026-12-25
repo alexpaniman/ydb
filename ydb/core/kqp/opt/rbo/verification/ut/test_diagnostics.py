@@ -13,6 +13,7 @@ try:
 except ImportError:
     yatest_common = None
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, diagnostics, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, StageOutput
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
@@ -75,7 +76,7 @@ class NonemptyDiagnosticTests(unittest.TestCase):
             observer("before", _family())
             observer("after", _family())
             outputs = (domain_status, "sat", "unsat")
-            with mock.patch.object(verify, "_run_solver", side_effect=[
+            with mock.patch.object(smt_process, "run_solver", side_effect=[
                 subprocess.CompletedProcess(["solver"], 0, status + "\n", "") for status in outputs
             ]) as run:
                 result = diagnostics.diagnose_nonempty_outputs(problem, observer, "solver", 2)
@@ -90,7 +91,7 @@ class NonemptyDiagnosticTests(unittest.TestCase):
         for side in ("before", "after"):
             observer(side, _family())
         canonical = problem.formula()
-        with mock.patch.object(verify, "_run_solver", return_value=subprocess.CompletedProcess(
+        with mock.patch.object(smt_process, "run_solver", return_value=subprocess.CompletedProcess(
             ["solver"], 0, "sat\n", "",
         )) as run:
             result = diagnostics.diagnose_nonempty_outputs(problem, observer, "solver", 2)
@@ -114,14 +115,14 @@ class NonemptyDiagnosticTests(unittest.TestCase):
             return subprocess.CompletedProcess(["solver"], 0, "unsat\n", "")
 
         with (
-            mock.patch.object(verify.time, "monotonic", side_effect=lambda: now[0]),
-            mock.patch.object(verify, "_run_solver", side_effect=late_solver) as run,
+            mock.patch.object(smt_process.time, "monotonic", side_effect=lambda: now[0]),
+            mock.patch.object(smt_process, "run_solver", side_effect=late_solver) as run,
         ):
             result = diagnostics.diagnose_nonempty_outputs(_problem(), observer, "solver", 2, 1000)
         self.assertEqual(run.call_count, 1)
         self.assertEqual(result["before"]["status"], "UNKNOWN")
         self.assertEqual(result["after"]["status"], "UNKNOWN")
-        with mock.patch.object(verify, "_run_solver", return_value=subprocess.CompletedProcess(
+        with mock.patch.object(smt_process, "run_solver", return_value=subprocess.CompletedProcess(
             ["solver"], 0, "unsat\nsat\n", "",
         )):
             result = diagnostics.diagnose_nonempty_outputs(_problem(), observer, "solver", 2)

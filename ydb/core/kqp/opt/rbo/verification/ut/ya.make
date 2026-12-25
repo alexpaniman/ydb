@@ -61,6 +61,7 @@ TEST_SRCS(
     test_union_all_variadic.py
     test_schedule_proofs.py
     test_smt.py
+    test_solver.py
     test_stable_pickle.py
     test_temporal.py
     test_terminal_order.py

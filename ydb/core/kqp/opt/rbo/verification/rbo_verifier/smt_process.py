@@ -1,0 +1,315 @@
+"""Run one SMT-LIB obligation within a deadline and validate the solver protocol.
+
+This layer has no authority to classify proof or witness evidence. A SAT
+status belongs to a single predicate and can come from a diagnostic.
+"""
+
+from __future__ import annotations
+
+import math
+import subprocess
+import time
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import Callable, Iterable, Literal, Mapping, TypeAlias
+
+from . import smt
+from .errors import SolverError
+from .list_parameters import ListWitnessError
+from .outcomes import MismatchBranch
+from .problem import Problem
+
+
+class ProcessDeadlineExceeded(RuntimeError):
+    pass
+
+
+RequestedValues: TypeAlias = Iterable[smt.Term] | Callable[[int | None], Iterable[smt.Term]]
+
+
+@dataclass(frozen=True, slots=True)
+class SolverQuery:
+    status: Literal["sat", "unsat", "unknown"]
+    values: Mapping[str, bool | int | str]
+    reason: str | None = None
+    phase: str = "check"
+    witness_error_side: str | None = None
+    in_domain_proof_method: str | None = None
+
+    def __post_init__(self):
+        if self.status not in ("sat", "unsat", "unknown"):
+            raise SolverError(f"unknown solver status {self.status!r}")
+        if self.status != "sat" and self.values:
+            raise SolverError("only a SAT answer can carry model values")
+
+
+_PROCESS_TERMINATION_GRACE_SECONDS = 5.0
+
+
+@dataclass(frozen=True, slots=True)
+class SolverBudget:
+    """A single deadline covers rendering, all solver checks and model extraction."""
+
+    deadline: float | None
+
+    @classmethod
+    def start(cls, timeout_ms: int | None) -> SolverBudget:
+        if timeout_ms is None:
+            return cls(None)
+        if type(timeout_ms) is not int or timeout_ms <= 0:
+            raise SolverError("solver timeout must be a positive integer")
+        return cls(time.monotonic() + timeout_ms / 1000.0)
+
+    def remaining_ms(self) -> int | None:
+        if self.deadline is None:
+            return None
+        remaining = self.deadline - time.monotonic()
+        return 0 if remaining <= 0 else max(1, math.ceil(remaining * 1000.0))
+
+    def share(self, parts: int, cap_ms: int, *, unbounded_ms: int | None = None) -> SolverBudget | None:
+        """Allocate at most one part of the remaining budget to an optional check."""
+        remaining = self.remaining_ms()
+        if remaining is None:
+            return self.start(unbounded_ms if unbounded_ms is not None else cap_ms)
+        allowance = min(remaining // parts, cap_ms)
+        if allowance < 1:
+            return None
+        # Rounding and time spent setting up a child cannot extend the parent.
+        return SolverBudget(min(self.deadline, time.monotonic() + allowance / 1000.0))
+
+    def process_timeout_seconds(
+        self,
+        solver_timeout_ms: int | None = None,
+    ) -> float | None:
+        global_timeout = None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
+        if solver_timeout_ms is None:
+            return global_timeout
+        # A local probe can get termination grace only within the outer budget.
+        check_timeout = solver_timeout_ms / 1000.0 + _PROCESS_TERMINATION_GRACE_SECONDS
+        return check_timeout if global_timeout is None else min(check_timeout, global_timeout)
+
+
+def _execute(
+    problem: Problem,
+    solver: str | Path,
+    budget: SolverBudget,
+    branch: MismatchBranch | None,
+    *,
+    check_limit_ms: int | None = None,
+    projection: tuple[smt.ModelValue, ...] = (),
+) -> subprocess.CompletedProcess[str]:
+    """Render the same predicate for check and model, charging both to one deadline."""
+    timeout_ms = budget.remaining_ms()
+    if timeout_ms == 0:
+        stage = "extracting its model" if projection else "satisfiability check"
+        raise ProcessDeadlineExceeded(f"global solver deadline expired before {stage}")
+    if check_limit_ms is not None:
+        timeout_ms = check_limit_ms if timeout_ms is None else min(timeout_ms, check_limit_ms)
+    render = problem.formula if branch is None else partial(problem.branch_formula, branch)
+    formula = render(projection, timeout_ms=timeout_ms) if projection else render(timeout_ms=timeout_ms)
+    if budget.remaining_ms() == 0:
+        stage = "its model query" if projection else "the satisfiability check"
+        raise ProcessDeadlineExceeded(f"global solver deadline expired while rendering {stage}")
+    try:
+        # Only the first check may have a shorter limit. Once SAT is established,
+        # allow all remaining time to extract a complete model.
+        timeout = budget.process_timeout_seconds(None if projection else timeout_ms)
+        return run_solver(solver, formula, timeout)
+    except ProcessDeadlineExceeded as error:
+        if projection:
+            raise ProcessDeadlineExceeded("the solver process exceeded the global deadline while extracting its model") from error
+        raise ProcessDeadlineExceeded("solver process exceeded its satisfiability deadline") from error
+
+
+def query_obligation(
+    problem: Problem,
+    solver: str | Path,
+    requested: tuple[smt.Term, ...] | Callable[[int | None], Iterable[smt.Term]],
+    budget: SolverBudget,
+    branch: MismatchBranch | None,
+    check_limit_ms: int | None = None,
+    *,
+    witness_errors: tuple[smt.Term, smt.Term] | None = None,
+) -> SolverQuery:
+    """Run one check, deferring model creation until an on-time SAT answer."""
+    try:
+        first = _execute(problem, solver, budget, branch, check_limit_ms=check_limit_ms)
+    except ProcessDeadlineExceeded as error:
+        return SolverQuery("unknown", {}, str(error))
+    _ensure_clean(first)
+    status = _single_status(first)
+    if status == "unknown":
+        return SolverQuery(status, {}, "solver returned unknown")
+    if budget.remaining_ms() == 0:
+        return SolverQuery(
+            "unknown",
+            {},
+            f"solver returned {status.upper()} after the global solver deadline",
+        )
+    if status == "unsat" or not requested:
+        return SolverQuery(status, {})
+    if callable(requested):
+        # Dense List graphs are needed only for a concrete SAT witness. Keep
+        # their aliases and budget limits out of every UNSAT proof attempt.
+        try:
+            requested = tuple(requested(budget.remaining_ms()))
+        except ListWitnessError as error:
+            return SolverQuery("unknown", {}, str(error), "model")
+
+    # Read the status of the same model as the witness rows. An exact
+    # directional branch already supplies it without extra SMT terms.
+    flags = ()
+    if witness_errors and (branch is None or branch.witness_error_side is None):
+        flags = smt.model_flags(witness_errors)
+    if not requested and not flags:
+        return SolverQuery("sat", {})
+
+    projection = tuple(dict.fromkeys(requested)) + flags
+    try:
+        second = _execute(problem, solver, budget, branch, projection=projection)
+    except ProcessDeadlineExceeded as error:
+        return SolverQuery("unknown", {}, f"counterexample found, but {error}", "model")
+    responses = _responses(second.stdout)
+    if responses and responses[0] == "unknown":
+        return SolverQuery(
+            "unknown",
+            {},
+            _model_unknown_reason(second, responses),
+            "model",
+        )
+    _ensure_clean(second)
+    values = _model_values(responses, projection)
+    if budget.remaining_ms() == 0:
+        return SolverQuery(
+            "unknown",
+            {},
+            "counterexample found, but its model arrived after the global "
+            "solver deadline",
+            "model",
+        )
+    side = None
+    if flags:
+        before, after = (values.pop(flag.name) for flag in flags)
+        if before is True and after is False:
+            side = "before"
+        elif before is False and after is True:
+            side = "after"
+    return SolverQuery("sat", values, witness_error_side=side)
+
+
+def run_solver(
+    solver: str | Path,
+    formula: str,
+    process_timeout_seconds: float | None,
+) -> subprocess.CompletedProcess[str]:
+    if process_timeout_seconds is not None and process_timeout_seconds <= 0:
+        raise ProcessDeadlineExceeded
+    try:
+        return subprocess.run(
+            [str(solver), "-in", "-smt2"],
+            input=formula,
+            text=True,
+            capture_output=True,
+            timeout=process_timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ProcessDeadlineExceeded from error
+    except FileNotFoundError as error:
+        raise SolverError(f"solver executable not found: {solver}") from error
+    except (OSError, UnicodeError) as error:
+        raise SolverError(f"cannot run solver {solver}: {error}") from error
+
+
+def _ensure_clean(process: subprocess.CompletedProcess[str]) -> None:
+    if process.returncode != 0 or process.stderr.strip():
+        raise SolverError(_diagnostic(process))
+
+
+def _responses(output: str) -> list[smt.SExpr]:
+    try:
+        return smt.parse_sexpressions(output)
+    except (smt.SmtError, RecursionError) as error:
+        raise SolverError(f"malformed solver output: {error}; stdout={output.strip()!r}") from error
+
+
+def _single_status(process: subprocess.CompletedProcess[str]) -> str:
+    responses = _responses(process.stdout)
+    if len(responses) != 1 or responses[0] not in ("sat", "unsat", "unknown"):
+        raise SolverError(f"expected exactly one solver status: {_diagnostic(process)}")
+    assert isinstance(responses[0], str)
+    return responses[0]
+
+
+def _model_unknown_reason(
+    process: subprocess.CompletedProcess[str],
+    responses: list[smt.SExpr],
+) -> str:
+    """Accept only a clean UNKNOWN or the expected unavailable-model error."""
+
+    if process.stderr.strip():
+        raise SolverError(_diagnostic(process))
+    trailing = responses[1:]
+    clean_unknown = process.returncode == 0 and not trailing
+    unavailable_model = (
+        process.returncode in {0, 1}
+        and len(trailing) == 1
+        and isinstance(trailing[0], list)
+        and len(trailing[0]) == 2
+        and trailing[0][0] == "error"
+        and isinstance(trailing[0][1], str)
+        and "model" in trailing[0][1].lower()
+        and (
+            "not available" in trailing[0][1].lower()
+            or "unavailable" in trailing[0][1].lower()
+        )
+    )
+    if not clean_unknown and not unavailable_model:
+        raise SolverError(
+            "unexpected response while extracting a SAT model: " + _diagnostic(process)
+        )
+    return "counterexample found, but solver returned unknown while extracting its model"
+
+
+def _diagnostic(process: subprocess.CompletedProcess[str]) -> str:
+    return (
+        f"solver exited with code {process.returncode}; "
+        f"stdout={process.stdout.strip()!r}; stderr={process.stderr.strip()!r}"
+    )
+
+
+def _model_values(expressions: list[smt.SExpr], projection: tuple[smt.ModelValue, ...]) -> dict[str, bool | int]:
+    """Require one correctly sorted value per requested symbol, in any order.
+
+    String ranks, Decimal coefficients and binary64 payloads all use Int.
+    In particular, accepting 1 in place of true can silently drop a row.
+    """
+    if len(expressions) != 2 or expressions[0] != "sat" or not isinstance(expressions[1], list):
+        raise SolverError(f"expected SAT and one get-value response, got {expressions!r}")
+    expected = {}
+    for term in projection:
+        if isinstance(term, smt.ModelFlag):
+            expected[term.name] = smt.BOOL
+        else:
+            expected[term.atom] = term.sort
+    result: dict[str, bool | int] = {}
+    for binding in expressions[1]:
+        if not isinstance(binding, list) or len(binding) != 2 or not isinstance(binding[0], str):
+            raise SolverError(f"malformed get-value binding {binding!r}")
+        name, raw = binding
+        if name in result:
+            raise SolverError(f"duplicate get-value binding {name!r}")
+        sort = expected.pop(name, None)
+        if sort is None:
+            raise SolverError(f"unexpected get-value binding {name!r}")
+        try:
+            value = smt.atom_value(raw)
+        except smt.SmtError as error:
+            raise SolverError(f"invalid model value for {name!r}: {error}") from error
+        if not ((sort == smt.BOOL and type(value) is bool) or (sort == smt.INT and type(value) is int)):
+            raise SolverError(f"expected {sort} for {name!r}, got {raw!r}")
+        result[name] = value
+    if expected:
+        raise SolverError(f"solver omitted requested value {next(iter(expected))!r}")
+    return result

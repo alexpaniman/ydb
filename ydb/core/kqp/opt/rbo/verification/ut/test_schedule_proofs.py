@@ -13,6 +13,7 @@ try:
 except ImportError:
     yatest_common = None
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import replay as replay_checks, smt_process, solver as verdicts
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, ordinal_proof, relation, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SortOrder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
@@ -55,7 +56,7 @@ class ScheduleProofTest(unittest.TestCase):
         left, right = _choices(script, (0, 1)), _choices(script, (0,))
         mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
         problem = verify.assemble_problem(script, {}, mismatch, [], semantic_mode=mode)
-        with patch.object(verify, "_query_obligation", wraps=verify._query_obligation) as checks:
+        with patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as checks:
             result = verify.solve(problem, SOLVER, 2, 5000)
         self.assertEqual(result.status, "UNKNOWN")
         self.assertIsNone(result.witness)
@@ -71,7 +72,7 @@ class ScheduleProofTest(unittest.TestCase):
         left, right = _choices(script, (0,)), _choices(script, (1,))
         mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
         problem = verify.assemble_problem(script, {}, mismatch, [], semantic_mode=mode)
-        self.assertFalse(verify._disjoint_replay_impossible(problem, SOLVER, verify._SolverBudget.start(5000)))
+        self.assertFalse(replay_checks._disjoint_replay_impossible(problem, SOLVER, smt_process.SolverBudget.start(5000)))
         self.assertEqual(verify.solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
 
     def test_replay_precheck_leaves_the_database_free_and_falls_back_on_timeout(self):
@@ -83,7 +84,7 @@ class ScheduleProofTest(unittest.TestCase):
         right = _choices(script, (0,))
         mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
         problem = verify.assemble_problem(script, {"t": rows}, mismatch, [], semantic_mode=mode)
-        check = verify._query_obligation
+        check = smt_process.query_obligation
 
         def timeout(*args, **kwargs):
             if args[4] and args[4].name == "possible_disjoint_input":
@@ -91,7 +92,7 @@ class ScheduleProofTest(unittest.TestCase):
             return check(*args, **kwargs)
 
         for implementation in (check, timeout):
-            with patch.object(verify, "_query_obligation", side_effect=implementation) as checks:
+            with patch.object(smt_process, "query_obligation", side_effect=implementation) as checks:
                 verdict = verify.solve(problem, SOLVER, 1, 5000)
             self.assertTrue(any(c.args[4] and c.args[4].name == "possible_disjoint_input" for c in checks.call_args_list))
             self.assertEqual(verdict.status, "COUNTEREXAMPLE")
@@ -115,7 +116,7 @@ class ScheduleProofTest(unittest.TestCase):
             smt.not_(smt.eq(negated, floating.negate(value).bits)),
             smt.not_(smt.eq(signed, floating._order_key(value))),
         ))
-        result = verify._run_solver(SOLVER, script.render(timeout_ms=5000), 10)
+        result = smt_process.run_solver(SOLVER, script.render(timeout_ms=5000), 10)
         self.assertEqual(result.stdout.strip(), "unsat", result.stderr)
 
     def test_pair_search_cannot_pin_the_schedule_during_replay(self):
@@ -133,7 +134,7 @@ class ScheduleProofTest(unittest.TestCase):
         mode = floating.SEMANTIC_MODE
         mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
         problem = verify.assemble_problem(script, {"t": tuple(rows)}, mismatch, [], semantic_mode=mode)
-        self.assertIsNotNone(verify._double_pair_candidate(problem))
+        self.assertIsNotNone(replay_checks._double_pair_candidate(problem))
         result = verify.solve(problem, SOLVER, 2, 5000)
         self.assertEqual(result.status, "UNKNOWN")
         self.assertIsNone(result.witness)
@@ -303,7 +304,7 @@ class ScheduleProofTest(unittest.TestCase):
         facts = floating.replay_facts(kernel.primitives)
         script.assert_obligation(smt.TRUE)
         for query, answer in ((facts, "sat"), (smt.and_(facts, smt.not_(smt.and_(*expected))), "unsat")):
-            result = verify._run_solver(SOLVER, script.render_branch(query, timeout_ms=5000), 10)
+            result = smt_process.run_solver(SOLVER, script.render_branch(query, timeout_ms=5000), 10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), answer)
 
@@ -492,7 +493,7 @@ class ScheduleProofTest(unittest.TestCase):
                 proof, = item.sufficient_proofs
                 self.assertEqual(len(proof.checks), 2)
                 self.assertIs(proof.residual[0], item.mismatch_branches[2])
-                selected = verify._schedule_residual(item, SOLVER, verify._SolverBudget.start(5000))
+                selected = verdicts._schedule_residual(item, SOLVER, smt_process.SolverBudget.start(5000))
                 self.assertEqual(selected, None if change in {"disabled", "bad_guess"} else proof.residual)
                 for problem in (item, replace(item, sufficient_proofs=())):
                     result = verify.query_solver(problem, SOLVER, timeout_ms=5000)
@@ -656,7 +657,7 @@ class SingleRowScheduleProofTest(unittest.TestCase):
                 self.assertTrue(item.sufficient_proofs[0].residual)
                 # Isolate this proof so that fallback is observable.
                 item = replace(item, sufficient_proofs=item.sufficient_proofs[:1])
-                self.assertIsNone(verify._schedule_residual(item, SOLVER, verify._SolverBudget.start(5000)))
+                self.assertIsNone(verdicts._schedule_residual(item, SOLVER, smt_process.SolverBudget.start(5000)))
                 self._compare(item, "sat" if change == "no_execution" else "unsat")
 
     def test_medium_sort_tries_the_single_row_proof_for_decimal_division(self):

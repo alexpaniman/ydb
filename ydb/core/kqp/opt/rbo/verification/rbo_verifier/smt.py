@@ -1863,20 +1863,21 @@ def parse_sexpressions(text: str) -> list[SExpr]:
 
 
 def atom_value(value: SExpr) -> bool | int | str:
-    if isinstance(value, list):
-        if len(value) == 2 and value[0] == "-" and isinstance(value[1], str) and value[1].isdigit():
-            return -int(value[1])
-        raise SmtError(f"unsupported model value {value!r}")
+    """Parse one SMT literal. Unknown identifiers are never model values."""
     if value == "true":
         return True
     if value == "false":
         return False
-    if value.startswith('"'):
+    if isinstance(value, str) and value.startswith('"'):
         return json.loads(value)
+    negative = isinstance(value, list) and len(value) == 2 and value[0] == "-"
+    magnitude = value[1] if negative else value
+    if not isinstance(magnitude, str) or not re.fullmatch(r"[0-9]+", magnitude):
+        raise SmtError(f"unsupported model value {value!r}")
     try:
-        return int(value)
-    except ValueError:
-        return value
+        return -int(magnitude) if negative else int(magnitude)
+    except ValueError as error:
+        raise SmtError("invalid integer model value") from error
 
 
 def _tokens(text: str) -> Iterator[str]:

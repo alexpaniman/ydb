@@ -253,7 +253,7 @@ class ListParameterWitnessTest(unittest.TestCase):
     def test_unsat_does_not_allocate_dense_witness_or_use_witness_budget(self):
         built = problem(snapshot(membership()), snapshot(membership()))
         with mock.patch.object(list_parameters, "MAX_MEMBERSHIP_CELLS", 0), \
-             mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify._run_solver",
+             mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.smt_process.run_solver",
                         return_value=subprocess.CompletedProcess([], 0, "unsat\n", "")):
             result = solve(built, "/never/run", 2, 2000)
         self.assertEqual(result.status, "VERIFIED_BOUNDED")
@@ -264,14 +264,14 @@ class ListParameterWitnessTest(unittest.TestCase):
         after = snapshot(membership("$q"))
         built = problem(before, after)
         with mock.patch.object(list_parameters, "MAX_MEMBERSHIP_CELLS", 0), \
-             mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify._run_solver",
+             mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.smt_process.run_solver",
                         return_value=subprocess.CompletedProcess([], 0, "sat\n", "")) as query:
             result = solve(built, "/never/run", 2, 2000)
             self.assertEqual(result.status, "UNKNOWN")
             self.assertIsNone(result.parameters)
             self.assertEqual(query.call_count, 1)  # no partial model query
         built = problem(before, after)
-        with mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify.query_solver",
+        with mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.solver.query_solver",
                         return_value=SolverQuery("unknown", {}, "model deadline", "model")):
             self.assertEqual(solve(built, "/never/run", 2, 1).status, "UNKNOWN")
 

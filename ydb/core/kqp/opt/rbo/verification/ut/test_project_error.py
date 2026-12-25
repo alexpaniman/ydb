@@ -5,6 +5,7 @@ from dataclasses import replace
 from itertools import product
 from unittest import mock
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column,
@@ -889,7 +890,7 @@ class RequiredTotalityTest(unittest.TestCase):
                     in_domain = smt.and_(problem.semantic_mismatch.predicate, smt.not_(predicate))
                     statuses = ("sat",) if in_domain == smt.FALSE else ("sat", "unsat")
                 responses = [subprocess.CompletedProcess(["z3"], 0, status + "\n", "") for status in statuses]
-                with mock.patch.object(verify, "_run_solver", side_effect=responses) as run:
+                with mock.patch.object(smt_process, "run_solver", side_effect=responses) as run:
                     query = verify.query_solver(problem, "z3")
                 self.assertEqual(query.status, "unsat" if reject_null else "unknown")
                 self.assertEqual(run.call_count, len(statuses))
@@ -900,7 +901,7 @@ class RequiredTotalityTest(unittest.TestCase):
                     # Totality is not an abstract-value model: after discharge,
                     # a genuine semantic SAT remains a counterexample candidate.
                     responses[-1] = subprocess.CompletedProcess(["z3"], 0, "sat\n", "")
-                    with mock.patch.object(verify, "_run_solver", side_effect=responses):
+                    with mock.patch.object(smt_process, "run_solver", side_effect=responses):
                         self.assertEqual(verify.query_solver(problem, "z3").status, "sat")
 
 

@@ -6,6 +6,7 @@ import math
 import struct
 import unittest
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
     aggregate, analysis, floating, relation, shared_subtrees, smt, verify,
 )
@@ -98,7 +99,7 @@ class DoubleReductionTest(unittest.TestCase):
                 *(smt.eq(v.value, floating.exact_bits(x)) for v, x in zip(values, targets, strict=True)),
             ))
         script.assert_term(smt.or_(*possible))
-        result = verify._run_solver(SOLVER, script.render(timeout_ms=5000), 10)
+        result = smt_process.run_solver(SOLVER, script.render(timeout_ms=5000), 10)
         self.assertEqual((result.returncode, result.stdout.strip(), result.stderr), (0, "sat", ""))
 
     def test_logical_double_reductions_reject_incompatible_metadata(self):

@@ -57,6 +57,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/reduction_projection.py
     rbo_verifier/regexp.py
     rbo_verifier/relation.py
+    rbo_verifier/replay.py
     rbo_verifier/returned_scalars.py
     rbo_verifier/restricted_proof.py
     rbo_verifier/row_cardinality.py
@@ -68,6 +69,8 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/scan_matching.py
     rbo_verifier/shared_subtrees.py
     rbo_verifier/smt.py
+    rbo_verifier/smt_process.py
+    rbo_verifier/solver.py
     rbo_verifier/some_reduction.py
     rbo_verifier/stable_pickle.py
     rbo_verifier/sort_network.py
@@ -87,4 +90,5 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/window.py
     rbo_verifier/window_admission.py
     rbo_verifier/window_proof.py
+    rbo_verifier/witness.py
 )

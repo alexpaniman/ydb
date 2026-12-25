@@ -4,6 +4,7 @@ from dataclasses import replace
 from itertools import product
 from unittest import mock
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import analysis, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, SnapshotError, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
@@ -208,7 +209,7 @@ class CardinalityProjectionObligationTest(unittest.TestCase):
         problem = verify.build_problem(parse_snapshot(_snapshot(discard=True)),
                                        parse_snapshot(_snapshot(discard=True, staged=True)), 2)
         self.assertEqual(len(problem.soundness_exclusions), 2)
-        with mock.patch.object(verify, "_run_solver", return_value=subprocess.CompletedProcess(["z3"], 0, "sat\n", "")) as run:
+        with mock.patch.object(smt_process, "run_solver", return_value=subprocess.CompletedProcess(["z3"], 0, "sat\n", "")) as run:
             result = verify.query_solver(problem, "z3", problem.witness_values())
         self.assertEqual(result.status, "unknown")
         self.assertEqual(result.phase, "soundness")

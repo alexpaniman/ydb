@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, smt, solver, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
     FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows,
 )
@@ -30,7 +30,7 @@ class ProofDomainTest(unittest.TestCase):
         for bound in (0, TableRowBounds(2, {"A": 0})):
             for problem in (verify.build_problem(before, after, bound),
                             bundle.build_bundle_problem(((before, after),), bound)):
-                with patch.object(verify, "query_solver", side_effect=AssertionError("solver reached")):
+                with patch.object(solver, "query_solver", side_effect=AssertionError("solver reached")):
                     with self.assertRaisesRegex(verify.VerificationError, "differ from the constructed problem"):
                         verify.solve(problem, "unused", 2)
         if SOLVER:
